@@ -9,6 +9,8 @@ const native = vi.hoisted(() => ({
   getAgentIntegration: vi.fn(),
   setAgentIntegration: vi.fn(),
   removeLocalAgentIntegration: vi.fn(),
+  getAgentGuard: vi.fn(),
+  setAgentGuard: vi.fn(),
 }));
 
 vi.mock("../../lib/tauri", () => ({
@@ -16,6 +18,8 @@ vi.mock("../../lib/tauri", () => ({
   getAgentIntegration: native.getAgentIntegration,
   setAgentIntegration: native.setAgentIntegration,
   removeLocalAgentIntegration: native.removeLocalAgentIntegration,
+  getAgentGuard: native.getAgentGuard,
+  setAgentGuard: native.setAgentGuard,
 }));
 
 describe("AgentsSection", () => {
@@ -25,6 +29,8 @@ describe("AgentsSection", () => {
     native.detectAgents.mockResolvedValue([]);
     native.getAgentIntegration.mockResolvedValue({ enabled: true });
     native.setAgentIntegration.mockResolvedValue(undefined);
+    native.getAgentGuard.mockResolvedValue({ mode: "enforce", opaqueShell: "ask" });
+    native.setAgentGuard.mockImplementation(async (settings: unknown) => settings);
     native.removeLocalAgentIntegration.mockResolvedValue({
       removed: [],
       keptModified: [],
@@ -256,6 +262,44 @@ describe("AgentsSection", () => {
     expect(native.setAgentIntegration).toHaveBeenCalledWith(false);
     // Turning the integration off must never remove installed files.
     expect(native.removeLocalAgentIntegration).not.toHaveBeenCalled();
+  });
+
+  it("saves each guard choice with the other one kept", async () => {
+    render(<AgentsSection />);
+    const opaque = await screen.findByRole("combobox", { name: "Commands the guard cannot read" });
+    await waitFor(() => expect(opaque).toBeEnabled());
+    fireEvent.pointerDown(opaque, { pointerId: 1, button: 0 });
+    fireEvent.click(opaque);
+    fireEvent.click(await screen.findByRole("option", { name: "Allow" }));
+    await waitFor(() =>
+      expect(native.setAgentGuard).toHaveBeenLastCalledWith({ mode: "enforce", opaqueShell: "allow" }),
+    );
+
+    const mode = screen.getByRole("combobox", { name: "Command guard" });
+    await waitFor(() => expect(mode).toBeEnabled());
+    fireEvent.pointerDown(mode, { pointerId: 1, button: 0 });
+    fireEvent.click(mode);
+    fireEvent.click(await screen.findByRole("option", { name: "Off" }));
+    await waitFor(() =>
+      expect(native.setAgentGuard).toHaveBeenLastCalledWith({ mode: "off", opaqueShell: "allow" }),
+    );
+    await waitFor(() => expect(mode).toBeEnabled());
+    expect(opaque).toBeDisabled();
+  });
+
+  it("restores the guard choice when saving fails and locks it while the integration is off", async () => {
+    native.setAgentGuard.mockRejectedValue({ code: "INTERNAL_ERROR", message: "rules file damaged" });
+    render(<AgentsSection />);
+    const mode = await screen.findByRole("combobox", { name: "Command guard" });
+    await waitFor(() => expect(mode).toBeEnabled());
+    fireEvent.pointerDown(mode, { pointerId: 1, button: 0 });
+    fireEvent.click(mode);
+    fireEvent.click(await screen.findByRole("option", { name: "Warn only" }));
+    expect(await screen.findByText("rules file damaged")).toBeInTheDocument();
+    expect(mode).toHaveTextContent("Enforce");
+
+    fireEvent.click(screen.getByRole("switch", { name: "Agent state integration" }));
+    await waitFor(() => expect(mode).toBeDisabled());
   });
 
   it("remove local shows removed and kept counts", async () => {

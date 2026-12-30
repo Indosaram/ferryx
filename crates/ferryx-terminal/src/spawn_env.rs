@@ -41,6 +41,7 @@ pub const STALE_PANE_ENV: &[&str] = &[
     "FERRYX_REAL_GIT",
     "FERRYX_GIT_SHIM_DIR",
     "FERRYX_ATTRIBUTION_BIN",
+    ferryx_foundation::constants::AGENT_INTEGRATION_ENV,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

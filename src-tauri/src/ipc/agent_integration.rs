@@ -4,7 +4,7 @@
 use super::error::{IpcError, IpcErrorCode};
 use crate::daemon::agent_extension::RemovalReport;
 use crate::daemon::client::DaemonClient;
-use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
+use crate::daemon::protocol::{AgentGuardSettings, DaemonRequest, DaemonResponse};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -21,26 +21,30 @@ fn daemon_upgrade_required() -> IpcError {
     )
 }
 
-/// Maps the daemon reply. A daemon that knows these requests types every failure with a code, so
-/// an untyped error is an older daemon that could not parse the request at all.
 fn status_from(response: DaemonResponse) -> Result<AgentIntegrationStatus, IpcError> {
     match response {
         DaemonResponse::AgentIntegrationOk { enabled } => Ok(AgentIntegrationStatus { enabled }),
-        DaemonResponse::Error { code: None, .. } => Err(daemon_upgrade_required()),
+        other => Err(daemon_error(other)),
+    }
+}
+
+/// Maps a daemon reply that is not the expected one. A daemon that knows these requests types every
+/// failure with a code, so an untyped error is an older daemon that could not parse the request.
+fn daemon_error(response: DaemonResponse) -> IpcError {
+    match response {
+        DaemonResponse::Error { code: None, .. } => daemon_upgrade_required(),
         DaemonResponse::Error {
             message,
             code: Some(code),
             details,
         } => {
             let error = IpcError::new(IpcErrorCode::from_code_str(&code), message);
-            Err(match details {
+            match details {
                 Some(details) => error.with_details(details),
                 None => error,
-            })
+            }
         }
-        _ => Err(IpcError::internal(
-            "Unexpected daemon agent integration response",
-        )),
+        _ => IpcError::internal("Unexpected daemon agent integration response"),
     }
 }
 
@@ -68,6 +72,36 @@ pub async fn cmd_agent_integration_set(
         DaemonRequest::SetAgentIntegration { enabled },
     )
     .await
+}
+
+fn guard_settings_from(response: DaemonResponse) -> Result<AgentGuardSettings, IpcError> {
+    match response {
+        DaemonResponse::AgentGuardOk { settings } => Ok(settings),
+        other => Err(daemon_error(other)),
+    }
+}
+
+#[tauri::command]
+pub async fn cmd_agent_guard_get(
+    daemon_client: tauri::State<'_, Arc<DaemonClient>>,
+) -> Result<AgentGuardSettings, IpcError> {
+    guard_settings_from(
+        daemon_client
+            .send_request(DaemonRequest::GetAgentGuard)
+            .await?,
+    )
+}
+
+#[tauri::command]
+pub async fn cmd_agent_guard_set(
+    daemon_client: tauri::State<'_, Arc<DaemonClient>>,
+    settings: AgentGuardSettings,
+) -> Result<AgentGuardSettings, IpcError> {
+    guard_settings_from(
+        daemon_client
+            .send_request(DaemonRequest::SetAgentGuard { settings })
+            .await?,
+    )
 }
 
 #[tauri::command]

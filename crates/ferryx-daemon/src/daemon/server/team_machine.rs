@@ -1,9 +1,10 @@
 use crate::daemon::protocol::*;
 use crate::ssh::helper_runtime::agent_guard_core::{
-    self as guard, GuardAction, GuardRule, GuardRuleSnapshot, Severity,
+    self as guard, GuardAction, GuardMode, GuardRule, GuardRuleSnapshot, GuardSettings,
+    LoadedGuardRules, Severity,
 };
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn failure(code: &str, message: impl Into<String>) -> DaemonResponse {
     DaemonResponse::Error {
@@ -26,15 +27,20 @@ fn data_dir() -> Result<PathBuf, IpcError> {
         .ok_or_else(|| IpcError::internal("Ferryx data directory unavailable"))
 }
 
+fn wire_action(action: GuardAction) -> AgentGuardAction {
+    match action {
+        GuardAction::Allow | GuardAction::Log => AgentGuardAction::Allow,
+        GuardAction::Warn => AgentGuardAction::Warn,
+        GuardAction::Ask => AgentGuardAction::Ask,
+        GuardAction::Deny => AgentGuardAction::Deny,
+    }
+}
+
 pub fn wire_rule(rule: &GuardRule) -> AgentGuardRule {
     AgentGuardRule {
         id: rule.id.clone(),
         pattern: rule.match_pattern.clone(),
-        action: match rule.action {
-            GuardAction::Allow | GuardAction::Log | GuardAction::Warn => AgentGuardAction::Allow,
-            GuardAction::Ask => AgentGuardAction::Ask,
-            GuardAction::Deny => AgentGuardAction::Deny,
-        },
+        action: wire_action(rule.action),
         provider: None,
     }
 }
@@ -50,6 +56,7 @@ pub fn guard_rule(rule: AgentGuardRule) -> Result<GuardRule, IpcError> {
     }
     let (action, severity) = match rule.action {
         AgentGuardAction::Allow => (GuardAction::Allow, Severity::Allow),
+        AgentGuardAction::Warn => (GuardAction::Warn, Severity::Warn),
         AgentGuardAction::Ask => (GuardAction::Ask, Severity::Warn),
         AgentGuardAction::Deny => (GuardAction::Deny, Severity::Block),
     };
@@ -71,6 +78,74 @@ pub fn guard_rule(rule: AgentGuardRule) -> Result<GuardRule, IpcError> {
 /// Serializes snapshot writers inside this daemon, so a compare-and-set reads the revision
 /// it replaces.
 static GUARD_WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+fn wire_settings(loaded: &LoadedGuardRules) -> AgentGuardSettings {
+    AgentGuardSettings {
+        mode: match loaded.settings.mode {
+            GuardMode::Off => AgentGuardMode::Off,
+            GuardMode::Warn => AgentGuardMode::Warn,
+            GuardMode::Enforce => AgentGuardMode::Enforce,
+        },
+        opaque_shell: wire_action(loaded.opaque_shell_action()),
+    }
+}
+
+/// The guard settings in effect under the snapshot at `path`. Blocking.
+pub fn read_guard_settings(path: &Path) -> AgentGuardSettings {
+    wire_settings(&guard::read_snapshot(path, crate::agent_accounts::now_ms()))
+}
+
+/// Stores the guard settings in the snapshot at `path`, beside the owner's rules. Blocking.
+pub fn write_guard_settings(
+    path: &Path,
+    settings: AgentGuardSettings,
+) -> Result<AgentGuardSettings, IpcError> {
+    let settings = GuardSettings {
+        mode: match settings.mode {
+            AgentGuardMode::Off => GuardMode::Off,
+            AgentGuardMode::Warn => GuardMode::Warn,
+            AgentGuardMode::Enforce => GuardMode::Enforce,
+        },
+        opaque_shell: Some(match settings.opaque_shell {
+            AgentGuardAction::Allow => GuardAction::Allow,
+            AgentGuardAction::Warn => GuardAction::Warn,
+            AgentGuardAction::Ask => GuardAction::Ask,
+            AgentGuardAction::Deny => GuardAction::Deny,
+        }),
+    };
+    let _writer = GUARD_WRITE.lock();
+    guard::write_settings(path, settings, crate::agent_accounts::now_ms())
+        .map(|loaded| wire_settings(&loaded))
+        .map_err(|code| {
+            IpcError::internal(format!(
+                "The guard rules file {} could not be changed: {code}",
+                path.display()
+            ))
+        })
+}
+
+pub(super) async fn agent_guard_get() -> DaemonResponse {
+    guard_settings_answer(|path| Ok(read_guard_settings(path))).await
+}
+
+pub(super) async fn agent_guard_set(settings: AgentGuardSettings) -> DaemonResponse {
+    guard_settings_answer(move |path| write_guard_settings(path, settings)).await
+}
+
+async fn guard_settings_answer(
+    run: impl FnOnce(&Path) -> Result<AgentGuardSettings, IpcError> + Send + 'static,
+) -> DaemonResponse {
+    let answer = ferryx_foundation::blocking::run_blocking(move || {
+        run(&crate::daemon::agent_extension::agent_guard_snapshot_path(
+            &data_dir()?,
+        ))
+    })
+    .await;
+    match answer {
+        Ok(settings) => DaemonResponse::AgentGuardOk { settings },
+        Err(error) => ipc_failure(error),
+    }
+}
 
 /// The host-wide rules every pane's hook reads, baseline rules included. Every session runs
 /// under them, so `session_id` names no narrower set.
@@ -112,12 +187,14 @@ pub(super) async fn agent_guard_rules_set(request: AgentGuardRulesSetReq) -> Dae
         let path = crate::daemon::agent_extension::agent_guard_snapshot_path(&data_dir()?);
         let _writer = GUARD_WRITE.lock();
         let now_ms = crate::agent_accounts::now_ms();
-        let current = guard::read_snapshot(&path, now_ms).revision.unwrap_or(0);
+        let stored = guard::read_snapshot(&path, now_ms);
+        let current = stored.revision.unwrap_or(0);
         if expected_revision.is_some_and(|expected| expected != current) {
             return Ok(None);
         }
-        let snapshot =
-            GuardRuleSnapshot::new(current + 1, None, rules).map_err(IpcError::internal)?;
+        let snapshot = GuardRuleSnapshot::new(current + 1, None, rules)
+            .and_then(|snapshot| snapshot.with_settings(stored.settings))
+            .map_err(IpcError::internal)?;
         snapshot.write_atomic(&path).map_err(IpcError::internal)?;
         Ok(Some(guard::read_snapshot(&path, now_ms)))
     })

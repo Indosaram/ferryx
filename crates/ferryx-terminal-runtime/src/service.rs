@@ -1311,7 +1311,13 @@ impl TerminalService {
         .map_err(|e| PtyError::Other(e.to_string()))?;
         pane_env.agent_integration_enabled = self.pty_manager.agent_integration_enabled();
         let windows = environment.platform == ferryx_ssh::runtime::RemotePlatform::Windows;
-        let composed = super::spawn_env::compose_pane_env(&[], &pane_env, windows);
+        let mut composed = super::spawn_env::compose_pane_env(&[], &pane_env, windows);
+        if !pane_env.agent_integration_enabled {
+            composed.env.push((
+                ferryx_foundation::constants::AGENT_INTEGRATION_ENV.into(),
+                "off".into(),
+            ));
+        }
         if let Some(command) = plan.args.last_mut() {
             *command =
                 ssh_command_with_pane_env(command, &composed.env, windows, environment.executor);

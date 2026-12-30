@@ -1,7 +1,7 @@
 import { isDesktopShell } from "./clientRuntime";
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
 import type { DagRunSnapshot } from "./dagTypes";
-import type { DeliveryReceipt, RunTarget } from "./scopedContracts";
+import type { AgentGuardSettings, DeliveryReceipt, RunTarget } from "./scopedContracts";
 import type { PanelEvent, PanelSnapshot, PrLane } from "./supervisorPanel/contract";
 import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
 export const DEFAULT_TERMINAL_FONT_STACK = 'MesloLGS NF, "Noto Sans KR", monospace';
@@ -1921,6 +1921,14 @@ export async function getAgentIntegration(): Promise<AgentIntegrationStatus> {
 
 export async function setAgentIntegration(enabled: boolean): Promise<AgentIntegrationStatus> {
   return invokeCommand<AgentIntegrationStatus>("cmd_agent_integration_set", { enabled });
+}
+
+export async function getAgentGuard(): Promise<AgentGuardSettings> {
+  return invokeCommand<AgentGuardSettings>("cmd_agent_guard_get");
+}
+
+export async function setAgentGuard(settings: AgentGuardSettings): Promise<AgentGuardSettings> {
+  return invokeCommand<AgentGuardSettings>("cmd_agent_guard_set", { settings });
 }
 
 export async function removeLocalAgentIntegration(): Promise<LocalRemovalReport> {

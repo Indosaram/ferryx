@@ -221,7 +221,11 @@ export interface HostResourcesPayload {
 }
 
 /** Mirrors the team-machine payloads in `src-tauri/src/daemon/protocol.rs`. */
-export type AgentGuardAction = "allow" | "ask" | "deny";
+export type AgentGuardAction = "allow" | "warn" | "ask" | "deny";
+export interface AgentGuardSettings {
+  readonly mode: "off" | "warn" | "enforce";
+  readonly opaqueShell: AgentGuardAction;
+}
 export interface AgentGuardRule {
   readonly id: string;
   readonly pattern: string;

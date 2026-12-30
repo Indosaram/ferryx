@@ -10,15 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use ferryx_scope::agent_extension::{
-    agent_guard_snapshot_path, extension_source_for, AGENT_GUARD_SNAPSHOT_FILE_NAME,
-    AGENT_INTEGRATION_FILE_NAME, BASE_AGENT_ID, EXTENSION_AGENTS, EXTENSION_FILE_NAME,
-    EXTENSION_SOURCE, PLUGIN_AGENTS, PLUGIN_FILE_NAME, PLUGIN_SOURCE, SENPI_AGENT_DIR_ENV,
+    agent_guard_snapshot_path, extension_source_for, read_integration_enabled,
+    PersistedAgentIntegration, AGENT_GUARD_SNAPSHOT_FILE_NAME, AGENT_INTEGRATION_FILE_NAME,
+    BASE_AGENT_ID, EXTENSION_AGENTS, EXTENSION_FILE_NAME, EXTENSION_SOURCE, PLUGIN_AGENTS,
+    PLUGIN_FILE_NAME, PLUGIN_SOURCE, SENPI_AGENT_DIR_ENV,
 };
-
-#[derive(Debug, Serialize, Deserialize)]
-struct PersistedAgentIntegration {
-    enabled: bool,
-}
 
 /// Whether Ferryx installs its agent-state extension and exposes the agent-state endpoint to new
 /// panes. The daemon owns one instance; every pane it spawns reads the in-memory flag, so a change
@@ -43,7 +39,7 @@ impl AgentIntegration {
     /// Loads the setting from \`path\`. An absent, unreadable or malformed file means enabled: the
     /// integration is on by default and only an explicit, readable opt-out turns it off.
     pub fn load(path: Option<PathBuf>) -> Self {
-        let enabled = path.as_deref().is_none_or(read_enabled);
+        let enabled = path.as_deref().is_none_or(read_integration_enabled);
         Self {
             enabled: AtomicBool::new(enabled),
             path,
@@ -71,24 +67,6 @@ impl AgentIntegration {
         }
         self.enabled.store(enabled, Ordering::Release);
         Ok(())
-    }
-}
-
-fn read_enabled(path: &Path) -> bool {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "Unreadable agent integration setting; keeping it enabled");
-            return true;
-        }
-    };
-    match serde_json::from_slice::<PersistedAgentIntegration>(&bytes) {
-        Ok(setting) => setting.enabled,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "Malformed agent integration setting; keeping it enabled");
-            true
-        }
     }
 }
 

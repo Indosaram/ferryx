@@ -824,6 +824,8 @@ impl DaemonServer {
                     };
                     DaemonResponse::ReferenceChatFileOk { reply }
                 }
+                Ok(DaemonRequest::GetAgentGuard) => team_machine::agent_guard_get().await,
+                Ok(DaemonRequest::SetAgentGuard { settings }) => team_machine::agent_guard_set(settings).await,
                 Ok(DaemonRequest::AgentGuardRulesGet { request }) => team_machine::agent_guard_rules_get(request).await,
                 Ok(DaemonRequest::AgentGuardRulesSet { request }) => team_machine::agent_guard_rules_set(request).await,
                 Ok(DaemonRequest::CommitOwnerResolve { request }) => {

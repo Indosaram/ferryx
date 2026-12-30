@@ -16,7 +16,9 @@
 //! Every failure is silent and exits 0: a hook that errors surfaces in the agent's own UI, and a
 //! pane Ferryx did not spawn (no `FERRYX_SESSION_ID`) has nothing to report to.
 
-use super::agent_guard_core::{self, CheckoutContext, GuardAction, GuardRule, LoadedGuardRules};
+use super::agent_guard_core::{
+    self, CheckoutContext, GuardAction, GuardMode, GuardRule, LoadedGuardRules,
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -26,6 +28,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ferryx_foundation::constants::AGENT_INTEGRATION_ENV;
 pub use ferryx_foundation::constants::{AGENT_HOOK_SUBCOMMAND, HOOK_AGENTS};
 
 /// Upper bound on the payload read from stdin; a Stop payload carries the last assistant message.
@@ -576,9 +579,16 @@ pub struct GuardDecisionOutput {
     pub summary: String,
     pub degraded_policy_reason: Option<String>,
     pub protocol: ProviderDenyProtocol,
+    pub mode: GuardMode,
 }
 
 impl GuardDecisionOutput {
+    /// Whether the agent is made to follow a `deny` or `ask`.
+    fn enforced(&self) -> bool {
+        self.mode == GuardMode::Enforce
+            && self.protocol == ProviderDenyProtocol::ClaudePreToolUseVerified
+    }
+
     fn verdict(&self) -> Option<&'static str> {
         match self.action {
             GuardAction::Deny => Some("deny"),
@@ -590,7 +600,7 @@ impl GuardDecisionOutput {
     /// The hook stdout that makes the agent refuse or ask, only in a measured shape.
     pub fn stdout(&self) -> Option<String> {
         let verdict = self.verdict()?;
-        if self.protocol != ProviderDenyProtocol::ClaudePreToolUseVerified {
+        if !self.enforced() {
             return None;
         }
         let output = serde_json::json!({"hookSpecificOutput": {
@@ -601,14 +611,19 @@ impl GuardDecisionOutput {
         serde_json::to_string(&output).ok()
     }
 
-    /// The stderr breadcrumb for a decision this agent cannot be made to enforce.
+    /// The stderr breadcrumb for a `deny` or `ask` that is not enforced.
     pub fn warning(&self) -> Option<String> {
         let verdict = self.verdict()?;
-        if self.protocol != ProviderDenyProtocol::UnverifiedWarnOnly {
+        if self.enforced() {
             return None;
         }
+        let why = if self.mode == GuardMode::Enforce {
+            "this agent's deny output is unmeasured"
+        } else {
+            "the guard is set to warn only"
+        };
         Some(format!(
-            "ferryx guard: {verdict} ({}): {} [not enforced: this agent's deny output is unmeasured]",
+            "ferryx guard: {verdict} ({}): {} [not enforced: {why}]",
             self.rule_id.as_deref().unwrap_or("policy"),
             self.say
         ))
@@ -623,9 +638,11 @@ impl GuardDecisionOutput {
             GuardAction::Warn => "warned on",
             GuardAction::Allow | GuardAction::Log => return None,
         };
-        let enforced = self.protocol == ProviderDenyProtocol::ClaudePreToolUseVerified
-            || self.action == GuardAction::Warn;
-        let suffix = if enforced { "" } else { " (not enforced)" };
+        let suffix = if self.enforced() || self.action == GuardAction::Warn {
+            ""
+        } else {
+            " (not enforced)"
+        };
         Some(cap_chars(
             &format!("Guard {verdict} {}{suffix}: {}", self.tool, self.say),
             MAX_DETAIL_CHARS,
@@ -633,9 +650,12 @@ impl GuardDecisionOutput {
     }
 
     /// The decision in the daemon's `AgentGuardEvent` wire shape, plus `toolName`, `say` and
-    /// `enforced` for the decision card. Only `ask` and `deny` are events.
+    /// `enforced` for the decision card. Only `warn`, `ask` and `deny` are events.
     fn event_json(&self, session_id: &str, now_ms: u64) -> Option<Value> {
-        let action = self.verdict()?;
+        let action = match self.action {
+            GuardAction::Warn => "warn",
+            _ => self.verdict()?,
+        };
         let mut event = Map::new();
         event.insert(
             "eventId".into(),
@@ -655,7 +675,7 @@ impl GuardDecisionOutput {
         event.insert("say".into(), Value::from(self.say.as_str()));
         event.insert(
             "enforced".into(),
-            Value::Bool(self.protocol == ProviderDenyProtocol::ClaudePreToolUseVerified),
+            Value::Bool(self.enforced() && self.verdict().is_some()),
         );
         Some(Value::Object(event))
     }
@@ -758,10 +778,40 @@ fn dirty_probe_candidate(command: &str, rules: &[GuardRule]) -> bool {
         })
 }
 
-/// Evaluates one pre-exec payload against the built-in baseline, merged with the owner's snapshot
-/// at `FERRYX_GUARD_SNAPSHOT` when that is set. `probe` answers whether a directory is a dirty
-/// primary checkout; it runs only for a [`dirty_probe_candidate`] command, at most once per
-/// directory. Returns `None` for a plain allow under a healthy policy.
+/// Whether the agent integration is on for this pane. Read on every call, as the snapshot is, so a
+/// change applies to panes that are already open.
+fn integration_enabled(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    env(AGENT_INTEGRATION_ENV).as_deref() != Some("off")
+        && ferryx_foundation::remote_paths::resolve_canonical_remote_dir(|key| {
+            env(key).map(OsString::from)
+        })
+        .is_none_or(|dir| {
+            crate::agent_extension::read_integration_enabled(
+                &dir.join(crate::agent_extension::AGENT_INTEGRATION_FILE_NAME),
+            )
+        })
+}
+
+/// The snapshot named by `FERRYX_GUARD_SNAPSHOT`, else the one in this host's data directory when
+/// it exists.
+fn guard_snapshot(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("FERRYX_GUARD_SNAPSHOT")
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            ferryx_foundation::worktree_naming::data_dir_with_env(|key| {
+                env(key).map(OsString::from)
+            })
+            .map(|dir| crate::agent_extension::agent_guard_snapshot_path(&dir))
+            .filter(|path| path.exists())
+        })
+}
+
+/// Evaluates one pre-exec payload against the built-in baseline, merged with the owner's
+/// [`guard_snapshot`]. Nothing is judged while the agent integration or the guard is off. `probe`
+/// answers whether a directory is a dirty primary checkout; it runs only for a
+/// [`dirty_probe_candidate`] command, at most once per directory. Returns `None` for a plain allow
+/// under a healthy policy.
 ///
 /// Path facts are read synchronously: the reporter is its own short-lived process, never an async
 /// runtime thread.
@@ -775,14 +825,15 @@ pub fn load_and_evaluate(
 ) -> Option<GuardDecisionOutput> {
     let protocol = deny_protocol(agent, event)?;
     let (tool, command) = guard_target(agent, event, payload)?;
-    let loaded = match env("FERRYX_GUARD_SNAPSHOT").filter(|path| !path.trim().is_empty()) {
-        Some(path) => agent_guard_core::load_effective_rules(Path::new(&path), None, now_ms),
-        None => LoadedGuardRules {
-            revision: None,
-            rules: agent_guard_core::baseline_rules(),
-            policy_degraded: None,
-        },
-    };
+    if !integration_enabled(env) {
+        return None;
+    }
+    let loaded = guard_snapshot(env).map_or_else(LoadedGuardRules::baseline, |path| {
+        agent_guard_core::load_effective_rules(&path, None, now_ms)
+    });
+    if loaded.settings.mode == GuardMode::Off {
+        return None;
+    }
     let cwd = payload_cwd(payload)
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())?;
@@ -819,6 +870,7 @@ pub fn load_and_evaluate(
         summary: cap_chars(&redact_secrets(&command), MAX_DETAIL_CHARS),
         degraded_policy_reason: degraded,
         protocol,
+        mode: loaded.settings.mode,
     })
 }
 
@@ -874,7 +926,7 @@ pub fn guard_decision(
     })?;
     if let (Some(reason), Some(snapshot)) = (
         output.degraded_policy_reason.as_deref(),
-        env("FERRYX_GUARD_SNAPSHOT"),
+        guard_snapshot(env),
     ) {
         let mut line = serde_json::json!({
             "atMs": now,
@@ -886,7 +938,7 @@ pub fn guard_decision(
         })
         .to_string();
         line.push('\n');
-        append_degraded_breadcrumb(Path::new(&snapshot), &line);
+        append_degraded_breadcrumb(&snapshot, &line);
     }
     Some(output)
 }

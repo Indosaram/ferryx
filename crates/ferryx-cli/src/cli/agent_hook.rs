@@ -1011,6 +1011,107 @@ mod tests {
         assert!(parse_line(&allowed.sent[0]).get("guardEvent").is_none());
     }
 
+    /// `socket_env` on a host whose data directory is `data`.
+    fn data_env(data: &std::path::Path) -> impl Fn(&str) -> Option<String> {
+        let data = data.to_string_lossy().into_owned();
+        move |key: &str| match key {
+            "FERRYX_DATA_DIR" => Some(data.clone()),
+            other => socket_env(other),
+        }
+    }
+
+    #[test]
+    fn an_open_pane_stops_guarding_once_the_integration_is_off() {
+        let data = tempfile::tempdir().unwrap();
+        let env = data_env(data.path());
+        let stdin = fixture("claude-PreToolUse-deny");
+        assert!(!run_offline("claude", "PreToolUse", stdin, &env)
+            .stdout
+            .is_empty());
+
+        let remote = data.path().join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        std::fs::write(
+            remote.join("agent-integration.json"),
+            br#"{"enabled":false}"#,
+        )
+        .unwrap();
+        let run = run_offline("claude", "PreToolUse", stdin, &env);
+        assert!(run.stdout.is_empty() && run.stderr.is_empty());
+        assert!(parse_line(&run.sent[0]).get("guardEvent").is_none());
+
+        // An SSH pane carries this computer's opt-out in its environment.
+        let ssh = |key: &str| match key {
+            "FERRYX_AGENT_INTEGRATION" => Some("off".to_string()),
+            other => socket_env(other),
+        };
+        assert!(run_offline("claude", "PreToolUse", stdin, &ssh)
+            .stdout
+            .is_empty());
+    }
+
+    #[test]
+    fn the_guard_settings_in_the_data_directory_apply_without_a_pane_variable() {
+        use crate::ssh::helper_runtime::agent_guard_core::{
+            write_settings, GuardAction, GuardMode, GuardSettings,
+        };
+        let data = tempfile::tempdir().unwrap();
+        let env = data_env(data.path());
+        let snapshot = data.path().join("agent-guard-rules.json");
+        let set = |mode, opaque_shell| {
+            write_settings(
+                &snapshot,
+                GuardSettings {
+                    mode,
+                    opaque_shell: Some(opaque_shell),
+                },
+                NOW_MS,
+            )
+            .unwrap();
+        };
+        let deny = fixture("claude-PreToolUse-deny");
+
+        set(GuardMode::Warn, GuardAction::Ask);
+        let run = run_offline("claude", "PreToolUse", deny, &env);
+        assert!(run.stdout.is_empty(), "{}", run.stdout);
+        assert!(run.stderr.contains("warn only"), "{}", run.stderr);
+        let event = &parse_line(&run.sent[0])["guardEvent"];
+        assert_eq!(event["action"], outside_cwd_verdict());
+        assert_eq!(event["enforced"], false);
+
+        set(GuardMode::Off, GuardAction::Ask);
+        let run = run_offline("claude", "PreToolUse", deny, &env);
+        assert!(run.stdout.is_empty() && run.stderr.is_empty());
+        let report = parse_line(&run.sent[0]);
+        assert_eq!(report["state"], "working", "state reporting stays on");
+        assert!(report.get("guardEvent").is_none());
+
+        let opaque = with_command("claude-PreToolUse", "eval \"$CMD\"");
+        for (action, asked, reported) in [
+            (GuardAction::Ask, true, Some("ask")),
+            (GuardAction::Warn, false, Some("warn")),
+            (GuardAction::Allow, false, None),
+        ] {
+            set(GuardMode::Enforce, action);
+            let run = run_offline("claude", "PreToolUse", &opaque, &env);
+            assert_eq!(run.stdout.contains("\"ask\""), asked, "{action:?}");
+            let report = parse_line(&run.sent[0]);
+            assert_eq!(report["guardEvent"]["action"].as_str(), reported);
+            if action == GuardAction::Warn {
+                let decoded: crate::daemon::protocol::AgentGuardEvent =
+                    serde_json::from_value(report["guardEvent"].clone()).unwrap();
+                assert_eq!(
+                    decoded.action,
+                    crate::daemon::protocol::AgentGuardAction::Warn
+                );
+            }
+        }
+        // Softening the opaque verdict leaves the other baseline rules enforced.
+        assert!(!run_offline("claude", "PreToolUse", deny, &env)
+            .stdout
+            .is_empty());
+    }
+
     #[test]
     fn unverified_agents_get_a_warning_and_no_guessed_deny_output() {
         let cases = [

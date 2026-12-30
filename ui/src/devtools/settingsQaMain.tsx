@@ -65,6 +65,16 @@ mockIPC((cmd, args) => {
     case "list_ssh_hosts":
     case "list_worktrees":
       return [];
+    case "cmd_agents_detect":
+      return [{ name: "claude", available: true }];
+    case "cmd_agent_integration_get":
+      return { enabled: params.get("integration") !== "off" };
+    case "cmd_agent_integration_set":
+      return { enabled: (args as { enabled: boolean }).enabled };
+    case "cmd_agent_guard_get":
+      return { mode: "enforce", opaqueShell: "ask" };
+    case "cmd_agent_guard_set":
+      return (args as { settings: unknown }).settings;
     case "get_account_session":
       return null;
     default:

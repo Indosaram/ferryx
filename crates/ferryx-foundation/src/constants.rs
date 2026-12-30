@@ -14,6 +14,10 @@ pub const AMBIGUOUS_HOST: &str = "AMBIGUOUS_HOST";
 /// The CLI word that selects agent hook reporting: `ferryx agent-hook <agent> <event>`.
 pub const AGENT_HOOK_SUBCOMMAND: &str = "agent-hook";
 
+/// Set to `off` in an SSH pane opened while the agent integration is off on this computer: the hook
+/// on the target cannot read this computer's setting file.
+pub const AGENT_INTEGRATION_ENV: &str = "FERRYX_AGENT_INTEGRATION";
+
 /// The hook-style agents Ferryx's bridge reports for, each with the hook events Ferryx installs.
 ///
 /// Event names are the ones measured in `.omo-parity/facts/`: claude and codex in `local-1.md`,

@@ -21,10 +21,13 @@ import {
   type AgentSettings,
   type CustomAgentValidationError,
 } from "../../lib/agentsSettings";
+import type { AgentGuardSettings } from "../../lib/scopedContracts";
 import {
   detectAgents,
+  getAgentGuard,
   getAgentIntegration,
   removeLocalAgentIntegration,
+  setAgentGuard,
   setAgentIntegration,
   type AgentDetection,
 } from "../../lib/tauri";
@@ -57,6 +60,19 @@ const SANDBOX_MODE_LABELS: Record<(typeof CODEX_SANDBOX_MODES)[number], string> 
   "read-only": "Read only",
   "workspace-write": "Workspace write",
   "danger-full-access": "Full access (dangerous)",
+};
+
+const GUARD_MODE_LABELS: Record<AgentGuardSettings["mode"], string> = {
+  enforce: "Enforce",
+  warn: "Warn only",
+  off: "Off",
+};
+
+const OPAQUE_SHELL_LABELS: Record<AgentGuardSettings["opaqueShell"], string> = {
+  allow: "Allow",
+  warn: "Allow and report",
+  ask: "Ask",
+  deny: "Block",
 };
 
 type LaunchModeSelectProps<T extends string> = {
@@ -163,6 +179,119 @@ function ipcErrorMessage(error: unknown, fallback: string): string {
     if (typeof message === "string" && message) return message;
   }
   return fallback;
+}
+
+function GuardSelect<T extends string>({
+  label,
+  value,
+  labels,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  value: T | undefined;
+  labels: Record<T, string>;
+  disabled: boolean;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <Select value={value ?? ""} disabled={disabled} onValueChange={(next) => onChange(next as T)}>
+      <FieldSelectTrigger aria-label={label} className="no-drag">
+        <SelectValue placeholder="Unavailable" />
+      </FieldSelectTrigger>
+      <SelectContent>
+        {(Object.keys(labels) as T[]).map((option) => (
+          <SelectItem key={option} value={option}>
+            {labels[option]}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+/** The command guard's rows; `active` is whether the agent integration it runs through is on. */
+function CommandGuardRows({ active }: { active: boolean }) {
+  const [guard, setGuard] = useState<AgentGuardSettings | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+
+  const report = (err: unknown, fallback: string) =>
+    setProblem(
+      ipcErrorCode(err) === DAEMON_UPGRADE_REQUIRED
+        ? "Available after Ferryx restarts"
+        : ipcErrorMessage(err, fallback),
+    );
+
+  useEffect(() => {
+    let current = true;
+    getAgentGuard()
+      .then((settings) => {
+        if (current) setGuard(settings);
+      })
+      .catch((err: unknown) => {
+        if (current) report(err, "Failed to read the command guard settings");
+      });
+    return () => {
+      current = false;
+    };
+  }, []);
+
+  const change = async (next: AgentGuardSettings) => {
+    const previous = guard;
+    setGuard(next);
+    setBusy(true);
+    setProblem(null);
+    try {
+      setGuard(await setAgentGuard(next));
+    } catch (err) {
+      setGuard(previous);
+      report(err, "Failed to update the command guard settings");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const locked = !active || busy || !guard;
+  return (
+    <>
+      <SettingRow
+        label="Command guard"
+        description={
+          <>
+            Checks shell commands before an agent runs them, such as deleting files outside the
+            project. Enforce blocks them or asks you first in Claude Code; other agents only get a
+            warning. Changes apply to open panes too.
+            {problem ? (
+              <span role="alert" className="mt-1 block text-destructive">
+                {problem}
+              </span>
+            ) : null}
+          </>
+        }
+      >
+        <GuardSelect
+          label="Command guard"
+          value={guard?.mode}
+          labels={GUARD_MODE_LABELS}
+          disabled={locked}
+          onChange={(mode) => guard && void change({ ...guard, mode })}
+        />
+      </SettingRow>
+      <SettingRow
+        label="Commands the guard cannot read"
+        description="Some commands hide what they run, for example eval with a variable. Ask pauses the agent until you approve; commands known to be dangerous are still blocked."
+      >
+        <GuardSelect
+          label="Commands the guard cannot read"
+          value={guard?.opaqueShell}
+          labels={OPAQUE_SHELL_LABELS}
+          disabled={locked || guard?.mode === "off"}
+          onChange={(opaqueShell) => guard && void change({ ...guard, opaqueShell })}
+        />
+      </SettingRow>
+    </>
+  );
 }
 
 function RemoveAgentIntegrationDialog({
@@ -444,7 +573,8 @@ export function AgentsSection() {
           description={
             <>
               Let Ferryx track agent working and waiting states through hooks installed in each
-              agent's configuration. Turning this off stops tracking without removing anything.
+              agent's configuration. Turning this off stops tracking and the command guard without
+              removing anything.
               {integrationRestartNote ? (
                 <span data-testid="agent-integration-restart-note" className="mt-1 block text-foreground">
                   Takes effect after Ferryx restarts
@@ -484,6 +614,7 @@ export function AgentsSection() {
             </MicroButton>
           </div>
         </SettingRow>
+        <CommandGuardRows active={integrationEnabled ?? false} />
       </SettingsGroup>
 
       {removeDialogOpen ? (

@@ -93,7 +93,21 @@ pre-exec event the reporter evaluates the command **locally** with
 `agent_guard_core`: no per-call daemon RPC, no network. The decision is printed before the
 report is sent, so an unreachable daemon cannot turn a deny into an allow.
 
-Built-in baseline rules are compiled into the binary and always apply, locked:
+Nothing is judged while the agent state integration is off; the hook reads that setting on every
+call, so it also covers panes that are already open. An SSH pane opened while it is off carries
+`FERRYX_AGENT_INTEGRATION=off` to the target.
+
+Settings > Agents has two choices, stored under `settings` in the snapshot (2.2) and read on every
+call:
+
+* **Command guard** (`mode`): `enforce` (default), `warn` (the decision goes to stderr and to
+  `guardEvent` with `enforced: false`; the command runs) or `off` (state reporting continues).
+* **Commands the guard cannot read** (`opaque_shell`): the verdict for `baseline.opaque_shell`,
+  `ask` by default. It is the only baseline rule these settings can soften.
+
+Each host has its own snapshot, so an SSH target follows the choices stored on that target.
+
+Built-in baseline rules are compiled into the binary and apply, locked:
 
 | Rule id | Refuses |
 |---|---|
@@ -110,8 +124,8 @@ and linked worktrees and clean checkouts are never treated as a dirty primary ch
 
 ### 2.2 Custom rule snapshot
 
-Owner rules are read from the JSON file named by `FERRYX_GUARD_SNAPSHOT` (the canonical
-location is `<data>/agent-guard-rules.json`, written owner-only `0600` with an atomic rename,
+Owner rules are read from the JSON file named by `FERRYX_GUARD_SNAPSHOT`, else from the canonical
+location when it exists (`<data>/agent-guard-rules.json`, written owner-only `0600` with an atomic rename,
 at most 1 MiB). Schema (`GuardRuleSnapshot`, field names as written):
 
 ```json
@@ -120,7 +134,8 @@ at most 1 MiB). Schema (`GuardRuleSnapshot`, field names as written):
   "revision": 7,
   "expires_at_ms": null,
   "allow_baseline_override": false,
-  "sha256": "<hex SHA-256 of [version, revision, expires_at_ms, allow_baseline_override, rules]>",
+  "settings": { "mode": "enforce", "opaque_shell": "ask" },
+  "sha256": "<hex SHA-256 of [[version, revision, expires_at_ms, allow_baseline_override, rules], settings]>",
   "rules": [
     {
       "id": "team.no-force-push",
@@ -139,6 +154,8 @@ at most 1 MiB). Schema (`GuardRuleSnapshot`, field names as written):
 }
 ```
 
+* `settings` is optional. When it is absent or all default (`enforce`, no `opaque_shell`), the hash
+  covers only `[version, revision, expires_at_ms, allow_baseline_override, rules]`.
 * `severity`: `allow | log | message | warn | interrupt | block`. `action`:
   `allow | log | warn | ask | deny`.
 * A rule whose `id` matches an existing rule replaces it only when it is at least as strict;

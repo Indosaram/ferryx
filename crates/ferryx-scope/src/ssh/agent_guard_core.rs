@@ -1509,6 +1509,34 @@ fn evaluate_inner(
     result
 }
 
+/// What the guard does with a command it would hold or refuse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardMode {
+    /// Judge nothing.
+    Off,
+    /// Report the decision, but let the command run.
+    Warn,
+    #[default]
+    Enforce,
+}
+
+/// The owner's guard settings, stored in the snapshot beside the rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardSettings {
+    #[serde(default)]
+    pub mode: GuardMode,
+    /// The verdict for `baseline.opaque_shell`. Absent keeps what the rules say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opaque_shell: Option<GuardAction>,
+}
+
+impl GuardSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardRuleSnapshot {
     pub version: u32,
@@ -1517,6 +1545,8 @@ pub struct GuardRuleSnapshot {
     pub expires_at_ms: Option<u64>,
     #[serde(default)]
     pub allow_baseline_override: bool,
+    #[serde(default, skip_serializing_if = "GuardSettings::is_default")]
+    pub settings: GuardSettings,
     pub sha256: String,
     pub rules: Vec<GuardRule>,
 }
@@ -1525,10 +1555,27 @@ pub struct GuardRuleSnapshot {
 pub struct LoadedGuardRules {
     pub revision: Option<u64>,
     pub rules: Vec<GuardRule>,
+    pub settings: GuardSettings,
     pub policy_degraded: Option<String>,
 }
 
 impl LoadedGuardRules {
+    /// The baseline alone, under the default settings.
+    pub fn baseline() -> Self {
+        Self {
+            revision: None,
+            rules: baseline_rules(),
+            settings: GuardSettings::default(),
+            policy_degraded: None,
+        }
+    }
+
+    /// The verdict in effect for a command the guard cannot read.
+    pub fn opaque_shell_action(&self) -> GuardAction {
+        GuardDecision::policy_baseline("baseline.opaque_shell", GuardAction::Ask, &self.rules)
+            .action
+    }
+
     pub fn evaluate(
         &self,
         command: &str,
@@ -1553,6 +1600,7 @@ impl GuardRuleSnapshot {
             revision,
             expires_at_ms: expires_at_ms.into(),
             allow_baseline_override: false,
+            settings: GuardSettings::default(),
             sha256: String::new(),
             rules,
         };
@@ -1560,14 +1608,26 @@ impl GuardRuleSnapshot {
         Ok(snapshot)
     }
 
+    pub fn with_settings(mut self, settings: GuardSettings) -> Result<Self, String> {
+        self.settings = settings;
+        self.sha256 = self.hash()?;
+        Ok(self)
+    }
+
+    /// Default settings are left out, so a snapshot written before settings existed keeps its hash.
     fn hash(&self) -> Result<String, String> {
-        let bytes = serde_json::to_vec(&(
+        let rules = (
             self.version,
             self.revision,
             self.expires_at_ms,
             self.allow_baseline_override,
             &self.rules,
-        ))
+        );
+        let bytes = if self.settings.is_default() {
+            serde_json::to_vec(&rules)
+        } else {
+            serde_json::to_vec(&(rules, &self.settings))
+        }
         .map_err(|e| e.to_string())?;
         let mut hex = String::with_capacity(64);
         for byte in Sha256::digest(&bytes) {
@@ -1646,16 +1706,30 @@ fn validated_snapshot(path: &Path, now_ms: u64) -> Result<GuardRuleSnapshot, &'s
     Ok(snapshot)
 }
 
+/// Changes only the settings of the snapshot at `path`, one revision on; the owner's rules stay.
+/// A missing snapshot is created. One that cannot be read is refused with its code rather than
+/// replaced, since it may hold the owner's rules. Blocking, and not safe against another writer.
+pub fn write_settings(
+    path: &Path,
+    settings: GuardSettings,
+    now_ms: u64,
+) -> Result<LoadedGuardRules, String> {
+    let mut snapshot = match validated_snapshot(path, now_ms) {
+        Ok(snapshot) => snapshot,
+        Err("SNAPSHOT_MISSING") => GuardRuleSnapshot::new(0, None, Vec::new())?,
+        Err(code) => return Err(code.into()),
+    };
+    snapshot.revision += 1;
+    snapshot.with_settings(settings)?.write_atomic(path)?;
+    Ok(read_snapshot(path, now_ms))
+}
+
 pub fn load_effective_rules(
     global_snapshot_path: &Path,
     repo_rules_path: Option<&Path>,
     now_ms: u64,
 ) -> LoadedGuardRules {
-    let mut loaded = LoadedGuardRules {
-        revision: None,
-        rules: baseline_rules(),
-        policy_degraded: None,
-    };
+    let mut loaded = LoadedGuardRules::baseline();
     let global = match validated_snapshot(global_snapshot_path, now_ms) {
         Ok(snapshot) => snapshot,
         Err(code) => {
@@ -1665,6 +1739,7 @@ pub fn load_effective_rules(
     };
     let allow_override = global.allow_baseline_override;
     loaded.revision = Some(global.revision);
+    loaded.settings = global.settings;
     let mut snapshots = vec![global];
     if let Some(path) = repo_rules_path {
         match validated_snapshot(path, now_ms) {
@@ -1691,6 +1766,21 @@ pub fn load_effective_rules(
                 }
             } else if !rule.id.starts_with("baseline.") {
                 loaded.rules.push(rule);
+            }
+        }
+    }
+    if let Some(action) = loaded.settings.opaque_shell {
+        for rule in &mut loaded.rules {
+            if rule.id == "baseline.opaque_shell" {
+                rule.locked = false;
+                rule.action = action;
+                rule.severity = match action {
+                    GuardAction::Allow => Severity::Allow,
+                    GuardAction::Log => Severity::Log,
+                    GuardAction::Warn => Severity::Warn,
+                    GuardAction::Ask => Severity::Interrupt,
+                    GuardAction::Deny => Severity::Block,
+                };
             }
         }
     }
@@ -2320,6 +2410,69 @@ mod tests {
                 .evaluate("rm /", "shell", &context, |_| Some(false))
                 .action,
             GuardAction::Allow
+        );
+    }
+
+    #[test]
+    fn settings_soften_only_the_opaque_shell_rule_and_keep_the_owners_rules() {
+        let dir = TestDir::new();
+        let path = dir.0.join("rules.json");
+        let mut custom = baseline_rules().remove(0);
+        custom.id = "custom.echo".into();
+        custom.match_pattern = "echo *".into();
+        custom.tools = vec!["Bash".into()];
+        custom.locked = false;
+        GuardRuleSnapshot::new(4, None, vec![custom.clone()])
+            .unwrap()
+            .write_atomic(&path)
+            .unwrap();
+        let resolve = |p: &Path| Some(lexical(p));
+        let context = CheckoutContext {
+            cwd: Path::new("/repo"),
+            primary_checkout: None,
+            resolve_path: &resolve,
+        };
+        for action in [
+            GuardAction::Allow,
+            GuardAction::Warn,
+            GuardAction::Ask,
+            GuardAction::Deny,
+        ] {
+            let settings = GuardSettings {
+                mode: GuardMode::Warn,
+                opaque_shell: Some(action),
+            };
+            let loaded = write_settings(&path, settings, 0).unwrap();
+            assert_eq!(loaded.settings, settings);
+            assert_eq!(loaded.policy_degraded, None);
+            assert_eq!(loaded.opaque_shell_action(), action);
+            assert!(
+                loaded.rules.contains(&custom),
+                "the owner's rule is kept whole"
+            );
+            let judge = |command| {
+                loaded
+                    .evaluate(command, "shell", &context, |_| Some(false))
+                    .action
+            };
+            assert_eq!(judge("bash -s"), action);
+            assert_eq!(judge("bash -s; rm -rf /"), GuardAction::Deny);
+        }
+        assert_eq!(read_snapshot(&path, 0).revision, Some(8));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let tampered = text.replace("\"mode\":\"warn\"", "\"mode\":\"off\"");
+        assert_ne!(tampered, text, "fixture shape: {text}");
+        std::fs::write(&path, tampered).unwrap();
+        assert_eq!(
+            read_snapshot(&path, 0).settings,
+            GuardSettings::default(),
+            "a damaged snapshot cannot turn the guard off"
+        );
+        assert_eq!(
+            write_settings(&path, GuardSettings::default(), 0).unwrap_err(),
+            "SNAPSHOT_HASH_MISMATCH",
+            "an unreadable snapshot is never replaced"
         );
     }
 

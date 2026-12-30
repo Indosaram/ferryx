@@ -3245,6 +3245,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         ipc::daemon_update::cmd_daemon_restart_previous_terminals,
         ipc::daemon_update::cmd_daemon_supervision_status,
         ipc::agent_integration::cmd_agent_integration_set,
+        ipc::agent_integration::cmd_agent_guard_get,
+        ipc::agent_integration::cmd_agent_guard_set,
         ipc::agent_integration::cmd_agent_integration_remove_local,
         ipc::supervisor::cmd_supervisor_snapshot,
         ipc::supervisor::cmd_supervisor_set_paused,

@@ -1191,6 +1191,13 @@ pub enum DaemonRequest {
     SetAgentIntegration {
         enabled: bool,
     },
+    /// Reads the command guard settings.
+    GetAgentGuard,
+    /// Changes the command guard settings; panes that are already open follow them too.
+    #[serde(rename_all = "camelCase")]
+    SetAgentGuard {
+        settings: AgentGuardSettings,
+    },
     /// What the supervisor drives and watches, and the input it recently typed.
     #[serde(rename_all = "camelCase")]
     SupervisorSnapshot {
@@ -2675,6 +2682,10 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     AgentIntegrationOk {
         enabled: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    AgentGuardOk {
+        settings: AgentGuardSettings,
     },
     /// The result of a direct supervisor control (`SupervisorGlobalPause`, `SupervisorSettings`,
     /// `SupervisorActionUndo`).

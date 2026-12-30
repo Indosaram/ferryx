@@ -1554,6 +1554,8 @@ pub struct AgentStateReportLine {
 #[serde(rename_all = "camelCase")]
 pub enum AgentGuardAction {
     Allow,
+    /// Runs, and is reported.
+    Warn,
     Ask,
     Deny,
 }
@@ -1595,6 +1597,25 @@ pub struct AgentGuardRulesResp {
     pub request_id: String,
     pub revision: u64,
     pub rules: Vec<AgentGuardRule>,
+}
+
+/// What the guard does with a command it would hold or refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentGuardMode {
+    Off,
+    /// Decisions are reported, never enforced.
+    Warn,
+    Enforce,
+}
+
+/// The guard settings every pane on this host runs under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGuardSettings {
+    pub mode: AgentGuardMode,
+    /// The verdict for a shell command the guard cannot read.
+    pub opaque_shell: AgentGuardAction,
 }
 
 /// One guard decision on one agent action.

@@ -1,6 +1,7 @@
 //! Pure agent-state extension and plugin tables, filenames, and identity rewriting shared by
 //! the local daemon installer and the SSH remote integration.
 
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const EXTENSION_SOURCE: &str =
@@ -20,6 +21,31 @@ pub const PLUGIN_AGENTS: [(&str, &str, &str); 1] = [("opencode", "opencode", "pl
 
 /// The opt-out setting file, kept beside `remote-config.json` in the per-user remote data dir.
 pub const AGENT_INTEGRATION_FILE_NAME: &str = "agent-integration.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PersistedAgentIntegration {
+    pub enabled: bool,
+}
+
+/// Whether the setting file at `path` leaves the integration on. An absent, unreadable or malformed
+/// file means enabled: only an explicit, readable opt-out turns it off.
+pub fn read_integration_enabled(path: &Path) -> bool {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "Unreadable agent integration setting; keeping it enabled");
+            return true;
+        }
+    };
+    match serde_json::from_slice::<PersistedAgentIntegration>(&bytes) {
+        Ok(setting) => setting.enabled,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "Malformed agent integration setting; keeping it enabled");
+            true
+        }
+    }
+}
 
 /// The host-wide agent guard snapshot a pane's PreToolUse hook reads through
 /// `FERRYX_GUARD_SNAPSHOT`, kept in the Ferryx data directory.
