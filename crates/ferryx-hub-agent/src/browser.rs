@@ -392,15 +392,28 @@ pub async fn execute_at(port: u16, args: &Value) -> Result<Value> {
 }
 
 #[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
+fn cdp_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| HubError::message(error.clone()))
+}
+
+#[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
 async fn execute_cdp(port: u16, args: &Value) -> Result<Value> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
         .ok_or_else(|| HubError::message("missing 'action'"))?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|error| HubError::message(error.to_string()))?;
+    let client = cdp_http_client()?;
     let list_url = format!("http://127.0.0.1:{port}/json/list");
     let resp =
         client.get(&list_url).send().await.map_err(|error| {
