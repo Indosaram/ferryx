@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { Folder, FolderPlus, Globe, Pencil, Trash2, X } from "lucide-react";
 
 import {
@@ -46,6 +47,46 @@ interface BrowserLibraryPanelProps {
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const HISTORY_PAGE = 100;
+const HISTORY_SEARCH_DEBOUNCE_MS = 150;
+const LIBRARY_ROW_HEIGHT = 32;
+const LIBRARY_WINDOW_THRESHOLD = 40;
+const LIBRARY_WINDOW_OVERSCAN = 8;
+const LIBRARY_DEFAULT_VIEWPORT_HEIGHT = 480;
+const VIRTUALIZE_THRESHOLD = 60;
+const LAZY_FOLDER_PICKER_THRESHOLD = 40;
+const BOOKMARK_ROW_HEIGHT = 32;
+const DOWNLOAD_ROW_HEIGHT = 56;
+const VIRTUAL_FALLBACK_LIMIT = 40;
+
+const HISTORY_DATE_FORMAT = (() => {
+  try {
+    return new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+  } catch {
+    return null;
+  }
+})();
+
+function formatHistoryTimestamp(ms: number): string {
+  if (HISTORY_DATE_FORMAT) {
+    try {
+      return HISTORY_DATE_FORMAT.format(ms);
+    } catch {
+      // Fall through to Date.toLocaleString for out-of-range timestamps.
+    }
+  }
+  return new Date(ms).toLocaleString();
+}
+
+function computeWindowRange(total: number, scrollTop: number, viewportHeight: number): { start: number; end: number } {
+  if (total <= LIBRARY_WINDOW_THRESHOLD) {
+    return { start: 0, end: total };
+  }
+  const effectiveHeight = viewportHeight > 0 ? viewportHeight : LIBRARY_DEFAULT_VIEWPORT_HEIGHT;
+  const start = Math.max(0, Math.floor(scrollTop / LIBRARY_ROW_HEIGHT) - LIBRARY_WINDOW_OVERSCAN);
+  const visibleCount = Math.ceil(effectiveHeight / LIBRARY_ROW_HEIGHT) + LIBRARY_WINDOW_OVERSCAN * 2;
+  const end = Math.min(total, start + visibleCount);
+  return { start, end };
+}
 
 /** Bookmarks manager, full history and downloads, shown in place of the page inside a browser pane. */
 export function BrowserLibraryPanel({ view, onViewChange, onOpen, onClose, now = Date.now }: BrowserLibraryPanelProps) {
@@ -87,8 +128,32 @@ function DownloadsPage() {
   const { missingFileIds, actionErrors, handleCancel, handlePause, handleOpen, handleReveal } =
     useBrowserDownloadActions();
   const sorted = useMemo(() => [...downloads].sort((a, b) => b.createdAtMs - a.createdAtMs), [downloads]);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualize = sorted.length > VIRTUALIZE_THRESHOLD;
+  const virtualizer = useVirtualizer({
+    count: sorted.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => DOWNLOAD_ROW_HEIGHT,
+    overscan: 8,
+    enabled: virtualize,
+  });
+  const virtualItems = virtualize ? virtualizer.getVirtualItems() : [];
+  const useFallbackWindow = virtualize && virtualItems.length === 0;
+
+  const renderRow = (record: (typeof sorted)[number]) => (
+    <BrowserDownloadRow
+      record={record}
+      missing={missingFileIds.has(record.id)}
+      actionError={actionErrors[record.id]}
+      onCancel={(id) => void handleCancel(id)}
+      onPause={(id, pause) => void handlePause(id, pause)}
+      onOpen={(item) => void handleOpen(item)}
+      onReveal={(item) => void handleReveal(item)}
+    />
+  );
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-3" data-testid="browser-library-downloads">
+    <div ref={scrollRef} className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-3" data-testid="browser-library-downloads">
       {loadErrorCode ? (
         <div className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
           Could not read the download list. {browserErrorText(loadErrorCode)}
@@ -97,30 +162,63 @@ function DownloadsPage() {
       {sorted.length === 0 && !loading && !loadErrorCode ? (
         <div className="py-6 text-center text-muted-foreground">No downloads yet.</div>
       ) : null}
-      <div role="list" aria-label="Downloads" className="flex flex-col gap-1.5">
-        {sorted.map((record) => (
-          <div role="listitem" key={record.id}>
-            <BrowserDownloadRow
-              record={record}
-              missing={missingFileIds.has(record.id)}
-              actionError={actionErrors[record.id]}
-              onCancel={(id) => void handleCancel(id)}
-              onPause={(id, pause) => void handlePause(id, pause)}
-              onOpen={(item) => void handleOpen(item)}
-              onReveal={(item) => void handleReveal(item)}
-            />
-          </div>
-        ))}
-      </div>
+      {virtualize && !useFallbackWindow ? (
+        <div
+          role="list"
+          aria-label="Downloads"
+          className="relative w-full"
+          style={{ height: `${virtualizer.getTotalSize()}px` }}
+        >
+          {virtualItems.map((virtualItem) => {
+            const record = sorted[virtualItem.index];
+            return (
+              <div
+                role="listitem"
+                key={record.id}
+                data-index={virtualItem.index}
+                ref={virtualizer.measureElement}
+                className="absolute left-0 top-0 w-full pb-1.5"
+                style={{ transform: `translateY(${virtualItem.start}px)` }}
+              >
+                {renderRow(record)}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div role="list" aria-label="Downloads" className="flex flex-col gap-1.5">
+          {(useFallbackWindow ? sorted.slice(0, VIRTUAL_FALLBACK_LIMIT) : sorted).map((record) => (
+            <div role="listitem" key={record.id}>
+              {renderRow(record)}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
-function folderOptions(tree: BookmarkTree): Array<{ id: string; label: string }> {
+/** O(F) Map-indexed DFS flatten of bookmark folders for picker dropdowns. */
+export function folderOptions(tree: BookmarkTree): Array<{ id: string; label: string }> {
+  const byParent = new Map<string, typeof tree.folders>();
+  for (const folder of tree.folders) {
+    let bucket = byParent.get(folder.parentId);
+    if (!bucket) {
+      bucket = [];
+      byParent.set(folder.parentId, bucket);
+    }
+    bucket.push(folder);
+  }
+  for (const bucket of byParent.values()) {
+    if (bucket.length > 1) bucket.sort((a, b) => a.position - b.position);
+  }
   const out: Array<{ id: string; label: string }> = [];
   const walk = (parentId: string, depth: number) => {
-    for (const folder of tree.folders.filter((f) => f.parentId === parentId).sort((a, b) => a.position - b.position)) {
-      out.push({ id: folder.id, label: `${"  ".repeat(depth)}${folder.name}` });
+    const children = byParent.get(parentId);
+    if (!children) return;
+    const indent = "  ".repeat(depth);
+    for (const folder of children) {
+      out.push({ id: folder.id, label: `${indent}${folder.name}` });
       walk(folder.id, depth + 1);
     }
   };
@@ -131,45 +229,165 @@ function folderOptions(tree: BookmarkTree): Array<{ id: string; label: string }>
   return out;
 }
 
-function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
-  const { tree, error: loadError } = useBookmarks();
-  const [folderId, setFolderId] = useState(BOOKMARK_BAR_ROOT);
-  const [query, setQuery] = useState("");
-  const [editing, setEditing] = useState<{ id: string; title: string; url: string | null } | null>(null);
+const NewFolderControls = memo(function NewFolderControls({
+  onSubmit,
+}: {
+  onSubmit: (name: string) => void;
+}) {
   const [newFolderName, setNewFolderName] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const folders = useMemo(() => folderOptions(tree), [tree]);
-
-  const run = (action: () => Promise<unknown>, label: string) => {
-    void action().then(() => setError(null)).catch((err: unknown) => setError(`${label} failed: ${errorCode(err)}`));
-  };
 
   // Inline editor instead of window.prompt, which WKWebView (wry) answers with null.
   const submitNewFolder = () => {
     const name = newFolderName?.trim();
     if (!name) return;
     setNewFolderName(null);
-    run(() => createBookmarkFolder(name, folderId), "New folder");
+    onSubmit(name);
   };
 
-  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const rows = terms.length > 0
-    ? tree.bookmarks
-      .filter((b) => terms.every((term) => `${b.title} ${b.url}`.toLowerCase().includes(term)))
-      .map((item) => ({ kind: "bookmark" as const, item }))
-    : bookmarkChildren(tree, folderId);
-
-  const breadcrumb: Array<{ id: string; name: string }> = [];
-  let cursor: string | undefined = folderId;
-  while (cursor) {
-    const folder = tree.folders.find((f) => f.id === cursor);
-    if (!folder) {
-      breadcrumb.unshift({ id: cursor, name: cursor === BOOKMARK_OTHER_ROOT ? "Other bookmarks" : "Bookmarks bar" });
-      break;
-    }
-    breadcrumb.unshift({ id: folder.id, name: folder.name });
-    cursor = folder.parentId;
+  if (newFolderName === null) {
+    return (
+      <button
+        type="button"
+        onClick={() => setNewFolderName("")}
+        className="flex items-center gap-1 rounded border border-border px-2 py-1 hover:bg-accent"
+      >
+        <FolderPlus className="size-3.5" /> New folder
+      </button>
+    );
   }
+
+  return (
+    <>
+      <input
+        aria-label="New folder name"
+        placeholder="Folder name"
+        autoFocus
+        value={newFolderName}
+        onChange={(event) => setNewFolderName(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            submitNewFolder();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            setNewFolderName(null);
+          }
+        }}
+        className="h-7 min-w-32 rounded border border-border bg-background px-2 outline-none focus:border-ring"
+      />
+      <button type="button" onClick={submitNewFolder} className="rounded border border-border px-2 py-1 hover:bg-accent">Create</button>
+      <button type="button" onClick={() => setNewFolderName(null)} className="rounded border border-border px-2 py-1 hover:bg-accent">Cancel</button>
+    </>
+  );
+});
+
+function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
+  const { tree, error: loadError } = useBookmarks();
+  const [folderId, setFolderId] = useState(BOOKMARK_BAR_ROOT);
+  const [query, setQuery] = useState("");
+  const [editing, setEditing] = useState<{ id: string; title: string; url: string | null } | null>(null);
+  const [activeMoveRowId, setActiveMoveRowId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+  const folders = useMemo(() => folderOptions(tree), [tree]);
+  const folderById = useMemo(() => {
+    const map = new Map<string, (typeof tree.folders)[number]>();
+    for (const folder of tree.folders) map.set(folder.id, folder);
+    return map;
+  }, [tree.folders]);
+
+  const run = useCallback((action: () => Promise<unknown>, label: string) => {
+    void action().then(() => setError(null)).catch((err: unknown) => setError(`${label} failed: ${errorCode(err)}`));
+  }, []);
+
+  const handleCreateFolder = useCallback((name: string) => {
+    run(() => createBookmarkFolder(name, folderId), "New folder");
+  }, [folderId, run]);
+
+  const terms = useMemo(() => query.trim().toLowerCase().split(/\s+/).filter(Boolean), [query]);
+  const rows = useMemo(
+    () => (terms.length > 0
+      ? tree.bookmarks
+        .filter((b) => terms.every((term) => `${b.title} ${b.url}`.toLowerCase().includes(term)))
+        .map((item) => ({ kind: "bookmark" as const, item }))
+      : bookmarkChildren(tree, folderId)),
+    [folderId, terms, tree],
+  );
+
+  const breadcrumb = useMemo(() => {
+    const out: Array<{ id: string; name: string }> = [];
+    let cursor: string | undefined = folderId;
+    while (cursor) {
+      const folder = folderById.get(cursor);
+      if (!folder) {
+        out.unshift({ id: cursor, name: cursor === BOOKMARK_OTHER_ROOT ? "Other bookmarks" : "Bookmarks bar" });
+        break;
+      }
+      out.unshift({ id: folder.id, name: folder.name });
+      cursor = folder.parentId;
+    }
+    return out;
+  }, [folderById, folderId]);
+
+  const virtualize = rows.length > VIRTUALIZE_THRESHOLD;
+  const lazyFolderPicker = folders.length > LAZY_FOLDER_PICKER_THRESHOLD || rows.length > VIRTUALIZE_THRESHOLD;
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => listRef.current,
+    estimateSize: () => BOOKMARK_ROW_HEIGHT,
+    overscan: 8,
+    enabled: virtualize,
+  });
+  const virtualItems = virtualize ? virtualizer.getVirtualItems() : [];
+  const useFallbackWindow = virtualize && virtualItems.length === 0;
+
+  const renderRow = (row: (typeof rows)[number], style?: React.CSSProperties) => {
+    const isFolder = row.kind === "folder";
+    const id = row.item.id;
+    const title = isFolder ? row.item.name : row.item.title;
+    const url = row.kind === "bookmark" ? row.item.url : null;
+    if (editing?.id === id) {
+      return (
+        <li key={id} style={style} className="flex items-center gap-1 rounded px-2 py-1">
+          <input aria-label="Bookmark name" value={editing.title} onChange={(event) => setEditing({ ...editing, title: event.target.value })} className="h-7 flex-1 rounded border border-border bg-background px-2" />
+          {editing.url !== null ? (
+            <input aria-label="Bookmark URL" value={editing.url} onChange={(event) => setEditing({ ...editing, url: event.target.value })} className="h-7 flex-1 rounded border border-border bg-background px-2 font-mono" />
+          ) : null}
+          <button type="button" onClick={() => { const edit = editing; setEditing(null); run(() => updateBookmark(edit.id, { title: edit.title, url: edit.url ?? undefined }), "Save"); }} className="rounded border border-border px-2 py-1 hover:bg-accent">Save</button>
+          <button type="button" onClick={() => setEditing(null)} className="rounded px-2 py-1 hover:bg-accent">Cancel</button>
+        </li>
+      );
+    }
+    const populateOptions = !lazyFolderPicker || activeMoveRowId === id;
+    return (
+      <li key={id} style={style} className="group flex items-center gap-2 rounded px-2 py-1 hover:bg-accent/60">
+        {isFolder ? <Folder className="size-3.5 shrink-0 text-muted-foreground" /> : <Globe className="size-3.5 shrink-0 text-muted-foreground" />}
+        <button type="button" onClick={() => (isFolder ? setFolderId(id) : url && onOpen(url))} className="min-w-0 flex-1 truncate text-left">
+          {title}
+          {url ? <span className="ml-2 font-mono text-[10px] text-muted-foreground">{url}</span> : null}
+        </button>
+        <select
+          aria-label={`Move ${title}`}
+          value=""
+          onFocus={lazyFolderPicker ? () => setActiveMoveRowId(id) : undefined}
+          onPointerDown={lazyFolderPicker ? () => setActiveMoveRowId(id) : undefined}
+          onKeyDown={lazyFolderPicker ? () => setActiveMoveRowId(id) : undefined}
+          onChange={(event) => {
+            const target = event.target.value;
+            if (target) run(() => moveBookmark(id, target), "Move");
+          }}
+          className="h-6 w-24 rounded border border-border bg-background text-[10px]"
+        >
+          <option value="">Move to…</option>
+          {populateOptions
+            ? folders.filter((folder) => folder.id !== id).map((folder) => <option key={folder.id} value={folder.id}>{folder.label}</option>)
+            : null}
+        </select>
+        <button type="button" aria-label={`Edit ${title}`} onClick={() => setEditing({ id, title, url })} className="rounded p-1 hover:bg-accent"><Pencil className="size-3" /></button>
+        <button type="button" aria-label={`Delete ${title}`} onClick={() => run(() => deleteBookmark(id), "Delete")} className="rounded p-1 hover:bg-accent"><Trash2 className="size-3" /></button>
+      </li>
+    );
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -184,37 +402,7 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
         <select aria-label="Folder" value={folderId} onChange={(event) => setFolderId(event.target.value)} className="h-7 rounded border border-border bg-background px-1">
           {folders.map((folder) => <option key={folder.id} value={folder.id}>{folder.label}</option>)}
         </select>
-        {newFolderName === null ? (
-          <button
-            type="button"
-            onClick={() => setNewFolderName("")}
-            className="flex items-center gap-1 rounded border border-border px-2 py-1 hover:bg-accent"
-          >
-            <FolderPlus className="size-3.5" /> New folder
-          </button>
-        ) : (
-          <>
-            <input
-              aria-label="New folder name"
-              placeholder="Folder name"
-              autoFocus
-              value={newFolderName}
-              onChange={(event) => setNewFolderName(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  submitNewFolder();
-                } else if (event.key === "Escape") {
-                  event.preventDefault();
-                  setNewFolderName(null);
-                }
-              }}
-              className="h-7 min-w-32 rounded border border-border bg-background px-2 outline-none focus:border-ring"
-            />
-            <button type="button" onClick={submitNewFolder} className="rounded border border-border px-2 py-1 hover:bg-accent">Create</button>
-            <button type="button" onClick={() => setNewFolderName(null)} className="rounded border border-border px-2 py-1 hover:bg-accent">Cancel</button>
-          </>
-        )}
+        <NewFolderControls onSubmit={handleCreateFolder} />
       </div>
       {!terms.length ? (
         <nav aria-label="Folder path" className="flex gap-1 px-3 py-1 text-[11px] text-muted-foreground">
@@ -226,49 +414,26 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
         </nav>
       ) : null}
       {error || loadError ? <div role="alert" className="px-3 py-1 text-[11px] text-destructive">{error ?? `Bookmarks: ${loadError}`}</div> : null}
-      <ul aria-label="Bookmarks" className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
+      <ul ref={listRef} aria-label="Bookmarks" className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
         {rows.length === 0 ? <li className="px-2 py-4 text-center text-muted-foreground">No bookmarks here.</li> : null}
-        {rows.map((row) => {
-          const isFolder = row.kind === "folder";
-          const id = row.item.id;
-          const title = isFolder ? row.item.name : row.item.title;
-          const url = row.kind === "bookmark" ? row.item.url : null;
-          if (editing?.id === id) {
-            return (
-              <li key={id} className="flex items-center gap-1 rounded px-2 py-1">
-                <input aria-label="Bookmark name" value={editing.title} onChange={(event) => setEditing({ ...editing, title: event.target.value })} className="h-7 flex-1 rounded border border-border bg-background px-2" />
-                {editing.url !== null ? (
-                  <input aria-label="Bookmark URL" value={editing.url} onChange={(event) => setEditing({ ...editing, url: event.target.value })} className="h-7 flex-1 rounded border border-border bg-background px-2 font-mono" />
-                ) : null}
-                <button type="button" onClick={() => { const edit = editing; setEditing(null); run(() => updateBookmark(edit.id, { title: edit.title, url: edit.url ?? undefined }), "Save"); }} className="rounded border border-border px-2 py-1 hover:bg-accent">Save</button>
-                <button type="button" onClick={() => setEditing(null)} className="rounded px-2 py-1 hover:bg-accent">Cancel</button>
-              </li>
-            );
-          }
-          return (
-            <li key={id} className="group flex items-center gap-2 rounded px-2 py-1 hover:bg-accent/60">
-              {isFolder ? <Folder className="size-3.5 shrink-0 text-muted-foreground" /> : <Globe className="size-3.5 shrink-0 text-muted-foreground" />}
-              <button type="button" onClick={() => (isFolder ? setFolderId(id) : url && onOpen(url))} className="min-w-0 flex-1 truncate text-left">
-                {title}
-                {url ? <span className="ml-2 font-mono text-[10px] text-muted-foreground">{url}</span> : null}
-              </button>
-              <select
-                aria-label={`Move ${title}`}
-                value=""
-                onChange={(event) => {
-                  const target = event.target.value;
-                  if (target) run(() => moveBookmark(id, target), "Move");
-                }}
-                className="h-6 w-24 rounded border border-border bg-background text-[10px]"
-              >
-                <option value="">Move to…</option>
-                {folders.filter((folder) => folder.id !== id).map((folder) => <option key={folder.id} value={folder.id}>{folder.label}</option>)}
-              </select>
-              <button type="button" aria-label={`Edit ${title}`} onClick={() => setEditing({ id, title, url })} className="rounded p-1 hover:bg-accent"><Pencil className="size-3" /></button>
-              <button type="button" aria-label={`Delete ${title}`} onClick={() => run(() => deleteBookmark(id), "Delete")} className="rounded p-1 hover:bg-accent"><Trash2 className="size-3" /></button>
-            </li>
-          );
-        })}
+        {virtualize && !useFallbackWindow ? (
+          <li role="presentation" className="relative w-full list-none" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+            <ul className="m-0 list-none p-0">
+              {virtualItems.map((virtualItem) => {
+                const row = rows[virtualItem.index];
+                return renderRow(row, {
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  transform: `translateY(${virtualItem.start}px)`,
+                });
+              })}
+            </ul>
+          </li>
+        ) : (
+          (useFallbackWindow ? rows.slice(0, VIRTUAL_FALLBACK_LIMIT) : rows).map((row) => renderRow(row))
+        )}
       </ul>
     </div>
   );
@@ -283,21 +448,33 @@ const CLEAR_RANGES: Array<{ id: string; label: string; span: number | null }> = 
 
 function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () => number }) {
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [entries, setEntries] = useState<HostHistoryEntry[]>([]);
   // Until the first answer for the current query arrives the list is unknown, not empty.
   const [loaded, setLoaded] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [range, setRange] = useState("hour");
   const [error, setError] = useState<string | null>(null);
+  const listRef = useRef<HTMLUListElement | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(LIBRARY_DEFAULT_VIEWPORT_HEIGHT);
   // Loads overlap (mount, a history change, search, paging) and their answers can arrive out of
   // order; only the latest request may set the list, so an older (empty) snapshot never
   // overwrites a newer one.
   const requestSeqRef = useRef(0);
 
+  useEffect(() => {
+    if (query === debouncedQuery) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(query);
+    }, HISTORY_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [debouncedQuery, query]);
+
   const load = useCallback((before?: number) => {
     const seq = ++requestSeqRef.current;
     void Promise.resolve()
-      .then(() => listHostHistory(query, before, HISTORY_PAGE))
+      .then(() => listHostHistory(debouncedQuery, before, HISTORY_PAGE))
       .then((page) => {
         if (seq !== requestSeqRef.current) return;
         const rows = page ?? [];
@@ -311,9 +488,14 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
         setLoaded(true);
         setError(`History failed: ${errorCode(err)}`);
       });
-  }, [query]);
+  }, [debouncedQuery]);
+
+  const loadRef = useRef(load);
+  loadRef.current = load;
 
   useEffect(() => {
+    setScrollTop(0);
+    if (listRef.current) listRef.current.scrollTop = 0;
     load();
   }, [load]);
 
@@ -321,7 +503,7 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void Promise.resolve()
-      .then(() => onBrowserLibraryChanged((kind) => { if (kind === "history") load(); }))
+      .then(() => onBrowserLibraryChanged((kind) => { if (kind === "history") loadRef.current(); }))
       .then((cleanup) => {
         if (disposed) {
           cleanup?.();
@@ -330,14 +512,14 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
         unlisten = cleanup;
         // A visit recorded between the first query and this subscription sent its change
         // event to nobody; query again now that changes are heard.
-        load();
+        loadRef.current();
       })
       .catch(() => undefined);
     return () => {
       disposed = true;
       unlisten?.();
     };
-  }, [load]);
+  }, []);
 
   const clearRange = () => {
     const preset = CLEAR_RANGES.find((candidate) => candidate.id === range);
@@ -346,6 +528,11 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
     const task = preset.span === null ? clearHostHistory() : clearHostHistory(end - preset.span, end + 1);
     void task.then(() => load()).catch((err: unknown) => setError(`Clear failed: ${errorCode(err)}`));
   };
+
+  const { start: windowStart, end: windowEnd } = computeWindowRange(entries.length, scrollTop, viewportHeight);
+  const visibleEntries = entries.length > LIBRARY_WINDOW_THRESHOLD ? entries.slice(windowStart, windowEnd) : entries;
+  const topSpacerHeight = entries.length > LIBRARY_WINDOW_THRESHOLD ? windowStart * LIBRARY_ROW_HEIGHT : 0;
+  const bottomSpacerHeight = entries.length > LIBRARY_WINDOW_THRESHOLD ? (entries.length - windowEnd) * LIBRARY_ROW_HEIGHT : 0;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -363,11 +550,23 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
         <button type="button" onClick={clearRange} className="rounded border border-border px-2 py-1 hover:bg-accent">Clear browsing data</button>
       </div>
       {error ? <div role="alert" className="px-3 py-1 text-[11px] text-destructive">{error}</div> : null}
-      <ul aria-label="History" className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
+      <ul
+        ref={listRef}
+        aria-label="History"
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          if (el.clientHeight > 0 && el.clientHeight !== viewportHeight) {
+            setViewportHeight(el.clientHeight);
+          }
+          setScrollTop(el.scrollTop);
+        }}
+        className="min-h-0 flex-1 overflow-y-auto px-2 py-1"
+      >
         {loaded && entries.length === 0 ? <li className="px-2 py-4 text-center text-muted-foreground">No browsing history.</li> : null}
-        {entries.map((entry) => (
+        {topSpacerHeight > 0 ? <li aria-hidden="true" style={{ height: topSpacerHeight }} /> : null}
+        {visibleEntries.map((entry) => (
           <li key={entry.url} className="flex items-center gap-2 rounded px-2 py-1 hover:bg-accent/60">
-            <span className="w-28 shrink-0 font-mono text-[10px] text-muted-foreground">{new Date(entry.lastVisitedAt).toLocaleString()}</span>
+            <span className="w-28 shrink-0 font-mono text-[10px] text-muted-foreground">{formatHistoryTimestamp(entry.lastVisitedAt)}</span>
             <button type="button" onClick={() => onOpen(entry.url)} className="min-w-0 flex-1 truncate text-left">
               {entry.title || entry.url}
               <span className="ml-2 font-mono text-[10px] text-muted-foreground">{entry.url}</span>
@@ -382,6 +581,7 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
             </button>
           </li>
         ))}
+        {bottomSpacerHeight > 0 ? <li aria-hidden="true" style={{ height: bottomSpacerHeight }} /> : null}
         {hasMore ? (
           <li className="py-2 text-center">
             <button type="button" onClick={() => load(entries[entries.length - 1]?.lastVisitedAt)} className="rounded border border-border px-2 py-1 hover:bg-accent">Load more</button>

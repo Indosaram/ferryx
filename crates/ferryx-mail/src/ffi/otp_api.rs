@@ -130,6 +130,65 @@ pub(crate) fn capped_otp_age(max_age_seconds: i64) -> Option<i64> {
     (max_age_seconds >= 0).then(|| max_age_seconds.min(MAX_OTP_AGE_SECONDS))
 }
 
+/// Builds the sargable OTP lookup SQL and bound parameters.
+///
+/// `date >= ?5` (with a 14-hour UTC-offset safety margin) plus `ORDER BY date DESC` allows SQLite
+/// to range-scan `idx_emails_date` directly with no temp B-tree sort, while keeping
+/// `julianday(date) >= julianday(?1)` for exact RFC3339 mixed-offset instant filtering.
+pub(crate) fn build_otp_query(
+    cutoff: DateTime<Utc>,
+    account_filter: Option<&str>,
+    folder_filter: Option<&str>,
+    query_filter: Option<&str>,
+) -> (String, Vec<rusqlite::types::Value>) {
+    let cutoff_str = cutoff.to_rfc3339();
+    // 14-hour lower margin with space separator (ASCII 0x20 < 'T' 0x54) covers every valid
+    // RFC3339 timezone offset (UTC-12:00..UTC+14:00) and space-separated ISO-8601 timestamps.
+    let cutoff_lower = (cutoff - chrono::Duration::hours(14))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+
+    let excluded = crate::read::AI_EXCLUDED_KEY;
+    let mut sql = format!(
+        "SELECT subject, snippet, body_text, body_html, date, from_address
+           FROM emails
+          WHERE date >= ?5
+            AND julianday(date) >= julianday(?1)
+            AND account_id NOT IN (SELECT value FROM json_each(COALESCE(
+                (SELECT value FROM app_settings WHERE key = '{excluded}'), '[]')))"
+    );
+
+    let mut params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(cutoff_str)];
+
+    if let Some(acc) = account_filter {
+        sql.push_str(" AND account_id = ?2");
+        params.push(rusqlite::types::Value::Text(acc.to_string()));
+    } else {
+        sql.push_str(" AND (1=1 OR ?2 IS NULL)");
+        params.push(rusqlite::types::Value::Null);
+    }
+
+    if let Some(fld) = folder_filter {
+        sql.push_str(" AND folder_id = ?3");
+        params.push(rusqlite::types::Value::Text(fld.to_string()));
+    } else {
+        sql.push_str(" AND (1=1 OR ?3 IS NULL)");
+        params.push(rusqlite::types::Value::Null);
+    }
+
+    if let Some(q) = query_filter {
+        sql.push_str(" AND (subject LIKE ?4 OR snippet LIKE ?4 OR body_text LIKE ?4)");
+        params.push(rusqlite::types::Value::Text(format!("%{q}%")));
+    } else {
+        sql.push_str(" AND (1=1 OR ?4 IS NULL)");
+        params.push(rusqlite::types::Value::Null);
+    }
+
+    params.push(rusqlite::types::Value::Text(cutoff_lower));
+    sql.push_str(" ORDER BY date DESC LIMIT 20");
+    (sql, params)
+}
+
 /// Extracts the best one-time code for the autofill of the page at
 /// `page_origin`.
 ///
@@ -187,45 +246,12 @@ pub extern "C" fn MahoMailExtractOtp(
 
                 // Fetch emails newer than max_age_seconds
                 let cutoff = Utc::now() - chrono::Duration::seconds(max_age_seconds);
-                let cutoff_str = cutoff.to_rfc3339();
-
-                let excluded = crate::read::AI_EXCLUDED_KEY;
-                let mut sql = format!(
-                    "SELECT subject, snippet, body_text, body_html, date, from_address
-                       FROM emails
-                      WHERE julianday(date) >= julianday(?1)
-                        AND account_id NOT IN (SELECT value FROM json_each(COALESCE(
-                            (SELECT value FROM app_settings WHERE key = '{excluded}'), '[]')))"
+                let (sql, params) = build_otp_query(
+                    cutoff,
+                    account_filter.as_deref(),
+                    folder_filter.as_deref(),
+                    query_filter.as_deref(),
                 );
-
-                let mut params: Vec<rusqlite::types::Value> =
-                    vec![rusqlite::types::Value::Text(cutoff_str)];
-
-                if let Some(ref acc) = account_filter {
-                    sql.push_str(" AND account_id = ?2");
-                    params.push(rusqlite::types::Value::Text(acc.clone()));
-                } else {
-                    sql.push_str(" AND (1=1 OR ?2 IS NULL)"); // placeholder to keep index simple
-                    params.push(rusqlite::types::Value::Null);
-                }
-
-                if let Some(ref fld) = folder_filter {
-                    sql.push_str(" AND folder_id = ?3");
-                    params.push(rusqlite::types::Value::Text(fld.clone()));
-                } else {
-                    sql.push_str(" AND (1=1 OR ?3 IS NULL)");
-                    params.push(rusqlite::types::Value::Null);
-                }
-
-                if let Some(ref q) = query_filter {
-                    sql.push_str(" AND (subject LIKE ?4 OR snippet LIKE ?4 OR body_text LIKE ?4)");
-                    params.push(rusqlite::types::Value::Text(format!("%{}%", q)));
-                } else {
-                    sql.push_str(" AND (1=1 OR ?4 IS NULL)");
-                    params.push(rusqlite::types::Value::Null);
-                }
-
-                sql.push_str(" ORDER BY julianday(date) DESC LIMIT 20");
 
                 let mut stmt = conn.prepare(&sql).map_err(|e| {
                     MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))

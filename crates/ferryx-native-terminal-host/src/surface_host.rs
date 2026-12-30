@@ -3426,7 +3426,11 @@ fn apply_preedit_to_snapshot(snapshot: &mut RenderSnapshot, preedit: &str) {
     }
 
     let cols = snapshot.cols as usize;
-    let Some(row) = snapshot.grid.get_mut(snapshot.cursor.y as usize) else {
+    let Some(row) = snapshot
+        .grid
+        .get_mut(snapshot.cursor.y as usize)
+        .map(std::sync::Arc::make_mut)
+    else {
         return;
     };
     let mut col = snapshot.cursor.x as usize;
@@ -12675,7 +12679,9 @@ mod tests {
                 wide_tail: false,
                 visual_style: super::super::cursor::CursorVisualStyle::Block,
             },
-            grid: vec![vec![CellSnapshot::default(); cols as usize]; rows as usize],
+            grid: (0..rows as usize)
+                .map(|_| std::sync::Arc::new(vec![CellSnapshot::default(); cols as usize]))
+                .collect(),
         }
     }
 
@@ -12723,8 +12729,11 @@ mod tests {
     #[test]
     fn empty_preedit_leaves_snapshot_grid_unchanged() {
         let mut snapshot = preedit_test_snapshot(3, 1, 1, 0);
-        snapshot.grid[0][1].text = "existing".into();
-        snapshot.grid[0][1].bold = true;
+        {
+            let row0 = std::sync::Arc::make_mut(&mut snapshot.grid[0]);
+            row0[1].text = "existing".into();
+            row0[1].bold = true;
+        }
         let original_grid = snapshot.grid.clone();
 
         apply_preedit_to_snapshot(&mut snapshot, "");
@@ -12735,7 +12744,7 @@ mod tests {
     #[test]
     fn preedit_fully_replaces_existing_cell_text_colors_and_attributes() {
         let mut snapshot = preedit_test_snapshot(2, 1, 0, 0);
-        snapshot.grid[0][0] = CellSnapshot {
+        std::sync::Arc::make_mut(&mut snapshot.grid[0])[0] = CellSnapshot {
             text: "old".into(),
             wide: CellWide::SpacerHead,
             fg: Some(super::super::color::ColorRgb { r: 1, g: 2, b: 3 }),
@@ -15709,7 +15718,7 @@ mod qa_native_producer_tests {
                 wide_tail: false,
                 visual_style: crate::cursor::CursorVisualStyle::Block,
             },
-            grid,
+            grid: grid.into_iter().map(std::sync::Arc::new).collect(),
         }
     }
 

@@ -452,6 +452,10 @@ impl GlyphAtlas {
         self.clear();
     }
 
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn get_entry(&self, text: &str, bold: bool, italic: bool) -> Option<AtlasEntry> {
         self.entries
             .get(&(text, bold, italic) as &dyn GlyphKeyView)
@@ -629,6 +633,22 @@ impl SharedGlyphAtlas {
 
     fn base_dimension(&self) -> u32 {
         BASE_DIMENSION.min(self.atlas.max_dimension)
+    }
+
+    pub fn has_live_glyphs(&self, holder: u64) -> bool {
+        self.live_glyphs.contains_key(&holder)
+    }
+
+    pub fn is_grown(&self) -> bool {
+        self.atlas.dimension > self.base_dimension()
+    }
+
+    /// Returns `true` when the shared atlas has reached 75% of its conservative
+    /// worst-case slot capacity, so live-glyph tracking engages ahead of eviction.
+    pub fn is_near_capacity(&self, config: &RendererConfig) -> bool {
+        let layers = self.atlas.layer_count.max(1) as usize;
+        let capacity = worst_case_slots(self.atlas.dimension, config).saturating_mul(layers);
+        self.atlas.entries.len().saturating_mul(4) >= capacity.saturating_mul(3)
     }
 
     /// Records the glyphs `holder` shows now; `fill` may push repeats.

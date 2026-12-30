@@ -19,12 +19,13 @@
 // same `browserId` into a Space's Today list, so the page keeps its state and the coordinator
 // hands the native surface over without a reload.
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowUpRight, Check, ChevronDown, ChevronUp, Globe, Link, X } from "lucide-react";
 
 import {
   browserStore,
   selectSpaceList,
+  shallowArrayEqual,
   useBrowserStore,
   type BrowserStore,
   type BrowserStoreTab,
@@ -172,12 +173,14 @@ export function MahoMiniPane({
   answersAddressShortcut = false,
   rightOffset = 0,
 }: MahoMiniPaneProps) {
-  const state = useBrowserStore((snapshot) => snapshot, store);
-  const miniBrowserId = state.miniBrowserId;
-  const miniTab = miniBrowserId ? state.tabs[miniBrowserId] ?? null : null;
+  const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
+  const miniTab = useBrowserStore(
+    (snapshot) => (snapshot.miniBrowserId ? snapshot.tabs[snapshot.miniBrowserId] ?? null : null),
+    store,
+  );
   const miniUrl = miniTab?.url ?? null;
-  const spaces = useMemo(() => selectSpaceList(state), [state]);
-  const activeSpaceId = state.activeSpaceId;
+  const spaces = useBrowserStore(selectSpaceList, store, shallowArrayEqual);
+  const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
 
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(targetSpaceId ?? null);
   const [draftUrl, setDraftUrl] = useState("");
@@ -300,11 +303,16 @@ export function MahoMiniPane({
           y: Math.max(MINI_PANE_VIEWPORT_MARGIN, drag.base.y + dy),
         }
         : { ...drag.base, width: drag.base.width + dx, height: drag.base.height + dy };
-      const moveViewport = viewportSize();
-      const moveClampTarget = moveViewport && insetRight > 0 && moveViewport.width - insetRight - MINI_PANE_VIEWPORT_MARGIN * 2 >= MIN_MINI_PANE_WIDTH
-        ? { width: moveViewport.width - insetRight, height: moveViewport.height }
-        : moveViewport;
-      latest = clampMiniPaneGeometry(next, moveClampTarget);
+      const clamped = clampMiniPaneGeometry(next, dragViewport);
+      if (
+        clamped.x === latest.x
+        && clamped.y === latest.y
+        && clamped.width === latest.width
+        && clamped.height === latest.height
+      ) {
+        return;
+      }
+      latest = clamped;
       setGeometry(latest);
     };
     const onUp = () => {

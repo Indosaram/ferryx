@@ -12,7 +12,7 @@ import { useToast } from "../ui/Toast";
 import { useConfirm } from "../ui/ConfirmDialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/Tooltip";
 import { formatFileSize } from "../ui/utils";
-import { RichTextEditor, type RichTextEditorFlushResult } from "./RichTextEditor";
+import { RichTextEditor, type RichTextEditorFlushResult, type RichTextEditorHandle } from "./RichTextEditor";
 import { SchedulePicker } from "../common/SchedulePicker";
 import { announceScheduleChanged, phoneScheduleNotice, scheduleMode } from "../../scheduled_confirm";
 import { ContactAutocomplete } from "./ContactAutocomplete";
@@ -363,7 +363,7 @@ export function ComposeForm({
   bodyHtmlRef.current = bodyHtml;
   const editorFlushRef = useRef<(() => RichTextEditorFlushResult) | null>(null);
   const flushEditorContent = () => {
-    const flushed = editorFlushRef.current?.();
+    const flushed = richTextRef.current?.flush() ?? editorFlushRef.current?.() ?? null;
     if (flushed) {
       userHasTypedRef.current = true;
       bodyRef.current = flushed.text;
@@ -452,6 +452,7 @@ export function ComposeForm({
     },
   });
   const composeRootRef = useRef<HTMLDivElement>(null);
+  const richTextRef = useRef<RichTextEditorHandle>(null);
   const handleEscapeCloseRef = useRef(handleEscapeClose);
   handleEscapeCloseRef.current = handleEscapeClose;
   const handleSendRef = useRef(handleSend);
@@ -1484,6 +1485,7 @@ export function ComposeForm({
         <div className="flex-1 min-h-[250px] flex flex-col">
           {editorMode === "rich" ? (
             <RichTextEditor
+              ref={richTextRef}
               content={bodyHtml}
               onChange={(html, text) => {
                 userHasTypedRef.current = true;

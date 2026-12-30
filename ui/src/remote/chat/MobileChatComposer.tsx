@@ -6,6 +6,7 @@ import type { ChatAttachment } from "./MobileChatComponents";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 import { ComposerSessionOptions } from "./composer/ComposerSessionOptions";
+import { ComposerSettingPills } from "./composer/ComposerSettingPills";
 import { ComposerCitationChips, ComposerQueueTray, ComposerStashMenu } from "./composer/ComposerQueueTray";
 import { ComposerSuggestionMenus } from "./composer/ComposerSuggestionMenus";
 import {
@@ -106,7 +107,7 @@ export const MobileChatComposer = React.forwardRef<
   onInterrupt,
   hostStt = null,
   harnessTrigger,
-  leftControls,
+  settings,
   cardHeader,
   cardNotice,
   cardOverlay,
@@ -389,8 +390,11 @@ export const MobileChatComposer = React.forwardRef<
 
   const toolButton = composerToolButtonClass(density);
   const stopButton = isRunning && !showsInterrupt ? <ComposerStopButton stopArmed={stopArmed} handleStop={handleStop} density={density} stopping={stopping} testId={stopTestId} /> : null;
-  const sessionOptions = (
+  const sessionOptions = (only?: "access" | "model") => settings ? (
+    <ComposerSettingPills only={only} {...settings} />
+  ) : (
     <ComposerSessionOptions
+      only={only}
       // The harness trigger opens a sheet that picks the model, so a second model button would repeat it.
       hidesModel={harnessTrigger !== undefined}
       composerCapabilities={composerCapabilities}
@@ -469,7 +473,7 @@ export const MobileChatComposer = React.forwardRef<
           data-chat-composer-surface=""
           data-chat-composer-main-surface=""
           className={cn(
-            "relative composer-tiptap border border-chat-composer-border bg-chat-composer-surface shadow-sm transition-colors focus-within:border-chat-foreground-secondary/70",
+            "relative composer-tiptap border border-chat-border bg-chat-composer-surface shadow-sm transition-colors focus-within:border-chat-foreground/25",
             dc.composerSurface,
           )}
         >
@@ -551,13 +555,12 @@ export const MobileChatComposer = React.forwardRef<
                   <Plus aria-hidden="true" className={dc.composerIcon} />
                 </button>
               ) : null}
-              {leftControls}
               {harnessTrigger}
-              {!desktop ? sessionOptions : null}
+              {sessionOptions(desktop ? "access" : undefined)}
             </div>
 
             <div className={cn("flex", dc.composerRightGroup)}>
-              {desktop ? sessionOptions : null}
+              {desktop ? sessionOptions("model") : null}
               <ComposerPrimaryControls
                 density={density}
                 disabled={disabled}

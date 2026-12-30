@@ -64,6 +64,30 @@ export function resolveTimelineMinimapIndexFromPointer(input: {
 }
 
 /**
+ * O(log N) binary search over monotonically non-decreasing cached message tops.
+ * Returns the item index of the last entry whose top <= line, or null if none.
+ */
+export function resolveTimelineMinimapIndexBinarySearch(
+  tops: readonly number[],
+  itemIndices: readonly number[],
+  line: number,
+): number | null {
+  const count = tops.length;
+  if (count === 0) return null;
+  let lo = 0;
+  let hi = count;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (tops[mid]! <= line) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo === 0 ? null : itemIndices[lo - 1]!;
+}
+
+/**
  * The marker the viewport is reading: the last item whose user message starts at or above
  * the viewport's middle. An empty or unmeasured range reads as "at the latest turn".
  */

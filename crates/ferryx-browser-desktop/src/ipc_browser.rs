@@ -2928,6 +2928,24 @@ fn private_cookie_import_refusal() -> IpcError {
     .with_details(serde_json::json!({ "reason": "private-profile" }))
 }
 
+/// Deduplicates `(profile_id, webview)` targets to at most one representative live webview per
+/// distinct profile cookie store. Non-private tabs in the same [`BrowserProfileId`] share a single
+/// backing cookie store (WKWebsiteDataStore / WebView2 user-data dir / WebKitWebContext), so
+/// replaying every cookie onto every open tab in that profile repeats `N_tabs * N_cookies`
+/// identical writes.
+fn dedup_cookie_import_targets<T>(
+    targets: impl IntoIterator<Item = (BrowserProfileId, T)>,
+) -> Vec<T> {
+    let mut seen_stores = std::collections::HashSet::new();
+    let mut representatives = Vec::new();
+    for (profile_id, target) in targets {
+        if seen_stores.insert(profile_id) {
+            representatives.push(target);
+        }
+    }
+    representatives
+}
+
 pub async fn cmd_browser_import_cookies<R: tauri::Runtime>(
     app: AppHandle<R>,
     manager: State<'_, Arc<BrowserManager>>,
@@ -2951,11 +2969,13 @@ pub async fn cmd_browser_import_cookies<R: tauri::Runtime>(
         .collect::<Result<Vec<_>, _>>()?;
 
     let cef_cache_dir = resolve_cef_cookie_import_dir(&app, manager.inner(), &profile_id).await;
-    let targets = manager
-        .webview_labels_for_profile(&profile_id)
-        .into_iter()
-        .filter_map(|label| app.get_webview(&label))
-        .collect::<Vec<_>>();
+    let targets = dedup_cookie_import_targets(
+        manager
+            .webview_labels_for_profile(&profile_id)
+            .into_iter()
+            .filter_map(|label| app.get_webview(&label))
+            .map(|webview| (profile_id.clone(), webview)),
+    );
 
     if cef_cache_dir.is_none() && targets.is_empty() {
         return Err(no_cookie_import_tab(&profile_id));
@@ -3017,11 +3037,13 @@ pub async fn cmd_browser_import_installed_cookies<R: tauri::Runtime>(
     }
 
     let cef_cache_dir = resolve_cef_cookie_import_dir(&app, manager.inner(), &profile_id).await;
-    let targets = manager
-        .webview_labels_for_profile(&profile_id)
-        .into_iter()
-        .filter_map(|label| app.get_webview(&label))
-        .collect::<Vec<_>>();
+    let targets = dedup_cookie_import_targets(
+        manager
+            .webview_labels_for_profile(&profile_id)
+            .into_iter()
+            .filter_map(|label| app.get_webview(&label))
+            .map(|webview| (profile_id.clone(), webview)),
+    );
 
     if cef_cache_dir.is_none() && targets.is_empty() {
         return Err(no_cookie_import_tab(&profile_id));
@@ -8304,6 +8326,82 @@ mod r6_fill_tests {
         .expect_err("a profile with no open tab must fail");
         assert_eq!(no_tab.code, IpcErrorCode::BrowserCookieImportFailed);
         assert_eq!(reason(&no_tab).as_deref(), Some("no-tab"));
+    }
+
+    #[test]
+    fn cookie_import_dedups_targets_per_profile_store_preserving_multi_profile() {
+        // 25 tabs in one profile share one cookie store -> 1 representative target.
+        let single_profile: Vec<(BrowserProfileId, String)> = (0..25)
+            .map(|i| (BrowserProfileId::Default, format!("webview-{i}")))
+            .collect();
+        let deduped = dedup_cookie_import_targets(single_profile);
+        assert_eq!(deduped, vec!["webview-0".to_string()]);
+
+        // Multiple profiles each retain their own representative target.
+        let mut multi_profile = Vec::new();
+        for profile in [
+            BrowserProfileId::Default,
+            BrowserProfileId::Named("work".into()),
+            BrowserProfileId::Named("personal".into()),
+        ] {
+            for i in 0..10 {
+                multi_profile.push((profile.clone(), format!("{}-tab-{i}", profile.as_str())));
+            }
+        }
+        let deduped_multi = dedup_cookie_import_targets(multi_profile);
+        assert_eq!(
+            deduped_multi,
+            vec![
+                "default-tab-0".to_string(),
+                "work-tab-0".to_string(),
+                "personal-tab-0".to_string(),
+            ]
+        );
+
+        // Empty targets remain empty.
+        let empty: Vec<String> =
+            dedup_cookie_import_targets(Vec::<(BrowserProfileId, String)>::new());
+        assert!(empty.is_empty());
+    }
+
+    #[ignore = "10WH benchmark"]
+    #[test]
+    fn bench_10wh_cookie_import_target_dedup() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let tab_targets: Vec<(BrowserProfileId, usize)> =
+            (0..25).map(|i| (BrowserProfileId::Default, i)).collect();
+        let cookies: Vec<cookie::Cookie<'static>> = (0..2_000)
+            .map(|i| cookie::Cookie::new(format!("c_{i}"), format!("val_{i}")))
+            .collect();
+
+        let before_start = Instant::now();
+        let mut before_calls = 0usize;
+        for (_, tab_id) in &tab_targets {
+            for cookie in &cookies {
+                let _ = black_box((*tab_id, cookie.clone()));
+                before_calls += 1;
+            }
+        }
+        let before_ms = before_start.elapsed().as_secs_f64() * 1000.0;
+
+        let after_start = Instant::now();
+        let deduped = dedup_cookie_import_targets(tab_targets.clone());
+        let mut after_calls = 0usize;
+        for tab_id in &deduped {
+            for cookie in &cookies {
+                let _ = black_box((*tab_id, cookie.clone()));
+                after_calls += 1;
+            }
+        }
+        let after_ms = after_start.elapsed().as_secs_f64() * 1000.0;
+        let speedup = before_ms / after_ms.max(0.0001);
+        println!(
+            "10WH_BENCH cookie_import_dedup before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.1}x before_calls={before_calls} after_calls={after_calls}"
+        );
+        assert_eq!(before_calls, 50_000);
+        assert_eq!(after_calls, 2_000);
     }
 
     #[tokio::test]

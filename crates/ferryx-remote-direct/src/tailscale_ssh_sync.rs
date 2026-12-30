@@ -8,8 +8,10 @@ use ferryx_foundation::blocking::run_blocking;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_paired_host_runtime::daemon_route::require_daemon;
 use ferryx_ssh::daemon_probe;
+#[cfg(test)]
+use ferryx_ssh::ipc_ssh::persist_discovered_ssh_os;
 use ferryx_ssh::ipc_ssh::{
-    load_store, lock_ssh_store, now_millis, persist_discovered_ssh_os, save_store,
+    load_store, lock_ssh_store, now_millis, persist_discovered_ssh_os_batch, save_store,
     system_ssh_config_for_sync, Platform, SshHostStore, SshTailscaleSyncResult, SshTargetSummary,
     TargetSetupState,
 };
@@ -184,29 +186,25 @@ where
         }
     }
     let (hosts, targets) = run_blocking(move || {
-        let mut refreshed = Vec::with_capacity(targets.len());
-        for mut target in targets {
-            let os = target
-                .environment
-                .as_ref()
-                .and_then(|environment| environment.os);
-            if let Some(updated_host) = persist_discovered_ssh_os(&path, &target.host, os)? {
-                target.host = updated_host;
-                refreshed.push(target);
-            }
-        }
-        let _guard = lock_ssh_store();
-        let current = load_store(&path)?;
-        let valid: Vec<_> = refreshed
-            .into_iter()
-            .filter(|target| {
-                current
-                    .hosts
-                    .iter()
-                    .any(|host| host.id == target.host.id && host == &target.host)
+        let updates: Vec<(SshHost, Option<Platform>)> = targets
+            .iter()
+            .map(|target| {
+                let os = target
+                    .environment
+                    .as_ref()
+                    .and_then(|environment| environment.os);
+                (target.host.clone(), os)
             })
             .collect();
-        Ok((current.hosts, valid))
+        let (hosts, updated_hosts) = persist_discovered_ssh_os_batch(&path, &updates)?;
+        let mut valid = Vec::with_capacity(targets.len());
+        for (mut target, updated_host) in targets.into_iter().zip(updated_hosts) {
+            if let Some(updated_host) = updated_host {
+                target.host = updated_host;
+                valid.push(target);
+            }
+        }
+        Ok((hosts, valid))
     })
     .await?;
     Ok(SshTailscaleSyncResult {
@@ -1103,5 +1101,109 @@ mod tailscale_sync_tests {
                 .unwrap();
         assert_eq!(ready.helper, Some(TargetSetupState::Installed));
         assert!(ready.diagnostic.is_none());
+    }
+
+    #[tokio::test]
+    async fn sync_tailscale_peers_batches_os_persistence_across_many_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ssh-hosts.json");
+        let peers: Vec<TailscaleSshPeer> = (0..32usize)
+            .map(|idx| TailscaleSshPeer {
+                node_id: format!("node-{idx:02}"),
+                hostname: format!("peer-{idx:02}"),
+                dns_name: Some(format!("peer-{idx:02}.tailnet.ts.net")),
+                ipv4: format!("100.64.0.{}", idx + 1),
+                online: true,
+                os: Some("linux".into()),
+            })
+            .collect();
+        let status = TailscaleSshStatus {
+            self_ipv4: Some("100.64.0.250".into()),
+            peers,
+        };
+        let result = sync_tailscale_peers_with(
+            path.clone(),
+            status,
+            Some(Vec::new()),
+            |host, _| async move {
+                Ok(SshTargetSummary {
+                    host,
+                    reachable: true,
+                    last_error: None,
+                    environment: Some(RemoteEnvironment {
+                        os: Some(Platform::Linux),
+                        platform: RemotePlatform::Posix,
+                        executor: RemoteExecutor::Sh,
+                        version: "Linux".into(),
+                        home: "/home/test".into(),
+                        temp: "/tmp".into(),
+                        git: true,
+                    }),
+                    helper: Some(TargetSetupState::Installed),
+                    diagnostic: None,
+                    checked_at: now_millis(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.hosts.len(), 32);
+        assert_eq!(result.targets.len(), 32);
+        assert!(result.hosts.iter().all(|h| h.os == Some(Platform::Linux)));
+        let persisted = load_store(&path).unwrap();
+        assert_eq!(persisted.hosts.len(), 32);
+        assert!(persisted
+            .hosts
+            .iter()
+            .all(|h| h.os == Some(Platform::Linux)));
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_sync_tailscale_peers_100_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ssh-hosts.json");
+        let peers: Vec<TailscaleSshPeer> = (0..100usize)
+            .map(|idx| TailscaleSshPeer {
+                node_id: format!("bench-node-{idx:03}"),
+                hostname: format!("bench-{idx:03}"),
+                dns_name: Some(format!("bench-{idx:03}.tailnet.ts.net")),
+                ipv4: format!("100.64.1.{}", idx + 1),
+                online: true,
+                os: Some("linux".into()),
+            })
+            .collect();
+        let status = TailscaleSshStatus {
+            self_ipv4: Some("100.64.1.250".into()),
+            peers,
+        };
+        let started = std::time::Instant::now();
+        let result =
+            sync_tailscale_peers_with(path, status, Some(Vec::new()), |host, _| async move {
+                Ok(SshTargetSummary {
+                    host,
+                    reachable: true,
+                    last_error: None,
+                    environment: Some(RemoteEnvironment {
+                        os: Some(Platform::Linux),
+                        platform: RemotePlatform::Posix,
+                        executor: RemoteExecutor::Sh,
+                        version: "Linux".into(),
+                        home: "/home/test".into(),
+                        temp: "/tmp".into(),
+                        git: true,
+                    }),
+                    helper: Some(TargetSetupState::Installed),
+                    diagnostic: None,
+                    checked_at: now_millis(),
+                })
+            })
+            .await
+            .unwrap();
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(result.hosts.len(), 100);
+        println!(
+            "10WH_BENCH tailscale_ssh_sync::sync_tailscale_peers peers=100 elapsed_ms={elapsed_ms:.2}"
+        );
     }
 }

@@ -9,6 +9,7 @@ import type {
   ReferenceFileReceipt,
 } from "../referenceTypes";
 import type { HostSttOption } from "../useMultiDictation";
+import type { ComposerSettings } from "./ComposerSettingPills";
 import type {
   ChipSources,
   CitationInsert,
@@ -163,8 +164,8 @@ export interface MobileChatComposerProps {
   readonly hostStt?: HostSttOption | null;
   /** Compact harness/model trigger rendered beside mic/send inside the composer pill. */
   readonly harnessTrigger?: React.ReactNode;
-  /** Extra controls placed on the left side of the toolbar, right beside the attach button. */
-  readonly leftControls?: React.ReactNode;
+  /** Set by an owner that knows its own choices; they replace those read from the agent. */
+  readonly settings?: ComposerSettings;
   /** Optional header rendered inside the composer card above the textarea (e.g. staged image chips). */
   readonly cardHeader?: React.ReactNode;
   /** Optional status notice rendered inside the composer card below the textarea. */

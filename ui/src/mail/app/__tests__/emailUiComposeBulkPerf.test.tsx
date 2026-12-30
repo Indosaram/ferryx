@@ -388,17 +388,17 @@ describe("10WH Email UI Compose & Bulk Perf Regressions", () => {
 
       const first = prepareIframeHtml(html, { blockImages: true, blockTrackers: true, isDark: false });
       const parsesAfterFirst = parseSpy.mock.calls.length;
-      // 1 parse in sanitizeEmailDocumentHtml + 1 consolidated parse in prepareIframeHtml (down from 3)
-      expect(parsesAfterFirst).toBe(2);
+      // Single consolidated parse via sanitizeEmailDocumentToDom (down from 3 -> 2 -> 1)
+      expect(parsesAfterFirst).toBe(1);
 
       const second = prepareIframeHtml(html, { blockImages: true, blockTrackers: true, isDark: false });
       expect(second).toStrictEqual(first);
-      expect(parseSpy.mock.calls.length).toBe(2); // LRU cache hit -> 0 DOMParser calls
+      expect(parseSpy.mock.calls.length).toBe(1); // LRU cache hit -> 0 DOMParser calls
 
       // Different options must not collide
       const dark = prepareIframeHtml(html, { blockImages: true, blockTrackers: true, isDark: true });
       expect(dark.html).not.toBe(first.html);
-      expect(parseSpy.mock.calls.length).toBe(4);
+      expect(parseSpy.mock.calls.length).toBe(2);
 
       // Fill past 32 entries to exercise LRU eviction without throwing
       for (let i = 0; i < 45; i++) {
@@ -413,7 +413,7 @@ describe("10WH Email UI Compose & Bulk Perf Regressions", () => {
       // Original `first` was evicted (45 > 32), so recomputing parses again
       const afterEvict = prepareIframeHtml(html, { blockImages: true, blockTrackers: true, isDark: false });
       expect(afterEvict).toStrictEqual(first);
-      expect(parseSpy.mock.calls.length).toBe(parsesBeforeRecompute + 2);
+      expect(parseSpy.mock.calls.length).toBe(parsesBeforeRecompute + 1);
     });
   });
 

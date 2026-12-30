@@ -41,11 +41,17 @@ pub(crate) trait EwsTransport: Send {
 }
 
 /// A TLS configuration that asks the operating system's verifier on every platform, so a
-/// corporate certificate authority installed there is trusted.
-fn tls_config() -> Result<rustls::ClientConfig, AppError> {
+/// corporate certificate authority installed there is trusted. Cached process-wide so each
+/// EWS connection reuses the initialized crypto provider and platform verifier.
+fn tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, AppError> {
+    static TLS_CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
+        std::sync::OnceLock::new();
+    if let Some(cached) = TLS_CONFIG.get() {
+        return Ok(std::sync::Arc::clone(cached));
+    }
     use rustls_platform_verifier::BuilderVerifierExt as _;
     let failed = |error: rustls::Error| AppError::Network(format!("TLS setup: {error}"));
-    Ok(
+    let config = std::sync::Arc::new(
         rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -54,7 +60,8 @@ fn tls_config() -> Result<rustls::ClientConfig, AppError> {
         .with_platform_verifier()
         .map_err(failed)?
         .with_no_client_auth(),
-    )
+    );
+    Ok(std::sync::Arc::clone(TLS_CONFIG.get_or_init(|| config)))
 }
 
 pub(crate) struct ReqwestEws {
@@ -91,7 +98,7 @@ impl ReqwestEws {
         deadline: Option<Instant>,
     ) -> Result<Self, AppError> {
         let client = builder
-            .use_preconfigured_tls(tls_config()?)
+            .use_preconfigured_tls((*tls_config()?).clone())
             .https_only(true)
             // NTLM authenticates a connection, which HTTP/2 does not allow.
             .http1_only()

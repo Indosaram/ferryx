@@ -248,3 +248,53 @@ fn outbox_paths_are_isolated_per_bot_and_unreachable_is_not_transient() {
         "not hosted"
     )));
 }
+
+#[tokio::test]
+async fn enqueue_writes_exact_pretty_json_and_leaves_no_temp_file_on_byte_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    outbox
+        .enqueue(record("req-exact", "thr-1", "exact payload"))
+        .await
+        .expect("enqueued");
+
+    let on_disk = std::fs::read(outbox.path()).expect("read outbox");
+    let parsed: OutboxFile = serde_json::from_slice(&on_disk).expect("valid json");
+    assert_eq!(parsed.version, FILE_VERSION);
+    assert_eq!(parsed.records.len(), 1);
+    let expected = serde_json::to_vec_pretty(&parsed).expect("serialize");
+    assert_eq!(on_disk, expected);
+
+    // Oversized record must fail cleanly without altering disk or leaving a staging temp file.
+    let huge = "z".repeat(MAX_BYTES + 1);
+    let err = outbox
+        .enqueue(record("req-too-big", "thr-1", &huge))
+        .await
+        .expect_err("must reject");
+    assert_eq!(err.code, ops::CHAT_OUTBOX_FULL);
+    assert_eq!(std::fs::read(outbox.path()).expect("unchanged"), on_disk);
+    let temp = outbox
+        .path()
+        .with_extension(format!("tmp.{}", std::process::id()));
+    assert!(!temp.exists(), "temp file must not remain after rejection");
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_chat_outbox_enqueue_single_serialize() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let payload = "p".repeat(1024);
+    let count = 50usize;
+    let start = std::time::Instant::now();
+    for i in 0..count {
+        outbox
+            .enqueue(record(&format!("bench-{i}"), "thr-bench", &payload))
+            .await
+            .expect("enqueue");
+    }
+    let elapsed_us = start.elapsed().as_micros();
+    println!(
+        "10WH_BENCH ferryx_hub_runtime.chat_outbox_enqueue count={count} elapsed_us={elapsed_us}"
+    );
+}

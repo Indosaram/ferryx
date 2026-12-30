@@ -118,9 +118,9 @@ function parseHttpUrlParts(trimmed: string): { domain: string | null; pathAndQue
 }
 
 /**
- * Check if a domain matches any known tracker domain in O(dot-labels) via Set lookup.
+ * Check if a domain matches any known tracker domain in O(dot-labels) via Set suffix lookup.
  */
-function isKnownTrackerDomain(domain: string): boolean {
+export function isKnownTrackerDomain(domain: string): boolean {
   const lowerDomain = domain.toLowerCase();
   if (KNOWN_TRACKER_DOMAIN_SET.has(lowerDomain)) return true;
   let dot = lowerDomain.indexOf('.');
@@ -196,11 +196,11 @@ export interface BlockExternalResourcesInDocResult {
 
 /**
  * Mutates an already-parsed Document in place to block external resources / trackers.
- * Used by `prepareIframeHtml` to avoid a redundant DOMParser + outerHTML round-trip.
+ * Used by `prepareSanitizedIframeDocument` / `prepareIframeHtml` to avoid a redundant DOMParser + outerHTML round-trip.
  */
-export function blockExternalResourcesInDoc(
+export function blockExternalResourcesInDocument(
   doc: Document,
-  options: BlockExternalResourcesOptions = { blockImages: true, blockTrackers: true }
+  options: BlockExternalResourcesOptions = { blockImages: true, blockTrackers: true },
 ): BlockExternalResourcesInDocResult {
   let trackersBlockedCount = 0;
   let imagesBlockedCount = 0;
@@ -242,7 +242,6 @@ export function blockExternalResourcesInDoc(
     if (!hasParen && !hasAt) {
       return { newStyle: style, blocked: false, isTracker: false, domains: [] };
     }
-
     let blocked = false;
     let isTracker = false;
     const domains: string[] = [];
@@ -489,13 +488,15 @@ export function blockExternalResourcesInDoc(
   return {
     trackersBlocked: trackersBlockedCount,
     trackerDomains: Array.from(trackerDomainsSet),
-    imagesBlocked: imagesBlockedCount
+    imagesBlocked: imagesBlockedCount,
   };
 }
 
+export const blockExternalResourcesInDoc = blockExternalResourcesInDocument;
+
 export function blockExternalResources(
   html: string,
-  options: BlockExternalResourcesOptions = { blockImages: true, blockTrackers: true }
+  options: BlockExternalResourcesOptions = { blockImages: true, blockTrackers: true },
 ): {
   html: string;
   trackersBlocked: number;
@@ -504,7 +505,7 @@ export function blockExternalResources(
 } {
   const parser = new DOMParser();
   const doc = parser.parseFromString(html, "text/html");
-  const result = blockExternalResourcesInDoc(doc, options);
+  const result = blockExternalResourcesInDocument(doc, options);
 
   const hasHtmlTag = /<html/i.test(html);
   const hasBodyTag = /<body/i.test(html);
@@ -522,7 +523,7 @@ export function blockExternalResources(
     html: finalHtml,
     trackersBlocked: result.trackersBlocked,
     trackerDomains: result.trackerDomains,
-    imagesBlocked: result.imagesBlocked
+    imagesBlocked: result.imagesBlocked,
   };
 }
 

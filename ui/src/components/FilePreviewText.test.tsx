@@ -265,7 +265,7 @@ describe("FilePreviewText Markdown source toggle", () => {
     expect(screen.getByTestId("file-preview-caret")).toHaveAttribute("data-offset", "1");
   });
 
-  it("renders a .ts text payload with syntax highlighting token classes", () => {
+  it("renders a .ts text payload with syntax highlighting token classes", async () => {
     const props = propsOf({
       payload: payloadOf({
         displayName: "example.ts",
@@ -275,9 +275,36 @@ describe("FilePreviewText Markdown source toggle", () => {
     });
     const { container } = render(<FilePreviewText {...props} />);
 
-    const keyword = container.querySelector(".hljs-keyword");
-    expect(keyword).not.toBeNull();
-    expect(keyword).toHaveTextContent("export");
+    await waitFor(
+      () => {
+        const keyword = container.querySelector(".hljs-keyword");
+        expect(keyword).not.toBeNull();
+        expect(keyword).toHaveTextContent("export");
+      },
+      { timeout: 5000 },
+    );
+  });
+
+  it("renders plain source text immediately and applies async syntax highlighting once loaded", async () => {
+    const props = propsOf({
+      payload: payloadOf({
+        displayName: "async-check.rs",
+        kind: "text",
+        text: "pub fn main() {}\n",
+      }),
+    });
+    const { container } = render(<FilePreviewText {...props} />);
+
+    // Plain source is immediately readable before or during async highlight chunk load.
+    expect(screen.getByTestId("file-preview-line-1")).toHaveTextContent("pub fn main() {}");
+
+    await waitFor(
+      () => {
+        expect(container.querySelector(".hljs-line")).not.toBeNull();
+        expect(container.querySelector(".hljs-keyword")).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
   });
 });
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -27,7 +27,11 @@ import { isMobile } from "../../utils/platform";
 
 export type RichTextEditorFlushResult = { html: string; text: string } | null;
 
-const DEFAULT_ONCHANGE_DEBOUNCE_MS = 150;
+export const RICH_TEXT_DEBOUNCE_MS = 150;
+
+export interface RichTextEditorHandle {
+  flush: () => RichTextEditorFlushResult;
+}
 
 interface RichTextEditorProps {
   content: string;
@@ -72,16 +76,19 @@ function ToolbarButton({
   );
 }
 
-export function RichTextEditor({
-  content,
-  onChange,
-  placeholder,
-  ariaLabel,
-  autoFocus,
-  debounceMs = DEFAULT_ONCHANGE_DEBOUNCE_MS,
-  flushRef,
-  onPendingEdit,
-}: RichTextEditorProps) {
+export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorProps>(function RichTextEditor(
+  {
+    content,
+    onChange,
+    placeholder,
+    ariaLabel,
+    autoFocus,
+    debounceMs = RICH_TEXT_DEBOUNCE_MS,
+    flushRef,
+    onPendingEdit,
+  },
+  ref,
+) {
   const { t } = useTranslation();
   const { toast } = useToast();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -114,6 +121,8 @@ export function RichTextEditor({
     onChangeRef.current(html, text);
     return { html, text };
   }, []);
+
+  useImperativeHandle(ref, () => ({ flush: flushPending }), [flushPending]);
 
   useEffect(() => {
     if (!showLinkInput) return;
@@ -203,7 +212,6 @@ export function RichTextEditor({
 
   useEffect(() => {
     if (!editor) return;
-
     // Fast path: skip the redundant editor.getHTML() serialization when `content`
     // matches the HTML we just emitted to the parent.
     if (content === lastEmittedHtmlRef.current) return;
@@ -216,9 +224,11 @@ export function RichTextEditor({
 
     const currentHtml = editor.getHTML();
     if (currentHtml !== content) {
+      lastEmittedHtmlRef.current = content;
       editor.commands.setContent(content, { emitUpdate: false });
+    } else {
+      lastEmittedHtmlRef.current = currentHtml;
     }
-    lastEmittedHtmlRef.current = content;
   }, [content, editor]);
 
   useEffect(() => {
@@ -412,4 +422,4 @@ export function RichTextEditor({
       </div>
     </div>
   );
-}
+});

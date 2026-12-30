@@ -214,15 +214,12 @@ pub fn discover_agent_session(
     let entries = process_table_entries();
     let agent_pid = entries
         .as_deref()
-        .and_then(|entries| descendant_agent_pid(entries, root_pid, normalized));
+        .and_then(|index| descendant_agent_pid(index.entries(), root_pid, normalized));
     // A resumed grok, droid, cline, crush, kimi, copilot or gjc names its session in its own argv, which binds the id
     // to this pane's process. The open-file walk stays first because it follows a conversation the
     // agent switched to after launch, which the launch argv cannot.
     let resumed_id = |pid: u32| {
-        let (_, _, args) = entries
-            .as_deref()?
-            .iter()
-            .find(|(entry_pid, _, _)| *entry_pid == pid)?;
+        let args = entries.as_deref()?.args_of(pid)?;
         resume_id_from_args(normalized, args).map(|id| (id, DiscoverySource::LaunchArgv))
     };
     let live = |id: Option<String>| id.map(|id| (id, DiscoverySource::Live));
@@ -263,7 +260,7 @@ pub fn discover_agent_session(
 /// process table.
 pub fn prove_pane_owner(pty_pid: u32) -> ferryx_agent_detect::OwnerProof {
     match process_table_entries() {
-        Some(entries) => ferryx_agent_detect::owner_proof(&entries, pty_pid),
+        Some(index) => index.owner_proof(pty_pid),
         None => ferryx_agent_detect::OwnerProof::None,
     }
 }
@@ -285,16 +282,17 @@ fn process_table_entries_uncached() -> Option<Vec<(u32, u32, String)>> {
 /// process spawn plus a full table parse.
 const PROCESS_TABLE_CACHE_TTL: Duration = Duration::from_millis(500);
 
-type ProcessTable = Vec<(u32, u32, String)>;
-static PROCESS_TABLE_CACHE: Mutex<Option<(Instant, Arc<ProcessTable>)>> = Mutex::new(None);
+type ProcessTableIndex = ferryx_agent_detect::ProcessTreeIndex;
+static PROCESS_TABLE_CACHE: Mutex<Option<(Instant, Arc<ProcessTableIndex>)>> = Mutex::new(None);
 
-/// A shared, briefly cached process table. The returned `Arc` lets every caller in a burst share
-/// one sample without cloning the whole table.
-fn process_table_entries() -> Option<Arc<ProcessTable>> {
+/// A shared, briefly cached, pre-indexed process table. The returned `Arc` lets every caller in
+/// a burst share one sample and one `ProcessTreeIndex` without rebuilding hash maps per pane.
+fn process_table_entries() -> Option<Arc<ProcessTableIndex>> {
     // Tests assert on exact `ps` / PowerShell behavior (and mutate the environment between
     // cases), so they always take a fresh sample instead of inheriting a sibling test's table.
     if cfg!(any(test, feature = "test-support")) {
-        return process_table_entries_uncached().map(Arc::new);
+        return process_table_entries_uncached()
+            .map(|entries| Arc::new(ProcessTableIndex::from_entries(entries)));
     }
     // Scoped so the guard is released before the sample below re-locks it: `std::sync::Mutex` is
     // not reentrant, and a guard living across the refresh would deadlock the first caller.
@@ -304,21 +302,23 @@ fn process_table_entries() -> Option<Arc<ProcessTable>> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .as_ref()
-            .map(|(sampled_at, entries)| (*sampled_at, Arc::clone(entries)))
+            .map(|(sampled_at, index)| (*sampled_at, Arc::clone(index)))
     };
-    if let Some((sampled_at, entries)) = cached {
+    if let Some((sampled_at, index)) = cached {
         if sampled_at.elapsed() < PROCESS_TABLE_CACHE_TTL {
-            return Some(entries);
+            return Some(index);
         }
     }
-    let entries = Arc::new(process_table_entries_uncached()?);
+    let index = Arc::new(ProcessTableIndex::from_entries(
+        process_table_entries_uncached()?,
+    ));
     {
         let mut guard = PROCESS_TABLE_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some((Instant::now(), Arc::clone(&entries)));
+        *guard = Some((Instant::now(), Arc::clone(&index)));
     }
-    Some(entries)
+    Some(index)
 }
 
 // Only the unix arm reads `ps`, so this parser is unix-only outside tests.
@@ -545,7 +545,7 @@ pub fn ids_learned_after_launch(panes: &[(u32, String, String)]) -> Vec<bool> {
         .map(|(root_pid, agent, id)| {
             entries
                 .as_deref()
-                .is_some_and(|entries| learned_after_launch(entries, *root_pid, agent, id))
+                .is_some_and(|index| learned_after_launch(index.entries(), *root_pid, agent, id))
         })
         .collect()
 }
@@ -730,7 +730,7 @@ fn omo_conversation_owner_by_open_files(
     sessions: &[(String, u32)],
 ) -> Option<String> {
     let entries = process_table_entries()?;
-    let owner_by_pid = session_by_descendant_pid(&entries, sessions);
+    let owner_by_pid = session_by_descendant_pid(entries.entries(), sessions);
     if owner_by_pid.is_empty() {
         return None;
     }
@@ -1275,21 +1275,20 @@ fn is_valid_opencode_session_id(id: &str) -> bool {
 }
 
 fn opencode_session_id_from_sqlite(db_path: &Path, cwd: &str) -> Option<String> {
-    let escaped_cwd = cwd.replace('\'', "''");
-    let query = format!(
-        "SELECT id FROM session WHERE directory = '{}' ORDER BY time_updated DESC LIMIT 1;",
-        escaped_cwd
-    );
-    let sqlite3 = resolve_tool("sqlite3")?;
-    let stdout = probe_stdout(
-        "sqlite3",
-        ferryx_foundation::util::no_window_command(sqlite3)
-            .arg(db_path)
-            .arg(&query),
-    )?;
-
-    let stdout = String::from_utf8(stdout).ok()?;
-    let id = stdout.trim().lines().next()?.trim();
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+    let id: String = conn
+        .query_row(
+            "SELECT id FROM session WHERE directory = ?1 ORDER BY time_updated DESC LIMIT 1;",
+            [cwd],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let id = id.trim();
     if is_valid_opencode_session_id(id) {
         Some(id.to_string())
     } else {
@@ -2847,5 +2846,72 @@ mod tests {
         assert!(!is_valid_opencode_session_id("ses_"));
         assert!(!is_valid_opencode_session_id("ses_has space"));
         assert!(!is_valid_opencode_session_id("ses_has;semi"));
+    }
+
+    #[test]
+    fn opencode_session_id_from_sqlite_reads_in_process_and_handles_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE session(id TEXT, directory TEXT, time_updated INTEGER);")
+            .unwrap();
+        let tricky_cwd = "/tmp/o'brien/project";
+        conn.execute(
+            "INSERT INTO session VALUES('ses_older123456', ?1, 100)",
+            [tricky_cwd],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session VALUES('ses_newer654321', ?1, 200)",
+            [tricky_cwd],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session VALUES('invalid_latest', ?1, 300)",
+            [tricky_cwd],
+        )
+        .unwrap();
+        // Latest row has an invalid session id, so `LIMIT 1` returns it and validation rejects it.
+        assert_eq!(opencode_session_id_from_sqlite(&db_path, tricky_cwd), None);
+        conn.execute("DELETE FROM session WHERE id = 'invalid_latest'", [])
+            .unwrap();
+        assert_eq!(
+            opencode_session_id_from_sqlite(&db_path, tricky_cwd),
+            Some("ses_newer654321".to_string())
+        );
+        assert_eq!(
+            opencode_session_id_from_sqlite(&db_path, "/tmp/missing"),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_opencode_discovery_sqlite_50_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT, directory TEXT, time_updated INTEGER);
+             CREATE INDEX idx_session_dir_updated ON session(directory, time_updated DESC);",
+        )
+        .unwrap();
+        for i in 0..1_000i64 {
+            conn.execute(
+                "INSERT INTO session VALUES(?1, ?2, ?3)",
+                rusqlite::params![format!("ses_bench{i:06}"), format!("/tmp/proj_{i}"), i],
+            )
+            .unwrap();
+        }
+        let start = std::time::Instant::now();
+        for i in 0..50i64 {
+            let found = opencode_session_id_from_sqlite(&db_path, &format!("/tmp/proj_{i}"));
+            assert!(found.is_some());
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH opencode_discovery_sqlite_50_probes total_ms={elapsed_ms:.3} per_probe_ms={:.4}",
+            elapsed_ms / 50.0
+        );
     }
 }

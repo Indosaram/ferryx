@@ -396,6 +396,14 @@ impl RegistryStore {
                  record_json TEXT NOT NULL,
                  updated_rev INTEGER NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_profiles_updated_rev
+                 ON profiles(updated_rev, profile_id, record_json);
+             CREATE INDEX IF NOT EXISTS idx_spaces_updated_rev
+                 ON spaces(updated_rev, space_id, record_json);
+             CREATE INDEX IF NOT EXISTS idx_folders_updated_rev
+                 ON folders(updated_rev, folder_id, record_json);
+             CREATE INDEX IF NOT EXISTS idx_shared_tabs_updated_rev
+                 ON shared_tabs(updated_rev, tab_id, record_json);
              CREATE TABLE IF NOT EXISTS instances (
                  tab_id TEXT PRIMARY KEY,
                  browser_id TEXT NOT NULL,
@@ -540,26 +548,33 @@ impl RegistryStore {
     ) -> Result<(u64, SharedSyncBatch), BrowserRegistryError> {
         let revision = conn_revision(&self.conn)?;
         let since_i64 = i64::try_from(since_rev).unwrap_or(i64::MAX);
-        let profiles = query_records_since::<SharedProfileRecord>(
+        // Query in index order `(updated_rev, <id>)` so SQLite always seeks via the covering
+        // `idx_*_updated_rev` index without a temp B-tree or `ANALYZE`, then sort the small
+        // delta slice in Rust to preserve exact primary-key order.
+        let mut profiles = query_records_since::<SharedProfileRecord>(
             &self.conn,
-            "SELECT record_json FROM profiles WHERE updated_rev > ?1 ORDER BY profile_id",
+            "SELECT record_json FROM profiles WHERE updated_rev > ?1 ORDER BY updated_rev, profile_id",
             since_i64,
         )?;
-        let spaces = query_records_since::<SharedSpaceRecord>(
+        profiles.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+        let mut spaces = query_records_since::<SharedSpaceRecord>(
             &self.conn,
-            "SELECT record_json FROM spaces WHERE updated_rev > ?1 ORDER BY space_id",
+            "SELECT record_json FROM spaces WHERE updated_rev > ?1 ORDER BY updated_rev, space_id",
             since_i64,
         )?;
-        let folders = query_records_since::<SharedFolderRecord>(
+        spaces.sort_by(|a, b| a.space_id.cmp(&b.space_id));
+        let mut folders = query_records_since::<SharedFolderRecord>(
             &self.conn,
-            "SELECT record_json FROM folders WHERE updated_rev > ?1 ORDER BY folder_id",
+            "SELECT record_json FROM folders WHERE updated_rev > ?1 ORDER BY updated_rev, folder_id",
             since_i64,
         )?;
-        let tabs = query_records_since::<SharedTabRecord>(
+        folders.sort_by(|a, b| a.folder_id.cmp(&b.folder_id));
+        let mut tabs = query_records_since::<SharedTabRecord>(
             &self.conn,
-            "SELECT record_json FROM shared_tabs WHERE updated_rev > ?1 ORDER BY tab_id",
+            "SELECT record_json FROM shared_tabs WHERE updated_rev > ?1 ORDER BY updated_rev, tab_id",
             since_i64,
         )?;
+        tabs.sort_by(|a, b| a.tab_id.cmp(&b.tab_id));
         Ok((
             revision,
             SharedSyncBatch {
@@ -3809,7 +3824,7 @@ fn query_records_since<T: serde::de::DeserializeOwned>(
     sql: &str,
     since_rev: i64,
 ) -> Result<Vec<T>, BrowserRegistryError> {
-    let mut stmt = conn.prepare(sql).map_err(storage_err)?;
+    let mut stmt = conn.prepare_cached(sql).map_err(storage_err)?;
     let rows = stmt
         .query_map(params![since_rev], |row| row.get::<_, String>(0))
         .map_err(storage_err)?;

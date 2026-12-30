@@ -8,8 +8,12 @@ use crate::composition::PhysicalBounds;
 struct GrowableVertexBuffer {
     buffer: Option<wgpu::Buffer>,
     capacity_bytes: u64,
+    last_version: Option<u64>,
+    last_len: u64,
     #[cfg(test)]
     allocations: usize,
+    #[cfg(test)]
+    uploads: usize,
 }
 
 impl GrowableVertexBuffer {
@@ -19,11 +23,19 @@ impl GrowableVertexBuffer {
         queue: &wgpu::Queue,
         label: &'static str,
         bytes: &[u8],
+        version: Option<u64>,
     ) -> Option<u64> {
         if bytes.is_empty() {
+            self.last_version = version;
+            self.last_len = 0;
             return None;
         }
         let needed = bytes.len() as u64;
+        if let Some(ver) = version {
+            if self.buffer.is_some() && self.last_version == Some(ver) && self.last_len == needed {
+                return Some(needed);
+            }
+        }
         if self.buffer.is_none() || self.capacity_bytes < needed {
             let capacity = needed
                 .checked_next_power_of_two()
@@ -44,6 +56,12 @@ impl GrowableVertexBuffer {
         }
         let buf = self.buffer.as_ref().expect("vertex buffer allocated");
         queue.write_buffer(buf, 0, bytes);
+        self.last_version = version;
+        self.last_len = needed;
+        #[cfg(test)]
+        {
+            self.uploads += 1;
+        }
         Some(needed)
     }
 
@@ -63,6 +81,7 @@ pub struct FrameVertexBuffers {
     glyph: GrowableVertexBuffer,
     overlay: GrowableVertexBuffer,
     occluder: GrowableVertexBuffer,
+    last_screen_size: Option<(u32, u32)>,
 }
 
 #[cfg(test)]
@@ -73,6 +92,15 @@ impl FrameVertexBuffers {
             self.glyph.allocations,
             self.overlay.allocations,
             self.occluder.allocations,
+        )
+    }
+
+    pub fn upload_counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.bg.uploads,
+            self.glyph.uploads,
+            self.overlay.uploads,
+            self.occluder.uploads,
         )
     }
 }
@@ -99,6 +127,8 @@ pub struct TerminalPassOptions<'a> {
     pub overlay: &'a [RectInstance],
     pub images: &'a [ImageDraw],
     pub image_occluders: &'a [RectInstance],
+    pub bg_version: Option<u64>,
+    pub glyph_version: Option<u64>,
 }
 
 pub fn encode_terminal_passes(
@@ -127,6 +157,8 @@ pub fn encode_terminal_passes(
             overlay: &[],
             images: &[],
             image_occluders: &[],
+            bg_version: None,
+            glyph_version: None,
         },
     );
 }
@@ -160,34 +192,47 @@ pub fn encode_terminal_passes_with_surface_options(
         overlay,
         images,
         image_occluders,
+        bg_version,
+        glyph_version,
     } = options;
-    queue.write_buffer(
-        uniform_buf,
-        0,
-        bytemuck::bytes_of(&ScreenUniform {
-            screen_size: [w as f32, h as f32],
-            _pad: [0.0, 0.0],
-        }),
+    if vertex_buffers.last_screen_size != Some((w, h)) {
+        queue.write_buffer(
+            uniform_buf,
+            0,
+            bytemuck::bytes_of(&ScreenUniform {
+                screen_size: [w as f32, h as f32],
+                _pad: [0.0, 0.0],
+            }),
+        );
+        vertex_buffers.last_screen_size = Some((w, h));
+    }
+    let bg_bytes = vertex_buffers.bg.upload(
+        device,
+        queue,
+        "Background Buffer",
+        bytemuck::cast_slice(bg),
+        bg_version,
     );
-    let bg_bytes =
-        vertex_buffers
-            .bg
-            .upload(device, queue, "Background Buffer", bytemuck::cast_slice(bg));
-    let glyph_bytes =
-        vertex_buffers
-            .glyph
-            .upload(device, queue, "Glyph Buffer", bytemuck::cast_slice(glyph));
+    let glyph_bytes = vertex_buffers.glyph.upload(
+        device,
+        queue,
+        "Glyph Buffer",
+        bytemuck::cast_slice(glyph),
+        glyph_version,
+    );
     let overlay_bytes = vertex_buffers.overlay.upload(
         device,
         queue,
         "Overlay Buffer",
         bytemuck::cast_slice(overlay),
+        None,
     );
     let occluder_bytes = vertex_buffers.occluder.upload(
         device,
         queue,
         "Kitty background occluders",
         bytemuck::cast_slice(image_occluders),
+        None,
     );
     let (bg_pipe, glyph_pipe) = pipelines.get_pipelines(format);
     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

@@ -220,6 +220,22 @@ export function applyMailDensity(value: "comfortable" | "compact") {
 }
 
 export const MAIL_FONT_SIZE_VAR = "--mail-base-font-size";
+export const MAIL_SIDEBAR_WIDTH_VAR = "--mail-sidebar-width";
+export const MAIL_EMAIL_LIST_WIDTH_VAR = "--mail-email-list-width";
+
+function setMailPaneCssVar(varName: string, value: string | null, paneSelector: string): void {
+  if (typeof document === "undefined") return;
+  const roots = document.querySelectorAll<HTMLElement>(".mail-root");
+  for (const root of roots) {
+    if (value === null) root.style.removeProperty(varName);
+    else root.style.setProperty(varName, value);
+  }
+  const pane = document.querySelector<HTMLElement>(paneSelector);
+  if (pane) {
+    if (value === null) pane.style.removeProperty(varName);
+    else pane.style.setProperty(varName, value);
+  }
+}
 
 export function useSettings(): UseSettingsReturn {
   const [prefs, setPrefs] = useState<MailBehaviorPrefs>(() => getSynchronousPrefs());
@@ -237,6 +253,10 @@ export function useSettings(): UseSettingsReturn {
   const [isEmailListResizing, setIsEmailListResizing] = useState(false);
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+  // Live drag widths stay in refs + CSS custom properties during pointermove so
+  // 60–120Hz dragging never triggers per-frame React re-renders; committed once on pointerup.
+  const liveSidebarWidthRef = useRef<number | null>(null);
+  const liveEmailListWidthRef = useRef<number | null>(null);
 
   const refreshPrefs = useCallback(() => {
     void loadMailBehaviorPrefs().then((loaded) => {
@@ -273,12 +293,30 @@ export function useSettings(): UseSettingsReturn {
 
   useEffect(() => {
     if (!isResizing) return;
+    let rafId: number | null = null;
     const handleMouseMove = (event: PointerEvent) => {
-      setPrefs((current) => ({ ...current, sidebar_width: Math.min(Math.max(event.clientX, 200), 400) }));
+      const width = Math.min(Math.max(event.clientX, 200), 400);
+      liveSidebarWidthRef.current = width;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          const pending = liveSidebarWidthRef.current;
+          if (pending !== null) {
+            setMailPaneCssVar(MAIL_SIDEBAR_WIDTH_VAR, `${pending}px`, "[data-mail-sidebar-pane]");
+          }
+        });
+      }
     };
     const handleMouseUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      const committed = liveSidebarWidthRef.current ?? prefsRef.current.sidebar_width;
+      liveSidebarWidthRef.current = null;
+      setMailPaneCssVar(MAIL_SIDEBAR_WIDTH_VAR, null, "[data-mail-sidebar-pane]");
       setIsResizing(false);
-      persistPref("sidebar_width", prefsRef.current.sidebar_width);
+      persistPref("sidebar_width", committed);
     };
     // Pointer events cover mouse, touch and pen, so the handle drags on a touch screen too.
     document.addEventListener("pointermove", handleMouseMove);
@@ -287,6 +325,7 @@ export function useSettings(): UseSettingsReturn {
     document.addEventListener("lostpointercapture", handleMouseUp);
     window.addEventListener("blur", handleMouseUp);
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       document.removeEventListener("pointermove", handleMouseMove);
       document.removeEventListener("pointerup", handleMouseUp);
       document.removeEventListener("pointercancel", handleMouseUp);
@@ -297,16 +336,38 @@ export function useSettings(): UseSettingsReturn {
 
   useEffect(() => {
     if (!isEmailListResizing) return;
+    let cachedPane = document.querySelector<HTMLElement>("[data-email-list-pane]");
+    let cachedPaneLeft: number | null = cachedPane ? cachedPane.getBoundingClientRect().left : null;
+    let rafId: number | null = null;
     const handleMouseMove = (event: PointerEvent) => {
-      const pane = document.querySelector<HTMLElement>("[data-email-list-pane]");
-      if (!pane) return;
-      const proposed = event.clientX - pane.getBoundingClientRect().left;
+      if (cachedPaneLeft === null) {
+        cachedPane = document.querySelector<HTMLElement>("[data-email-list-pane]");
+        if (!cachedPane) return;
+        cachedPaneLeft = cachedPane.getBoundingClientRect().left;
+      }
+      const proposed = event.clientX - cachedPaneLeft;
       const width = Math.min(Math.max(proposed, EMAIL_LIST_WIDTH_MIN), EMAIL_LIST_WIDTH_MAX);
-      setPrefs((current) => ({ ...current, email_list_width: width }));
+      liveEmailListWidthRef.current = width;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          const pending = liveEmailListWidthRef.current;
+          if (pending !== null) {
+            setMailPaneCssVar(MAIL_EMAIL_LIST_WIDTH_VAR, `${pending}px`, "[data-email-list-pane]");
+          }
+        });
+      }
     };
     const handleMouseUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      const committed = liveEmailListWidthRef.current ?? prefsRef.current.email_list_width;
+      liveEmailListWidthRef.current = null;
+      setMailPaneCssVar(MAIL_EMAIL_LIST_WIDTH_VAR, null, "[data-email-list-pane]");
       setIsEmailListResizing(false);
-      persistPref("email_list_width", prefsRef.current.email_list_width);
+      persistPref("email_list_width", committed);
     };
     // Pointer events cover mouse, touch and pen, so the handle drags on a touch screen too.
     document.addEventListener("pointermove", handleMouseMove);
@@ -315,6 +376,7 @@ export function useSettings(): UseSettingsReturn {
     document.addEventListener("lostpointercapture", handleMouseUp);
     window.addEventListener("blur", handleMouseUp);
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       document.removeEventListener("pointermove", handleMouseMove);
       document.removeEventListener("pointerup", handleMouseUp);
       document.removeEventListener("pointercancel", handleMouseUp);
@@ -344,7 +406,9 @@ export function useSettings(): UseSettingsReturn {
         [5, 15, 30, 60].includes(minutes) ? minutes : 15,
       );
     },
-    sidebarWidth: prefs.sidebar_width,
+    get sidebarWidth() {
+      return liveSidebarWidthRef.current ?? prefs.sidebar_width;
+    },
     setSidebarWidth: (value) => {
       const clamped = Math.min(Math.max(value, 200), 400);
       persistPref("sidebar_width", clamped);
@@ -358,7 +422,9 @@ export function useSettings(): UseSettingsReturn {
       (event.currentTarget as Element | null)?.setPointerCapture?.(event.pointerId);
       setIsResizing(true);
     },
-    emailListWidth: prefs.email_list_width,
+    get emailListWidth() {
+      return liveEmailListWidthRef.current ?? prefs.email_list_width;
+    },
     setEmailListWidth: (value) => {
       const clamped = Math.min(Math.max(value, EMAIL_LIST_WIDTH_MIN), EMAIL_LIST_WIDTH_MAX);
       persistPref("email_list_width", clamped);

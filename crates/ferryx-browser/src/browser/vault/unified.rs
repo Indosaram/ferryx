@@ -5,6 +5,8 @@
 //! `reveal` or approved lease redemption, and every write is `item.add` / `item.update` / `item.delete` / `import`, each
 //! confirmed by the broker's own OS presence check.
 
+use std::collections::{HashMap, HashSet};
+
 use super::origin::{canonicalize_origin, origin_of_page, CredentialOrigin};
 use super::owner_client::{self, ImportCounts, OwnerLogin, OwnerTransport};
 use super::store::{validate, NewLogin, SaveKind, VaultCredential, VaultError, VaultItemSummary};
@@ -184,6 +186,35 @@ impl UnifiedStore {
             .map_or(SaveKind::New, |login| SaveKind::Update { id: login.id }))
     }
 
+    /// Batch version of [`Self::classify`]: fetches broker metadata once and matches every
+    /// candidate in O(1) via a hash map.
+    pub(crate) fn classify_many(
+        &self,
+        logins: &[NewLogin<'_>],
+    ) -> Result<Vec<SaveKind>, VaultError> {
+        if logins.is_empty() {
+            return Ok(Vec::new());
+        }
+        let saved = self.logins()?;
+        let mut by_key: HashMap<(&CredentialOrigin, &str), &str> =
+            HashMap::with_capacity(saved.len());
+        for item in &saved {
+            by_key
+                .entry((&item.origin, item.username.as_str()))
+                .or_insert(item.id.as_str());
+        }
+        Ok(logins
+            .iter()
+            .map(|login| {
+                by_key
+                    .get(&(login.origin, login.username))
+                    .map_or(SaveKind::New, |id| SaveKind::Update {
+                        id: (*id).to_owned(),
+                    })
+            })
+            .collect())
+    }
+
     /// Adds or updates the login and returns its id; nothing is read back.
     pub(crate) fn write_login(
         &self,
@@ -264,14 +295,14 @@ impl UnifiedStore {
         }
         let _writing = self.writes.lock();
         let saved = self.logins()?;
+        let existing: HashSet<(&CredentialOrigin, &str)> = saved
+            .iter()
+            .map(|item| (&item.origin, item.username.as_str()))
+            .collect();
         let new: Vec<NewLogin<'_>> = logins
             .iter()
             .copied()
-            .filter(|login| {
-                !saved
-                    .iter()
-                    .any(|item| &item.origin == login.origin && item.username == login.username)
-            })
+            .filter(|login| !existing.contains(&(login.origin, login.username)))
             .collect();
         let taken = logins.len() - new.len();
         let mut counts = if new.is_empty() {

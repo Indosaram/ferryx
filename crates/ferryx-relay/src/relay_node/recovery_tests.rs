@@ -302,3 +302,115 @@ async fn a_drain_moves_machines_to_the_named_node_while_that_takes_them() {
     assert_eq!(home(&control, "m3"), ("node-1".into(), last));
     assert!(recovery.drains.is_empty());
 }
+
+#[tokio::test]
+async fn targeted_route_queries_match_full_list_routes_and_preserve_drain_order() {
+    use super::super::control::read_routes_for_machines;
+    use ferryx_account::relay_routes::list_routes;
+    use std::collections::HashSet;
+
+    let (control, _recovery) = start().await;
+    register_node_in(control.dir(), "node-3", "https://node-3.relay.test").unwrap();
+    control.assign("m2", "node-1");
+    control.assign("m3", "node-2");
+    control.assign("m4", "node-1");
+    control.assign("m5", "node-3");
+
+    lease_read(control.dir(), |conn| {
+        let all = list_routes(conn)?;
+        // 1. Targeted PK lookup matches full list_routes filtered to any subset.
+        let wanted: HashSet<String> = ["m1", "m3", "m4", "missing"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let targeted = read_routes_for_machines(conn, &wanted)?;
+        let expected: HashMap<String, _> = all
+            .iter()
+            .filter(|r| wanted.contains(&r.machine_id))
+            .map(|r| (r.machine_id.clone(), r.clone()))
+            .collect();
+        assert_eq!(targeted, expected);
+        assert!(read_routes_for_machines(conn, &HashSet::new())?.is_empty());
+
+        // 2. Recovery helpers match exact node membership, counts, and earliest-epoch drain order.
+        assert!(has_routes_for_node(conn, "node-1")?);
+        assert_eq!(count_routes_for_node(conn, "node-1")?, 3);
+        assert_eq!(first_route_for_node(conn, "node-1")?.as_deref(), Some("m1"));
+        assert_eq!(count_routes_for_node(conn, "node-2")?, 1);
+        assert_eq!(first_route_for_node(conn, "node-2")?.as_deref(), Some("m3"));
+        assert!(!has_routes_for_node(conn, "node-99")?);
+        assert_eq!(count_routes_for_node(conn, "node-99")?, 0);
+        assert_eq!(first_route_for_node(conn, "node-99")?, None);
+        Ok::<_, RouteError>(())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_targeted_route_queries_10k_cluster() {
+    use super::super::control::read_routes_for_machines;
+    use ferryx_account::relay_routes::list_routes;
+    use std::collections::HashSet;
+
+    const NODES: usize = 10;
+    const MACHINES: usize = 10_000;
+    let (control, _recovery) = start().await;
+    for n in 3..=NODES {
+        register_node_in(
+            control.dir(),
+            &format!("node-{n}"),
+            &format!("https://node-{n}.relay.test"),
+        )
+        .unwrap();
+    }
+    let mut node1_ids = HashSet::new();
+    lease_transaction(control.dir(), |tx| {
+        for i in 0..MACHINES {
+            let machine_id = format!("bench-m-{i:05}");
+            let node_id = format!("node-{}", (i % NODES) + 1);
+            if node_id == "node-1" {
+                node1_ids.insert(machine_id.clone());
+            }
+            tx.execute(
+                "INSERT INTO machine_routes (machine_id, node_id, route_epoch, updated_at) \
+                 VALUES (?1, ?2, ?3, 1)",
+                params![machine_id, node_id, (i + 100) as i64],
+            )
+            .map_err(|e| RouteError::Store(e.to_string()))?;
+        }
+        Ok::<_, RouteError>(())
+    })
+    .unwrap();
+
+    lease_read(control.dir(), |conn| {
+        let t0 = Instant::now();
+        let baseline: HashMap<String, _> = list_routes(conn)?
+            .into_iter()
+            .filter(|r| node1_ids.contains(&r.machine_id))
+            .map(|r| (r.machine_id.clone(), r))
+            .collect();
+        let base_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let targeted = read_routes_for_machines(conn, &node1_ids)?;
+        let targeted_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        let first = first_route_for_node(conn, "node-1")?;
+        let first_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(targeted.len(), baseline.len());
+        assert!(first.is_some());
+        println!(
+            "10WH_BENCH control_read_routes_10k machines={} node_machines={} baseline_ms={:.3} targeted_ms={:.3} first_route_ms={:.3}",
+            MACHINES,
+            node1_ids.len(),
+            base_ms,
+            targeted_ms,
+            first_ms
+        );
+        Ok::<_, RouteError>(())
+    })
+    .unwrap();
+}

@@ -6,9 +6,8 @@
 // effort, and images for models that read them.
 // Desktop draws the threads as a fixed left column beside the chat; the phone shows the list, then
 // one thread. The desktop workspace and the phone panel both render it.
-import { Brain, ChevronDown, CornerLeftUp, Gauge, Plus, Shield, ShieldAlert, X } from "lucide-react";
+import { Brain, ChevronDown, CornerLeftUp, Plus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { createPortal } from "react-dom";
 
 import { cn } from "../../lib/cn";
 import { openExternal, safeExternalUrl } from "../../lib/externalLinks";
@@ -19,7 +18,6 @@ import { useVoiceConversation } from "../../lib/useVoiceConversation";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { type DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { type ChatAttachment, type ChatWorkItem, type ToolStatus } from "../../remote/chat/MobileChatComponents";
-import { MobileSheet } from "../../remote/chat/MobileSheet";
 import { imageActionHandlers } from "../../remote/chat/messages/imageActions";
 import {
   adoptDraft,
@@ -57,9 +55,9 @@ import {
   type ThreadDetail,
   type TurnAttachment,
 } from "../../lib/supervisorChatTypes";
-import { readModelFavorites, writeModelFavorites } from "../../lib/supervisorModelFavorites";
 import { elapsedLabel } from "../../lib/supervisorPanel/timeFormat";
 import { chatDensityClasses, ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
+import type { ComposerAccessMode, ComposerSettings } from "../../remote/chat/composer/ComposerSettingPills";
 import { isImageFile } from "../../remote/chat/composer/composerLimits";
 import type { MobileChatMessageProps } from "../../remote/chat/MobileChatMessage";
 import { MobileChatWorkspace } from "../../remote/chat/MobileChatWorkspace";
@@ -86,13 +84,9 @@ import {
 import { FoldedChildrenSection } from "./FoldedChildrenSection";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import {
-  effortLabel,
-  HarnessLogo,
   modelLabel,
   pickerHarnesses,
   resolveEffort,
-  SupervisorEffortPicker,
-  SupervisorModelPicker,
   type StagedImage,
 } from "./SupervisorModelPicker";
 import { SyncedMemoryDrawer } from "./SyncedMemoryDrawer";
@@ -190,15 +184,6 @@ type SendError = {
   readonly action: ErrorAction | null;
 };
 
-/** Where a desktop composer menu is drawn inside the chat panel, in px. */
-type PopoverPosition = { readonly bottom: number; readonly width: number; readonly left?: number; readonly right?: number };
-const POPOVER_FALLBACK: Record<"access" | "model" | "effort", PopoverPosition> = {
-  access: { bottom: 64, left: 16, width: 256 },
-  model: { bottom: 64, right: 16, width: 406 },
-  effort: { bottom: 64, right: 16, width: 256 },
-};
-const POPOVER_MARGIN = 8;
-
 type DeferredQueuedRow = {
   readonly requestId: string;
   readonly threadId: string;
@@ -236,13 +221,8 @@ const NEW_THREAD_KEY = "";
 const isPlainText = (file: File) => file.type.split(";")[0]?.trim().toLowerCase() === "text/plain";
 const MAX_IMAGE_MB = MAX_TURN_IMAGE_BYTES / (1024 * 1024);
 
-const ACCESS_MODES: Record<PermissionMode, { readonly label: string; readonly description: string }> = {
-  supervised: { label: "Supervised", description: "Ask before commands and file changes." },
-  full_access: { label: "Full access", description: "Allow commands and edits without prompts." },
-  auto: { label: "Auto", description: "Approve routine actions; ask before others." },
-  plan: { label: "Plan", description: "Plan only; change nothing." },
-};
 const OFFERED_ACCESS_MODES: readonly PermissionMode[] = ["supervised", "full_access"];
+const composerAccess = (mode: PermissionMode): ComposerAccessMode => (mode === "full_access" ? "full-access" : mode);
 
 /** A new thread is named after the first message, cut at a word near 60 characters. */
 function threadTitleFrom(prompt: string): string {
@@ -411,20 +391,11 @@ export function SupervisorChatSurface({
   const [sendError, setSendError] = useState<SendError | null>(null);
   const [deferredQueued, setDeferredQueued] = useState<DeferredQueuedRow | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
-  const [composerMenu, setComposerMenu] = useState<"access" | "model" | "effort" | null>(null);
-  const [sheetHost, setSheetHost] = useState<Element | null>(null);
-  const [popoverStyle, setPopoverStyle] = useState<PopoverPosition | null>(null);
   const [threadPickerOpen, setThreadPickerOpen] = useState(false);
   const [attachNote, setAttachNote] = useState<string | null>(null);
-  const [favorites, setFavorites] = useState<readonly string[]>(readModelFavorites);
   const [sentTurnImages, setSentTurnImages] = useState<readonly SentTurnImageRecord[]>([]);
   const sentTurnImagesRef = useRef(sentTurnImages);
   sentTurnImagesRef.current = sentTurnImages;
-  const mainPanelRef = useRef<HTMLDivElement>(null);
-  const accessTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const effortTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const popoverRef = useRef<HTMLDivElement | null>(null);
   const threadPickerRef = useRef<HTMLDivElement | null>(null);
   const detailTicket = useRef(0);
   const threadsTicket = useRef(0);
@@ -434,62 +405,6 @@ export function SupervisorChatSurface({
   const outboxRef = useRef(outbox);
   outboxRef.current = outbox;
   const sendingRef = useRef(false);
-
-  useEffect(() => {
-    if (mobile || composerMenu === null) {
-      setPopoverStyle(null);
-      return;
-    }
-    const updatePosition = () => {
-      const container = mainPanelRef.current;
-      const trigger = { access: accessTriggerRef, model: modelTriggerRef, effort: effortTriggerRef }[composerMenu].current;
-      if (!container || !trigger) return;
-      const containerRect = container.getBoundingClientRect();
-      const triggerRect = trigger.getBoundingClientRect();
-      if (containerRect.width === 0 && containerRect.height === 0) {
-        setPopoverStyle(POPOVER_FALLBACK[composerMenu]);
-        return;
-      }
-      const bottom = Math.max(12, Math.round(containerRect.bottom - triggerRect.top + 8));
-      // The panel can be narrower than the menu: it shrinks to fit and stays between both edges.
-      const width = Math.min(POPOVER_FALLBACK[composerMenu].width, containerRect.width - 2 * POPOVER_MARGIN);
-      const wanted = composerMenu === "access" ? triggerRect.left : triggerRect.right - width;
-      const left = Math.min(wanted - containerRect.left, containerRect.width - width - POPOVER_MARGIN);
-      setPopoverStyle({ bottom, width, left: Math.max(POPOVER_MARGIN, Math.round(left)) });
-    };
-    updatePosition();
-    window.addEventListener("resize", updatePosition);
-    return () => window.removeEventListener("resize", updatePosition);
-  }, [composerMenu, mobile]);
-
-  useEffect(() => {
-    if (composerMenu === null || mobile) return;
-    const onPointer = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (
-        popoverRef.current?.contains(target) ||
-        accessTriggerRef.current?.contains(target) ||
-        modelTriggerRef.current?.contains(target) ||
-        effortTriggerRef.current?.contains(target)
-      ) {
-        return;
-      }
-      setComposerMenu(null);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      setComposerMenu(null);
-      if (popoverRef.current?.contains(document.activeElement)) {
-        (composerMenu === "effort" ? effortTriggerRef : composerMenu === "model" ? modelTriggerRef : accessTriggerRef).current?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", onPointer);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onPointer);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [composerMenu, mobile]);
 
   useEffect(() => {
     if (!threadPickerOpen) return;
@@ -1265,14 +1180,6 @@ export function SupervisorChatSurface({
     setStagedImages(target, stagedImages(target.supervisorId, target.threadId).filter((image) => image.id !== id));
   }, []);
 
-  const toggleFavorite = useCallback((key: string) => {
-    setFavorites((current) => {
-      const next = current.includes(key) ? current.filter((entry) => entry !== key) : [...current, key];
-      writeModelFavorites(next);
-      return next;
-    });
-  }, []);
-
   const discardOutbox = async (requestId: string) => {
     if (discardingId) return;
     setDiscardingId(requestId);
@@ -1532,10 +1439,6 @@ export function SupervisorChatSurface({
   const hasImages = images.length > 0;
   const modelText = composerModel ? modelLabel(composerModel) : modelId;
   const modelName = modelText ?? "This model";
-  const access = ACCESS_MODES[accessMode];
-  const AccessIcon = accessMode === "full_access" ? ShieldAlert : Shield;
-  const controlClass = mobile ? "h-11 min-w-11" : "h-7 min-w-7";
-
   const sentPrompts = useMemo(
     () => turns.filter((turn) => turn.role === "user" && turn.content.trim().length > 0).map((turn) => turn.content),
     [turns],
@@ -1985,197 +1888,44 @@ export function SupervisorChatSurface({
       </p>
     ) : undefined;
 
-  const composerLeftControls = (
-    <button
-      ref={accessTriggerRef}
-      type="button"
-      data-testid="chat-access-mode"
-      data-mode={accessMode}
-      aria-label={`Access: ${access.label}`}
-      title={mobile ? access.label : access.description}
-      aria-haspopup={mobile ? "dialog" : "menu"}
-      aria-expanded={composerMenu === "access"}
-      disabled={readOnly}
-      onClick={(event) => {
-        if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
-        setComposerMenu((open) => (open === "access" ? null : "access"));
-      }}
-      className={cn(
-        "flex shrink-0 items-center justify-center gap-1.5 rounded-lg text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
-        controlClass,
-        mobile || compact ? "px-0" : "px-2",
-        accessMode === "full_access" && "text-chat-foreground",
-      )}
-    >
-      <AccessIcon aria-hidden className="size-4" />
-      {mobile || compact ? null : <span className="whitespace-nowrap text-xs">{access.label}</span>}
-    </button>
-  );
-
-  const composerModelTrigger =
-    composerHarness && (picksCore || composerHarness.models.length > 0) ? (
-      <div className="flex min-w-0 shrink items-center">
-        <button
-          ref={modelTriggerRef}
-          type="button"
-          data-testid="chat-model-chip"
-          aria-label={`${composerHarness.label}: ${modelText ?? "Default model"}`}
-          title={`${composerHarness.label} · ${modelText ?? "Default model"}`}
-          aria-haspopup="dialog"
-          aria-expanded={composerMenu === "model"}
-          disabled={readOnly}
-          onClick={(event) => {
-            if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
-            setComposerMenu((open) => (open === "model" ? null : "model"));
-          }}
-          className={cn(
-            "flex min-w-0 shrink items-center gap-[5px] rounded-lg text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
-            controlClass,
-            mobile ? "justify-center px-0" : "px-2",
-            composerMenu === "model" && "bg-chat-surface-hover",
-            !composerHarness.available && "text-chat-foreground-tertiary",
-          )}
-        >
-          <HarnessLogo logo={composerHarness.logo} className="size-4 shrink-0" />
-          {mobile ? null : (
-            <span data-testid="chat-model-label" className="min-w-0 truncate text-xs font-medium">
-              {modelText ?? composerHarness.label}
-            </span>
-          )}
-        </button>
-        {efforts.length > 1 ? (
-          <button
-            ref={effortTriggerRef}
-            type="button"
-            data-testid="chat-effort"
-            aria-label={`Effort: ${effortLabel(composerEffort)}`}
-            title={`Effort: ${effortLabel(composerEffort)}`}
-            aria-haspopup="dialog"
-            aria-expanded={composerMenu === "effort"}
-            disabled={readOnly}
-            onClick={(event) => {
-              if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
-              setComposerMenu((open) => (open === "effort" ? null : "effort"));
-            }}
-            className={cn(
-              "flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg text-xs text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
-              controlClass,
-              mobile ? "px-0" : "px-1.5",
-            )}
-          >
-            {mobile ? <Gauge aria-hidden className="size-4" /> : composerEffort === null ? "Effort" : effortLabel(composerEffort)}
-          </button>
-        ) : null}
-      </div>
-    ) : undefined;
-
-  const accessMenuOptions = (
-    <div
-      role="menu"
-      aria-label="Access mode"
-      data-testid="chat-access-menu"
-      className={cn(
-        "flex flex-col gap-0.5",
-        mobile
-          ? "w-full p-1"
-          : "w-full rounded-xl border border-chat-border bg-chat-surface p-1 shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
-      )}
-    >
-      {accessModes.map((mode) => {
-        const Icon = mode === "full_access" ? ShieldAlert : Shield;
-        const checked = mode === accessMode;
-        return (
-          <button
-            key={mode}
-            type="button"
-            role="menuitemradio"
-            aria-checked={checked}
-            data-testid={`chat-access-option-${mode}`}
-            onClick={() => {
-              setAccessByThread((current) => ({ ...current, [threadKey]: mode }));
-              setComposerMenu(null);
-            }}
-            className={cn(
-              "flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-              checked && "bg-chat-surface-raised",
-              mobile && "min-h-11 items-center",
-            )}
-          >
-            <Icon aria-hidden className={cn("size-4 shrink-0 text-chat-foreground-secondary", !mobile && "mt-0.5")} />
-            <span className="flex min-w-0 flex-col">
-              <span className={cn("font-medium text-chat-foreground", mobile ? "text-[15px]" : "text-[13px]")}>
-                {ACCESS_MODES[mode].label}
-              </span>
-              <span className="text-xs text-chat-foreground-secondary">{ACCESS_MODES[mode].description}</span>
-            </span>
-          </button>
-        );
-      })}
-    </div>
-  );
-
   const changeEffort = (effort: string) => setEffortByThread((current) => ({ ...current, [threadKey]: effort }));
-  const ranOn = storedHarnessId ?? offered[0]?.id;
-  const modelPickerElement = composerHarness ? (
-    <SupervisorModelPicker
-      harnesses={offered}
-      selectedHarnessId={composerHarness.id}
-      selectedModelId={modelId}
-      onSelect={(harnessId, id) => setPickByThread((current) => ({ ...current, [threadKey]: { harnessId, modelId: id } }))}
-      effort={composerEffort}
-      onEffortChange={changeEffort}
-      notice={
-        turns.length > 0 && composerHarness.id !== ranOn
-          ? `Next message starts a new ${composerHarness.label} session with the recent messages.`
-          : null
-      }
-      favorites={favorites}
-      onToggleFavorite={toggleFavorite}
-      mobile={mobile}
-    />
-  ) : null;
-
-  const effortPickerElement = <SupervisorEffortPicker efforts={efforts} effort={composerEffort} onEffortChange={changeEffort} mobile={mobile} />;
-
-  const mobileComposerSheets = mobile ? (
-    <>
-      <MobileSheet
-        open={composerMenu === "access"}
-        onOpenChange={(open) => {
-          if (!open) setComposerMenu(null);
-        }}
-        title="Access mode"
-        ariaLabel="Access mode"
-        testId="chat-access-sheet"
-      >
-        {composerMenu === "access" ? accessMenuOptions : null}
-      </MobileSheet>
-      <MobileSheet
-        open={composerMenu === "model" && composerHarness !== null}
-        onOpenChange={(open) => {
-          if (!open) setComposerMenu(null);
-        }}
-        title="Harness and model"
-        ariaLabel="Choose a harness and model"
-        testId="chat-model-sheet"
-        bodyPadding={false}
-      >
-        {composerMenu === "model" ? modelPickerElement : null}
-      </MobileSheet>
-      <MobileSheet
-        open={composerMenu === "effort" && efforts.length > 1}
-        onOpenChange={(open) => {
-          if (!open) setComposerMenu(null);
-        }}
-        title="Effort"
-        ariaLabel="Choose the effort"
-        testId="chat-effort-sheet"
-        bodyPadding={false}
-      >
-        {composerMenu === "effort" ? effortPickerElement : null}
-      </MobileSheet>
-    </>
-  ) : null;
+  const ranOn = offered.find((item) => item.id === storedHarnessId) ?? offered[0] ?? null;
+  const composerSettings: ComposerSettings = {
+    disabled: readOnly,
+    access: {
+      // A mode the thread was stored with shows as chosen even when the harness no longer offers it.
+      modes: (accessModes.includes(accessMode) ? accessModes : [accessMode, ...accessModes]).map(composerAccess),
+      current: composerAccess(accessMode),
+      onChange: (choice) => {
+        const mode = accessModes.find((item) => composerAccess(item) === choice);
+        if (mode) setAccessByThread((current) => ({ ...current, [threadKey]: mode }));
+      },
+    },
+    ...(composerHarness && (picksCore || composerHarness.models.length > 0)
+      ? {
+          model: {
+            harnesses: offered,
+            harnessId: composerHarness.id,
+            modelId,
+            modelName: modelText,
+            logo: composerHarness.logo,
+            // "omo-compatible (omo, senpi or pi in RPC mode)" is too long to head a phone sheet.
+            label: `${composerHarness.label.replace(/\s*\(.*\)$/, "")} model`,
+            placeholder: composerHarness.label,
+            onSelect: (harnessId, id) => setPickByThread((current) => ({ ...current, [threadKey]: { harnessId, modelId: id } })),
+            effort: composerEffort,
+            onEffortChange: changeEffort,
+            notice:
+              turns.length > 0 && composerHarness.id !== ranOn?.id
+                ? `Next message starts a new ${composerHarness.label} session with the recent messages.`
+                : null,
+          },
+        }
+      : {}),
+    ...(composerHarness && efforts.length > 1
+      ? { level: { testId: "composer-thinking-control", label: "Effort", levels: efforts, current: composerEffort, onChange: changeEffort } }
+      : {}),
+  };
 
   const workspaceBanner =
     banner || detailError ? (
@@ -2270,7 +2020,6 @@ export function SupervisorChatSurface({
 
   const main = (
     <div
-      ref={mainPanelRef}
       data-testid="chat-main-panel"
       onKeyDownCapture={(event) => {
         if (readOnly || event.altKey || event.nativeEvent.isComposing) return;
@@ -2327,8 +2076,8 @@ export function SupervisorChatSurface({
         composerAttachDisabled={readOnly || !imagesAccepted || images.length >= MAX_TURN_IMAGES}
         composerAttachTitle={imagesAccepted ? "Attach images" : `${modelName} can't read images`}
         composerAttachAccept="image/png,image/jpeg,image/webp"
-        composerLeftControls={composerLeftControls}
-        harnessTrigger={composerModelTrigger}
+        composerSettings={composerSettings}
+        agentType={ranOn?.logo}
         composerCardHeader={composerCardHeader}
         composerCardNotice={composerCardNotice}
         composerSubmitDisabled={(selectedId === null && newThreadDisabled) || (hasImages && !imagesAccepted)}
@@ -2343,39 +2092,6 @@ export function SupervisorChatSurface({
         dictationSuspended={readOnly}
         className="flex-1"
       />
-      {!mobile && composerMenu === "access" ? (
-        <div
-          ref={popoverRef}
-          data-slot="popover-popup"
-          data-native-terminal-yield="off"
-          style={popoverStyle ?? POPOVER_FALLBACK.access}
-          className="absolute z-40"
-        >
-          {accessMenuOptions}
-        </div>
-      ) : null}
-      {!mobile && composerMenu === "model" && modelPickerElement ? (
-        <div
-          ref={popoverRef}
-          data-slot="popover-popup"
-          data-native-terminal-yield="off"
-          style={popoverStyle ?? POPOVER_FALLBACK.model}
-          className="absolute z-40"
-        >
-          {modelPickerElement}
-        </div>
-      ) : null}
-      {!mobile && composerMenu === "effort" && efforts.length > 1 ? (
-        <div
-          ref={popoverRef}
-          data-slot="popover-popup"
-          data-native-terminal-yield="off"
-          style={popoverStyle ?? POPOVER_FALLBACK.effort}
-          className="absolute z-40"
-        >
-          {effortPickerElement}
-        </div>
-      ) : null}
     </div>
   );
 
@@ -2433,9 +2149,7 @@ export function SupervisorChatSurface({
           </div>
         ) : null}
         {showMain ? main : null}
-        {/* The phone's sheets open outside the scrolling footer so they are never clipped. */}
         {memoryDrawer}
-        {sheetHost ? createPortal(mobileComposerSheets, sheetHost) : mobileComposerSheets}
       </section>
     </ChatDensityProvider>
   );

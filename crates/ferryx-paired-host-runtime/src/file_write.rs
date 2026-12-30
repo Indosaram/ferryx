@@ -152,8 +152,9 @@ pub fn serve_host_write(
         }
         return Err(HostWriteError::StagingLost);
     }
-    write_at(&partial, request.offset, &bytes)?;
-    if !completing(request, &bytes) {
+    let is_complete = completing(request, &bytes);
+    write_at(&partial, request.offset, &bytes, is_complete)?;
+    if !is_complete {
         return Ok(m::FileWriteResult {
             path: resolved.to_string_lossy().into_owned(),
             offset: request.offset,
@@ -215,7 +216,7 @@ fn refuse_existing_destination(path: &Path) -> Result<(), HostWriteError> {
     }
 }
 
-fn write_at(path: &Path, offset: u64, bytes: &[u8]) -> Result<(), HostWriteError> {
+fn write_at(path: &Path, offset: u64, bytes: &[u8], sync: bool) -> Result<(), HostWriteError> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(HostWriteError::NotRegularFile);
@@ -226,7 +227,11 @@ fn write_at(path: &Path, offset: u64, bytes: &[u8]) -> Result<(), HostWriteError
     // after later chunks must only overwrite its own bytes, not cut theirs off.
     file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
     file.write_all(bytes).map_err(io_error)?;
-    file.sync_all().map_err(io_error)?;
+    // Only fsync once on the completing chunk right before atomic rename; a crash mid-upload
+    // discards the staging file and leaves the destination untouched.
+    if sync {
+        file.sync_all().map_err(io_error)?;
+    }
     Ok(())
 }
 
@@ -499,5 +504,124 @@ mod tests {
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_byte_single_and_multi_chunk_writes_publish_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 0-byte file completes on offset 0 with empty payload.
+        let empty = dir.path().join("empty.bin");
+        assert!(write(dir.path(), &empty, 0, 0, b""));
+        assert_eq!(std::fs::read(&empty).unwrap(), b"");
+
+        // Single-chunk file.
+        let single = dir.path().join("single.bin");
+        assert!(write(dir.path(), &single, 0, 7, b"1234567"));
+        assert_eq!(std::fs::read(&single).unwrap(), b"1234567");
+
+        // Multi-chunk with out-of-order intermediate staging chunks before completing chunk.
+        let multi = dir.path().join("multi.bin");
+        let upload_id = uuid::Uuid::new_v4().to_string();
+        let make_req = |offset: u64, bytes: &[u8]| m::FileWriteRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            path: multi.to_string_lossy().into_owned(),
+            upload_id: upload_id.clone(),
+            offset,
+            total_bytes: 12,
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        };
+        assert!(
+            !serve_host_write(&make_req(4, b"EFGH"), Some(dir.path()))
+                .unwrap()
+                .complete
+        );
+        assert!(
+            !serve_host_write(&make_req(0, b"ABCD"), Some(dir.path()))
+                .unwrap()
+                .complete
+        );
+        assert!(
+            !multi.exists(),
+            "destination must not exist before final chunk"
+        );
+        assert!(
+            serve_host_write(&make_req(8, b"IJKL"), Some(dir.path()))
+                .unwrap()
+                .complete
+        );
+        assert_eq!(std::fs::read(&multi).unwrap(), b"ABCDEFGHIJKL");
+    }
+
+    #[test]
+    fn aborted_multi_chunk_upload_leaves_existing_destination_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("important.txt");
+        std::fs::write(&dest, b"original-content").unwrap();
+
+        let upload_id = uuid::Uuid::new_v4().to_string();
+        let partial = dir.path().join(staging_name(&upload_id, "partial"));
+        let make_req = |offset: u64, bytes: &[u8]| m::FileWriteRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            path: dest.to_string_lossy().into_owned(),
+            upload_id: upload_id.clone(),
+            offset,
+            total_bytes: 12,
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        };
+
+        // Upload writes two non-completing chunks, then drops before the final chunk.
+        assert!(
+            !serve_host_write(&make_req(0, b"NEW0"), Some(dir.path()))
+                .unwrap()
+                .complete
+        );
+        assert!(
+            !serve_host_write(&make_req(4, b"NEW1"), Some(dir.path()))
+                .unwrap()
+                .complete
+        );
+        assert!(partial.exists(), "staging file holds incomplete upload");
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"original-content",
+            "aborted upload must never corrupt or replace existing destination"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_serve_host_write_10mib_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        let upload_id = uuid::Uuid::new_v4().to_string();
+        let total = 10 * 1024 * 1024u64;
+        let chunk_len = m::FILE_WRITE_CHUNK_MAX_BYTES as usize;
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0xABu8; chunk_len]);
+        let start = std::time::Instant::now();
+        let mut offset = 0u64;
+        let mut completed = false;
+        while offset < total {
+            let req = m::FileWriteRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                path: dest.to_string_lossy().into_owned(),
+                upload_id: upload_id.clone(),
+                offset,
+                total_bytes: total,
+                data: data_b64.clone(),
+            };
+            let res = serve_host_write(&req, Some(dir.path())).unwrap();
+            completed = res.complete;
+            offset += chunk_len as u64;
+        }
+        let elapsed = start.elapsed();
+        assert!(completed);
+        assert_eq!(std::fs::metadata(&dest).unwrap().len(), total);
+        let mib_per_s = 10.0 / elapsed.as_secs_f64();
+        eprintln!(
+            "10WH_BENCH file_write_10mib elapsed_ms={:.2} mib_per_s={:.2}",
+            elapsed.as_secs_f64() * 1000.0,
+            mib_per_s
+        );
     }
 }

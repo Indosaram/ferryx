@@ -62,7 +62,8 @@
   function method(iface, name) { return part(iface, name, 'value'); }
   function getter(iface, name) { return part(iface, name, 'get'); }
   function setter(iface, name) { return part(iface, name, 'set'); }
-  function call(fn, self, args) { return apply(fn, self, args || []); }
+  var EMPTY = [];
+  function call(fn, self, args) { return apply(fn, self, args || EMPTY); }
   // A pristine accessor where the engine exposes one, else a plain read.
   function read(get, self, name) { return get ? call(get, self) : self[name]; }
   var defineOwn = P.Object.defineProperty;
@@ -216,9 +217,10 @@
     if (!style) try { style = window.getComputedStyle(el); } catch (error) { style = null; }
     return !!style && (style.display === 'none' || style.visibility === 'hidden');
   }
+  var VISIBILITY_OPTS = dict({ visibilityProperty: true });
   function hidden(el) {
     if (M.visible) {
-      try { return !call(M.visible, el, [dict({ visibilityProperty: true })]); } catch (error) { /* walk below */ }
+      try { return !call(M.visible, el, [VISIBILITY_OPTS]); } catch (error) { /* walk below */ }
     }
     for (var node = el; node; node = call(M.parent, node)) if (hiddenSelf(node)) return true;
     return false;
@@ -482,8 +484,16 @@
   M.elQsa = method('Element', 'querySelectorAll');
   M.href = getter('HTMLAnchorElement', 'href');
   M.imgSrc = getter('HTMLImageElement', 'src');
+  var READ_PARA_TAGS = dict({ p: 1, pre: 1, blockquote: 1, td: 1 });
+  var READ_LEAD_WS = new P.RegExp('^\\s');
+  var READ_TRAIL_WS = new P.RegExp('\\s$');
   function readText(el) { return clean(call(M.text, el), READ_UNBOUNDED); }
-  function hinted(re, el) { return call(M.test, re, [(attr(el, 'class') || '') + ' ' + (attr(el, 'id') || '')]); }
+  function classIdOf(el) {
+    var cls = attr(el, 'class') || '';
+    var id = attr(el, 'id') || '';
+    if (!cls && !id) return '';
+    return cls + ' ' + id;
+  }
   // Page chrome: navigation, sidebars, footers, menus and blocks whose class or id names them
   // (unless it also names content). `strict` also drops <header>, for the best-effort read of a
   // whole body, where the header is the site's banner rather than an article's.
@@ -491,62 +501,166 @@
     if (READ_CHROME[tag] || (strict && tag === 'header')) return true;
     var role = attr(el, 'role');
     if (role && READ_CHROME_ROLES[call(M.lower, call(M.trim, role))]) return true;
-    return hinted(READ_NEGATIVE, el) && !hinted(READ_POSITIVE, el);
+    var hint = classIdOf(el);
+    return !!hint && call(M.test, READ_NEGATIVE, [hint]) && !call(M.test, READ_POSITIVE, [hint]);
   }
-  function insideChrome(el, body) {
-    for (var node = el; node && node !== body; node = call(M.parent, node)) {
-      if (isChrome(node, tagOf(node), false)) return true;
-    }
-    return false;
-  }
-  function linkDensity(el) {
-    var total = readText(el).length;
-    if (!total) return 1;
-    var links = 0;
-    each(call(M.elQsa, el, ['a']), function (a) { links += readText(a).length; });
-    return links / total;
-  }
-  function initialScore(el) {
-    var tag = tagOf(el);
+  function initialScore(el, tag) {
     var score = 0;
     if (tag === 'article' || tag === 'main' || attr(el, 'role') === 'main') score += 10;
     else if (tag === 'div' || tag === 'section') score += 5;
     else if (tag === 'pre' || tag === 'td' || tag === 'blockquote') score += 3;
     else if (tag === 'ol' || tag === 'ul' || tag === 'dl' || tag === 'li' || tag === 'form' || tag === 'address') score -= 3;
-    if (hinted(READ_POSITIVE, el)) score += 25;
-    if (hinted(READ_NEGATIVE, el)) score -= 25;
+    var hint = classIdOf(el);
+    if (hint) {
+      if (call(M.test, READ_POSITIVE, [hint])) score += 25;
+      if (call(M.test, READ_NEGATIVE, [hint])) score -= 25;
+    }
     return score;
   }
   // The element holding the page's main content, or null when no container holds enough
-  // paragraph text to count as an article.
+  // paragraph text to count as an article. Single-pass iterative post-order DFS accumulates exact
+  // whitespace-collapsed text lengths, comma counts, and descendant <a> link lengths in O(N)
+  // without repeated ancestor chrome walks or subtree `textContent`/`querySelectorAll` scans.
   function mainContent(body) {
     var scores = new P.Map();
+    var heldByNode = new P.Map();
     var candidates = [];
-    var paragraphs = [];
-    each(call(M.elQsa, body, ['p,pre,blockquote,td']), function (p) {
-      var text = readText(p);
-      if (text.length < 25 || insideChrome(p, body) || hidden(p)) return true;
-      push(paragraphs, { el: p, length: text.length });
-      var length = text.length;
-      var score = call(M.split, text, [',']).length + (length >= 300 ? 3 : length >= 200 ? 2 : length >= 100 ? 1 : 0);
-      var node = call(M.parent, p);
-      for (var level = 1; node && level <= 3; level += 1) {
-        var entry = call(M.mapGet, scores, [node]);
-        if (entry === undefined) {
-          entry = { el: node, score: initialScore(node) };
-          call(M.mapSet, scores, [node, entry]);
-          push(candidates, entry);
+
+    var sNode = new P.Array();
+    var sKids = new P.Array();
+    var sIdx = new P.Array();
+    var sLen = new P.Array();
+    var sTag = new P.Array();
+    var sChrome = new P.Array();
+    var sTextLen = new P.Array();
+    var sLeadWs = new P.Array();
+    var sTrailWs = new P.Array();
+    var sLinkLen = new P.Array();
+    var sCommas = new P.Array();
+    var sHeld = new P.Array();
+
+    var rootKids = call(M.childNodes, body);
+    sNode[0] = body;
+    sKids[0] = rootKids;
+    sIdx[0] = 0;
+    sLen[0] = call(M.listLength, rootKids);
+    sTag[0] = tagOf(body);
+    sChrome[0] = false;
+    sTextLen[0] = 0;
+    sLeadWs[0] = false;
+    sTrailWs[0] = false;
+    sLinkLen[0] = 0;
+    sCommas[0] = 0;
+    sHeld[0] = 0;
+    var sp = 0;
+
+    while (sp >= 0) {
+      var idx = sIdx[sp];
+      if (idx < sLen[sp]) {
+        var child = sKids[sp][idx];
+        sIdx[sp] = idx + 1;
+        var type = call(M.nodeType, child);
+        if (type === 3 || type === 4) {
+          var data = '' + call(M.data, child);
+          var dataLen = data.length;
+          if (dataLen > 0) {
+            var cleaned = call(M.trim, call(M.replace, data, [SPACES, ' ']));
+            var tLen = cleaned.length;
+            if (tLen > 0) {
+              var tLeadWs = tLen !== dataLen && call(M.test, READ_LEAD_WS, [data]);
+              var tTrailWs = tLen !== dataLen && call(M.test, READ_TRAIL_WS, [data]);
+              if (sTextLen[sp] === 0) {
+                sLeadWs[sp] = sLeadWs[sp] || tLeadWs;
+                sTextLen[sp] = tLen;
+              } else {
+                sTextLen[sp] += tLen + (sTrailWs[sp] || tLeadWs ? 1 : 0);
+              }
+              sTrailWs[sp] = tTrailWs;
+              if (call(M.indexOf, cleaned, [',']) !== -1) {
+                sCommas[sp] += call(M.split, cleaned, [',']).length - 1;
+              }
+            } else {
+              if (sTextLen[sp] === 0) sLeadWs[sp] = true;
+              sTrailWs[sp] = true;
+            }
+          }
+        } else if (type === 1) {
+          var cTag = tagOf(child);
+          var cKids = call(M.childNodes, child);
+          var nextSp = sp + 1;
+          sNode[nextSp] = child;
+          sKids[nextSp] = cKids;
+          sIdx[nextSp] = 0;
+          sLen[nextSp] = call(M.listLength, cKids);
+          sTag[nextSp] = cTag;
+          sChrome[nextSp] = sChrome[sp] || isChrome(child, cTag, false);
+          sTextLen[nextSp] = 0;
+          sLeadWs[nextSp] = false;
+          sTrailWs[nextSp] = false;
+          sLinkLen[nextSp] = 0;
+          sCommas[nextSp] = 0;
+          sHeld[nextSp] = 0;
+          sp = nextSp;
         }
-        entry.score += score / level;
-        if (node === body) break;
-        node = call(M.parent, node);
+      } else {
+        var node = sNode[sp];
+        var tag = sTag[sp];
+        var nTextLen = sTextLen[sp];
+        var nLeadWs = sLeadWs[sp];
+        var nTrailWs = sTrailWs[sp];
+        var nLinkLen = sLinkLen[sp];
+        var nCommas = sCommas[sp];
+        var nHeld = sHeld[sp];
+
+        if (sp > 0 && !sChrome[sp] && READ_PARA_TAGS[tag] && nTextLen >= 25 && !hidden(node)) {
+          nHeld += nTextLen;
+          var pScore = (nCommas + 1) + (nTextLen >= 300 ? 3 : nTextLen >= 200 ? 2 : nTextLen >= 100 ? 1 : 0);
+          for (var level = 1; level <= 3 && sp - level >= 0; level += 1) {
+            var anc = sNode[sp - level];
+            var entry = call(M.mapGet, scores, [anc]);
+            if (entry === undefined) {
+              entry = { el: anc, score: initialScore(anc, sTag[sp - level]), density: 1 };
+              call(M.mapSet, scores, [anc, entry]);
+              push(candidates, entry);
+            }
+            entry.score += pScore / level;
+          }
+        }
+
+        var scored = call(M.mapGet, scores, [node]);
+        if (scored !== undefined) {
+          scored.density = nTextLen === 0 ? 1 : nLinkLen / nTextLen;
+          call(M.mapSet, heldByNode, [node, nHeld]);
+        } else if (tag === 'article' && nHeld > 0) {
+          call(M.mapSet, heldByNode, [node, nHeld]);
+        }
+
+        if (sp > 0) {
+          var parentSp = sp - 1;
+          if (nTextLen > 0) {
+            if (sTextLen[parentSp] === 0) {
+              sLeadWs[parentSp] = sLeadWs[parentSp] || nLeadWs;
+              sTextLen[parentSp] = nTextLen;
+            } else {
+              sTextLen[parentSp] += nTextLen + (sTrailWs[parentSp] || nLeadWs ? 1 : 0);
+            }
+            sTrailWs[parentSp] = nTrailWs;
+          } else if (nLeadWs || nTrailWs) {
+            if (sTextLen[parentSp] === 0) sLeadWs[parentSp] = true;
+            sTrailWs[parentSp] = true;
+          }
+          sCommas[parentSp] += nCommas;
+          sLinkLen[parentSp] += nLinkLen + (tag === 'a' ? nTextLen : 0);
+          sHeld[parentSp] += nHeld;
+        }
+        sp -= 1;
       }
-      return true;
-    });
+    }
+
     var best = null;
     var bestScore = 0;
     for (var c = 0; c < candidates.length; c += 1) {
-      var weighted = candidates[c].score * (1 - linkDensity(candidates[c].el));
+      var weighted = candidates[c].score * (1 - candidates[c].density);
       if (weighted > bestScore) { best = candidates[c].el; bestScore = weighted; }
     }
     if (!best) return null;
@@ -554,10 +668,7 @@
     for (var up = best; up && up !== body; up = call(M.parent, up)) {
       if (tagOf(up) === 'article') { best = up; break; }
     }
-    var held = 0;
-    for (var i = 0; i < paragraphs.length; i += 1) {
-      if (call(M.contains, best, [paragraphs[i].el])) held += paragraphs[i].length;
-    }
+    var held = call(M.mapGet, heldByNode, [best]) || 0;
     return held >= READ_ARTICLE_CHARS ? best : null;
   }
   function safeUrl(url) {

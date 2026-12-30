@@ -35,6 +35,12 @@ import {
 /** How long a revealed value stays on screen. */
 export const REVEAL_MS = 20_000;
 
+/** Maximum concurrent `listVaultItemVersions` IPCs so large vaults never storm the broker. */
+const MAX_CONCURRENT_VERSION_FETCHES = 4;
+
+/** Cap initial eager conflict-version probes on mount to the first visible page; remaining items load on demand. */
+const INITIAL_VERSION_CHECK_LIMIT = 25;
+
 /**
  * Adds, shows, edits, resolves conflicts on, restores, and removes agent-visible items.
  *
@@ -52,24 +58,85 @@ export function VaultSecretsSection() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [listed, setListed] = useState<boolean | null>(null);
+  const loadedVersionByIdRef = useRef<Map<string, number>>(new Map());
+  const versionLoadSeqRef = useRef(0);
 
-  const loadVersionsFor = useCallback((items: VaultSecretSummary[]) => {
+  const loadVersionsFor = useCallback((items: VaultSecretSummary[], forceIds?: ReadonlySet<string>) => {
+    const seq = ++versionLoadSeqRef.current;
     if (items.length === 0) {
+      loadedVersionByIdRef.current.clear();
       setVersionsById({});
       return;
     }
-    void Promise.all(
-      items.map((item) =>
-        listVaultItemVersions(item.id)
-          .then((versions) => [item.id, versions] as const)
-          .catch(() => null),
-      ),
-    ).then((entries) => {
-      const next: Record<string, VaultItemVersionSummary[]> = {};
-      for (const entry of entries) {
-        if (entry) next[entry[0]] = entry[1];
+
+    const activeIds = new Set(items.map((item) => item.id));
+    for (const cachedId of loadedVersionByIdRef.current.keys()) {
+      if (!activeIds.has(cachedId)) loadedVersionByIdRef.current.delete(cachedId);
+    }
+
+    const candidates: VaultSecretSummary[] = [];
+    const seen = new Set<string>();
+    const consider = (item: VaultSecretSummary, force: boolean) => {
+      if (seen.has(item.id)) return;
+      if (!force && loadedVersionByIdRef.current.get(item.id) === item.version) return;
+      seen.add(item.id);
+      candidates.push(item);
+    };
+
+    if (forceIds && forceIds.size > 0) {
+      for (const item of items) {
+        if (forceIds.has(item.id)) consider(item, true);
       }
-      setVersionsById(next);
+    }
+    const eagerLimit = Math.min(items.length, INITIAL_VERSION_CHECK_LIMIT);
+    for (let i = 0; i < eagerLimit; i += 1) {
+      consider(items[i], false);
+    }
+
+    if (candidates.length === 0) {
+      setVersionsById((prev) => {
+        let changed = false;
+        const pruned: Record<string, VaultItemVersionSummary[]> = {};
+        for (const [id, versions] of Object.entries(prev)) {
+          if (activeIds.has(id)) pruned[id] = versions;
+          else changed = true;
+        }
+        return changed ? pruned : prev;
+      });
+      return;
+    }
+
+    let cursor = 0;
+    const fetched: Array<readonly [string, number, VaultItemVersionSummary[]]> = [];
+    const workerCount = Math.min(MAX_CONCURRENT_VERSION_FETCHES, candidates.length);
+    const runWorker = async () => {
+      while (cursor < candidates.length) {
+        if (seq !== versionLoadSeqRef.current) return;
+        const item = candidates[cursor];
+        cursor += 1;
+        try {
+          const versions = await listVaultItemVersions(item.id);
+          if (seq !== versionLoadSeqRef.current) return;
+          fetched.push([item.id, item.version, versions] as const);
+        } catch {
+          // Ignore per-item version fetch failures; the row still renders.
+        }
+      }
+    };
+
+    void Promise.all(Array.from({ length: workerCount }, () => runWorker())).then(() => {
+      if (seq !== versionLoadSeqRef.current) return;
+      setVersionsById((prev) => {
+        const next: Record<string, VaultItemVersionSummary[]> = {};
+        for (const [id, versions] of Object.entries(prev)) {
+          if (activeIds.has(id)) next[id] = versions;
+        }
+        for (const [id, version, versions] of fetched) {
+          loadedVersionByIdRef.current.set(id, version);
+          next[id] = versions;
+        }
+        return next;
+      });
     });
   }, []);
 
@@ -80,12 +147,12 @@ export function VaultSecretsSection() {
   }, []);
 
   const load = useCallback(
-    () =>
+    (forceIds?: ReadonlySet<string>) =>
       listVaultSecrets().then(
         (next) => {
           setSecrets(next);
           setListed(true);
-          loadVersionsFor(next);
+          loadVersionsFor(next, forceIds);
         },
         (failure: unknown) => {
           setListed(false);
@@ -95,13 +162,14 @@ export function VaultSecretsSection() {
     [loadVersionsFor],
   );
 
-  const reloadAll = useCallback(() => {
-    void load();
+  const reloadAll = useCallback((forceIds?: ReadonlySet<string>) => {
+    void load(forceIds);
     loadRestorable();
   }, [load, loadRestorable]);
 
   useEffect(() => {
     let cancelled = false;
+    const loadedVersionCache = loadedVersionByIdRef.current;
     void load();
     void listRestorableVaultItems()
       .then((items) => {
@@ -120,6 +188,8 @@ export function VaultSecretsSection() {
       .catch(() => undefined);
     return () => {
       cancelled = true;
+      versionLoadSeqRef.current += 1;
+      loadedVersionCache.clear();
       setForm(EMPTY_VAULT_ITEM);
     };
   }, [load]);
@@ -146,6 +216,7 @@ export function VaultSecretsSection() {
     setError(null);
     void deleteVaultSecret(id).then(
       () => {
+        loadedVersionByIdRef.current.delete(id);
         setSecrets((prev) => prev.filter((item) => item.id !== id));
         setVersionsById((prev) => {
           const next = { ...prev };
@@ -164,7 +235,7 @@ export function VaultSecretsSection() {
     setError(null);
     void restoreVaultItem(id, rev)
       .then(
-        () => reloadAll(),
+        () => reloadAll(new Set([id])),
         (failure: unknown) => setError(describeVaultError(failure)),
       )
       .finally(() => setRestoringKey(null));
@@ -228,7 +299,11 @@ export function VaultSecretsSection() {
                       size="sm"
                       onClick={() => {
                         setForm(EMPTY_VAULT_ITEM);
-                        setEditingId(editingId === secret.id ? null : secret.id);
+                        const nextEditingId = editingId === secret.id ? null : secret.id;
+                        setEditingId(nextEditingId);
+                        if (nextEditingId && loadedVersionByIdRef.current.get(secret.id) !== secret.version) {
+                          loadVersionsFor([secret], new Set([secret.id]));
+                        }
                       }}
                       data-testid="vault-secret-edit"
                       aria-label={`Edit ${secret.title}`}
@@ -255,7 +330,7 @@ export function VaultSecretsSection() {
                       onClose={() => setEditingId(null)}
                       onSaved={() => {
                         setEditingId(null);
-                        void load();
+                        void load(new Set([secret.id]));
                       }}
                     />
                   ) : null}
@@ -264,7 +339,7 @@ export function VaultSecretsSection() {
                       item={secret}
                       versions={liveVersions}
                       deviceNames={deviceNames}
-                      onResolved={() => reloadAll()}
+                      onResolved={() => reloadAll(new Set([secret.id]))}
                       onError={setError}
                     />
                   ) : null}

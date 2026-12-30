@@ -21,12 +21,15 @@ import { AlertText, MicroButton, SettingsGroup } from "./primitives";
 const MIN_LENGTH = 8;
 const MAX_LENGTH = 128;
 const DEFAULT_LENGTH = 20;
+const SEARCH_DEBOUNCE_MS = 150;
+const PASSWORD_PAGE_SIZE = 50;
 
 /** Lists, edits and deletes the browser logins saved for this machine. */
 export function BrowserPasswordsGroup() {
   const [status, setStatus] = useState<VaultStatus | null>(null);
   const [items, setItems] = useState<VaultItemSummary[]>([]);
   const [query, setQuery] = useState("");
+  const [visibleLimit, setVisibleLimit] = useState(PASSWORD_PAGE_SIZE);
   const [revealed, setRevealed] = useState<Record<string, string>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
@@ -36,6 +39,7 @@ export function BrowserPasswordsGroup() {
   const [length, setLength] = useState(String(DEFAULT_LENGTH));
   const [generated, setGenerated] = useState<GeneratedPassword | null>(null);
   const listSeq = useRef(0);
+  const searchTimerRef = useRef<number | null>(null);
 
   const fail = useCallback((failure: unknown) => setError(describeBrowserError(failure)), []);
 
@@ -47,6 +51,7 @@ export function BrowserPasswordsGroup() {
         (next) => {
           if (seq !== listSeq.current) return;
           setItems(next);
+          setVisibleLimit(PASSWORD_PAGE_SIZE);
           setError(null);
         },
         (failure: unknown) => {
@@ -55,6 +60,19 @@ export function BrowserPasswordsGroup() {
       );
     },
     [fail],
+  );
+
+  const scheduleRefresh = useCallback(
+    (text: string) => {
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current);
+      }
+      searchTimerRef.current = window.setTimeout(() => {
+        searchTimerRef.current = null;
+        refresh(text);
+      }, SEARCH_DEBOUNCE_MS);
+    },
+    [refresh],
   );
 
   useEffect(() => {
@@ -75,6 +93,10 @@ export function BrowserPasswordsGroup() {
     return () => {
       cancelled = true;
       listSeq.current += 1;
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
+      }
     };
   }, [refresh]);
 
@@ -145,13 +167,15 @@ export function BrowserPasswordsGroup() {
     </AlertText>
   );
 
+  const visibleItems = items.length > visibleLimit ? items.slice(0, visibleLimit) : items;
+
   const loginsBody = (
       <div className="flex flex-col gap-3">
         <Input
           value={query}
           onChange={(event) => {
             setQuery(event.target.value);
-            refresh(event.target.value);
+            scheduleRefresh(event.target.value);
           }}
           placeholder="Search saved passwords"
           aria-label="Search saved passwords"
@@ -165,7 +189,7 @@ export function BrowserPasswordsGroup() {
           </div>
         ) : (
           <div className="divide-y divide-border">
-            {items.map((item) => {
+            {visibleItems.map((item) => {
               const editing = editingId === item.id;
               return (
                 <div key={item.id} data-testid="vault-row" className="flex flex-col gap-1.5 py-2.5">
@@ -285,6 +309,18 @@ export function BrowserPasswordsGroup() {
                 </div>
               );
             })}
+            {items.length > visibleLimit ? (
+              <div className="py-2 text-center">
+                <MicroButton
+                  type="button"
+                  variant="outline"
+                  onClick={() => setVisibleLimit((prev) => prev + PASSWORD_PAGE_SIZE)}
+                  data-testid="vault-show-more"
+                >
+                  Show more ({items.length - visibleLimit} remaining)
+                </MicroButton>
+              </div>
+            ) : null}
           </div>
         )}
 

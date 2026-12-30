@@ -6,13 +6,19 @@ use ferryx_rd_proto::CursorUpdate;
 #[derive(Default)]
 pub(super) struct ShapeCache {
     last: Option<CursorShape>,
-    /// When `mac_shape` last rasterized successfully; the 240 Hz poll reuses
-    /// that result for `MAC_SHAPE_INTERVAL` instead of redrawing every tick.
+    /// When `mac_shape` last rasterized successfully; used as a fallback
+    /// throttle only when `CGSCurrentCursorSeed` is unavailable.
     #[cfg(target_os = "macos")]
     rasterized_at: Option<std::time::Instant>,
+    /// Last macOS CoreGraphics cursor seed (`CGSCurrentCursorSeed`) observed
+    /// across a completed rasterization. While unchanged and `last` is present,
+    /// `mac_shape` skips AppKit/CoreGraphics rasterization and allocations.
+    #[cfg(any(target_os = "macos", test))]
+    mac_seed: Option<i32>,
 }
 
-/// Below one 60 Hz frame, so a changed cursor still lands within one tick.
+/// Below one 60 Hz frame, so a changed cursor still lands within one tick when
+/// falling back to time-based throttling.
 #[cfg(target_os = "macos")]
 const MAC_SHAPE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
 
@@ -37,15 +43,47 @@ impl ShapeCache {
         self.last = Some(shape.clone());
         (shape.shape_id, Some(shape))
     }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn cached_for_seed(&self, seed: Option<i32>) -> Option<(u32, Option<CursorShape>)> {
+        let seed = seed?;
+        let last = self.last.as_ref()?;
+        if self.mac_seed == Some(seed) {
+            Some((last.shape_id, None))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn record_seed(&mut self, seed: Option<i32>) {
+        self.mac_seed = seed;
+    }
 }
+
+/// 20-bit fixed-point reciprocal table for bit-exact unpremultiplication:
+/// `((u64::from(c) * u64::from(RECIP_ALPHA[a]) + (1 << 19)) >> 20).min(255)`
+/// matches `(u32::from(c) * 255 + a / 2) / a` for every `(c, a)` in `0..=255 x 1..=254`.
+const RECIP_ALPHA: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        table[a] = (((255u64 << 20) + (a as u64 - 1)) / a as u64) as u32;
+        a += 1;
+    }
+    table
+};
 
 fn straight_alpha(rgba: &mut [u8]) {
     for pixel in rgba.chunks_exact_mut(4) {
-        let alpha = u32::from(pixel[3]);
+        let alpha = pixel[3];
+        if alpha == 0 || alpha == 255 {
+            continue;
+        }
+        let recip = u64::from(RECIP_ALPHA[usize::from(alpha)]);
         for channel in &mut pixel[..3] {
-            if let Some(straight) = (u32::from(*channel) * 255 + alpha / 2).checked_div(alpha) {
-                *channel = straight.min(255) as u8;
-            }
+            let straight = (u64::from(*channel) * recip + (1 << 19)) >> 20;
+            *channel = straight.min(255) as u8;
         }
     }
 }
@@ -127,6 +165,25 @@ fn image_geometry(
 }
 
 #[cfg(target_os = "macos")]
+fn mac_cursor_seed() -> Option<i32> {
+    use std::sync::OnceLock;
+    type SeedFn = unsafe extern "C" fn() -> i32;
+    static SEED_FN: OnceLock<Option<SeedFn>> = OnceLock::new();
+    let func = *SEED_FN.get_or_init(|| unsafe {
+        let sym = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"CGSCurrentCursorSeed\0".as_ptr().cast(),
+        );
+        if sym.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut std::ffi::c_void, SeedFn>(sym))
+        }
+    });
+    func.map(|f| unsafe { f() })
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn mac_shape(cache: &mut ShapeCache) -> Option<(u32, Option<CursorShape>)> {
     use core_graphics::geometry::CGRect;
     use objc2_app_kit::NSCursor;
@@ -151,12 +208,19 @@ pub(super) fn mac_shape(cache: &mut ShapeCache) -> Option<(u32, Option<CursorSha
         fn CGContextScaleCTM(context: *mut c_void, x: f64, y: f64);
         fn CGContextRelease(context: *mut c_void);
     }
-    if let (Some(at), Some(last)) = (cache.rasterized_at, &cache.last) {
-        if at.elapsed() < MAC_SHAPE_INTERVAL {
-            return Some((last.shape_id, None));
+    let seed = mac_cursor_seed();
+    if let Some(cached) = cache.cached_for_seed(seed) {
+        return Some(cached);
+    }
+    if seed.is_none() {
+        if let (Some(at), Some(last)) = (cache.rasterized_at, &cache.last) {
+            if at.elapsed() < MAC_SHAPE_INTERVAL {
+                return Some((last.shape_id, None));
+            }
         }
     }
     cache.rasterized_at = None;
+    cache.record_seed(None);
     let sampled = objc2::rc::autoreleasepool(|_| unsafe {
         // This getter does not create an event tap and needs no Input Monitoring
         // permission. It is deprecated, but still the only system-wide AppKit getter.
@@ -225,6 +289,11 @@ pub(super) fn mac_shape(cache: &mut ShapeCache) -> Option<(u32, Option<CursorSha
     });
     if sampled.is_some() {
         cache.rasterized_at = Some(std::time::Instant::now());
+        // Only pin the seed if it remained unchanged across rasterization so a
+        // mid-flight cursor change is never cached stale.
+        if seed.is_some() && mac_cursor_seed() == seed {
+            cache.record_seed(seed);
+        }
     }
     sampled
 }
@@ -649,5 +718,107 @@ mod tests {
         let mut pixels = [64, 32, 0, 128, 255, 1, 2, 255];
         straight_alpha(&mut pixels);
         assert_eq!(pixels, [128, 64, 0, 128, 255, 1, 2, 255]);
+    }
+
+    #[test]
+    fn straight_alpha_lut_matches_exact_division_for_all_inputs() {
+        for alpha in 0u8..=255 {
+            let mut buf = Vec::with_capacity(256 * 4);
+            for ch in 0u8..=255 {
+                buf.extend_from_slice(&[ch, ch.wrapping_add(37), ch.wrapping_add(91), alpha]);
+            }
+            let mut expected = buf.clone();
+            for px in expected.chunks_exact_mut(4) {
+                let a = u32::from(px[3]);
+                for c in &mut px[..3] {
+                    if let Some(straight) = (u32::from(*c) * 255 + a / 2).checked_div(a) {
+                        *c = straight.min(255) as u8;
+                    }
+                }
+            }
+            straight_alpha(&mut buf);
+            assert_eq!(buf, expected, "mismatch for alpha={alpha}");
+        }
+        // Trailing non-4-aligned bytes must not panic.
+        let mut short = [10u8, 20, 30];
+        straight_alpha(&mut short);
+        assert_eq!(short, [10, 20, 30]);
+    }
+
+    #[test]
+    fn mac_seed_cache_hits_static_invalidates_on_change_and_handles_missing_seed() {
+        let mut cache = ShapeCache::default();
+        // Cold cache never hits even with a seed.
+        assert_eq!(cache.cached_for_seed(Some(42)), None);
+        assert_eq!(cache.cached_for_seed(None), None);
+
+        let shape_a = CursorShape {
+            shape_id: 0,
+            width: 2,
+            height: 2,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![255; 16],
+        };
+        let (id_a, sent_a) = cache.update(shape_a);
+        assert!(sent_a.is_some());
+        cache.record_seed(Some(42));
+
+        // Same seed hits immediately without emitting a new shape.
+        assert_eq!(cache.cached_for_seed(Some(42)), Some((id_a, None)));
+        // Changed seed or unavailable seed (None) forces re-rasterization.
+        assert_eq!(cache.cached_for_seed(Some(43)), None);
+        assert_eq!(cache.cached_for_seed(Some(-1)), None);
+        assert_eq!(cache.cached_for_seed(None), None);
+
+        // Negative / wrapped i32 seeds work identically.
+        cache.record_seed(Some(i32::MIN));
+        assert_eq!(cache.cached_for_seed(Some(i32::MIN)), Some((id_a, None)));
+        cache.record_seed(None);
+        assert_eq!(cache.cached_for_seed(Some(i32::MIN)), None);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_cursor_straight_alpha_and_seed_cache() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut rgba = vec![0u8; 128 * 128 * 4];
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            let alpha = ((i % 256) as u8).max(1);
+            px[0] = ((i * 3) as u8).min(alpha);
+            px[1] = ((i * 7) as u8).min(alpha);
+            px[2] = ((i * 11) as u8).min(alpha);
+            px[3] = alpha;
+        }
+        let iters = 1_000u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let mut work = rgba.clone();
+            straight_alpha(black_box(&mut work));
+            black_box(&work);
+        }
+        let straight_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+
+        let mut cache = ShapeCache::default();
+        let _ = cache.update(CursorShape {
+            shape_id: 0,
+            width: 128,
+            height: 128,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba,
+        });
+        cache.record_seed(Some(1024));
+        let seed_iters = 100_000u32;
+        let t1 = Instant::now();
+        for _ in 0..seed_iters {
+            black_box(cache.cached_for_seed(black_box(Some(1024))));
+        }
+        let seed_ns = t1.elapsed().as_secs_f64() * 1e9 / f64::from(seed_iters);
+        println!(
+            "10WH_BENCH cursor_straight_alpha_128x128_us={straight_us:.2} cursor_seed_cache_hit_ns={seed_ns:.2}"
+        );
     }
 }

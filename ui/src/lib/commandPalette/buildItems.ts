@@ -1,4 +1,4 @@
-import { fuzzyScore } from "../fuzzy";
+import { compileFuzzyQuery, matchCompiledTarget, type FuzzyRange } from "../fuzzy";
 import type { PaletteFilteredItem, PaletteItem, PaletteScope, PaletteSection } from "./types";
 
 export const PALETTE_SCOPE_PREFIXES: ReadonlyArray<{
@@ -179,18 +179,31 @@ function buildSearchSections(
     { bestEnabledScore: number; bestAnyScore: number; firstOrder: number; rows: Array<PaletteFilteredItem & { index: number }> }
   >();
 
-  items.forEach((item, index) => {
-    const aliases = [
-      ...(item.subtitle ? [item.subtitle] : []),
-      ...(item.aliases ?? []),
-    ];
-    const match = fuzzyScore(query, item.title, aliases);
-    if (!match) return;
+  const compiledQuery = compileFuzzyQuery(query);
+  const ALIAS_FACTOR = 0.8;
 
-    const subtitleRanges =
-      match.ranges.length === 0 && item.subtitle
-        ? (fuzzyScore(query, item.subtitle)?.ranges ?? [])
-        : [];
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!;
+    let best = matchCompiledTarget(compiledQuery, item.title);
+    let subtitleHit: ReturnType<typeof matchCompiledTarget> = null;
+    if (item.subtitle) {
+      subtitleHit = matchCompiledTarget(compiledQuery, item.subtitle);
+      if (subtitleHit && (!best || subtitleHit.score * ALIAS_FACTOR > best.score)) {
+        best = { score: subtitleHit.score * ALIAS_FACTOR, ranges: [] };
+      }
+    }
+    if (item.aliases) {
+      for (let a = 0; a < item.aliases.length; a += 1) {
+        const hit = matchCompiledTarget(compiledQuery, item.aliases[a]!);
+        if (hit && (!best || hit.score * ALIAS_FACTOR > best.score)) {
+          best = { score: hit.score * ALIAS_FACTOR, ranges: [] };
+        }
+      }
+    }
+    if (!best) continue;
+
+    const subtitleRanges: FuzzyRange[] =
+      best.ranges.length === 0 && subtitleHit ? subtitleHit.ranges : [];
 
     const enabled = item.enabled !== false;
     const mruIndex = item.mruKey ? mruIndexByKey.get(item.mruKey) : undefined;
@@ -198,7 +211,7 @@ function buildSearchSections(
       ? MRU_SEARCH_BOOST * Math.max(0.2, 1 - mruIndex / 25)
       : 0;
     const attentionBoost = enabled && item.kind === "attention" ? ATTENTION_SEARCH_BOOST : 0;
-    const score = match.score + mruBoost + attentionBoost;
+    const score = best.score + mruBoost + attentionBoost;
 
     let group = bySection.get(item.section);
     if (!group) {
@@ -212,8 +225,8 @@ function buildSearchSections(
     }
     if (enabled && score > group.bestEnabledScore) group.bestEnabledScore = score;
     if (score > group.bestAnyScore) group.bestAnyScore = score;
-    group.rows.push({ item, ranges: match.ranges, subtitleRanges, score, index });
-  });
+    group.rows.push({ item, ranges: best.ranges, subtitleRanges, score, index });
+  }
 
   return [...bySection.entries()]
     .map(([label, group]) => {

@@ -2536,13 +2536,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             }
         }
         // The GUI watchdog paces its heartbeat by window visibility and focus.
+        // Moving or resizing a window does not change focus or minimized state; skipping
+        // Moved/Resized avoids synchronous window-enumeration storms at 120 Hz during drags.
         if window_registry::is_app_window_label(window.label())
             && matches!(
                 event,
-                tauri::WindowEvent::Focused(_)
-                    | tauri::WindowEvent::Moved(_)
-                    | tauri::WindowEvent::Resized(_)
-                    | tauri::WindowEvent::Destroyed
+                tauri::WindowEvent::Focused(_) | tauri::WindowEvent::Destroyed
             )
         {
             if let Some(watchdog) = window.try_state::<crate::watchdog::WatchdogHandle>() {
@@ -4513,21 +4512,178 @@ mod tests {
     }
 }
 
-/// Re-queries the window's refresh rate off the event loop (the macOS/GTK query hops
-/// back onto the main thread) and announces a genuine rate transition to that window.
+#[cfg(any(feature = "desktop", test))]
+const DISPLAY_REFRESH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
+
+#[cfg(any(feature = "desktop", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplayRefreshPoll {
+    Ready,
+    SleepUntil(std::time::Instant),
+    Cancelled,
+}
+
+/// Per-window trailing debounce coalescer for `WindowEvent::Moved`/`Resized`/`ScaleFactorChanged`.
+/// Rapid 120 Hz drags update an in-place deadline under a short mutex without spawning blocking
+/// tasks or bouncing through `run_on_main_thread` until the window settles.
+#[cfg(any(feature = "desktop", test))]
+struct DisplayRefreshCoalescer {
+    debounce: std::time::Duration,
+    pending: parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+#[cfg(any(feature = "desktop", test))]
+impl DisplayRefreshCoalescer {
+    fn new(debounce: std::time::Duration) -> Self {
+        Self {
+            debounce,
+            pending: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Records a move/resize event at `now`. Returns `Some(deadline)` only when no trailing timer
+    /// is currently armed for `label` (caller should spawn one timer); returns `None` when an
+    /// existing timer's deadline was pushed forward in-place.
+    fn schedule(&self, label: &str, now: std::time::Instant) -> Option<std::time::Instant> {
+        let deadline = now + self.debounce;
+        let mut pending = self.pending.lock();
+        if let Some(existing) = pending.get_mut(label) {
+            *existing = deadline;
+            None
+        } else {
+            pending.insert(label.to_owned(), deadline);
+            Some(deadline)
+        }
+    }
+
+    /// Checks whether the trailing debounce deadline for `label` has elapsed at `now`.
+    fn poll_ready(&self, label: &str, now: std::time::Instant) -> DisplayRefreshPoll {
+        let mut pending = self.pending.lock();
+        let Some(&deadline) = pending.get(label) else {
+            return DisplayRefreshPoll::Cancelled;
+        };
+        if now >= deadline {
+            pending.remove(label);
+            DisplayRefreshPoll::Ready
+        } else {
+            DisplayRefreshPoll::SleepUntil(deadline)
+        }
+    }
+
+    fn cancel(&self, label: &str) {
+        self.pending.lock().remove(label);
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn global_display_refresh_coalescer() -> &'static DisplayRefreshCoalescer {
+    static COALESCER: std::sync::OnceLock<DisplayRefreshCoalescer> = std::sync::OnceLock::new();
+    COALESCER.get_or_init(|| DisplayRefreshCoalescer::new(DISPLAY_REFRESH_DEBOUNCE))
+}
+
+/// Coalesces per-window refresh-rate re-queries with a trailing debounce and runs the native
+/// display query directly on the main thread once the move/resize settles (zero blocking-pool
+/// bounces during 120 Hz drags).
 #[cfg(feature = "desktop")]
 fn requery_display_refresh<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    let label = window.label().to_owned();
+    let Some(first_deadline) =
+        global_display_refresh_coalescer().schedule(&label, std::time::Instant::now())
+    else {
+        return;
+    };
     let window = window.clone();
-    tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(move || {
-        let info = crate::ipc::display_refresh::query_window_refresh_rate(&window);
-        if let Some(change) =
-            crate::ipc::display_refresh::global_refresh_hub().observe(window.label(), info)
-        {
-            if let Err(error) = window.emit("rd-display-refresh-changed", change) {
-                tracing::debug!(%error, "display refresh event failed");
+    tauri::async_runtime::spawn(async move {
+        let mut next_deadline = first_deadline;
+        loop {
+            let remaining = next_deadline.saturating_duration_since(std::time::Instant::now());
+            if !remaining.is_zero() {
+                tokio::time::sleep(remaining).await;
+            }
+            match global_display_refresh_coalescer().poll_ready(&label, std::time::Instant::now()) {
+                DisplayRefreshPoll::Cancelled => return,
+                DisplayRefreshPoll::SleepUntil(later) => next_deadline = later,
+                DisplayRefreshPoll::Ready => break,
             }
         }
-    }));
+        let query_window = window.clone();
+        if let Err(error) = window.run_on_main_thread(move || {
+            let info = crate::ipc::display_refresh::query_window_refresh_rate(&query_window);
+            if let Some(change) = crate::ipc::display_refresh::global_refresh_hub()
+                .observe(query_window.label(), info)
+            {
+                if let Err(error) = query_window.emit("rd-display-refresh-changed", change) {
+                    tracing::debug!(%error, "display refresh event failed");
+                }
+            }
+        }) {
+            tracing::debug!(%error, "display refresh main-thread dispatch failed");
+        }
+    });
+}
+
+#[cfg(feature = "desktop")]
+fn cancel_display_refresh_requery(label: &str) {
+    global_display_refresh_coalescer().cancel(label);
+}
+
+#[cfg(test)]
+mod display_refresh_coalescer_tests {
+    use super::{DisplayRefreshCoalescer, DisplayRefreshPoll, DISPLAY_REFRESH_DEBOUNCE};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn coalesces_120hz_drag_burst_into_single_trailing_dispatch() {
+        let coalescer = DisplayRefreshCoalescer::new(DISPLAY_REFRESH_DEBOUNCE);
+        let start = Instant::now();
+        let mut spawned = 0usize;
+        // 2 seconds at 120 Hz = 240 rapid move/resize events.
+        for i in 0..240u64 {
+            let at = start + Duration::from_micros(i * 8_333);
+            if coalescer.schedule("main", at).is_some() {
+                spawned += 1;
+            }
+        }
+        assert_eq!(
+            spawned, 1,
+            "240 rapid events must arm only 1 trailing timer"
+        );
+
+        let last_event = start + Duration::from_micros(239 * 8_333);
+        // Before trailing debounce elapses, timer must keep sleeping.
+        match coalescer.poll_ready("main", last_event + Duration::from_millis(50)) {
+            DisplayRefreshPoll::SleepUntil(until) => {
+                assert_eq!(until, last_event + DISPLAY_REFRESH_DEBOUNCE);
+            }
+            other => panic!("expected SleepUntil, got {other:?}"),
+        }
+        // Once settled, dispatches exactly once and clears pending state.
+        assert_eq!(
+            coalescer.poll_ready("main", last_event + DISPLAY_REFRESH_DEBOUNCE),
+            DisplayRefreshPoll::Ready
+        );
+        assert_eq!(
+            coalescer.poll_ready("main", last_event + DISPLAY_REFRESH_DEBOUNCE),
+            DisplayRefreshPoll::Cancelled
+        );
+    }
+
+    #[test]
+    fn isolates_windows_and_cancels_on_destroy() {
+        let coalescer = DisplayRefreshCoalescer::new(DISPLAY_REFRESH_DEBOUNCE);
+        let now = Instant::now();
+        assert!(coalescer.schedule("win-1", now).is_some());
+        assert!(coalescer.schedule("win-2", now).is_some());
+        coalescer.cancel("win-1");
+        assert_eq!(
+            coalescer.poll_ready("win-1", now + DISPLAY_REFRESH_DEBOUNCE),
+            DisplayRefreshPoll::Cancelled
+        );
+        assert_eq!(
+            coalescer.poll_ready("win-2", now + DISPLAY_REFRESH_DEBOUNCE),
+            DisplayRefreshPoll::Ready
+        );
+    }
 }
 
 /// Ends the JavaScript dialog sheets on `window`, answering their pages with Cancel. A user
@@ -4548,6 +4704,7 @@ fn end_macos_dialog_sheets<R: tauri::Runtime>(window: &tauri::Window<R>) {
 /// Window-destroy hook. Closing a window releases only GUI-side resources; it never stops,
 /// unloads or signals the daemon, which owns every PTY (pinned by `quit_path_tests`).
 fn handle_window_destroyed<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    cancel_display_refresh_requery(window.label());
     #[cfg(feature = "remote-desktop")]
     crate::rd_input_capture::unregister_window(window);
     #[cfg(target_os = "macos")]

@@ -4,7 +4,7 @@
 //! `keyferryx_core::store::Store` (and kept active as a non-destructive read fallback if
 //! migration aborts on a corrupted record). Never deletes `vault.json` or its keystore key.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
@@ -16,8 +16,9 @@ use super::legacy_io::{
     LoginPayload, StoreFile, StoredItem, STORE_VERSION,
 };
 use super::origin::{canonicalize_origin, origin_of_page, CredentialOrigin};
+use super::owner_client::ImportCounts;
 use super::store::{
-    now_ms, validate, SaveKind, VaultCredential, VaultError, VaultItemSummary, STORE_FILE,
+    now_ms, validate, NewLogin, SaveKind, VaultCredential, VaultError, VaultItemSummary, STORE_FILE,
 };
 
 pub(crate) struct LegacyStore {
@@ -204,6 +205,121 @@ impl LegacyStore {
             }
         }
         Ok(SaveKind::New)
+    }
+
+    /// Batch version of [`Self::classify`]: indexes readable `(origin, username)` entries once
+    /// and decrypts only matching candidates.
+    pub(crate) fn classify_many(
+        &self,
+        logins: &[NewLogin<'_>],
+    ) -> Result<Vec<SaveKind>, VaultError> {
+        if logins.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_key: HashMap<(&CredentialOrigin, &str), &StoredItem> =
+            HashMap::with_capacity(self.file.items.len());
+        for item in self.file.items.iter().filter(|i| self.is_readable(i)) {
+            if let Some(username) = self.usernames.get(&item.id) {
+                by_key
+                    .entry((&item.origin, username.as_str()))
+                    .or_insert(item);
+            }
+        }
+        let mut kinds = Vec::with_capacity(logins.len());
+        for login in logins {
+            let kind = match by_key.get(&(login.origin, login.username)) {
+                None => SaveKind::New,
+                Some(item) => {
+                    let payload = decrypt_item(item, &self.key)?;
+                    if payload.password == login.password {
+                        SaveKind::Unchanged
+                    } else {
+                        SaveKind::Update {
+                            id: item.id.clone(),
+                        }
+                    }
+                }
+            };
+            kinds.push(kind);
+        }
+        Ok(kinds)
+    }
+
+    /// Seals and appends all new logins in memory and persists once at the end (rolling back all
+    /// in-memory mutations on any seal or persist error).
+    pub(crate) fn save_new_batch(
+        &mut self,
+        logins: &[NewLogin<'_>],
+    ) -> Result<ImportCounts, VaultError> {
+        if logins.is_empty() {
+            return Ok(ImportCounts {
+                imported: 0,
+                skipped_duplicates: 0,
+            });
+        }
+        if self.readonly_fallback {
+            return Err(VaultError::MigrationFailed(
+                "legacy vault is in read-only fallback mode after migration failure".into(),
+            ));
+        }
+        for login in logins {
+            validate(login.username, login.password)?;
+        }
+        let mut existing: HashSet<(CredentialOrigin, String)> =
+            HashSet::with_capacity(self.file.items.len() + logins.len());
+        for item in self.file.items.iter().filter(|i| self.is_readable(i)) {
+            if let Some(username) = self.usernames.get(&item.id) {
+                existing.insert((item.origin.clone(), username.clone()));
+            }
+        }
+        let initial_len = self.file.items.len();
+        let mut added_ids: Vec<String> = Vec::with_capacity(logins.len());
+        let mut skipped_duplicates = 0usize;
+        let now = now_ms();
+        for login in logins {
+            if !existing.insert((login.origin.clone(), login.username.to_string())) {
+                skipped_duplicates += 1;
+                continue;
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            let payload = LoginPayload {
+                username: login.username.to_string(),
+                password: login.password.to_string(),
+            };
+            let record = match seal_item(&self.key, (&id, login.origin), &payload) {
+                Ok(record) => record,
+                Err(error) => {
+                    self.file.items.truncate(initial_len);
+                    for added_id in added_ids {
+                        self.usernames.remove(&added_id);
+                    }
+                    return Err(error);
+                }
+            };
+            self.file.items.push(StoredItem {
+                id: id.clone(),
+                origin: login.origin.clone(),
+                created_at: now,
+                updated_at: now,
+                record,
+            });
+            self.usernames
+                .insert(id.clone(), login.username.to_string());
+            added_ids.push(id);
+        }
+        if !added_ids.is_empty() {
+            if let Err(error) = self.persist() {
+                self.file.items.truncate(initial_len);
+                for added_id in added_ids {
+                    self.usernames.remove(&added_id);
+                }
+                return Err(error);
+            }
+        }
+        Ok(ImportCounts {
+            imported: added_ids.len(),
+            skipped_duplicates,
+        })
     }
 
     pub(crate) fn save(

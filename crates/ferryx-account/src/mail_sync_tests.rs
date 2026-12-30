@@ -213,7 +213,7 @@ fn version_13_and_14_stores_migrate_to_15() {
         let now: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(now, 15);
+        assert_eq!(now, store_sqlite::schema::CURRENT_SCHEMA_VERSION);
         create(&mut conn, "k").unwrap();
     }
 }
