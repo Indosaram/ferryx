@@ -1,4 +1,4 @@
-import { useMemo, useState, useCallback, useEffect, useRef } from "react";
+import { createContext, memo, useContext, useMemo, useState, useCallback, useEffect, useRef } from "react";
 import { getMailItem, MAIL_CALENDAR_WEEK_START_STORAGE_KEY } from "@/lib/storageKeys";
 import { Calendar, dateFnsLocalizer, type Event as RbcEvent } from "react-big-calendar";
 import { useMailPaneWidth } from "../../pane_width";
@@ -43,22 +43,31 @@ import "react-big-calendar/lib/addons/dragAndDrop/styles.css";
 import "./calendar-grid.css";
 
 const locales = { "en-US": enUS, ko };
+const LOCAL_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-const getGoogleCalendarUrl = (externalId: string, calendarId: string) => {
-  try {
-    const raw = `${externalId} ${calendarId}`;
-    const encoded = btoa(raw).replace(/=/g, "");
-    return `https://calendar.google.com/calendar/event?eid=${encoded}`;
-  } catch (e) {
-    return `https://calendar.google.com/calendar/r/event`;
+interface AttendeeSummary {
+  accepted: number;
+  declined: number;
+  pending: number;
+}
+
+const attendeeSummaryCache = new WeakMap<CalendarEvent, AttendeeSummary | null>();
+
+const getAttendeeSummary = (event: CalendarEvent): AttendeeSummary | null => {
+  if (attendeeSummaryCache.has(event)) {
+    return attendeeSummaryCache.get(event) ?? null;
   }
-};
-
-const getAttendeeSummary = (attendeesJson?: string | null) => {
-  if (!attendeesJson) return null;
+  const attendeesJson = event.attendees_json;
+  if (!attendeesJson) {
+    attendeeSummaryCache.set(event, null);
+    return null;
+  }
   try {
     const list = JSON.parse(attendeesJson);
-    if (!Array.isArray(list) || list.length === 0) return null;
+    if (!Array.isArray(list) || list.length === 0) {
+      attendeeSummaryCache.set(event, null);
+      return null;
+    }
     let accepted = 0;
     let declined = 0;
     let pending = 0;
@@ -68,10 +77,51 @@ const getAttendeeSummary = (attendeesJson?: string | null) => {
       else if (status === "declined") declined++;
       else pending++;
     });
-    if (accepted === 0 && declined === 0 && pending === 0) return null;
-    return { accepted, declined, pending };
+    const summary = accepted === 0 && declined === 0 && pending === 0 ? null : { accepted, declined, pending };
+    attendeeSummaryCache.set(event, summary);
+    return summary;
   } catch {
+    attendeeSummaryCache.set(event, null);
     return null;
+  }
+};
+
+const eventRangeFormatters = new Map<
+  string,
+  { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }
+>();
+
+function getEventRangeFormatters(locale: string, timeZone: string) {
+  const key = `${locale}|${timeZone}`;
+  let entry = eventRangeFormatters.get(key);
+  if (!entry) {
+    entry = {
+      day: new Intl.DateTimeFormat(locale, { timeZone, weekday: "short", month: "short", day: "numeric" }),
+      time: new Intl.DateTimeFormat(locale, { timeZone, hour: "2-digit", minute: "2-digit" }),
+    };
+    eventRangeFormatters.set(key, entry);
+  }
+  return entry;
+}
+
+const allDayFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getAllDayFormatter(locale: string) {
+  let fmt = allDayFormatters.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, { weekday: "short", month: "short", day: "numeric" });
+    allDayFormatters.set(locale, fmt);
+  }
+  return fmt;
+}
+
+const getGoogleCalendarUrl = (externalId: string, calendarId: string) => {
+  try {
+    const raw = `${externalId} ${calendarId}`;
+    const encoded = btoa(raw).replace(/=/g, "");
+    return `https://calendar.google.com/calendar/event?eid=${encoded}`;
+  } catch (e) {
+    return `https://calendar.google.com/calendar/r/event`;
   }
 };
 
@@ -105,7 +155,7 @@ interface RbcCalendarEvent extends RbcEvent {
   resource: CalendarEvent;
 }
 
-function toRbcEvent(e: CalendarEvent, timezone: string): RbcCalendarEvent {
+export function toRbcEvent(e: CalendarEvent, timezone: string): RbcCalendarEvent {
   let start: Date;
   let end: Date;
 
@@ -119,8 +169,15 @@ function toRbcEvent(e: CalendarEvent, timezone: string): RbcCalendarEvent {
       end = new Date(y, m - 1, d + 1);
     }
   } else {
-    start = toZonedTime(new Date(e.dtstart), timezone);
-    end = e.dtend ? toZonedTime(new Date(e.dtend), timezone) : start;
+    const rawStart = new Date(e.dtstart);
+    const rawEnd = e.dtend ? new Date(e.dtend) : rawStart;
+    if (timezone === LOCAL_TIME_ZONE) {
+      start = rawStart;
+      end = rawEnd;
+    } else {
+      start = toZonedTime(rawStart, timezone);
+      end = e.dtend ? toZonedTime(rawEnd, timezone) : start;
+    }
   }
 
   return {
@@ -156,18 +213,17 @@ function isRecurring(event: CalendarEvent): boolean {
 
 export { isEventReadOnly };
 
-function formatEventRange(event: CalendarEvent, timeZone: string): string {
+export function formatEventRange(event: CalendarEvent, timeZone: string): string {
   const locale = mailIntlLocale();
   if (event.all_day) {
-    const dayOptions = { weekday: "short", month: "short", day: "numeric" } as const;
+    const fmt = getAllDayFormatter(locale);
     const start = parseAllDayDate(event.dtstart);
     // dtend of an all-day event is exclusive.
     const lastDay = event.dtend ? subDays(parseAllDayDate(event.dtend), 1) : start;
-    const startLabel = start.toLocaleDateString(locale, dayOptions);
-    return lastDay > start ? `${startLabel} – ${lastDay.toLocaleDateString(locale, dayOptions)}` : startLabel;
+    const startLabel = fmt.format(start);
+    return lastDay > start ? `${startLabel} – ${fmt.format(lastDay)}` : startLabel;
   }
-  const day = new Intl.DateTimeFormat(locale, { timeZone, weekday: "short", month: "short", day: "numeric" });
-  const time = new Intl.DateTimeFormat(locale, { timeZone, hour: "2-digit", minute: "2-digit" });
+  const { day, time } = getEventRangeFormatters(locale, timeZone);
   const start = new Date(event.dtstart);
   const startLabel = `${day.format(start)} ${time.format(start)}`;
   if (!event.dtend) return startLabel;
@@ -176,6 +232,218 @@ function formatEventRange(event: CalendarEvent, timeZone: string): string {
     ? `${startLabel} – ${time.format(end)}`
     : `${startLabel} – ${day.format(end)} ${time.format(end)}`;
 }
+
+interface CalendarEventContextValue {
+  calendars: readonly { id: string; calendar_id: string; summary: string }[];
+  readOnlyCalendarIds: Set<string>;
+  selectedEventIdSet: Set<string>;
+  selectedTimezone: string;
+  eventsById: Map<string, CalendarEvent>;
+  onSelectEvent: (event: CalendarEvent) => void;
+  editEvent: (event: CalendarEvent) => void;
+  deleteEvent: (event: CalendarEvent) => Promise<void>;
+  handleDuplicateEvent: (id: string) => Promise<void> | void;
+  handleExportIcsFile: (event: CalendarEvent) => Promise<void> | void;
+  handleOpenInGoogleCalendar: (uid: string, calendarId: string) => Promise<void> | void;
+  handleExportSelectedEvents: () => Promise<void> | void;
+  handleDeleteSelectedEvents: () => Promise<void> | void;
+  reloadEvents: () => Promise<void> | void;
+  setSelectedEventIds: (ids: string[]) => void;
+  toast: (type: "success" | "error" | "info" | "warning", message: string) => void;
+}
+
+const CalendarEventContext = createContext<CalendarEventContextValue | null>(null);
+
+const CalendarGridEvent = memo(function CalendarGridEvent({ event }: { event: RbcCalendarEvent }) {
+  const ctx = useContext(CalendarEventContext);
+  const { t } = useTranslation();
+  const [tooltipOpen, setTooltipOpen] = useState(false);
+  if (!ctx) return null;
+
+  const resource = event.resource;
+  const recurring = isRecurring(resource);
+  const isReadOnly = resource.google_calendar_id ? ctx.readOnlyCalendarIds.has(resource.google_calendar_id) : false;
+  const attSummary = getAttendeeSummary(resource);
+  const isBulk = ctx.selectedEventIdSet.has(resource.id) && ctx.selectedEventIdSet.size > 1;
+
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <div className={`w-full h-full truncate focus:outline-none ${isReadOnly ? "opacity-80" : ""}`}>
+          <Tooltip open={tooltipOpen} onOpenChange={setTooltipOpen}>
+            <TooltipTrigger asChild>
+              <div className="w-full h-full truncate text-xs font-medium flex items-center justify-between gap-1">
+                <span className="truncate flex items-center gap-1">
+                  {isReadOnly && <Lock size={11} className="shrink-0" aria-label={t("calendar.grid.readOnly")} />}
+                  {resource.event_type === "outOfOffice" && <span className="text-[9px] font-bold text-status-warning-on bg-status-warning-container px-0.5 rounded shrink-0">{t("calendar.grid.oooBadge")}</span>}
+                  {resource.event_type === "focusTime" && <span className="text-[9px] font-bold text-status-working-on bg-status-working-container px-0.5 rounded shrink-0">{t("calendar.grid.focusBadge")}</span>}
+                  {event.title}
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {recurring && (
+                    <Repeat size={11} className="opacity-75" aria-label={t("calendar.grid.recurring")} />
+                  )}
+                  {resource.hangout_link && (
+                    <Video size={11} className="opacity-75" aria-label={t("calendar.grid.hasMeetLink")} />
+                  )}
+                  {attSummary && (
+                    <span className="text-[9px] bg-muted/60 px-1 rounded select-none font-semibold text-muted-foreground" title={t("calendar.grid.attendeeSummary", { accepted: attSummary.accepted, declined: attSummary.declined, pending: attSummary.pending })}>
+                      {t("calendar.grid.attendeeGoing", { accepted: attSummary.accepted, total: attSummary.accepted + attSummary.declined + attSummary.pending })}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </TooltipTrigger>
+            {tooltipOpen && (
+              <TooltipContent side="top" className="p-3 max-w-sm space-y-1 bg-popover text-popover-foreground border border-border shadow-md rounded-md z-50">
+                <p className="font-semibold text-sm">{resource.summary || t("calendar.untitled")}</p>
+                <p className="text-xs text-muted-foreground">
+                  {formatEventRange(resource, ctx.selectedTimezone)}
+                </p>
+                {resource.location && (
+                  <p className="text-xs flex items-center gap-1 text-muted-foreground">
+                    <MapPin size={12} className="shrink-0" aria-hidden="true" /> {resource.location}
+                  </p>
+                )}
+                {resource.description && (
+                  <p className="text-xs text-muted-foreground border-t border-border/40 pt-1 mt-1 max-h-24 overflow-y-auto whitespace-pre-line">
+                    {resource.description.slice(0, 200)}
+                    {resource.description.length > 200 && "..."}
+                  </p>
+                )}
+              </TooltipContent>
+            )}
+          </Tooltip>
+        </div>
+      </ContextMenuTrigger>
+      <ContextMenuContent className="w-48 no-print z-[150]">
+        {!isBulk ? (
+          <>
+            <ContextMenuItem onClick={() => ctx.onSelectEvent(resource)}>
+              {t("calendar.grid.viewDetails")}
+            </ContextMenuItem>
+            <ContextMenuItem onClick={() => ctx.editEvent(resource)} disabled={isReadOnly}>
+              {t("calendar.grid.editEvent")}
+              <ContextMenuShortcut>E</ContextMenuShortcut>
+            </ContextMenuItem>
+            <ContextMenuItem onClick={() => void ctx.handleDuplicateEvent(resource.id)} disabled={isReadOnly}>
+              <Copy size={14} className="mr-2" aria-hidden="true" />{t("calendar.duplicate")}
+              <ContextMenuShortcut>C</ContextMenuShortcut>
+            </ContextMenuItem>
+            <ContextMenuItem onClick={() => void ctx.handleExportIcsFile(resource)}>
+              <Download size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.exportIcs")}
+            </ContextMenuItem>
+            {resource.uid && (
+              <ContextMenuItem onClick={() => void ctx.handleOpenInGoogleCalendar(resource.uid, resource.google_calendar_id || "")}>
+                <Globe size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.openInGoogle")}
+              </ContextMenuItem>
+            )}
+            <ContextMenuSeparator />
+            <ContextMenuItem onClick={() => void ctx.deleteEvent(resource)} disabled={isReadOnly} className="text-destructive focus:bg-destructive/10 focus:text-destructive">
+              <Trash2 size={14} className="mr-2" aria-hidden="true" />{t("common.delete")}
+              <ContextMenuShortcut>{t("calendar.grid.deleteShortcut")}</ContextMenuShortcut>
+            </ContextMenuItem>
+
+            {ctx.calendars.length > 1 && (
+              <>
+                <ContextMenuSeparator />
+                <ContextMenuSub>
+                  <ContextMenuSubTrigger>{t("calendar.grid.changeCalendar")}</ContextMenuSubTrigger>
+                  <ContextMenuSubContent className="w-48 z-[150]">
+                    <ContextMenuRadioGroup
+                      value={resource.google_calendar_id || ""}
+                      onValueChange={async (newCalId) => {
+                        if (newCalId && newCalId !== resource.google_calendar_id) {
+                          try {
+                            await api.updateCalendarEvent({
+                              event_id: resource.id,
+                              summary: resource.summary,
+                              dtstart: resource.dtstart,
+                              all_day: resource.all_day,
+                              target_calendar_id: newCalId,
+                            });
+                            ctx.toast("success", t("calendar.grid.moved"));
+                            void ctx.reloadEvents();
+                          } catch (err) {
+                            ctx.toast("error", err instanceof Error ? err.message : String(err));
+                          }
+                        }
+                      }}
+                    >
+                      {ctx.calendars.map(cal => (
+                        <ContextMenuRadioItem key={cal.id} value={cal.calendar_id}>
+                          {cal.summary}
+                        </ContextMenuRadioItem>
+                      ))}
+                    </ContextMenuRadioGroup>
+                  </ContextMenuSubContent>
+                </ContextMenuSub>
+              </>
+            )}
+          </>
+        ) : (
+          <>
+            <ContextMenuItem onClick={() => void ctx.handleExportSelectedEvents()}>
+              <Download size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.exportMany", { count: ctx.selectedEventIdSet.size })}
+            </ContextMenuItem>
+            <ContextMenuItem onClick={() => void ctx.handleDeleteSelectedEvents()} className="text-destructive focus:bg-destructive/10 focus:text-destructive">
+              <Trash2 size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.deleteMany", { count: ctx.selectedEventIdSet.size })}
+              <ContextMenuShortcut>{t("calendar.grid.deleteShortcut")}</ContextMenuShortcut>
+            </ContextMenuItem>
+
+            {ctx.calendars.length > 1 && (
+              <>
+                <ContextMenuSeparator />
+                <ContextMenuSub>
+                  <ContextMenuSubTrigger>{t("calendar.grid.changeCalendarMany", { count: ctx.selectedEventIdSet.size })}</ContextMenuSubTrigger>
+                  <ContextMenuSubContent className="w-48 z-[150]">
+                    <ContextMenuRadioGroup
+                      value=""
+                      onValueChange={async (newCalId) => {
+                        if (newCalId) {
+                          try {
+                            const ids = Array.from(ctx.selectedEventIdSet);
+                            await Promise.all(ids.map(async (id) => {
+                              const ev = ctx.eventsById.get(id);
+                              if (ev) {
+                                await api.updateCalendarEvent({
+                                  event_id: ev.id,
+                                  summary: ev.summary,
+                                  dtstart: ev.dtstart,
+                                  all_day: ev.all_day,
+                                  target_calendar_id: newCalId,
+                                });
+                              }
+                            }));
+                            ctx.toast("success", t("calendar.grid.movedMany", { count: ids.length }));
+                            void ctx.reloadEvents();
+                            ctx.setSelectedEventIds([]);
+                          } catch (err) {
+                            ctx.toast("error", err instanceof Error ? err.message : String(err));
+                          }
+                        }
+                      }}
+                    >
+                      {ctx.calendars.map(cal => (
+                        <ContextMenuRadioItem key={cal.id} value={cal.calendar_id}>
+                          {cal.summary}
+                        </ContextMenuRadioItem>
+                      ))}
+                    </ContextMenuRadioGroup>
+                  </ContextMenuSubContent>
+                </ContextMenuSub>
+              </>
+            )}
+          </>
+        )}
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+});
+
+const getEventStart = (event: object): Date => (event as RbcCalendarEvent).start as Date;
+const getEventEnd = (event: object): Date => (event as RbcCalendarEvent).end as Date;
+const CALENDAR_COMPONENTS = { event: CalendarGridEvent as React.ComponentType<any> };
 
 export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, requestRecurringScope, onCreateEvent, onReauthorize }: CalendarGridProps) {
   const { t, i18n } = useTranslation();
@@ -466,17 +734,43 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
 
   const rbcEvents = useMemo(() => events.map(e => toRbcEvent(e, selectedTimezone)), [events, selectedTimezone]);
 
+  const categoryColorMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of categories) {
+      map.set(c.name.toLowerCase(), c.color);
+    }
+    return map;
+  }, [categories]);
+
+  const selectedEventIdSet = useMemo(() => new Set(selectedEventIds), [selectedEventIds]);
+
+  const readOnlyCalendarIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const cal of calendars) {
+      if (isCalendarReadOnly(cal.calendar_id, calendars)) {
+        set.add(cal.calendar_id);
+      }
+    }
+    return set;
+  }, [calendars]);
+
+  const eventsById = useMemo(() => {
+    const map = new Map<string, CalendarEvent>();
+    for (const ev of events) {
+      map.set(ev.id, ev);
+    }
+    return map;
+  }, [events]);
+
   const eventPropGetter = useCallback((event: RbcEvent) => {
     const resource = (event as RbcCalendarEvent).resource;
     let bg = resource.color || resource.calendar_color || "#3b82f6";
     if (resource.category) {
-      const match = categories.find(c => c.name.toLowerCase() === resource.category?.toLowerCase());
-      if (match) {
-        bg = match.color;
-      }
+      const color = categoryColorMap.get(resource.category.toLowerCase());
+      if (color) bg = color;
     }
 
-    const isSelected = selectedEventIds.includes(resource.id);
+    const isSelected = selectedEventIdSet.has(resource.id);
     const style: React.CSSProperties = {
       outline: isSelected ? "3px solid var(--primary)" : undefined,
       outlineOffset: isSelected ? "1.5px" : undefined,
@@ -499,7 +793,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
     }
 
     return { style };
-  }, [categories, selectedEventIds]);
+  }, [categoryColorMap, selectedEventIdSet]);
 
   const slotPropGetter = useCallback((slotDate: Date) => {
     try {
@@ -690,6 +984,47 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
   }, [date, view, i18n.language]);
 
   const culture = i18n.language === "ko" ? "ko" : "en-US";
+
+  const draggableAccessor = useCallback((event: any) => {
+    const calId = (event as RbcCalendarEvent).resource.google_calendar_id;
+    return !(calId ? readOnlyCalendarIds.has(calId) : false);
+  }, [readOnlyCalendarIds]);
+
+  const calendarEventContextValue = useMemo<CalendarEventContextValue>(() => ({
+    calendars,
+    readOnlyCalendarIds,
+    selectedEventIdSet,
+    selectedTimezone,
+    eventsById,
+    onSelectEvent,
+    editEvent,
+    deleteEvent,
+    handleDuplicateEvent,
+    handleExportIcsFile,
+    handleOpenInGoogleCalendar,
+    handleExportSelectedEvents,
+    handleDeleteSelectedEvents,
+    reloadEvents,
+    setSelectedEventIds,
+    toast,
+  }), [
+    calendars,
+    readOnlyCalendarIds,
+    selectedEventIdSet,
+    selectedTimezone,
+    eventsById,
+    onSelectEvent,
+    editEvent,
+    deleteEvent,
+    handleDuplicateEvent,
+    handleExportIcsFile,
+    handleOpenInGoogleCalendar,
+    handleExportSelectedEvents,
+    handleDeleteSelectedEvents,
+    reloadEvents,
+    setSelectedEventIds,
+    toast,
+  ]);
 
   return (
     <div className="flex h-full w-full min-w-0 flex-1 flex-row overflow-hidden bg-background">
@@ -1081,214 +1416,37 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
             />
           ) : (
             <div className={`maho-rbc-wrap relative h-full p-3 ${hideWeekends ? 'calendar-hide-weekends' : ''} week-start-${weekStart}`}>
-              <DragAndDropCalendar
-                key={`${view}-${date.toISOString()}-${weekStart}-${hideWeekends}`}
-                localizer={localizer}
-                culture={culture}
-                events={rbcEvents}
-                startAccessor={(event: any) => new Date(event.start)}
-                endAccessor={(event: any) => new Date(event.end)}
-                view={isMobile ? "agenda" : view as any}
-                onView={(v) => { if (!isMobile) setView(v as any); }}
-                date={date}
-                onNavigate={setDate}
-                views={["month", "week", "day", "agenda"]}
-                style={{ height: "100%" }}
-                onSelectEvent={(rbcEvent, e) => handleSelectEvent((rbcEvent as RbcCalendarEvent).resource, e)}
-                eventPropGetter={eventPropGetter}
-                slotPropGetter={slotPropGetter}
-                onEventDrop={handleEventDrop}
-                onEventResize={handleEventResize}
-                draggableAccessor={(event: any) => !isEventReadOnly((event as RbcCalendarEvent).resource, calendars)}
-                resizableAccessor={(event: any) => !isEventReadOnly((event as RbcCalendarEvent).resource, calendars)}
-                resizable
-                selectable
-                step={15}
-                timeslots={4}
-                toolbar={false}
-                components={{
-                  event: ({ event }: any) => {
-                    const resource = (event as RbcCalendarEvent).resource;
-                    const isRecurring = !!resource.recurrence_rule || !!resource.recurring_event_id;
-                    const isReadOnly = isEventReadOnly(resource, calendars);
-                    const attSummary = getAttendeeSummary(resource.attendees_json);
-                    const isBulk = selectedEventIds.includes(resource.id) && selectedEventIds.length > 1;
-
-                    return (
-                      <ContextMenu>
-                        <ContextMenuTrigger asChild>
-                          <div className={`w-full h-full truncate focus:outline-none ${isReadOnly ? "opacity-80" : ""}`}>
-                            <TooltipProvider delayDuration={300}>
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <div className="w-full h-full truncate text-xs font-medium flex items-center justify-between gap-1">
-                                    <span className="truncate flex items-center gap-1">
-                                      {isReadOnly && <Lock size={11} className="shrink-0" aria-label={t("calendar.grid.readOnly")} />}
-                                      {resource.event_type === "outOfOffice" && <span className="text-[9px] font-bold text-status-warning-on bg-status-warning-container px-0.5 rounded shrink-0">{t("calendar.grid.oooBadge")}</span>}
-                                      {resource.event_type === "focusTime" && <span className="text-[9px] font-bold text-status-working-on bg-status-working-container px-0.5 rounded shrink-0">{t("calendar.grid.focusBadge")}</span>}
-                                      {event.title}
-                                    </span>
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      {isRecurring && (
-                                        <Repeat size={11} className="opacity-75" aria-label={t("calendar.grid.recurring")} />
-                                      )}
-                                      {resource.hangout_link && (
-                                        <Video size={11} className="opacity-75" aria-label={t("calendar.grid.hasMeetLink")} />
-                                      )}
-                                      {attSummary && (
-                                        <span className="text-[9px] bg-muted/60 px-1 rounded select-none font-semibold text-muted-foreground" title={t("calendar.grid.attendeeSummary", { accepted: attSummary.accepted, declined: attSummary.declined, pending: attSummary.pending })}>
-                                          {t("calendar.grid.attendeeGoing", { accepted: attSummary.accepted, total: attSummary.accepted + attSummary.declined + attSummary.pending })}
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                </TooltipTrigger>
-                                <TooltipContent side="top" className="p-3 max-w-sm space-y-1 bg-popover text-popover-foreground border border-border shadow-md rounded-md z-50">
-                                  <p className="font-semibold text-sm">{resource.summary || t("calendar.untitled")}</p>
-                                  <p className="text-xs text-muted-foreground">
-                                    {formatEventRange(resource, selectedTimezone)}
-                                  </p>
-                                  {resource.location && (
-                                    <p className="text-xs flex items-center gap-1 text-muted-foreground">
-                                      <MapPin size={12} className="shrink-0" aria-hidden="true" /> {resource.location}
-                                    </p>
-                                  )}
-                                  {resource.description && (
-                                    <p className="text-xs text-muted-foreground border-t border-border/40 pt-1 mt-1 max-h-24 overflow-y-auto whitespace-pre-line">
-                                      {resource.description.slice(0, 200)}
-                                      {resource.description.length > 200 && "..."}
-                                    </p>
-                                  )}
-                                </TooltipContent>
-                              </Tooltip>
-                            </TooltipProvider>
-                          </div>
-                        </ContextMenuTrigger>
-                        <ContextMenuContent className="w-48 no-print z-[150]">
-                          {!isBulk ? (
-                            <>
-                              <ContextMenuItem onClick={() => onSelectEvent(resource)}>
-                                {t("calendar.grid.viewDetails")}
-                              </ContextMenuItem>
-                              <ContextMenuItem onClick={() => editEvent(resource)} disabled={isReadOnly}>
-                                {t("calendar.grid.editEvent")}
-                                <ContextMenuShortcut>E</ContextMenuShortcut>
-                              </ContextMenuItem>
-                              <ContextMenuItem onClick={() => void handleDuplicateEvent(resource.id)} disabled={isReadOnly}>
-                                <Copy size={14} className="mr-2" aria-hidden="true" />{t("calendar.duplicate")}
-                                <ContextMenuShortcut>C</ContextMenuShortcut>
-                              </ContextMenuItem>
-                              <ContextMenuItem onClick={() => void handleExportIcsFile(resource)}>
-                                <Download size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.exportIcs")}
-                              </ContextMenuItem>
-                              {resource.uid && (
-                                <ContextMenuItem onClick={() => void handleOpenInGoogleCalendar(resource.uid, resource.google_calendar_id || "")}>
-                                  <Globe size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.openInGoogle")}
-                                </ContextMenuItem>
-                              )}
-                              <ContextMenuSeparator />
-                              <ContextMenuItem onClick={() => void deleteEvent(resource)} disabled={isReadOnly} className="text-destructive focus:bg-destructive/10 focus:text-destructive">
-                                <Trash2 size={14} className="mr-2" aria-hidden="true" />{t("common.delete")}
-                                <ContextMenuShortcut>{t("calendar.grid.deleteShortcut")}</ContextMenuShortcut>
-                              </ContextMenuItem>
-
-                              {calendars.length > 1 && (
-                                <>
-                                  <ContextMenuSeparator />
-                                  <ContextMenuSub>
-                                    <ContextMenuSubTrigger>{t("calendar.grid.changeCalendar")}</ContextMenuSubTrigger>
-                                    <ContextMenuSubContent className="w-48 z-[150]">
-                                      <ContextMenuRadioGroup
-                                        value={resource.google_calendar_id || ""}
-                                        onValueChange={async (newCalId) => {
-                                          if (newCalId && newCalId !== resource.google_calendar_id) {
-                                            try {
-                                              await api.updateCalendarEvent({
-                                                event_id: resource.id,
-                                                summary: resource.summary,
-                                                dtstart: resource.dtstart,
-                                                all_day: resource.all_day,
-                                                target_calendar_id: newCalId,
-                                              });
-                                              toast("success", t("calendar.grid.moved"));
-                                              void reloadEvents();
-                                            } catch (err) {
-                                              toast("error", err instanceof Error ? err.message : String(err));
-                                            }
-                                          }
-                                        }}
-                                      >
-                                        {calendars.map(cal => (
-                                          <ContextMenuRadioItem key={cal.id} value={cal.calendar_id}>
-                                            {cal.summary}
-                                          </ContextMenuRadioItem>
-                                        ))}
-                                      </ContextMenuRadioGroup>
-                                    </ContextMenuSubContent>
-                                  </ContextMenuSub>
-                                </>
-                              )}
-                            </>
-                          ) : (
-                            <>
-                              <ContextMenuItem onClick={() => void handleExportSelectedEvents()}>
-                                <Download size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.exportMany", { count: selectedEventIds.length })}
-                              </ContextMenuItem>
-                              <ContextMenuItem onClick={() => void handleDeleteSelectedEvents()} className="text-destructive focus:bg-destructive/10 focus:text-destructive">
-                                <Trash2 size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.deleteMany", { count: selectedEventIds.length })}
-                                <ContextMenuShortcut>{t("calendar.grid.deleteShortcut")}</ContextMenuShortcut>
-                              </ContextMenuItem>
-
-                              {calendars.length > 1 && (
-                                <>
-                                  <ContextMenuSeparator />
-                                  <ContextMenuSub>
-                                    <ContextMenuSubTrigger>{t("calendar.grid.changeCalendarMany", { count: selectedEventIds.length })}</ContextMenuSubTrigger>
-                                    <ContextMenuSubContent className="w-48 z-[150]">
-                                      <ContextMenuRadioGroup
-                                        value=""
-                                        onValueChange={async (newCalId) => {
-                                          if (newCalId) {
-                                            try {
-                                              await Promise.all(selectedEventIds.map(async (id) => {
-                                                const ev = events.find(e => e.id === id);
-                                                if (ev) {
-                                                  await api.updateCalendarEvent({
-                                                    event_id: ev.id,
-                                                    summary: ev.summary,
-                                                    dtstart: ev.dtstart,
-                                                    all_day: ev.all_day,
-                                                    target_calendar_id: newCalId,
-                                                  });
-                                                }
-                                              }));
-                                              toast("success", t("calendar.grid.movedMany", { count: selectedEventIds.length }));
-                                              void reloadEvents();
-                                              setSelectedEventIds([]);
-                                            } catch (err) {
-                                              toast("error", err instanceof Error ? err.message : String(err));
-                                            }
-                                          }
-                                        }}
-                                      >
-                                        {calendars.map(cal => (
-                                          <ContextMenuRadioItem key={cal.id} value={cal.calendar_id}>
-                                            {cal.summary}
-                                          </ContextMenuRadioItem>
-                                        ))}
-                                      </ContextMenuRadioGroup>
-                                    </ContextMenuSubContent>
-                                  </ContextMenuSub>
-                                </>
-                              )}
-                            </>
-                          )}
-                        </ContextMenuContent>
-                      </ContextMenu>
-                    );
-                  }
-                }}
-              />
+              <CalendarEventContext.Provider value={calendarEventContextValue}>
+                <TooltipProvider delayDuration={300}>
+                  <DragAndDropCalendar
+                    key={`${weekStart}-${hideWeekends}`}
+                    localizer={localizer}
+                    culture={culture}
+                    events={rbcEvents}
+                    startAccessor={getEventStart}
+                    endAccessor={getEventEnd}
+                    view={isMobile ? "agenda" : view as any}
+                    onView={(v) => { if (!isMobile) setView(v as any); }}
+                    date={date}
+                    onNavigate={setDate}
+                    views={["month", "week", "day", "agenda"]}
+                    style={{ height: "100%" }}
+                    onSelectEvent={(rbcEvent, e) => handleSelectEvent((rbcEvent as RbcCalendarEvent).resource, e)}
+                    eventPropGetter={eventPropGetter}
+                    slotPropGetter={slotPropGetter}
+                    onEventDrop={handleEventDrop}
+                    onEventResize={handleEventResize}
+                    draggableAccessor={draggableAccessor}
+                    resizableAccessor={draggableAccessor}
+                    resizable
+                    selectable
+                    step={15}
+                    timeslots={4}
+                    toolbar={false}
+                    components={CALENDAR_COMPONENTS}
+                  />
+                </TooltipProvider>
+              </CalendarEventContext.Provider>
             </div>
           )}
 

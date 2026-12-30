@@ -34,7 +34,7 @@ import type { UseSettingsReturn } from "./hooks/useSettings";
 
 type Density = "comfortable" | "compact";
 
-import { Suspense, lazy, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { clearStashedDraft, hasStashedDraft, returnDraft, subscribeReturnedDrafts, takeStashedDraft } from "./source_drafts";
 import { useTranslation } from "react-i18next";
 import "./theme/app.css";
@@ -51,8 +51,9 @@ import { OutgoingQueuePanel } from "./components/common/OutgoingQueuePanel";
 import { ScheduledSendPrompt } from "./components/common/ScheduledSendPrompt";
 import { ScheduleHandoffPanel } from "./components/common/ScheduleHandoffPanel";
 import { ComposeModal } from "./components/compose/ComposeModal";
-
-import { AddAccountModal } from "./components/account/AddAccountModal";
+const AddAccountModal = lazy(() =>
+  import("./components/account/AddAccountModal").then((m) => ({ default: m.AddAccountModal })),
+);
 import type { ReplyContext, EmailSummary, ComposeEmailRequest, SmartCategory, CalendarEvent, ComposeAttachment, ComposeStateSnapshot, SendRequestedOptions } from "./types";
 import { errorToastMessage, useToast, Toaster } from "./components/ui/Toast";
 import { UNDO_WINDOW_MS, useDeferredCommits } from "./hooks/useDeferredCommits";
@@ -2186,7 +2187,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
           <main id="main-content" tabIndex={-1} className={cn("mail-reader-pane min-w-0 flex-1", syntheticView === "calendar" || mail.selectedEmail || mail.emailLoading || mail.authRecoveryError ? "mail-reader-pane--reading" : "mail-reader-pane--idle")}>
             {syntheticView === "calendar" ? (
               <div className="flex w-full">
-                <Suspense fallback={null}>
+                <Suspense fallback={<MailPaneSkeleton label={t("calendar.title")} />}>
                   <CalendarGrid
                     accountId={mail.selectedAccountId ?? ""}
                     accounts={mail.accounts}
@@ -2257,44 +2258,46 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
 
       {drawerOpen && <div className="mail-navigation-drawer"><MobileDrawer isOpen onClose={() => setDrawerOpen(false)}>{sidebarContent}</MobileDrawer></div>}
 
-      <Suspense fallback={null}>
-        <ComposeModal
-          isOpen={composeOpen}
-          onClose={closeCompose}
-          accountId={composeAccountId || mail.selectedAccountId || ""}
-          accountEmail={mail.accounts.find((a) => a.id === (composeAccountId || mail.selectedAccountId))?.email}
-          accounts={mail.accounts}
-          sourceAccountId={composeAccountId || mail.selectedEmail?.email.account_id}
-          replyTo={composeReplyTo}
-          forwardFrom={composeForward}
-          forwardEmailUid={composeForwardUid}
-          forwardFolderId={composeForwardFolderId}
-          initialBody={composeDraftBody}
-          initialBodyHtml={composeDraftBodyHtml}
-          initialBodyIsComplete={composeBodyIsComplete}
-          initialRestored={composeRestored}
-          initialAttachments={composeAttachments}
-          initialTo={composeInitialTo}
-          initialDraftId={composeInitialDraftId ?? undefined}
-          initialSubject={composeInitialSubject}
-          initialCc={composeInitialCc}
-          initialBcc={composeInitialBcc}
-          initialReadReceipt={composeReadReceipt}
-          initialPgpEncrypt={composeSecurity.pgpEncrypt}
-          initialSmimeSign={composeSecurity.smimeSign}
-          initialSmimeEncrypt={composeSecurity.smimeEncrypt}
-          initialInReplyTo={composeInReplyTo}
-          initialReferences={composeReferences}
-          onSendRequested={handleSendRequested}
-          fullscreen={belowMd}
-        />
-      </Suspense>
-      <AddAccountModal
-        isOpen={showAddAccount}
-        onClose={() => setShowAddAccount(false)}
-        onAccountAdded={mail.loadAccounts}
+      <ComposeModal
+        isOpen={composeOpen}
+        onClose={closeCompose}
+        accountId={composeAccountId || mail.selectedAccountId || ""}
+        accountEmail={mail.accounts.find((a) => a.id === (composeAccountId || mail.selectedAccountId))?.email}
+        accounts={mail.accounts}
+        sourceAccountId={composeAccountId || mail.selectedEmail?.email.account_id}
+        replyTo={composeReplyTo}
+        forwardFrom={composeForward}
+        forwardEmailUid={composeForwardUid}
+        forwardFolderId={composeForwardFolderId}
+        initialBody={composeDraftBody}
+        initialBodyHtml={composeDraftBodyHtml}
+        initialBodyIsComplete={composeBodyIsComplete}
+        initialRestored={composeRestored}
+        initialAttachments={composeAttachments}
+        initialTo={composeInitialTo}
+        initialDraftId={composeInitialDraftId ?? undefined}
+        initialSubject={composeInitialSubject}
+        initialCc={composeInitialCc}
+        initialBcc={composeInitialBcc}
+        initialReadReceipt={composeReadReceipt}
+        initialPgpEncrypt={composeSecurity.pgpEncrypt}
+        initialSmimeSign={composeSecurity.smimeSign}
+        initialSmimeEncrypt={composeSecurity.smimeEncrypt}
+        initialInReplyTo={composeInReplyTo}
+        initialReferences={composeReferences}
+        onSendRequested={handleSendRequested}
         fullscreen={belowMd}
       />
+      {showAddAccount && (
+        <Suspense fallback={null}>
+          <AddAccountModal
+            isOpen={showAddAccount}
+            onClose={() => setShowAddAccount(false)}
+            onAccountAdded={mail.loadAccounts}
+            fullscreen={belowMd}
+          />
+        </Suspense>
+      )}
       {showCheatsheet && (
         <Suspense fallback={null}>
           <ShortcutCheatsheet isOpen={showCheatsheet} onClose={() => setShowCheatsheet(false)} entries={cheatsheetEntries} />
@@ -2684,7 +2687,7 @@ function RootView() {
       const emailId = getPopoutEmailId();
       if (emailId) {
         return (
-          <Suspense fallback={null}>
+          <Suspense fallback={<MailPaneSkeleton label="Mail" />}>
             <ReaderWindow emailId={emailId} />
           </Suspense>
         );
@@ -2692,7 +2695,7 @@ function RootView() {
     }
     if (type === "compose") {
       return (
-        <Suspense fallback={null}>
+        <Suspense fallback={<MailPaneSkeleton label="Compose" />}>
           <ComposeWindow />
         </Suspense>
       );
