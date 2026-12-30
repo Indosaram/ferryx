@@ -154,10 +154,12 @@ fn is_process_alive(_pid: u32) -> bool {
     true
 }
 
+const WIPE_BUF_BYTES: usize = 256 * 1024;
+
 fn wipe(path: &Path) -> std::io::Result<()> {
     let len = std::fs::metadata(path)?.len();
     let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
-    let zeros = [0u8; 8192];
+    let zeros = vec![0u8; WIPE_BUF_BYTES.min(len as usize).max(1)];
     let mut left = len;
     while left > 0 {
         let n = left.min(zeros.len() as u64) as usize;
@@ -173,6 +175,16 @@ pub(super) fn shred(path: &Path) -> std::io::Result<()> {
         tracing::warn!(path = %path.display(), %error, "could not overwrite a staged import file");
     }
     std::fs::remove_file(path)
+}
+
+/// Securely shreds password staging files (zero-overwrite + fsync + unlink) while unlinking
+/// non-secret bookmarks/history staging files directly.
+fn cleanup_staged(data_type: ImportDataType, path: &Path) -> std::io::Result<()> {
+    if data_type == ImportDataType::Passwords {
+        shred(path)
+    } else {
+        std::fs::remove_file(path)
+    }
 }
 
 fn records<T: serde::de::DeserializeOwned>(
@@ -382,7 +394,11 @@ pub fn ingest_pending(
         let path = entry.path();
         if partial_pid(&name).is_some_and(|pid| pid != std::process::id() && !is_process_alive(pid))
         {
-            if let Err(error) = shred(&path) {
+            let cleanup = match staged_type(&name) {
+                Some(data_type) => cleanup_staged(data_type, &path),
+                None => shred(&path),
+            };
+            if let Err(error) = cleanup {
                 tracing::warn!(path = %path.display(), %error, "could not delete a stale staging file");
             }
         } else if let Some(data_type) = staged_type(&name).filter(|_| name.ends_with(".jsonl")) {
@@ -394,7 +410,7 @@ pub fn ingest_pending(
     let mut outcomes: Vec<TypeIngest> = Vec::new();
     for (_, data_type, path) in staged {
         let mut ingest = ingest_file(data_type, &path, library, vault);
-        if let Err(error) = shred(&path) {
+        if let Err(error) = cleanup_staged(data_type, &path) {
             ingest.fail(ImportTypeError::new(
                 "cleanup-failed",
                 format!("could not delete {}: {error}", path.display()),

@@ -226,9 +226,42 @@ impl Pane {
     }
 }
 
+/// O(1) index from CEF's immutable `browser.identifier()` to its [`Key`], avoiding O(T) linear
+/// scans with CEF C FFI `is_same()` crossings on hot callbacks.
+#[derive(Default)]
+struct BrowserKeyIndex {
+    by_id: HashMap<i32, Key>,
+}
+
+impl BrowserKeyIndex {
+    fn get(&self, id: i32) -> Option<Key> {
+        (id > 0).then(|| self.by_id.get(&id).cloned()).flatten()
+    }
+
+    fn insert(&mut self, id: i32, key: Key) {
+        if id > 0 {
+            self.by_id.insert(id, key);
+        }
+    }
+
+    fn remove_id(&mut self, id: i32) -> Option<Key> {
+        (id > 0).then(|| self.by_id.remove(&id)).flatten()
+    }
+
+    fn remove_key(&mut self, target: &Key) {
+        self.by_id.retain(|_, value| value != target);
+    }
+
+    fn clear(&mut self) {
+        self.by_id.clear();
+    }
+}
+
 thread_local! {
     static TABS: RefCell<HashMap<String, Pane>> = RefCell::new(HashMap::new());
     static POPUPS: RefCell<HashMap<u32, Pane>> = RefCell::new(HashMap::new());
+    /// O(1) `browser.identifier() -> Key` cache kept in sync across insert/adopt/close/quit.
+    static BROWSER_KEYS: RefCell<BrowserKeyIndex> = RefCell::new(BrowserKeyIndex::default());
     /// DevTools windows: ordinary windows Ferryx does not track.
     static DEVTOOLS: RefCell<Vec<BrowserView>> = const { RefCell::new(Vec::new()) };
     /// Browsers Chrome's UI created that have no address yet: moved once they have one.
@@ -414,7 +447,25 @@ fn same(view: &BrowserView, browser: &mut Browser) -> bool {
         .is_some_and(|other| View::from(view).is_same(Some(&mut View::from(&other))) != 0)
 }
 
-fn key_of(browser: &mut Browser) -> Option<Key> {
+fn register_browser_key(id: i32, key: Key) {
+    BROWSER_KEYS.with_borrow_mut(|keys| keys.insert(id, key));
+}
+
+fn unregister_browser_key(id: i32) {
+    BROWSER_KEYS.with_borrow_mut(|keys| {
+        keys.remove_id(id);
+    });
+}
+
+fn unregister_key(target: &Key) {
+    BROWSER_KEYS.with_borrow_mut(|keys| keys.remove_key(target));
+}
+
+fn clear_browser_keys() {
+    BROWSER_KEYS.with_borrow_mut(BrowserKeyIndex::clear);
+}
+
+fn key_of_scan(browser: &mut Browser) -> Option<Key> {
     let tab = TABS.with_borrow(|tabs| {
         tabs.iter()
             .find(|(_, pane)| pane.surface.is(browser))
@@ -441,6 +492,18 @@ fn key_of(browser: &mut Browser) -> Option<Key> {
                     .then_some(Key::Free)
             })
         })
+}
+
+fn key_of(browser: &mut Browser) -> Option<Key> {
+    let id = browser.identifier();
+    if let Some(key) = BROWSER_KEYS.with_borrow(|keys| keys.get(id)) {
+        return Some(key);
+    }
+    let key = key_of_scan(browser);
+    if let Some(ref resolved) = key {
+        register_browser_key(id, resolved.clone());
+    }
+    key
 }
 
 /// Reports a window to Ferryx as one the browser opened on its own; Ferryx gives it a tab.
@@ -579,6 +642,11 @@ fn adopt(tab: String, popup: u32) {
     };
     let (url, title, loading) = (pane.url.clone(), pane.title.clone(), pane.loading);
     let loading_url = (!url.is_empty()).then(|| url.clone());
+    if let Some(browser) = pane.surface.browser() {
+        register_browser_key(browser.identifier(), Key::Tab(tab.clone()));
+    } else {
+        unregister_key(&Key::Popup(popup));
+    }
     TABS.with_borrow_mut(|tabs| tabs.insert(tab.clone(), pane));
     osr::adopt_pane(&tab);
     // What the page reported before Ferryx had a tab for it.
@@ -612,11 +680,15 @@ fn close(tab: &str) {
     osr::forget_tab(tab);
     PENDING_FOCUS.with_borrow_mut(|pending| pending.remove(tab));
     FOCUS_ON_SHOW.with_borrow_mut(|pending| pending.remove(tab));
-    if let Some(pane) = TABS.with_borrow_mut(|tabs| tabs.remove(tab))
-        && let Some(browser) = pane.surface.browser()
-        && let Some(host) = browser.host()
-    {
-        host.close_browser(1);
+    if let Some(pane) = TABS.with_borrow_mut(|tabs| tabs.remove(tab)) {
+        if let Some(browser) = pane.surface.browser() {
+            unregister_browser_key(browser.identifier());
+            if let Some(host) = browser.host() {
+                host.close_browser(1);
+            }
+        } else {
+            unregister_key(&Key::Tab(tab.to_owned()));
+        }
     }
 }
 
@@ -1098,11 +1170,68 @@ fn macos_bundle_paths(exe: &std::path::Path) -> Option<(std::path::PathBuf, std:
 #[cfg(test)]
 mod tests {
     use super::{
-        FocusStep, PopupDecision, browser_switches, focus_step, is_blocked_chrome_profile_url,
-        macos_bundle_paths, omnibox_offset, parse_css_color, popup_decision,
+        BrowserKeyIndex, FocusStep, Key, PopupDecision, browser_switches, focus_step,
+        is_blocked_chrome_profile_url, macos_bundle_paths, omnibox_offset, parse_css_color,
+        popup_decision,
     };
     use cef::WindowOpenDisposition;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn browser_key_index_tracks_insert_adopt_remove_and_ignores_non_positive_ids() {
+        let mut index = BrowserKeyIndex::default();
+
+        // Non-positive browser identifiers (half-initialized or sentinel) are never cached.
+        index.insert(0, Key::Tab("bad-zero".into()));
+        index.insert(-7, Key::Tab("bad-neg".into()));
+        assert_eq!(index.get(0), None);
+        assert_eq!(index.get(-7), None);
+
+        // Popup inserted, then adopted into a tab overwrites the same browser identifier.
+        index.insert(42, Key::Popup(9));
+        assert_eq!(index.get(42), Some(Key::Popup(9)));
+        index.insert(42, Key::Tab("tab-adopted".into()));
+        assert_eq!(index.get(42), Some(Key::Tab("tab-adopted".into())));
+
+        // Removing by key evicts even when browser id was not passed.
+        index.insert(77, Key::Popup(11));
+        index.remove_key(&Key::Popup(11));
+        assert_eq!(index.get(77), None);
+
+        // Removing by id and clearing leave no stale entries.
+        assert_eq!(index.remove_id(42), Some(Key::Tab("tab-adopted".into())));
+        assert_eq!(index.get(42), None);
+        index.insert(101, Key::Manager);
+        index.insert(102, Key::Free);
+        index.clear();
+        assert_eq!(index.get(101), None);
+        assert_eq!(index.get(102), None);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_browser_key_index_500_tabs_10k_callbacks() {
+        let tabs = 500i32;
+        let callbacks = 10_000usize;
+        let mut index = BrowserKeyIndex::default();
+        for id in 1..=tabs {
+            index.insert(id, Key::Tab(format!("tab-{id:04}")));
+        }
+
+        let t0 = std::time::Instant::now();
+        let mut hits = 0usize;
+        for step in 0..callbacks {
+            let id = ((step as i32) % tabs) + 1;
+            if index.get(id).is_some() {
+                hits += 1;
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits, callbacks);
+        println!(
+            "10WH_BENCH browser_engine_key_index tabs={tabs} callbacks={callbacks} elapsed_ms={elapsed_ms:.3}"
+        );
+    }
 
     #[test]
     fn popup_decision_cancels_only_popups_without_a_gesture() {
@@ -1316,6 +1445,7 @@ fn quit() {
         }))
         .chain(extensions::take_view().and_then(|view| view.browser()))
         .collect();
+    clear_browser_keys();
     for browser in browsers {
         if let Some(host) = browser.host() {
             host.close_browser(1);
@@ -2005,7 +2135,9 @@ wrap_life_span_handler! {
                 vault::detach(browser);
                 STRAYS.with_borrow_mut(|strays| strays.retain(|candidate| candidate.is_same(Some(browser)) == 0));
                 DEVTOOLS.with_borrow_mut(|views| views.retain(|view| !same(view, browser)));
-                match key_of(browser) {
+                let key = key_of(browser);
+                unregister_browser_key(browser.identifier());
+                match key {
                     Some(Key::Tab(tab)) => {
                         TABS.with_borrow_mut(|tabs| tabs.remove(&tab));
                         permissions::forget_tab(&tab);

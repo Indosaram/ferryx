@@ -264,6 +264,51 @@ fn a_frame_is_encoded_as_negotiated_and_scaled_to_fit() {
         bgra: vec![0; 8],
     };
     assert!(encode_frame(&torn, SnapshotOptions::png()).is_err());
+
+    let overflow = HeadlessFrame {
+        width: u32::MAX,
+        height: u32::MAX,
+        bgra: Vec::new(),
+    };
+    assert!(encode_frame(&overflow, SnapshotOptions::png()).is_err());
+
+    let zero_dim = HeadlessFrame {
+        width: 0,
+        height: 10,
+        bgra: Vec::new(),
+    };
+    assert!(encode_frame(&zero_dim, SnapshotOptions::png()).is_err());
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_encode_frame_4k_png() {
+    let (width, height) = (3840u32, 2160u32);
+    let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+    for (idx, px) in bgra.chunks_exact_mut(4).enumerate() {
+        let x = idx % (width as usize);
+        let y = idx / (width as usize);
+        // Synthetic UI-like page with solid panels and subtle gradient bands.
+        px[0] = ((x / 16) % 256) as u8;
+        px[1] = ((y / 16) % 256) as u8;
+        px[2] = (((x / 32) ^ (y / 32)) % 256) as u8;
+        px[3] = 255;
+    }
+    let frame = HeadlessFrame {
+        width,
+        height,
+        bgra,
+    };
+
+    let t0 = std::time::Instant::now();
+    let png = encode_frame(&frame, SnapshotOptions::png()).expect("4k png");
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!((png.width, png.height), (width, height));
+    assert!(png.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    println!(
+        "10WH_BENCH headless_encode_frame_4k_png bytes={} elapsed_ms={elapsed_ms:.2}",
+        png.bytes.len()
+    );
 }
 
 #[tokio::test]

@@ -362,6 +362,28 @@ fn shred_overwrites_before_deleting() {
 }
 
 #[test]
+fn wipe_overwrites_multi_chunk_password_file_and_cleanup_staged_removes_all_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let pw_path = dir.path().join("passwords-1-2.jsonl");
+    let payload = vec![0x5Au8; WIPE_BUF_BYTES + 4096];
+    std::fs::write(&pw_path, &payload).unwrap();
+    wipe(&pw_path).unwrap();
+    assert!(std::fs::read(&pw_path).unwrap().iter().all(|&b| b == 0));
+    cleanup_staged(ImportDataType::Passwords, &pw_path).unwrap();
+    assert!(!pw_path.exists());
+
+    let hist_path = dir.path().join("history-1-2.jsonl");
+    std::fs::write(&hist_path, b"history payload").unwrap();
+    cleanup_staged(ImportDataType::History, &hist_path).unwrap();
+    assert!(!hist_path.exists());
+
+    let bm_path = dir.path().join("bookmarks-1-2.jsonl");
+    std::fs::write(&bm_path, b"bookmarks payload").unwrap();
+    cleanup_staged(ImportDataType::Bookmarks, &bm_path).unwrap();
+    assert!(!bm_path.exists());
+}
+
+#[test]
 fn apply_replaces_staged_counts_with_stored_counts_and_appends_leftovers() {
     let mut results = vec![ImportTypeResult {
         data_type: ImportDataType::Bookmarks,

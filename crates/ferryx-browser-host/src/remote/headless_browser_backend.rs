@@ -2016,18 +2016,22 @@ pub fn encode_frame(
 ) -> Result<BrowserSnapshot, IpcError> {
     use image::ImageEncoder as _;
     let (width, height) = (frame.width, frame.height);
-    if width == 0 || height == 0 || frame.bgra.len() != width as usize * height as usize * 4 {
+    let pixel_count = (width as usize).checked_mul(height as usize);
+    let expected_bgra_len = pixel_count.and_then(|pixels| pixels.checked_mul(4));
+    if width == 0 || height == 0 || expected_bgra_len != Some(frame.bgra.len()) {
         return Err(IpcError::internal(
             "a headless frame does not match its size",
         ));
     }
-    let rgb: Vec<u8> = frame
-        .bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
-        .collect();
+    let rgb_len = pixel_count
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| IpcError::internal("a headless frame does not match its size"))?;
+    let mut rgb = vec![0u8; rgb_len];
+    for (src, dst) in frame.bgra.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+    }
     let mut image = image::RgbImage::from_raw(width, height, rgb)
         .ok_or_else(|| IpcError::internal("a headless frame does not match its size"))?;
     let (max_width, max_height) = (
@@ -2048,7 +2052,12 @@ pub fn encode_frame(
     let (width, height) = image.dimensions();
     let mut bytes = Vec::new();
     let encoded = match options.format {
-        SnapshotFormat::Png => image::codecs::png::PngEncoder::new(&mut bytes).write_image(
+        SnapshotFormat::Png => image::codecs::png::PngEncoder::new_with_quality(
+            &mut bytes,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        )
+        .write_image(
             image.as_raw(),
             width,
             height,
