@@ -2090,10 +2090,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(
-            rows,
-            [(SUPERVISOR_STRUCTURED_KIND.into(), "ok".into(), 1)]
-        );
+        assert_eq!(rows, [(SUPERVISOR_STRUCTURED_KIND.into(), "ok".into(), 1)]);
     }
 
     #[tokio::test]

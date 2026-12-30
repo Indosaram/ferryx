@@ -470,8 +470,7 @@ pub(crate) async fn rederive_busy(
                 .as_ref()
                 .and_then(|services| services.sessions.session_created_at_unix_ms(session_id));
             if transcript_turn_open(&transcript, spawned_ms)
-                || (transcript.end.is_none()
-                    && !pre_spawn_interrupted(&transcript, spawned_ms))
+                || (transcript.end.is_none() && !pre_spawn_interrupted(&transcript, spawned_ms))
             {
                 return Rederived::Held;
             }

@@ -703,15 +703,10 @@ mod spawned {
             .await
             .unwrap();
         assert!(
-            rows.sessions
-                .iter()
-                .all(|row| row.target.session_id != id),
+            rows.sessions.iter().all(|row| row.target.session_id != id),
             "supervisor pane must stay hidden from machine_sessions_routed"
         );
-        assert_eq!(
-            daemon.on_disk(&id).unwrap().tab,
-            Some(PaneTab::Background)
-        );
+        assert_eq!(daemon.on_disk(&id).unwrap().tab, Some(PaneTab::Background));
         assert!(!daemon.service.shown_to_people(&id));
         daemon.service.handle_close(&id).await.unwrap();
 
