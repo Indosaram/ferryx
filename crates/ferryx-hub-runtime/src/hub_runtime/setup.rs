@@ -1650,7 +1650,6 @@ mod tests {
     fn available_core() -> CoreReading {
         CoreReading {
             started: true,
-            unsupported: false,
             status: ferryx_hub::supervisor::core_agent::CoreStatus {
                 harness: Some("h".to_owned()),
                 available: true,

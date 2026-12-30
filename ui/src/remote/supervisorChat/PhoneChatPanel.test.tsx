@@ -1,29 +1,22 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SupervisorChatSurfaceProps } from "../../components/supervisorChat/SupervisorChatSurface";
-import type { SyncedMemoryDrawerProps } from "../../components/supervisorChat/SyncedMemoryDrawer";
-import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
+import type { VoiceCallPort } from "../../lib/voiceCall";
 import { PhoneChatPanel } from "./PhoneChatPanel";
-import { chatInputs, fakeMachine, json, THREAD } from "./phoneChatTestUtils";
+import { usePhoneChatPresence } from "./phoneChatPresence";
+import { chatInputs, fakeMachine, json } from "./phoneChatTestUtils";
 
 const surface = vi.hoisted(() => ({ props: [] as SupervisorChatSurfaceProps[] }));
-const drawer = vi.hoisted(() => ({ props: [] as SyncedMemoryDrawerProps[] }));
 
 vi.mock("../../components/supervisorChat/SupervisorChatSurface", () => ({
   SupervisorChatSurface: (props: SupervisorChatSurfaceProps) => {
     surface.props.push(props);
     return (
-      <div data-testid="chat-surface" data-thread={props.threadId ?? ""} data-queue={props.queueMachineLabel ?? ""}>
+      <div data-testid="chat-surface" data-thread={props.threadId ?? ""}>
         {props.headerActions}
       </div>
     );
-  },
-}));
-vi.mock("../../components/supervisorChat/SyncedMemoryDrawer", () => ({
-  SyncedMemoryDrawer: (props: SyncedMemoryDrawerProps) => {
-    drawer.props.push(props);
-    return <div data-testid="memory-drawer" />;
   },
 }));
 
@@ -32,26 +25,14 @@ const lastSurface = () => surface.props[surface.props.length - 1];
 afterEach(() => {
   cleanup();
   surface.props.length = 0;
-  drawer.props.length = 0;
+  window.localStorage.clear();
 });
 
 const DETAIL = "GET /api/v1/supervisor/chat/threads/thr-123";
+/** Every pane-chat read and send (`supervisorSessions`, `supervisorPane`, ...). */
+const PANE = "POST /api/v1/supervisor/chat/pane";
 
 describe("PhoneChatPanel", () => {
-  it("opens the deep-linked thread on the mobile surface and names the holder", async () => {
-    const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => json(200, { thread: THREAD, turns: [], children: [] }) });
-    const inputs = chatInputs([holder], "mach-holder");
-    const { rerender } = render(<PhoneChatPanel chat={inputs} threadId="thr-123" variant="phone" />);
-
-    expect(screen.getByTestId("chat-surface")).toHaveAttribute("data-thread", "thr-123");
-    expect(lastSurface().variant).toBe("mobile");
-    expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Running on Studio");
-    await waitFor(() => expect(holder.requests).toContain(DETAIL));
-
-    rerender(<PhoneChatPanel chat={inputs} threadId="thr-456" variant="phone" />);
-    expect(screen.getByTestId("chat-surface")).toHaveAttribute("data-thread", "thr-456");
-  });
-
   it("offers no control that moves the supervisor", () => {
     render(<PhoneChatPanel chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")} variant="wide" />);
     const panel = screen.getByTestId("phone-chat-panel");
@@ -59,41 +40,16 @@ describe("PhoneChatPanel", () => {
     expect(panel.textContent ?? "").not.toMatch(/move here/i);
   });
 
-  it("names the standby holding the queue once the holder is unreachable", async () => {
-    const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw", "GET /api/v1/supervisor/chat/outbox": () => "throw" });
-    const standby = fakeMachine("mach-standby", "Laptop", {
-      "GET /api/v1/supervisor/chat/outbox": () =>
-        json(200, { machineId: "mach-standby", entries: [{ requestId: "r", threadId: "thr-123", prompt: "p", originMachineId: "m", createdAt: "x", state: "queued" }] }),
-    });
+  it("says the holder is unreachable once a read finds it so", async () => {
+    const holder = fakeMachine("mach-holder", "Studio", { [PANE]: () => "throw" });
+    const standby = fakeMachine("mach-standby", "Laptop", {});
     render(<PhoneChatPanel chat={chatInputs([holder, standby], "mach-holder")} threadId="thr-123" variant="phone" />);
+    // The chat surface (mocked here) reads its sessions as soon as it is drawn.
+    await act(async () => void (await lastSurface().client.supervisorSessions()));
 
     await waitFor(() => expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable"));
-    expect(lastSurface().holderUnavailableReason).toMatch(/Studio is unreachable/);
-    await act(async () => {
-      await lastSurface().client.outboxList();
-    });
-    expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable · 1 queued on Laptop");
-    expect(screen.getByTestId("chat-surface")).toHaveAttribute("data-queue", "Laptop");
-  });
-
-  it("opens memory with a client that reaches a standby's memory", async () => {
-    const holder = fakeMachine("mach-holder", "Studio", null);
-    const standby = fakeMachine("mach-standby", "Laptop", {
-      "GET /api/v1/supervisor/memories": () => json(200, { memories: [] }),
-    });
-    render(<PhoneChatPanel chat={chatInputs([holder, standby], "mach-holder")} variant="phone" />);
-
-    fireEvent.click(screen.getByTestId("phone-chat-open-memory"));
-    expect(await screen.findByTestId("memory-drawer")).toBeInTheDocument();
-    const props = drawer.props[drawer.props.length - 1];
-    expect(props.variant).toBe("mobile");
-    expect(props.open).toBe(true);
-    let read: Awaited<ReturnType<typeof props.client.queryMemories>> | undefined;
-    await act(async () => {
-      read = await props.client.queryMemories();
-    });
-    expect(read?.ok).toBe(true);
-    expect(standby.requests).toEqual(["GET /api/v1/supervisor/memories"]);
+    expect(lastSurface().holderUnavailableReason).toMatch(/can't reach Studio/);
+    expect(standby.requests).toEqual([]);
   });
 
   it("lists harnesses read-only", async () => {
@@ -121,63 +77,58 @@ describe("PhoneChatPanel", () => {
     expect(within(screen.getByTestId("phone-chat-harness-sheet")).queryByRole("textbox")).toBeNull();
   });
 
-  it("hands SupervisorChatSurface the shown bot's client and the decision shelf items", () => {
-    const decisionItems: DecisionShelfItem[] = [
-      { id: "ap-1", label: "Allow command?", kind: "approval", content: <button type="button">Approve</button> },
-    ];
-
+  it("opens the pane session a notification names, on the holder it names", () => {
+    const voicePort = {} as VoiceCallPort;
     render(
-      <PhoneChatPanel
-        chat={{ ...chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder"), botId: "work" }}
-        variant="phone"
-        decisionItems={decisionItems}
-        active={false}
-      />,
+      <PhoneChatPanel chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")} threadId="pane:release/r1" variant="phone" voicePort={voicePort} />,
     );
-
-    const props = lastSurface();
-    expect(props.client.botId).toBe("work");
-    expect(props.decisionItems).toEqual(decisionItems);
-    expect(props.active).toBe(false);
+    expect(lastSurface()).toMatchObject({ threadId: "pane:release/r1", variant: "mobile", compact: false, hostId: "mach-holder", voicePort, readOnly: false });
+    expect(lastSurface().holderUnavailableReason).toBeNull();
+    expect(screen.getByTestId("phone-chat-route")).toHaveAttribute("data-reachable", "true");
+    expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio");
   });
 
-  it("uses desktop density and omits duplicate memory button in wide mode", () => {
-    render(
-      <PhoneChatPanel
-        chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
-        variant="wide"
-        fill
-      />,
-    );
-
-    expect(lastSurface().variant).toBe("desktop");
-    expect(lastSurface().compact).toBe(true);
-    expect(screen.queryByTestId("phone-chat-open-memory")).toBeNull();
-    expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Running on Studio");
-  });
-
-  // The wide column fits few buttons: one more would push the menu, and Pause in it, out of the header.
-  it("keeps harnesses and sub-threads in the menu of the wide header", async () => {
-    const pause = vi.fn();
-    const child = { ...THREAD, threadId: "thr-child", parentThreadId: "thr-123", title: "Changelog" };
-    const holder = fakeMachine("mach-holder", "Studio", {
-      [DETAIL]: () => json(200, { thread: THREAD, turns: [], children: [child] }),
+  it("tells in the chat that the holder is out of reach, and hands the surface the shown bot's client", async () => {
+    const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw" });
+    render(<PhoneChatPanel chat={{ ...chatInputs([holder], "mach-holder"), botId: "work" }} variant="phone" fill active={false} />);
+    expect(lastSurface().client.botId).toBe("work");
+    expect(lastSurface().active).toBe(false);
+    await act(async () => {
+      await lastSurface().client.threadDetail("thr-123");
     });
-    render(
-      <PhoneChatPanel
-        chat={chatInputs([holder], "mach-holder")}
-        threadId="thr-123"
-        variant="wide"
-        fill
-        menuItems={[{ label: "Pause supervisor", onSelect: pause }]}
-      />,
-    );
-    const header = within(screen.getByTestId("chat-surface"));
-    fireEvent.click(header.getByRole("button", { name: "More supervisor actions" }));
-    await header.findByRole("menuitem", { name: "Sub-threads (1)" });
-    expect(header.getAllByRole("button")).toHaveLength(1);
-    expect(header.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Harnesses", "Sub-threads (1)", "Pause supervisor"]);
-    fireEvent.click(header.getByRole("menuitem", { name: "Pause supervisor" }));
-    expect(pause).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(lastSurface().feed?.map((entry) => entry.key)).toContain("route"));
+    expect(lastSurface().holderUnavailableReason).not.toBeNull();
+  });
+
+  it("draws the desktop chat, compact, on a wide screen", () => {
+    render(<PhoneChatPanel chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")} variant="wide" />);
+    expect(lastSurface()).toMatchObject({ variant: "desktop", compact: true });
+  });
+
+  it("reads memory on the standby while the holder has no tunnel", async () => {
+    const memories = "GET /api/v1/supervisor/memories";
+    const standby = fakeMachine("mach-standby", "Laptop", { [memories]: () => json(200, { memories: [] }) });
+    render(<PhoneChatPanel chat={chatInputs([fakeMachine("mach-holder", "Studio", null), standby], "mach-holder")} variant="phone" />);
+    let read: Awaited<ReturnType<ReturnType<typeof lastSurface>["client"]["queryMemories"]>> | undefined;
+    await act(async () => {
+      read = await lastSurface().client.queryMemories({});
+    });
+    expect(read?.ok && read.value.answeredOn).toBe("Laptop");
+    expect(standby.requests).toEqual([memories]);
+  });
+
+  it("counts the messages held on this device", async () => {
+    const held = { session: "default", text: "ship it", request: { kind: "submit", requestId: "h1", params: { text: "ship it" } } };
+    window.localStorage.setItem("ferryx.supervisorPane.outbox.default", JSON.stringify([held]));
+    try {
+      const holder = fakeMachine("mach-holder", "Studio", { [PANE]: () => "throw" });
+      const presence = renderHook(() => usePhoneChatPresence());
+      render(<PhoneChatPanel chat={chatInputs([holder], "mach-holder")} threadId="thr-123" variant="phone" />);
+      await act(async () => void (await lastSurface().client.supervisorSessions()));
+      await waitFor(() => expect(presence.result.current).toMatchObject({ queued: 1 }));
+      await waitFor(() => expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable · 1 waiting here"));
+    } finally {
+      window.localStorage.removeItem("ferryx.supervisorPane.outbox.default");
+    }
   });
 });

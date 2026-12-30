@@ -6,9 +6,10 @@ use std::time::Duration;
 
 pub use ferryx_agent_control::delivery::{
     hub_delivery, hub_delivery_from_reply, input_settle_horizon, observe_deadline, pane_ready,
-    parse_turn_start_ms, turn_start_deadline, wait_until_ready, AgentDeliveryBackend,
-    DeliveryReport, SendOutcome, FOREIGN_INPUT, PANE_READY_WAIT, START_RECEIPT_MISSING,
-    TURN_NOT_OBSERVED, TURN_START_DEFAULT_MS, TURN_START_ENV, TURN_START_MAX_MS, TURN_START_MIN_MS,
+    pane_verdict, parse_turn_start_ms, turn_start_deadline, wait_until_ready, AgentDeliveryBackend,
+    DeliveryReport, GateRefusal, PaneOccupant, PaneVerdict, SendOutcome, TypingMode, FOREIGN_INPUT,
+    PANE_READY_WAIT, START_RECEIPT_MISSING, TURN_NOT_OBSERVED, TURN_START_DEFAULT_MS,
+    TURN_START_ENV, TURN_START_MAX_MS, TURN_START_MIN_MS,
 };
 
 use super::events::AgentEventBus;
@@ -35,9 +36,9 @@ impl AgentDeliveryBackend for GatewayDeliveryBackend<'_> {
         text: String,
         request_id: Option<String>,
         authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
-        ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        mode: TypingMode,
     ) -> Result<(), ScopeError> {
-        agent_control_service::send_text(self.0, session_id, text, request_id, authorize, ready)
+        agent_control_service::send_text(self.0, session_id, text, request_id, authorize, mode)
             .await
             .map(|_| ())
     }

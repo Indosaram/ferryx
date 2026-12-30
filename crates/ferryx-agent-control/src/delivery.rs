@@ -11,7 +11,6 @@
 //! reading proves nothing about this send, so the reading must also carry a screen revision
 //! different from the pre-send one (see [`PreSend`]).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,7 +48,7 @@ pub trait AgentDeliveryBackend: Send + Sync {
         text: String,
         request_id: Option<String>,
         authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
-        ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        mode: TypingMode,
     ) -> Result<(), ScopeError>;
 }
 
@@ -277,9 +276,444 @@ pub fn input_settle_horizon() -> Duration {
 /// ([`AgentEventBus::input_observed`]). The send queue drains a pane on the edge into this state.
 pub fn pane_ready(bus: &AgentEventBus, session_id: &str) -> bool {
     bus.latest(session_id).is_some_and(|observation| {
-        observation.state == AgentControlState::Idle
-            && observation.prompt_id.is_none()
+        // An agent that reports itself working while its transcript shows the turn over (only
+        // background work goes on, [`AgentEventBus::note_turn_over`]) takes input as an idle one.
+        reads_idle(bus, &observation)
             && bus.input_observed(session_id, observation.sequence, input_settle_horizon())
+    })
+}
+
+/// Whether `reading` lets input in: idle with no prompt, or a working report of a turn whose
+/// transcript shows it over while only background work goes on ([`AgentEventBus::note_turn_over`]).
+pub fn reads_idle(bus: &AgentEventBus, reading: &AgentObservation) -> bool {
+    reading.prompt_id.is_none()
+        && (reading.state == AgentControlState::Idle || bus.turn_over_covers(reading))
+}
+
+/// Who holds a pane, as the daemon that owns it knows: the facts the typing gate needs besides
+/// the observer's readings. The gateway gathers them (`typing_gate::occupant`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneOccupant {
+    /// The pane's process ended or the pane was closed.
+    Exited,
+    /// The pane's process is stopped (suspended or hibernated): it reads no input.
+    Suspended,
+    /// No agent runs in the pane: a plain shell, or the shell an agent left.
+    Shell,
+    /// An agent runs in the pane. `reported` says its own hook or extension reported a state
+    /// since it took the pane, which proves it finished starting.
+    Agent { registry: String, reported: bool },
+    /// The caller names the agent of a pane this host holds but cannot see an agent in (an agent
+    /// run over SSH from the pane): it stands for that agent once the pane has been read at all.
+    Named { registry: String },
+    /// This host cannot see the pane (one it does not hold, or a host without a process table
+    /// for it); only the readings decide, and a screen-only idle reading counts only once the
+    /// screen has been quiet for [`UNVERIFIED_BOOT_QUIET`].
+    Unverified,
+    /// The daemon will resume this pane by itself (`resume_hold`): nothing runs in it yet.
+    Resuming,
+}
+
+/// How long the screen of a pane this host cannot see must stay unchanged before a screen-only
+/// idle reading lets text be typed: an agent that is still starting redraws.
+pub const UNVERIFIED_BOOT_QUIET: Duration = Duration::from_secs(2);
+
+/// Whether a pane this host cannot see may still be starting: its newest reading is an idle
+/// screen whose last change (or, without one, the start of its idle state) lies within
+/// [`UNVERIFIED_BOOT_QUIET`]. A reading with neither time, the agent's own report, and any
+/// reading that is not idle are judged as before.
+fn unverified_may_be_booting(latest: Option<&AgentObservation>, now_ms: i64) -> bool {
+    let Some(reading) = latest else {
+        return false;
+    };
+    if reading.state != AgentControlState::Idle
+        || reading.state_source == crate::AgentStateSource::Provider
+    {
+        return false;
+    }
+    let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).unwrap_or(i64::MAX);
+    reading
+        .screen_changed_at_ms
+        .or(reading.state_since_ms)
+        .is_some_and(|changed| now_ms.saturating_sub(changed) < quiet)
+}
+
+/// Whether an agent that does not report its own state, and was not read idle after it took the
+/// pane, has still settled: its newest reading is idle with no prompt, and neither its screen nor
+/// the pane's occupant changed for [`UNVERIFIED_BOOT_QUIET`]. The observer publishes only changed
+/// readings, so a quiet agent that went idle before its presence was noted (the presence feed
+/// and the observer wake on the same agent state, in either order) is read no more; without this
+/// it would be refused for good. An agent still starting redraws, which restarts the quiet time.
+fn settled_since_presence(bus: &AgentEventBus, session_id: &str) -> bool {
+    let Some(noted) = bus.unreported_agent_noted_ms(session_id) else {
+        return false;
+    };
+    let Some(reading) = bus.latest(session_id) else {
+        return false;
+    };
+    if reading.state != AgentControlState::Idle || reading.prompt_id.is_some() {
+        return false;
+    }
+    let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).unwrap_or(i64::MAX);
+    let changed = reading
+        .screen_changed_at_ms
+        .or(reading.state_since_ms)
+        .map_or(noted, |changed| changed.max(noted));
+    bus.lease_deadline(0).saturating_sub(changed) >= quiet
+}
+
+/// How long an agent's screen may read as nothing its manifest recognises (`AgentControlState::
+/// Unknown` from the screen, no prompt) before a waiting message tells the owner so: the queue
+/// row then names [`SCREEN_UNRECOGNIZED`] instead of a plain wait, and nothing is typed.
+pub const UNRECOGNIZED_SCREEN_BOUND: Duration = Duration::from_secs(30);
+
+/// When, by the bus clock, the newest reading of `session_id` became an unrecognised screen: Unknown,
+/// read from the screen, with no prompt. `None` for any other reading.
+fn unrecognized_since(bus: &AgentEventBus, session_id: &str) -> Option<i64> {
+    let reading = bus.latest(session_id)?;
+    if reading.state != AgentControlState::Unknown
+        || reading.state_source == crate::AgentStateSource::Provider
+        || reading.prompt_id.is_some()
+    {
+        return None;
+    }
+    // A pane a handover passed on reads unknown with no state time at all (sps-fix3-queue: its
+    // agent's idle report went to the predecessor). Its wait is bounded from when this daemon
+    // first saw the agent, so the owner is told instead of the message waiting for ever.
+    reading
+        .state_since_ms
+        .or_else(|| bus.unreported_agent_noted_ms(session_id))
+}
+
+/// How long until the unrecognised screen of `session_id` reaches [`UNRECOGNIZED_SCREEN_BOUND`],
+/// zero once it has; `None` when its screen is not unrecognised.
+pub fn unrecognized_due_in(bus: &AgentEventBus, session_id: &str) -> Option<Duration> {
+    let since = unrecognized_since(bus, session_id)?;
+    let bound = i64::try_from(UNRECOGNIZED_SCREEN_BOUND.as_millis()).unwrap_or(i64::MAX);
+    let left = since
+        .saturating_add(bound)
+        .saturating_sub(bus.lease_deadline(0));
+    Some(Duration::from_millis(u64::try_from(left).unwrap_or(0)))
+}
+
+/// The one judgement of a pane that every path typing into it asks, under the pane's input step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneVerdict {
+    Exited,
+    Suspended,
+    Shell,
+    /// The agent's screen has shown nothing its manifest recognises for
+    /// [`UNRECOGNIZED_SCREEN_BOUND`]: no queued text is typed into it blind, and the owner is told.
+    Unrecognized {
+        registry: Option<String>,
+    },
+    /// An agent took the pane and has not yet been seen idle: it accepts no input yet.
+    Booting {
+        registry: Option<String>,
+    },
+    Agent {
+        registry: Option<String>,
+        conversation: Option<String>,
+        /// [`pane_ready`]: idle, no prompt, and the newest input settled.
+        idle: bool,
+        /// An open question, approval or menu. Judged apart from working/idle: an agent can
+        /// report working while its permission menu is open, and a blocked pane with no card
+        /// is still holding a prompt.
+        prompt: Option<String>,
+    },
+}
+
+/// How a send waits for its pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypingMode {
+    /// A person's own send, or "Send now": typed while the agent works, as typing it would be.
+    Explicit,
+    /// Queued messages and automatic deliveries: typed only into an idle pane.
+    WhenIdle,
+}
+
+/// Why the typing gate typed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateRefusal {
+    Exited,
+    Suspended,
+    Shell,
+    Booting,
+    PromptOpen(String),
+    Busy,
+    Unrecognized,
+}
+
+/// How long waiting text may be held on a pane that reads busy (a working report, or an input
+/// no reading has covered) before the pane's state is re-derived from its own evidence.
+pub const REDERIVE_BOUND: Duration = Duration::from_secs(20);
+
+/// What a pane's own evidence (agent transcript, open prompt, agent process) says about a pane
+/// that has read busy for [`REDERIVE_BOUND`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rederived {
+    /// Within the bound, or the evidence shows a turn running: the hold stands.
+    Held,
+    /// The newest turn is over with nothing typed after it and no prompt is open; the bus has
+    /// been told, so the pane reads ready.
+    Ready,
+    /// Neither the transcript nor the screen can be read: the sender is told, nothing is guessed.
+    /// (No transcript but a screen that keeps changing is `Held`; one quiet for the bound with no
+    /// prompt on it is `Ready`.)
+    Unreadable,
+}
+
+/// What the pane's screen reads at a re-derivation with no transcript to judge by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenRead {
+    /// The screen classifier reads the agent idle and no prompt or dialog is open.
+    Idle,
+    /// The classifier reads it working (a spinner, a static tool line, a silent command).
+    Busy,
+    /// A question, approval or other dialog is open.
+    Prompt,
+    /// The screen cannot be read, or reads as nothing known.
+    Unknown,
+}
+
+/// The re-derivation's decision when the transcript cannot be read: only a screen that
+/// positively reads idle lets text in; a busy screen or an open prompt holds, quiet or not; an
+/// unknown screen leaves nothing to judge by.
+pub fn rederive_by_screen(read: ScreenRead) -> Rederived {
+    match read {
+        ScreenRead::Idle => Rederived::Ready,
+        ScreenRead::Busy | ScreenRead::Prompt => Rederived::Held,
+        ScreenRead::Unknown => Rederived::Unreadable,
+    }
+}
+
+/// How long until `session_id` has read busy (or held a prompt) for [`REDERIVE_BOUND`]: its
+/// newest uncovered input and, when it reports working or a prompt, that report both that old.
+/// `None` when nothing was read.
+pub fn rederive_due_in(bus: &AgentEventBus, session_id: &str) -> Option<Duration> {
+    let reading = bus.latest(session_id)?;
+    let input_left = bus
+        .input_awaiting(session_id)
+        .map_or(Duration::ZERO, |(_, at)| {
+            REDERIVE_BOUND.saturating_sub(at.elapsed())
+        });
+    let report_left = if reading.state == AgentControlState::Idle && reading.prompt_id.is_none() {
+        Duration::ZERO
+    } else {
+        let now = bus.lease_deadline(0);
+        // A turn that keeps reporting is running: the newest of its reports counts.
+        let since = reading
+            .state_since_ms
+            .into_iter()
+            .chain(
+                (reading.state_source == crate::AgentStateSource::Provider)
+                    .then(|| bus.provider_reported_ms(session_id))
+                    .flatten(),
+            )
+            .max()
+            .unwrap_or(now);
+        let age = now.saturating_sub(since);
+        REDERIVE_BOUND.saturating_sub(Duration::from_millis(u64::try_from(age).unwrap_or(0)))
+    };
+    Some(input_left.max(report_left))
+}
+
+/// Whether `session_id` has read busy past [`REDERIVE_BOUND`] ([`rederive_due_in`] is zero).
+pub fn busy_past_bound(bus: &AgentEventBus, session_id: &str) -> bool {
+    rederive_due_in(bus, session_id) == Some(Duration::ZERO)
+}
+
+/// The `refusalCode` of a pane that was gone.
+pub const PANE_EXITED: &str = "PANE_EXITED";
+/// The `refusalCode` of a stopped pane.
+pub const PANE_SUSPENDED: &str = "PANE_SUSPENDED";
+/// The `refusalCode` of a pane with no agent in it.
+pub const NO_AGENT: &str = "NO_AGENT";
+/// The `refusalCode` of an agent that is still starting.
+pub const AGENT_BOOTING: &str = "AGENT_BOOTING";
+/// The `refusalCode` of a pane holding a prompt.
+pub const PROMPT_OPEN: &str = "PROMPT_OPEN";
+/// The `refusalCode` of a pane that is not idle.
+pub const AGENT_BUSY: &str = "AGENT_BUSY";
+/// The `refusalCode` of a pane whose screen Ferryx has not recognised for
+/// [`UNRECOGNIZED_SCREEN_BOUND`].
+pub const SCREEN_UNRECOGNIZED: &str = "SCREEN_UNRECOGNIZED";
+
+impl GateRefusal {
+    /// The machine-readable code a refusal carries in `details.refusalCode`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Exited => PANE_EXITED,
+            Self::Suspended => PANE_SUSPENDED,
+            Self::Shell => NO_AGENT,
+            Self::Booting => AGENT_BOOTING,
+            Self::PromptOpen(_) => PROMPT_OPEN,
+            Self::Busy => AGENT_BUSY,
+            Self::Unrecognized => SCREEN_UNRECOGNIZED,
+        }
+    }
+
+    /// Whether the pane may take the send later as it is: a refusal that only waits.
+    pub fn waits(&self) -> bool {
+        matches!(
+            self,
+            Self::Suspended | Self::Booting | Self::PromptOpen(_) | Self::Busy | Self::Unrecognized
+        )
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Exited => "the pane is gone; nothing was typed".into(),
+            Self::Suspended => {
+                "the pane is suspended and reads no input; resume it first. Nothing was typed"
+                    .into()
+            }
+            Self::Shell => {
+                "Chat input cannot be sent to a plain shell; start an agent first".into()
+            }
+            Self::Booting => "the agent is still starting; nothing was typed".into(),
+            Self::PromptOpen(prompt) => {
+                format!(
+                    "the pane holds an open prompt ({prompt}); answer it first. Nothing was typed"
+                )
+            }
+            Self::Busy => "the agent is working; nothing was typed".into(),
+            Self::Unrecognized => format!(
+                "the agent's screen has shown nothing Ferryx recognises as ready for input for {} s (an unknown dialog?); look at the pane. Nothing was typed",
+                UNRECOGNIZED_SCREEN_BOUND.as_secs()
+            ),
+        }
+    }
+
+    /// The refusal as the error a send returns. Every one typed nothing.
+    pub fn scope_error(&self) -> ScopeError {
+        let code = match self {
+            Self::Exited => ScopeErrorCode::NotFound,
+            Self::Shell => ScopeErrorCode::Unsupported,
+            Self::Suspended
+            | Self::Booting
+            | Self::PromptOpen(_)
+            | Self::Busy
+            | Self::Unrecognized => ScopeErrorCode::ControlConflict,
+        };
+        ScopeError {
+            code,
+            message: self.message(),
+            retryable: self.waits(),
+            // `noAgent` is the cause every chat client reads to say a message met a plain shell.
+            details: match self {
+                Self::Shell => {
+                    serde_json::json!({ "refusalCode": self.code(), "cause": "noAgent" })
+                }
+                _ => serde_json::json!({ "refusalCode": self.code() }),
+            },
+        }
+    }
+
+    /// The refusal a send error carries, if the typing gate refused it.
+    pub fn of_error(error: &ScopeError) -> Option<&'static str> {
+        let code = error.details.get("refusalCode")?.as_str()?;
+        [
+            PANE_EXITED,
+            PANE_SUSPENDED,
+            NO_AGENT,
+            AGENT_BOOTING,
+            PROMPT_OPEN,
+            AGENT_BUSY,
+            SCREEN_UNRECOGNIZED,
+        ]
+        .into_iter()
+        .find(|known| *known == code)
+    }
+}
+
+impl PaneVerdict {
+    /// Why a send in `mode` may not be typed into this pane now, or `None` when it may.
+    pub fn refusal(&self, mode: TypingMode) -> Option<GateRefusal> {
+        match self {
+            Self::Exited => Some(GateRefusal::Exited),
+            Self::Suspended => Some(GateRefusal::Suspended),
+            Self::Shell => Some(GateRefusal::Shell),
+            Self::Booting { .. } => Some(GateRefusal::Booting),
+            // A person's own send is typed as typing it would be; only waiting text is held.
+            Self::Unrecognized { .. } if mode == TypingMode::WhenIdle => {
+                Some(GateRefusal::Unrecognized)
+            }
+            Self::Unrecognized { .. } => None,
+            Self::Agent {
+                prompt: Some(prompt),
+                ..
+            } => Some(GateRefusal::PromptOpen(prompt.clone())),
+            Self::Agent { idle: false, .. } if mode == TypingMode::WhenIdle => {
+                Some(GateRefusal::Busy)
+            }
+            Self::Agent { .. } => None,
+        }
+    }
+}
+
+/// The pane verdict of `session_id`: the daemon's `occupant` facts, then the observer's readings.
+pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupant) -> PaneVerdict {
+    let overdue = || unrecognized_due_in(bus, session_id).is_some_and(|left| left.is_zero());
+    let registry = match occupant {
+        PaneOccupant::Exited => return PaneVerdict::Exited,
+        PaneOccupant::Suspended => return PaneVerdict::Suspended,
+        PaneOccupant::Shell => {
+            bus.note_agent(session_id, false, false);
+            return PaneVerdict::Shell;
+        }
+        PaneOccupant::Agent { registry, reported } => {
+            bus.note_agent(session_id, true, *reported);
+            if !*reported
+                && !bus.agent_booted(session_id)
+                && !settled_since_presence(bus, session_id)
+            {
+                let registry = Some(registry.clone());
+                return if overdue() {
+                    PaneVerdict::Unrecognized { registry }
+                } else {
+                    PaneVerdict::Booting { registry }
+                };
+            }
+            Some(registry.clone())
+        }
+        PaneOccupant::Named { registry } => {
+            if bus.latest(session_id).is_none() {
+                return PaneVerdict::Booting {
+                    registry: Some(registry.clone()),
+                };
+            }
+            Some(registry.clone())
+        }
+        PaneOccupant::Resuming => return PaneVerdict::Booting { registry: None },
+        PaneOccupant::Unverified => {
+            // The bus stamps its readings with its own clock: their age is judged by the same one.
+            if unverified_may_be_booting(bus.latest(session_id).as_ref(), bus.lease_deadline(0)) {
+                return PaneVerdict::Booting { registry: None };
+            }
+            None
+        }
+    };
+    if overdue() {
+        return PaneVerdict::Unrecognized { registry };
+    }
+    PaneVerdict::Agent {
+        registry,
+        conversation: bus.provider_session_id(session_id),
+        idle: pane_ready(bus, session_id),
+        prompt: open_prompt(bus, session_id),
+    }
+}
+
+/// The prompt open in `session_id`, whether its agent reads working or idle: the one question
+/// the typing gate asks about prompts. Backed by the observer's newest reading (its prompt id, or
+/// a blocked state with no card), which `classify_screen` derives from
+/// `prompts_core::reference_open_prompt`; the gate's own screen read uses that function too.
+pub fn open_prompt(bus: &AgentEventBus, session_id: &str) -> Option<String> {
+    bus.latest(session_id).and_then(|reading| {
+        reading.prompt_id.or_else(|| {
+            (reading.state == AgentControlState::Blocked).then(|| "blocked".to_string())
+        })
     })
 }
 
@@ -405,35 +839,30 @@ pub async fn deliver<B: AgentDeliveryBackend + ?Sized>(
     let origin = cursor_now(&bus);
     let inputs = bus.input_cursor();
     let pre = PreSend::of(&bus, session_id);
-    // Asked again under the pane's input step: input queued ahead of this one may have started
-    // a turn while it waited.
-    let unready = Arc::new(AtomicBool::new(false));
-    let ready: Arc<dyn Fn() -> bool + Send + Sync> = {
-        let bus = Arc::clone(&bus);
-        let session_id = session_id.to_string();
-        let unready = Arc::clone(&unready);
-        Arc::new(move || {
-            let ready = pane_ready(&bus, &session_id);
-            unready.store(!ready, Ordering::SeqCst);
-            ready
-        })
-    };
+    // The typing gate asks the pane verdict again under the pane's input step: input queued
+    // ahead of this one may have started a turn while it waited.
     match backend
         .send_text(
             session_id.to_string(),
             text,
             Some(request_id.clone()),
             authorize,
-            Some(ready),
+            TypingMode::WhenIdle,
         )
         .await
     {
         Ok(_) => {}
-        // Refused under the step because the pane was no longer ready: nothing was typed.
+        // Refused under the step because the pane only has to be waited for: nothing was typed.
         Err(error)
-            if error.code == ScopeErrorCode::ControlConflict && unready.load(Ordering::SeqCst) =>
+            if GateRefusal::of_error(&error).is_some()
+                && error.code == ScopeErrorCode::ControlConflict =>
         {
-            return Ok(not_ready(&bus, request_id, session_id));
+            return Ok(DeliveryReport::NotReady {
+                request_id,
+                session_id: session_id.to_string(),
+                code: ferryx_hub_proto::agent_control::PANE_NOT_READY.to_string(),
+                message: Some(error.message),
+            });
         }
         Err(error) => return Err(error),
     }
@@ -635,6 +1064,353 @@ mod tests {
         }
     }
 
+    /// Decisions 1, 11 and 14: what each pane verdict lets a send type, per mode.
+    #[test]
+    fn the_typing_gate_admits_only_an_agent_without_an_open_prompt() {
+        use TypingMode::{Explicit, WhenIdle};
+        let agent = |idle, prompt: Option<&str>| PaneVerdict::Agent {
+            registry: Some("claude".into()),
+            conversation: None,
+            idle,
+            prompt: prompt.map(str::to_string),
+        };
+        for mode in [Explicit, WhenIdle] {
+            for (verdict, refusal) in [
+                (PaneVerdict::Exited, GateRefusal::Exited),
+                (PaneVerdict::Suspended, GateRefusal::Suspended),
+                (PaneVerdict::Shell, GateRefusal::Shell),
+                (
+                    PaneVerdict::Booting { registry: None },
+                    GateRefusal::Booting,
+                ),
+                // An open prompt stops typing whether the agent reads working or idle.
+                (agent(true, Some("p")), GateRefusal::PromptOpen("p".into())),
+                (agent(false, Some("p")), GateRefusal::PromptOpen("p".into())),
+            ] {
+                assert_eq!(verdict.refusal(mode), Some(refusal), "{verdict:?} {mode:?}");
+            }
+            assert_eq!(agent(true, None).refusal(mode), None);
+        }
+        // Only a queued or automatic delivery waits for idle.
+        assert_eq!(agent(false, None).refusal(Explicit), None);
+        assert_eq!(
+            agent(false, None).refusal(WhenIdle),
+            Some(GateRefusal::Busy)
+        );
+        // A suspended pane is never typed into: the send is refused with how to resume it, and
+        // a queued row waits for it rather than failing.
+        let suspended = GateRefusal::Suspended;
+        assert!(suspended.message().contains("resume it first"));
+        assert!(suspended.waits());
+        assert_eq!(
+            GateRefusal::of_error(&suspended.scope_error()),
+            Some(PANE_SUSPENDED)
+        );
+    }
+
+    /// Who holds a pane decides when it boots: a detected agent until it is read idle after it
+    /// arrived, a named one until the pane has been read at all, and a pane this host cannot see
+    /// never (only its readings decide).
+    #[test]
+    fn a_pane_boots_by_who_holds_it() {
+        let bus = AgentEventBus::new(16);
+        let booting = |verdict: PaneVerdict| matches!(verdict, PaneVerdict::Booting { .. });
+        let named = PaneOccupant::Named {
+            registry: "claude".into(),
+        };
+        let detected = PaneOccupant::Agent {
+            registry: "claude".into(),
+            reported: false,
+        };
+        assert!(booting(pane_verdict(&bus, "s", &named)));
+        assert!(booting(pane_verdict(&bus, "s", &detected)));
+        assert!(!booting(pane_verdict(&bus, "s", &PaneOccupant::Unverified)));
+
+        bus.publish(crate::events::ObservationDraft {
+            session_id: "s".into(),
+            state: AgentControlState::Idle,
+            state_source: AgentStateSource::Screen,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some("idle".into()),
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
+        assert!(matches!(
+            pane_verdict(&bus, "s", &named),
+            PaneVerdict::Agent { registry: Some(ref registry), .. } if registry == "claude"
+        ));
+        // The idle reading came after the agent was first seen here: it finished starting.
+        assert!(!booting(pane_verdict(&bus, "s", &detected)));
+    }
+
+    /// A quiet agent that reported idle itself before the daemon noted its presence is up: its
+    /// first message is typed. An idle screen read before the presence may still be the shell's.
+    #[test]
+    fn an_agent_idle_by_its_own_report_before_its_presence_takes_its_first_message() {
+        let detected = PaneOccupant::Agent {
+            registry: "claude".into(),
+            reported: false,
+        };
+        for (source, tier, booting) in [
+            (AgentStateSource::Provider, AgentTier::Native, false),
+            (AgentStateSource::Screen, AgentTier::Screen, true),
+        ] {
+            let bus = AgentEventBus::new(16);
+            bus.publish(crate::events::ObservationDraft {
+                session_id: "s".into(),
+                state: AgentControlState::Idle,
+                state_source: source,
+                tier,
+                prompt_id: None,
+                kind: None,
+                screen_revision: Some("idle".into()),
+                workspace_id: None,
+                outcome: None,
+                interrupted: false,
+                lease_expires_at_ms: None,
+            });
+            let verdict = pane_verdict(&bus, "s", &detected);
+            assert_eq!(
+                matches!(verdict, PaneVerdict::Booting { .. }),
+                booting,
+                "{source:?}: {verdict:?}"
+            );
+            if !booting {
+                assert_eq!(verdict.refusal(TypingMode::WhenIdle), None, "{verdict:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unrecorded_pane_whose_screen_just_went_quiet_may_still_be_booting() {
+        let reading = |state, source, changed: Option<i64>| AgentObservation {
+            sequence: 1,
+            session_id: "s".into(),
+            state,
+            state_source: source,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some("rev".into()),
+            state_since_ms: None,
+            screen_changed_at_ms: changed,
+            read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+        };
+        let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).expect("quiet");
+        let now = 100_000;
+        let fresh = reading(
+            AgentControlState::Idle,
+            AgentStateSource::Screen,
+            Some(now - 10),
+        );
+        let settled = reading(
+            AgentControlState::Idle,
+            AgentStateSource::Screen,
+            Some(now - quiet),
+        );
+        let reported = reading(
+            AgentControlState::Idle,
+            AgentStateSource::Provider,
+            Some(now - 10),
+        );
+        let working = reading(
+            AgentControlState::Working,
+            AgentStateSource::Screen,
+            Some(now - 10),
+        );
+        assert!(unverified_may_be_booting(Some(&fresh), now));
+        assert!(!unverified_may_be_booting(Some(&settled), now));
+        assert!(!unverified_may_be_booting(Some(&reported), now));
+        assert!(!unverified_may_be_booting(Some(&working), now));
+        assert!(!unverified_may_be_booting(None, now));
+    }
+
+    /// sps-fix3-queue (nirvana-build, 44433dd01): after a handover the pane read
+    /// `unknown`, source `none`, with no state time, so the bound never started and the message
+    /// waited AGENT_BOOTING for ever. The wait is bounded from when this daemon saw the agent.
+    #[test]
+    fn a_handed_over_pane_with_no_state_time_is_reported_after_the_bound() {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(10_000));
+        let reader = std::sync::Arc::clone(&clock);
+        let bus = AgentEventBus::with_clock(
+            16,
+            Box::new(move || reader.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        bus.note_adopted("s");
+        bus.publish(crate::events::ObservationDraft {
+            session_id: "s".into(),
+            state: AgentControlState::Unknown,
+            state_source: AgentStateSource::None,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
+        let maho = PaneOccupant::Agent {
+            registry: "maho".into(),
+            reported: false,
+        };
+        let held = pane_verdict(&bus, "s", &maho);
+        assert!(matches!(held, PaneVerdict::Booting { .. }), "{held:?}");
+        assert!(
+            unrecognized_due_in(&bus, "s").is_some(),
+            "the wait is bounded"
+        );
+        let bound = i64::try_from(UNRECOGNIZED_SCREEN_BOUND.as_millis()).expect("bound");
+        clock.store(10_000 + bound, std::sync::atomic::Ordering::SeqCst);
+        let told = pane_verdict(&bus, "s", &maho);
+        assert!(matches!(told, PaneVerdict::Unrecognized { .. }), "{told:?}");
+        assert_eq!(
+            told.refusal(TypingMode::WhenIdle)
+                .map(|refusal| refusal.code()),
+            Some(SCREEN_UNRECOGNIZED)
+        );
+    }
+
+    /// MINOR 9: an agent whose screen reads as nothing its manifest knows is never typed into by a
+    /// waiting message; after [`UNRECOGNIZED_SCREEN_BOUND`] the refusal tells the owner
+    /// (`SCREEN_UNRECOGNIZED`), while a person's own send still goes through. An agent that starts
+    /// slowly, its screen unknown until it draws its recognised idle screen, still takes its first
+    /// message. On a397207f2 the quiet unknown screen was read Idle after 2 s and typed into, and
+    /// no refusal named it.
+    #[test]
+    fn an_unrecognised_screen_is_reported_after_the_bound_and_a_slow_agent_still_starts() {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(10_000));
+        let reader = std::sync::Arc::clone(&clock);
+        let bus = AgentEventBus::with_clock(
+            16,
+            Box::new(move || reader.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        let draft = |state, revision: &str| crate::events::ObservationDraft {
+            session_id: "s".into(),
+            state,
+            state_source: AgentStateSource::Screen,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some(revision.into()),
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        };
+        let hookless = PaneOccupant::Agent {
+            registry: "claude".into(),
+            reported: false,
+        };
+        let at = |ms: i64| clock.store(ms, std::sync::atomic::Ordering::SeqCst);
+        let bound = i64::try_from(UNRECOGNIZED_SCREEN_BOUND.as_millis()).expect("bound");
+        let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).expect("quiet");
+
+        bus.publish(draft(AgentControlState::Unknown, "starting"));
+        at(10_000 + bound - 1);
+        let waiting = pane_verdict(&bus, "s", &hookless);
+        assert!(
+            matches!(waiting, PaneVerdict::Booting { .. }),
+            "{waiting:?}"
+        );
+        assert_eq!(
+            unrecognized_due_in(&bus, "s"),
+            Some(Duration::from_millis(1))
+        );
+        at(10_000 + bound);
+        let told = pane_verdict(&bus, "s", &hookless);
+        assert!(matches!(told, PaneVerdict::Unrecognized { .. }), "{told:?}");
+        let refusal = told.refusal(TypingMode::WhenIdle).expect("held");
+        assert_eq!(refusal.code(), SCREEN_UNRECOGNIZED);
+        assert!(refusal.waits());
+        assert_eq!(told.refusal(TypingMode::Explicit), None);
+
+        // The agent finally draws its recognised idle screen: it takes its first message.
+        let drawn = 10_000 + bound + 5_000;
+        at(drawn);
+        bus.publish(draft(AgentControlState::Idle, "ready"));
+        at(drawn + quiet);
+        let ready = pane_verdict(&bus, "s", &hookless);
+        assert!(matches!(ready, PaneVerdict::Agent { .. }), "{ready:?}");
+        assert_eq!(ready.refusal(TypingMode::Explicit), None);
+        assert_eq!(unrecognized_due_in(&bus, "s"), None);
+    }
+
+    #[test]
+    fn a_quiet_agent_idle_before_its_presence_takes_its_first_message_once_settled() {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(10_000));
+        let reader = std::sync::Arc::clone(&clock);
+        let bus = AgentEventBus::with_clock(
+            16,
+            Box::new(move || reader.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        let idle = |revision: &str| crate::events::ObservationDraft {
+            session_id: "s".into(),
+            state: AgentControlState::Idle,
+            state_source: AgentStateSource::Screen,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some(revision.into()),
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        };
+        let hookless = PaneOccupant::Agent {
+            registry: "omo".into(),
+            reported: false,
+        };
+        let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).expect("quiet");
+        let at = |ms: i64| clock.store(ms, std::sync::atomic::Ordering::SeqCst);
+        // The agent drew its idle screen, then its presence was noted; nothing is read after.
+        bus.publish(idle("idle"));
+        at(10_500);
+        assert!(matches!(
+            pane_verdict(&bus, "s", &hookless),
+            PaneVerdict::Booting { .. }
+        ));
+        // Still within the quiet time after the presence: it may yet redraw.
+        at(10_500 + quiet - 1);
+        assert!(matches!(
+            pane_verdict(&bus, "s", &hookless),
+            PaneVerdict::Booting { .. }
+        ));
+        // Quiet for that long: the first message is taken, with no other reading or input.
+        at(10_500 + quiet);
+        let verdict = pane_verdict(&bus, "s", &hookless);
+        assert!(matches!(verdict, PaneVerdict::Agent { .. }), "{verdict:?}");
+
+        // A screen that changed as the presence was noted has been quiet for no time at all.
+        let other = AgentEventBus::with_clock(16, Box::new(|| 20_000));
+        other.publish(idle("shell"));
+        assert!(matches!(
+            pane_verdict(&other, "s", &hookless),
+            PaneVerdict::Booting { .. }
+        ));
+        // An agent that reports its own state is settled only by its own report.
+        let hooked = AgentEventBus::new(16);
+        hooked.publish(idle("idle"));
+        hooked.note_agent("s", true, true);
+        assert!(hooked.unreported_agent_noted_ms("s").is_none());
+    }
+
+    #[test]
+    fn a_pane_held_for_its_resume_accepts_no_input() {
+        let bus = AgentEventBus::new(16);
+        assert!(matches!(
+            pane_verdict(&bus, "s", &PaneOccupant::Resuming),
+            PaneVerdict::Booting { registry: None }
+        ));
+    }
+
     #[test]
     fn scope_codes_map_to_their_wire_strings() {
         assert_eq!(
@@ -814,6 +1590,46 @@ mod tests {
             not_ready_message(Some(&reading)),
             "the pane reads idle but newer input to it is not settled yet"
         );
+    }
+
+    /// sps-iv4: maho reports working while a background shell it left runs, after its turn ended.
+    /// The transcript's end of that turn (`note_turn_over`) lets the pane take the next message,
+    /// a waiting delivery wakes on it, and a new working episode is not covered.
+    #[tokio::test]
+    async fn a_working_report_whose_turn_is_over_takes_the_next_message() {
+        let bus = AgentEventBus::new(16);
+        let working = |screen: &str| crate::events::ObservationDraft {
+            session_id: "s".into(),
+            state: AgentControlState::Working,
+            state_source: AgentStateSource::Provider,
+            tier: AgentTier::Native,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some(screen.into()),
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        };
+        let reading = bus.publish(working("answering"));
+        assert!(!pane_ready(&bus, "s"), "a running turn takes no message");
+
+        let waiting = wait_until_ready(&bus, "s", Duration::from_secs(30));
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        bus.note_turn_over(&reading);
+        assert!(waiting.await, "the waiting delivery wakes on the proof");
+        assert!(pane_ready(&bus, "s"));
+        // The same working episode, re-read (the screen moved), stays covered.
+        bus.publish(working("background"));
+        assert!(pane_ready(&bus, "s"));
+
+        // A turn that starts later is a new episode: not covered.
+        let mut idle = working("idle");
+        idle.state = AgentControlState::Idle;
+        bus.publish(idle);
+        bus.publish(working("next turn"));
+        assert!(!pane_ready(&bus, "s"));
     }
 
     #[test]

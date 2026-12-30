@@ -734,58 +734,6 @@ fn only_the_apps_own_team_may_be_staged() {
     assert!(check_same_team(None, Some("5DUM8WPB4C")).is_err());
 }
 
-#[cfg(feature = "hub")]
-fn write_bundled_fap(fap: &Path, marker: &[u8]) {
-    let triple = fap.join(ferryx_hub::meta::supervisor::host_triple());
-    write_exe(&triple.join("bun/bun"), marker);
-    write_exe(&triple.join("fap-drivers/scripts/cli.ts"), b"cli");
-}
-
-#[cfg(feature = "hub")]
-#[test]
-fn bundled_fap_is_staged_into_a_generation_and_never_overwritten() {
-    use ferryx_hub::supervisor::fap_assets::{
-        bundled_fap_dir_near, fap_assets_in, BUNDLED_FAP_DIR,
-    };
-    let temp = tempfile::tempdir().unwrap();
-    let app_fap = temp.path().join("app/fap");
-    write_bundled_fap(&app_fap, b"bun v1");
-    let generation = fake_generation(&temp.path().join("runtime"), "1.0.0-00000001", 1);
-
-    ensure_bundled_fap(&generation, &app_fap).unwrap();
-
-    let staged_dir = generation.join(BUNDLED_FAP_DIR);
-    let staged = fap_assets_in(&staged_dir).expect("staged fap");
-    assert_eq!(fs::read(&staged.bun).unwrap(), b"bun v1");
-    assert_eq!(fs::read(staged.scripts_dir.join("cli.ts")).unwrap(), b"cli");
-    // The staged daemon resolves its own copy (Windows/Linux generation layout: `<key>/ferryx`).
-    assert_eq!(
-        bundled_fap_dir_near(&generation.join(DAEMON_FILE_NAME)),
-        Some(staged_dir.clone())
-    );
-    // No temp dir is left behind, and a later app's payload never replaces the staged one.
-    let mut names = dir_names(&staged_dir);
-    names.retain(|name| name.contains(TMP_MARKER));
-    assert!(names.is_empty(), "leftover temp dirs: {names:?}");
-    let replacement = temp.path().join("app2/fap");
-    write_bundled_fap(&replacement, b"bun v2");
-    ensure_bundled_fap(&generation, &replacement).unwrap();
-    assert_eq!(fs::read(&staged.bun).unwrap(), b"bun v1");
-}
-
-#[cfg(feature = "hub")]
-#[test]
-fn a_missing_fap_payload_leaves_no_partial_copy() {
-    let temp = tempfile::tempdir().unwrap();
-    let generation = fake_generation(&temp.path().join("runtime"), "1.0.0-00000001", 1);
-
-    let error = ensure_bundled_fap(&generation, &temp.path().join("absent")).unwrap_err();
-
-    assert!(matches!(error, RuntimeStageError::Io { .. }));
-    let staged_dir = generation.join(ferryx_hub::supervisor::fap_assets::BUNDLED_FAP_DIR);
-    assert!(dir_names(&staged_dir).is_empty());
-}
-
 #[cfg(feature = "remote-desktop")]
 #[test]
 fn ffmpeg_copy_set_selects_only_ffmpeg_libraries_per_platform() {

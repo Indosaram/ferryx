@@ -112,12 +112,16 @@ async fn deliver(state: &Arc<RemoteGatewayState>, notice: &ParentNotice) -> Resu
         state,
         notice.parent_session_id.clone(),
         notice.text.clone(),
+        // Episodes restart with the daemon, so the run is part of the id.
         Some(format!(
-            "parent-watch:{}:{}",
-            notice.child_session_id, notice.episode
+            "parent-watch:{}:{}:{}",
+            state.agent_events.instance(),
+            notice.child_session_id,
+            notice.episode
         )),
         None,
-        None,
+        // A notice is an automatic delivery: it waits for the parent to be idle.
+        ferryx_agent_control::delivery::TypingMode::WhenIdle,
     )
     .await
     .map(|_| ())

@@ -1,0 +1,51 @@
+{
+  "encrypted": false,
+  "folders": [
+    {
+      "id": "f1",
+      "name": "Work",
+      "revisionDate": 1700000000000
+    }
+  ],
+  "items": [
+    {
+      "fields": [
+        {
+          "name": "pin",
+          "type": 0,
+          "value": "4242"
+        }
+      ],
+      "folderId": "f1",
+      "login": {
+        "password": "gh-pw-1",
+        "totp": "JBSWY3DPEHPK3PXP",
+        "uris": [
+          {
+            "match": null,
+            "uri": "https://github.com"
+          }
+        ],
+        "username": "octo"
+      },
+      "name": "GitHub",
+      "notes": "personal token",
+      "type": 1
+    },
+    {
+      "name": "Recovery codes",
+      "notes": "1111-2222",
+      "secureNote": {
+        "type": 0
+      },
+      "type": 2
+    },
+    {
+      "identity": {
+        "firstName": "Ada"
+      },
+      "name": "Visa",
+      "type": 4
+    }
+  ]
+}

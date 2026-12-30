@@ -773,6 +773,7 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
                     | ferryx_agent_control_proto::AgentControlOp::Events { .. }
                     | ferryx_agent_control_proto::AgentControlOp::Wait { .. }
                     | ferryx_agent_control_proto::AgentControlOp::WaitMulti { .. }
+                    | ferryx_agent_control_proto::AgentControlOp::TurnResult { .. }
                     | ferryx_agent_control_proto::AgentControlOp::HostResources(_),
                 ..
             }
@@ -1579,9 +1580,6 @@ const MAIL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// pane to start the turn (up to the 120s turn-start maximum), so the client must outlast it
 /// and let the daemon report the outcome. Matches the CLI's `GOAL_CLI_TIMEOUT`.
 const SUPERVISOR_GOAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-/// A chat send: the 600 s turn ceiling plus the forward and storage margin.
-const SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(660);
 const REMOTE_DESKTOP_SET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 /// An owner vault operation blocks on OS presence (the broker's approval and presence budgets
 /// are 120 s), so the default 15 s would abandon a confirmation the owner is still answering.
@@ -1601,15 +1599,36 @@ const REFERENCE_CHAT_FILE_REQUEST_TIMEOUT: std::time::Duration = std::time::Dura
 /// A layout long-poll parks for 25 s in the daemon; the reply must outlast that park.
 const LAYOUT_LONG_POLL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 
+fn carries_launch_profile(request: &DaemonRequest) -> bool {
+    use crate::daemon::protocol::TerminalStartup;
+    matches!(
+        request,
+        DaemonRequest::Spawn {
+            startup: Some(
+                TerminalStartup::AgentLaunch {
+                    profile: Some(_),
+                    ..
+                } | TerminalStartup::AgentResume {
+                    profile: Some(_),
+                    ..
+                }
+            ),
+            ..
+        } | DaemonRequest::AgentControl {
+            request: ferryx_agent_control_proto::AgentControlOp::Spawn {
+                profile: Some(_),
+                ..
+            },
+            ..
+        }
+    )
+}
+
 /// Whether the daemon answers only after a model turn or an equally long supervisor action: the
-/// requests of the chat-turn, supervisor-goal and setup-run timeout classes that change something.
+/// requests of the supervisor-goal and setup-run timeout classes that change something.
 fn answered_after_a_turn(request: &DaemonRequest) -> bool {
     use crate::daemon::protocol::{SupervisorBotsAction, SupervisorSetupAction};
     match request {
-        DaemonRequest::SupervisorChatV1 { op, .. } => matches!(
-            op,
-            ferryx_hub_proto::supervisor_chat::ChatOp::SendTurn { .. }
-        ),
         DaemonRequest::SupervisorConverseV1 { .. }
         | DaemonRequest::SupervisorRequestV1 { .. }
         | DaemonRequest::SupervisorMoveHere { .. } => true,
@@ -1626,7 +1645,38 @@ fn answered_after_a_turn(request: &DaemonRequest) -> bool {
     }
 }
 
+/// Whether the daemon holds the request until a pane changes or the request's own `timeout_ms`
+/// ends (an agent-control wait): it runs on its own connection, and the client outlasts that
+/// timeout (C1-10).
+fn parks_until_its_timeout(request: &DaemonRequest) -> bool {
+    wait_timeout_ms(request).is_some()
+}
+
+fn wait_timeout_ms(request: &DaemonRequest) -> Option<u64> {
+    use ferryx_agent_control_proto::AgentControlOp;
+    match request {
+        DaemonRequest::AgentControl {
+            host_id: None,
+            request:
+                AgentControlOp::Wait { timeout_ms, .. } | AgentControlOp::WaitMulti { timeout_ms, .. },
+            ..
+        } => Some(*timeout_ms),
+        _ => None,
+    }
+}
+
+/// What the client adds to a wait's own timeout so the daemon's answer always arrives first.
+const WAIT_REQUEST_SLACK_MS: u64 = 15_000;
+
 pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
+    if let Some(timeout_ms) = wait_timeout_ms(request) {
+        return std::time::Duration::from_millis(
+            timeout_ms
+                .min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
+                .saturating_add(WAIT_REQUEST_SLACK_MS),
+        )
+        .max(DEFAULT_REQUEST_TIMEOUT);
+    }
     match request {
         DaemonRequest::SupervisorGoal { request, .. } if request.mutates() => {
             SUPERVISOR_GOAL_REQUEST_TIMEOUT
@@ -1635,11 +1685,6 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         DaemonRequest::SupervisorRequestV1 { .. } | DaemonRequest::SupervisorConverseV1 { .. } => {
             SUPERVISOR_GOAL_REQUEST_TIMEOUT
         }
-        // A send runs the harness turn on the holder (up to 600 s), possibly after a forward.
-        DaemonRequest::SupervisorChatV1 {
-            op: ferryx_hub_proto::supervisor_chat::ChatOp::SendTurn { .. },
-            ..
-        } => SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT,
         DaemonRequest::SupervisorChatV1 { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // A stop or answer for a paired computer's pane runs the paired mutation: capabilities,
         // journal and the mutation itself. A flat 15 s would call a slow success outcome-unknown.
@@ -1658,6 +1703,22 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
             request: ferryx_agent_control_proto::AgentControlOp::Deliver { .. },
             ..
         } => DaemonClient::<()>::outer_deadline_for_request(request),
+        // A queued send to a local pane answers after its first dispatch: the ready wait, the
+        // delivery's own ready wait, the submit and the turn start (measured 20.2 s for an idle
+        // maho pane). Under the flat 15 s the hub settled such a message as outcome-unknown while
+        // the daemon was still typing it.
+        DaemonRequest::AgentControl {
+            host_id: None,
+            request: ferryx_agent_control_proto::AgentControlOp::ScheduledSend(_),
+            ..
+        } => {
+            ferryx_agent_control_proto::delivery::PANE_READY_WAIT * 2
+                + ferryx_agent_control_proto::delivery::observe_deadline(0)
+                + std::time::Duration::from_millis(
+                    crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS,
+                )
+                + DEFAULT_REQUEST_TIMEOUT
+        }
         // A move waits for the holder's final checkpoint, its transfer and the import.
         DaemonRequest::SupervisorMoveHere { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // A host stops one hub and opens another; a move also transfers a checkpoint.
@@ -2711,6 +2772,21 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                     .as_millis(),
             )
             .unwrap_or(u64::MAX);
+        }
+        // Every daemon new enough to know a launch profile lists all capabilities in its
+        // handshake.
+        if carries_launch_profile(&request)
+            && !connection.has_capability(crate::daemon::protocol::AGENT_LAUNCH_PROFILE_CAPABILITY)
+        {
+            return Err(split_transport_error(
+                IpcError::new(
+                    IpcErrorCode::Unsupported,
+                    "The running Ferryx daemon does not support agent launch profiles",
+                ),
+                Some(identity),
+                "handshake",
+                SplitDelivery::NotSent,
+            ));
         }
         let response = split_exchange_until(
             &mut connection.reader,
@@ -4047,29 +4123,33 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 IpcErrorCode::DaemonAccessDenied,
                 EXISTING_ONLY_UNREACHABLE_MESSAGE,
             ),
-            ProbeOutcome::Present => match Self::connect_socket(&self.socket_path).await {
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                    ) =>
-                {
-                    IpcError::new(
-                        IpcErrorCode::HostUnavailable,
-                        EXISTING_ONLY_NO_DAEMON_MESSAGE,
-                    )
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    IpcError::new(
-                        IpcErrorCode::DaemonAccessDenied,
-                        EXISTING_ONLY_ACCESS_DENIED_MESSAGE,
-                    )
-                }
-                _ => IpcError::new(
+            ProbeOutcome::Present => Self::existing_only_connect_outcome(
+                Self::connect_socket(&self.socket_path)
+                    .await
+                    .err()
+                    .map(|error| error.kind()),
+            ),
+        }
+    }
+
+    /// What an existing-only client reports for a socket that exists, from how connecting to it
+    /// failed (`None`: it connected, yet the daemon did not answer as one).
+    pub fn existing_only_connect_outcome(failure: Option<std::io::ErrorKind>) -> IpcError {
+        match failure {
+            Some(std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {
+                IpcError::new(
                     IpcErrorCode::HostUnavailable,
-                    EXISTING_ONLY_UNREACHABLE_MESSAGE,
-                ),
-            },
+                    EXISTING_ONLY_NO_DAEMON_MESSAGE,
+                )
+            }
+            Some(std::io::ErrorKind::PermissionDenied) => IpcError::new(
+                IpcErrorCode::DaemonAccessDenied,
+                EXISTING_ONLY_ACCESS_DENIED_MESSAGE,
+            ),
+            _ => IpcError::new(
+                IpcErrorCode::HostUnavailable,
+                EXISTING_ONLY_UNREACHABLE_MESSAGE,
+            ),
         }
     }
 
@@ -4425,12 +4505,33 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     }
 
     pub async fn send_request(&self, mut req: DaemonRequest) -> Result<DaemonResponse, IpcError> {
-        // A request answered only after a model turn would hold a pool permit until the turn ends.
-        if answered_after_a_turn(&req) {
+        // A request answered only after a model turn (or parked until a wait timeout) would hold a
+        // pool permit until it ends.
+        if answered_after_a_turn(&req) || parks_until_its_timeout(&req) {
             return self.send_request_one_shot(req).await;
         }
         self.prepare_supervisor_bot_request(&mut req).await?;
+        if carries_launch_profile(&req) {
+            return self.send_with_launch_profile(req).await;
+        }
         self.send_on_request_pool(req).await
+    }
+
+    /// An older daemon drops a launch profile it does not know and would start the pane without
+    /// its restrictions, so the profile is sent only on a connection that advertises it.
+    async fn send_with_launch_profile(
+        &self,
+        request: DaemonRequest,
+    ) -> Result<DaemonResponse, IpcError> {
+        let capability = crate::daemon::protocol::AGENT_LAUNCH_PROFILE_CAPABILITY;
+        self.negotiated_optional_request(capability, request)
+            .await?
+            .ok_or_else(|| {
+                IpcError::new(
+                    IpcErrorCode::Unsupported,
+                    format!("The running Ferryx daemon does not support {capability}"),
+                )
+            })
     }
 
     /// Runs one `remoteDesktopAgentV1` operation locally (`host: None`) or on a paired host
@@ -4624,6 +4725,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         mut req: DaemonRequest,
     ) -> Result<DaemonResponse, IpcError> {
         self.prepare_supervisor_bot_request(&mut req).await?;
+        if carries_launch_profile(&req) {
+            return self.send_with_launch_profile(req).await;
+        }
         let retry_safe = request_is_retry_safe(&req);
         let restart_deadline = if retry_safe {
             self.existing_only
@@ -5203,6 +5307,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     }
 
     async fn send_on_spawn_pool(&self, req: DaemonRequest) -> Result<DaemonResponse, IpcError> {
+        if carries_launch_profile(&req) {
+            return self.send_with_launch_profile(req).await;
+        }
         let _permit = self
             .spawn_connections
             .permits
@@ -6974,17 +7081,29 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
 
     /// Ends a session and leaves every layout alone: restarts and cleanup.
     pub async fn close_terminal(&self, session_id: &str) -> Result<(), IpcError> {
-        self.close_terminal_with(session_id, false).await
+        self.close_terminal_with(session_id, crate::terminal::ClosePurpose::Pane, false)
+            .await
+    }
+
+    /// [`Self::close_terminal`] for `purpose`: a stop of the pane's work also ends its process tree.
+    pub async fn close_terminal_for(
+        &self,
+        session_id: &str,
+        purpose: crate::terminal::ClosePurpose,
+    ) -> Result<(), IpcError> {
+        self.close_terminal_with(session_id, purpose, false).await
     }
 
     /// A user close: the session ends and its panes leave every layout that shows it.
     pub async fn close_terminal_everywhere(&self, session_id: &str) -> Result<(), IpcError> {
-        self.close_terminal_with(session_id, true).await
+        self.close_terminal_with(session_id, crate::terminal::ClosePurpose::Pane, true)
+            .await
     }
 
     async fn close_terminal_with(
         &self,
         session_id: &str,
+        purpose: crate::terminal::ClosePurpose,
         remove_panes: bool,
     ) -> Result<(), IpcError> {
         // The daemon carries out a user close of a paired session: it keeps the intent while the
@@ -7126,6 +7245,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         let resp = self
             .send_request(DaemonRequest::Close {
                 session_id: session_id.to_string(),
+                purpose,
                 remove_panes,
             })
             .await?;
@@ -8480,23 +8600,79 @@ mod forwarded_timeout_tests {
 
     #[test]
     fn a_forwarded_request_waits_as_long_as_the_request_it_wraps() {
-        let turn = DaemonRequest::SupervisorChatV1 {
-            op: ferryx_hub_proto::supervisor_chat::ChatOp::SendTurn {
-                thread_id: "t".into(),
-                input: serde_json::from_value(serde_json::json!({ "prompt": "p" })).unwrap(),
-            },
-            supervisor_id: None,
-        };
+        let run: DaemonRequest = serde_json::from_value(serde_json::json!({
+            "type": "supervisorSetup",
+            "request": {"action": "run", "importMemory": false, "projects": []},
+        }))
+        .unwrap();
         let forwarded = DaemonRequest::SupervisorBots {
             request: crate::daemon::protocol::SupervisorBotsAction::Forward {
                 supervisor_id: "work".into(),
-                request: Box::new(turn),
+                request: Box::new(run),
             },
         };
+        assert_eq!(request_timeout(&forwarded), SUPERVISOR_GOAL_REQUEST_TIMEOUT);
+    }
+
+    #[test]
+    fn a_local_wait_outlasts_its_own_timeout_and_runs_on_its_own_connection() {
+        let wait = |timeout_ms: u64, host_id: Option<&str>| DaemonRequest::AgentControl {
+            request: ferryx_agent_control_proto::AgentControlOp::Wait {
+                session_id: "pane-1".into(),
+                until: "idle".into(),
+                instance: None,
+                after_revision: None,
+                after: 0,
+                timeout_ms,
+            },
+            host_id: host_id.map(str::to_owned),
+            supervisor_fence: None,
+            supervisor_account: None,
+            supervisor_id: None,
+        };
+        let three_minutes = wait(180_000, None);
         assert_eq!(
-            request_timeout(&forwarded),
-            SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT
+            request_timeout(&three_minutes),
+            std::time::Duration::from_millis(180_000 + WAIT_REQUEST_SLACK_MS)
         );
+        assert!(parks_until_its_timeout(&three_minutes));
+        assert_eq!(
+            request_timeout(&wait(u64::MAX, None)),
+            std::time::Duration::from_millis(
+                ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS
+                    + WAIT_REQUEST_SLACK_MS
+            )
+        );
+        assert_eq!(request_timeout(&wait(0, None)), DEFAULT_REQUEST_TIMEOUT);
+        assert!(!parks_until_its_timeout(&wait(1_000, Some("mac-2"))));
+    }
+
+    /// sps-iv4: a queued send to an idle local pane answered after 20.2 s, and the flat 15 s made
+    /// the hub call it outcome-unknown. The client waits longer than both of the daemon's ready
+    /// waits plus the turn start.
+    #[test]
+    fn a_local_scheduled_send_outlasts_the_daemons_dispatch() {
+        let send = DaemonRequest::AgentControl {
+            request: ferryx_agent_control_proto::AgentControlOp::ScheduledSend(
+                ferryx_agent_control_proto::ScheduledSendPayload {
+                    request_id: "r1".to_owned(),
+                    session_id: "s1".to_owned(),
+                    text: "hello".to_owned(),
+                    mode: ferryx_agent_control_proto::SendMode::AfterTurn,
+                    expected_conversation_id: None,
+                },
+            ),
+            host_id: None,
+            supervisor_fence: None,
+            supervisor_account: None,
+            supervisor_id: None,
+        };
+        assert!(
+            request_timeout(&send)
+                > ferryx_agent_control_proto::delivery::PANE_READY_WAIT * 2
+                    + ferryx_agent_control_proto::delivery::observe_deadline(0)
+        );
+        assert!(request_timeout(&send) > std::time::Duration::from_secs(21));
     }
 }
 
@@ -8528,6 +8704,75 @@ mod desktop_presence_tests {
             _daemon_version: Option<String>,
             _daemon_mtime_ms: Option<u64>,
         ) {
+        }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_the_capability_never_receives_a_launch_profile() {
+        for one_shot in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let socket = root.path().join("profile.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let client = DaemonClient::<TestLifecycle>::new_with_socket(socket);
+            let peer = async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                lines.next_line().await.unwrap().unwrap();
+                let ok = json!({
+                    "type": "handshakeOk", "version": DAEMON_PROTOCOL_VERSION,
+                    "pid": 1, "epoch": 1, "capabilities": [HANDSHAKE_FULL_CAPABILITIES_V1],
+                });
+                writer
+                    .write_all(format!("{ok}\n").as_bytes())
+                    .await
+                    .unwrap();
+                assert_eq!(lines.next_line().await.unwrap(), None, "nothing was sent");
+            };
+            let request = DaemonRequest::AgentControl {
+                request: ferryx_agent_control_proto::AgentControlOp::Spawn {
+                    agent: "claude".into(),
+                    cwd: "/repo".into(),
+                    workspace_id: None,
+                    parent_session_id: None,
+                    name: None,
+                    prompt: None,
+                    command: None,
+                    args: Vec::new(),
+                    profile: Some(ferryx_agent_control_proto::LaunchProfile {
+                        role: ferryx_agent_control_proto::LaunchRole::Worker,
+                        instructions_file: None,
+                        mcp_servers: Vec::new(),
+                        permission: None,
+                        env: Default::default(),
+                        hub_env: Default::default(),
+                        vault: false,
+                    }),
+                    request_id: "profiled".into(),
+                },
+                host_id: None,
+                supervisor_fence: None,
+                supervisor_account: None,
+                supervisor_id: None,
+            };
+            let send = async {
+                if one_shot {
+                    client.send_request_one_shot(request).await
+                } else {
+                    client.send_request(request).await
+                }
+            };
+
+            let (sent, ()) =
+                tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(send, peer) })
+                    .await
+                    .expect("the exchange is bounded");
+
+            assert_eq!(
+                sent.expect_err("refused").code,
+                IpcErrorCode::Unsupported,
+                "one-shot {one_shot}"
+            );
         }
     }
 
@@ -8715,6 +8960,7 @@ mod daemon_restart_tolerance_tests {
             command: None,
             args: Vec::new(),
             request_id: "req-spawn-1".into(),
+            profile: None,
         })));
         assert!(!request_is_retry_safe(&wrap(AgentControlOp::Stop {
             session_id: "s1".into(),

@@ -2521,6 +2521,7 @@ fn agent_control_spawn_rides_its_own_route_only_to_a_host_that_can_spawn() {
             command: None,
             args: Vec::new(),
             request_id: "spawn-r1".into(),
+            profile: None,
         },
         fence: None,
     };
@@ -2549,6 +2550,7 @@ fn agent_control_spawn_rides_its_own_route_only_to_a_host_that_can_spawn() {
             command: None,
             args: Vec::new(),
             request_id: "spawn-r2".into(),
+            profile: None,
         },
         fence: None,
     };

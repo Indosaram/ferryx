@@ -40,7 +40,7 @@ pub struct ClaimRecord {
     pub contract_revision: i64,
     pub generation: i64,
     pub run: RunEvidence,
-    /// Each graded requirement and the attested refs its verdict cited.
+    /// Each requirement judged complete and the Ferryx checks that proved it.
     pub verdicts: Vec<(String, Vec<String>)>,
 }
 

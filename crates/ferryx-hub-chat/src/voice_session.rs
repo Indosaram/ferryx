@@ -1,806 +1,323 @@
-//! A Discord voice utterance continues the text channel's pane.
+//! A Discord voice utterance of the owner is a message of the supervisor.
 //!
-//! omo binds the voice channel to the text [`SessionKey`] and routes the transcript
-//! through that session (`MultiplexerVoiceModel`). The spoken text is the assistant
-//! rows that turn stored, not a second model call. Here the text session is the pane
-//! `route_inbound` would send a typed message to. The reply is that pane's new
-//! assistant lines, or the new screen suffix once the pane is idle.
+//! It goes through the same route as a typed one ([`Messages`]) and what is spoken back is the
+//! turn's result. Speech during a running turn is steered into it. Dropping the future stops
+//! waiting and speaking only: the message is already stored and its turn runs on.
+//!
+//! A voice channel is in a server, so other people can hear the answer. While anyone but the
+//! owner (and the bot) is in it, the utterance goes to that voice channel's own session, which
+//! holds none of the owner's private conversation; with the owner alone it goes to his default
+//! session. An answer can take minutes: if someone joined meanwhile, an answer of the default
+//! session is not read out; the room hears only that it is in the owner's supervisor chat, where
+//! the message route stored it.
 
-use crate::storage::WriteTx;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde_json::Value;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::agent_control::{AgentControl, AgentOp};
-use crate::chat::router::{inbound_pane, route_inbound, Inbound, ProfileRouter};
-use crate::chat::session::SessionKey;
 use crate::error::{HubError, Result};
 use crate::running_bot::BotSlot;
-use crate::sessions::external::{screen_diff, snapshot_from_read, PaneSnapshot};
-use crate::storage::now_rfc3339;
+use crate::supervisor::messages::{
+    MessageError, Messages, Origin, Place, Reply, SenderIn, Submission,
+};
+use crate::supervisor::spoken;
+use crate::supervisor::transcript::SPOKEN_PREFIX;
 
-const VOICE_TURN_TIMEOUT_MS: u64 = 120_000;
+static CONTEXT: BotSlot<SqlitePool> = BotSlot::new();
+/// Voice channel to the server it is in and the Discord user who had the bot join it: the owner,
+/// the only one whose speech is taken.
+static BOUND: BotSlot<HashMap<u64, Bound>> = BotSlot::new();
 
-pub struct VoiceTurnContext {
-    pub pool: SqlitePool,
-    pub profiles: ProfileRouter,
-    pub meta_session_id: String,
-    pub control: Arc<dyn AgentControl>,
+#[derive(Debug, Clone, Copy)]
+struct Bound {
+    guild: u64,
+    owner: u64,
 }
 
-static CONTEXT: BotSlot<Arc<VoiceTurnContext>> = BotSlot::new();
-static BOUND: BotSlot<HashMap<u64, SessionKey>> = BotSlot::new();
-
-pub fn install(context: Arc<VoiceTurnContext>) {
-    CONTEXT.set(context);
+/// The hub whose owner voice turns act for.
+pub fn install(pool: SqlitePool) {
+    CONTEXT.set(pool);
 }
 
-fn context() -> Option<Arc<VoiceTurnContext>> {
-    CONTEXT.get()
+pub fn bind(guild: u64, voice_channel: u64, owner: u64) {
+    BOUND.with(|bound| bound.insert(voice_channel, Bound { guild, owner }));
 }
 
-/// Guild text channel a typed Discord message uses. The sender is not part of the key.
-pub fn discord_text_session(guild_id: u64, channel_id: &str) -> SessionKey {
-    SessionKey::new(
-        "discord",
-        Some(guild_id.to_string()),
-        channel_id,
-        None::<String>,
-        "",
+/// Who hears an answer spoken in a voice channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listeners {
+    /// The owner alone (and the bot).
+    Owner,
+    /// Someone else is in the channel too.
+    Shared,
+}
+
+/// An answer to speak, and whether it came from the owner's private session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spoken {
+    pub text: String,
+    pub private: bool,
+}
+
+/// Said instead of a private answer when someone else is in the room.
+pub fn answer_kept_private() -> String {
+    crate::locale::text(
+        "다른 사람이 있어서 답은 읽지 않았어요. 수퍼바이저 채팅에 있어요.",
+        "Someone else is here, so the answer is not read out. It is in your supervisor chat.",
     )
 }
 
-pub fn bind(voice_channel: u64, session: SessionKey) {
-    BOUND.with(|bound| bound.insert(voice_channel, session));
+/// Who is in `voice_channel` now; an unbound channel counts as shared.
+pub fn listeners_now(voice_channel: u64) -> Listeners {
+    match bound(voice_channel) {
+        Ok(bound) if !crate::discord_voice::others_in(bound.guild, voice_channel, bound.owner) => {
+            Listeners::Owner
+        }
+        _ => Listeners::Shared,
+    }
 }
 
-pub fn bound(voice_channel: u64) -> Option<SessionKey> {
-    BOUND.with(|bound| bound.get(&voice_channel).cloned())
+/// What may be spoken of `spoken` in `voice_channel` now.
+pub fn sayable(voice_channel: u64, spoken: &Spoken) -> String {
+    sayable_to(spoken, listeners_now(voice_channel))
 }
 
-/// Routes one transcript and returns the assistant text that turn produced.
+fn sayable_to(spoken: &Spoken, listeners: Listeners) -> String {
+    if spoken.private && listeners == Listeners::Shared {
+        answer_kept_private()
+    } else {
+        spoken.text.clone()
+    }
+}
+
+/// What to say to one transcript heard on `voice_channel`; `None` when there is nothing to say.
 pub async fn respond_bound(
     voice_channel: u64,
     speaker: Option<u64>,
     transcript: &str,
-) -> Result<String> {
-    let ctx =
-        context().ok_or_else(|| HubError::message("voice turns have no session multiplexer"))?;
-    respond_with_speaker(&ctx, voice_channel, speaker, transcript).await
+) -> Result<Option<Spoken>> {
+    let (Some(pool), Some(messages)) = (CONTEXT.get(), crate::supervisor::messages::installed())
+    else {
+        return Err(HubError::message("no supervisor session is running"));
+    };
+    bound(voice_channel)?;
+    // Read for every utterance: people come and go while the bot stays.
+    let listeners = listeners_now(voice_channel);
+    respond(
+        &messages,
+        &pool,
+        voice_channel,
+        speaker,
+        transcript,
+        listeners,
+    )
+    .await
 }
 
-pub async fn respond_with_speaker(
-    ctx: &VoiceTurnContext,
+fn bound(voice_channel: u64) -> Result<Bound> {
+    BOUND
+        .with(|bound| bound.get(&voice_channel).copied())
+        .ok_or_else(|| {
+            HubError::message(format!("voice channel {voice_channel} has no owner bound"))
+        })
+}
+
+pub async fn respond(
+    messages: &Arc<Messages>,
+    pool: &SqlitePool,
     voice_channel: u64,
     speaker: Option<u64>,
     transcript: &str,
-) -> Result<String> {
-    let session = bound(voice_channel).ok_or_else(|| {
-        HubError::message(format!(
-            "no text session is bound to voice channel {voice_channel}"
-        ))
-    })?;
-    let message_id = Uuid::new_v4();
-    let inbound = voice_inbound(&session, speaker, transcript, message_id);
-    let session_id = inbound_pane(&inbound, &ctx.profiles, &ctx.meta_session_id);
-    let before = read_pane(ctx.control.as_ref(), &session_id).await;
-    let cursor = event_cursor(ctx.control.as_ref(), &session_id).await?;
-    ensure_session(&ctx.pool, &session).await?;
-    insert_message(
-        &ctx.pool,
-        &session,
-        &message_id.to_string(),
-        "user",
-        transcript,
-    )
-    .await?;
-    route_inbound(
-        &inbound,
-        &ctx.profiles,
-        &ctx.meta_session_id,
-        ctx.control.as_ref(),
-    )
-    .await?;
-    if let Err(error) = crate::chat::router::remember_inbound_origin(
-        &ctx.pool,
-        &inbound,
-        &ctx.profiles,
-        &ctx.meta_session_id,
-    )
-    .await
-    {
-        tracing::warn!(%error, "voice chat origin was not stored");
+    listeners: Listeners,
+) -> Result<Option<Spoken>> {
+    let Bound { guild, owner } = bound(voice_channel)?;
+    // Anyone else in the channel is heard by the microphone, not taken as an order.
+    if speaker != Some(owner) {
+        tracing::debug!(
+            ?speaker,
+            "speech of someone other than the owner is not taken"
+        );
+        return Ok(None);
     }
-    let before = before?;
-    let revision = (!before.revision.is_empty())
-        .then(|| before.revision.clone())
-        .or(cursor.pane_revision);
-    let wait = AgentOp::Wait {
-        session_id: session_id.clone(),
-        until: "idle".into(),
-        instance: Some(cursor.instance),
-        after_revision: revision,
-        after: cursor.after,
-        timeout_ms: VOICE_TURN_TIMEOUT_MS,
-    };
-    let waited = ctx.control.execute(None, wait).await?;
-    // A gap here is not the idle reading this turn waited for: the log lost the cursor or the
-    // daemon restarted after the send. The transcript is already out, so the turn fails instead
-    // of sending it again.
-    if waited.get("gap").and_then(Value::as_bool) == Some(true) {
-        return Err(HubError::message(format!(
-            "pane {session_id} answered the voice turn's wait with a gap, so its idle reading \
-             cannot be ordered after the transcript already sent"
-        )));
-    }
-    let after = read_pane(ctx.control.as_ref(), &session_id).await?;
-    let parts = assistant_parts(&before, &after);
-    if parts.is_empty() {
-        return Err(HubError::message("voice turn produced no assistant reply"));
-    }
-    for part in &parts {
-        insert_message(
-            &ctx.pool,
-            &session,
-            &Uuid::new_v4().to_string(),
-            "assistant",
-            part,
-        )
-        .await?;
-    }
-    assistant_reply_after(&ctx.pool, &session, message_id).await
-}
-
-pub fn voice_inbound(
-    session: &SessionKey,
-    speaker: Option<u64>,
-    transcript: &str,
-    message_id: Uuid,
-) -> Inbound {
-    Inbound {
-        platform: session.platform.clone(),
-        guild_id: session.guild_id.clone(),
-        channel_id: session.channel_id.clone(),
-        thread_id: session.thread_id.clone(),
-        user_id: speaker.map(|id| id.to_string()).unwrap_or_default(),
-        text: transcript.to_owned(),
-        parent_chat_id: None,
-        reply_to_message_id: None,
-        event_id: Some(format!("voice:{message_id}")),
-    }
-}
-
-/// Assistant rows written after this utterance, oldest first.
-pub async fn assistant_reply_after(
-    pool: &SqlitePool,
-    session: &SessionKey,
-    inbound_id: Uuid,
-) -> Result<String> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT content FROM messages
-         WHERE session_key = ? AND role = 'assistant'
-           AND sequence > COALESCE((SELECT sequence FROM messages WHERE id = ?), 0)
-         ORDER BY sequence ASC",
-    )
-    .bind(session.storage_key())
-    .bind(inbound_id.to_string())
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| row.0)
-        .filter(|text| !text.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n"))
-}
-
-/// New assistant lines when the pane published history. Otherwise the screen suffix.
-pub fn assistant_parts(before: &PaneSnapshot, after: &PaneSnapshot) -> Vec<String> {
-    if !before.history.is_empty()
-        && after.history.len() > before.history.len()
-        && after.history.starts_with(&before.history[..])
-    {
-        return nonempty(&after.history[before.history.len()..]);
-    }
-    if before.revision == after.revision && before.screen == after.screen {
-        return Vec::new();
-    }
-    let text = if before.screen.is_empty() {
-        after.screen.trim().to_owned()
-    } else {
-        screen_diff(&before.screen, &after.screen).trim().to_owned()
-    };
-    if text.is_empty() {
-        Vec::new()
-    } else {
-        vec![text]
-    }
-}
-
-fn nonempty(lines: &[String]) -> Vec<String> {
-    lines
-        .iter()
-        .map(|line| line.trim().to_owned())
-        .filter(|line| !line.is_empty())
-        .collect()
-}
-
-async fn read_pane(control: &dyn AgentControl, session_id: &str) -> Result<PaneSnapshot> {
-    let value = control
-        .execute(
-            None,
-            AgentOp::Read {
-                session_id: session_id.to_owned(),
-            },
-        )
-        .await?;
-    Ok(snapshot_of(&value))
-}
-
-fn snapshot_of(value: &Value) -> PaneSnapshot {
-    let mut snapshot = snapshot_from_read(value);
-    if snapshot.revision.is_empty() {
-        if let Some(revision) = value
-            .pointer("/session/screenRevision")
-            .and_then(Value::as_str)
-        {
-            snapshot.revision = revision.to_owned();
-        }
-    }
-    snapshot
-}
-
-struct EventCursor {
-    instance: String,
-    after: u64,
-    pane_revision: Option<String>,
-}
-
-async fn event_cursor(control: &dyn AgentControl, session_id: &str) -> Result<EventCursor> {
-    let value = control
-        .execute(
-            None,
-            AgentOp::Events {
-                instance: None,
-                after: 0,
-            },
-        )
+    let principal = crate::chat::owner_turn::owner_principal(pool)
         .await
-        .map_err(|error| {
-            HubError::message(format!("could not establish agent event cursor: {error}"))
-        })?;
-    // A question about no epoch is always a gap, even on a log with no readings: the reply is the
-    // admission record, and its snapshot is the baseline the turn waits from.
-    let gap = value.get("gap").and_then(Value::as_bool) == Some(true);
-    let snapshot = value.get("snapshot").and_then(Value::as_array);
-    if gap && snapshot.is_none() {
-        return Err(HubError::message(
-            "an agent event cursor gap has no snapshot to resume from",
-        ));
+        .ok_or_else(|| HubError::message("this installation has no single supervisor owner"))?;
+    let failed = |error: MessageError| HubError::message(error.to_string());
+    let submission = submission(principal, guild, voice_channel, transcript, listeners);
+    let origin = submission.origin.clone();
+    let results = messages.subscribe();
+    // Its own task: speech that interrupts this turn must not drop a half-stored message.
+    let route = Arc::clone(messages);
+    let accepted = crate::running_bot::spawn(async move { route.steer(submission).await })
+        .await
+        .map_err(|error| HubError::message(format!("the voice message was not taken: {error}")))?
+        .map_err(failed)?;
+    let settled = spoken::reply(messages, results, &accepted, &origin)
+        .await
+        .map_err(failed)?;
+    Ok(settled
+        .and_then(|message| message.reply)
+        .filter(|said| !said.trim().is_empty() && !crate::chat::reply::is_explicit_silence(said))
+        .map(|text| Spoken {
+            text,
+            private: listeners == Listeners::Owner,
+        }))
+}
+
+/// The owner's utterance as a message: of his default session while he is alone, of the voice
+/// channel's own session while anyone else may hear the answer.
+fn submission(
+    principal: String,
+    guild: u64,
+    voice_channel: u64,
+    transcript: &str,
+    listeners: Listeners,
+) -> Submission {
+    let place = match listeners {
+        Listeners::Owner => Place::Private,
+        Listeners::Shared => Place::Channel {
+            address: crate::chat::intake::channel_address(
+                crate::chat::discord::PLATFORM,
+                Some(&guild.to_string()),
+                &voice_channel.to_string(),
+            ),
+        },
+    };
+    Submission {
+        request_id: format!("{SPOKEN_PREFIX}{}", Uuid::new_v4()),
+        sender: SenderIn::Person(principal),
+        origin: Origin {
+            surface: crate::chat::discord::PROVIDER,
+            place,
+            reply: Reply::App {
+                client: "discord-voice".to_owned(),
+            },
+        },
+        text: transcript.to_owned(),
+        session: None,
+        cwd: None,
+        title: None,
     }
-    let instance = value
-        .get("instance")
-        .and_then(Value::as_str)
-        .filter(|instance| !instance.is_empty())
-        .ok_or_else(|| HubError::message("agent event cursor has no epoch"))?
-        .to_owned();
-    let after = value
-        .get("afterSequence")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| HubError::message("agent event cursor has no sequence"))?;
-    let pane_revision = snapshot
-        .into_iter()
-        .flatten()
-        .find(|reading| reading.get("sessionId").and_then(Value::as_str) == Some(session_id))
-        .and_then(|reading| reading.get("screenRevision"))
-        .and_then(Value::as_str)
-        .filter(|revision| !revision.is_empty())
-        .map(str::to_owned);
-    Ok(EventCursor {
-        instance,
-        after,
-        pane_revision,
-    })
-}
-
-async fn ensure_session(pool: &SqlitePool, key: &SessionKey) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO sessions (session_key, platform, guild_id, channel_id, thread_id, user_id, state_json)
-         VALUES (?, ?, ?, ?, ?, ?, '{}') ON CONFLICT(session_key) DO NOTHING",
-    )
-    .bind(key.storage_key())
-    .bind(&key.platform)
-    .bind(&key.guild_id)
-    .bind(&key.channel_id)
-    .bind(&key.thread_id)
-    .bind(&key.user_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-async fn insert_message(
-    pool: &SqlitePool,
-    session: &SessionKey,
-    id: &str,
-    role: &str,
-    content: &str,
-) -> Result<()> {
-    let mut tx = pool.begin_write().await?;
-    let sequence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) + 1 FROM messages")
-        .fetch_one(&mut *tx)
-        .await?;
-    sqlx::query(
-        "INSERT INTO messages (id, session_key, role, content, sequence, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-    )
-    .bind(id)
-    .bind(session.storage_key())
-    .bind(role)
-    .bind(content)
-    .bind(sequence)
-    .bind(now_rfc3339())
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use async_trait::async_trait;
-    use serde_json::json;
-
     use super::*;
-    use crate::agent_control::AgentOp;
+    use crate::supervisor::pane_session::DEFAULT_SESSION;
 
-    #[test]
-    fn a_changed_screen_suffix_is_the_assistant_reply() {
-        let before = PaneSnapshot {
-            revision: "r1".into(),
-            screen: "hello".into(),
-            history: vec![],
-        };
-        let after = PaneSnapshot {
-            revision: "r2".into(),
-            screen: "hello\nSpoken reply".into(),
-            history: vec![],
-        };
-        assert_eq!(
-            assistant_parts(&before, &after),
-            vec!["Spoken reply".to_owned()]
-        );
-        let same = PaneSnapshot {
-            revision: "r1".into(),
-            screen: "hello".into(),
-            history: vec![],
-        };
-        assert!(assistant_parts(&before, &same).is_empty());
-    }
-
-    #[tokio::test]
-    async fn assistant_rows_after_the_voice_turn_are_joined_in_order() {
+    async fn owner_pool() -> SqlitePool {
         let pool = crate::storage::memory().await.unwrap();
-        let session = discord_text_session(7, "42");
-        ensure_session(&pool, &session).await.unwrap();
-        let prior = Uuid::new_v4();
-        let user = Uuid::new_v4();
-        for (id, role, content) in [(prior, "assistant", "before"), (user, "user", "heard")] {
-            insert_message(&pool, &session, &id.to_string(), role, content)
-                .await
-                .unwrap();
-        }
-        for content in ["first", "second"] {
-            insert_message(
-                &pool,
-                &session,
-                &Uuid::new_v4().to_string(),
-                "assistant",
-                content,
-            )
+        crate::supervisor::ensure_identity(&pool, "discord:OWNER")
             .await
             .unwrap();
-        }
-        let reply = assistant_reply_after(&pool, &session, user).await.unwrap();
-        assert_eq!(reply, "first\n\nsecond");
+        pool
     }
 
+    /// The owner alone in the voice channel talks to his default session; with a colleague in
+    /// the room the same words go to the voice channel's own session, never the private one.
     #[tokio::test]
-    async fn an_unbound_voice_channel_is_refused() {
-        let pool = crate::storage::memory().await.unwrap();
-        let ctx = VoiceTurnContext {
-            pool,
-            profiles: ProfileRouter::new(vec![]),
-            meta_session_id: "meta".into(),
-            control: Arc::new(ScriptedControl::default()),
-        };
-        let error = respond_with_speaker(&ctx, u64::MAX, None, "[voice] hi")
+    async fn a_voice_channel_with_someone_else_in_it_uses_its_own_session() {
+        let pool = owner_pool().await;
+        let scripted = crate::supervisor::scripted_pane::route(&pool).await;
+        let owner = crate::chat::owner_turn::owner_principal(&pool)
             .await
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            error,
-            format!("no text session is bound to voice channel {}", u64::MAX)
+            .unwrap();
+        let alone = scripted
+            .route
+            .submit(submission(
+                owner.clone(),
+                900,
+                77,
+                "status?",
+                Listeners::Owner,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(alone.session, DEFAULT_SESSION);
+        let shared = scripted
+            .route
+            .submit(submission(owner, 900, 77, "status?", Listeners::Shared))
+            .await
+            .unwrap();
+        let room =
+            crate::chat::intake::channel_address(crate::chat::discord::PLATFORM, Some("900"), "77");
+        let address: Option<String> =
+            sqlx::query_scalar("SELECT address FROM supervisor_pane_sessions WHERE session = ?")
+                .bind(&shared.session)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_ne!(
+            shared.session, DEFAULT_SESSION,
+            "never the owner's private session"
         );
+        assert_eq!(address.as_deref(), Some(room.as_str()));
     }
 
+    /// Someone else speaking in the room is never taken, alone or not.
     #[tokio::test]
-    async fn a_voice_turn_is_sent_to_the_text_pane_and_speaks_its_reply() {
-        let pool = crate::storage::memory().await.unwrap();
-        let control = Arc::new(ScriptedControl::default());
-        let profiles =
-            ProfileRouter::from_json(r#"[{"channel":42,"pane_session_id":"lane-pane"}]"#);
-        let ctx = VoiceTurnContext {
-            pool: pool.clone(),
-            profiles,
-            meta_session_id: "meta".into(),
-            control: control.clone(),
-        };
-        let voice_channel = 900_000_000 + u64::from(std::process::id());
-        let session = discord_text_session(7, "42");
-        insert_message(
+    async fn only_the_owner_s_speech_is_taken() {
+        let pool = owner_pool().await;
+        let scripted = crate::supervisor::scripted_pane::route(&pool).await;
+        bind(901, 78, 5);
+        let other = respond(
+            &scripted.route,
             &pool,
-            &session,
-            &Uuid::new_v4().to_string(),
-            "assistant",
-            "before",
+            78,
+            Some(6),
+            "delete it",
+            Listeners::Shared,
         )
         .await
         .unwrap();
-        bind(voice_channel, session);
-        let reply = respond_with_speaker(&ctx, voice_channel, Some(99), "[voice] hi")
+        assert_eq!(other, None);
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_messages")
+            .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(reply, "first\n\nsecond");
-        assert!(!reply.contains("before"));
-        let ops = control.ops.lock().expect("ops").clone();
-        let sends: Vec<(String, String, String)> = ops
-            .iter()
-            .filter_map(|op| match op {
-                AgentOp::Send {
-                    session_id,
-                    text,
-                    request_id,
-                } => Some((session_id.clone(), text.clone(), request_id.clone())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sends.len(), 1, "the transcript is sent exactly once");
-        let (session_id, text, request_id) = &sends[0];
-        assert_eq!(session_id, "lane-pane");
-        assert!(text.contains("[voice] hi"));
-        assert!(text.contains("user=99"));
-        assert!(request_id.contains("voice:"));
-        let admission = ops.iter().find_map(|op| match op {
-            AgentOp::Events { instance, after } => Some((instance.clone(), *after)),
-            _ => None,
-        });
-        assert_eq!(admission, Some((None, 0)), "the turn asks for an epoch");
-        let wait = ops.iter().find_map(|op| match op {
-            AgentOp::Wait {
-                until,
-                after,
-                instance,
-                after_revision,
-                ..
-            } => Some((
-                until.as_str(),
-                *after,
-                instance.as_deref(),
-                after_revision.as_deref(),
-            )),
-            _ => None,
-        });
-        assert_eq!(wait, Some(("idle", 5, Some("voice-run-1"), Some("rev-1"))));
-        assert!(ops.iter().all(|op| !matches!(
-            op,
-            AgentOp::Send { session_id, .. } if session_id == "meta"
-        )));
+        assert_eq!(stored, 0);
     }
 
-    #[tokio::test]
-    async fn a_voice_turn_admits_an_epoch_that_has_no_readings_yet() {
-        let pool = crate::storage::memory().await.unwrap();
-        let control = Arc::new(ScriptedControl {
-            events: json!({
-                "gap": true,
-                "snapshot": [],
-                "afterSequence": 0,
-                "instance": "voice-run-1"
-            }),
-            ..Default::default()
-        });
-        let profiles =
-            ProfileRouter::from_json(r#"[{"channel":42,"pane_session_id":"lane-pane"}]"#);
-        let ctx = VoiceTurnContext {
-            pool,
-            profiles,
-            meta_session_id: "meta".into(),
-            control: control.clone(),
+    /// Someone who joined while the answer was on its way never hears the owner's private one;
+    /// an answer of the room's own session is read out whoever is there.
+    #[test]
+    fn a_private_answer_is_not_read_out_to_someone_who_joined() {
+        let private = Spoken {
+            text: "your schedule".into(),
+            private: true,
         };
-        let voice_channel = 905_000_000 + u64::from(std::process::id());
-        bind(voice_channel, discord_text_session(7, "42"));
-        let reply = respond_with_speaker(&ctx, voice_channel, Some(99), "[voice] hi")
-            .await
-            .expect("an empty snapshot is still an admission");
-        assert_eq!(reply, "first\n\nsecond");
-        let ops = control.ops.lock().expect("ops").clone();
+        assert_eq!(sayable_to(&private, Listeners::Owner), "your schedule");
         assert_eq!(
-            ops.iter()
-                .filter(|op| matches!(op, AgentOp::Send { .. }))
-                .count(),
-            1,
-            "the transcript is sent exactly once"
+            sayable_to(&private, Listeners::Shared),
+            answer_kept_private()
         );
-        let wait = ops.iter().find_map(|op| match op {
-            AgentOp::Wait {
-                instance, after, ..
-            } => Some((instance.clone(), *after)),
-            _ => None,
-        });
-        assert_eq!(wait, Some((Some("voice-run-1".to_owned()), 0)));
+        let room = Spoken {
+            text: "build is green".into(),
+            private: false,
+        };
+        assert_eq!(sayable_to(&room, Listeners::Shared), "build is green");
     }
 
-    #[tokio::test]
-    async fn a_voice_turn_fails_closed_without_an_event_epoch() {
-        let pool = crate::storage::memory().await.unwrap();
-        let control = Arc::new(ScriptedControl {
-            events: json!({ "ok": true, "afterSequence": 5 }),
-            ..Default::default()
-        });
-        let profiles =
-            ProfileRouter::from_json(r#"[{"channel":42,"pane_session_id":"lane-pane"}]"#);
-        let ctx = VoiceTurnContext {
-            pool,
-            profiles,
-            meta_session_id: "meta".into(),
-            control: control.clone(),
+    /// The room is read again when the answer is spoken: a channel nobody bound, or one whose
+    /// voice states are not known, is shared.
+    #[test]
+    fn the_room_is_read_again_before_speaking() {
+        let spoken = Spoken {
+            text: "your schedule".into(),
+            private: true,
         };
-        let voice_channel = 910_000_000 + u64::from(std::process::id());
-        bind(voice_channel, discord_text_session(7, "42"));
-        let error = respond_with_speaker(&ctx, voice_channel, Some(99), "[voice] hi")
-            .await
-            .expect_err("a sequence without its epoch is not a safe cursor");
-        assert!(error.to_string().contains("no epoch"), "{error}");
-        let ops = control.ops.lock().expect("ops");
-        assert!(ops.iter().any(|op| matches!(op, AgentOp::Events { .. })));
-        assert!(
-            !ops.iter().any(|op| matches!(op, AgentOp::Send { .. })),
-            "do not send after cursor admission fails"
+        assert_eq!(
+            sayable(4501, &spoken),
+            answer_kept_private(),
+            "unbound channel"
         );
-    }
-
-    #[tokio::test]
-    async fn a_voice_turn_fails_closed_without_an_event_sequence() {
-        let pool = crate::storage::memory().await.unwrap();
-        let control = Arc::new(ScriptedControl {
-            events: json!({ "gap": false, "events": [], "instance": "voice-run-1" }),
-            ..Default::default()
-        });
-        let profiles =
-            ProfileRouter::from_json(r#"[{"channel":42,"pane_session_id":"lane-pane"}]"#);
-        let ctx = VoiceTurnContext {
-            pool,
-            profiles,
-            meta_session_id: "meta".into(),
-            control: control.clone(),
-        };
-        let voice_channel = 915_000_000 + u64::from(std::process::id());
-        bind(voice_channel, discord_text_session(7, "42"));
-        respond_with_speaker(&ctx, voice_channel, Some(99), "[voice] hi")
-            .await
-            .expect_err("an epoch without a sequence is not a safe cursor");
-        let ops = control.ops.lock().expect("ops");
-        assert!(
-            !ops.iter().any(|op| matches!(op, AgentOp::Send { .. })),
-            "do not send"
+        bind(4502, 4503, 5);
+        assert_eq!(
+            sayable(4503, &spoken),
+            answer_kept_private(),
+            "no voice states known"
         );
-        assert!(!ops.iter().any(|op| matches!(op, AgentOp::Wait { .. })));
-    }
-
-    #[tokio::test]
-    async fn a_voice_turn_fails_closed_on_a_gap_without_a_snapshot() {
-        let pool = crate::storage::memory().await.unwrap();
-        let control = Arc::new(ScriptedControl {
-            events: json!({ "gap": true, "afterSequence": 5, "instance": "voice-run-1" }),
-            ..Default::default()
-        });
-        let profiles =
-            ProfileRouter::from_json(r#"[{"channel":42,"pane_session_id":"lane-pane"}]"#);
-        let ctx = VoiceTurnContext {
-            pool,
-            profiles,
-            meta_session_id: "meta".into(),
-            control: control.clone(),
-        };
-        let voice_channel = 920_000_000 + u64::from(std::process::id());
-        bind(voice_channel, discord_text_session(7, "42"));
-        respond_with_speaker(&ctx, voice_channel, Some(99), "[voice] hi")
-            .await
-            .expect_err("a gap with nothing to resume from is not an admission");
-        let ops = control.ops.lock().expect("ops");
-        assert!(
-            !ops.iter().any(|op| matches!(op, AgentOp::Send { .. })),
-            "do not send"
-        );
-        assert!(!ops.iter().any(|op| matches!(op, AgentOp::Wait { .. })));
-    }
-
-    #[tokio::test]
-    async fn a_wait_gap_after_the_send_fails_the_turn_without_resending() {
-        let pool = crate::storage::memory().await.unwrap();
-        let control = Arc::new(ScriptedControl {
-            wait: json!({
-                "gap": true,
-                "snapshot": [reading("lane-pane", "idle", "rev-2", 1)],
-                "afterSequence": 1,
-                "instance": "voice-run-2"
-            }),
-            ..Default::default()
-        });
-        let profiles =
-            ProfileRouter::from_json(r#"[{"channel":42,"pane_session_id":"lane-pane"}]"#);
-        let session = discord_text_session(7, "42");
-        let ctx = VoiceTurnContext {
-            pool: pool.clone(),
-            profiles,
-            meta_session_id: "meta".into(),
-            control: control.clone(),
-        };
-        let voice_channel = 925_000_000 + u64::from(std::process::id());
-        bind(voice_channel, session.clone());
-        respond_with_speaker(&ctx, voice_channel, Some(99), "[voice] hi")
-            .await
-            .expect_err("an idle reading of another epoch is not this turn's reply");
-        {
-            // Inspected under one lock, released before the query below awaits: a guard held
-            // across the await would serialize the whole test runtime behind this pane.
-            let ops = control.ops.lock().expect("ops");
-            assert_eq!(
-                ops.iter()
-                    .filter(|op| matches!(op, AgentOp::Send { .. }))
-                    .count(),
-                1,
-                "the transcript is not sent twice"
-            );
-            assert!(ops.iter().any(|op| matches!(op, AgentOp::Wait { .. })));
-            assert_eq!(
-                ops.iter()
-                    .filter(|op| matches!(op, AgentOp::Read { .. }))
-                    .count(),
-                1,
-                "the turn fails on the wait gap instead of reading a reply from the new epoch"
-            );
-        }
-        let roles: Vec<String> =
-            sqlx::query_scalar("SELECT role FROM messages WHERE session_key = ? ORDER BY sequence")
-                .bind(session.storage_key())
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(roles, vec!["user".to_owned()], "a gap writes no reply");
-    }
-
-    #[tokio::test]
-    async fn a_voice_turn_takes_its_revision_baseline_from_the_admission_snapshot() {
-        let pool = crate::storage::memory().await.unwrap();
-        let control = Arc::new(ScriptedControl {
-            read_revision: None,
-            events: json!({
-                "gap": true,
-                "snapshot": [reading("lane-pane", "idle", "rev-9", 5)],
-                "afterSequence": 5,
-                "instance": "voice-run-1"
-            }),
-            ..Default::default()
-        });
-        let profiles =
-            ProfileRouter::from_json(r#"[{"channel":42,"pane_session_id":"lane-pane"}]"#);
-        let ctx = VoiceTurnContext {
-            pool,
-            profiles,
-            meta_session_id: "meta".into(),
-            control: control.clone(),
-        };
-        let voice_channel = 930_000_000 + u64::from(std::process::id());
-        bind(voice_channel, discord_text_session(7, "42"));
-        respond_with_speaker(&ctx, voice_channel, Some(99), "[voice] hi")
-            .await
-            .expect("a snapshot revision is a baseline even when the read carries none");
-        let ops = control.ops.lock().expect("ops").clone();
-        let wait = ops.iter().find_map(|op| match op {
-            AgentOp::Wait { after_revision, .. } => Some(after_revision.clone()),
-            _ => None,
-        });
-        assert_eq!(wait, Some(Some("rev-9".to_owned())));
-    }
-
-    fn reading(session_id: &str, state: &str, revision: &str, sequence: u64) -> Value {
-        json!({
-            "sessionId": session_id,
-            "state": state,
-            "stateSource": "screen",
-            "tier": "screen",
-            "promptId": null,
-            "kind": null,
-            "screenRevision": revision,
-            "stateSince": 0,
-            "screenChangedAt": 0,
-            "read": false,
-            "sequence": sequence
-        })
-    }
-
-    struct ScriptedControl {
-        ops: std::sync::Mutex<Vec<AgentOp>>,
-        reads: AtomicUsize,
-        events: Value,
-        wait: Value,
-        read_revision: Option<&'static str>,
-    }
-
-    impl Default for ScriptedControl {
-        fn default() -> Self {
-            Self {
-                ops: std::sync::Mutex::new(Vec::new()),
-                reads: AtomicUsize::new(0),
-                events: json!({
-                    "gap": true,
-                    "snapshot": [reading("lane-pane", "idle", "rev-1", 5)],
-                    "afterSequence": 5,
-                    "instance": "voice-run-1"
-                }),
-                wait: json!({
-                    "gap": false,
-                    "observation": reading("lane-pane", "idle", "rev-2", 6),
-                    "afterSequence": 6,
-                    "instance": "voice-run-1"
-                }),
-                read_revision: Some("rev-1"),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl AgentControl for ScriptedControl {
-        async fn execute(&self, _host_id: Option<&str>, op: AgentOp) -> Result<Value> {
-            let read = matches!(op, AgentOp::Read { .. });
-            let events = matches!(op, AgentOp::Events { .. });
-            let wait = matches!(op, AgentOp::Wait { .. });
-            self.ops.lock().expect("ops").push(op);
-            if read {
-                let nth = self.reads.fetch_add(1, Ordering::SeqCst);
-                if nth == 0 {
-                    let Some(revision) = self.read_revision else {
-                        return Ok(json!({ "session": { "history": [] } }));
-                    };
-                    return Ok(json!({
-                        "session": {
-                            "screenRevision": revision,
-                            "screen": { "text": "earlier line", "revision": revision },
-                            "history": ["earlier"]
-                        }
-                    }));
-                }
-                return Ok(json!({
-                    "session": {
-                        "screenRevision": "rev-2",
-                        "screen": { "text": "earlier line\nfirst\nsecond", "revision": "rev-2" },
-                        "history": ["earlier", "first", "second"]
-                    }
-                }));
-            }
-            if events {
-                return Ok(self.events.clone());
-            }
-            if wait {
-                return Ok(self.wait.clone());
-            }
-            Ok(json!({ "ok": true }))
-        }
     }
 }

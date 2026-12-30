@@ -2,22 +2,27 @@
 //! conversation thread that acts only while the conversation has a live turn, and the call into
 //! the same [`WorkToolHandler`] every other conversation engine uses. A harness
 //! with MCP gets the table as an MCP server ([`crate::mcp::dispatch_core`]); one without gets
-//! the same calls as `core-tools` subcommands. Both send [`envelope`] to the running hub.
+//! the same calls as `core-tools` subcommands. Both send [`envelope`] to the running hub. A
+//! long-lived pane session's credential is kept by [`super::pane_tools`], which decides the
+//! grants of its turns at each call.
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::fap_host::McpServer;
+use super::orchestration::McpServer;
+use super::pane_tools::PaneTools;
 use super::request::RequestFailure;
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::work_call::{
     parse_work_call, WorkToolHandler, WorkToolRejection, WorkToolRequest,
 };
 
-/// The environment variable a thread's credential travels in.
-pub const CREDENTIAL_ENV: &str = "FERRYX_CORE_CREDENTIAL";
+/// The `core-tools` option naming the private file a pane session's credential is read from, at
+/// each call.
+pub const CREDENTIAL_FILE_FLAG: &str = "--credential-file";
 /// The member of a supervisor request envelope that carries a tool call.
 pub const ENVELOPE_KEY: &str = "workTool";
 /// The subcommand, offered by both Ferryx executables, that serves these tools.
@@ -194,6 +199,15 @@ pub static TOOLS: &[CoreTool] = &[
          "reason": text()},
         "Update a backlog item: change priority (0..3), cancel it, or answer a question to \
          re-queue it."),
+    tool!("supervisor_goal_verdict", "goal_verdict", true, ["goalId", "attempt", "verdict", "reason"],
+        {"goalId": text(), "attempt": text(),
+         "verdict": json!({"type": "string", "enum": ["complete", "rework"]}),
+         "reason": text(),
+         "operations": json!({"type": "array", "items": {"type": "string",
+             "enum": ["edit", "test", "commit", "push", "publish", "spend", "destructive"]}})},
+        "Give the verdict Ferryx asked for on a goal's run, once: complete closes the goal (only \
+         when every check Ferryx ran passed); rework sends it back with reason as the worker's \
+         instruction and operations as what that needs."),
 ];
 
 /// Which tools a turn may call.
@@ -202,6 +216,9 @@ pub enum Grants {
     All,
     /// Tool names of [`TOOLS`].
     Only(Vec<&'static str>),
+    /// Those of the person whose message the turn answers, decided again at each call
+    /// ([`PaneTools::authorize`]).
+    Requester,
 }
 
 impl Grants {
@@ -209,16 +226,16 @@ impl Grants {
         match self {
             Self::All => true,
             Self::Only(names) => names.contains(&name),
+            Self::Requester => false,
         }
     }
 }
 
-/// What a core thread is handed: the MCP server for a harness that takes one, or the environment
-/// of its process and the commands to name to a harness without MCP.
+/// What a core thread is handed: the MCP server for a harness that takes one, or the commands
+/// to name to a harness without MCP.
 #[derive(Clone, Default)]
 pub struct IssuedTools {
     pub mcp: Vec<McpServer>,
-    pub env: Vec<(String, String)>,
     pub cli_instructions: String,
 }
 
@@ -251,6 +268,8 @@ struct State {
     bound: HashMap<[u8; 32], Binding>,
     /// The running turn of each conversation, by [`ConversationScope::key`].
     live: HashMap<String, Live>,
+    /// The pane session tools of the running hub generation.
+    panes: Option<Arc<PaneTools>>,
 }
 
 /// The bound credentials and live turns of one hub, and the handler their calls go to.
@@ -269,8 +288,8 @@ pub fn install(handler: Arc<dyn WorkToolHandler>) {
     HUB.install(handler);
 }
 
-/// A secret for a new core thread. The caller keeps it in private storage, because the harness
-/// is handed the same value again whenever its runner is restarted.
+/// A secret for a pane session's tools. The caller keeps it in a private file the session's agent
+/// reads at each call.
 pub fn new_credential() -> String {
     format!(
         "{}{}",
@@ -279,63 +298,81 @@ pub fn new_credential() -> String {
     )
 }
 
-/// Makes `credential` the only one of `scope`'s conversation; an earlier thread's ends.
-pub fn bind(credential: &str, scope: &ConversationScope, actor: &str) {
-    HUB.bind(credential, scope, actor);
+/// How a pane session's credential, kept in the private file `file`, is handed to its agent:
+/// the MCP entry and the CLI form name the file, so the value reaches no argument list,
+/// environment or transcript, and each call reads it again, so a rotation needs no restart.
+pub fn file_tools(file: &Path) -> IssuedTools {
+    let selector = vec![
+        CREDENTIAL_FILE_FLAG.to_owned(),
+        file.to_string_lossy().into_owned(),
+    ];
+    issued(selector)
 }
 
-/// Lets the conversation's credential act in the live turn `turn` until [`end_turn`].
-pub fn begin_turn(scope: &ConversationScope, turn: u64, grants: Grants) {
-    HUB.begin_turn(scope, turn, grants);
-}
-
-pub fn end_turn(turn: u64) {
-    HUB.end_turn(turn);
-}
-
-/// Tells the work handler that the core ran the turn `turn` of `scope` to its end
-/// ([`WorkToolHandler::finish_turn`]).
-pub async fn finish_turn(scope: &ConversationScope, turn: u64) {
-    let handler = HUB.state().handler.clone();
-    if let Some(handler) = handler {
-        handler.finish_turn(scope, turn).await;
-    }
-}
-
-/// How `credential` is handed to a harness.
-pub fn tools(credential: &str) -> IssuedTools {
-    let env = vec![(CREDENTIAL_ENV.to_owned(), credential.to_owned())];
+/// `selector` names the credential to the `core-tools` subcommand.
+fn issued(selector: Vec<String>) -> IssuedTools {
+    let quoted: String = selector.iter().map(|arg| format!(" \"{arg}\"")).collect();
     match std::env::current_exe() {
         Ok(path) => {
             let executable = path.to_string_lossy().into_owned();
+            let mut args = vec![SUBCOMMAND.to_owned()];
+            args.extend(selector);
+            args.push("mcp".to_owned());
             IssuedTools {
-                cli_instructions: instructions(&executable),
+                cli_instructions: instructions(&executable, &quoted),
                 mcp: vec![McpServer {
                     name: "ferryx-supervisor".to_owned(),
                     command: executable,
-                    args: vec![SUBCOMMAND.to_owned(), "mcp".to_owned()],
-                    env: env.clone(),
+                    args,
+                    env: hub_location(),
                 }],
-                env,
             }
         }
         Err(error) => {
             tracing::warn!(%error, "the hub's executable is unknown; the core gets no MCP server");
             IssuedTools {
                 mcp: Vec::new(),
-                env,
-                cli_instructions: instructions("ferryx-cli"),
+                cli_instructions: instructions("ferryx-cli", &quoted),
             }
         }
     }
 }
 
-fn instructions(executable: &str) -> String {
+/// Where the hub's tool server finds this hub and its daemon, written into its own launch entry:
+/// a pane for someone else inherits none of the hub's environment (its owner variables are
+/// stripped and its home is private), so the default the server would compute could name
+/// another daemon. The runtime directory is always the one this hub resolved (on Unix the daemon
+/// socket lives there, on Windows its pipe name and lock); the other overrides only when set.
+fn hub_location() -> Vec<(String, String)> {
+    let runtime = ferryx_foundation::runtime_paths::get_runtime_dir();
+    std::iter::once((
+        "FERRYX_RUNTIME_DIR".to_owned(),
+        runtime.to_string_lossy().into_owned(),
+    ))
+    .chain(HUB_LOCATION_OVERRIDES.iter().filter_map(|name| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(|value| ((*name).to_owned(), value.to_string_lossy().into_owned()))
+    }))
+    .collect()
+}
+
+/// The overrides that move the daemon's or hub's data away from their defaults
+/// (`ferryx_foundation::runtime_paths`, `ferryx_hub::hub_env`).
+const HUB_LOCATION_OVERRIDES: &[&str] = &[
+    "FERRYX_LEGACY_RUNTIME_DIR",
+    "FERRYX_DATA_DIR",
+    "FERRYX_SESSION_DIR",
+    "FERRYX_HUB_ENV_FILE",
+    "FERRYX_HUB_ISOLATED_HOME",
+];
+
+fn instructions(executable: &str, selector: &str) -> String {
     let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
     format!(
-        "Orchestration tools are shell commands. `\"{executable}\" {SUBCOMMAND} list` prints each \
-         tool and its JSON arguments; `\"{executable}\" {SUBCOMMAND} call <tool> '<json>'` calls \
-         one (`-` in place of the JSON reads it from stdin). Tools: {}.",
+        "Orchestration tools are shell commands. `\"{executable}\" {SUBCOMMAND}{selector} list` \
+         prints each tool and its JSON arguments; `\"{executable}\" {SUBCOMMAND}{selector} call \
+         <tool> '<json>'` calls one (`-` in place of the JSON reads it from stdin). Tools: {}.",
         names.join(", ")
     )
 }
@@ -345,7 +382,7 @@ pub fn envelope(credential: &str, tool: Option<&str>, arguments: &Value) -> Valu
     json!({ ENVELOPE_KEY: {"credential": credential, "tool": tool, "arguments": arguments} })
 }
 
-fn digest(credential: &str) -> [u8; 32] {
+pub(crate) fn digest(credential: &str) -> [u8; 32] {
     Sha256::digest(credential.as_bytes()).into()
 }
 
@@ -363,15 +400,54 @@ impl Registry {
     }
 
     pub fn bind(&self, credential: &str, scope: &ConversationScope, actor: &str) {
+        self.bind_digest(digest(credential), scope, actor);
+    }
+
+    /// [`Self::bind`] for a credential known only by its SHA-256, as the hub database keeps a
+    /// pane session's.
+    pub(crate) fn bind_digest(&self, digest: [u8; 32], scope: &ConversationScope, actor: &str) {
         let mut state = self.state();
         state.bound.retain(|_, binding| binding.scope != *scope);
         state.bound.insert(
-            digest(credential),
+            digest,
             Binding {
                 scope: scope.clone(),
                 actor: actor.to_owned(),
             },
         );
+    }
+
+    /// Ends every credential whose scope is `ended`.
+    pub(crate) fn unbind(&self, ended: impl Fn(&ConversationScope) -> bool) {
+        self.state()
+            .bound
+            .retain(|_, binding| !ended(&binding.scope));
+    }
+
+    /// Whether some credential of `scope` is bound.
+    pub(crate) fn is_bound(&self, scope: &ConversationScope) -> bool {
+        self.state()
+            .bound
+            .values()
+            .any(|binding| binding.scope == *scope)
+    }
+
+    /// Makes `panes` (or none) the pane session tools calls are checked with.
+    pub(crate) fn install_panes(&self, panes: Option<Arc<PaneTools>>) {
+        self.state().panes = panes;
+    }
+
+    /// The pane session tools of the running hub generation.
+    pub fn panes(&self) -> Option<Arc<PaneTools>> {
+        self.state().panes.clone()
+    }
+
+    /// [`WorkToolHandler::finish_turn`] on this registry's handler.
+    pub async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
+        let handler = self.state().handler.clone();
+        if let Some(handler) = handler {
+            handler.finish_turn(scope, turn).await;
+        }
     }
 
     pub fn begin_turn(&self, scope: &ConversationScope, turn: u64, grants: Grants) {
@@ -385,24 +461,52 @@ impl Registry {
     /// Serves the value under [`ENVELOPE_KEY`].
     pub async fn dispatch(&self, call: &Value) -> Result<Answer, RequestFailure> {
         let credential = call["credential"].as_str().unwrap_or_default();
-        let (binding, live, handler) = {
+        let (binding, live, handler, panes) = {
             let state = self.state();
-            let held = state.bound.get(&digest(credential)).and_then(|binding| {
-                let live = state.live.get(&binding.scope.key())?;
-                Some((binding.clone(), live.clone()))
-            });
-            let (binding, live) = held.ok_or_else(|| {
-                RequestFailure::new(
-                    "UNAUTHORIZED",
-                    "the credential is unknown or its conversation has no running turn",
-                )
-            })?;
-            (binding, live, state.handler.clone())
+            let binding = state.bound.get(&digest(credential)).cloned();
+            let live = binding
+                .as_ref()
+                .and_then(|binding| state.live.get(&binding.scope.key()).cloned());
+            let (binding, live) = match (binding, live) {
+                (Some(binding), Some(live)) => (binding, live),
+                // An agent lists its tools once, when it starts and no turn runs yet: a valid
+                // credential is told every tool, and each call is still checked against the
+                // turn that makes it.
+                (Some(_), None) if call["tool"].is_null() => {
+                    let tools: Vec<Value> = TOOLS.iter().map(CoreTool::declaration).collect();
+                    return Ok(Answer {
+                        value: json!({ "tools": tools }),
+                        mutated: false,
+                    });
+                }
+                _ => {
+                    return Err(RequestFailure::new(
+                        "UNAUTHORIZED",
+                        "the credential is unknown or its conversation has no running turn",
+                    ))
+                }
+            };
+            (binding, live, state.handler.clone(), state.panes.clone())
+        };
+        let grants = match live.grants {
+            Grants::Requester => {
+                let panes = panes.ok_or_else(|| {
+                    RequestFailure::new(
+                        "SUPERVISOR_UNAVAILABLE",
+                        "the pane session tools are not installed",
+                    )
+                })?;
+                panes
+                    .authorize(&binding.scope, live.turn)
+                    .await
+                    .map_err(refused)?
+            }
+            grants => grants,
         };
         let Some(name) = call["tool"].as_str() else {
             let tools: Vec<Value> = TOOLS
                 .iter()
-                .filter(|tool| live.grants.allows(tool.name))
+                .filter(|tool| grants.allows(tool.name))
                 .map(CoreTool::declaration)
                 .collect();
             return Ok(Answer {
@@ -412,9 +516,12 @@ impl Registry {
         };
         let tool = TOOLS
             .iter()
-            .find(|tool| tool.name == name && live.grants.allows(name))
+            .find(|tool| tool.name == name && grants.allows(name))
             .ok_or_else(|| {
-                RequestFailure::new("FORBIDDEN", "this turn was not granted that tool")
+                RequestFailure::new(
+                    "FORBIDDEN",
+                    "this turn was not granted that tool; the owner does that in the Ferryx app or his direct message",
+                )
             })?;
         let handler = handler.ok_or_else(|| {
             RequestFailure::new(
@@ -441,5 +548,30 @@ impl Registry {
             value,
             mutated: tool.mutates,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tool server of a pane for someone else inherits nothing from the hub: its launch entry
+    /// names the daemon's runtime directory itself (sps-iv4 smoke check 1).
+    #[test]
+    fn the_tool_server_entry_names_the_hubs_daemon_runtime_dir() {
+        let tools = file_tools(Path::new("/tmp/credential"));
+        let Some(server) = tools.mcp.first() else {
+            return; // no executable path in this test process: no MCP server is offered
+        };
+        let runtime = ferryx_foundation::runtime_paths::get_runtime_dir();
+        assert!(
+            server
+                .env
+                .iter()
+                .any(|(name, value)| name == "FERRYX_RUNTIME_DIR"
+                    && *value == runtime.to_string_lossy()),
+            "{:?}",
+            server.env.iter().map(|(name, _)| name).collect::<Vec<_>>()
+        );
     }
 }

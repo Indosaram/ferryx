@@ -5,12 +5,18 @@ use std::sync::OnceLock;
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
+use crate::chat::session::SessionKey;
 use crate::error::Result;
 
 #[async_trait]
 pub trait SupervisorPorts: Send + Sync {
     /// Why a cron goal on `lane` may not publish yet; `None` when it may, or is no cron goal.
     async fn cron_publish_hold(&self, pool: &SqlitePool, lane: &str) -> Result<Option<String>>;
+
+    /// Records the `[[measure ...]]` claims of a pane reply posted to the messenger
+    /// conversation `session` (`reply` is the raw text, markers still in) and re-measures them
+    /// later, posting a correction when the measurement no longer matches.
+    async fn measure_reply_claims(&self, pool: &SqlitePool, session: &SessionKey, reply: &str);
 }
 
 static PORTS: OnceLock<&'static dyn SupervisorPorts> = OnceLock::new();
@@ -42,5 +48,7 @@ mod test_ports {
         async fn cron_publish_hold(&self, _: &SqlitePool, _: &str) -> Result<Option<String>> {
             Ok(None)
         }
+
+        async fn measure_reply_claims(&self, _: &SqlitePool, _: &SessionKey, _: &str) {}
     }
 }

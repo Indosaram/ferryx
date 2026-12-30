@@ -31,16 +31,18 @@ use serde_json::{json, Value};
 use sqlx::{SqliteConnection, SqliteExecutor, SqlitePool};
 use tokio::sync::watch;
 
-use super::app_work::AppTurnGuard;
-use super::core_agent::{AgentCore, TurnRequest, TURN_TIMED_OUT};
+use super::message_answers;
+use super::messages::{
+    MessageError, MessageState, Messages, Origin, Place, Reply, SenderIn, Submission,
+};
 use super::obligations::{self, TurnEnd};
 use super::panel_contract::{
     EvidenceRef, RuleKind, RuleScope, RuleStore, SessionRef, StandingRule,
 };
 use super::questions::{self, TurnEnded};
 use super::request::{RequestContext, RequestFailure};
-use super::ChannelProvider;
-use crate::chat::owner_turn::{self, Conversation};
+use super::{spoken, ChannelProvider};
+use crate::chat::owner_turn;
 use crate::chat::turns;
 use crate::storage::WriteTx as _;
 use crate::supervisor::fault::SupervisorFault;
@@ -69,6 +71,8 @@ const MAX_RULE_SECS: u64 = 86_400;
 const MAX_TEXT_CHARS: usize = 64_000;
 /// Longest request id.
 const MAX_REQUEST_ID_CHARS: usize = 128;
+/// The reply [`converse`] stores nothing for.
+const SILENT: &str = "[SILENT]";
 /// Messages one transcript page holds at most.
 pub const PAGE_LIMIT: i64 = 100;
 
@@ -121,95 +125,147 @@ pub trait AppConversation: Send + Sync {
     ) -> Result<String, SupervisorFault>;
 }
 
-/// One app request on the installed core, with its owner message registered so the work tools
-/// the turn calls act for the owner.
-pub struct CoreAppTurn {
-    pub core: std::sync::Arc<AgentCore>,
+/// The request id prefix of a message the owner spoke: it is steered into a running turn and
+/// its reply is read out by the voice surface.
+pub const SPOKEN_PREFIX: &str = "voice:";
+
+/// One app request on the message route: the owner's message goes to the default session (or
+/// joins its running turn when spoken) and the turn's result is the reply.
+pub struct RouteAppTurn {
+    pub messages: std::sync::Arc<Messages>,
     pub pool: SqlitePool,
     pub input: ConverseInput,
+    /// The surface the authenticated caller established.
+    pub adapter: ChannelProvider,
 }
 
 #[async_trait]
-impl AppConversation for CoreAppTurn {
+impl AppConversation for RouteAppTurn {
     async fn converse(
         &self,
-        scope: &ConversationScope,
+        _scope: &ConversationScope,
         message: &str,
     ) -> Result<String, SupervisorFault> {
-        let failed = |error: String| {
-            if error.starts_with(TURN_TIMED_OUT) {
-                SupervisorFault::timeout("the supervisor turn")
+        // H-1: a hub that is stopping (a restart) closed its store under the waiting request: that
+        // is "restarting, try again", typed, never a store error worded as a provider failure.
+        let failed = |error: MessageError| {
+            if self.pool.is_closed() {
+                restarting()
             } else {
-                SupervisorFault::provider(&error)
+                SupervisorFault::provider(&error.to_string())
             }
         };
+        if self.pool.is_closed() {
+            return Err(restarting());
+        }
         let input = &self.input;
-        let text = input.text.trim();
-        let runtime = self.core.runtime();
-        let mentions = addressed_sessions(message);
-        // Whatever client sent it, the turn and its questions are on the app's channel.
+        let request_id = input.request_id.as_str();
+        let Some(owner) = owner_turn::owner_principal(&self.pool).await else {
+            if self.pool.is_closed() {
+                return Err(restarting());
+            }
+            return Err(SupervisorFault::provider(
+                "this installation has no single supervisor owner",
+            ));
+        };
+        let spoken = request_id.starts_with(SPOKEN_PREFIX);
+        // A retry submits what was stored: the answered question and the records the text was
+        // completed with are not the same a second time.
+        let text = match self.messages.message(request_id).await.map_err(failed)? {
+            Some(stored) => stored.text,
+            None => self
+                .answered(&owner, message)
+                .await
+                .unwrap_or_else(|| message.to_owned()),
+        };
+        let submission = Submission {
+            request_id: request_id.to_owned(),
+            sender: SenderIn::Person(owner.clone()),
+            origin: Origin {
+                surface: self.adapter,
+                place: Place::Private,
+                reply: Reply::App {
+                    client: if spoken { "voice" } else { APP_CHANNEL }.to_owned(),
+                },
+            },
+            text,
+            session: None,
+            cwd: None,
+            title: None,
+        };
+        let origin = submission.origin.clone();
+        let results = self.messages.subscribe();
+        let accepted = if spoken {
+            self.messages.steer(submission).await
+        } else {
+            self.messages.submit(submission).await
+        }
+        .map_err(failed)?;
+        let reply = spoken::reply(&self.messages, results, &accepted, &origin);
+        tokio::pin!(reply);
+        // The watched flag is not held across the awaits below.
+        let owner_stop = |mut stop: tokio::sync::watch::Receiver<bool>| async move {
+            stop.wait_for(|stopped| *stopped).await.map(|_| ())
+        };
+        // [`converse`] registered it.
+        let settled = match turns::cancelled(&turn_key(request_id)) {
+            Some(stop) => tokio::select! {
+                settled = &mut reply => settled,
+                Ok(()) = owner_stop(stop) => {
+                    self.messages
+                        .stop(&accepted.session, &SenderIn::Person(owner))
+                        .await
+                        .map_err(failed)?;
+                    reply.await
+                }
+            },
+            None => reply.await,
+        }
+        .map_err(failed)?;
+        let Some(settled) = settled else {
+            // Answered with the earlier message whose turn it joined.
+            return Ok(SILENT.to_owned());
+        };
+        let said = settled.reply.unwrap_or_default();
+        match settled.state {
+            MessageState::Failed => Err(SupervisorFault::provider(&said)),
+            _ if said.trim().is_empty() => Ok(SILENT.to_owned()),
+            _ => Ok(said),
+        }
+    }
+}
+
+/// The fault an app request gets while the hub restarts: the app shows it in plain words, and
+/// the same request id sent again is answered by the restarted hub from what was stored.
+fn restarting() -> SupervisorFault {
+    SupervisorFault::not_running("the supervisor is restarting; send it again in a moment")
+}
+
+impl RouteAppTurn {
+    /// The message as the answer to a question the retired core asked, when it is one. The
+    /// question the app sent it for is recorded for its pane turn
+    /// ([`message_answers::note_reference`]).
+    async fn answered(&self, owner: &str, message: &str) -> Option<String> {
         let channel = super::app_work::APP_TURNS;
-        let owner = owner_turn::owner_principal(&self.pool).await;
-        let place = owner.as_deref().map(|owner| owner_turn::Place {
+        let place = message_answers::Place {
             owner,
             adapter: channel.adapter,
             conversation_id: APP_CHANNEL,
             channel_id: APP_CHANNEL,
             thread_id: None,
-            reply_thread: None,
-        });
-        let answered = match &place {
-            Some(place) => {
-                let actor = channel.actor(place.owner, &input.request_id, text);
-                let reference = input.question_id.clone();
-                let reference = reference.map(questions::Reference::Question);
-                let unnamed = mentions.is_empty();
-                owner_turn::take_answer(&self.pool, place, &actor, reference.as_ref(), unnamed)
-                    .await
+        };
+        let actor = channel.actor(owner, &self.input.request_id, self.input.text.trim());
+        let reference = self.input.question_id.clone();
+        let reference = reference.map(questions::Reference::Question);
+        if let Some(reference) = &reference {
+            let noted =
+                message_answers::note_reference(&self.pool, &self.input.request_id, reference);
+            if let Err(error) = noted.await {
+                tracing::warn!(%error, "the question of an app message was not recorded");
             }
-            None => None,
-        };
-        let guard = match (&input.question_id, &answered) {
-            (Some(question_id), None) => AppTurnGuard::begin_for_question(
-                runtime.turns(),
-                &input.request_id,
-                text,
-                question_id,
-            ),
-            _ => AppTurnGuard::begin_with_mentions(
-                runtime.turns(),
-                &input.request_id,
-                text,
-                mentions,
-            ),
-        };
-        let request = TurnRequest {
-            request_id: Some(input.request_id.clone()),
-            ..TurnRequest::new(answered.as_deref().unwrap_or(message))
-        };
-        let core: &dyn Conversation = &*self.core;
-        let turn = core.converse_request(scope, guard.token(), request);
-        // [`converse`] registered it.
-        let turn = match turns::cancelled(&turn_key(&input.request_id)) {
-            Some(mut stop) => owner_turn::until_stopped(core, scope, &mut stop, turn).await,
-            None => turn.await,
-        };
-        let Some(place) = place else {
-            return turn.map(|reply| reply.shown()).map_err(failed);
-        };
-        let record = guard.record();
-        let concluded = match turn {
-            Ok(reply) => {
-                owner_turn::conclude(&self.pool, &place, reply, record.clone(), |text| text).await
-            }
-            Err(error) => Err(error),
-        };
-        match concluded {
-            Ok(reply) => Ok(reply.stored()),
-            Err(error) => owner_turn::started_anyway(&self.pool, &place, &error, &record)
-                .await
-                .ok_or_else(|| failed(error)),
         }
+        let unnamed = addressed_sessions(message).is_empty();
+        message_answers::take_answer(&self.pool, &place, &actor, reference.as_ref(), unnamed).await
     }
 }
 
@@ -349,11 +405,22 @@ pub(super) async fn store_reopened(
     Ok(request_id)
 }
 
-/// Up to `limit` messages after `cursor` (a message id; 0 starts from the beginning), oldest
-/// first. `nextCursor` is the last id returned, or `cursor` when the page is empty; pass it
+/// Up to `limit` messages after `cursor` (a message id; 0 starts from the beginning, a negative
+/// cursor gives the newest `limit`), oldest first. `nextCursor` is the last id returned, or `cursor` when the page is empty; pass it
 /// back to continue. `hasMore` says whether another page follows.
 pub async fn page(pool: &SqlitePool, cursor: i64, limit: i64) -> Result<Value, RequestFailure> {
     let limit = limit.clamp(1, PAGE_LIMIT);
+    let cursor = if cursor < 0 {
+        sqlx::query_scalar(
+            "SELECT COALESCE(MIN(id), 1) - 1 FROM
+                (SELECT id FROM supervisor_app_transcript ORDER BY id DESC LIMIT ?)",
+        )
+        .bind(limit)
+        .fetch_one(pool)
+        .await?
+    } else {
+        cursor
+    };
     let rows: Vec<Row> = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM supervisor_app_transcript WHERE id > ? ORDER BY id LIMIT ?"
     ))
@@ -411,11 +478,26 @@ fn abandoned() -> RequestFailure {
     )
 }
 
+/// The code of a request whose wait for the reply ended because the daemon hands over: the
+/// owner's message is stored and its turn goes on in its pane. The caller asks again with the
+/// same request id and gets the reply once it is stored, never a second turn.
+pub const REPLY_HANDED_OVER: &str = "SUPERVISOR_REPLY_HANDED_OVER";
+
+pub fn handed_over() -> RequestFailure {
+    RequestFailure::new(
+        REPLY_HANDED_OVER,
+        "the daemon is handing over; the message is stored and its turn goes on: ask again with the same requestId for the reply",
+    )
+}
+
 /// The requests running right now, one flight per request id. Owned by the daemon's gateway
 /// state, never global, so two hubs never share a flight.
 #[derive(Default)]
 pub struct Flights {
     active: Mutex<HashMap<String, watch::Sender<Option<Outcome>>>>,
+    /// True while the daemon hands over: no request waits for its reply then
+    /// ([`Flights::release_for_handover`]).
+    released: watch::Sender<bool>,
     #[cfg(any(test, feature = "test-support"))]
     markers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -457,6 +539,23 @@ impl Flights {
             .remove(request_id);
         if let Some(flight) = flight {
             flight.send_replace(Some(outcome));
+        }
+    }
+
+    /// The daemon closed its handover gate (`true`) or reopened it after an aborted handover
+    /// (`false`). While released, every request waiting for its reply, and every one that would
+    /// start waiting, answers [`REPLY_HANDED_OVER`] at once: a reply wait is not in-flight work
+    /// the handover drain has to wait for. Requests that change state still finish first.
+    pub fn release_for_handover(&self, released: bool) {
+        self.released.send_replace(released);
+    }
+
+    /// Resolves while the flights are released for a handover. Level-triggered, so a request
+    /// that starts waiting after the release ends at once too.
+    pub async fn handing_over(&self) {
+        let mut released = self.released.subscribe();
+        if released.wait_for(|released| *released).await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 
@@ -502,12 +601,18 @@ impl Drop for Lead<'_> {
         let at = (self.now)();
         let task = runtime.spawn(crate::running_bot::carry(async move {
             // One statement, so a retry that answers meanwhile never gets a marker after its
-            // reply: only a request that stored its owner text and has no reply is marked.
+            // reply: only a request that stored its owner text and has no reply is marked. A
+            // request whose message the route still holds or runs is not marked either: only the
+            // wait was dropped (a standby's handover gate ended the forwarded converse and its
+            // connection to the holder), the turn goes on, and the same request id collects
+            // its reply.
             let _ = sqlx::query(
                 "INSERT INTO supervisor_app_transcript (role, text, evidence_json, request_id, created_at)
                  SELECT 'supervisor', ?, '[]', ?, ?
                  WHERE EXISTS (SELECT 1 FROM supervisor_app_transcript WHERE request_id = ?)
                    AND NOT EXISTS (SELECT 1 FROM supervisor_app_transcript WHERE request_id = ?)
+                   AND NOT EXISTS (SELECT 1 FROM supervisor_messages WHERE request_id = ?
+                                     AND state IN ('accepted', 'handed', 'typed'))
                  ON CONFLICT(request_id) DO NOTHING",
             )
             .bind(ABANDONED_TEXT)
@@ -515,6 +620,7 @@ impl Drop for Lead<'_> {
             .bind(at)
             .bind(&request_id)
             .bind(reply_request_id(&request_id))
+            .bind(&request_id)
             .execute(&pool)
             .await;
         }));
@@ -778,6 +884,14 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
     )
     .await;
     let stopped = turn.as_ref().is_some_and(|turn| *turn.stop().borrow());
+    if matches!(&outcome, Err(failure) if failure.code == REPLY_HANDED_OVER) {
+        // Only the wait ended: the request stays open and unanswered, so the same request id
+        // (asked again here or on the successor, or resumed by its obligation) collects the
+        // reply of the turn that goes on. No failure is recorded and no marker is written.
+        drop(turn);
+        lead.finish(&outcome);
+        return outcome;
+    }
     // The reply is in the transcript the app reads, so it is delivered as it is stored.
     let end = match &outcome {
         Ok(done) if done["reply"].is_null() => TurnEnd::Silence,
@@ -805,18 +919,22 @@ fn turn_key(request_id: &str) -> String {
 
 /// Runs an app request again: its earlier turn failed or was cut off. The answer lands in the
 /// transcript, where every panel surface reads it, and is announced to the open ones.
-pub async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
-    let (Some(core), Ok(adapter)) = (
-        super::core_agent::installed(),
-        adapter.parse::<ChannelProvider>(),
-    ) else {
+pub async fn resume(
+    pool: &SqlitePool,
+    route: &std::sync::Arc<super::messages::Messages>,
+    adapter: &str,
+    input: &ConverseInput,
+) {
+    let Ok(adapter) = adapter.parse::<ChannelProvider>() else {
         return;
     };
-    let runtime = core.runtime();
-    let engine = CoreAppTurn {
-        core,
+    let route = std::sync::Arc::clone(route);
+    let runtime = crate::supervisor::SupervisorRuntime::current();
+    let engine = RouteAppTurn {
+        messages: route,
         pool: pool.clone(),
         input: input.clone(),
+        adapter,
     };
     let ctx = Converse {
         pool,
@@ -937,11 +1055,14 @@ async fn run(
                     .unwrap_or_else(chrono::Utc::now),
             )
             .await;
-            let answer = ctx
-                .engine
-                .converse(&app_scope(), &message)
-                .await
-                .map_err(|fault| RequestFailure::new(fault.code(), fault.to_string()))?;
+            // The submission is stored before the engine waits on the turn, so ending the wait
+            // here never types the message twice: asked again, the stored message is joined.
+            let scope = app_scope();
+            let answer = tokio::select! {
+                answer = ctx.engine.converse(&scope, &message) => answer
+                    .map_err(|fault| RequestFailure::new(fault.code(), fault.to_string()))?,
+                () = ctx.flights.handing_over() => return Err(handed_over()),
+            };
             (answer, Vec::new())
         }
     };
@@ -994,4 +1115,45 @@ async fn was_silent(pool: &SqlitePool, request_id: &str) -> Result<bool, Request
         .fetch_optional(pool)
         .await?;
     Ok(marked.is_some())
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use crate::supervisor::messages::{Messages, SessionDefaults};
+    use crate::supervisor::pane_session::{tests::rig, SessionChoice, DEFAULT_AGENT};
+
+    /// H-1: an app request reaching a hub whose store closed for a restart gets the typed
+    /// "restarting" fault (MHC_NOT_RUNNING), not the store's raw error as MHC_PROVIDER.
+    #[tokio::test]
+    async fn an_app_request_during_a_hub_restart_is_told_it_restarts() {
+        let rig = rig(true).await;
+        let messages = std::sync::Arc::new(Messages::new(
+            rig.pool.clone(),
+            std::sync::Arc::clone(&rig.sessions),
+            None,
+            SessionDefaults {
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                choice: SessionChoice::agent(DEFAULT_AGENT),
+            },
+        ));
+        let turn = RouteAppTurn {
+            messages,
+            pool: rig.pool.clone(),
+            input: ConverseInput {
+                text: "status?".to_owned(),
+                mentions: Vec::new(),
+                request_id: "app-1".to_owned(),
+                question_id: None,
+            },
+            adapter: ChannelProvider::DESKTOP,
+        };
+        rig.pool.close().await;
+        let scope = ConversationScope {
+            project_id: None,
+            channel_key: String::new(),
+        };
+        let fault = turn.converse(&scope, "status?").await.unwrap_err();
+        assert_eq!(fault.code(), "MHC_NOT_RUNNING", "{fault:?}");
+    }
 }

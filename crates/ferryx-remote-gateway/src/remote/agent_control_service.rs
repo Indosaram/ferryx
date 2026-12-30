@@ -19,6 +19,12 @@ use crate::agent_control::{
 use crate::scoped_contracts::{Epoch, ScopeError, ScopeErrorCode, TargetRef};
 use futures_util::stream::{self, StreamExt as _};
 
+#[path = "agent_control_turns.rs"]
+pub mod turns;
+
+#[path = "typing_gate.rs"]
+pub mod typing_gate;
+
 /// Record that a person typed into `session_id` through the daemon input path.
 pub fn note_human_keystrokes(session_id: &str) {
     let clock = reference_input::SystemReferenceClock;
@@ -33,18 +39,36 @@ pub fn note_human_keystrokes(session_id: &str) {
 /// them: a held draft holds supervisor and queued input until Enter or a clear.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn note_human_keystrokes_bytes(session_id: &str, bytes: &[u8]) {
-    reference_chat_runtime()
-        .input
-        .observe_human_input(session_id, bytes);
+    let input = &reference_chat_runtime().input;
+    // The Escape key by itself arrives as one write of the lone byte (an escape sequence comes
+    // whole in its write). Fed as stream bytes it left the tracker waiting for the rest of a
+    // sequence, read as an unknown draft that held every queued message after the owner
+    // pressed Escape in the pane (sps-iv4: HUMAN_DRAFT_UNKNOWN for minutes).
+    if bytes == [0x1b] {
+        input.observe_human_key_frame(session_id, bytes);
+    } else {
+        input.observe_human_input(session_id, bytes);
+    }
     note_human_keystrokes(session_id);
 }
 
 /// Raw keys or a paste chunk are about to reach `session_id` outside the per-pane input queue
 /// (a terminal keystroke, a paste, a mirrored or phone terminal). Every raw write path calls
 /// this right before its bytes go out, so no supervisor delivery attributes the turn they
-/// start to itself, however long ago other panes were typed into.
-pub fn note_raw_write(bus: &events::AgentEventBus, session_id: &str) {
+/// start to itself, however long ago other panes were typed into. Keys that interrupt the agent
+/// (Ctrl-C anywhere, or Escape pressed alone) stop the messages typed into the pane, as a
+/// `Stop` request would; a paste passes no keys.
+pub fn note_raw_write(bus: &events::AgentEventBus, session_id: &str, keys: impl AsRef<[u8]>) {
     bus.note_input(session_id, None);
+    if interrupts_agent(keys.as_ref()) {
+        bus.note_interrupt(session_id);
+    }
+}
+
+/// Whether `keys` interrupt a working agent: Ctrl-C, or the Escape key by itself (an escape
+/// sequence such as an arrow key starts with the same byte and interrupts nothing).
+fn interrupts_agent(keys: &[u8]) -> bool {
+    keys.contains(&0x03) || keys == [0x1b]
 }
 
 /// Mark `session_id`'s current attention episode read in this daemon's read store and publish
@@ -343,6 +367,10 @@ pub fn control_wire_code(error: &ScopeError) -> &'static str {
 fn detail_wire_code(code: &str) -> Option<&'static str> {
     [
         ferryx_agent_control_proto::SPAWN_LIMIT_CODE,
+        ferryx_agent_control_proto::LAUNCH_PROFILE_REMOTE_REFUSED_CODE,
+        crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED,
+        crate::terminal::launch_startup::LAUNCH_PROFILE_EXPIRED,
+        crate::terminal::launch_startup::LAUNCH_PROFILE_HUB_ONLY,
         ferryx_agent_control_proto::AGENT_NOT_INSTALLED_CODE,
         ferryx_agent_control_proto::CONVERSATION_MISMATCH_CODE,
         ferryx_agent_control_proto::CONVERSATION_IDENTITY_UNKNOWN_CODE,
@@ -352,6 +380,14 @@ fn detail_wire_code(code: &str) -> Option<&'static str> {
         "HANDOVER_BUSY",
         "SPAWN_FAILED",
         "MACHINE_SERVICE_UNAVAILABLE",
+        // A refused role pane: the hub decides by these whether to resume later.
+        ferryx_foundation::role_pane_codes::ROLE_PANE_STANDBY,
+        ferryx_foundation::role_pane_codes::ROLE_PANE_SURVIVOR,
+        ferryx_foundation::role_pane_codes::ROLE_PANE_CLAIMED,
+        ferryx_foundation::role_pane_codes::ROLE_PANE_HUB_ONLY,
+        ferryx_foundation::role_pane_codes::ROLE_PANE_BACKOFF,
+        ferryx_foundation::role_pane_codes::ROLE_PANE_UNKNOWN_EXIT,
+        ferryx_terminal::pty::VAULT_OFF_UNMARKABLE,
     ]
     .into_iter()
     .find(|known| *known == code)
@@ -407,7 +443,7 @@ fn with_conversation_guard_authorize(
     expected: Option<String>,
     inner: Option<AsyncAuthorizer>,
 ) -> Option<AsyncAuthorizer> {
-    // Without a precondition the caller's own authorizer still decides at the first byte.
+    // Without a conversation to guard, the caller's own authorizer still runs before every byte.
     let Some(expected) = expected else {
         return inner;
     };
@@ -566,13 +602,12 @@ async fn observe_entry_inner(
                 ReferenceChatPromptSession {
                     jsonl: None,
                     agent_status: reference_chat_agent_status(state, session_id),
+                    permissions: state.agent_events.permissions(session_id),
                 }
             };
-            let detected = reference_prompts::detect_reference_prompt_in_session(
-                agent,
-                &snapshot.text,
-                &session.borrow(),
-            );
+            let detected =
+                reference_prompts::reference_open_prompt(agent, &snapshot.text, &session.borrow())
+                    .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
             // Two occurrences that both claim this pane, card and revision cannot be told apart, so
             // the read fails typed here rather than recording or settling either durable row.
             reference_prompts::reference_prompt_occurrence_after_restart(
@@ -1349,18 +1384,6 @@ fn outcome_result(
     }
 }
 
-fn joined(
-    result: Result<reference_input::ReferenceInputOutcome, tokio::task::JoinError>,
-) -> Result<serde_json::Value, ScopeError> {
-    match result {
-        Ok(outcome) => outcome_result(outcome),
-        Err(error) => Err(reference_chat_scope(
-            ScopeErrorCode::OperationOutcomeUnknown,
-            format!("the input transaction did not finish; its outcome is unknown: {error}"),
-        )),
-    }
-}
-
 fn request_id_or_new(request_id: Option<String>) -> String {
     request_id
         .map(|id| id.trim().to_string())
@@ -1611,6 +1634,19 @@ pub async fn dispatch(
     actor: &str,
     authorize: Option<AsyncAuthorizer>,
 ) -> Result<serde_json::Value, ScopeError> {
+    // Only this computer's owner and hub set a launch profile; every other actor is a device or
+    // a paired caller.
+    if actor != "owner"
+        && matches!(
+            &op,
+            AgentControlOp::Spawn {
+                profile: Some(_),
+                ..
+            }
+        )
+    {
+        return Err(refused_launch_profile());
+    }
     // A scheduled send types later, from the queue: the row keeps the device that queued it, so
     // its drain re-checks that device and the switch instead of trusting this moment's check.
     if let AgentControlOp::ScheduledSend(payload) = op {
@@ -1722,7 +1758,15 @@ pub async fn dispatch_with_runtime(
                 expected_conversation_id,
                 authorize,
             );
-            send_text_async(state, session_id, text, request_id, authorize, None).await
+            send_text_async(
+                state,
+                session_id,
+                text,
+                request_id,
+                authorize,
+                crate::agent_control::delivery::TypingMode::Explicit,
+            )
+            .await
         }
         AgentControlOp::Answer {
             session_id,
@@ -1887,6 +1931,7 @@ pub async fn dispatch_with_runtime(
                 reference_chat_scope(ScopeErrorCode::InvalidRequest, err.to_string())
             })
         }
+        AgentControlOp::TurnResult { request_id } => turns::query(state, request_id).await,
         AgentControlOp::Events { instance, after } => Ok(replay_value(
             state
                 .agent_events
@@ -1924,6 +1969,7 @@ pub async fn dispatch_with_runtime(
             prompt,
             command,
             args,
+            profile,
             request_id,
         } => {
             spawn_agent(
@@ -1937,6 +1983,7 @@ pub async fn dispatch_with_runtime(
                     prompt,
                     command,
                     args,
+                    profile,
                     request_id,
                 },
                 authorize,
@@ -1978,19 +2025,59 @@ async fn stop_pane(
     };
     let authorize = mutation_authorize(session_id.clone(), authorize);
     let alive = || true;
-    let stop = reference_input::ReferenceStopRequest {
-        target: &target,
-        request_id: &request_id,
-        payload: &payload,
-        authorize: authorize.as_ref(),
-        alive: &alive,
-    };
-    let writer = reference_input::ReferenceSessionWriter::new(
-        state.session_backend.as_ref(),
-        &state.agent_events,
-        &request_id,
-    );
-    outcome_result(reference_chat_runtime().input.stop(&stop, &writer).await)
+    let agent = provider_report(state, &session_id).and_then(|report| report.agent);
+    let presses = stop_presses(agent.as_deref());
+    let mut reply = serde_json::Value::Null;
+    for press in 0..presses {
+        if press > 0 {
+            tokio::time::sleep(STOP_PRESS_GAP).await;
+        }
+        // Each press is its own Stop record, so a retried request does not press twice more.
+        let press_id = if press == 0 {
+            request_id.clone()
+        } else {
+            format!("{request_id}:press-{}", press + 1)
+        };
+        let stop = reference_input::ReferenceStopRequest {
+            target: &target,
+            request_id: &press_id,
+            payload: &payload,
+            authorize: authorize.as_ref(),
+            alive: &alive,
+        };
+        let writer = reference_input::ReferenceSessionWriter::new(
+            state.session_backend.as_ref(),
+            &state.agent_events,
+            &press_id,
+        );
+        let pressed = outcome_result(reference_chat_runtime().input.stop(&stop, &writer).await)?;
+        if press == 0 {
+            reply = pressed;
+        }
+    }
+    turns::stopped(state, &session_id).await;
+    Ok(reply)
+}
+
+/// The pause between two presses of the interrupt key.
+const STOP_PRESS_GAP: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How many times the interrupt key is pressed to end `agent`'s turn. Measured on omarchy
+/// (2026-12-29, mhc 2026.12.25): maho's first Escape only pauses its display ("Paused"), a further
+/// one aborts the turn ("assistant: (aborted)"). Every other agent ends its turn on one press.
+fn stop_presses(agent: Option<&str>) -> usize {
+    match agent {
+        Some(agent) if ferryx_terminal::foreground::same_agent_family(agent, "maho") => 2,
+        _ => 1,
+    }
+}
+
+fn refused_launch_profile() -> ScopeError {
+    coded(
+        ScopeErrorCode::Unsupported,
+        ferryx_agent_control_proto::LAUNCH_PROFILE_REMOTE_REFUSED_CODE,
+        "a launch profile is not accepted from a remote device or paired caller".to_string(),
+    )
 }
 
 /// Desktop event a spawned agent pane is announced with; the desktop adopts the live session
@@ -2010,6 +2097,7 @@ struct SpawnRequest {
     prompt: Option<String>,
     command: Option<String>,
     args: Vec<String>,
+    profile: Option<ferryx_agent_control_proto::LaunchProfile>,
     request_id: String,
 }
 
@@ -2034,6 +2122,7 @@ async fn spawn_agent(
         prompt,
         command,
         args,
+        profile,
         request_id,
     } = request;
     if request_id.trim().is_empty() {
@@ -2093,6 +2182,9 @@ async fn spawn_agent(
         command: command.clone(),
         args: args.clone(),
         account_id: None,
+        profile: profile
+            .as_ref()
+            .map(ferryx_agent_control_proto::LaunchProfile::redacted),
     };
     if let Some(existing) = sessions.live_spawn_for_request(&request_id) {
         if !same_spawn(
@@ -2171,7 +2263,14 @@ async fn spawn_agent(
             }
         },
     };
-    let session_id = sessions
+    // Recorded before the pane exists. A store that cannot be written does not refuse the spawn:
+    // the prompt's result is then Unknown. Only the same id with another brief refuses it.
+    let prompt_request_id = turns::spawn_prompt_id(&request_id);
+    let prompt_record = match &prompt {
+        Some(prompt) => turns::record_queued(state, &prompt_request_id, "", prompt, None).await?,
+        None => None,
+    };
+    let spawned = sessions
         .spawn_agent_pane(crate::daemon::session_service::AgentPaneRequest {
             client_request_id: &request_id,
             agent: spec.id,
@@ -2180,30 +2279,46 @@ async fn spawn_agent(
             cwd: cwd.clone(),
             command,
             args,
+            profile,
             lineage: lineage.clone(),
+            name: name.clone().filter(|_| lineage.is_none()),
         })
-        .await
-        .map_err(|failure| coded(failure.code, failure.wire, failure.message))?;
+        .await;
+    let session_id = match spawned {
+        Ok(session_id) => session_id,
+        Err(failure) => {
+            if let Some(record) = prompt_record {
+                record.undo().await;
+            }
+            return Err(coded(failure.code, failure.wire, failure.message));
+        }
+    };
+    if let Some(record) = prompt_record {
+        record.attach(&session_id).await;
+    }
     drop(admission);
-    state.emit_desktop_event(
-        AGENT_SPAWNED_EVENT,
-        serde_json::json!({
-            "sessionId": session_id,
-            "parentSessionId": lineage.as_ref().map(|lineage| lineage.parent.clone()),
-            "depth": lineage.as_ref().map_or(0, |lineage| lineage.depth),
-            "workspaceId": workspace_id,
-            "cwd": cwd,
-            "agent": spec.id,
-            "name": name,
-            "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
-        }),
-    );
+    // The desktop adopts a spawned pane as a tab; the supervisor's work (a pane its hub launched
+    // and the panes those start) is in no person's layout, so it is not announced.
+    if sessions.shown_to_people(&session_id) {
+        state.emit_desktop_event(
+            AGENT_SPAWNED_EVENT,
+            serde_json::json!({
+                "sessionId": session_id,
+                "parentSessionId": lineage.as_ref().map(|lineage| lineage.parent.clone()),
+                "depth": lineage.as_ref().map_or(0, |lineage| lineage.depth),
+                "workspaceId": workspace_id,
+                "cwd": cwd,
+                "agent": spec.id,
+                "name": name,
+                "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
+            }),
+        );
+    }
     if let Some(prompt) = prompt {
         let state = Arc::clone(state);
         let session_id = session_id.clone();
-        let request_id = format!("{request_id}:prompt");
         ferryx_foundation::task::spawn(async move {
-            deliver_spawn_prompt(&state, &session_id, prompt, request_id, authorize).await;
+            deliver_spawn_prompt(&state, &session_id, prompt, prompt_request_id, authorize).await;
         });
     }
     Ok(spawn_reply(&session_id, lineage.as_ref(), spec.id))
@@ -2269,20 +2384,22 @@ async fn deliver_spawn_prompt(
     request_id: String,
     authorize: Option<AsyncAuthorizer>,
 ) {
-    let idle = events::wait_for(
-        &state.agent_events,
+    // Its agent has to be up and idle: a quiet screen before the agent started is not idle.
+    if let Err(refusal) = typing_gate::wait_admissible(
+        state,
         session_id,
-        "idle",
-        0,
         None,
+        crate::agent_control::delivery::TypingMode::WhenIdle,
         SPAWN_PROMPT_IDLE_WAIT,
     )
-    .await;
-    if idle.is_none() {
+    .await
+    {
         tracing::warn!(
             session_id,
-            "a spawned pane never read idle; its prompt was not delivered"
+            code = refusal.code(),
+            "a spawned pane never became ready; its prompt was not delivered"
         );
+        fail_prompt(state, &request_id, Some(refusal.code()), &refusal.message()).await;
         return;
     }
     // Straight to the delivery, not through `handle_as`: that path dispatches spawns, and a
@@ -2301,14 +2418,24 @@ async fn deliver_spawn_prompt(
                 .scope(
                     authorize,
                     crate::agent_control::delivery::deliver(
-                        state, session_id, prompt, request_id, deadline, None,
+                        state,
+                        session_id,
+                        prompt,
+                        request_id.clone(),
+                        deadline,
+                        None,
                     ),
                 )
                 .await
         }
         None => {
             crate::agent_control::delivery::deliver(
-                state, session_id, prompt, request_id, deadline, None,
+                state,
+                session_id,
+                prompt,
+                request_id.clone(),
+                deadline,
+                None,
             )
             .await
         }
@@ -2318,9 +2445,31 @@ async fn deliver_spawn_prompt(
         Err(error) => control_wire_code(error).to_string(),
     };
     record_audit(state, AuditRecord::for_op("owner", &op, outcome));
-    if let Err(error) = result {
-        tracing::warn!(session_id, code = ?error.code, "a spawned pane's prompt was not delivered");
+    match result {
+        Ok(crate::agent_control::delivery::DeliveryReport::NotReady { code, .. }) => {
+            fail_prompt(state, &request_id, Some(&code), "the pane was not ready").await;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(session_id, code = ?error.code, "a spawned pane's prompt was not delivered");
+            fail_prompt(
+                state,
+                &request_id,
+                Some(control_wire_code(&error)),
+                &error.message,
+            )
+            .await;
+        }
     }
+}
+
+async fn fail_prompt(
+    state: &Arc<RemoteGatewayState>,
+    request_id: &str,
+    code: Option<&str>,
+    message: &str,
+) {
+    turns::not_delivered(state, request_id, code, message).await;
 }
 
 /// The companion store file beside the machine journal (`remote::companion_state`).
@@ -2560,6 +2709,25 @@ pub async fn team_machine(state: &Arc<RemoteGatewayState>) -> Result<Arc<TeamMac
         }
         install_draft_edges();
         team.refresh_asks().await;
+        // A closed pane reaches the worker through the bus; one whose child ends by itself only
+        // through the terminal service.
+        let mut exits = state.terminal_service.subscribe_exits();
+        let worker = Arc::downgrade(&team.worker);
+        ferryx_foundation::task::spawn(async move {
+            loop {
+                let exit = exits.recv().await;
+                let Some(worker) = worker.upgrade() else {
+                    return;
+                };
+                match exit {
+                    Ok(session_id) => worker.session_exited(&session_id),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        worker.poke_pending()
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
         ferryx_foundation::task::spawn(Arc::clone(&team.worker).run());
     }
     Ok(team)
@@ -2592,6 +2760,37 @@ pub struct DaemonSendDispatcher {
 }
 
 impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
+    fn turn_open(&self, session_id: String) -> futures_util::future::BoxFuture<'static, bool> {
+        let state = self.state.upgrade();
+        Box::pin(async move {
+            let Some(state) = state else {
+                return false;
+            };
+            let registry = state
+                .machine_services
+                .as_ref()
+                .and_then(|services| services.sessions.session_agent_type(&session_id));
+            turns::turn_open(&state, &session_id, registry.as_deref()).await
+        })
+    }
+
+    fn rederive_busy(
+        &self,
+        session_id: String,
+    ) -> futures_util::future::BoxFuture<'static, ferryx_agent_control::delivery::Rederived> {
+        let state = self.state.upgrade();
+        Box::pin(async move {
+            let Some(state) = state else {
+                return ferryx_agent_control::delivery::Rederived::Held;
+            };
+            let registry = state
+                .machine_services
+                .as_ref()
+                .and_then(|services| services.sessions.session_agent_type(&session_id));
+            turns::rederive_busy(&state, &session_id, registry.as_deref()).await
+        })
+    }
+
     fn deliver(
         &self,
         row: crate::agent_control::send_queue::QueuedSend,
@@ -2605,11 +2804,45 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
             };
             let deadline = ferryx_agent_control_proto::delivery::observe_deadline(0);
             let authorize = queued_send_authorize(&state, &row);
+            // Inbox mail is asked for by the request id of the answer it carries.
+            if let crate::agent_control::send_queue::SendKind::InboxMail { mail_key, .. } =
+                &row.kind
+            {
+                if let Err(error) = turns::record_queued(
+                    &state,
+                    &row.request_id,
+                    &row.session_id,
+                    &row.text,
+                    Some(mail_key),
+                )
+                .await
+                {
+                    tracing::error!(message = %error.message, "inbox mail was not recorded");
+                }
+            }
             let result = match enforce_conversation_guard(
                 &state,
                 &row.session_id,
                 row.expected_conversation_id.as_deref(),
             ) {
+                // "Send now" may type while the agent works, as sending from the composer does;
+                // the typing gate still refuses a shell, a booting or stopped agent and a prompt.
+                Ok(()) if row.immediate => send_text(
+                    &state,
+                    row.session_id.clone(),
+                    row.text.clone(),
+                    Some(row.request_id.clone()),
+                    authorize,
+                    crate::agent_control::delivery::TypingMode::Explicit,
+                )
+                .await
+                .map(|_| {
+                    crate::agent_control::delivery::DeliveryReport::Accepted {
+                        request_id: row.request_id.clone(),
+                        session_id: row.session_id.clone(),
+                        code: "SENT_NOW".into(),
+                    }
+                }),
                 Ok(()) => {
                     crate::agent_control::delivery::deliver(
                         &state,
@@ -2684,6 +2917,17 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
         }
     }
 
+    fn occupant(
+        &self,
+        session_id: &str,
+        named_registry: Option<&str>,
+    ) -> crate::agent_control::delivery::PaneOccupant {
+        match self.state.upgrade() {
+            Some(state) => typing_gate::occupant(&state, session_id, named_registry),
+            None => crate::agent_control::delivery::PaneOccupant::Unverified,
+        }
+    }
+
     fn alive(&self, session_id: String) -> futures_util::future::BoxFuture<'static, bool> {
         let state = self.state.upgrade();
         Box::pin(async move {
@@ -2702,6 +2946,9 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
     fn mutation_failed(&self, event: crate::remote::machine_protocol::MutationFailedEvent) {
         if let Some(state) = self.state.upgrade() {
             publish_mutation_failed(&state, &event);
+            ferryx_foundation::task::spawn(async move {
+                fail_prompt(&state, &event.request_id, Some(&event.code), &event.message).await;
+            });
         }
     }
 
@@ -2730,6 +2977,7 @@ fn queued_send_authorize(
         return None;
     };
     let expected = row.expected_conversation_id.clone();
+    let chat = row.chat;
     let device_check: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>> =
         row.submitted_by_device_id.clone().map(|device_id| {
             let auth = Arc::clone(&state.auth_manager);
@@ -2749,6 +2997,16 @@ fn queued_send_authorize(
                         "the device that queued this send is no longer paired; nothing was typed",
                     )
                 })?;
+                if chat {
+                    return if device.permission == DevicePermission::Control {
+                        Ok(())
+                    } else {
+                        Err(reference_chat_scope(
+                            ScopeErrorCode::Forbidden,
+                            "a view-only device cannot type into a pane",
+                        ))
+                    };
+                }
                 let allowed = if device.account_machine_id.is_some() {
                     !switch.excludes(&device.id)
                 } else {
@@ -3382,17 +3640,37 @@ async fn team_scheduled_send(
     live(state, &payload.session_id).await?;
     let team = team_machine(state).await?;
     let session_id = payload.session_id.clone();
-    let row = team
-        .worker
-        .submit(payload, submitted_by)
-        .await
-        .map_err(queue_scope_error)?;
+    // Recorded before the row exists, since the queue may type it at once.
+    let request_id = payload.request_id.clone();
+    let text = payload.text.clone();
+    let record = turns::record_queued(state, &request_id, &session_id, &payload.text, None).await?;
+    let row = match team.worker.submit(payload, submitted_by).await {
+        Ok(row) => row,
+        Err(error) => {
+            // A submit can fail after its row was written; that row still types.
+            let queue = team.worker.store().clone();
+            let queued =
+                team_blocking(move || queue.get(&request_id).map_err(queue_scope_error)).await;
+            // One request id is one message (the turn store and the queue both refuse the same id
+            // with other text), so the row under this id, if any, is this message: then it still
+            // types and its record stays. No row means nothing was queued: the record goes back.
+            let ours = |row: &crate::agent_control::send_queue::QueuedSend| {
+                row.session_id == session_id && row.text == text
+            };
+            if queued.is_ok_and(|row| !row.as_ref().is_some_and(ours)) {
+                if let Some(record) = record {
+                    record.undo().await;
+                }
+            }
+            return Err(queue_scope_error(error));
+        }
+    };
     publish_supervisor_changed(state, serde_json::json!({ "sessionId": session_id }));
     Ok(serde_json::json!({ "requestId": row.request_id, "delivery": row.status.canonical() }))
 }
 
-/// Resolves a send held with an unknown outcome and drops the pane's unknown draft. Types
-/// nothing; sends held behind the draft are drained.
+/// Resolves a send held with an unknown outcome. Types nothing, and leaves the pane's input box
+/// to the draft tracker (a real draft is never cleared); sends held behind it are drained.
 async fn team_clear_unknown_draft(
     state: &Arc<RemoteGatewayState>,
     payload: ferryx_agent_control_proto::ClearUnknownDraftPayload,
@@ -3418,9 +3696,6 @@ async fn team_clear_unknown_draft(
             .map_err(queue_scope_error)
     })
     .await?;
-    reference_chat_runtime()
-        .input
-        .clear_draft_override(&payload.session_id);
     team.worker.poke(&payload.session_id);
     Ok(serde_json::json!({
         "cleared": true,
@@ -3431,23 +3706,23 @@ async fn team_clear_unknown_draft(
 /// Type `text` into `session_id` as one submit: the `Send` operation, and the typing step of a
 /// delivery. Its writer marks the pane's input ledger at each write, under the target's step.
 ///
-/// `ready`, given by a delivery, is asked under the step after the blocked-prompt screen read,
-/// right before the first byte: when the pane is no longer observed ready the submit is refused
-/// untyped (`CONTROL_CONFLICT`), so neither a queue wait nor the screen read can make a
-/// delivery type into a pane that became busy, or took other input, meanwhile.
+/// Under the step, right before the first byte, the typing gate judges the pane for `mode`
+/// ([`typing_gate::admit`]): nothing is typed into a shell, a booting, stopped or exited agent,
+/// an open prompt, or - for [`TypingMode::WhenIdle`] - a pane that is not idle. A refusal types
+/// nothing and carries its `refusalCode`.
 pub async fn send_text(
     state: &Arc<RemoteGatewayState>,
     session_id: String,
     text: String,
     request_id: Option<String>,
     authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
-    ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    mode: crate::agent_control::delivery::TypingMode,
 ) -> Result<serde_json::Value, ScopeError> {
     let authorize = match wrap_sync_authorize(authorize) {
         Some(authorize) => Some(authorize),
         None => DELIVER_ASYNC_AUTHORIZE.try_with(Arc::clone).ok(),
     };
-    send_text_async(state, session_id, text, request_id, authorize, ready).await
+    send_text_async(state, session_id, text, request_id, authorize, mode).await
 }
 
 async fn send_text_async(
@@ -3456,7 +3731,7 @@ async fn send_text_async(
     text: String,
     request_id: Option<String>,
     authorize: Option<AsyncAuthorizer>,
-    ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    mode: crate::agent_control::delivery::TypingMode,
 ) -> Result<serde_json::Value, ScopeError> {
     if text.trim().is_empty() || text.contains('\0') {
         return Err(reference_chat_scope(
@@ -3490,7 +3765,7 @@ async fn send_text_async(
             origin: reference_types::ReferenceSubmitOrigin::Chat,
         };
         let paste_session = session_id.clone();
-        let clock = reference_input::SystemReferenceClock;
+        let clock = turns::SubmitClock::default();
         let submit = reference_input::ReferenceSubmitRequest {
             target: &target,
             request_id: &request_id,
@@ -3502,31 +3777,65 @@ async fn send_text_async(
             last_typed_at_ms: None,
             authorize: authorize.as_ref(),
         };
+        let recorded = parking_lot::Mutex::new(None);
+        let recording = std::sync::atomic::AtomicBool::new(false);
+        let record_failure = parking_lot::Mutex::new(None);
         let probe = || async {
-            let seen = reference_chat_blocked_prompt(&state, &target, agent.as_deref()).await;
+            let seen =
+                typing_gate::admit(&state, &target, &session_id, agent.as_deref(), mode).await;
             if !matches!(seen, reference_input::ReferencePromptProbe::Clear) {
                 return seen;
             }
-            // Asked after the awaited screen read, so a reading or an input that arrived during
-            // it is still seen before the first byte.
-            if ready.as_ref().is_some_and(|ready| !ready()) {
-                return reference_input::ReferencePromptProbe::Blocked(
-                    "the pane is no longer observed ready".to_string(),
+            if !recording.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let write = turns::record_typing(
+                    &state,
+                    &session_id,
+                    agent.as_deref(),
+                    &request_id,
+                    &payload.text,
                 );
+                match clock.exclude(write).await {
+                    Ok(record) => *recorded.lock() = record,
+                    Err(error) => {
+                        let message = error.message.clone();
+                        *record_failure.lock() = Some(error);
+                        return reference_input::ReferencePromptProbe::Blocked(message);
+                    }
+                }
             }
-            seen
+            // The record was written across an await: judge the pane once more.
+            typing_gate::recheck(&state, &session_id, agent.as_deref(), mode)
         };
         let writer = reference_input::ReferenceSessionWriter::new(
             state.session_backend.as_ref(),
             &state.agent_events,
             &request_id,
         );
-        reference_chat_runtime()
+        let outcome = reference_chat_runtime()
             .input
             .submit_with_probe(&submit, probe, &writer, &clock)
-            .await
+            .await;
+        if let Some(error) = record_failure.into_inner() {
+            return Err(error);
+        }
+        if let Some(record) = recorded.into_inner() {
+            if matches!(
+                outcome,
+                reference_input::ReferenceInputOutcome::NotTyped { .. }
+            ) {
+                record.undo().await;
+            } else {
+                record.confirm(&state).await;
+            }
+        }
+        outcome_result(outcome)
     });
-    joined(transaction.await)
+    transaction.await.unwrap_or_else(|error| {
+        Err(reference_chat_scope(
+            ScopeErrorCode::OperationOutcomeUnknown,
+            format!("the input transaction did not finish; its outcome is unknown: {error}"),
+        ))
+    })
 }
 
 /// The pane's agent for a prompt read or answer: the one the caller names, else the one agent
@@ -3594,7 +3903,10 @@ fn card_view(
         options,
         kind,
         needs_confirmation,
-        answer_status: None,
+        // Only the terminal can answer it: said here so it never reads as "no prompt".
+        answer_status: (prompt.answer_status.as_deref()
+            == Some(reference_prompts::REFERENCE_PROMPT_TERMINAL_ONLY))
+        .then(|| reference_prompts::REFERENCE_PROMPT_TERMINAL_ONLY.to_string()),
     }
 }
 
@@ -3767,11 +4079,8 @@ async fn card_for_reader(
     let identity = reference_chat_identity(state, target, Some(agent)).await;
     let session =
         reference_chat_prompt_session_for_screen(state, &identity, agent, &screen.text).await;
-    let detected = reference_prompts::detect_reference_prompt_in_session(
-        agent,
-        &screen.text,
-        &session.borrow(),
-    );
+    let detected = reference_prompts::reference_open_prompt(agent, &screen.text, &session.borrow())
+        .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
     reference_prompts::reference_prompt_occurrence_after_restart(
         state,
         session_id,
@@ -4085,6 +4394,9 @@ async fn deliver_durable_answer(
                     &state_owned,
                     &target.target.backend_session_id,
                 ),
+                permissions: state_owned
+                    .agent_events
+                    .permissions(&target.target.backend_session_id),
             }
         };
         let payload = reference_types::ReferencePromptAnswerPayload {
@@ -4122,7 +4434,8 @@ async fn deliver_durable_answer(
             state_owned.session_backend.as_ref(),
             &state_owned.agent_events,
             &request_id,
-        );
+        )
+        .answering();
         let clock = AuthorizingClock {
             inner: reference_input::SystemReferenceClock,
             auth: Arc::clone(&auth_state),
@@ -4186,11 +4499,9 @@ pub async fn prompt_get(
         let session =
             reference_chat_prompt_session_for_screen(state, &identity, &agent, &snapshot.text)
                 .await;
-        let prompt = reference_prompts::detect_reference_prompt_in_session(
-            &agent,
-            &snapshot.text,
-            &session.borrow(),
-        );
+        let prompt =
+            reference_prompts::reference_open_prompt(&agent, &snapshot.text, &session.borrow())
+                .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
         let prompt = reference_prompts::reference_prompt_occurrence_after_restart(
             state,
             session_id,
@@ -4552,6 +4863,23 @@ pub async fn forward_daemon(
     op: AgentControlOp,
     fence: Option<ferryx_agent_control_proto::fence::SupervisorFence>,
 ) -> crate::daemon::protocol::DaemonResponse {
+    if matches!(
+        &op,
+        AgentControlOp::Spawn {
+            profile: Some(_),
+            ..
+        }
+    ) {
+        record_audit(
+            state,
+            AuditRecord::for_op(
+                "owner",
+                &op,
+                ferryx_agent_control_proto::LAUNCH_PROFILE_REMOTE_REFUSED_CODE,
+            ),
+        );
+        return error_response(refused_launch_profile());
+    }
     let failure = match forward_once(hosts, &host_id, op.clone(), fence).await {
         Ok(result) => {
             record_audit(state, AuditRecord::for_op("owner", &op, "OK"));
@@ -4828,6 +5156,30 @@ pub async fn http_device_async(
     authorize_http_device(state, device, mutation).map_err(|error| reference_chat_refusal(&error))
 }
 
+/// [`http_device_async`] for a read of one pane's content (its state, its turn's reply). A device
+/// that may not use agent control is told no such pane exists, as every other read of a pane it
+/// may not see tells it ([`http_sees`]): the answer must not reveal which panes exist.
+async fn http_pane_reader(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+) -> Result<DeviceInfo, Response> {
+    let token = extract_token(headers)
+        .ok_or_else(|| reference_chat_error(ScopeErrorCode::Unauthorized, "missing auth token"))?;
+    let device = state
+        .auth_manager
+        .validate_token_async(&token)
+        .await
+        .map_err(|_| {
+            reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token")
+        })?;
+    if device.access_scope != crate::remote::auth::DeviceAccessScope::Machine {
+        return Err(reference_chat_refusal(
+            &crate::remote::server::reference_chat_unknown_session(),
+        ));
+    }
+    authorize_http_device(state, device, false).map_err(|error| reference_chat_refusal(&error))
+}
+
 fn authorize_http_device(
     state: &RemoteGatewayState,
     device: DeviceInfo,
@@ -5069,10 +5421,29 @@ pub async fn http_session(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    if let Err(response) = http_device_async(&state, &headers, false).await {
+    let device = match http_pane_reader(&state, &headers).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    if let Err(response) = http_sees(&state, &device, [session_id.as_str()]).await {
         return response;
     }
     control_finish(handle(&state, AgentControlOp::Read { session_id }).await)
+}
+
+/// The `/api/v1/sessions` visibility rule for one read: a Mirror device never reads a
+/// machine-only pane, and is told no such session exists, as the chat routes tell it.
+async fn http_sees(
+    state: &RemoteGatewayState,
+    device: &DeviceInfo,
+    session_ids: impl IntoIterator<Item = &str>,
+) -> Result<(), Response> {
+    for session_id in session_ids {
+        crate::remote::server::reference_chat_ensure_visible(state, device, session_id)
+            .await
+            .map_err(|error| reference_chat_refusal(&error))?;
+    }
+    Ok(())
 }
 
 pub async fn http_events(
@@ -5097,6 +5468,43 @@ pub async fn http_events(
         )
         .await,
     )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnResultQuery {
+    pub request_id: String,
+}
+
+pub async fn http_turn_result(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    query: Result<Query<TurnResultQuery>, QueryRejection>,
+) -> Response {
+    let device = match http_pane_reader(&state, &headers).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    let query = match query {
+        Ok(Query(query)) => query,
+        Err(rejection) => return query_error(rejection),
+    };
+    let result = handle(
+        &state,
+        AgentControlOp::TurnResult {
+            request_id: query.request_id,
+        },
+    )
+    .await;
+    // A reply holds what the pane's agent wrote: only a device that may read the pane gets it.
+    if let Ok(value) = &result {
+        if let Some(session_id) = value.get("sessionId").and_then(serde_json::Value::as_str) {
+            if let Err(response) = http_sees(&state, &device, [session_id]).await {
+                return response;
+            }
+        }
+    }
+    control_finish(result)
 }
 
 #[derive(serde::Deserialize)]
@@ -5146,7 +5554,11 @@ pub async fn http_wait(
     AxumPath(session_id): AxumPath<String>,
     query: Result<Query<WaitQuery>, QueryRejection>,
 ) -> Response {
-    if let Err(response) = http_device_async(&state, &headers, false).await {
+    let device = match http_device_async(&state, &headers, false).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    if let Err(response) = http_sees(&state, &device, [session_id.as_str()]).await {
         return response;
     }
     let query = match query {
@@ -5183,9 +5595,10 @@ pub async fn http_wait_multi(
     headers: HeaderMap,
     body: Result<Json<WaitMultiBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(response) = http_device_async(&state, &headers, false).await {
-        return response;
-    }
+    let device = match http_device_async(&state, &headers, false).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
     let Json(body) = match body {
         Ok(body) => body,
         Err(_) => {
@@ -5195,6 +5608,11 @@ pub async fn http_wait_multi(
             )
         }
     };
+    if let Err(response) =
+        http_sees(&state, &device, body.session_ids.iter().map(String::as_str)).await
+    {
+        return response;
+    }
     control_finish(
         handle(
             &state,
@@ -5382,6 +5800,9 @@ pub struct SpawnBody {
     command: Option<String>,
     #[serde(default)]
     args: Vec<String>,
+    /// Read only to refuse it by name: a remote caller cannot set one.
+    #[serde(default)]
+    profile: Option<ferryx_agent_control_proto::LaunchProfile>,
     request_id: String,
     #[serde(default)]
     supervisor_fence: Option<u64>,
@@ -5427,6 +5848,7 @@ pub async fn http_spawn(
             prompt: body.prompt,
             command: body.command,
             args: body.args,
+            profile: body.profile,
             request_id: body.request_id,
         },
         &device.id,
@@ -5722,31 +6144,76 @@ pub async fn http_session_ref_stop(
     stop_session(&state, &headers, &device, host_id, session_id, body).await
 }
 
-/// `POST /api/v1/supervisor/decisions/{sessionRef}/answer` body: the owner's tap on one option.
-/// `screenRevision` is the stale guard; the screen is re-read before any key is typed.
+/// `POST /api/v1/supervisor/decisions/{sessionRef}/answer` body: the owner's tap on one option,
+/// or the owner's own reply. `screenRevision` is the stale guard; the screen is re-read before
+/// any key is typed.
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(try_from = "DecisionAnswerWire")]
 pub struct DecisionAnswerBody {
     pub prompt_id: String,
     pub screen_revision: String,
-    pub option_index: u32,
-    #[serde(default)]
+    /// Exactly one of the option the owner tapped and the text the owner wrote.
+    pub option_index: Option<u32>,
+    pub custom_text: Option<String>,
     pub request_id: Option<String>,
+    pub supervisor_id: Option<String>,
+}
+
+/// Advertised by a gateway whose decision route takes `customText`; a phone offers a reply field
+/// on a decision card only for an owner that advertises it.
+pub const SUPERVISOR_DECISION_REPLY_CAPABILITY: &str = "supervisorDecisionReplyV1";
+
+/// `DecisionAnswerBody` as it arrives. `customText` is newer: an older phone sends only
+/// `optionIndex`, which reads as before.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DecisionAnswerWire {
+    prompt_id: String,
+    screen_revision: String,
+    #[serde(default)]
+    option_index: Option<u32>,
+    #[serde(default)]
+    custom_text: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
     #[serde(
         default,
         deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
     )]
-    pub supervisor_id: Option<String>,
+    supervisor_id: Option<String>,
 }
 
-/// The agent-control answer an owner's decision tap becomes: exactly one option, no gate.
+impl TryFrom<DecisionAnswerWire> for DecisionAnswerBody {
+    type Error = &'static str;
+
+    fn try_from(wire: DecisionAnswerWire) -> Result<Self, Self::Error> {
+        let custom_text = wire.custom_text.filter(|text| !text.trim().is_empty());
+        if wire.option_index.is_some() == custom_text.is_some() {
+            return Err(
+                "a decision answer is exactly one of optionIndex and a non-empty customText",
+            );
+        }
+        Ok(Self {
+            prompt_id: wire.prompt_id,
+            screen_revision: wire.screen_revision,
+            option_index: wire.option_index,
+            custom_text,
+            request_id: wire.request_id,
+            supervisor_id: wire.supervisor_id,
+        })
+    }
+}
+
+/// The agent-control answer an owner's decision becomes: exactly one option or the owner's own
+/// text, through the same fenced answer path (stale-screen guard, no gate) a tap takes.
 pub fn decision_answer_op(session_id: String, body: DecisionAnswerBody) -> AgentControlOp {
     AgentControlOp::Answer {
         session_id,
         prompt_id: body.prompt_id,
         screen_revision: body.screen_revision,
         answer: reference_types::ReferencePromptAnswer {
-            option_index: Some(body.option_index),
+            option_index: body.option_index,
+            custom_text: body.custom_text,
             ..Default::default()
         },
         request_id: body.request_id,
@@ -5769,7 +6236,7 @@ pub async fn http_decision_answer(
         Err(_) => {
             return reference_chat_error(
                 ScopeErrorCode::InvalidRequest,
-                "the body must be {promptId, screenRevision, optionIndex}",
+                "the body must be {promptId, screenRevision} with optionIndex or customText",
             )
         }
     };
@@ -5827,6 +6294,19 @@ pub async fn http_decision_answer(
         None,
     )
     .await
+}
+
+#[cfg(test)]
+mod stop_press_tests {
+    use super::stop_presses;
+
+    #[test]
+    fn maho_gets_a_second_escape_and_other_agents_one() {
+        assert_eq!(stop_presses(Some("maho")), 2);
+        assert_eq!(stop_presses(Some("omo")), 2);
+        assert_eq!(stop_presses(Some("claude")), 1);
+        assert_eq!(stop_presses(None), 1);
+    }
 }
 
 #[cfg(test)]

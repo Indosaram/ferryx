@@ -36,6 +36,20 @@ use parking_lot::Mutex;
 use crate::daemon::workspace_service::DaemonWorkspaceService;
 use crate::remote::server::AuthQuery;
 
+/// What a Reset Agent State did to one terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStateReset {
+    /// This daemon's own terminal: its observed state is released and the caller clears its
+    /// provider session id and outcome.
+    Local,
+    /// A terminal a legacy peer owns: released there; the caller acknowledges its outcome.
+    Peer,
+    /// A pane the supervisor's hub launched. Nothing is released or cleared: the hub reads that
+    /// state to know whether a turn still runs, and its guarded writes need the provider session
+    /// id, so a reset would end a turn early or make the hub restart the pane.
+    RolePane,
+}
+
 /// One layout long-poll parks at most this long before it answers with the stored document.
 pub const LAYOUT_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(25);
 pub const MAX_SHARED_LAYOUT_TABS: usize = 128;
@@ -209,7 +223,10 @@ pub struct AgentPaneRequest<'a> {
     pub cwd: String,
     pub command: String,
     pub args: Vec<String>,
+    pub profile: Option<ferryx_agent_control_proto::LaunchProfile>,
     pub lineage: Option<Lineage>,
+    /// The name a pane without a parent was launched with; a child's is in its lineage.
+    pub name: Option<String>,
 }
 
 /// What an earlier agent-control spawn with one request id asked for, read back for a retry.
@@ -454,8 +471,10 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     fn agent_state_hub(&self) -> Arc<AgentStateHub>;
 
     /// Releases the daemon's observed agent state for a terminal, as the desktop's reset does.
-    /// `true` when the terminal is this daemon's own, whose provider session id is cleared too.
-    fn reset_agent_state<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
+    fn reset_agent_state<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<AgentStateReset, String>>;
 
     fn subscribe_agent_states(&self, session_id: &str) -> AgentStateSubscription;
 
@@ -466,6 +485,28 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     fn lineage_for(&self, session_id: &str) -> Option<Lineage>;
 
     fn session_is_live(&self, session_id: &str) -> bool;
+
+    /// Whether this daemon holds the pane at all (live or not): a PTY, a keeper session or a
+    /// remote connection of its own. A pane it does not hold is one it cannot judge.
+    fn session_is_held(&self, session_id: &str) -> bool;
+
+    /// Whether a person may see the pane in a listing; false for every pane the supervisor's hub
+    /// launched and the panes they started (the daemon's `shown_to_people`).
+    fn shown_to_people(&self, session_id: &str) -> bool;
+
+    /// Open hidden (supervisor/worker/job) panes held for restore with their recorded working
+    /// directory, even while no process is running yet.
+    fn hidden_open_panes(&self) -> Vec<(String, std::path::PathBuf)> {
+        Vec::new()
+    }
+
+    /// The hub hands the supervisor on: no role pane (supervisor, channel or job) starts until
+    /// [`Self::resume_role_spawns`], and every running one is closed. Returns the panes that
+    /// could not be closed, with why. Ordinary panes and workers keep running.
+    fn stop_role_panes<'a>(&'a self) -> BoxFuture<'a, Vec<(String, String)>>;
+
+    /// Role panes may start again: this computer runs the supervisor (again).
+    fn resume_role_spawns(&self);
 
     fn subscribe_lineage(&self) -> tokio::sync::watch::Receiver<u64>;
 
@@ -482,6 +523,15 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     fn session_launch_provider_session(&self, session_id: &str) -> Option<AgentProviderSession>;
 
     fn session_shown_provider_session(&self, session_id: &str) -> Option<AgentProviderSession>;
+
+    /// When this daemon or its predecessor spawned the pane (epoch ms); `None` for adopted panes.
+    fn session_created_at_unix_ms(&self, _session_id: &str) -> Option<u64> {
+        None
+    }
+
+    /// Oldest write time a guessed (newest-in-folder) transcript of this session may have, or
+    /// `None` when it must never be guessed.
+    fn newest_transcript_floor(&self, session_id: &str) -> Option<std::time::SystemTime>;
 
     fn live_spawn_for_request(&self, client_request_id: &str) -> Option<AgentSpawnRecord>;
 

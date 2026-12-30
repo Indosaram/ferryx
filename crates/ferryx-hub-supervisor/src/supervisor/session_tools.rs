@@ -157,7 +157,8 @@ impl SessionTools {
             | WorkToolCall::Directive { .. }
             | WorkToolCall::BacklogAdd { .. }
             | WorkToolCall::BacklogList { .. }
-            | WorkToolCall::BacklogUpdate { .. } => Err(WorkToolRejection::new(
+            | WorkToolCall::BacklogUpdate { .. }
+            | WorkToolCall::GoalVerdict { .. } => Err(WorkToolRejection::new(
                 "SUPERVISOR_WORK_INVALID",
                 "not a session tool",
             )),

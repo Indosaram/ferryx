@@ -1969,23 +1969,24 @@ async fn forward_prompt_response(
     let local_host = ferryx_foundation::constants::reference_host_id();
     let remote_host = (host_id != "local" && host_id != local_host).then_some(host_id);
 
+    // A choice answers only the prompt its episode opened, and only as an option that prompt
+    // shows: a bare word such as "approve" names none and is left for the terminal.
+    let asked = episode_id.strip_prefix("prompt:");
     if remote_host.is_none() {
         if let Ok(Some(prompt)) = client.agent_prompt_get(session_id.clone(), None).await {
             let option_key = prompt
                 .options
                 .iter()
                 .find(|opt| opt.label.eq_ignore_ascii_case(choice) || opt.key == choice)
+                .filter(|_| asked == Some(prompt.prompt_id.as_str()))
                 .map(|opt| opt.key.clone());
-            let answer = if let Some(key) = option_key {
-                ferryx_daemon_client::daemon::protocol::AgentPromptAnswerInput {
-                    key: Some(key),
-                    ..Default::default()
-                }
-            } else {
-                ferryx_daemon_client::daemon::protocol::AgentPromptAnswerInput {
-                    text: Some(choice.to_string()),
-                    ..Default::default()
-                }
+            let Some(key) = option_key else {
+                tracing::warn!(%session_id, "notification choice matches no shown option; look at the terminal");
+                return;
+            };
+            let answer = ferryx_daemon_client::daemon::protocol::AgentPromptAnswerInput {
+                key: Some(key),
+                ..Default::default()
             };
             let _ = client
                 .agent_prompt_answer(
@@ -2037,6 +2038,7 @@ async fn forward_prompt_response(
 
             if let (Some(prompt_id), Some(screen_revision)) = (prompt_id, screen_revision) {
                 let option_index = pending
+                    .filter(|_| asked == Some(prompt_id))
                     .and_then(|p| p.get("options"))
                     .and_then(serde_json::Value::as_array)
                     .and_then(|opts| {
@@ -2046,21 +2048,17 @@ async fn forward_prompt_response(
                                 .or_else(|| opt.get("label").and_then(serde_json::Value::as_str));
                             let key = opt.get("key").and_then(serde_json::Value::as_str);
                             let matches = label.is_some_and(|l| l.eq_ignore_ascii_case(choice))
-                                || key.is_some_and(|k| k == choice)
-                                || idx.to_string() == choice;
+                                || key.is_some_and(|k| k == choice);
                             matches.then_some(idx as u32)
                         })
                     });
-                let answer = if let Some(idx) = option_index {
-                    ferryx_remote_chat::types::ReferencePromptAnswer {
-                        option_index: Some(idx),
-                        ..Default::default()
-                    }
-                } else {
-                    ferryx_remote_chat::types::ReferencePromptAnswer {
-                        custom_text: Some(choice.to_string()),
-                        ..Default::default()
-                    }
+                let Some(idx) = option_index else {
+                    tracing::warn!(%session_id, "notification choice matches no shown option; look at the terminal");
+                    return;
+                };
+                let answer = ferryx_remote_chat::types::ReferencePromptAnswer {
+                    option_index: Some(idx),
+                    ..Default::default()
                 };
                 let _ = client
                     .send_request(DaemonRequest::AgentControl {
@@ -4190,7 +4188,7 @@ mod tests {
 
             let client = DaemonClient::new_with_socket(socket);
             let relay_ref = "https://relay.ferryx.dev/host/abc-123:sess-1";
-            forward_prompt_response(&client, relay_ref, "ep-9", "Allow").await;
+            forward_prompt_response(&client, relay_ref, "prompt:prompt-9", "Allow").await;
 
             let recorded = ops.lock().clone();
             // A settled prompt is only acknowledged: its label must never reach the agent as text.
@@ -4229,7 +4227,7 @@ mod tests {
                 AgentControlOp::Acknowledge {
                     ref session_id,
                     ref expected_episode,
-                } if session_id == "sess-1" && expected_episode.as_deref() == Some("ep-9")
+                } if session_id == "sess-1" && expected_episode.as_deref() == Some("prompt:prompt-9")
             ));
 
             server_task.abort();

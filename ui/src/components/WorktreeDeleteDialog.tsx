@@ -11,6 +11,7 @@ import {
 import { createRemoteWorktreeDeleteServices, isPairedWorkspaceId } from "../lib/remoteProject";
 import { createPairedWorktreeActions, pairedActionMessage } from "../lib/pairedWorktreeActions";
 import { PairedOperationError } from "../lib/pairedDaemonProject";
+import { supervisorWorkBlocksDelete, WORKTREE_SUPERVISOR_WORK } from "../lib/rolePanes";
 import {
   worktreeIdentity,
   type BranchDeletionPreview,
@@ -443,7 +444,11 @@ export function WorktreeDeleteDialog({
             </div>
           ) : null}
 
-          {deleteError && !refusalShownInBanner ? (
+          {deleteError?.code === WORKTREE_SUPERVISOR_WORK ? (
+            <div data-testid="worktree-delete-supervisor-work" className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[11px] text-destructive">
+              {supervisorWorkBlocksDelete()}
+            </div>
+          ) : deleteError && !refusalShownInBanner ? (
             <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive">
               <div className="font-semibold">{deleteError.code}</div>
               <div className="mt-0.5 text-[11px]">{deleteError.message}</div>

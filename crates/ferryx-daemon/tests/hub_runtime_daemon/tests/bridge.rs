@@ -37,10 +37,11 @@ async fn an_unset_workspace_registers_the_lane_worktree_as_its_own_machine_root(
         row.repo_root, canonical,
         "the lane worktree is the workspace root"
     );
-    assert!(catalog
-        .ownership
-        .get(&first)
-        .is_some_and(|owner| owner.machine));
+    assert!(
+        row.internal,
+        "a hub-registered lane workspace stays daemon-internal and out of user project lists"
+    );
+    assert!(catalog.projects().iter().all(|p| p.workspace_id != first));
 
     let second = bridge
         .lane_workspace_with(None, &cwd)

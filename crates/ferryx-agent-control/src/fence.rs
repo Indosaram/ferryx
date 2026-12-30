@@ -361,6 +361,29 @@ pub fn stamp_for(op: &crate::AgentControlOp) -> Result<Option<SupervisorFence>, 
     }
 }
 
+/// Who sends an agent-control request to this machine's daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sender {
+    /// The supervisor and the panes it works through: fenced by the lease ([`stamp_for`]).
+    Supervisor,
+    /// This computer's scheduler, for the pane of an agent job assigned to this computer. Such a
+    /// job runs whether or not this computer holds the lease, so its input carries no supervisor
+    /// fence: it is not the supervisor's, and a fence would only refuse it on a standby. The
+    /// daemon admits a job pane without the lease only for a request its own process sent.
+    ScheduledJob,
+}
+
+/// The fence a request from `sender` is stamped with.
+pub fn stamp_as(
+    sender: Sender,
+    op: &crate::AgentControlOp,
+) -> Result<Option<SupervisorFence>, FenceRefusal> {
+    match sender {
+        Sender::Supervisor => stamp_for(op),
+        Sender::ScheduledJob => Ok(None),
+    }
+}
+
 /// Stamp a supervisor input and admit it on `ratchet`, right before it is handed to the pane.
 pub async fn admit_stamped_on(ratchet: &FenceRatchet) -> Result<(), FenceRefusal> {
     match stamp_now()? {
@@ -469,6 +492,25 @@ mod tests {
         assert_eq!(stamp(None), Ok(None));
         assert_eq!(FenceRefusal::NotHolder.code(), SUPERVISOR_NOT_HOLDER);
         assert_ne!(FenceRefusal::NotHolder.code(), STALE_SUPERVISOR_FENCE);
+    }
+
+    /// A scheduled job's input goes out without the supervisor fence on a computer that does not
+    /// hold the lease, where the supervisor's own input is refused.
+    #[test]
+    fn a_scheduled_job_is_not_fenced_and_the_supervisor_still_is() {
+        install_source(Some(Arc::new(PastDeadline {
+            deadline: std::time::SystemTime::now() - std::time::Duration::from_secs(1),
+        })));
+        let stop = crate::AgentControlOp::Stop {
+            session_id: "job-pane".into(),
+            request_id: Some("run-1:stop".into()),
+        };
+        assert_eq!(
+            stamp_as(Sender::Supervisor, &stop),
+            Err(FenceRefusal::NotHolder)
+        );
+        assert_eq!(stamp_as(Sender::ScheduledJob, &stop), Ok(None));
+        install_source(None);
     }
 
     /// An enrolled source at fence 0: holder in unleased mode (a reset capability latch), or a

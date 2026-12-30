@@ -6,6 +6,7 @@ import type { FilePreviewPayload } from "../../lib/filePreviewTypes";
 import type { TranscriptMessage } from "../../lib/supervisorPanel/transcript";
 import { FilePreviewText } from "../FilePreviewText";
 
+import { tr } from "../../mail/app/i18n/language";
 const NO_OP = () => undefined;
 const DOCUMENT_SELECTOR = '[data-testid="file-preview-markdown"], [data-testid="file-preview-source"]';
 const FOCUSABLE =
@@ -169,7 +170,7 @@ export function ReportViewer({ message, onClose }: { message: TranscriptMessage;
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Viewer"
+        aria-label={tr("Viewer", "뷰어")}
         tabIndex={-1}
         data-testid="report-viewer"
         onKeyDown={onKeyDown}
@@ -180,7 +181,7 @@ export function ReportViewer({ message, onClose }: { message: TranscriptMessage;
           <span className="min-w-0 flex-1 truncate">Viewer · Supervisor report</span>
           <button
             type="button"
-            aria-label="Close Viewer"
+            aria-label={tr("Close Viewer", "뷰어 닫기")}
             onClick={onClose}
             className="grid size-11 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:size-8"
           >

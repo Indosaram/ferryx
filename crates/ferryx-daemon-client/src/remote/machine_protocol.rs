@@ -60,6 +60,9 @@ pub fn validate_create_startup(value: &serde_json::Value) -> Result<(), &'static
         "agentLaunch" => &["kind", "agentType", "model", "effort", "permissionMode"],
         _ => return Err("INVALID_REQUEST"),
     };
+    if obj.contains_key("profile") {
+        return Err(ferryx_agent_control_proto::LAUNCH_PROFILE_REMOTE_REFUSED_CODE);
+    }
     if obj.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err("INVALID_REQUEST");
     }
@@ -1467,6 +1470,20 @@ mod agent_launch_tests {
                 "permissionMode": "auto-accept-edits",
             })
         );
+    }
+
+    #[test]
+    fn a_remote_create_carrying_a_launch_profile_is_refused_by_name() {
+        for kind in ["agentLaunch", "agentResume"] {
+            assert_eq!(
+                validate_create_startup(&serde_json::json!({
+                    "kind": kind,
+                    "agentType": "claude",
+                    "profile": {"role": "worker"},
+                })),
+                Err("LAUNCH_PROFILE_REMOTE_REFUSED")
+            );
+        }
     }
 
     #[test]

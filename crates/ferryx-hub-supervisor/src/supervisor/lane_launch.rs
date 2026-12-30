@@ -190,10 +190,12 @@ pub fn claude_trusts(config: &serde_json::Value, repo: &str) -> bool {
 }
 
 /// The launch arguments that start `agent` on `model`, or `None` for an agent the hub cannot
-/// pin.
+/// pin. Every shipped harness that takes `--model` on its command line (the set the terminal
+/// reads a launch's model from) is here, so a fallback or pinned model on one of them launches.
 pub fn model_args(agent: &str, model: &str) -> Option<Vec<String>> {
     match agent {
-        "claude" | "codex" => Some(vec!["--model".to_owned(), model.to_owned()]),
+        "claude" | "codex" | "omo" | "maho" | "opencode" | "cline" | "antigravity" | "cursor"
+        | "copilot" | "kimi" => Some(vec!["--model".to_owned(), model.to_owned()]),
         _ => None,
     }
 }

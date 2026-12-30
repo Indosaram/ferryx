@@ -5,6 +5,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { STARTUP_TIMEOUT_MS } from "./lib/startupTimeout";
 import { BROWSER_ENGINE_CHANGED_EVENT, OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "./lib/browserExtensions";
 import { withTimeout } from "./lib/withTimeout";
+import { onOpenPaneRequest } from "./lib/openPaneRequest";
+import { placePane } from "./lib/continuedPanePlace";
 import { useDesktopContinuity } from "./lib/useDesktopContinuity";
 import { deriveContinuitySelection } from "./lib/continuitySelection";
 
@@ -16,7 +18,7 @@ import { BrowserAgentApprovalCard } from "./components/BrowserAgentApprovalCard"
 import { VaultApprovalCard } from "./components/VaultApprovalCard";
 import { EmptyWorkspaceView } from "./components/EmptyWorkspaceView";
 import { SshWorkspaceStatus } from "./components/SshWorkspaceStatus";
-import { AddProjectDialog, AddWorktreeDialog, RemoveProjectDialog, type WorktreeAgentLaunch } from "./components/ProjectDialogs";
+import { AddProjectDialog, AddWorktreeDialog, deriveWorkspaceId, RemoveProjectDialog, type WorktreeAgentLaunch } from "./components/ProjectDialogs";
 import { ExternalWorktreeImportDialog } from "./components/ExternalWorktreeImportDialog";
 import { useExternalWorktreePrompt } from "./state/useExternalWorktreePrompt";
 import { Sidebar, type SidebarShortcutViewState } from "./components/Sidebar";
@@ -26,6 +28,7 @@ import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSpl
 const LocalChatPane = lazy(() =>
   import("./components/LocalChatPane").then((m) => ({ default: m.LocalChatPane })),
 );
+import { useDesktopQueueMigration } from "./components/useDesktopQueueMigration";
 import { MailPane } from "./components/MailPane";
 import { DesktopCommandPalette } from "./components/DesktopCommandPalette";
 import { RemoteBrowserPickerDialog } from "./components/RemoteBrowserPickerDialog";
@@ -44,6 +47,7 @@ import { getAccountSidebarView } from "./lib/accountSidebarView";
 import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
 import { agentHistoryProviderLabel, type AgentHistoryEntry } from "./lib/agentHistory";
 import { ConfirmCloseTabDialog } from "./components/ConfirmCloseTabDialog";
+import { StopSupervisorDialog } from "./components/StopSupervisorDialog";
 import { TerminalLinkActions } from "./components/TerminalLinkActions";
 import { TerminalFileLinkActions } from "./components/TerminalFileLinkActions";
 import { Toaster, toast } from "./components/ui/sonner";
@@ -120,7 +124,7 @@ import { getNativeWindowFocused, startNativeWindowFocusTracking } from "./lib/na
 import { NativeTerminalVisibilityProvider } from "./lib/nativeTerminalVisibility";
 import { listenForNativeQaTabActivation } from "./lib/nativeQaReceipts";
 import { currentWindowLabel, isPrimaryWindow, windowScopedStorageKey } from "./lib/windowIdentity";
-import { planOrphanAdoption } from "./state/orphanAdoption";
+import { adoptionCanPlan, planOrphanAdoption } from "./state/orphanAdoption";
 import { movedEverySession, planTabMove } from "./state/windowMove";
 import { persistedSessionFingerprint, serializeWorkspaceState, sessionPersistenceKey } from "./lib/sessionPersistence";
 import { setLocalSplitPersistence } from "./lib/localSplitLifecycle";
@@ -162,10 +166,14 @@ import {
 } from "./lib/whatsNew";
 import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
+import { setSupervisorChatLink } from "./lib/supervisorChatLink";
+import { SupervisorTerminalView } from "./components/supervisorChat/SupervisorTerminalView";
+import { supervisorViewHandlers, supervisorViewTakes } from "./lib/supervisorViewShortcuts";
 import { isMachineUnreachable, projectConnectFailureCopy, recoveryReasonCopy, spawnFailureReason } from "./lib/recoveryReasonCopy";
 import { machineLossCount, machineRefusalCount, machineSuccessCount, noteMachineAnswered, noteMachineAsked, noteMachineFailure, onMachineReturned, pairedMachineKey, sshMachineKey } from "./lib/machineContact";
 import { watchSshPaneContact } from "./state/sshPaneContact";
 import { usePairedHostReachability } from "./lib/pairedHostReachability";
+import { LAUNCH_PROFILE_HUB_ONLY } from "./lib/rolePanes";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
 import { FeatureTipDialog } from "./components/feature-tips/FeatureTipDialog";
 import { StarNagCard } from "./components/star-nag/StarNagCard";
@@ -2015,6 +2023,7 @@ function WorkspaceApp({
     inactiveProjectWorktrees: rawInactiveProjectWorktrees,
     subscription: "structure",
   });
+  useDesktopQueueMigration(state.sessions);
   const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
   const laneOrderRef = useRef(laneOrder);
   laneOrderRef.current = laneOrder;
@@ -2959,7 +2968,9 @@ function WorkspaceApp({
         ),
       ).catch((error) => {
         const isRemote = isPairedWorkspaceId(ownerWorkspaceId) || isRemoteWorkspaceId(ownerWorkspaceId);
-        if (!options?.silent && !(isRemote && isTransientRemoteReconnectError(error))) {
+        // A role conversation only its hub resumes: the pane itself says what to do instead.
+        const hubOnly = toIpcError(error).code === LAUNCH_PROFILE_HUB_ONLY;
+        if (!options?.silent && !hubOnly && !(isRemote && isTransientRemoteReconnectError(error))) {
           reportRuntimeError(error);
         }
         throw error;
@@ -4943,39 +4954,99 @@ function WorkspaceApp({
     [dispatchWorkspaceAction, dropQueuedSelection, handleOpenMailTarget, handleSelectProject],
   );
 
+  // The supervisor's pane open in its own view over the supervisor screen (`SupervisorTerminalView`).
+  const [viewedSupervisorPane, setViewedSupervisorPane] = useState<string | null>(null);
+  // Set while the view is on screen; shortcuts and menu items ask `supervisorViewTakes` with it.
+  const closeSupervisorViewRef = useRef<(() => void) | null>(null);
+  const closeSupervisorView = useMemo(
+    () => (activityMode === "supervisor" && viewedSupervisorPane ? () => setViewedSupervisorPane(null) : null),
+    [activityMode, viewedSupervisorPane],
+  );
+  closeSupervisorViewRef.current = closeSupervisorView;
   // A Supervisor panel row names a session by `<hostId>:<backendSessionId>`; focus the pane that
   // runs it through the same path a notification uses (no unmount, no new surface). A session of
   // this computer that no pane shows yet (an agent or the supervisor started it) is attached as an
   // active tab through the window-adoption queue: nothing is spawned or closed.
-  const handleFocusSupervisorSession = useCallback((sessionRef: string) => {
+  const handleFocusSupervisorSession = useCallback((sessionRef: string, cwd: string | null = null) => {
     dropQueuedSelection();
     const target = findSessionByBackendId(sessionRef, [
       [activeProjectRef.current.workspaceId, stateRef.current],
       ...listWorkspaceSnapshots(),
     ]);
+    // A pane a person may see opens as a tab of an open project of this computer.
+    const openInTab = (backendSessionId: string) => {
+      const adopt = (workspaceId?: string) => {
+        setPendingAdoptions((queue) => [
+          ...queue,
+          {
+            backendSessionIds: [backendSessionId],
+            activate: true,
+            ...(workspaceId ? { workspaceId } : {}),
+            attemptGenerations: {},
+            attempts: 0,
+            origin: "supervisor",
+          },
+        ]);
+        selectActivityMode("worktrees");
+        // The adoption runs asynchronously over the daemon, so without this the click looks
+        // like a no-op until the tab appears (or until the miss toast fires).
+        toast.info("Opening this session…");
+      };
+      // A tab needs a worktree of an open project of this computer (an SSH or paired project's
+      // tab runs on that host): otherwise a project of this computer is opened for it, or the
+      // session's folder is added as one.
+      const openable = projectsRef.current.filter((project) => !isAccountPlaceholderWorkspaceId(project.workspaceId));
+      const shown = activeProjectRef.current;
+      const place = placePane({
+        projects: openable,
+        active: openable.some((project) => project.workspaceId === shown.workspaceId) ? shown : null,
+        cwd,
+      });
+      if (place.kind === "none") {
+        toast.info("Open a project on this computer to show this session");
+        return;
+      }
+      if (place.kind === "register") {
+        void registerProject({ workspaceId: deriveWorkspaceId(place.repoPath, projectsRef.current), repoPath: place.repoPath })
+          .then((project) => {
+            handleRegisteredProject(project);
+            adopt(project.workspaceId);
+          })
+          .catch((error: unknown) =>
+            toast.error("Could not open this session's folder as a project", {
+              description: error instanceof Error ? error.message : String(error),
+            }),
+          );
+        return;
+      }
+      if (place.kind === "switch") {
+        adopt(place.workspaceId);
+        return;
+      }
+      // A tab needs a worktree of the open project; without one the adoption would wait forever.
+      if (stateRef.current.worktrees.length === 0) {
+        toast.info("Open a project to show this session");
+        return;
+      }
+      adopt();
+    };
     if (!target) {
       const backendSessionId = localBackendSessionId(sessionRef);
       if (backendSessionId) {
-        // A tab of an SSH or paired project runs on that host: a session of this computer opened
-        // there would be treated as a remote one.
-        const targetKind = activeProjectRef.current.target?.kind;
-        if (targetKind === "ssh" || targetKind === "pairedDaemon") {
-          toast.info("Open a project on this computer to show this session");
-          return;
-        }
-        // A tab needs a worktree of an open project; without one the adoption would wait forever.
-        if (stateRef.current.worktrees.length === 0) {
-          toast.info("Open a project to show this session");
-          return;
-        }
-        setPendingAdoptions((queue) => [
-          ...queue,
-          { backendSessionIds: [backendSessionId], activate: true, attemptGenerations: {}, attempts: 0, origin: "supervisor" },
-        ]);
-        selectActivityMode("worktrees");
-        // The adoption runs asynchronously over the daemon, so without this the click looks like
-        // a no-op until the tab appears (or until the miss toast fires).
-        toast.info("Opening this session…");
+        // A pane of the supervisor's work is in no listing a person reads and never becomes a
+        // tab: it opens in the supervisor screen's own terminal view instead. On a transient IPC
+        // error, stay in the supervisor terminal view rather than adopting a hidden pane as a tab.
+        void listTerminalSessions()
+          .then((live) => live.some((summary) => summary.sessionId === backendSessionId))
+          .catch(() => false)
+          .then((listed) => {
+            if (listed) {
+              openInTab(backendSessionId);
+              return;
+            }
+            selectActivityMode("supervisor");
+            setViewedSupervisorPane(backendSessionId);
+          });
         return;
       }
       toast.info("That session is not open on this computer");
@@ -4998,7 +5069,13 @@ function WorkspaceApp({
     selectActivityMode("worktrees");
     handleNotificationTarget(target);
     flashPane(target.sessionId);
-  }, [dropQueuedSelection, handleNotificationTarget, selectActivityMode]);
+  }, [dropQueuedSelection, handleNotificationTarget, handleRegisteredProject, selectActivityMode]);
+
+  // A pane the supervisor opened on this computer for the owner (a continued History chat).
+  useEffect(
+    () => onOpenPaneRequest(({ sessionId, cwd }) => handleFocusSupervisorSession(`local:${sessionId}`, cwd ?? null)),
+    [handleFocusSupervisorSession],
+  );
 
   const handleAcknowledgeInboxItem = useCallback((item: AttentionItem) => {
     void dispatchAttentionAction({ type: "acknowledge", key: item.key }).catch((error) =>
@@ -5117,6 +5194,10 @@ function WorkspaceApp({
   useAttentionNavigation(
     {
       onSelectActivityMode: selectActivityMode,
+      onNavigateSupervisorChat: (target) => {
+        setSupervisorChatLink(target.threadId);
+        selectActivityMode("supervisor");
+      },
       onNavigateSession: (target) => {
         const sessionRef = `${target.hostId}:${target.backendSessionId}`;
         const found = findSessionByBackendId(sessionRef, [
@@ -5400,6 +5481,7 @@ function WorkspaceApp({
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     void onNewTerminalTabMenu(() => {
+      if (supervisorViewTakes("tab.newTerminal", closeSupervisorViewRef.current)) return;
       if (!activeRemoteHostRef.current && forwardCapturedRemoteDesktopShortcut("cmdT")) return;
       // Browser mode shows no worktree layout, so the macOS monitor's Cmd+T (and the menu item)
       // opens a Maho tab instead of an invisible terminal tab.
@@ -5976,6 +6058,8 @@ function WorkspaceApp({
   }, []);
   const lastPaletteToggleAtRef = useRef(-Infinity);
   const handleOpenCommandPalette = useCallback(() => {
+    // Its commands act on the active pane, which is behind the supervisor view while that is up.
+    if (supervisorViewTakes("commandPalette.open", closeSupervisorViewRef.current)) return;
     if (activeRemoteHostRef.current) return;
     const now = performance.now();
     if (now - lastPaletteToggleAtRef.current < 80) return;
@@ -6113,6 +6197,10 @@ function WorkspaceApp({
       workspaceRestoreStatus === "idle" ||
       workspaceRestoreStatus === "loading"
     ) return;
+    // A tab needs a worktree: a project just opened or added lists its worktrees (a plain
+    // folder's is its root) after its layout is restored. Planning before then would report a
+    // running session as gone and leave it without a tab.
+    if (!adoptionCanPlan(state.worktrees.length, runtimeError !== null)) return;
     adoptionBusyRef.current = true;
     setPendingAdoptions((queue) => queue.slice(1));
     void (async () => {
@@ -6155,7 +6243,7 @@ function WorkspaceApp({
         adoptionBusyRef.current = false;
         bumpAdoptionTick((tick) => tick + 1);
       });
-  }, [pendingAdoptions, adoptionTick, activeProject.workspaceId, state.workspaceId, workspaceRestoreStatus, handleSelectProject]);
+  }, [pendingAdoptions, adoptionTick, activeProject.workspaceId, state.workspaceId, state.worktrees.length, runtimeError, workspaceRestoreStatus, handleSelectProject]);
 
   // A closed secondary window's session file is the queue of the panes it left: it stays until a
   // window has moved them, saved them and discarded it, so neither a second close nor a quit loses
@@ -7130,6 +7218,7 @@ function WorkspaceApp({
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     void onCloseTabMenu(() => {
+      if (supervisorViewTakes("tab.close", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current) return;
       if (forwardCapturedRemoteDesktopShortcut("cmdW")) return;
       // The macOS monitor sends an app-focused Cmd+W here: in Browser mode it closes the Maho
@@ -7659,6 +7748,7 @@ function WorkspaceApp({
     // Cmd+1..9 never reaches the webview because the macOS Window menu claims it,
     // so the native key monitor forwards the digit as an event instead.
     void onSelectWorktreeMenu((digit) => {
+      if (supervisorViewTakes("workspace.select1", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       handleSelectWorktreeByIndex(digit - 1);
     }).then((dispose) => {
@@ -7686,6 +7776,7 @@ function WorkspaceApp({
     let cancelled = false;
 
     void onSelectTabMenu((digit) => {
+      if (supervisorViewTakes("tab.select1", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       // In Browser mode Cmd+N activates Maho tab N, never a tab of the hidden worktree layout.
       if (routeActionToBrowserMode(`tab-select-${digit}`, activityModeRef.current)) return;
@@ -7698,6 +7789,7 @@ function WorkspaceApp({
     // Ctrl+Tab reaches these from the macOS monitor; Browser mode walks the Maho switcher
     // instead of the hidden worktree tabs.
     void onNextTabMenu(() => {
+      if (supervisorViewTakes("tab.next", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-next", activityModeRef.current)) return;
       handleCycleTab(1);
@@ -7707,6 +7799,7 @@ function WorkspaceApp({
     });
 
     void onPrevTabMenu(() => {
+      if (supervisorViewTakes("tab.previous", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-previous", activityModeRef.current)) return;
       handleCycleTab(-1);
@@ -7718,6 +7811,7 @@ function WorkspaceApp({
     // Cmd+Shift+] / [ reach these from the macOS monitor; Browser mode steps straight to the
     // adjacent Maho tab, with no switcher.
     void onCycleNextTabMenu(() => {
+      if (supervisorViewTakes("tab.next", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-cycle-next", activityModeRef.current)) return;
       handleCycleTab(1);
@@ -7727,6 +7821,7 @@ function WorkspaceApp({
     });
 
     void onCyclePrevTabMenu(() => {
+      if (supervisorViewTakes("tab.previous", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-cycle-previous", activityModeRef.current)) return;
       handleCycleTab(-1);
@@ -7736,6 +7831,7 @@ function WorkspaceApp({
     });
 
     void onSplitRightMenu(() => {
+      if (supervisorViewTakes("terminal.splitRight", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       // Before the bookmark route: in Browser mode a worktree browser tab is hidden, so Cmd+D
       // neither splits nor bookmarks it; it bookmarks the Maho tab on screen.
@@ -7751,6 +7847,7 @@ function WorkspaceApp({
     });
 
     void onSplitDownMenu(() => {
+      if (supervisorViewTakes("terminal.splitDown", closeSupervisorViewRef.current)) return;
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (isBrowserModeLayoutAction("split-down", activityModeRef.current)) return;
       if (routeSplitEventToBrowserRef.current("down")) return;
@@ -8027,7 +8124,7 @@ function WorkspaceApp({
     activeRemoteHost,
     activityMode,
   ]);
-  const shortcutHandlers = useMemo(
+  const layoutShortcutHandlers = useMemo(
     () => {
       // App-focused chords that change the worktree layout (or bookmark its browser tab) do
       // nothing in Browser mode, where that layout is hidden, and tab chords go to Maho; the same
@@ -8186,6 +8283,10 @@ function WorkspaceApp({
       activityMode,
     ],
   );
+  const shortcutHandlers = useMemo(
+    () => supervisorViewHandlers(layoutShortcutHandlers, closeSupervisorView),
+    [layoutShortcutHandlers, closeSupervisorView],
+  );
   const { overrides: shortcutOverrides } = useShortcutOverrides();
   const { preset: shortcutPreset } = useShortcutPreset();
   const worktreeLayoutHidden = activityMode === "mail" || activityMode === "remoteDesktop";
@@ -8195,7 +8296,8 @@ function WorkspaceApp({
     // Browser mode closes its own tab on screen and runs browser chords on it, so there the
     // hidden worktree layout must not decide whether those commands are available. Mail and
     // Remote Desktop hide the worktree layout too, so its tab/pane commands stay disabled there.
-    hasActiveTab: activityMode === "browser"
+    // The supervisor view closes with "close tab", with or without a tab behind it.
+    hasActiveTab: closeSupervisorView ? true : activityMode === "browser"
       ? Boolean(visibleBrowserId)
       : !worktreeLayoutHidden && Boolean(state.layout.activeTabId),
     hasBrowserTarget: activityMode === "browser" || (!worktreeLayoutHidden && browserShortcutsActive),
@@ -8205,7 +8307,7 @@ function WorkspaceApp({
     hasActiveWorktree: !worktreeLayoutHidden && Boolean(activeWorktree),
     canSplitActiveLeaf: !worktreeLayoutHidden && Boolean(activeWorktree) && state.layout.tabs.length > 0,
     hasRemoteConnection: Boolean(activeRemoteHost),
-  }), [activeRemoteHost, activeWorktree, activityMode, browserShortcutsActive, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length, visibleBrowserId, worktreeLayoutHidden]);
+  }), [activeRemoteHost, activeWorktree, activityMode, browserShortcutsActive, closeSupervisorView, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length, visibleBrowserId, worktreeLayoutHidden]);
   useShortcuts(shortcutHandlers, {
     overrides: shortcutOverrides,
     preset: shortcutPreset,
@@ -8768,6 +8870,7 @@ function WorkspaceApp({
   return (
     <div className="flex h-screen w-screen select-none overflow-hidden bg-background font-sans text-foreground">
       <Toaster />
+      <StopSupervisorDialog />
       {isNativeRuntime ? <BrowserAgentApprovalCard /> : null}
       {isNativeRuntime ? <VaultApprovalCard /> : null}
       <ShortcutHints
@@ -8846,6 +8949,9 @@ function WorkspaceApp({
           registeredWorkspaceId={registeredProjectId}
           trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
         />
+      ) : null}
+      {activityMode === "supervisor" && viewedSupervisorPane ? (
+        <SupervisorTerminalView backendSessionId={viewedSupervisorPane} onClose={() => setViewedSupervisorPane(null)} />
       ) : null}
       {isSidebarOpen && worktreeDrawerMode ? (
         <ActivitySidebar

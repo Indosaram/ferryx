@@ -3,6 +3,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalSto
 import type { TerminalActivity } from "../lib/activity";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
+import { hubOnlyResumeText } from "../lib/rolePanes";
 import { agentDisplayNameForType } from "../lib/agentTitle";
 import { Button } from "./ui/button";
 import { cn } from "../lib/cn";
@@ -105,6 +106,8 @@ function resolveAffordanceErrorDescription(affordance: ReturnType<typeof getAgen
       return "This session is already active in another pane.";
     case "missing_reference":
       return "Session reference unavailable.";
+    case "hub_only":
+      return hubOnlyResumeText();
     case "unsupported":
       return `${friendlyAgentName(affordance.agentType)} sessions cannot be reconnected.`;
     case "failed": {

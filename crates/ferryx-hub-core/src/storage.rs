@@ -57,8 +57,69 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
         .max_connections(2)
         .connect_with(options)
         .await?;
+    backup_before_pane_sessions(&pool, path).await?;
     migrate(&pool).await?;
     Ok(pool)
+}
+
+/// The first migration of the supervisor's pane sessions (plan todo 22).
+const PANE_SESSIONS_MIGRATION: i64 = 961;
+/// Suffix of the copy of a hub database taken before the pane-session migrations ran on it.
+pub const PANE_SESSIONS_BACKUP_SUFFIX: &str = ".before-pane-sessions";
+
+/// The copy [`connect`] takes of `db_path` before the pane-session migrations ran on it.
+pub fn pane_sessions_backup(db_path: &Path) -> std::path::PathBuf {
+    suffixed(db_path, PANE_SESSIONS_BACKUP_SUFFIX)
+}
+
+fn suffixed(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+/// Copies a database that ran migrations before but not yet the pane-session ones, before they
+/// run: the database exactly as the earlier build left it. A new database has nothing to keep.
+async fn backup_before_pane_sessions(pool: &SqlitePool, path: &Path) -> Result<()> {
+    let migrated: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !migrated {
+        return Ok(());
+    }
+    let upgraded: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)")
+            .bind(PANE_SESSIONS_MIGRATION)
+            .fetch_one(pool)
+            .await?;
+    if upgraded {
+        return Ok(());
+    }
+    backup_once(pool, &pane_sessions_backup(path)).await
+}
+
+/// Writes a copy of the database of `pool` to `target` unless one is there: a copy from an earlier
+/// start that stopped before it finished upgrading is older and kept. The copy is written under
+/// another name and renamed, so `target` is always a whole database.
+pub async fn backup_once(pool: &SqlitePool, target: &Path) -> Result<()> {
+    if tokio::fs::try_exists(target).await? {
+        return Ok(());
+    }
+    let partial = suffixed(target, ".partial");
+    // What a start cut off while copying left; never a finished copy.
+    match tokio::fs::remove_file(&partial).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    sqlx::query("VACUUM INTO ?")
+        .bind(partial.to_string_lossy().into_owned())
+        .execute(pool)
+        .await?;
+    tokio::fs::rename(&partial, target).await?;
+    Ok(())
 }
 
 /// Takes the exclusive `<db_path>.open-lock` that [`connect`] holds while it opens and

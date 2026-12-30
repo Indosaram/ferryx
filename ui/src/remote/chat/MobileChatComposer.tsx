@@ -30,6 +30,7 @@ import {
   useComposerStash,
   useQueuedEdit,
 } from "./composer/useComposerAssists";
+import { CHAT_COPY } from "./chatCopy";
 
 export type { ChatAttachment };
 export type {
@@ -84,7 +85,7 @@ export const MobileChatComposer = React.forwardRef<
   onClearDraft,
   isRunning = false,
   disabled = false,
-  placeholder = "Ask the agent…",
+  placeholder = CHAT_COPY.askAgent,
   className,
   keyboardOpen = false,
   composerCapabilities = null,
@@ -103,6 +104,7 @@ export const MobileChatComposer = React.forwardRef<
   onEditQueued,
   onRemoveQueued,
   onSendQueuedNow,
+  onRetryQueued,
   onInterruptQueued,
   onInterrupt,
   hostStt = null,
@@ -265,7 +267,7 @@ export const MobileChatComposer = React.forwardRef<
       if (mod && event.shiftKey && event.key === "Enter") {
         if (isImeConfirmingKey(event as never, Boolean(event.isComposing))) return false;
         event.preventDefault();
-        const oldest = queuedMessages.find((message) => message.phase === "queued") ?? queuedMessages[0];
+        const oldest = queuedMessages.find((message) => message.state === "queued") ?? queuedMessages[0];
         if (oldest && onSendQueuedNow) onSendQueuedNow(oldest.id);
         return true;
       }
@@ -440,6 +442,7 @@ export const MobileChatComposer = React.forwardRef<
         onEditQueued={onEditQueued}
         onRemoveQueued={onRemoveQueued}
         onSendQueuedNow={onSendQueuedNow}
+        onRetryQueued={onRetryQueued}
         onInterruptQueued={onInterruptQueued}
         stashMenuOpen={stashMenuOpen}
       />
@@ -451,7 +454,7 @@ export const MobileChatComposer = React.forwardRef<
           type="file"
           accept={attachAccept}
           multiple
-          aria-label={attachTitle ?? "Attach files"}
+          aria-label={attachTitle ?? CHAT_COPY.attachFiles}
           className="hidden"
           onChange={handleFileChange}
           data-testid={fileInputTestId}
@@ -545,8 +548,8 @@ export const MobileChatComposer = React.forwardRef<
                 <button
                   type="button"
                   data-testid={attachTestId}
-                  aria-label={attachTitle ?? "Attach file"}
-                  title={attachTitle ?? "Attach file"}
+                  aria-label={attachTitle ?? CHAT_COPY.attachFile}
+                  title={attachTitle ?? CHAT_COPY.attachFile}
                   aria-busy={attaching || undefined}
                   disabled={disabled || attaching || attachDisabled}
                   onClick={() => fileInputRef.current?.click()}

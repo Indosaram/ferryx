@@ -89,6 +89,7 @@ pub fn paired_resume_startup(startup: Option<&TerminalStartup>) -> machine_proto
         Some(TerminalStartup::AgentResume {
             agent_type,
             provider_session,
+            ..
         }) => {
             // The owning daemon resolves its provider store by ID and proves cwd there; never
             // send a desktop-side transcript path as authority for a remote file.
@@ -265,10 +266,24 @@ pub fn paired_remote_startup(
     startup: Option<&TerminalStartup>,
 ) -> Result<machine_protocol::Startup, IpcError> {
     match startup {
+        // A launch profile is this computer's alone; the machine protocol cannot carry it and a
+        // pane must never start on another computer without it.
+        Some(
+            TerminalStartup::AgentLaunch {
+                profile: Some(_), ..
+            }
+            | TerminalStartup::AgentResume {
+                profile: Some(_), ..
+            },
+        ) => Err(IpcError::new(
+            IpcErrorCode::Unsupported,
+            "a launch profile (agentLaunchProfileV1) cannot be used on another computer",
+        )),
         Some(TerminalStartup::AgentLaunch {
             command,
             args,
             account_id,
+            profile: None,
         }) => terminal_agent_launch_to_machine_startup(command, args, account_id.as_deref())
             .ok_or_else(ferryx_ssh::projects::unsupported),
         Some(TerminalStartup::SetupCommand { .. }) => Err(ferryx_ssh::projects::unsupported()),
@@ -2083,6 +2098,7 @@ mod tests {
                 "transcriptPath": "/desktop/session.jsonl"
             }))
             .unwrap(),
+            profile: None,
         };
         let machine_protocol::Startup::AgentResume {
             provider_session, ..
@@ -2103,6 +2119,26 @@ mod tests {
     }
 
     #[test]
+    fn paired_remote_startup_refuses_a_launch_profile() {
+        let refused = paired_remote_startup(Some(&TerminalStartup::AgentLaunch {
+            command: "claude".into(),
+            args: Vec::new(),
+            account_id: None,
+            profile: Some(ferryx_agent_control_proto::LaunchProfile {
+                role: ferryx_agent_control_proto::LaunchRole::Worker,
+                instructions_file: None,
+                mcp_servers: Vec::new(),
+                permission: None,
+                env: Default::default(),
+                hub_env: Default::default(),
+                vault: false,
+            }),
+        }))
+        .expect_err("another computer never starts a profiled pane");
+        assert_eq!(refused.code, IpcErrorCode::Unsupported);
+    }
+
+    #[test]
     fn paired_remote_startup_maps_confirmed_agent_launches_and_refuses_unmappable_ones() {
         use machine_protocol::Startup;
 
@@ -2117,6 +2153,7 @@ mod tests {
                 "acceptEdits".into(),
             ],
             account_id: None,
+            profile: None,
         }))
         .expect("claude launch maps");
         assert_eq!(
@@ -2140,6 +2177,7 @@ mod tests {
                 "on-request".into(),
             ],
             account_id: None,
+            profile: None,
         }))
         .expect("codex launch maps");
         assert_eq!(
@@ -2156,6 +2194,7 @@ mod tests {
             command: "mhc".into(),
             args: vec!["--thinking".into(), "medium".into()],
             account_id: None,
+            profile: None,
         }))
         .expect("mhc resolves to maho");
         assert_eq!(
@@ -2173,16 +2212,19 @@ mod tests {
                 command: "/opt/custom/claude".into(),
                 args: Vec::new(),
                 account_id: None,
+                profile: None,
             },
             TerminalStartup::AgentLaunch {
                 command: "claude".into(),
                 args: vec!["--append-system-prompt".into(), "custom".into()],
                 account_id: None,
+                profile: None,
             },
             TerminalStartup::AgentLaunch {
                 command: "claude".into(),
                 args: Vec::new(),
                 account_id: Some("acct-1".into()),
+                profile: None,
             },
             TerminalStartup::SetupCommand {
                 command: "npm install".into(),

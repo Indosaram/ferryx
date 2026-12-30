@@ -418,24 +418,26 @@ pub async fn supervisor_conversation(
 /// Capability a daemon advertises once it serves `DaemonRequest::SupervisorConverseV1`.
 pub const SUPERVISOR_CONVERSE_CAPABILITY: &str = "supervisorConverseV1";
 
-/// The supervisor conversation the app channel talks to for one request: the installed core.
+/// The supervisor conversation the app channel talks to for one request: the message route.
 pub fn app_conversation(
     state: &RemoteGatewayState,
     pool: &ferryx_hub::goals::SqlitePool,
     input: &ferryx_hub::supervisor::transcript::ConverseInput,
+    adapter: ferryx_hub::supervisor::ChannelProvider,
 ) -> Option<Arc<dyn ferryx_hub::supervisor::transcript::AppConversation>> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(engine) = super::supervisor_ext(state).test_engine.read().clone() {
         return Some(engine);
     }
     let _ = state;
-    ferryx_hub::supervisor::core_agent::installed()
+    ferryx_hub::supervisor::messages::installed()
         .filter(|_| admitted_is_hosted())
-        .map(|core| {
-            Arc::new(ferryx_hub::supervisor::transcript::CoreAppTurn {
-                core,
+        .map(|messages| {
+            Arc::new(ferryx_hub::supervisor::transcript::RouteAppTurn {
+                messages,
                 pool: pool.clone(),
                 input: input.clone(),
+                adapter,
             }) as Arc<dyn ferryx_hub::supervisor::transcript::AppConversation>
         })
 }
@@ -472,10 +474,10 @@ pub async fn supervisor_converse(
             "this installation has no single supervisor owner",
         ));
     };
-    let Some(engine) = app_conversation(state, &pool, &input) else {
+    let Some(engine) = app_conversation(state, &pool, &input, caller.adapter()) else {
         return Err(RequestFailure::new(
             "MHC_NOT_RUNNING",
-            "no supervisor core is running in this daemon; nothing was stored",
+            "no supervisor session is running in this daemon; nothing was stored",
         ));
     };
     let rules = rule_store(state);
@@ -513,6 +515,16 @@ pub async fn supervisor_converse(
         learning: Some(&learning),
     };
     transcript::converse(&ctx, &input).await
+}
+
+/// The daemon's handover gate closed (`true`) or reopened (`false`): every app or phone request
+/// waiting for the supervisor's reply answers `SUPERVISOR_REPLY_HANDED_OVER` while it is closed,
+/// so it never holds the commit's drain; its turn goes on and the same request id collects the
+/// reply ([`ferryx_hub::supervisor::transcript::Flights::release_for_handover`]).
+pub fn release_reply_waits(state: &RemoteGatewayState, released: bool) {
+    super::supervisor_ext(state)
+        .flights
+        .release_for_handover(released);
 }
 
 /// One page of the app transcript after `cursor` (a message id; 0 starts from the beginning).

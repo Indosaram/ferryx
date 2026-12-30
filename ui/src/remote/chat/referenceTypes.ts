@@ -449,7 +449,8 @@ export interface ReferencePrompt {
   readonly steps?: readonly ReferencePromptStep[];
   /** The last-resort card for a blocked pane no reader knows. */
   readonly fallback?: boolean | null;
-  readonly answerStatus?: "outcomeUnknown";
+  /** `terminalOnly`: a dialog no reader knows, answered only in the terminal (prompts_core.rs). */
+  readonly answerStatus?: "outcomeUnknown" | "terminalOnly";
 }
 
 /** The user's answer: exactly one of the three shapes. */

@@ -115,6 +115,17 @@ function workspaceState(): WorkspaceState {
 }
 
 describe("sessionPersistence v3 serialization and migration", () => {
+  it("drops a saved pane of the supervisor's hub, and only its tab, without closing anything", () => {
+    const saved = serializeWorkspaceState("default", "/workspace/main", workspaceState());
+    // Builds that adopted the hub's panes saved their role; a role this build does not know counts too.
+    Object.assign(saved.workspaces.default.terminalSessions["sess-2"], { rolePane: { role: "webhook", name: "deploy" } });
+    Object.assign(saved.workspaces.default.terminalSessions["sess-3"], { rolePane: { role: "worker" } });
+    const restored = deserializeWorkspaceState("default", saved, ["backend-1", "backend-2", "backend-3"]);
+    expect(Object.keys(restored?.sessions ?? {})).toEqual(["sess-1"]);
+    expect(restored?.layout.tabs.map((tab) => tab.id)).toEqual(["tab-1"]);
+    expect(Object.values(restored?.layout.layoutsByTabId["tab-1"]?.sessionIdsByLeafId ?? {})).toEqual(["sess-1"]);
+  });
+
   it("round trips a remote desktop tab without inventing a terminal session", () => {
     const state = workspaceState();
     state.layout = layoutReducer(state.layout, {

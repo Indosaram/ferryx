@@ -146,12 +146,16 @@ pub fn unix_ms() -> i64 {
         })
 }
 
-/// This computer's sessions in the fleet shape (`GET /api/v1/fleet/sessions`).
-///
-/// This computer only, mapped exactly as the hub's `fleet::merge_sessions` maps one machine of
-/// many. A failed local list is a stale, empty machine rather than an error. Readers of the
-/// whole fleet use [`panel_autonomy::fleet_sessions`], which adds the paired hosts.
-pub async fn local_fleet_sessions(
+pub(super) fn shown_to_people_in(state: &RemoteGatewayState, session_id: &str) -> bool {
+    state
+        .machine_services
+        .as_ref()
+        .is_none_or(|services| services.sessions.shown_to_people(session_id))
+}
+
+/// Every session on this computer in the fleet shape, including hidden supervisor/worker panes.
+/// For internal hub supervision only; person-facing surfaces use [`local_fleet_sessions`].
+pub(super) async fn local_fleet_sessions_all(
     state: &Arc<RemoteGatewayState>,
 ) -> Vec<ferryx_hub::supervisor::panel_contract::FleetSession> {
     let host_id = crate::remote::reference_chat::files::reference_host_id();
@@ -180,8 +184,28 @@ pub async fn local_fleet_sessions(
     ferryx_hub::fleet::merge_sessions(&labels, &[entry], unix_ms())
 }
 
-/// One local session in the fleet shape, read now, with its pending prompt and last assistant
-/// line. Only owner-scoped event frames carry it.
+/// This computer's person-visible sessions in the fleet shape (`GET /api/v1/fleet/sessions`).
+///
+/// Leaves out the supervisor's own panes and every pane it started (`shown_to_people`).
+/// Readers of the whole fleet use [`panel_autonomy::fleet_sessions`], which adds the paired hosts.
+pub async fn local_fleet_sessions(
+    state: &Arc<RemoteGatewayState>,
+) -> Vec<ferryx_hub::supervisor::panel_contract::FleetSession> {
+    let mut sessions = local_fleet_sessions_all(state).await;
+    sessions.retain(|session| shown_to_people_in(state, session.session_ref.backend_session_id()));
+    sessions
+}
+
+/// One local session in the fleet shape, including hidden panes, for internal hub supervision.
+pub(super) async fn local_fleet_session_all(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+) -> Option<ferryx_hub::supervisor::panel_contract::FleetSession> {
+    local_fleet_session_over_all(state, session_id, &panel_autonomy::panel_sources()).await
+}
+
+/// One person-visible local session in the fleet shape, read now, with its pending prompt and
+/// last assistant line. Only owner-scoped event frames carry it.
 pub async fn local_fleet_session(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
@@ -190,8 +214,19 @@ pub async fn local_fleet_session(
 }
 
 /// [`local_fleet_session`] with its attention overlaid from `sources` (handling entries and
-/// pending decisions), the same rule the panel snapshot applies.
+/// pending decisions), the same rule the panel snapshot applies. Returns `None` for hidden panes.
 pub async fn local_fleet_session_over(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    sources: &ferryx_hub::fleet::PanelSources,
+) -> Option<ferryx_hub::supervisor::panel_contract::FleetSession> {
+    if !shown_to_people_in(state, session_id) {
+        return None;
+    }
+    local_fleet_session_over_all(state, session_id, sources).await
+}
+
+async fn local_fleet_session_over_all(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
     sources: &ferryx_hub::fleet::PanelSources,
@@ -448,6 +483,20 @@ pub async fn supervisor_panel(
         unix_ms() - PANEL_LOG_WINDOW_MS,
     )
     .await;
+    // Hidden supervisor/worker/job panes never appear in the panel's Inbox or handling lists.
+    let visible_ref = |session_ref: &ferryx_hub::supervisor::panel_contract::SessionRef| {
+        !panel_autonomy::is_local_host(session_ref.host_id())
+            || shown_to_people_in(state, session_ref.backend_session_id())
+    };
+    snapshot
+        .decisions
+        .retain(|decision| visible_ref(&decision.session_ref));
+    snapshot
+        .handling
+        .retain(|entry| entry.session_ref.as_ref().is_none_or(&visible_ref));
+    snapshot
+        .log
+        .retain(|entry| entry.session_ref.as_ref().is_none_or(&visible_ref));
     snapshot.unsupervised_hosts = unsupervised_hosts(state).await;
     let panel = with_pr_lane(snapshot, supervisor_prs().as_ref());
     admitted_is_hosted();

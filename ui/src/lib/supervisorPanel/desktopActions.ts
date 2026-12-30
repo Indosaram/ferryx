@@ -14,7 +14,13 @@ import {
 import { setSupervisorLanePaused } from "../supervisor";
 import { supervisorErrorMessage } from "../ipcErrors";
 import { extractIpcErrorMessage } from "../sshHosts";
-import { parseConverseReply, STALE_DECISION_MESSAGE, type PanelActionResult, type PanelActions } from "./actions";
+import {
+  parseConverseReply,
+  STALE_DECISION_MESSAGE,
+  type PanelActionResult,
+  type PanelActions,
+  type PanelDecisionTarget,
+} from "./actions";
 import { HAND_OFF_AGENT } from "./prLane";
 /** Tauri rejects an unregistered command with a string naming it. */
 function missingCommand(error: unknown): string | null {
@@ -64,25 +70,30 @@ export function desktopPanelActions(input: {
     if (result.ok || result.stale) onChanged();
     return result;
   };
+  const sendAnswer = async (
+    decision: PanelDecisionTarget,
+    answer: { optionIndex: number } | { customText: string },
+  ): Promise<PanelActionResult> => {
+    // Answering names the screen the owner saw; without a revision there is nothing to guard.
+    if (!decision.screenRevision) {
+      return { ok: false, stale: true, message: STALE_DECISION_MESSAGE };
+    }
+    const { screenRevision } = decision;
+    return changed(
+      await run(
+        () =>
+          supervisorAnswer(
+            { sessionRef: decision.sessionRef, promptId: decision.promptId, screenRevision, ...answer },
+            supervisorId,
+          ),
+        "That answer didn't go through.",
+      ),
+    );
+  };
   return {
     openSession,
-    answer: async (decision, optionIndex) => {
-      // Answering names the screen the owner saw; without a revision there is nothing to guard.
-      if (!decision.screenRevision) {
-        return { ok: false, stale: true, message: STALE_DECISION_MESSAGE };
-      }
-      const { screenRevision } = decision;
-      return changed(
-        await run(
-          () =>
-            supervisorAnswer(
-              { sessionRef: decision.sessionRef, promptId: decision.promptId, screenRevision, optionIndex },
-              supervisorId,
-            ),
-          "That answer didn't go through.",
-        ),
-      );
-    },
+    answer: (decision, optionIndex) => sendAnswer(decision, { optionIndex }),
+    reply: (decision, customText) => sendAnswer(decision, { customText }),
     setPaused: async (paused) =>
       changed(await run(() => setSupervisorPanelPaused(paused, supervisorId), "Couldn't change the pause.")),
     setLanePaused: async (laneKey, paused) =>
@@ -90,7 +101,16 @@ export function desktopPanelActions(input: {
     converse: async (text, mentions) =>
       changed(
         await run(
-          () => converseSupervisor({ text, mentions: [...mentions], requestId: globalThis.crypto.randomUUID() }, supervisorId),
+          () =>
+            converseSupervisor({ text, mentions: [...mentions], requestId: globalThis.crypto.randomUUID() }, supervisorId).catch(
+              (error: unknown) => {
+                // The holder kept the message and its turn goes on; only the reply waits across a
+                // daemon update ran out. It is sent, and the reply comes with the transcript: a
+                // failure would invite a resend under a new request id, a second turn.
+                if (isStructuredIpcError(error) && error.code === "SUPERVISOR_REPLY_HANDED_OVER") return null;
+                throw error;
+              },
+            ),
           "The supervisor didn't get that.",
         ),
       ),

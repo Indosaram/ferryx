@@ -289,10 +289,51 @@ pub enum AttachmentMediaType {
     Jpeg,
     #[serde(rename = "image/webp")]
     Webp,
+    #[serde(rename = "image/gif")]
+    Gif,
+    /// A phone photo. Agents cannot read it; a holder that can converts it to PNG.
+    #[serde(rename = "image/heic")]
+    Heic,
+    #[serde(rename = "image/heif")]
+    Heif,
+    #[serde(rename = "image/avif")]
+    Avif,
+    #[serde(rename = "image/tiff")]
+    Tiff,
+    #[serde(rename = "image/bmp")]
+    Bmp,
     #[serde(rename = "text/plain")]
     Text,
     #[serde(rename = "application/pdf")]
     Pdf,
+}
+
+impl AttachmentMediaType {
+    /// Whether a coding agent reads a file of this type as it is: the image types the model
+    /// APIs take (PNG, JPEG, GIF, WebP), text and PDF. The other images must be converted first.
+    pub fn agent_reads(self) -> bool {
+        !matches!(
+            self,
+            Self::Heic | Self::Heif | Self::Avif | Self::Tiff | Self::Bmp
+        )
+    }
+
+    /// The type's short name, for a refusal a person reads (`HEIC`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WebP",
+            Self::Gif => "GIF",
+            Self::Heic => "HEIC",
+            Self::Heif => "HEIF",
+            Self::Avif => "AVIF",
+            Self::Tiff => "TIFF",
+            Self::Bmp => "BMP",
+            Self::Text => "text",
+            Self::Pdf => "PDF",
+        }
+    }
 }
 
 /// Host-private opaque receipt; intentionally contains no filesystem path.
@@ -336,6 +377,17 @@ pub struct DeliveryReceipt {
     pub request_id: String,
     pub target: TargetRef,
     pub stage: DeliveryStage,
+}
+
+/// Refuses an agent's answer to the prompt of the pane it runs in: a question or an approval is
+/// asked of someone else. `own_session` is the caller's `FERRYX_SESSION_ID`.
+pub fn refuse_own_prompt(target: &str, own_session: Option<&str>) -> Result<(), String> {
+    match own_session.filter(|own| !own.is_empty()) {
+        Some(own) if target == own => {
+            Err("a pane cannot answer its own prompt; ask the person".to_string())
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

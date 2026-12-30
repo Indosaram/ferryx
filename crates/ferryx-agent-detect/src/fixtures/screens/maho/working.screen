@@ -1,0 +1,24 @@
+ (none)
+ </ferryx-hub-context key="7cd09e805f5a41ba9eff2f2cd8ba467c">
+
+ [Owner local time: Wednesday 2026-12-30 03:31 KST (Asia/Seoul). Resolve today, tomorrow and other relative dates
+ against this.]
+ Run the shell command setsid sleep 391; echo SLEPT, then answer NEVER.
+
+
+
+ ╶─ ✓ Running setsid sleep 391 in background · eval js done · 1 call · 2.47 calls/s · <1s
+
+   $ setsid sleep 391; echo SLEPT
+   ✓ <1s
+   Command running in background with ID: bash_1
+
+
+ Tip: Rotate through favorite models with ctrl+p; go backward with shift+ctrl+p.
+ ↳ Want the full story on any tip? Ask about it — the give-me-tips skill has the tour.
+
+── ⠇ Working (5s • Esc to interrupt) ───────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+~/…/role-panes/owner                                      ctx 12% 30K/250K   cache 99%   claude-opus-4-6-thinking medium
+🌟 Maho Code                                                                         mem ferryx-supervisor just now (+1)

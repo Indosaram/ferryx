@@ -29,7 +29,8 @@ export interface DecisionCardProps extends TouchProps {
   command: string | null;
   options: string[];
   /** A card is only rendered with a recommendation (index into `options`) and its reason. */
-  recommendation: { index: number; reason: string } | null;
+  /** `index` is `null` when the card recommends no option: Enter then answers nothing. */
+  recommendation: { index: number | null; reason: string } | null;
   onAnswer: (optionIndex: number) => void;
   onOpenTerminal: () => void;
   /** An answer is in flight: every option is disabled. */

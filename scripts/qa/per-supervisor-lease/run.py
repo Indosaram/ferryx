@@ -38,6 +38,10 @@ WORK = "work"
 SYNC = 90
 # A file that is gone counts as deleted from the second look on.
 GONE = 240
+# The supervisor's pane session an owner's app messages go to.
+PANE_SESSION = "default"
+# Bound on one message of the fake harness, from sending it to its settled state.
+TURN = 150
 SLACK = {"a": ("xapp-psl-home", "xoxb-psl-home"), "b": ("xapp-psl-work", "xoxb-psl-work"), "s": ("xapp-psl-side", "xoxb-psl-side")}
 SIDE = "side"
 TELEGRAM = "7000000001:AAHpsl-qa-made-up-token-0000000000"
@@ -753,14 +757,15 @@ def steps(rig):
         program = {"id": "psl-fake", "name": "PSL fake", "kind": "claude_code", "command": b.host.python, "args": [b.host.beside("fake_harness.py"), b.dir + "/" + log], "defaultModel": "claude-opus-5-5", "enabled": True}
         made = b.ask({"type": "supervisorChatV1", "supervisorId": WORK, "op": {"op": "upsertHarness", "input": program}})
         need(made.get("type") != "error", "the harness was refused: %s" % json.dumps(made)[:600])
-        thread = found(forwarded(a, WORK, {"op": "createThread", "input": {"title": "PSL images", "harnessId": "psl-fake"}}), "threadId")
-        need(thread, "no thread was made")
+        on_b = lambda op: forwarded(a, WORK, op, TURN)
+        chose = on_b({"op": "supervisorChoose", "session": PANE_SESSION, "agent": "psl-fake"})
+        need(found(chose, "code") is None, "the session did not take the agent: %s" % json.dumps(chose)[:600])
         rig.measured("image", "%d bytes, sha256 %s" % (len(image), digest))
         turns = lambda: [json.loads(line) for line in (b.read(log) or "").splitlines()]
 
         def send(prompt, request_id, into):
             try:
-                into["answer"] = forwarded(a, WORK, {"op": "sendTurn", "threadId": thread, "input": {"prompt": prompt, "requestId": request_id, "harnessId": "psl-fake", "recallMemories": False, "attachments": attachments}}, 150)
+                into["answer"] = pane_say(rig, on_b, request_id, prompt, attachments)
             except (Failed, NotRun) as error:
                 into["answer"] = {"error": str(error)}
 
@@ -769,7 +774,7 @@ def steps(rig):
         rig.measured("the answered turn", json.dumps(plain["answer"])[:900])
         seen = turns()
         need(seen and [(one["size"], one["sha256"]) for one in seen[0]["images"]] == [(len(image), digest)], "b got %s; the turn says %s" % (seen, json.dumps(plain["answer"])[:600]))
-        need("PSLREPLY " + digest in json.dumps(plain["answer"]) + json.dumps(forwarded(a, WORK, {"op": "threadDetail", "threadId": thread})), "the reply did not come back to a")
+        need("PSLREPLY " + digest in json.dumps(plain["answer"]), "the reply did not come back to a")
 
         held = {}
         turn = threading.Thread(target=send, args=("PSLWORK PSLHOLD never answer", "psl-image-2", held))
@@ -777,19 +782,18 @@ def steps(rig):
         try:
             running = rig.until("the second reply runs on b", lambda: turns()[1:], 90)[0][0]
             need(running["images"] and running["images"][0]["sha256"] == digest, "the second image is another: %s" % running)
-            stopped = forwarded(a, WORK, {"op": "cancelTurn", "threadId": thread, "requestId": "psl-image-2"})
+            stopped = pane_request(on_b, "stop", "psl-image-2-stop", {})
             rig.measured("Stop is answered", json.dumps(stopped)[:400])
-            need(found(stopped, "cancelled") is True, "Stop did not take: %s" % json.dumps(stopped)[:600])
+            need(found(stopped, "requestId") == "psl-image-2", "Stop did not take: %s" % json.dumps(stopped)[:600])
             rig.until("the program of the reply ended on b", lambda: not b("runs", pid=running["pid"])["runs"], 30)
         finally:
             turn.join()
         rig.measured("the stopped turn", json.dumps(held["answer"])[:600])
-        detail = json.dumps(forwarded(a, WORK, {"op": "threadDetail", "threadId": thread}))
-        need("Stopped before it finished." in detail, "the thread does not say that it was stopped: %s" % detail[-900:])
+        need(found(held["answer"], "state") == "cancelled", "the message does not say that it was stopped: %s" % json.dumps(held["answer"])[:900])
         need(not b("glob", pattern="tmp/ferryx-turn-images-*")["paths"], "the images of the turns are left on b")
         later = {}
         send("PSLWORK once more", "psl-image-3", later)
-        need("PSLREPLY " + digest in json.dumps(later["answer"]) + json.dumps(forwarded(a, WORK, {"op": "threadDetail", "threadId": thread})) and len(turns()) == 3, "no reply after a Stop: %s" % json.dumps(later["answer"])[:600])
+        need("PSLREPLY " + digest in json.dumps(later["answer"]) and len(turns()) == 3, "no reply after a Stop: %s" % json.dumps(later["answer"])[:600])
 
     @step("takeover-killed", "c is killed while it takes `default` over, and still ends with all of it", ["sync-ready"])
     def _(rig):
@@ -920,17 +924,48 @@ def settle(rig, name, topic, texts, machines):
     need(not any(counted.values()), "%s: conflicts are still reported: %s" % (name, counted))
 
 
+def pane_request(ask, kind, request_id, params):
+    """One pane chat request to the default session through `ask` (an op to its answer); the data of
+    its answer, or Failed."""
+    answer = ask({"op": "supervisorPane", "session": PANE_SESSION, "request": {"kind": kind, "requestId": request_id, "params": params}})
+    need(answer.get("type") != "error", "%s was refused: %s" % (kind, json.dumps(answer)[:600]))
+    need(found(answer, "status") == 200 and found(answer, "ok") is True, "%s failed: %s" % (kind, json.dumps(answer)[:600]))
+    return found(answer, "data")
+
+
+def pane_say(rig, ask, request_id, text, attachments=(), timeout=TURN):
+    """Sends `text` with `attachments` to the default pane session through `ask` and returns the
+    message once it settled: the files are staged first and named in the text, as the app sends
+    them."""
+    mentions = ""
+    for attachment in attachments:
+        data = base64.b64decode(attachment["data"])
+        staged = pane_request(ask, "fileStage", request_id + "-" + attachment["name"], {"name": attachment["name"], "mediaType": attachment["mime"], "sizeBytes": len(data), "contentBase64": attachment["data"]})
+        mention = found(staged, "mentionText")
+        need(mention, "the file was not staged: %s" % json.dumps(staged)[:600])
+        mentions += mention
+    pane_request(ask, "submit", request_id, {"text": mentions + text})
+    final = ("finished", "failed", "uncertain", "cancelled")
+
+    def settled():
+        listed = ask({"op": "supervisorMessages", "session": PANE_SESSION})
+        return next((one for one in found(listed, "messages") or [] if one.get("requestId") == request_id and one.get("state") in final), None)
+
+    return rig.until("message %s settled" % request_id, settled, timeout)[0]
+
+
 def web_chat(rig, machine, bot):
-    """One answered chat of `bot` on its holder, for the browser to keep open."""
+    """One answered message of `bot`'s default pane session on its holder, for the browser to keep
+    open."""
     ask = lambda op: machine.ask({"type": "supervisorChatV1", "supervisorId": bot, "op": op})
     program = {"id": "psl-web", "name": "PSL web", "kind": "claude_code", "command": machine.host.python, "args": [machine.host.beside("fake_harness.py"), machine.dir + "/home/web-turns.jsonl"], "defaultModel": "claude-opus-5-5", "enabled": True}
     made = ask({"op": "upsertHarness", "input": program})
     need(made.get("type") != "error", "the harness was refused: %s" % json.dumps(made)[:600])
-    thread = found(ask({"op": "createThread", "input": {"title": "PSL web chat", "harnessId": "psl-web"}}), "threadId")
-    need(thread, "no thread was made")
-    answer = json.dumps(ask({"op": "sendTurn", "threadId": thread, "input": {"prompt": "say something", "requestId": "psl-web-1", "harnessId": "psl-web", "recallMemories": False}}))
+    chose = ask({"op": "supervisorChoose", "session": PANE_SESSION, "agent": "psl-web"})
+    need(found(chose, "code") is None, "the session did not take the agent: %s" % json.dumps(chose)[:600])
+    answer = json.dumps(pane_say(rig, ask, "psl-web-1", "say something"))
     need("PSLREPLY" in answer, "the chat was not answered: %s" % answer[:600])
-    chat = {"thread": thread, "says": "PSLREPLY", "opened": rig.relay_host.root + "/chat-opened", "back": rig.relay_host.root + "/first-back"}
+    chat = {"thread": PANE_SESSION, "says": "PSLREPLY", "opened": rig.relay_host.root + "/chat-opened", "back": rig.relay_host.root + "/first-back"}
     rig.relay_host("exec", argv=["rm", "-f", chat["opened"], chat["back"]], timeout=20)
     return chat
 

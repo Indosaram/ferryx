@@ -38,6 +38,8 @@ export interface PendingPrompt {
   command: string | null;
   options: string[];
   screenRevision: string | null;
+  /** The option a typed answer goes to, when the prompt takes one. */
+  customOptionIndex?: number;
   origin?: PromptOrigin;
   replaceKey?: string;
   blocking?: boolean;
@@ -154,8 +156,11 @@ export interface ActionEntry {
 export interface Escalation {
   sessionRef: SessionRef;
   prompt: PendingPrompt;
-  /** Mandatory: index into `prompt.options`. */
-  recommendedIndex: number;
+  /**
+   * Index into `prompt.options`; absent when the supervisor recommends none (a spend offer with
+   * no option that declines it). Then nothing answers it in one tap.
+   */
+  recommendedIndex?: number;
   reason: string;
   createdAtMs: number;
 }

@@ -28,6 +28,7 @@ local-split-qa = [
 ]
 
 [dependencies]
+ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
 # Same versions and features src-tauri already resolves.
 ferryx-agent-detect = { path = "../ferryx-agent-detect" }
 ferryx-core = { path = "../ferryx-core" }

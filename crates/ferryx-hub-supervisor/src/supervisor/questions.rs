@@ -2074,3 +2074,42 @@ fn pick_option<'a>(
     }
     typo_option(options, answer).map(|option| (option, true))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options() -> Vec<QuestionOption> {
+        ["spend $5 on the larger model", "use the free one"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| QuestionOption {
+                id: format!("o{index}"),
+                name: name.to_owned(),
+                path: None,
+            })
+            .collect()
+    }
+
+    /// A card without a recommendation: a bare "yes" picks nothing, while the owner's own
+    /// number or option name still does.
+    #[test]
+    fn a_confirmation_picks_nothing_on_a_card_without_a_recommendation() {
+        let options = options();
+        for answer in ["yes", "ok", "네"] {
+            assert!(pick_option(&options, None, answer).is_none(), "{answer}");
+        }
+        assert_eq!(
+            pick_option(&options, Some(2), "yes").map(|(option, _)| option.id.as_str()),
+            Some("o1")
+        );
+        assert_eq!(
+            pick_option(&options, None, "1").map(|(option, _)| option.id.as_str()),
+            Some("o0")
+        );
+        assert_eq!(
+            pick_option(&options, None, "use the free one").map(|(option, _)| option.id.as_str()),
+            Some("o1")
+        );
+    }
+}

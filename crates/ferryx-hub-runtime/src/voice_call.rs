@@ -681,25 +681,6 @@ pub async fn voice_live_set_settings(
 
 struct DesktopDaemonToolExecutor<L: ferryx_daemon_client::daemon::client::DaemonLifecycle> {
     daemon_client: Option<std::sync::Arc<ferryx_daemon_client::daemon::client::DaemonClient<L>>>,
-    thread_id: tokio::sync::Mutex<Option<String>>,
-}
-
-async fn daemon_supervisor_chat<L: ferryx_daemon_client::daemon::client::DaemonLifecycle>(
-    client: &ferryx_daemon_client::daemon::client::DaemonClient<L>,
-    op: ferryx_hub::supervisor_chat::ops::ChatOp,
-) -> Result<serde_json::Value, String> {
-    let response = client
-        .send_request(crate::daemon::protocol::DaemonRequest::SupervisorChatV1 {
-            op,
-            supervisor_id: None,
-        })
-        .await
-        .map_err(|err| err.message)?;
-    match response {
-        crate::daemon::protocol::DaemonResponse::SupervisorChatOk { value } => Ok(value),
-        crate::daemon::protocol::DaemonResponse::Error { message, .. } => Err(message),
-        _ => Err("Unexpected daemon supervisor chat response".to_owned()),
-    }
 }
 
 async fn daemon_load_pending_decisions<L: ferryx_daemon_client::daemon::client::DaemonLifecycle>(
@@ -724,71 +705,23 @@ async fn daemon_load_pending_decisions<L: ferryx_daemon_client::daemon::client::
     ))
 }
 
-async fn daemon_resolve_thread_and_history<
-    L: ferryx_daemon_client::daemon::client::DaemonLifecycle,
->(
+/// The conversation a live voice session continues: the newest app transcript messages.
+async fn daemon_voice_history<L: ferryx_daemon_client::daemon::client::DaemonLifecycle>(
     client: &ferryx_daemon_client::daemon::client::DaemonClient<L>,
-    requested_thread_id: Option<&str>,
-    requested_title: Option<&str>,
-) -> (
-    Option<String>,
-    Vec<ferryx_hub::live_voice::LiveVoiceHistoryItem>,
-) {
-    let mut thread_id = requested_thread_id
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned);
-
-    if thread_id.is_none() {
-        let list_op = ferryx_hub::supervisor_chat::ops::ChatOp::ListThreads {
-            query: ferryx_hub::supervisor_chat::ThreadListQuery {
-                top_level_only: true,
-                limit: Some(50),
-                ..Default::default()
-            },
-        };
-        if let Ok(list_val) = daemon_supervisor_chat(client, list_op).await {
-            thread_id = crate::remote::live_voice_api::find_matching_voice_thread_id(
-                &list_val,
-                requested_title,
-            );
+) -> Vec<ferryx_hub::live_voice::LiveVoiceHistoryItem> {
+    let request = crate::daemon::protocol::DaemonRequest::SupervisorReadV1 {
+        request: crate::daemon::protocol::SupervisorReadAction::Transcript { cursor: Some(-1) },
+        supervisor_id: None,
+    };
+    match client.send_request(request).await {
+        Ok(crate::daemon::protocol::DaemonResponse::SupervisorReadV1Ok { value }) => {
+            crate::remote::live_voice_api::history_from_transcript(&value)
         }
-        if thread_id.is_none() {
-            let desired_title = requested_title
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .unwrap_or("Live Voice")
-                .to_owned();
-            let create_op = ferryx_hub::supervisor_chat::ops::ChatOp::CreateThread {
-                input: ferryx_hub::supervisor_chat::CreateThreadInput {
-                    title: Some(desired_title),
-                    ..Default::default()
-                },
-            };
-            if let Ok(created) = daemon_supervisor_chat(client, create_op).await {
-                thread_id = created
-                    .get("threadId")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
-            }
+        other => {
+            tracing::warn!(?other, "live voice starts without the earlier conversation");
+            Vec::new()
         }
     }
-
-    let history = if let Some(tid) = thread_id.as_deref() {
-        let detail_op = ferryx_hub::supervisor_chat::ops::ChatOp::ThreadDetail {
-            thread_id: tid.to_owned(),
-        };
-        match daemon_supervisor_chat(client, detail_op).await {
-            Ok(detail) => {
-                crate::remote::live_voice_api::extract_history_from_thread_detail(&detail)
-            }
-            Err(_) => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-
-    (thread_id, history)
 }
 
 #[async_trait::async_trait]
@@ -799,44 +732,17 @@ impl<L: ferryx_daemon_client::daemon::client::DaemonLifecycle + 'static>
         let Some(client) = &self.daemon_client else {
             return Err("Daemon client is unavailable in this process.".to_owned());
         };
-        let mut tid_guard = self.thread_id.lock().await;
-        if tid_guard.is_none() {
-            let (resolved_tid, _) = daemon_resolve_thread_and_history(client, None, None).await;
-            *tid_guard = resolved_tid;
-        }
-        let thread_id = tid_guard.clone().ok_or_else(|| {
-            "Supervisor chat thread is unavailable; start the supervisor hub first.".to_owned()
-        })?;
-        drop(tid_guard);
-
-        let prompt = if mentions.is_empty() {
-            text
-        } else {
-            let prefix = mentions
-                .iter()
-                .map(|m| {
-                    let trimmed = m.trim();
-                    if trimmed.starts_with('@') {
-                        trimmed.to_owned()
-                    } else {
-                        format!("@{trimmed}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("{prefix} {text}")
-        };
-
-        let op = ferryx_hub::supervisor_chat::ops::ChatOp::SendTurn {
-            thread_id,
-            input: ferryx_hub::supervisor_chat::SendTurnInput {
-                prompt,
-                request_id: Some(uuid::Uuid::new_v4().to_string()),
-                ..Default::default()
-            },
-        };
-        let value = daemon_supervisor_chat(client, op).await?;
-        crate::remote::live_voice_api::extract_supervisor_turn_reply(&value)
+        let value = crate::ipc_supervisor::supervisor_converse(
+            client,
+            crate::remote::live_voice_api::spoken_prompt(text, &mentions),
+            Vec::new(),
+            crate::remote::live_voice_api::spoken_request_id(),
+            None,
+            None,
+        )
+        .await
+        .map_err(|error| error.message)?;
+        crate::remote::live_voice_api::extract_spoken_reply(&value)
     }
 
     async fn list_pending_decisions(
@@ -991,16 +897,9 @@ pub async fn start_desktop_live_voice_session<
     let resolved = ferryx_hub::live_voice::resolve_session(&request)
         .map_err(|error| refusal(error.code(), error.message()))?;
 
-    let (thread_id, history) = match &daemon_client {
-        Some(client) => {
-            daemon_resolve_thread_and_history(
-                client,
-                request.thread_id.as_deref(),
-                request.thread_title.as_deref(),
-            )
-            .await
-        }
-        None => (request.thread_id.clone(), Vec::new()),
+    let history = match &daemon_client {
+        Some(client) => daemon_voice_history(client).await,
+        None => Vec::new(),
     };
 
     let pending_decisions = if request.include_pending_decisions {
@@ -1034,7 +933,7 @@ pub async fn start_desktop_live_voice_session<
             voice: resolved.voice,
             sample_rate_in_hz: ferryx_hub::live_voice::LIVE_VOICE_IN_SAMPLE_RATE_HZ,
             sample_rate_out_hz: ferryx_hub::live_voice::LIVE_VOICE_OUT_SAMPLE_RATE_HZ,
-            thread_id,
+            thread_id: None,
             pending_decision_count,
             sdp_answer: Some(sdp_answer),
             ws_url: None,
@@ -1073,10 +972,7 @@ pub async fn start_desktop_live_voice_session<
     };
 
     let executor: std::sync::Arc<dyn ferryx_hub::live_voice::session::LiveVoiceToolExecutor> =
-        std::sync::Arc::new(DesktopDaemonToolExecutor {
-            daemon_client,
-            thread_id: tokio::sync::Mutex::new(thread_id.clone()),
-        });
+        std::sync::Arc::new(DesktopDaemonToolExecutor { daemon_client });
 
     let pending_config = std::sync::Arc::new(std::sync::Mutex::new(Some(session_config)));
     let (accepted_tx, mut accepted_rx) = tokio::sync::watch::channel(false);
@@ -1162,7 +1058,7 @@ pub async fn start_desktop_live_voice_session<
         voice: resolved.voice,
         sample_rate_in_hz: ferryx_hub::live_voice::LIVE_VOICE_IN_SAMPLE_RATE_HZ,
         sample_rate_out_hz: ferryx_hub::live_voice::LIVE_VOICE_OUT_SAMPLE_RATE_HZ,
-        thread_id,
+        thread_id: None,
         pending_decision_count,
         sdp_answer: None,
         ws_url: Some(ws_url),

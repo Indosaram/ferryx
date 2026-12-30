@@ -57,6 +57,36 @@ impl AppTurnGuard {
                 mentions: Vec::new(),
                 record: TurnRecord::default(),
                 origin: TurnOrigin::default(),
+                requester: None,
+            },
+        )
+    }
+
+    /// Registers one message of a pane session ([`crate::supervisor::pane_tools`]): its tools act
+    /// with the rights `requester` has at the time of each call, `reference` is the question
+    /// its surface saw it point at ([`crate::supervisor::message_answers::turn_reference`]) and
+    /// `binding_id` the messenger chat its goals report back to.
+    pub fn begin_requested(
+        turns: &Arc<TurnRegistry>,
+        channel: OwnerChannel,
+        request_id: &str,
+        text: &str,
+        requester: Requester,
+        reference: Option<Reference>,
+        binding_id: Option<String>,
+    ) -> Self {
+        Self::register(
+            turns,
+            AppTurn {
+                channel,
+                binding_id,
+                request_id: request_id.to_owned(),
+                text: text.to_owned(),
+                reference,
+                mentions: Vec::new(),
+                record: TurnRecord::default(),
+                origin: TurnOrigin::default(),
+                requester: Some(requester),
             },
         )
     }
@@ -90,6 +120,7 @@ impl AppTurnGuard {
                 mentions,
                 record: TurnRecord::default(),
                 origin: TurnOrigin::default(),
+                requester: None,
             },
         )
     }
@@ -140,6 +171,7 @@ impl AppTurnGuard {
                 mentions: Vec::new(),
                 record: TurnRecord::default(),
                 origin,
+                requester: None,
             },
         )
     }

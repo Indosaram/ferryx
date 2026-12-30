@@ -23,20 +23,26 @@
 //!   then fails, the batch's text goes to its session through the report gate as received
 //!   ([`report_unhandled`]), so an owner-urgent event is never lost to an engine fault.
 //!
+//! - With the supervisor's message route installed, a batch goes to the pane session as an
+//!   internal message whose answer is reported the same way (`messages::Reply::Report`): the
+//!   reply through [`report`], a turn that does not finish through [`report_unhandled`], in the
+//!   transaction that stores the turn's result, so a restart neither loses nor repeats it.
+//!
 //! Nothing here depends on `hub-slack`.
 pub use super::lane_origin::{is_cron_lane, CRON_SOURCE_PREFIX, SYSTEM_CHANNEL};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use super::admission::{self, AdmissionError, SubmitOutcome, SubmitWork};
-use super::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
+use super::app_work::{AppWorkTools, OwnerChannel};
 use super::{ChannelProvider, SupervisorRuntime};
-use crate::chat::owner_turn::Conversation;
 use crate::chat::session::SessionKey;
 use crate::report_gate::{self, Decision, Report, Salience};
+use crate::storage::WriteTx;
+use crate::supervisor::messages::Messages;
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::session_tools::SessionTools;
 use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
@@ -210,142 +216,128 @@ pub fn comparable_path(path: &str) -> String {
     }
 }
 
-/// The engine's lane-event dispatcher: one system turn at a time, replies through the report
-/// gate to the session the batch was addressed to.
+/// The lane-event dispatcher of a hub whose message route is installed: batches go to the
+/// supervisor's pane session; replies come back through the report gate.
 pub struct SystemTurns {
     pool: SqlitePool,
-    supervisor: Arc<dyn Conversation>,
+    runtime: Arc<SupervisorRuntime>,
+    route: Arc<Messages>,
     /// The owner DM lead: a batch addressed to it is owner-urgent.
     lead: String,
-    busy: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SystemTurns {
-    pub fn new(pool: SqlitePool, supervisor: Arc<dyn Conversation>, lead: String) -> Self {
+    pub fn new(
+        pool: SqlitePool,
+        runtime: Arc<SupervisorRuntime>,
+        route: Arc<Messages>,
+        lead: String,
+    ) -> Self {
         Self {
             pool,
-            supervisor,
+            runtime,
+            route,
             lead,
-            busy: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
-    /// One lane-event tick. Returns the batches admitted to a system turn: at most one. `dispatch_tick` awaits the store between
-    /// batches, and a turn that ends in that gap (a failed launch) frees `busy`, so the tick
-    /// itself refuses every batch after its first admission; the rest wait for the next tick.
+    /// One lane-event tick: every due batch goes to the supervisor's pane session as internal
+    /// messages, after every owner message and never interrupting a turn. What it answers is
+    /// reported to the session the events were addressed to through the report gate
+    /// (`Reply::Report`); a turn that fails reports the events as received. Returns the batches
+    /// the route took.
     pub async fn tick(&self, now: chrono::DateTime<chrono::Utc>) -> crate::Result<usize> {
-        let mut admitted = false;
-        // Lane events go to the wake service of the generation whose work tools the engine runs.
-        let runtime = self.supervisor.runtime();
-        crate::lanes::dispatch::dispatch_tick(&self.pool, &runtime, now, |key, text| {
-            let admit = !admitted && self.admit(key, text);
-            admitted |= admit;
-            std::future::ready(admit)
+        crate::lanes::dispatch::dispatch_tick(&self.pool, &self.runtime, now, |key, text| {
+            let route = Arc::clone(&self.route);
+            let urgent = key.storage_key() == self.lead;
+            async move { submit_events(&route, key, urgent, text).await }
         })
         .await
     }
+}
 
-    /// False without running while a system turn is in flight, otherwise the turn is spawned and
-    /// this returns true at once, so the tick never waits for the engine.
-    fn admit(&self, key: SessionKey, text: String) -> bool {
-        let Ok(busy) = self.busy.clone().try_lock_owned() else {
-            return false;
-        };
-        let pool = self.pool.clone();
-        let supervisor = self.supervisor.clone();
-        let urgent = key.storage_key() == self.lead;
-        crate::running_bot::spawn(async move {
-            let _busy = busy;
-            let request_id = uuid::Uuid::new_v4().to_string();
-            let turn = AppTurnGuard::begin_on(
-                supervisor.runtime().turns(),
-                SYSTEM_TURNS,
-                &request_id,
-                &text,
-            );
-            let reply = crate::usage::with_cause(
-                crate::usage::CallCause::new(SYSTEM_TURN_SOURCE),
-                supervisor.converse(&system_scope(), turn.token(), &text),
-            )
-            .await;
-            drop(turn);
-            match reply {
-                Ok(reply) => {
-                    let reply = crate::supervisor::project_record::strip_record_blocks(&reply);
-                    if let Err(error) = report(&pool, &key, &text, &reply, urgent).await {
-                        tracing::warn!(%error, "the system turn's reply was not queued");
-                    }
-                }
-                Err(fault) => {
-                    tracing::warn!(%fault, "the system turn failed; its events go to the owner as received");
-                    if let Err(error) =
-                        report_unhandled(&pool, &key, &text, urgent, ENGINE_FAILED).await
-                    {
-                        tracing::warn!(%error, "the events of a failed system turn were not queued");
-                    }
-                }
-            }
-        });
-        true
-    }
-
-    /// Waits until no system turn is in flight.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn settled(&self) {
-        drop(self.busy.lock().await);
+/// Hands the lane events `text` addressed to `key` to the pane session as one internal message
+/// whose answer is reported to `key` (`urgent` for the owner DM lead). False leaves them queued
+/// for the next tick.
+async fn submit_events(
+    route: &crate::supervisor::messages::Messages,
+    key: SessionKey,
+    urgent: bool,
+    text: String,
+) -> bool {
+    let lead = key.storage_key();
+    use crate::supervisor::messages::{Origin, Place, Reply, SenderIn, Submission};
+    let submission = Submission {
+        request_id: format!("lane-events:{}", uuid::Uuid::new_v4()),
+        sender: SenderIn::Internal {
+            source: SYSTEM_TURN_SOURCE.to_owned(),
+            goal: None,
+        },
+        origin: Origin {
+            surface: ChannelProvider::SYSTEM,
+            place: Place::Private,
+            reply: Reply::Report {
+                session: key,
+                urgent,
+            },
+        },
+        text,
+        session: None,
+        cwd: None,
+        title: None,
+    };
+    match route.submit(submission).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%lead, %error, "lane events were not handed to the supervisor's session; they stay queued");
+            false
+        }
     }
 }
 
-/// Queues a system turn's `reply` to the session `key` it was addressed to: nothing for a
-/// silence token, an Action report for the owner DM lead (`urgent`), an FYI for the digest
-/// otherwise. `event` is the batch text, the report's topic identity.
-async fn report(
-    pool: &SqlitePool,
+/// Queues a system turn's `reply` to the session `key` it was addressed to, in the caller's
+/// transaction: nothing for a reply that says nothing (`[SILENT]`, empty, only scaffolding), an
+/// Action report for the owner DM lead (`urgent`), an FYI for the digest otherwise. `event` is
+/// the batch text, the report's topic identity. The reply passes the shared outgoing filter
+/// ([`crate::chat::reply::outgoing_text`]) like every other reply that enters the outbox.
+pub async fn report(
+    conn: &mut SqliteConnection,
     key: &SessionKey,
     event: &str,
     reply: &str,
     urgent: bool,
-) -> crate::Result<Option<Decision>> {
-    if crate::chat::reply::is_explicit_silence(reply) {
+) -> crate::Result<Option<(Decision, Option<i64>)>> {
+    let Some(reply) = crate::chat::reply::outgoing_text(reply) else {
         return Ok(None);
-    }
-    let target = key.storage_key();
-    let salience = if urgent {
-        Salience::Action
-    } else {
-        Salience::Fyi
     };
+    let target = key.storage_key();
     let event_hash = report_gate::state_hash(event);
     let report = Report::new(
         uuid::Uuid::new_v4().to_string(),
         SYSTEM_TURN_SOURCE,
         format!("{SYSTEM_TURN_SOURCE}:{target}:{}", &event_hash[..16]),
-        salience,
+        salience(urgent),
         reply.trim(),
     );
-    let (decision, _) = report_gate::queue(pool, &target, &report, false).await?;
-    Ok(Some(decision))
+    Ok(Some(
+        report_gate::queue_in(conn, &target, &report, false).await?,
+    ))
 }
 
-/// Queues the `event` batch of a failed system turn to the session `key` it was addressed to,
-/// as received: an Action report for the owner DM lead (`urgent`), an FYI for the digest
-/// otherwise, the same salience a reply would have had. `dispatch_tick` receipted the batch
-/// when the turn was admitted, so it is never dispatched again: one failure is one report,
-/// whatever the engine's health. The event text is quoted, so the leak filter reads only the
-/// hub's own line.
-async fn report_unhandled(
-    pool: &SqlitePool,
+/// Queues the `event` batch of a system turn that failed, was stopped or whose outcome is not
+/// known to the session `key` it was addressed to, as received, in the caller's transaction: an
+/// Action report for the owner DM lead (`urgent`), an FYI for the digest otherwise, the same
+/// salience a reply would have had. The batch was receipted when it was handed over, so it is
+/// never dispatched again: one failure is one report, whatever the engine's health. The event
+/// text is quoted, so the leak filter reads only the hub's own line.
+pub async fn report_unhandled(
+    conn: &mut SqliteConnection,
     key: &SessionKey,
     event: &str,
     urgent: bool,
     why: (&'static str, &'static str),
-) -> crate::Result<Decision> {
+) -> crate::Result<(Decision, Option<i64>)> {
     let target = key.storage_key();
-    let salience = if urgent {
-        Salience::Action
-    } else {
-        Salience::Fyi
-    };
     let event_hash = report_gate::state_hash(event);
     let line = crate::locale::text(why.0, why.1);
     // Each failed batch is its own state: `dispatch_tick` already withholds a repeated fact, and
@@ -358,19 +350,40 @@ async fn report_unhandled(
             "{SYSTEM_TURN_SOURCE}_unhandled:{target}:{}",
             &event_hash[..16]
         ),
-        salience,
+        salience(urgent),
         line,
     )
     .with_state(&id)
     .with_quote(event);
     let text = format!("{}\n{event}", report.body);
-    let (decision, _) =
-        report_gate::queue_delivery(pool, &target, &report, false, &text, None).await?;
+    Ok(report_gate::queue_delivery_in(conn, &target, &report, false, &text, None).await?)
+}
+
+/// [`report_unhandled`] in a transaction of its own.
+async fn unhandled(
+    pool: &SqlitePool,
+    key: &SessionKey,
+    event: &str,
+    urgent: bool,
+    why: (&'static str, &'static str),
+) -> crate::Result<Decision> {
+    let mut tx = pool.begin_write().await?;
+    let (decision, _) = report_unhandled(&mut tx, key, event, urgent, why).await?;
+    tx.commit().await?;
     Ok(decision)
 }
 
+/// The salience of a hub event's report: an Action for the owner DM lead, an FYI otherwise.
+fn salience(urgent: bool) -> Salience {
+    if urgent {
+        Salience::Action
+    } else {
+        Salience::Fyi
+    }
+}
+
 /// Why a batch went to the owner as received: the engine's turn failed.
-const ENGINE_FAILED: (&str, &str) = (
+pub const ENGINE_FAILED: (&str, &str) = (
     "엔진이 허브 이벤트를 처리하지 못해 받은 그대로 전달합니다.",
     "The supervisor engine could not handle these hub events; here they are as received.",
 );
@@ -393,7 +406,7 @@ pub async fn relay_without_engine(
 ) -> crate::Result<usize> {
     crate::lanes::dispatch::dispatch_tick(pool, rt, now, |key, text| async move {
         let urgent = key.storage_key() == lead;
-        match report_unhandled(pool, &key, &text, urgent, NO_ENGINE).await {
+        match unhandled(pool, &key, &text, urgent, NO_ENGINE).await {
             Ok(_) => true,
             Err(error) => {
                 tracing::warn!(%error, "a hub event batch was not queued for the owner; it stays queued");
@@ -416,9 +429,15 @@ pub async fn serve_without_engine(pool: SqlitePool, rt: Arc<SupervisorRuntime>, 
     }
 }
 
-/// The engine's lane-event loop: every 5 s one [`SystemTurns::tick`].
-pub async fn serve(pool: SqlitePool, supervisor: Arc<dyn Conversation>, lead: String) {
-    let turns = SystemTurns::new(pool, supervisor, lead);
+/// The lane-event loop of a hub with its message route: every 5 s one [`SystemTurns::tick`].
+/// A hub without a route runs [`serve_without_engine`]; no batch ever runs a turn outside a pane.
+pub async fn serve(
+    pool: SqlitePool,
+    runtime: Arc<SupervisorRuntime>,
+    route: Arc<Messages>,
+    lead: String,
+) {
+    let turns = SystemTurns::new(pool, runtime, route, lead);
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -560,7 +579,6 @@ pub mod tests {
 
         use super::*;
         use crate::supervisor::admission::OperationClass;
-        use crate::supervisor::fake_core_host;
         use crate::supervisor::work_call::{WorkToolCall, WorkerPreference};
 
         /// The home channel routine events are reported to.
@@ -609,51 +627,6 @@ pub mod tests {
 
         async fn count(pool: &SqlitePool, sql: &str) -> i64 {
             sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
-        }
-
-        #[tokio::test]
-        async fn a_lane_event_runs_one_system_turn_in_the_engine() {
-            let pool = owner_pool().await;
-            queue_event(&pool, &dm(), "action_loop", "WORK on the failing build").await;
-            let (core, host, _data) = fake_core_host::core(&pool).await;
-            let turns = SystemTurns::new(pool.clone(), core, dm());
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            let prompts = host.messages();
-            assert_eq!(prompts.len(), 1, "{prompts:?}");
-            assert!(
-                prompts[0].contains("[LANE_EVENT]") && prompts[0].contains("action_loop"),
-                "{prompts:?}"
-            );
-            let reason: String = sqlx::query_scalar("SELECT delivery_reason FROM lane_events")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            assert_eq!(reason, "lead_turn");
-        }
-
-        #[tokio::test]
-        async fn an_upgraded_hub_with_legacy_history_runs_lane_events_in_the_engine() {
-            // Legacy history (an omo import) once kept lane events on the legacy Slack loop. That loop
-            // is gone: the engine is the one dispatcher whatever the history.
-            let pool = owner_pool().await;
-            crate::supervisor::cutover::note_import(&pool)
-                .await
-                .unwrap();
-            queue_event(&pool, &dm(), "action_loop", "item").await;
-            let (core, host, _data) = fake_core_host::core(&pool).await;
-            let turns = SystemTurns::new(pool.clone(), core, dm());
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            assert_eq!(host.messages().len(), 1);
-            assert_eq!(
-                count(
-                    &pool,
-                    "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
-                )
-                .await,
-                0
-            );
         }
 
         /// A hub without an engine strands no lane event: each batch reaches its session through the
@@ -723,84 +696,6 @@ pub mod tests {
         }
 
         #[tokio::test]
-        async fn a_failed_engine_turn_hands_its_batch_to_the_owner_once_as_received() {
-            let pool = owner_pool().await;
-            let urgent = "Ada가 보낸 메일: 오늘 마감 계약서 서명 대기";
-            let routine = "nightly 빌드 재시도 완료";
-            queue_event(&pool, &dm(), "inbox_urgent", urgent).await;
-            queue_event(&pool, &home(), "action_loop", routine).await;
-            let (core, host, _data) = fake_core_host::core(&pool).await;
-            host.fail_runs();
-            let turns = SystemTurns::new(pool.clone(), core, dm());
-            // A failed launch ends its turn at once; the next batch still waits for the next tick.
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            assert!(host.messages().is_empty());
-            let decided: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT topic_key, salience, decision FROM report_suppressions WHERE source = 'system_turn' ORDER BY id",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-            let of = |target: &str| {
-                decided
-                    .iter()
-                    .find(|(topic, _, _)| {
-                        topic.starts_with(&format!("system_turn_unhandled:{target}:"))
-                    })
-                    .map(|(_, salience, decision)| (salience.clone(), decision.clone()))
-            };
-            // The owner-urgent batch reaches the owner DM now, its text as received.
-            assert_eq!(
-                of(&dm()),
-                Some(("action".into(), "sent".into())),
-                "{decided:?}"
-            );
-            let outbox: Vec<(String, String)> =
-                sqlx::query_as("SELECT session_key, text FROM chat_outbox")
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(outbox.len(), 1, "{outbox:?}");
-            assert_eq!(outbox[0].0, dm());
-            assert!(
-                outbox[0].1.contains(urgent) && outbox[0].1.contains("inbox_urgent"),
-                "{outbox:?}"
-            );
-            // The routine batch goes to the digest, its text as received.
-            assert_eq!(
-                of(&home()),
-                Some(("fyi".into(), "digest".into())),
-                "{decided:?}"
-            );
-            let digested: Vec<String> = sqlx::query_scalar(
-                "SELECT quote FROM report_digest_pending WHERE source = 'system_turn'",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-            assert_eq!(digested.len(), 1, "{digested:?}");
-            assert!(digested[0].contains(routine), "{digested:?}");
-            // Both batches were receipted at admission and are never dispatched again.
-            assert_eq!(
-                count(
-                    &pool,
-                    "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
-                )
-                .await,
-                0
-            );
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 0);
-            turns.settled().await;
-            assert_eq!(
-                count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
-                2
-            );
-        }
-
-        #[tokio::test]
         async fn a_system_submit_beyond_the_baseline_waits_for_the_owner() {
             let pool = owner_pool().await;
             let work = SubmitWork {
@@ -852,34 +747,20 @@ pub mod tests {
         }
 
         #[tokio::test]
-        async fn a_no_reply_answer_queues_nothing() {
-            let pool = owner_pool().await;
-            queue_event(&pool, &dm(), "inbox_urgent", "SAY_NOTHING").await;
-            let (core, host, _data) = fake_core_host::core(&pool).await;
-            let turns = SystemTurns::new(pool.clone(), core, dm());
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            assert_eq!(host.messages().len(), 1);
-            assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
-            assert_eq!(
-                count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
-                0
-            );
-        }
-
-        #[tokio::test]
         async fn an_owner_urgent_reply_is_an_action_report_and_a_routine_one_a_digest_topic() {
             let pool = owner_pool().await;
             let body = "결제 승인 요청 확인 필요 오늘 마감 계약서 서명 대기";
             queue_event(&pool, &dm(), "inbox_urgent", body).await;
             queue_event(&pool, &home(), "action_loop", body).await;
-            let (core, _host, _data) = fake_core_host::core(&pool).await;
-            let turns = SystemTurns::new(pool.clone(), core, dm());
-            // One system turn at a time: the second batch waits for the next tick.
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
+            // The pane route reports each answered batch through `report`, as a system turn did.
+            for (lead, urgent) in [(dm(), true), (home(), false)] {
+                let key = SessionKey::from_storage_key(&lead).expect("a session key");
+                let mut tx = pool.begin_write().await.unwrap();
+                report(&mut tx, &key, body, "결제 승인 확인했습니다", urgent)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            }
             let decided: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT topic_key, salience, decision FROM report_suppressions WHERE source = 'system_turn' ORDER BY id",
         )
@@ -961,7 +842,7 @@ pub mod tests {
                 call: submit.clone(),
             };
             // No system turn in flight, and an app turn's token is not a system turn's.
-            let app_turn = AppTurnGuard::begin(
+            let app_turn = crate::supervisor::app_work::AppTurnGuard::begin(
                 crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
                 "app-1",
                 "ship it",

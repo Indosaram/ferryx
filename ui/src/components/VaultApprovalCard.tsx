@@ -405,9 +405,11 @@ export function VaultApprovalCard({
           <p id="vault-approval-purpose" className="mt-1 text-[11px] text-muted-foreground" data-testid="vault-approval-purpose">
             {current.kind.kind === "need"
               ? "It is not in the vault yet. The agent never sees the value you enter."
-              : describePurpose(purpose)}
+              : current.kind.kind === "list_items"
+                ? "Item names and sites are shown. Secret values are not."
+                : describePurpose(purpose)}
           </p>
-          {current.kind.kind !== "register_agent" && current.kind.reason ? (
+          {(current.kind.kind === "lease" || current.kind.kind === "need") && current.kind.reason ? (
             <p className="mt-1 break-words text-[11px]" data-testid="vault-approval-reason">
               &ldquo;{current.kind.reason}&rdquo;
             </p>
@@ -474,7 +476,7 @@ export function VaultApprovalCard({
               {pending.length - 1} more waiting
             </p>
           ) : null}
-          {current.kind.kind !== "need" && !approveBlocker && (pending.length === 1 || maxUses > 1) ? (
+          {current.kind.kind !== "need" && current.kind.kind !== "list_items" && !approveBlocker && (pending.length === 1 || maxUses > 1) ? (
             <label className="mt-2 flex items-center gap-2 text-[11px]">
               <span>Access duration</span>
               <select
@@ -645,6 +647,8 @@ function describeRequest(approval: VaultApproval, items: VaultItemName[], reques
       return `${requester} asks to register as ${kind.name}`;
     case "need":
       return `${requester} needs ${kind.title}`;
+    case "list_items":
+      return `${requester} asks to list the vault items`;
     case "lease":
       return `${requester} requests ${items.find((item) => item.id === kind.itemId)?.title ?? kind.itemId}`;
   }

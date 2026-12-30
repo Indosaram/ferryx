@@ -182,9 +182,12 @@ impl Leased {
         let mut hosted = self.ask(request.clone()).await?;
         if hosted["reason"]["code"] == "SUPERVISOR_HUB_STARTING" {
             let mut followed = lease_followed().subscribe();
-            within("the takeover ends", followed.wait_for(|followed| *followed))
-                .await
-                .unwrap();
+            within(
+                "the takeover ends",
+                followed.wait_for(|followed| followed.is_some()),
+            )
+            .await
+            .unwrap();
             let mut now = self.ask(request).await?;
             for key in ["holder", "stopped", "reason"] {
                 hosted[key] = now[key].take();

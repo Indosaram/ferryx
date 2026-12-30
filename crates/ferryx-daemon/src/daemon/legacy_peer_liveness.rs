@@ -211,7 +211,7 @@ fn global_cache() -> &'static LivenessCache {
 
 /// Unix: `kill(pid, 0)` answers without spawning anything. Only `ESRCH` proves absence.
 #[cfg(unix)]
-async fn probe_process(pid: u32) -> Liveness {
+pub(crate) async fn probe_process(pid: u32) -> Liveness {
     signal_zero(pid)
 }
 
@@ -236,14 +236,14 @@ pub fn signal_zero(pid: u32) -> Liveness {
 }
 
 #[cfg(windows)]
-async fn probe_process(pid: u32) -> Liveness {
+pub(crate) async fn probe_process(pid: u32) -> Liveness {
     ferryx_foundation::blocking::run_blocking(move || Ok(tasklist_liveness(pid)))
         .await
         .unwrap_or(Liveness::Unknown)
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn probe_process(_pid: u32) -> Liveness {
+pub(crate) async fn probe_process(_pid: u32) -> Liveness {
     Liveness::Unknown
 }
 

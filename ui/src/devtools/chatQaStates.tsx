@@ -13,7 +13,7 @@ import { ReferencePromptCard } from "../remote/chat/ReferencePromptCard";
 import type { DecisionShelfItem } from "../remote/chat/DockedDecisionShelf";
 import type { ActivityState } from "../remote/chat/MobileChatComponents";
 import type { HeldMessage } from "../remote/chat/referenceQueue";
-import type { FollowUpMessage } from "../remote/chat/referenceFollowUp";
+import type { ScheduledSendRow } from "../remote/chat/scheduledSendQueue";
 import type { MobileChatMessageProps } from "../remote/chat/MobileChatMessage";
 import type { ReferencePart } from "../remote/chat/referenceTypes";
 import {
@@ -215,7 +215,7 @@ export interface ChatQaComposerProps {
   readonly draftUnsaved?: boolean;
   readonly composerWarning?: string | null;
   readonly disabled?: boolean;
-  readonly queuedMessages?: readonly FollowUpMessage[];
+  readonly queuedMessages?: readonly ScheduledSendRow[];
   readonly chipSources?: ChipSources;
   readonly permissionControl?: PermissionControl;
   readonly onCiteSelection?: (citation: CitationInsert) => void;
@@ -338,11 +338,11 @@ export function chatQaComposerProps(state: string): ChatQaComposerProps {
 
 /**
  * Two queued rows, the second one refused: a refused delivery is never silent, so the row stays
- * marked "Not confirmed" (referenceFollowUp's `unknown`) until it is retried or removed.
+ * marked "Not confirmed" until it is retried or discarded.
  */
-const QUEUED: readonly FollowUpMessage[] = [
-  { id: "queued-1", text: "Then re-run the failing suite and summarise the failures.", ownerId: "qa-owner", epoch: "1", phase: "queued", requestId: null },
-  { id: "queued-2", text: "And draft the release note from the diff.", ownerId: "qa-owner", epoch: "1", phase: "unknown", requestId: null },
+const QUEUED: readonly ScheduledSendRow[] = [
+  { id: "queued-1", text: "Then re-run the failing suite and summarise the failures.", state: "queued" },
+  { id: "queued-2", text: "And draft the release note from the diff.", state: "unknown" },
 ];
 
 /** Chip markdown is what the composer stores in the draft; the editor draws each as a link. */

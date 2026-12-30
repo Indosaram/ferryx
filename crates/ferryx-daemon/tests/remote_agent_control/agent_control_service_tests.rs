@@ -82,12 +82,40 @@ fn a_decision_tap_is_exactly_one_option_with_the_stale_guard() {
         serde_json::json!({"promptId": "p", "optionIndex": 0}),
         serde_json::json!({"promptId": "p", "screenRevision": "r"}),
         serde_json::json!({"promptId": "p", "screenRevision": "r", "optionIndex": 0, "customText": "x"}),
+        serde_json::json!({"promptId": "p", "screenRevision": "r", "customText": "  "}),
+        serde_json::json!({"promptId": "p", "screenRevision": "r", "optionIndex": 0, "extra": 1}),
     ] {
         assert!(
             serde_json::from_value::<DecisionAnswerBody>(bad.clone()).is_err(),
             "{bad}"
         );
     }
+}
+
+#[test]
+fn a_decision_reply_is_the_owner_s_text_through_the_same_answer() {
+    let body: DecisionAnswerBody = serde_json::from_value(serde_json::json!({
+        "promptId": "p1", "screenRevision": "rev-3", "customText": "use the staging bucket",
+        "requestId": "r-1"
+    }))
+    .unwrap();
+    let AgentControlOp::Answer {
+        screen_revision,
+        answer,
+        request_id,
+        ..
+    } = decision_answer_op("pane-1".into(), body)
+    else {
+        panic!("a decision reply is an answer");
+    };
+    assert_eq!(screen_revision, "rev-3");
+    assert_eq!(
+        answer.custom_text.as_deref(),
+        Some("use the staging bucket")
+    );
+    assert_eq!(answer.option_index, None);
+    assert!(answer.is_single_choice());
+    assert_eq!(request_id.as_deref(), Some("r-1"));
 }
 
 #[test]
@@ -358,6 +386,7 @@ fn omarchy_blocked() -> ferryx_hub::supervisor::panel_contract::FleetSession {
         state_since_ms: None,
         screen_changed_at_ms: None,
         pending_prompt: Some(PendingPrompt {
+            custom_option_index: None,
             origin: ferryx_hub::supervisor::panel_contract::PromptOrigin::Screen,
             replace_key: None,
             blocking: false,
@@ -592,7 +621,8 @@ async fn a_decision_tap_on_another_card_is_a_typed_conflict_and_types_nothing() 
         let body = DecisionAnswerBody {
             prompt_id: prompt_id.to_string(),
             screen_revision: revision.to_string(),
-            option_index: 0,
+            option_index: Some(0),
+            custom_text: None,
             request_id: None,
             supervisor_id: None,
         };
@@ -906,7 +936,7 @@ async fn a_mid_turn_failure_has_an_error_outcome_and_return_timestamp() {
 }
 
 #[tokio::test]
-async fn an_agent_that_left_is_listed_as_released_and_its_pane_takes_every_send() {
+async fn an_agent_that_left_is_listed_as_released_and_its_shell_takes_no_send() {
     use crate::daemon::protocol::AgentStateOrigin;
     use crate::remote::state::PaneAgent;
 
@@ -967,11 +997,17 @@ async fn an_agent_that_left_is_listed_as_released_and_its_pane_takes_every_send(
         );
     }
 
-    handle(&state, send_op(id, "sup-tool-released"))
+    // Decision 1: nothing is typed into the shell an agent left.
+    let refused = handle(&state, send_op(id, "sup-tool-released"))
         .await
-        .expect("a send to a pane its agent left is typed");
-    let typed = backend.writes.lock().expect("writes").concat();
-    assert!(String::from_utf8_lossy(&typed).contains("echo hi"));
+        .expect_err("a send to a pane its agent left is refused");
+    assert_eq!(
+        ferryx_agent_control::delivery::GateRefusal::of_error(&refused),
+        Some(ferryx_agent_control::delivery::GateRefusal::Shell.code()),
+        "{}",
+        refused.message
+    );
+    assert!(backend.writes.lock().expect("writes").is_empty());
     ferryx_foundation::blocking::run_blocking(move || {
         drop(root);
         Ok(())
@@ -1429,7 +1465,30 @@ fn a_held_human_draft_refuses_supervisor_input_with_its_code() {
     );
     reference_chat_runtime()
         .input
-        .clear_draft_override("draft-pane-global");
+        .observe_human_key_frame("draft-pane-global", b"\x1b");
+}
+
+/// sps-iv4: the owner pressed Escape in a supervisor pane (one write of the lone byte) and every
+/// queued message after it was held as HUMAN_DRAFT_UNKNOWN. Escape alone is a key that clears
+/// the draft, not the start of a sequence still to come.
+#[test]
+fn escape_pressed_alone_leaves_no_unknown_draft() {
+    note_human_keystrokes_bytes("escape-pane-global", b"\x1b");
+    assert_eq!(
+        reference_chat_runtime()
+            .input
+            .check_human_draft_before_write("escape-pane-global"),
+        Ok(())
+    );
+    note_human_keystrokes_bytes("escape-pane-global", b"half");
+    note_human_keystrokes_bytes("escape-pane-global", b"\x1b");
+    assert_eq!(
+        reference_chat_runtime()
+            .input
+            .check_human_draft_before_write("escape-pane-global"),
+        Ok(()),
+        "Escape clears what was typed, as the agent's own input line does"
+    );
 }
 
 #[test]
@@ -1923,6 +1982,9 @@ fn golden_screens() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
             golden!("kimi/idle", None),
             golden!("kimi/resume", None),
             golden!("kimi/working", None),
+            golden!("maho/idle-after-background", None),
+            golden!("maho/idle-narrow", None),
+            golden!("maho/working", None),
             golden!("omp/approval", None),
             golden!("omp/idle-after-cancel-retry", None),
             golden!("omp/idle-after-interrupt", None),
@@ -2804,6 +2866,90 @@ async fn a_stale_triage_undo_is_a_request_conflict_and_the_mark_persists() {
     assert_eq!((mark.revision, mark.settled_at_ms), (2, None));
 }
 
+/// R2A-1: the supervisor's steer (and "send now") as `DaemonBridge` sends it, through the daemon's
+/// own dispatch, send queue and dispatcher, into an agent that is working on a turn: the text is
+/// typed into that turn at once and the interrupt key is never pressed, so the running turn goes
+/// on and both messages get an answer.
+#[tokio::test]
+async fn a_supervisor_steer_types_into_the_working_turn_without_the_interrupt_key() {
+    let session_id = "team-steer";
+    let (backend, state, _dir) = team_pane(session_id);
+    state.agent_events.publish(reading(
+        session_id,
+        AgentControlState::Working,
+        AgentStateSource::Provider,
+    ));
+    let steered = handle(
+        &state,
+        ferryx_hub_runtime::hub_runtime::bridge::steer_request(
+            session_id,
+            "steer-1",
+            "also check the docs",
+            None,
+        ),
+    )
+    .await
+    .expect("the steer is accepted");
+    assert_eq!(steered["delivery"]["state"], "sent", "{steered}");
+    let writes = backend.writes.lock().expect("writes").clone();
+    assert!(
+        writes
+            .iter()
+            .all(|write| write.as_slice() != b"\x1b" && !write.contains(&0x03)),
+        "no interrupt key reaches a working turn: {writes:?}"
+    );
+    let typed = String::from_utf8_lossy(&writes.concat()).into_owned();
+    assert!(typed.contains("also check the docs"), "{typed:?}");
+    assert!(backend.signals.lock().expect("signals").is_empty());
+}
+
+/// R2A-1: a steer never types over an open prompt, and the daemon does not keep it to type it
+/// later into whatever the pane does then: it fails with the reason, typing nothing, and the hub's
+/// ordinary hand-over of the same message later is taken, not refused as a conflict.
+#[tokio::test]
+async fn a_supervisor_steer_into_an_open_prompt_is_handed_back_with_the_reason() {
+    use crate::agent_control::SendMode;
+    let session_id = "team-steer-prompt";
+    let (backend, state, _dir) = team_pane(session_id);
+    state.agent_events.publish(events::ObservationDraft {
+        prompt_id: Some("permission".into()),
+        ..reading(
+            session_id,
+            AgentControlState::Blocked,
+            AgentStateSource::Provider,
+        )
+    });
+    let steered = handle(
+        &state,
+        ferryx_hub_runtime::hub_runtime::bridge::steer_request(
+            session_id,
+            "steer-2",
+            "also check the docs",
+            None,
+        ),
+    )
+    .await
+    .expect("the steer is answered");
+    assert_eq!(steered["delivery"]["state"], "failed", "{steered}");
+    assert_eq!(steered["delivery"]["code"], "PROMPT_OPEN", "{steered}");
+    assert!(backend.writes.lock().expect("writes").is_empty());
+
+    let handed = handle(
+        &state,
+        ferryx_hub_runtime::hub_runtime::bridge::pane_send_request(
+            session_id,
+            "steer-2",
+            "also check the docs",
+            None,
+            SendMode::AfterTurn,
+        ),
+    )
+    .await
+    .expect("the same message is taken as an ordinary hand-over");
+    assert_eq!(handed["delivery"]["state"], "queued", "{handed}");
+    assert!(backend.writes.lock().expect("writes").is_empty());
+}
+
 #[tokio::test]
 async fn a_scheduled_send_to_a_busy_pane_queues_and_types_nothing() {
     use crate::agent_control::{ClearUnknownDraftPayload, ScheduledSendPayload, SendMode};
@@ -2879,6 +3025,18 @@ impl crate::agent_control::send_queue::SendDispatcher for RecordingDispatcher {
 
     fn alive(&self, session_id: String) -> futures_util::future::BoxFuture<'static, bool> {
         crate::agent_control::send_queue::SendDispatcher::alive(&self.inner, session_id)
+    }
+
+    fn occupant(
+        &self,
+        session_id: &str,
+        named_registry: Option<&str>,
+    ) -> ferryx_agent_control::delivery::PaneOccupant {
+        crate::agent_control::send_queue::SendDispatcher::occupant(
+            &self.inner,
+            session_id,
+            named_registry,
+        )
     }
 
     fn mutation_failed(&self, event: crate::remote::machine_protocol::MutationFailedEvent) {
@@ -2957,12 +3115,10 @@ async fn a_withdrawn_sender_is_refused_at_drain(
     );
 
     withdraw(&*state, &device.id);
-    // Ready before the worker starts, so its startup drain is the drain under test.
-    state.agent_events.publish(reading(
-        session_id,
-        AgentControlState::Idle,
-        AgentStateSource::Screen,
-    ));
+    // Ready before the worker starts, so its startup drain is the drain under test: the agent
+    // reports itself idle (a screen this gateway cannot see the process of counts only once it
+    // stayed quiet, `UNVERIFIED_BOOT_QUIET`).
+    crate::test_support::read_as_idle_agent(&state.agent_events, session_id);
     tokio::spawn(Arc::clone(&worker).run());
     let event = tokio::time::timeout(std::time::Duration::from_secs(10), failures.recv())
         .await
@@ -4869,6 +5025,7 @@ fn spawn_op(
         command: Some(command),
         args,
         request_id: request_id.to_string(),
+        profile: None,
     }
 }
 
@@ -4888,6 +5045,81 @@ async fn finish(server: &crate::daemon::server::DaemonServer, outcome: std::thre
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+fn with_worker_profile(mut op: AgentControlOp) -> AgentControlOp {
+    if let AgentControlOp::Spawn { profile, .. } = &mut op {
+        *profile = Some(ferryx_agent_control_proto::LaunchProfile {
+            role: ferryx_agent_control_proto::LaunchRole::Worker,
+            instructions_file: None,
+            mcp_servers: Vec::new(),
+            permission: None,
+            env: Default::default(),
+            hub_env: Default::default(),
+            vault: false,
+        });
+    }
+    op
+}
+
+#[tokio::test]
+async fn a_profile_for_an_agent_without_a_record_is_refused_before_a_pane_exists() {
+    let (_root, server, cwd) = spawn_fixture().await;
+    // aider has no capability record. The profile asks for a permission, which only a record can
+    // translate; a profile that only turns the vault off needs none and would start anywhere.
+    let binary = std::path::Path::new(&cwd).join(if cfg!(windows) { "aider.exe" } else { "aider" });
+    std::fs::write(&binary, b"").expect("stand-in agent");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let mut op = with_worker_profile(spawn_op(&cwd, None, Some("spawn-ws"), "no-record"));
+    if let AgentControlOp::Spawn {
+        agent,
+        command,
+        args,
+        profile,
+        ..
+    } = &mut op
+    {
+        *agent = "aider".into();
+        *command = Some(binary.to_string_lossy().into_owned());
+        args.clear();
+        if let Some(profile) = profile {
+            profile.permission = Some(ferryx_agent_control_proto::LaunchPermission::Supervised);
+        }
+    }
+
+    let error = handle(server.remote_state(), op)
+        .await
+        .expect_err("no capability record");
+
+    assert_eq!(control_wire_code(&error), "AGENT_LAUNCH_UNSUPPORTED");
+    assert!(server
+        .remote_state()
+        .session_backend
+        .list_sessions()
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_device_cannot_spawn_with_a_launch_profile() {
+    let (_root, server, cwd) = spawn_fixture().await;
+    let op = with_worker_profile(spawn_op(&cwd, None, Some("spawn-ws"), "device-profile"));
+
+    let error = handle_as(server.remote_state(), op, "device-1", None)
+        .await
+        .expect_err("a device sets no profile");
+
+    assert_eq!(control_wire_code(&error), "LAUNCH_PROFILE_REMOTE_REFUSED");
+    assert!(server
+        .remote_state()
+        .session_backend
+        .list_sessions()
+        .await
+        .is_empty());
 }
 
 #[tokio::test]
@@ -4996,6 +5228,110 @@ async fn spawn_takes_the_parents_workspace_stores_lineage_and_announces_the_pane
             .await
             .expect("retry");
         assert_eq!(spawned_id(&again), child);
+    })
+    .catch_unwind()
+    .await;
+    finish(&server, outcome).await;
+}
+
+/// D-A: a pane the hub launches (with a launch profile) and the panes it starts are the
+/// supervisor's work. No desktop is told to open a tab for them, no layout waits for one, and no
+/// listing a person reads names them; a pane started without a profile is announced as before.
+#[tokio::test]
+async fn a_hub_launch_is_not_announced_and_waits_for_no_tab() {
+    let (_root, server, cwd) = spawn_fixture().await;
+    use futures_util::FutureExt as _;
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let state = server.remote_state();
+        let announced = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&announced);
+        state.set_desktop_event_sink(Arc::new(move |event, payload| {
+            if event == AGENT_SPAWNED_EVENT {
+                sink.lock().unwrap().push(payload);
+            }
+        }));
+        // Stand-in `claude` sleeper so `startup_agent_id` recognizes the agent on a profiled launch.
+        let claude_bin = std::path::Path::new(&cwd).join(if cfg!(windows) {
+            "claude.cmd"
+        } else {
+            "claude"
+        });
+        if cfg!(windows) {
+            std::fs::write(&claude_bin, "@echo off\r\nping -n 120 127.0.0.1 >NUL\r\n")
+                .expect("stand-in claude");
+        } else {
+            std::fs::write(&claude_bin, "#!/bin/sh\nexec sleep 120\n").expect("stand-in claude");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+        }
+        let mut hub_op = with_worker_profile(spawn_op(&cwd, None, Some("spawn-ws"), "hub"));
+        if let AgentControlOp::Spawn { command, args, .. } = &mut hub_op {
+            *command = Some(claude_bin.to_string_lossy().into_owned());
+            args.clear();
+        }
+        let hub = spawned_id(&handle(state, hub_op).await.expect("the hub's launch"));
+        let helper = spawned_id(
+            &handle(state, spawn_op(&cwd, Some(&hub), None, "helper"))
+                .await
+                .expect("the worker's helper"),
+        );
+        let opened = spawned_id(
+            &handle(state, spawn_op(&cwd, None, Some("spawn-ws"), "opened"))
+                .await
+                .expect("a pane without a profile"),
+        );
+
+        let announced: Vec<String> = announced
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| event["sessionId"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(announced, [opened.clone()]);
+        let sessions = &state.machine_services.as_ref().unwrap().sessions;
+        assert!(!sessions.shown_to_people(&hub));
+        assert!(!sessions.shown_to_people(&helper));
+        assert!(sessions.shown_to_people(&opened));
+        #[cfg(feature = "hub")]
+        {
+            let fleet_ids: Vec<String> = crate::hub_runtime::local_fleet_sessions(state)
+                .await
+                .into_iter()
+                .map(|s| s.session_ref.backend_session_id().to_owned())
+                .collect();
+            assert!(
+                !fleet_ids.contains(&hub),
+                "hidden hub pane leaked into fleet: {fleet_ids:?}"
+            );
+            assert!(
+                !fleet_ids.contains(&helper),
+                "hidden helper leaked into fleet: {fleet_ids:?}"
+            );
+            assert!(
+                fleet_ids.contains(&opened),
+                "user pane missing from fleet: {fleet_ids:?}"
+            );
+            assert!(crate::hub_runtime::local_fleet_session(state, &hub)
+                .await
+                .is_none());
+            assert!(crate::hub_runtime::local_fleet_session(state, &helper)
+                .await
+                .is_none());
+            assert!(crate::hub_runtime::local_fleet_session(state, &opened)
+                .await
+                .is_some());
+        }
+        for id in [&hub, &helper] {
+            let continuity = server.session_service.pane_continuity_of(id);
+            assert!(
+                continuity.is_none_or(|continuity| continuity.awaits_tab_in.is_none()),
+                "no layout waits for a tab of {id}"
+            );
+        }
     })
     .catch_unwind()
     .await;
@@ -5140,6 +5476,99 @@ async fn spawn_on_a_draining_daemon_is_refused_as_draining_not_invalid() {
         .list_sessions()
         .await
         .is_empty());
+}
+
+#[tokio::test]
+async fn spawns_first_prompt_answers_to_the_spawns_request_id() {
+    let (_root, server, cwd) = spawn_fixture().await;
+    use futures_util::FutureExt as _;
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let state = server.remote_state();
+        let mut op = spawn_op(&cwd, None, Some("spawn-ws"), "briefed");
+        if let AgentControlOp::Spawn { prompt, .. } = &mut op {
+            *prompt = Some("do the thing".into());
+        }
+        let child = spawned_id(&handle(state, op).await.expect("spawn"));
+
+        for request_id in ["briefed", "briefed:prompt"] {
+            let reply = handle(
+                state,
+                AgentControlOp::TurnResult {
+                    request_id: request_id.into(),
+                },
+            )
+            .await
+            .expect("turn result");
+            assert_eq!(reply["sessionId"], child.as_str());
+            assert_eq!(reply["result"]["status"], "running");
+        }
+    })
+    .catch_unwind()
+    .await;
+    finish(&server, outcome).await;
+}
+
+/// A reply holds what the pane's agent wrote, so it is read under the pane's visibility rule: a
+/// Mirror device is told a machine-only pane's turn does not exist, as its other reads are.
+#[tokio::test]
+async fn a_turn_result_is_read_only_by_a_device_that_may_see_its_pane() {
+    let (_root, server, cwd) = spawn_fixture().await;
+    use futures_util::FutureExt as _;
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let state = server.remote_state();
+        let mut op = spawn_op(&cwd, None, Some("spawn-ws"), "seen");
+        if let AgentControlOp::Spawn { prompt, .. } = &mut op {
+            *prompt = Some("do the thing".into());
+        }
+        let child = spawned_id(&handle(state, op).await.expect("spawn"));
+        let bearer = |permission, mirror: bool| {
+            let pin = if mirror {
+                state.auth_manager.issue_mirror_test_grant(permission)
+            } else {
+                state
+                    .auth_manager
+                    .issue_test_grant(permission, crate::remote::auth::DeviceAccessScope::Machine)
+                    .expect("machine pin")
+            };
+            let (token, device) = state
+                .auth_manager
+                .exchange_pairing_code(&pin, "reader")
+                .expect("exchange");
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().expect("header"),
+            );
+            (headers, device.id)
+        };
+        let control = crate::remote::auth::DevicePermission::Control;
+        let (mirror, mirror_id) = bearer(control, true);
+        let (machine, machine_id) = bearer(control, false);
+        // Agent control is on and allows both devices: what tells them apart is the pane rule.
+        // With the switch off, every read is refused 403 before it (`authorize_agent_control`).
+        state
+            .set_agent_control(true, Vec::new())
+            .expect("enable in memory");
+        state
+            .agent_control_policy
+            .restrict_to([mirror_id, machine_id]);
+        let turn = |headers: HeaderMap| {
+            http_turn_result(
+                State(Arc::clone(state)),
+                headers,
+                Ok(axum::extract::Query(TurnResultQuery {
+                    request_id: "seen".into(),
+                })),
+            )
+        };
+        assert_eq!(turn(mirror.clone()).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(turn(machine).await.status(), StatusCode::OK);
+        let read = http_session(State(Arc::clone(state)), mirror, AxumPath(child)).await;
+        assert_eq!(read.status(), StatusCode::NOT_FOUND);
+    })
+    .catch_unwind()
+    .await;
+    finish(&server, outcome).await;
 }
 
 #[tokio::test]

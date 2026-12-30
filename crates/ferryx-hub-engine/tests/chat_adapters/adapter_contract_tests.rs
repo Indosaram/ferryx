@@ -18,16 +18,11 @@ use ferryx_hub_engine::chat::adapter::{
     adapter_for, adapters, available, Abilities, ChannelAdapter,
 };
 use ferryx_hub_engine::chat::intake::{intake, Incoming, Intake};
-use ferryx_hub_engine::chat::memory_adapter::{owner_turn, Room, ROOM};
-use ferryx_hub_engine::chat::owner_turn::{Ended, Engine, TEST_CONVERSATION};
 use ferryx_hub_engine::chat::reply::{
     deliver_stored_posted, enqueue, note_owner_address, PostedMessage, STAND_IN,
 };
 use ferryx_hub_engine::chat::session::SessionKey;
 use ferryx_hub_engine::chat::slack::SlackSend;
-use ferryx_hub_engine::supervisor::fake_core_host;
-use ferryx_hub_engine::supervisor::obligations::{run_again, take_due};
-use ferryx_hub_engine::supervisor::system_work::tests::owner_pool;
 use ferryx_hub_engine::supervisor::ChannelProvider;
 
 const OWNER: &str = "4242";
@@ -361,90 +356,6 @@ async fn a_permanent_refusal_reaches_the_owner() {
         .unwrap();
         assert!(failed);
     }
-}
-
-/// Receive, the owner's turn on the core, the reply with its table, an edit, the received file,
-/// a refused post and a failed turn that runs again, on the in-memory messenger: nothing but its
-/// adapter and table entry takes part.
-#[tokio::test]
-async fn a_table_entry_is_a_whole_messenger() {
-    let room = std::sync::Mutex::new(Room {
-        files: vec![("a.txt".into(), b"abc".to_vec())],
-        ..Room::default()
-    });
-    ROOM.scope(room, async {
-        let pool = owner_pool().await;
-        let (core, host, _data) = fake_core_host::core(&pool).await;
-        let engine = Engine::Fixed(core.clone());
-        let adapter = adapter_for("memory").expect("registered by its table entry");
-        let message = |id: &str, text: &str| {
-            serde_json::json!({
-                "chat": "4242", "id": id, "sender": OWNER, "text": text, "file": "a.txt",
-            })
-        };
-
-        // Receive, turn and reply.
-        let event = message("1", "hello");
-        let received = adapter.receive(&event).remove(0);
-        assert_eq!(take(&pool, adapter, &received.message).await, turn("hello"));
-        assert_eq!(
-            take(&pool, adapter, &received.message).await,
-            Intake::Duplicate
-        );
-        host.reply("hello", "|a|b|\n|-|-|\n|1|2|");
-        let ended = owner_turn(&pool, &event, &engine).await;
-        assert_eq!(ended, Some(Ended::Answered { posted: true }));
-        assert!(
-            host.messages()[0].contains("0-a.txt"),
-            "{:?}",
-            host.messages()
-        );
-        ROOM.with(|room| {
-            let room = room.lock().unwrap();
-            assert_eq!(room.posted.len(), 1);
-            assert!(room.typing > 0);
-            // The reply's table went up as a file of its own.
-            assert_eq!(room.files.len(), 2);
-        });
-
-        assert!(adapter.edit("4242", "1", "better answer").await.unwrap());
-        ROOM.with(|room| assert_eq!(room.lock().unwrap().posted, ["better answer"]));
-
-        // A permanent refusal: the reply is not posted.
-        ROOM.with(|room| room.lock().unwrap().refuse_next = true);
-        host.reply("refused", "lost");
-        let ended = owner_turn(&pool, &message("2", "refused"), &engine).await;
-        assert_eq!(ended, Some(Ended::Answered { posted: false }));
-        ROOM.with(|room| assert!(!room.lock().unwrap().posted.contains(&"lost".to_owned())));
-
-        // A retryable failure: the stored turn runs again through the adapter.
-        let (failing, failing_host, _failing_data) = fake_core_host::core(&pool).await;
-        failing_host.fail_runs();
-        let ended = owner_turn(&pool, &message("3", "again"), &Engine::Fixed(failing)).await;
-        assert!(matches!(ended, Some(Ended::Failed { .. })), "{ended:?}");
-        host.reply("again", "recovered");
-        let due = take_due(&pool, chrono::Utc::now() + chrono::Duration::hours(1))
-            .await
-            .unwrap();
-        assert_eq!(due.len(), 1);
-        let control = std::sync::Arc::new(RecordingControl::default());
-        TEST_CONVERSATION
-            .scope(core, async {
-                for due in due {
-                    run_again(&pool, control.clone(), due).await;
-                }
-            })
-            .await;
-        ROOM.with(|room| {
-            let room = room.lock().unwrap();
-            assert!(
-                room.posted.contains(&"recovered".to_owned()),
-                "{:?}",
-                room.posted
-            );
-        });
-    })
-    .await;
 }
 
 /// A stand-in for the Telegram and Discord REST APIs: every call succeeds.

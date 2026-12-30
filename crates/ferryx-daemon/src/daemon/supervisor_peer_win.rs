@@ -168,8 +168,8 @@ pub mod sys {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard};
     use windows_sys::Win32::Foundation::{
-        GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
-        INVALID_HANDLE_VALUE, NO_ERROR, STILL_ACTIVE,
+        DuplicateHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
+        ERROR_INVALID_PARAMETER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, STILL_ACTIVE,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -182,11 +182,16 @@ pub mod sys {
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-        JobObjectBasicAccountingInformation, QueryInformationJobObject,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, OpenJobObjectW,
+        QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_BASIC_PROCESS_ID_LIST,
     };
+    /// winnt.h: the right to query a job's information and its processes (`IsProcessInJob`,
+    /// `QueryInformationJobObject`), nothing more.
+    const JOB_OBJECT_QUERY: u32 = 0x0004;
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_DUP_HANDLE,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     /// The kernel's TCP connections of one address family, decoded. `None` when the table cannot
@@ -346,12 +351,193 @@ pub mod sys {
     /// process that already runs in a job (the daemon inherits its launcher's job, and every pane
     /// child inherits the daemon's) can only join an empty job, so one job shared by every pane
     /// takes the first pane and refuses the next with ERROR_ACCESS_DENIED.
-    static PANE_JOBS: Mutex<Vec<OwnedHandle>> = Mutex::new(Vec::new());
+    static PANE_JOBS: Mutex<Vec<PaneJob>> = Mutex::new(Vec::new());
     /// Set once a live pane could not be placed in the job: from then on no peer can be told
     /// apart from a pane descendant, so every gated request is refused.
     static ADOPTION_FAILED: AtomicBool = AtomicBool::new(false);
+    /// Set while a recorded vault-off pane whose child still runs has a job this daemon could not
+    /// open by its name: a process in that job cannot be told from one outside every pane, so a
+    /// process in a job this daemon does not know is refused ([`SystemWinProcs::pane_job_of`]).
+    static RECORDED_JOB_LOST: AtomicBool = AtomicBool::new(false);
 
-    fn pane_jobs() -> MutexGuard<'static, Vec<OwnedHandle>> {
+    /// A pane's job, its name, the pid its pane child had when it was placed there, and the
+    /// processes of the job that were given a handle to it (pid, creation time).
+    struct PaneJob {
+        pane: Option<u32>,
+        name: String,
+        job: OwnedHandle,
+        kept: Vec<(u32, u64)>,
+    }
+
+    /// A fresh, unguessable name for a pane job in this logon session's namespace. A daemon that
+    /// takes over (handover, restart) opens the job by the name its vault-off record keeps, so a
+    /// process that left the pane is still found in it (review round 4, M3).
+    fn new_job_name() -> String {
+        format!("Local\\ferryx-pane-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// The name of the job the pane child running as `pane` was placed in by this daemon.
+    pub fn pane_job_name(pane: u32) -> Option<String> {
+        pane_jobs()
+            .iter()
+            .find(|entry| entry.pane == Some(pane))
+            .map(|entry| entry.name.clone())
+    }
+
+    /// Opens the jobs of recorded vault-off panes (pid, job name) that this daemon does not hold
+    /// yet: those an earlier daemon created. A job's name resolves only while some handle to the
+    /// job is open; the processes in it do not keep the name. The pane child holds one (see
+    /// [`adopt_pane`]) and every daemon that opened the job holds one, so the name survives a
+    /// handover and a restart while the pane runs, and a handover after it exited (the successor
+    /// opens it during its boot sweep, while its predecessor still holds it). A job whose name no
+    /// longer resolves is gone from the namespace, and its processes would be outside every known
+    /// job. So every process of a known job is given a handle of its own ([`keep_names`]): the
+    /// name then resolves while any process of the pane lives, also after the pane child exited
+    /// and the daemon died before a successor opened the job (sps n1). A recorded job that still
+    /// cannot be opened while its pane child runs refuses every process in a job this daemon does
+    /// not know ([`RECORDED_JOB_LOST`]). `records` are the pane child's pid, start time and job
+    /// name. Blocking.
+    pub fn open_recorded_jobs(records: &[(u32, Option<u64>, String)]) {
+        let mut jobs = pane_jobs();
+        let mut lost = false;
+        for (pane, started, name) in records {
+            if jobs.iter().any(|entry| &entry.name == name) {
+                continue;
+            }
+            let wide_name = wide(name);
+            // SAFETY: `wide_name` is NUL-terminated and outlives the call; the handle is null
+            // on failure and owned here otherwise.
+            let job: HANDLE = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
+            if job.is_null() {
+                lost |= started.is_some()
+                    && ferryx_foundation::util::process_start_time(*pane) == *started;
+                continue;
+            }
+            jobs.push(PaneJob {
+                pane: Some(*pane),
+                name: name.clone(),
+                // SAFETY: a fresh, valid job handle owned by nobody else.
+                job: unsafe { OwnedHandle::from_raw_handle(job) },
+                kept: Vec::new(),
+            });
+        }
+        RECORDED_JOB_LOST.store(lost, Ordering::SeqCst);
+        keep_names(&mut jobs);
+    }
+
+    /// Gives every process of every known pane job that has none yet a query-only handle to its
+    /// job, so the job's name outlives this daemon for as long as one of them runs. A process
+    /// started since the last call and a pane child that exits before the next one, with this
+    /// daemon dying in between, is the window left.
+    fn keep_names(jobs: &mut [PaneJob]) {
+        for entry in jobs.iter_mut() {
+            for pid in job_processes(&entry.job) {
+                // SAFETY: OpenProcess takes plain values and returns a new handle or null.
+                let handle: HANDLE = unsafe {
+                    OpenProcess(
+                        PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        pid,
+                    )
+                };
+                if handle.is_null() {
+                    continue;
+                }
+                // SAFETY: a fresh, valid process handle owned by nobody else.
+                let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+                let Some(created) = creation_time(&process) else {
+                    continue;
+                };
+                if entry.kept.contains(&(pid, created)) {
+                    continue;
+                }
+                let mut kept: HANDLE = std::ptr::null_mut();
+                // SAFETY: all handles are valid for the call; `kept` is a valid out pointer; the
+                // duplicate lives in that process and is never used here.
+                let given = unsafe {
+                    DuplicateHandle(
+                        GetCurrentProcess(),
+                        entry.job.as_raw_handle(),
+                        process.as_raw_handle(),
+                        &mut kept,
+                        JOB_OBJECT_QUERY,
+                        0,
+                        0,
+                    )
+                };
+                if given != 0 {
+                    entry.kept.push((pid, created));
+                }
+            }
+            entry.kept.retain(|(pid, created)| {
+                open(*pid).ok().and_then(|process| creation_time(&process)) == Some(*created)
+            });
+        }
+    }
+
+    /// The pids of the processes in `job` (up to 1024).
+    fn job_processes(job: &OwnedHandle) -> Vec<u32> {
+        const MAX: usize = 1024;
+        // The list header (two u32) is one usize wide, then the ids.
+        let mut buffer = vec![0usize; 1 + MAX];
+        // SAFETY: `buffer` is writable for the size passed, aligned for the struct, and outlives
+        // the call; a null return-length pointer is allowed.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * std::mem::size_of::<usize>()) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        // SAFETY: the call filled the header; the ids it counts follow it inside `buffer`.
+        let list = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+        let count = (list.NumberOfProcessIdsInList as usize).min(MAX);
+        buffer[1..=count].iter().map(|pid| *pid as u32).collect()
+    }
+
+    /// Which pane job a process is in.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum JobMembership {
+        /// In no pane job.
+        Outside,
+        /// In the job of the pane whose child, still in that job, runs as this pid.
+        Pane(u32),
+        /// In the job of a pane whose child is gone, with the pid that child had (`None` when it
+        /// was not known).
+        ExitedPane(Option<u32>),
+    }
+
+    /// Drops this daemon's handle to the job named `name`, as a daemon that died would.
+    #[cfg(test)]
+    pub fn forget_job(name: &str) {
+        pane_jobs().retain(|entry| entry.name != name);
+    }
+
+    /// Whether a job named `name` can be opened.
+    #[cfg(test)]
+    pub fn job_resolves(name: &str) -> bool {
+        let wide_name = wide(name);
+        // SAFETY: `wide_name` is NUL-terminated and outlives the call; a returned handle is
+        // owned here and closed at once.
+        let job: HANDLE = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
+        if job.is_null() {
+            return false;
+        }
+        // SAFETY: a fresh, valid job handle owned by nobody else.
+        drop(unsafe { OwnedHandle::from_raw_handle(job) });
+        true
+    }
+
+    fn pane_jobs() -> MutexGuard<'static, Vec<PaneJob>> {
         PANE_JOBS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -386,12 +572,20 @@ pub mod sys {
         };
         // `None` when assigned; otherwise the OS error of the failed call.
         let failure = {
-            // SAFETY: null attributes and name create an unnamed job with default security; the
-            // returned handle is null on failure and owned here otherwise.
-            let job: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            let name = new_job_name();
+            let wide_name = wide(&name);
+            // SAFETY: null attributes give default security; `wide_name` is NUL-terminated and
+            // outlives the call; the returned handle is null on failure and owned here otherwise.
+            let job: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), wide_name.as_ptr()) };
+            // SAFETY: reads this thread's last-error value, set by the call just above.
+            let created = unsafe { GetLastError() };
             if job.is_null() {
-                // SAFETY: reads this thread's last-error value, set by the failed call just above.
-                Some(unsafe { GetLastError() })
+                Some(created)
+            } else if created == ERROR_ALREADY_EXISTS {
+                // Somebody made a job of this name first: it is not ours to vouch for.
+                // SAFETY: a valid handle owned here, closed once.
+                drop(unsafe { OwnedHandle::from_raw_handle(job) });
+                Some(created)
             } else {
                 // SAFETY: `job` is a fresh, valid job handle owned by nobody else. No limits are
                 // set, so the job forbids breakaway: a pane's descendants cannot leave it.
@@ -401,9 +595,30 @@ pub mod sys {
                     // SAFETY: reads this thread's last-error value, set by the failed call above.
                     Some(unsafe { GetLastError() })
                 } else {
+                    // The pane child keeps a query-only handle, so the job's name resolves for a
+                    // successor daemon while the pane runs, whatever happened to this daemon.
+                    let mut kept: HANDLE = std::ptr::null_mut();
+                    // SAFETY: all handles are valid for the call; `kept` is a valid out pointer;
+                    // the duplicate lives in the pane child and is never used here.
+                    unsafe {
+                        DuplicateHandle(
+                            GetCurrentProcess(),
+                            job.as_raw_handle(),
+                            process,
+                            &mut kept,
+                            JOB_OBJECT_QUERY,
+                            0,
+                            0,
+                        )
+                    };
                     let mut jobs = pane_jobs();
-                    jobs.retain(|job| !job_is_empty(job));
-                    jobs.push(job);
+                    jobs.retain(|entry| !job_is_empty(&entry.job));
+                    jobs.push(PaneJob {
+                        pane: child.process_id(),
+                        name,
+                        job,
+                        kept: Vec::new(),
+                    });
                     None
                 }
             }
@@ -464,34 +679,82 @@ pub mod sys {
         }
     }
 
-    impl WinProcTable for SystemWinProcs {
-        fn in_pane_job(&self, peer: PeerProcess) -> Result<bool, String> {
+    /// Whether `process` is in any job; `Err` when that cannot be read.
+    fn in_any_job(process: &OwnedHandle) -> Result<bool, String> {
+        let mut inside = 0;
+        // SAFETY: a valid process handle, a null job (any job) and a valid out pointer.
+        let ok =
+            unsafe { IsProcessInJob(process.as_raw_handle(), std::ptr::null_mut(), &mut inside) };
+        if ok == 0 {
+            return Err("its job membership could not be read".into());
+        }
+        Ok(inside != 0)
+    }
+
+    /// Whether `process` is in `job`; `Err` when that cannot be read.
+    fn in_job(process: &OwnedHandle, job: &OwnedHandle) -> Result<bool, String> {
+        let mut inside = 0;
+        // SAFETY: both handles are valid for the call; `inside` is a valid out pointer.
+        let ok =
+            unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut inside) };
+        if ok == 0 {
+            return Err("its job membership could not be read".into());
+        }
+        Ok(inside != 0)
+    }
+
+    /// Whether the job of the pane whose child had `pane` as its pid still holds a process: the
+    /// pane, or a process that left it. A successor knows its predecessor's jobs once it opened
+    /// them by name ([`open_recorded_jobs`]).
+    pub fn pane_job_holds_processes(pane: u32) -> bool {
+        pane_jobs()
+            .iter()
+            .any(|entry| entry.pane == Some(pane) && !job_is_empty(&entry.job))
+    }
+
+    impl SystemWinProcs {
+        /// Which pane job `peer` (still the process created at `peer.start`) is in, and whose.
+        /// `Err` when that cannot be told.
+        pub fn pane_job_of(&self, peer: PeerProcess) -> Result<JobMembership, String> {
             if ADOPTION_FAILED.load(Ordering::SeqCst) {
                 return Err("a pane could not be placed in the pane job".into());
             }
             let jobs = pane_jobs();
-            if jobs.is_empty() {
-                return Ok(false);
+            let lost = RECORDED_JOB_LOST.load(Ordering::SeqCst);
+            if jobs.is_empty() && !lost {
+                return Ok(JobMembership::Outside);
             }
             let process =
                 open(peer.pid).map_err(|_| "the process could not be opened".to_string())?;
             if creation_time(&process) != Some(peer.start) {
                 return Err("its pid was reused".into());
             }
-            for job in jobs.iter() {
-                let mut inside = 0;
-                // SAFETY: both handles are valid for the call; `inside` is a valid out pointer.
-                let ok = unsafe {
-                    IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut inside)
-                };
-                if ok == 0 {
-                    return Err("its job membership could not be read".into());
+            for entry in jobs.iter() {
+                if !in_job(&process, &entry.job)? {
+                    continue;
                 }
-                if inside != 0 {
-                    return Ok(true);
-                }
+                // The pane child's pid names that pane only while the child is in this job: a
+                // reused pid is another process, outside it.
+                let running = entry.pane.filter(|pane| {
+                    open(*pane)
+                        .ok()
+                        .is_some_and(|child| in_job(&child, &entry.job) == Ok(true))
+                });
+                return Ok(
+                    running.map_or(JobMembership::ExitedPane(entry.pane), JobMembership::Pane)
+                );
             }
-            Ok(false)
+            if lost && in_any_job(&process)? {
+                return Err("a vault-off pane's job could not be reopened".into());
+            }
+            Ok(JobMembership::Outside)
+        }
+    }
+
+    impl WinProcTable for SystemWinProcs {
+        fn in_pane_job(&self, peer: PeerProcess) -> Result<bool, String> {
+            self.pane_job_of(peer)
+                .map(|membership| membership != JobMembership::Outside)
         }
     }
 }

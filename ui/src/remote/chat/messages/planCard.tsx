@@ -3,6 +3,7 @@ import { Check, ChevronDown, Copy, ListChecks } from "lucide-react";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { cn } from "../../../lib/cn";
 
+import { tr } from "../../../mail/app/i18n/language";
 /**
  * Proposed plan card (t3code ProposedPlanCard). A `plan` part renders as a
  * badged card with the plan's own first heading as its title, collapsed to a
@@ -60,7 +61,7 @@ export const ProposedPlanCard: React.FC<{
   const long = planIsLong(planMarkdown);
   const [expanded, setExpanded] = useState(!long);
   const [copied, setCopied] = useState(false);
-  const title = proposedPlanTitle(planMarkdown) ?? "Proposed plan";
+  const title = proposedPlanTitle(planMarkdown) ?? tr("Proposed plan", "제안한 계획");
   // The heading became the card's title, so the body is drawn without it.
   const planBody = stripDisplayedPlanMarkdown(planMarkdown);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -86,13 +87,13 @@ export const ProposedPlanCard: React.FC<{
       <div className="flex items-center gap-2 px-3 py-2">
         <span className="inline-flex items-center gap-1 rounded bg-chat-surface-raised px-1.5 py-0.5 text-xs font-medium text-chat-foreground-secondary">
           <ListChecks aria-hidden="true" className="size-3" />
-          Plan
+          {tr("Plan", "계획")}
         </span>
         <h3 className="min-w-0 flex-1 truncate text-sm font-medium text-chat-foreground">{title}</h3>
         <button
           type="button"
           data-testid="plan-copy-button"
-          aria-label={copied ? "Copied" : "Copy plan"}
+          aria-label={copied ? tr("Copied", "복사됨") : tr("Copy plan", "계획 복사")}
           onClick={handleCopy}
           className="flex min-h-9 items-center gap-1 px-2 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
@@ -101,7 +102,7 @@ export const ProposedPlanCard: React.FC<{
           ) : (
             <Copy aria-hidden="true" className="size-3.5" />
           )}
-          {copied ? "Copied" : "Copy"}
+          {copied ? tr("Copied", "복사됨") : tr("Copy", "복사")}
         </button>
         {long && (
           <button
@@ -118,7 +119,7 @@ export const ProposedPlanCard: React.FC<{
                 expanded && "rotate-180",
               )}
             />
-            {expanded ? "Collapse" : "Expand"}
+            {expanded ? tr("Collapse", "접기") : tr("Expand", "펼치기")}
           </button>
         )}
       </div>
@@ -136,7 +137,7 @@ export const ProposedPlanCard: React.FC<{
             onClick={() => setExpanded(true)}
             className="mt-1 text-xs text-chat-link underline underline-offset-2"
           >
-            Show full plan
+            {tr("Show full plan", "계획 전체 보기")}
           </button>
         )}
       </div>

@@ -27,7 +27,7 @@ pub enum ControlOp {
         job: String,
         model: Option<String>,
     },
-    /// `ferryx hub guard`: checks whether a `fap_host` agent command is allowed by autonomy rules.
+    /// `ferryx hub guard`: checks whether an agent pane's command is allowed by autonomy rules.
     GuardCheck {
         token: String,
         program: String,

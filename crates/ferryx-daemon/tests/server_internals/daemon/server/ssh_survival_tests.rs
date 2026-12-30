@@ -653,6 +653,7 @@ async fn ssh_expired_session_settles_exited_and_preserves_agent_identity() {
     let startup = TerminalStartup::AgentResume {
         agent_type: "claude".into(),
         provider_session: before.provider_session.clone().unwrap(),
+        profile: None,
     };
     daemon
         .session_service

@@ -50,6 +50,8 @@ pub struct DaemonPermissionsSnapshot {
     pub bundle_name: Option<String>,
 }
 
+pub const AGENT_LAUNCH_PROFILE_CAPABILITY: &str = "agentLaunchProfileV1";
+
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
 /// handshake already carries its full capability list, so clients skip a follow-up
 /// `GetCapabilities` round trip when a capability is absent.
@@ -483,6 +485,8 @@ pub enum TerminalStartup {
     AgentResume {
         agent_type: String,
         provider_session: AgentProviderSession,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<ferryx_agent_control_proto::LaunchProfile>,
     },
     /// Host-validated continuation. The client names the source session and mode; the host
     /// builds argv and never accepts a client argv array.
@@ -502,6 +506,8 @@ pub enum TerminalStartup {
         args: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<ferryx_agent_control_proto::LaunchProfile>,
     },
     /// A repository's worktree setup command, typed by the user into its settings. The daemon
     /// runs it under `/bin/sh -c` on macOS/Linux and under PowerShell on Windows, then leaves
@@ -926,6 +932,8 @@ pub enum DesktopReferenceChatKind {
     Payload,
     Image,
     WorkspaceFiles,
+    /// The pane's send queue: list, enqueue, edit, remove, send now and retry.
+    Queue,
 }
 
 impl DesktopReferenceChatKind {
@@ -1536,6 +1544,9 @@ pub struct AgentStateReportLine {
     /// The agent says its turn just ended in an error. Absent from older hooks.
     #[serde(default)]
     pub turn_failed: bool,
+    /// Every permission request the agent holds open now. Absent from reporters that do not say.
+    #[serde(default, deserialize_with = "deserialize_lenient_option")]
+    pub permissions: Option<Vec<ferryx_remote_chat::types::PendingPermission>>,
 }
 
 /// What an agent guard rule does with a matching action.

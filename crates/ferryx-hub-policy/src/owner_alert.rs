@@ -1128,6 +1128,36 @@ pub async fn repair_misrouted(
     Ok(repaired)
 }
 
+/// How often overdue reply commitments and report lessons are swept
+/// (docs/design/hub-owner-reporting.md section 5).
+const COMMITMENT_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Posts one follow-up per overdue commitment in the conversation it was made in, on any
+/// messenger, and settles the report lessons nobody objected to for a week.
+pub async fn sweep_commitments(pool: &SqlitePool, now: DateTime<Utc>) {
+    match crate::commitments::sweep(pool, now).await {
+        Ok(follow_ups) => {
+            for follow_up in follow_ups {
+                let Some(outbox_id) = follow_up.outbox_id else {
+                    continue;
+                };
+                let session = crate::commitments::conversation_of(&follow_up.thread_ref);
+                if let Err(error) =
+                    post_queued(pool, outbox_id, &session.storage_key(), &follow_up.body_ko).await
+                {
+                    tracing::warn!(%error, "commitment follow-up remains in the delivery outbox");
+                }
+            }
+        }
+        Err(error) => tracing::warn!(%error, "commitment sweep failed"),
+    }
+    match crate::supervisor::lessons::sweep_report_outcomes(pool, now).await {
+        Ok(0) => {}
+        Ok(settled) => tracing::info!(settled, "report lessons settled helped"),
+        Err(error) => tracing::warn!(%error, "report lesson sweep failed"),
+    }
+}
+
 /// Keeps the outbox moving for the life of the hub: re-addresses misrouted owner alerts once,
 /// then every minute retries stored replies a transport has not taken yet (a Slack outage, a
 /// token that arrived late) and marks owner alerts delivered once their line went out. A
@@ -1143,8 +1173,13 @@ pub async fn serve_delivery(pool: SqlitePool, owner_session: String) {
         Err(error) => tracing::warn!(%error, "owner alert repair failed"),
     }
     let wake = crate::supervisor::role_health::alert_wake();
+    let mut last_sweep: Option<std::time::Instant> = None;
     loop {
         delivery_tick(&pool, &owner_session).await;
+        if last_sweep.is_none_or(|at| at.elapsed() >= COMMITMENT_SWEEP_EVERY) {
+            last_sweep = Some(std::time::Instant::now());
+            sweep_commitments(&pool, Utc::now()).await;
+        }
         let next_tick = tokio::time::sleep(std::time::Duration::from_secs(60));
         tokio::pin!(next_tick);
         loop {
@@ -1255,6 +1290,49 @@ pub async fn delivered(pool: &SqlitePool, item_id: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn an_overdue_promise_made_on_telegram_is_followed_up_in_that_chat_without_slack() {
+        let pool = crate::storage::memory().await.unwrap();
+        let chat = crate::chat::session::SessionKey::new(
+            "telegram",
+            None::<String>,
+            "42",
+            None::<String>,
+            "owner",
+        );
+        let past = chrono::Utc::now() - chrono::Duration::hours(2);
+        crate::commitments::record(
+            &pool,
+            &chat.storage_key(),
+            "outbox:7",
+            "report the deploy",
+            past,
+            None,
+        )
+        .await
+        .unwrap();
+        super::sweep_commitments(&pool, chrono::Utc::now()).await;
+        let queued: Vec<(String, String)> =
+            sqlx::query_as("SELECT session_key, platform FROM chat_outbox")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, vec![(chat.storage_key(), "telegram".to_owned())]);
+    }
+
+    #[test]
+    fn a_commitment_of_an_older_build_still_names_its_slack_thread() {
+        let key = crate::commitments::conversation_of("C1:1.0");
+        assert_eq!(
+            (
+                key.platform.as_str(),
+                key.channel_id.as_str(),
+                key.thread_id.as_deref()
+            ),
+            ("slack", "C1", Some("1.0"))
+        );
+    }
+
     use super::*;
 
     fn no_rules() -> crate::inbox_prefilter::PrefilterRules {

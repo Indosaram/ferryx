@@ -182,6 +182,7 @@ impl DaemonSessionService {
         let startup = TerminalStartup::AgentResume {
             agent_type,
             provider_session,
+            profile: None,
         };
         RESTORE_CLAIM
             .scope(
@@ -214,6 +215,7 @@ impl DaemonSessionService {
                 id: provider_id.to_string(),
                 transcript_path: None,
             },
+            profile: None,
         }));
         let claimed = claim
             .and_then(|claim| self.provider_session_claims.lock().get(&claim).cloned())

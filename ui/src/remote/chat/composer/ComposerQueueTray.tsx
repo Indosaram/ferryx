@@ -9,6 +9,7 @@ import {
   Loader2,
   Pencil,
   Quote,
+  RotateCcw,
   Square,
   Trash2,
   X,
@@ -16,7 +17,9 @@ import {
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import type { HeldMessage } from "../referenceQueue";
-import type { FollowUpMessage } from "../referenceFollowUp";
+import type { ScheduledSendRow } from "../scheduledSendQueue";
+import { queueReasonHold } from "../../../lib/queueReasons";
+import { localized, tr } from "../../../mail/app/i18n/language";
 import type { ReferenceFileReceipt } from "../referenceTypes";
 import { isImeConfirmingKey } from "../imeKeys";
 import { isPromptTooLong, promptLengthMessage } from "./composerLimits";
@@ -40,7 +43,7 @@ export interface ComposerQueueTrayProps {
   readonly onEditHeld?: (id: string, text: string) => void;
   readonly onSendHeld?: (id: string) => void;
   readonly onRemoveHeld?: (id: string) => void;
-  readonly queuedMessages: readonly FollowUpMessage[];
+  readonly queuedMessages: readonly ScheduledSendRow[];
   readonly editingQueuedId: string | null;
   readonly beginQueuedEdit: (messageId: string, messageText: string) => void;
   readonly endQueuedEdit: (restoreDraft: boolean) => void;
@@ -49,10 +52,52 @@ export interface ComposerQueueTrayProps {
   readonly onEditQueued?: (id: string, text: string) => void;
   readonly onRemoveQueued?: (id: string) => void;
   readonly onSendQueuedNow?: (id: string) => void;
+  readonly onRetryQueued?: (id: string) => void;
   readonly onInterruptQueued?: (id: string) => void;
   /** The stash list is drawn inside the card, but an open one keeps the tray's scroll region. */
   readonly stashMenuOpen: boolean;
 }
+
+const TRAY_COPY = localized({
+  en: {
+    state: { queued: "Queued", sending: "Sending", unknown: "Not confirmed", failed: "Not sent" } as Record<ScheduledSendRow["state"], string>,
+    removeStaged: "Remove staged file ",
+    saveQueued: "Save queued message ",
+    cancelEditQueued: "Cancel editing queued message ",
+    retryQueued: "Retry unconfirmed message ",
+    sendQueuedNow: "Send queued message now ",
+    interruptQueued: "Interrupt for queued message ",
+    editQueued: "Edit queued message ",
+    removeQueued: "Remove queued message ",
+    discardQueued: "Discard queued message ",
+    cancelQueued: "Cancel queued message ",
+    heldMessages: "Held messages",
+    heldUnsaved: "Held here — this device could not save them. Send or remove one yourself.",
+    heldSaved: "Held until you send them. Nothing is sent on its own.",
+    editHeld: "Edit held message ",
+    sendHeld: "Send held message ",
+    removeHeld: "Remove held message ",
+  },
+  ko: {
+    state: { queued: "대기 중", sending: "보내는 중", unknown: "확인 안 됨", failed: "보내지 못함" },
+    removeStaged: "첨부 파일 제거 ",
+    saveQueued: "대기 메시지 저장 ",
+    cancelEditQueued: "대기 메시지 편집 취소 ",
+    retryQueued: "확인 안 된 메시지 다시 보내기 ",
+    sendQueuedNow: "대기 메시지 지금 보내기 ",
+    interruptQueued: "중단하고 대기 메시지 보내기 ",
+    editQueued: "대기 메시지 편집 ",
+    removeQueued: "대기 메시지 삭제 ",
+    discardQueued: "대기 메시지 버리기 ",
+    cancelQueued: "대기 메시지 취소 ",
+    heldMessages: "보관 중인 메시지",
+    heldUnsaved: "여기에 보관 중입니다. 이 기기에 저장하지 못했으니 직접 보내거나 삭제하세요.",
+    heldSaved: "보낼 때까지 보관합니다. 자동으로 보내지 않습니다.",
+    editHeld: "보관 메시지 편집 ",
+    sendHeld: "보관 메시지 보내기 ",
+    removeHeld: "보관 메시지 삭제 ",
+  },
+});
 
 /**
  * Everything waiting around the draft, above the message card: draft and lane warnings, staged
@@ -83,6 +128,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
   onEditQueued,
   onRemoveQueued,
   onSendQueuedNow,
+  onRetryQueued,
   onInterruptQueued,
   stashMenuOpen,
 }) => {
@@ -120,7 +166,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
   return (
       <div
         data-testid="chat-composer-extras"
-        className="max-h-[45dvh] overflow-y-auto overscroll-contain scrollbar-sleek"
+        className="min-h-0 shrink overflow-y-auto overscroll-contain scrollbar-sleek"
       >
       {draftUnsaved && (
         <div
@@ -129,7 +175,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
           className="flex items-center gap-2 px-3 pt-2 pb-1 text-xs text-chat-danger"
         >
           <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
-          <span>This draft could not be saved on this device. It stays here until you send it.</span>
+          <span>{tr("This draft could not be saved on this device. It stays here until you send it.", "이 초안을 이 기기에 저장하지 못했습니다. 보낼 때까지 여기에 남아 있습니다.")}</span>
         </div>
       )}
       {warning !== null && (
@@ -223,8 +269,11 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                     className="size-full object-cover"
                   />
                 ) : isImage ? (
-                  <div className="flex size-full items-center justify-center px-1 text-center text-xs text-chat-foreground-secondary">
-                    {att.displayName}
+                  // The name sits below the remove button and is cut at its end, never at its start.
+                  <div className="flex size-full min-w-0 items-end px-1 pb-1 pt-6 text-[11px] leading-tight text-chat-foreground-secondary">
+                    <span className="block w-full truncate" title={att.displayName}>
+                      {att.displayName}
+                    </span>
                   </div>
                 ) : (
                   <>
@@ -244,7 +293,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                 <button
                   type="button"
                   data-testid={`remove-attachment-${id}`}
-                  aria-label={"Remove staged file " + att.displayName}
+                  aria-label={TRAY_COPY.removeStaged + att.displayName}
                   onClick={() => onRemoveAttachment?.(id)}
                   className={cn(
                     "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
@@ -268,7 +317,9 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
       {queuedMessages.length > 0 && (
         <div data-testid="queued-follow-up-list" className="flex flex-col gap-1 px-3 pt-2 pb-1 border-b border-chat-border">
           {queuedMessages.map((message) => {
-            const waiting = message.phase === "queued";
+            const waiting = message.state === "queued";
+            // An unconfirmed or failed message stays until the person decides on it.
+            const settled = message.state === "unknown" || message.state === "failed";
             const editingThis = editingQueuedId === message.id;
             const rowLabel = heldName(message.text);
             return (
@@ -279,7 +330,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
               >
                 <span className="min-w-[140px] flex-1 truncate text-xs text-chat-foreground">{message.text}</span>
                 <span className="shrink-0 text-xs text-chat-foreground-secondary">
-                  {message.phase === "unknown" ? "Not confirmed" : message.phase === "delivering" ? "Sending" : "Queued"}
+                  {(waiting && queueReasonHold(message.reason)) || TRAY_COPY.state[message.state]}
                 </span>
                 <span className="ml-auto flex shrink-0 items-center gap-0.5">
                   {editingThis ? (
@@ -287,7 +338,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                       <button
                         type="button"
                         data-testid={`queued-follow-up-save-${message.id}`}
-                        aria-label={"Save queued message " + rowLabel}
+                        aria-label={TRAY_COPY.saveQueued + rowLabel}
                         disabled={!waiting}
                         onClick={commitQueuedEdit}
                         className={cn("flex items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
@@ -297,7 +348,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                       <button
                         type="button"
                         data-testid={`queued-follow-up-cancel-edit-${message.id}`}
-                        aria-label={"Cancel editing queued message " + rowLabel}
+                        aria-label={TRAY_COPY.cancelEditQueued + rowLabel}
                         onClick={() => endQueuedEdit(true)}
                         className={cn("flex items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
                       >
@@ -306,11 +357,22 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                     </>
                   ) : (
                     <>
+                      {message.state === "unknown" && onRetryQueued && (
+                        <button
+                          type="button"
+                          data-testid={`queued-follow-up-retry-${message.id}`}
+                          aria-label={TRAY_COPY.retryQueued + rowLabel}
+                          onClick={() => onRetryQueued(message.id)}
+                          className={cn("flex items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
+                        >
+                          <RotateCcw aria-hidden="true" className="size-4" />
+                        </button>
+                      )}
                       {waiting && onSendQueuedNow && (
                         <button
                           type="button"
                           data-testid={`queued-follow-up-send-now-${message.id}`}
-                          aria-label={"Send queued message now " + rowLabel}
+                          aria-label={TRAY_COPY.sendQueuedNow + rowLabel}
                           onClick={() => onSendQueuedNow(message.id)}
                           className={cn("flex items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
                         >
@@ -321,7 +383,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                         <button
                           type="button"
                           data-testid={`queued-follow-up-interrupt-${message.id}`}
-                          aria-label={"Interrupt for queued message " + rowLabel}
+                          aria-label={TRAY_COPY.interruptQueued + rowLabel}
                           onClick={() => onInterruptQueued(message.id)}
                           className={cn("flex items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
                         >
@@ -332,7 +394,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                         <button
                           type="button"
                           data-testid={`queued-follow-up-edit-${message.id}`}
-                          aria-label={"Edit queued message " + rowLabel}
+                          aria-label={TRAY_COPY.editQueued + rowLabel}
                           onClick={() => beginQueuedEdit(message.id, message.text)}
                           className={cn("flex items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
                         >
@@ -343,7 +405,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                         <button
                           type="button"
                           data-testid={`queued-follow-up-remove-${message.id}`}
-                          aria-label={"Remove queued message " + rowLabel}
+                          aria-label={TRAY_COPY.removeQueued + rowLabel}
                           onClick={() => onRemoveQueued(message.id)}
                           className={cn("flex items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
                         >
@@ -355,8 +417,8 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                   <button
                     type="button"
                     data-testid={`queued-follow-up-cancel-${message.id}`}
-                    aria-label={"Cancel queued message " + rowLabel}
-                    disabled={!waiting}
+                    aria-label={(settled ? TRAY_COPY.discardQueued : TRAY_COPY.cancelQueued) + rowLabel}
+                    disabled={!waiting && !settled}
                     onClick={() => onCancelQueued?.(message.id)}
                     className={cn("ml-2 flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-danger disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
                   >
@@ -374,13 +436,13 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
           data-testid="chat-composer-held"
           hidden={!heldOpen && editingHeldId === null}
           role="group"
-          aria-label="Held messages"
+          aria-label={TRAY_COPY.heldMessages}
           className={cn("flex flex-col gap-1 px-3 pt-2 pb-1 border-b border-chat-border", !heldOpen && editingHeldId === null && "hidden")}
         >
           <span className="text-xs text-chat-foreground-secondary">
             {heldUnsaved
-              ? "Held here — this device could not save them. Send or remove one yourself."
-              : "Held until you send them. Nothing is sent on its own."}
+              ? TRAY_COPY.heldUnsaved
+              : TRAY_COPY.heldSaved}
           </span>
           {heldMessages.map((message) => {
             const sending = heldSendingIds.includes(message.id);
@@ -393,7 +455,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                 {editingHeldId === message.id ? (
                   <input
                     data-testid={`held-message-input-${message.id}`}
-                    aria-label={"Edit held message " + heldName(message.text)}
+                    aria-label={TRAY_COPY.editHeld + heldName(message.text)}
                     className={cn(
                       "min-w-0 flex-1 rounded-md border border-chat-border bg-chat-screen px-2 py-1 text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                       dc.optionInput,
@@ -417,7 +479,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                   <button
                     type="button"
                     data-testid={`held-message-send-${message.id}`}
-                    aria-label={"Send held message " + heldName(message.text)}
+                    aria-label={TRAY_COPY.sendHeld + heldName(message.text)}
                     disabled={sending || editingHeldId === message.id}
                     onClick={() => onSendHeld?.(message.id)}
                     className={cn("flex items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
@@ -431,7 +493,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                   <button
                     type="button"
                     data-testid={`held-message-edit-${message.id}`}
-                    aria-label={"Edit held message " + heldName(message.text)}
+                    aria-label={TRAY_COPY.editHeld + heldName(message.text)}
                     disabled={sending}
                     onClick={() => (editingHeldId === message.id ? commitHeldEdit() : beginHeldEdit(message))}
                     className={cn("flex items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
@@ -441,7 +503,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                   <button
                     type="button"
                     data-testid={`held-message-remove-${message.id}`}
-                    aria-label={"Remove held message " + heldName(message.text)}
+                    aria-label={TRAY_COPY.removeHeld + heldName(message.text)}
                     disabled={sending}
                     onClick={() => onRemoveHeld?.(message.id)}
                     className={cn("ml-2 flex items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-danger disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
@@ -471,7 +533,7 @@ export const ComposerStashMenu: React.FC<{
             <div
               data-testid="composer-stash-menu"
               role="menu"
-              aria-label="Stashed prompts"
+              aria-label={tr("Stashed prompts", "임시 저장한 프롬프트")}
               className="flex flex-col gap-1 px-2 pt-2"
             >
               {stashes.map((entry) => (
@@ -571,7 +633,7 @@ export const ComposerCitationChips: React.FC<{
                   {citationEdit !== null && citationEdit.index === index ? (
                     <input
                       data-testid={`citation-comment-input-${index}`}
-                      aria-label="Citation comment"
+                      aria-label={tr("Citation comment", "인용 코멘트")}
                       autoFocus
                       value={citationEdit.comment}
                       onChange={(event) => setCitationEdit({ index, comment: event.currentTarget.value })}
@@ -592,7 +654,7 @@ export const ComposerCitationChips: React.FC<{
                     <button
                       type="button"
                       data-testid={`citation-comment-save-${index}`}
-                      aria-label="Save citation comment"
+                      aria-label={tr("Save citation comment", "인용 코멘트 저장")}
                       onClick={saveCitationComment}
                       className={cn(
                         "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
@@ -605,7 +667,7 @@ export const ComposerCitationChips: React.FC<{
                     <button
                       type="button"
                       data-testid={`citation-comment-edit-${index}`}
-                      aria-label={span.comment.length > 0 ? "Edit citation comment" : "Add citation comment"}
+                      aria-label={span.comment.length > 0 ? tr("Edit citation comment", "인용 코멘트 편집") : tr("Add citation comment", "인용 코멘트 추가")}
                       onClick={() => setCitationEdit({ index, comment: span.comment })}
                       className={cn(
                         "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",

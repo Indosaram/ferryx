@@ -5,6 +5,7 @@
 //! a command counts, and callers pass only the owner's own words (never forwarded, webhook or
 //! agent text).
 
+use super::pane_host::PaneActivity;
 pub use crate::control_state::supervisor_stopped as is_stopped;
 pub use crate::runtime_signals::{announce_stop_change, stop_changes};
 use std::sync::Arc;
@@ -16,7 +17,6 @@ use super::admission::ActorContext;
 use super::autonomy_rules::{self, Action, Decision};
 use super::delivery_report;
 use super::goal_delivery::{self, Mode};
-use super::orchestration::AgentHost;
 use super::owner_decision::{self, OwnerDecision};
 use super::questions;
 use super::run_queue::{RunQueue, RUN_UNCONFIRMED};
@@ -28,7 +28,6 @@ use crate::error::{HubError, Result};
 use crate::running_bot::BotSlot;
 use crate::storage::{now_rfc3339, WriteTx};
 
-static HOST: BotSlot<Arc<dyn AgentHost>> = BotSlot::new();
 static CONTROL: BotSlot<Arc<dyn AgentControl>> = BotSlot::new();
 static QUEUE: BotSlot<RunQueue> = BotSlot::new();
 
@@ -54,11 +53,6 @@ async fn settled(turns: Vec<crate::chat::turns::StoppedTurn>) -> usize {
     #[cfg(any(test, feature = "test-support"))]
     let within = SETTLE_WITHIN.try_with(|wait| *wait).unwrap_or(within);
     crate::chat::turns::settled(turns, within).await
-}
-
-/// Gives "stop everything" the host whose runs it must stop.
-pub fn install_agent_host(host: Arc<dyn AgentHost>) {
-    HOST.set(host);
 }
 
 /// Gives "stop everything" the control that stops workers running in terminal panes.
@@ -342,9 +336,9 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
         }
     };
     announce_stop_change();
-    let runs: Vec<(String, Option<String>)> = sqlx::query_as(
+    let runs: Vec<(String, Option<String>, bool)> = sqlx::query_as(
         "UPDATE supervisor_goal_runs SET state = 'stopped', ended_at = ?
-          WHERE state = 'running' RETURNING run_id, fap_thread",
+          WHERE state = 'running' RETURNING run_id, fap_thread, pane_state IS NOT NULL",
     )
     .bind(&now)
     .fetch_all(pool)
@@ -368,16 +362,32 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     // A bot turn already under way is work too.
     let turns = crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
     outcome.stopped += turns.len();
-    if let Some(core) = super::core_agent::installed() {
-        outcome.failed.extend(core.stop_running_turns().await);
+    // The supervisor sessions' turns get the same stop as the single Stop.
+    if let Some(messages) = super::messages::installed() {
+        // Boxed as a `dyn Future + Send`: every messenger loop awaits owner commands, and the
+        // sessions' stop (interrupt, restart, the owner's alert through the report gate and its
+        // judge's model process) inlined into their types nests past the compiler's Send check
+        // (E0275). It never calls back into owner commands: depth, not recursion.
+        let stopping: std::pin::Pin<
+            Box<dyn std::future::Future<Output = (usize, Vec<String>)> + Send + '_>,
+        > = Box::pin(messages.stop_every_turn());
+        let (stopped, failed) = stopping.await;
+        outcome.stopped += stopped;
+        outcome.failed.extend(failed);
     }
-    let host = HOST.get();
-    for (run_id, thread) in runs {
-        // A run without a thread never reached its harness; marking it stopped is all.
-        let result = match (thread, &host) {
-            (None, _) => Ok(()),
-            (Some(thread), Some(host)) => host.stop(&thread).await.map_err(|e| e.to_string()),
-            (Some(_), None) => Err("no agent host is running".to_owned()),
+    let queue = QUEUE.get();
+    for (run_id, thread, in_pane) in runs {
+        // A run without a session never reached its agent; marking it stopped is all. A worker
+        // pane gets its interrupt and then exits. A thread an earlier build started on its own
+        // harness host cannot be reached from this version: it is named, never guessed stopped.
+        let result = match (thread, in_pane, &queue) {
+            (None, ..) => Ok(()),
+            (Some(session), true, Some(queue)) => queue.stop_pane(&session).await,
+            (Some(_), true, None) => Err("no run queue is running".to_owned()),
+            (Some(_), false, _) => Err(
+                "it ran on the harness host of an earlier version, which this version cannot stop"
+                    .to_owned(),
+            ),
         };
         match result {
             Ok(()) => outcome.stopped += 1,
@@ -397,8 +407,14 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
             request_id: format!("{goal_id}-stop-all-{now}"),
         };
         let remote = (host_id != LOCAL_HOST_ID).then_some(host_id.as_str());
+        // The owner's own pane is never closed: the stop counts once the pane left "working".
         match control.execute(remote, op).await {
-            Ok(_) => outcome.stopped += 1,
+            Ok(_) if left_working(control.as_ref(), remote, &session_id).await => {
+                outcome.stopped += 1
+            }
+            Ok(_) => outcome
+                .failed
+                .push(format!("pane {session_id}: asked to stop, still working")),
             Err(error) => outcome.failed.push(format!("pane {session_id}: {error}")),
         }
     }
@@ -411,6 +427,39 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
             .push(format!("{unsettled} turn(s) are still ending"));
     }
     Ok(outcome)
+}
+
+/// How long a stopped owner pane may take to leave "working".
+const OWNER_PANE_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the pane `session_id` reads anything but working within [`OWNER_PANE_STOP_WAIT`].
+async fn left_working(control: &dyn AgentControl, remote: Option<&str>, session_id: &str) -> bool {
+    let deadline = tokio::time::Instant::now() + OWNER_PANE_STOP_WAIT;
+    loop {
+        let read = control
+            .execute(
+                remote,
+                AgentOp::Read {
+                    session_id: session_id.to_owned(),
+                },
+            )
+            .await;
+        // Only a pane that reads idle or blocked has stopped; an unknown or misfit answer has not.
+        match read
+            .map_err(|error| error.to_string())
+            .and_then(|read| PaneActivity::of_read(&read))
+        {
+            Ok(PaneActivity::Idle | PaneActivity::Blocked) => return true,
+            Ok(PaneActivity::Working | PaneActivity::Unknown) => {}
+            Err(error) => {
+                tracing::error!(%error, session_id, "a stopped pane's state could not be read")
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 }
 
 /// Lifts a stop, every harness fence known here and the quota block of every lane; returns whether
@@ -514,7 +563,7 @@ pub async fn jobs_elsewhere(
 
 async fn status(pool: &SqlitePool) -> Result<String> {
     let stopped = is_stopped(pool).await?;
-    let core_up = crate::chat::owner_turn::engine().is_some();
+    let core_up = super::messages::installed().is_some();
     let live = live_runs(pool).await?;
     let queued: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_goal_runs WHERE state = 'queued'")
@@ -525,7 +574,8 @@ async fn status(pool: &SqlitePool) -> Result<String> {
     )
     .fetch_one(pool)
     .await?;
-    let used = usage_limits::used_today(pool, Utc::now()).await?;
+    let now = Utc::now();
+    let (used_ko, used_en) = usage_limits::today(pool, now).await?.words();
     let limit = usage_limits::limit(pool, Scope::Day)
         .await?
         .map_or_else(String::new, |max| format!(" / {max}"));
@@ -534,11 +584,11 @@ async fn status(pool: &SqlitePool) -> Result<String> {
     let core = pick(core_up, ["정상", "up"], ["멈춤", "down"]);
     Ok(crate::locale::text(
         &format!(
-            "상태: {}, 두뇌 {}. 실행 {live}, 대기 {queued}, 열린 작업 {open}. 오늘 사용량 {used}{limit} 토큰.",
+            "상태: {}, 두뇌 {}. 실행 {live}, 대기 {queued}, 열린 작업 {open}. 오늘 사용량 {used_ko}{limit} 토큰.",
             work[0], core[0]
         ),
         &format!(
-            "Status: {}, core {}. Running {live}, queued {queued}, open tasks {open}. Used today: {used}{limit} tokens.",
+            "Status: {}, core {}. Running {live}, queued {queued}, open tasks {open}. Used today: {used_en}{limit} tokens.",
             work[1], core[1]
         ),
     ))
@@ -956,6 +1006,25 @@ pub async fn handle(pool: &SqlitePool, text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_owner_pane_stop_counts_only_once_the_pane_left_working() {
+        use super::PaneActivity;
+        use serde_json::json;
+        let of = |reply| PaneActivity::of_read(&reply);
+        assert_eq!(
+            of(json!({"session": {"state": "working"}})),
+            Ok(PaneActivity::Working)
+        );
+        assert_eq!(
+            of(json!({"session": {"state": "idle"}})),
+            Ok(PaneActivity::Idle)
+        );
+        assert_eq!(of(json!({"session": {}})), Ok(PaneActivity::Unknown));
+        // A misfit answer is an error, which the stop counts as still working.
+        assert!(of(json!({"state": "idle"})).is_err());
+        assert!(of(json!({"session": {"state": 3}})).is_err());
+    }
+
     use super::*;
 
     #[test]

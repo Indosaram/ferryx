@@ -641,14 +641,21 @@ struct InputLedger {
     /// Last mark issued; marks count up across every session.
     issued: u64,
     sessions: HashMap<String, SessionInputs>,
+    /// When this bus began recording inputs (bus clock, ms): nothing earlier is known.
+    since_ms: i64,
 }
 
 #[derive(Default)]
 struct SessionInputs {
-    /// (mark, request id of the input; `None` when it had none).
-    marks: VecDeque<(u64, Option<String>)>,
+    /// (mark, request id of the input, `None` when it had none; bus clock when it arrived).
+    marks: VecDeque<(u64, Option<String>, i64)>,
     /// Highest mark that fell out of `marks`.
     evicted_through: u64,
+    /// When the newest mark that fell out of `marks` arrived (bus clock, ms).
+    evicted_ms: i64,
+    /// The marks of `marks` that answered an open prompt: such keys continue the turn that
+    /// asked, they start none.
+    answers: VecDeque<u64>,
     /// The newest mark of any request, raw keys included. Never evicted.
     last: Option<LastMark>,
 }
@@ -733,6 +740,25 @@ impl ConversationGuardError {
     }
 }
 
+/// The agent holding one pane, as far as the typing gate cares.
+#[derive(Debug, Clone, Copy)]
+struct AgentPresence {
+    /// [`AgentEventBus::head`] when the agent was first seen in the pane: readings at or before
+    /// it are older than the agent.
+    since: u64,
+    /// The agent's own hook or extension reports its state, so only its own idle proves it booted.
+    reports: bool,
+    booted: bool,
+    /// The agent ran before this daemon started (a handover or an adopted pane): an idle screen
+    /// proves it is up, even one read before this bus first saw it, as its own report of that
+    /// idle may have gone to the earlier daemon.
+    adopted: bool,
+    /// Which arrival on this bus this is: a later agent in the same pane has a higher one.
+    arrival: u64,
+    /// This bus's clock when the agent was first seen in the pane.
+    noted_ms: i64,
+}
+
 /// Retained agent-control observations. Publishing also forwards a slim machine event when the
 /// machine stream is attached.
 pub struct AgentEventBus {
@@ -741,6 +767,17 @@ pub struct AgentEventBus {
     /// Latest observed `provider_session_id` per PTY session, populated from agent hooks and
     /// session discovery probes. Used to enforce `expected_conversation_id` preconditions.
     provider_sessions: Mutex<HashMap<String, String>>,
+    /// The permission requests each session's agent holds open, as its extension last reported.
+    permissions: Mutex<HashMap<String, Vec<ferryx_remote_chat::types::PendingPermission>>>,
+    /// The agent each pane holds now, as the daemon last said, with whether it finished starting.
+    agents: Mutex<HashMap<String, AgentPresence>>,
+    /// Panes whose agent started before this daemon did ([`AgentEventBus::note_adopted`]).
+    adopted: Mutex<std::collections::HashSet<String>>,
+    /// When each session's agent last reported its own state (bus clock, ms), repeated reports
+    /// of the same state included: a turn that keeps reporting is running.
+    reported: Mutex<HashMap<String, i64>>,
+    /// Counts agent arrivals, so each one is told apart from the next in the same pane.
+    arrivals: std::sync::atomic::AtomicU64,
     /// Latest structured child result report per session (including 3-way exit classifications).
     child_results: Mutex<HashMap<String, ChildResultReport>>,
     /// Broadcast channel for structured child result reports so multi-session waiters wake
@@ -762,9 +799,16 @@ pub struct AgentEventBus {
     removed_tx: broadcast::Sender<(String, u64)>,
     /// Advisory `referenceHistoryChanged` frames. A relay forwards these bytes opaquely.
     history_tx: broadcast::Sender<String>,
+    /// The panes a person pressed an interrupt key in (Ctrl-C, or Escape alone), outside any
+    /// `Stop` request: their typed messages are stopped, not left running until judged.
+    interrupts_tx: broadcast::Sender<String>,
     machine_events: Mutex<Option<Arc<dyn MachineEventSink>>>,
     local_sequence: Mutex<u64>,
     inputs: Mutex<InputLedger>,
+    /// Per pane, the reading a turn-over proof covers: the agent reported itself working, but the
+    /// transcript shows that turn ended, so it takes input while only background work goes on
+    /// ([`AgentEventBus::note_turn_over`]).
+    turn_over: Mutex<HashMap<String, i64>>,
     /// How often the per-session readers (`latest`, `state_of`) took the log lock.
     #[cfg(any(test, feature = "test-support"))]
     reader_locks: std::sync::atomic::AtomicU64,
@@ -958,6 +1002,7 @@ impl AgentEventBus {
         let (tx, _) = broadcast::channel(capacity);
         let (history_tx, _) = broadcast::channel(64);
         let (removed_tx, _) = broadcast::channel(64);
+        let (interrupts_tx, _) = broadcast::channel(64);
         let (child_result_tx, _) = broadcast::channel(64);
         Self {
             log: Mutex::new(Log {
@@ -984,15 +1029,25 @@ impl AgentEventBus {
             tx,
             removed_tx,
             history_tx,
+            interrupts_tx,
             machine_events: Mutex::new(None),
             local_sequence: Mutex::new(0),
-            inputs: Mutex::new(InputLedger::default()),
+            inputs: Mutex::new(InputLedger {
+                since_ms: now_ms(),
+                ..InputLedger::default()
+            }),
+            turn_over: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             reader_locks: std::sync::atomic::AtomicU64::new(0),
             instance: OnceLock::new(),
             now_ms,
             leases: Mutex::new(HashMap::new()),
             provider_sessions: Mutex::new(HashMap::new()),
+            permissions: Mutex::new(HashMap::new()),
+            agents: Mutex::new(HashMap::new()),
+            adopted: Mutex::new(std::collections::HashSet::new()),
+            reported: Mutex::new(HashMap::new()),
+            arrivals: std::sync::atomic::AtomicU64::new(0),
             child_results: Mutex::new(HashMap::new()),
             child_result_tx,
         }
@@ -1017,6 +1072,31 @@ impl AgentEventBus {
         self.child_result_tx.subscribe()
     }
 
+    /// Replaces the permission requests the session's agent says it holds open.
+    pub fn set_permissions(
+        &self,
+        session_id: &str,
+        pending: Vec<ferryx_remote_chat::types::PendingPermission>,
+    ) {
+        let mut permissions = self.permissions.lock();
+        if pending.is_empty() {
+            permissions.remove(session_id);
+        } else {
+            permissions.insert(session_id.to_string(), pending);
+        }
+    }
+
+    pub fn permissions(
+        &self,
+        session_id: &str,
+    ) -> Vec<ferryx_remote_chat::types::PendingPermission> {
+        self.permissions
+            .lock()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Records (or clears, when `None` or empty) the latest observed `provider_session_id` for a
     /// PTY session. Populated from agent hooks and session discovery probes.
     pub fn set_provider_session_id(&self, session_id: &str, provider_session_id: Option<&str>) {
@@ -1037,6 +1117,120 @@ impl AgentEventBus {
     /// Returns the latest observed `provider_session_id` for `session_id`, if known.
     pub fn provider_session_id(&self, session_id: &str) -> Option<String> {
         self.provider_sessions.lock().get(session_id).cloned()
+    }
+
+    /// Records whether an agent holds `session_id` now. An agent that takes the pane starts
+    /// booting at the current head; one that leaves it takes its conversation with it, so a send
+    /// bound to that conversation can never land in whatever runs next. `reports` says the
+    /// agent's own hook or extension reported a state since it took the pane.
+    pub fn note_agent(&self, session_id: &str, present: bool, reports: bool) {
+        if !present {
+            if self.agents.lock().remove(session_id).is_some() {
+                self.provider_sessions.lock().remove(session_id);
+                self.permissions.lock().remove(session_id);
+            }
+            self.adopted.lock().remove(session_id);
+            return;
+        }
+        let since = self.head();
+        let adopted = self.adopted.lock().contains(session_id);
+        // An idle report the agent itself made already proves it is up, even when it was read
+        // before its presence was noted here: the presence feed and the observer both wake on
+        // the same agent state, in either order, and a hooked agent that is idle reports nothing
+        // more. A screen-only idle read before the presence may still be the shell's.
+        let idle = self.latest(session_id).is_some_and(|reading| {
+            reading.state == AgentControlState::Idle
+                && reading.prompt_id.is_none()
+                && (adopted || reading.state_source == AgentStateSource::Provider)
+        });
+        let mut agents = self.agents.lock();
+        let presence = agents
+            .entry(session_id.to_string())
+            .or_insert_with(|| AgentPresence {
+                // An agent an earlier daemon started is settled by any reading of this run, and
+                // already by an idle one read before.
+                since: if adopted { 0 } else { since },
+                reports: false,
+                booted: idle,
+                adopted,
+                arrival: self
+                    .arrivals
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(1),
+                noted_ms: (self.now_ms)(),
+            });
+        presence.reports |= reports;
+    }
+
+    /// `session_id`'s pane ran before this daemon started (a handover passed it on, or it was
+    /// adopted): an agent in it may have been idle for long, and its own report of that idle went
+    /// to the earlier daemon. An idle screen reading, even one read before the agent is noted,
+    /// proves it is up.
+    pub fn note_adopted(&self, session_id: &str) {
+        self.adopted.lock().insert(session_id.to_string());
+        let idle = self.latest(session_id).is_some_and(|reading| {
+            reading.state == AgentControlState::Idle && reading.prompt_id.is_none()
+        });
+        if let Some(presence) = self.agents.lock().get_mut(session_id) {
+            presence.adopted = true;
+            presence.since = 0;
+            presence.booted |= idle;
+        }
+    }
+
+    /// Names the agent holding `session_id` now, as this bus run saw it arrive. A send queued
+    /// under one mark is never bound to the conversation of an agent with another: that agent
+    /// started after the send was written.
+    pub fn agent_mark(&self, session_id: &str) -> Option<String> {
+        let arrival = self.agents.lock().get(session_id)?.arrival;
+        Some(format!("{}:{arrival}", self.instance()))
+    }
+
+    /// The agent of `session_id` left the pane, or its process ended: forget it and its
+    /// conversation.
+    pub fn agent_left(&self, session_id: &str) {
+        self.agents.lock().remove(session_id);
+        self.adopted.lock().remove(session_id);
+        self.provider_sessions.lock().remove(session_id);
+        self.permissions.lock().remove(session_id);
+    }
+
+    /// Whether the agent holding `session_id` finished starting: it was read idle, with no prompt,
+    /// after it took the pane, from its own report when it reports at all. A quiet screen before
+    /// the agent started never counts.
+    pub fn agent_booted(&self, session_id: &str) -> bool {
+        self.agents
+            .lock()
+            .get(session_id)
+            .is_some_and(|presence| presence.booted)
+    }
+
+    /// The bus clock when the agent holding `session_id` was first seen, while it is one that
+    /// has not booted by a reading and does not report its own state: only then may a quiet
+    /// screen settle it (`delivery::pane_verdict`).
+    pub fn unreported_agent_noted_ms(&self, session_id: &str) -> Option<i64> {
+        self.agents
+            .lock()
+            .get(session_id)
+            .filter(|presence| !presence.booted && !presence.reports)
+            .map(|presence| presence.noted_ms)
+    }
+
+    fn note_boot_reading(&self, observation: &AgentObservation) {
+        let mut agents = self.agents.lock();
+        let Some(presence) = agents.get_mut(&observation.session_id) else {
+            return;
+        };
+        if !presence.booted
+            && observation.sequence > presence.since
+            && observation.state == AgentControlState::Idle
+            && observation.prompt_id.is_none()
+            && (observation.state_source == AgentStateSource::Provider
+                || !presence.reports
+                || presence.adopted)
+        {
+            presence.booted = true;
+        }
     }
 
     /// Enforces an `expected_conversation_id` precondition for `session_id`.
@@ -1233,6 +1427,18 @@ impl AgentEventBus {
         self.removed_tx.subscribe()
     }
 
+    /// A person pressed an interrupt key in `session_id`.
+    pub fn note_interrupt(&self, session_id: &str) {
+        // No subscriber is the ordinary case on a bus that records no turns.
+        let _ = self.interrupts_tx.send(session_id.to_string());
+    }
+
+    /// The panes interrupted from now on ([`Self::note_interrupt`]). A lagged receiver no
+    /// longer knows which panes were interrupted; their turns are judged as usual.
+    pub fn subscribe_interrupts(&self) -> broadcast::Receiver<String> {
+        self.interrupts_tx.subscribe()
+    }
+
     /// Subscribe before a history frame is published. A lagged receiver only loses hints.
     pub fn subscribe_history(&self) -> broadcast::Receiver<String> {
         self.history_tx.subscribe()
@@ -1252,6 +1458,67 @@ impl AgentEventBus {
 
     pub fn latest(&self, session_id: &str) -> Option<AgentObservation> {
         self.reader_log().latest.get(session_id).cloned()
+    }
+
+    /// Records that the turn behind `reading` (a working report of the agent's own) is over: the
+    /// agent's transcript ends it (its final answer, or the interrupt) and only work it left in
+    /// the background goes on. Agents such as maho keep reporting working while a background
+    /// shell or monitor runs, which held every message for as long as that work ran. The proof
+    /// covers that working episode (its `state_since_ms`) until the next turn can have begun:
+    /// input reaching the pane ([`Self::note_input`]), a new report of the agent's own
+    /// ([`Self::end_turn_over`]), or any reading that is not working. An agent that goes from one
+    /// turn to the next without reporting idle keeps the same `state_since_ms`, so the episode
+    /// alone cannot tell the turns apart. A reading taken before the pane's newest input may
+    /// predate the turn that input started, so it proves nothing. The reading is sent again so
+    /// every waiter re-judges the pane.
+    pub fn note_turn_over(&self, reading: &AgentObservation) {
+        let Some(since) = reading.state_since_ms else {
+            return;
+        };
+        // Any source: a screen-read working state whose turn the transcript shows over is as stale
+        // as a provider's (TableTest AnswerThenReporterSilent: the prompt closing read working).
+        if reading.state != AgentControlState::Working {
+            return;
+        }
+        // Held across the input check: `note_input` removes the proof under this lock after its
+        // mark is issued, so a proof is either refused here or removed there.
+        let mut turn_over = self.turn_over.lock();
+        let input_after = self
+            .inputs
+            .lock()
+            .sessions
+            .get(&reading.session_id)
+            .and_then(|session| session.last)
+            .is_some_and(|last| reading.sequence <= last.head);
+        if input_after {
+            return;
+        }
+        let previous = turn_over.insert(reading.session_id.clone(), since);
+        drop(turn_over);
+        if previous != Some(since) {
+            let _ = self.tx.send(reading.clone());
+        }
+    }
+
+    /// Ends the turn-over proof of `session_id`: the agent reported its own state again while the
+    /// proof stood, which is a new turn (a background job woke it) unless the report says
+    /// otherwise, and an agent that reports working twice without idle gives nothing else to
+    /// tell the turns apart ([`Self::note_turn_over`]).
+    pub fn end_turn_over(&self, session_id: &str) {
+        self.turn_over.lock().remove(session_id);
+    }
+
+    /// Whether `reading` is a working report of a turn its transcript showed over
+    /// ([`Self::note_turn_over`]).
+    pub fn turn_over_covers(&self, reading: &AgentObservation) -> bool {
+        reading.state == AgentControlState::Working
+            && reading.state_since_ms.is_some()
+            && self.turn_over.lock().get(&reading.session_id) == reading.state_since_ms.as_ref()
+    }
+
+    /// When `session_id`'s agent last reported its own state, repeated reports included.
+    pub fn provider_reported_ms(&self, session_id: &str) -> Option<i64> {
+        self.reported.lock().get(session_id).copied()
     }
 
     /// The session's current state, without copying its reading.
@@ -1368,6 +1635,9 @@ impl AgentEventBus {
         log.retained.retain(|row| row.session_id != session_id);
         drop(log);
         self.provider_sessions.lock().remove(session_id);
+        self.permissions.lock().remove(session_id);
+        self.agents.lock().remove(session_id);
+        self.adopted.lock().remove(session_id);
         self.lines.lock().newest.remove(session_id);
         let input = self.inputs.lock().sessions.remove(session_id).is_some();
         let sink = self.removal_sink.lock().clone();
@@ -1726,8 +1996,84 @@ impl AgentEventBus {
     /// Record that input under `request_id` (`None`: raw keys) is reaching `session_id`. Every
     /// writer calls it right before its bytes go out: the per-target input queue's writer for
     /// chat, agent-control and phone input, and each raw write path for keystrokes and pastes.
+    /// The transcript shows the turn of `request_id`'s input begun and over. When that input is
+    /// still the newest one that reached the pane, it no longer waits for a reading allocated
+    /// after it: an agent whose reporter stopped publishing (a reload of its extension,
+    /// sps-fix3-queue: the provider reading stayed idle from before the input) otherwise held
+    /// every later message `AGENT_BUSY` for ever. Any newer input (another request, raw keys)
+    /// keeps its own mark, so nothing is typed into a turn that input may have started.
+    pub fn note_input_answered(&self, session_id: &str, request_id: &str) {
+        let mut ledger = self.inputs.lock();
+        let Some(session) = ledger.sessions.get_mut(session_id) else {
+            return;
+        };
+        // Its own input is the newest, or only answers to the prompt its turn opened followed it
+        // (sps-fix3-queue, nirvana g1-q: the hub's answer "g1-q-answer" stayed the newest mark
+        // and held the next message `AGENT_BUSY` for ever).
+        let own = session
+            .marks
+            .iter()
+            .rev()
+            .find(|(mark, _, _)| !session.answers.contains(mark))
+            .is_some_and(|(_, id, _)| id.as_deref() == Some(request_id));
+        if own {
+            session.last = None;
+        }
+    }
+
+    /// The pane's own evidence (its screen shows no prompt, its transcript the turn over) found
+    /// the prompt this bus still holds closed, and no reading said so: it is published closed.
+    pub fn close_prompt(&self, session_id: &str) -> bool {
+        let Some(reading) = self.latest(session_id) else {
+            return false;
+        };
+        if reading.prompt_id.is_none() && reading.state != AgentControlState::Blocked {
+            return false;
+        }
+        let mut draft = draft_of(&reading);
+        draft.prompt_id = None;
+        draft.kind = None;
+        draft.state = AgentControlState::Idle;
+        draft.state_source = AgentStateSource::Screen;
+        self.publish(draft);
+        true
+    }
+
     pub fn note_input(&self, session_id: &str, request_id: Option<&str>) {
+        self.mark_input(session_id, request_id, false);
+    }
+
+    /// The newest input mark of `session_id` that no reading or answered turn has covered yet,
+    /// and when it went out.
+    pub fn input_awaiting(&self, session_id: &str) -> Option<(u64, tokio::time::Instant)> {
+        let ledger = self.inputs.lock();
+        let last = ledger.sessions.get(session_id)?.last?;
+        Some((last.mark, last.at))
+    }
+
+    /// The pane's own evidence (its transcript, screen and process) shows that the input `mark`
+    /// started no turn that still runs: it no longer waits for a reading. A newer input keeps
+    /// its own mark. Returns whether `mark` was still the newest.
+    pub fn settle_input(&self, session_id: &str, mark: u64) -> bool {
+        let mut ledger = self.inputs.lock();
+        let Some(session) = ledger.sessions.get_mut(session_id) else {
+            return false;
+        };
+        if session.last.is_some_and(|last| last.mark == mark) {
+            session.last = None;
+            return true;
+        }
+        false
+    }
+
+    /// [`Self::note_input`] for the keys that answer a prompt open in `session_id`.
+    pub fn note_answer_input(&self, session_id: &str, request_id: &str) {
+        self.mark_input(session_id, Some(request_id), true);
+    }
+
+    fn mark_input(&self, session_id: &str, request_id: Option<&str>, answer: bool) {
         let at = tokio::time::Instant::now();
+        let at_ms = (self.now_ms)();
         let mark = {
             let mut guard = self.inputs.lock();
             let ledger = &mut *guard;
@@ -1736,12 +2082,18 @@ impl AgentEventBus {
             let session = ledger.sessions.entry(session_id.to_string()).or_default();
             session
                 .marks
-                .push_back((mark, request_id.map(str::to_string)));
+                .push_back((mark, request_id.map(str::to_string), at_ms));
+            if answer {
+                session.answers.push_back(mark);
+            }
             while session.marks.len() > INPUT_MARKS_PER_SESSION {
-                if let Some((evicted, _)) = session.marks.pop_front() {
+                if let Some((evicted, _, evicted_ms)) = session.marks.pop_front() {
                     session.evicted_through = session.evicted_through.max(evicted);
+                    session.evicted_ms = session.evicted_ms.max(evicted_ms);
                 }
             }
+            let through = session.evicted_through;
+            session.answers.retain(|kept| *kept > through);
             session.last = Some(LastMark {
                 mark,
                 at,
@@ -1752,15 +2104,20 @@ impl AgentEventBus {
         // Read after the mark exists, so a reading allocated before the input went out is never
         // newer than it. Until this lands the mark counts as unobserved, which is conservative.
         let head = self.head();
-        let mut ledger = self.inputs.lock();
-        if let Some(last) = ledger
-            .sessions
-            .get_mut(session_id)
-            .and_then(|session| session.last.as_mut())
-            .filter(|last| last.mark == mark)
         {
-            last.head = head;
+            let mut ledger = self.inputs.lock();
+            if let Some(last) = ledger
+                .sessions
+                .get_mut(session_id)
+                .and_then(|session| session.last.as_mut())
+                .filter(|last| last.mark == mark)
+            {
+                last.head = head;
+            }
         }
+        // The input may start the next turn, which a turn-over proof must not cover. Removed
+        // after the mark, so `note_turn_over` either sees the mark or loses its proof here.
+        self.turn_over.lock().remove(session_id);
     }
 
     /// Whether the newest input that reached `session_id` (any request, raw keys included) can
@@ -1806,7 +2163,29 @@ impl AgentEventBus {
             || session
                 .marks
                 .iter()
-                .any(|(mark, id)| *mark > after && id.as_deref() != Some(request_id))
+                .any(|(mark, id, _)| *mark > after && id.as_deref() != Some(request_id))
+    }
+
+    /// Whether any input (a request's, raw keys) reached `session_id` after `from_ms` and up to
+    /// `to_ms` (bus clock), or `None` when this bus cannot say: it began recording later, or a
+    /// mark of that span fell out of the bounded ledger.
+    pub fn input_between(&self, session_id: &str, from_ms: i64, to_ms: i64) -> Option<bool> {
+        let ledger = self.inputs.lock();
+        if ledger.since_ms > from_ms {
+            return None;
+        }
+        let Some(session) = ledger.sessions.get(session_id) else {
+            return Some(false);
+        };
+        if session.evicted_through > 0 && session.evicted_ms > from_ms {
+            return None;
+        }
+        Some(
+            session
+                .marks
+                .iter()
+                .any(|(_, _, at_ms)| *at_ms > from_ms && *at_ms <= to_ms),
+        )
     }
 
     /// Newest sequence issued in the shared domain or logged, whichever is higher.
@@ -1855,6 +2234,9 @@ impl AgentEventBus {
         ack: Option<&Option<String>>,
         expected_episode: Option<&str>,
     ) -> Option<AgentObservation> {
+        if draft.state_source == AgentStateSource::Provider {
+            self.reported.lock().insert(draft.session_id.clone(), now);
+        }
         let observation;
         let changed_stamps;
         {
@@ -1925,6 +2307,11 @@ impl AgentEventBus {
                     }
                 }
             }
+            // A turn-over proof covers one working episode: any other state ends it, so a turn
+            // that starts later (even within the same millisecond) is never covered.
+            if draft.state != AgentControlState::Working {
+                self.turn_over.lock().remove(&draft.session_id);
+            }
             observation = AgentObservation {
                 sequence,
                 session_id: draft.session_id,
@@ -1979,6 +2366,7 @@ impl AgentEventBus {
                 }
             }
         }
+        self.note_boot_reading(&observation);
         let _ = self.tx.send(observation.clone());
         if let Some(changed) = changed_stamps {
             let sink = self.stamp_sink.lock().clone();
@@ -2707,11 +3095,48 @@ impl AgentEventBus {
     }
 }
 
+/// How many of a screen's last non-empty lines [`asks_before_work`] reads: where a login or update
+/// screen asks its question, below whatever the conversation printed.
+const ASKING_LINES: usize = 6;
+
+/// MINOR 9, for an agent whose manifest cannot show its ready input: a quiet screen that asks to
+/// log in or to update is no ready input either. It stays Unknown, so no work is typed into it,
+/// and the send queue reports SCREEN_UNRECOGNIZED once the bound passes.
+fn asks_before_work(text: &str) -> bool {
+    const ASKS: [&str; 13] = [
+        "log in",
+        "login",
+        "sign in",
+        "sign-in",
+        "authenticate",
+        "authorization code",
+        "paste the code",
+        "api key",
+        "update available",
+        "new version",
+        "to update",
+        "updating",
+        "press enter to continue",
+    ];
+    text.lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(ASKING_LINES)
+        .any(|line| {
+            let line = line.to_lowercase();
+            ASKS.iter().any(|ask| line.contains(ask))
+        })
+}
+
 /// Screen + provider reading the observer publishes.
 ///
-/// A self-reported provider state is left alone. A prompt on the screen is blocked. For every
-/// unmatched screen-only reading, `quiet_elapsed` (the quiet timer, not a poll) moves Unknown
-/// to Idle. A current Working rule is positive evidence even without new output.
+/// A self-reported provider state is left alone. A prompt on the screen is blocked. For an
+/// unmatched screen-only reading of an agent whose manifest cannot recognise its ready input (no
+/// idle rule, or no known agent), `quiet_elapsed` (the quiet timer, not a poll) moves Unknown to
+/// Idle. An agent whose manifest knows its ready input stays Unknown on a quiet screen none of its
+/// rules matches (a dialog or screen no catalog knows): text is not typed into it blind (MINOR 9),
+/// and the send queue keeps the message with its reason. A current Working rule is positive
+/// evidence even without new output.
 pub fn classify_screen(
     provider: Option<&ProviderReport>,
     cols: u16,
@@ -2719,8 +3144,10 @@ pub fn classify_screen(
     text: &str,
     title: &str,
     quiet_elapsed: bool,
+    permissions: &[ferryx_remote_chat::types::PendingPermission],
 ) -> ObservationDraft {
-    let detection = ferryx_agent_detect::default_engine().detect(
+    let engine = ferryx_agent_detect::default_engine();
+    let detection = engine.detect(
         &ferryx_agent_detect::ScreenInput {
             rows: text.lines().map(str::to_string).collect(),
             title: title.to_string(),
@@ -2731,21 +3158,28 @@ pub fn classify_screen(
         provider.and_then(|report| report.agent.as_deref()),
         detection.as_ref().map(|found| found.manifest_id.as_str()),
     );
-    let pending = agent.as_ref().and_then(|agent| {
-        ferryx_remote_chat::prompts_core::detect_reference_prompt_in_session(
+    // An open dialog blocks the pane whatever the agent reports, whether or not a card can be read.
+    let open = agent.as_ref().and_then(|agent| {
+        ferryx_remote_chat::prompts_core::reference_open_prompt(
             agent,
             text,
-            &ferryx_remote_chat::prompts_core::ReferencePromptSession::default(),
+            &ferryx_remote_chat::prompts_core::ReferencePromptSession {
+                permissions,
+                ..Default::default()
+            },
         )
     });
     let mut status = derive_status(
         provider,
         detection.as_ref().map(|found| found.state),
-        pending.is_some(),
+        open.is_some(),
     );
+    let knows_ready_input = agent
+        .as_deref()
+        .is_some_and(|agent| engine.knows_ready_input(agent));
     if quiet_elapsed
         && status.source != AgentStateSource::Provider
-        && pending.is_none()
+        && open.is_none()
         && !detection
             .as_ref()
             .is_some_and(|found| found.state == ferryx_agent_detect::AgentActivity::Working)
@@ -2753,18 +3187,40 @@ pub fn classify_screen(
             status.state,
             AgentControlState::Blocked | AgentControlState::Idle
         )
+        && !knows_ready_input
     {
         status.state = AgentControlState::Idle;
         status.source = AgentStateSource::Screen;
     }
+    // MINOR 9: whatever else its screen matched, a login or update screen of an agent that cannot
+    // show its ready input is no ready input.
+    if status.state == AgentControlState::Idle
+        && status.source != AgentStateSource::Provider
+        && !knows_ready_input
+        && asks_before_work(text)
+    {
+        status.state = AgentControlState::Unknown;
+    }
     let revision = ferryx_remote_chat::screen::reference_screen_revision(cols, rows, text);
+    // A dialog only the terminal can answer is still its own prompt and episode.
+    let terminal_only = matches!(
+        open,
+        Some(ferryx_remote_chat::prompts_core::ReferenceOpenPrompt::Unreadable(_))
+    );
+    let pending = open.map(ferryx_remote_chat::prompts_core::ReferenceOpenPrompt::into_prompt);
     ObservationDraft {
         session_id: String::new(),
         state: status.state,
         state_source: status.source,
         tier: status.tier,
         prompt_id: pending.as_ref().map(|prompt| prompt.id.clone()),
-        kind: pending.map(|prompt| prompt_kind(&prompt.kind)),
+        kind: pending.map(|prompt| {
+            if terminal_only {
+                ferryx_remote_chat::prompts_core::REFERENCE_PROMPT_TERMINAL_ONLY.to_string()
+            } else {
+                prompt_kind(&prompt.kind)
+            }
+        }),
         screen_revision: Some(revision),
         workspace_id: None,
         outcome: provider.and_then(|report| report.outcome),
@@ -2798,6 +3254,37 @@ mod tests {
             lease_expires_at_ms: None,
             interrupted: false,
         }
+    }
+
+    #[test]
+    fn an_agent_an_earlier_daemon_started_counts_as_up_once_read_idle() {
+        let bus = AgentEventBus::new(16);
+        bus.publish(draft("idle", AgentControlState::Idle));
+        bus.note_adopted("idle");
+        assert!(!bus.agent_booted("idle"), "no agent is known in it yet");
+        bus.note_agent("idle", true, true);
+        assert!(bus.agent_booted("idle"), "its last reading was idle");
+
+        bus.note_adopted("shell");
+        assert_eq!(
+            bus.agent_mark("shell"),
+            None,
+            "adoption alone names no agent"
+        );
+
+        bus.note_agent("reporting", true, true);
+        bus.note_adopted("reporting");
+        assert!(!bus.agent_booted("reporting"), "nothing read yet");
+        bus.publish(draft("reporting", AgentControlState::Idle));
+        assert!(
+            bus.agent_booted("reporting"),
+            "its own idle report went to the earlier daemon; an idle screen settles it"
+        );
+
+        bus.note_adopted("busy");
+        bus.note_agent("busy", true, false);
+        bus.publish(draft("busy", AgentControlState::Working));
+        assert!(!bus.agent_booted("busy"));
     }
 
     #[test]
@@ -2951,6 +3438,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn provider_conversation_is_cleared_on_agent_exit() {
+        let bus = AgentEventBus::new(8);
+        bus.note_agent("s", true, true);
+        let first = bus.agent_mark("s").expect("an agent holds the pane");
+        bus.set_provider_session_id("s", Some("conv-a"));
+        // A shell verdict and an exit both take the conversation with the agent.
+        bus.note_agent("s", false, false);
+        assert_eq!(bus.provider_session_id("s"), None);
+        assert_eq!(bus.agent_mark("s"), None);
+        bus.note_agent("s", true, true);
+        bus.set_provider_session_id("s", Some("conv-b"));
+        bus.agent_left("s");
+        assert_eq!(bus.provider_session_id("s"), None);
+        bus.note_agent("s", true, false);
+        assert_ne!(bus.agent_mark("s").expect("a new agent"), first);
+    }
+
     fn clocked_bus() -> (AgentEventBus, Arc<std::sync::atomic::AtomicI64>) {
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
         let reader = Arc::clone(&clock);
@@ -3063,6 +3568,42 @@ mod tests {
         assert!(!bus.inputs.lock().sessions.contains_key("s"));
     }
 
+    /// sps N1: an agent that goes from one turn to the next without reporting idle keeps the
+    /// working episode's `state_since_ms`. Input into the pane can start that next turn, so it
+    /// ends the proof; and a turn-over seen on a reading taken before the input is no proof.
+    #[tokio::test]
+    async fn input_into_the_pane_ends_the_turn_over_proof() {
+        let (bus, clock) = clocked_bus();
+        let working = |revision: &str| ObservationDraft {
+            state_source: AgentStateSource::Provider,
+            tier: AgentTier::Native,
+            ..revised("s", AgentControlState::Working, revision)
+        };
+        let turn_a = bus.publish(working("a"));
+        bus.note_turn_over(&turn_a);
+        assert!(bus.turn_over_covers(&turn_a));
+
+        // Message B is typed; its turn runs Working with the same since.
+        bus.note_input("s", Some("b"));
+        clock.fetch_add(10, std::sync::atomic::Ordering::SeqCst);
+        let turn_b = bus.publish(working("b"));
+        assert_eq!(turn_b.state_since_ms, turn_a.state_since_ms);
+        assert!(!bus.turn_over_covers(&turn_b), "turn b is running");
+
+        // A late judgement of turn a, from the reading before B's input, proves nothing.
+        bus.note_turn_over(&turn_a);
+        assert!(!bus.turn_over_covers(&turn_b));
+
+        // B's own end, seen on a reading taken after its input, still counts.
+        bus.note_turn_over(&turn_b);
+        assert!(bus.turn_over_covers(&turn_b));
+        bus.end_turn_over("s");
+        assert!(
+            !bus.turn_over_covers(&turn_b),
+            "a new report of its own ends it"
+        );
+    }
+
     #[test]
     fn last_seen_is_monotonic_and_reads_only_completed_episodes() {
         let (bus, clock) = clocked_bus();
@@ -3138,10 +3679,10 @@ mod tests {
 
     #[test]
     fn quiet_time_makes_a_screen_only_unknown_idle_and_leaves_a_provider_alone() {
-        let quiet = classify_screen(None, 80, 24, "hello", "", true);
+        let quiet = classify_screen(None, 80, 24, "hello", "", true, &[]);
         assert_eq!(quiet.state, AgentControlState::Idle);
         assert_eq!(quiet.state_source, AgentStateSource::Screen);
-        let fresh = classify_screen(None, 80, 24, "hello", "", false);
+        let fresh = classify_screen(None, 80, 24, "hello", "", false, &[]);
         assert_eq!(fresh.state, AgentControlState::Unknown);
 
         let provider = ProviderReport {
@@ -3151,10 +3692,39 @@ mod tests {
             detail: None,
             outcome: None,
         };
-        let held = classify_screen(Some(&provider), 80, 24, "hello", "", true);
+        let held = classify_screen(Some(&provider), 80, 24, "hello", "", true, &[]);
         assert_eq!(held.state, AgentControlState::Working);
         assert_eq!(held.state_source, AgentStateSource::Provider);
         assert_eq!(held.tier, AgentTier::Native);
+    }
+
+    /// MINOR 9: a quiet screen none of claude's rules matches (a dialog no catalog knows) is no
+    /// evidence that claude takes input, so it stays Unknown and is not typed into; an agent whose
+    /// manifest has no idle rule (droid) still settles to Idle on the quiet timer. On a397207f2
+    /// both read Idle after the quiet time.
+    #[test]
+    fn a_quiet_unknown_screen_is_idle_only_for_an_agent_that_cannot_show_its_ready_input() {
+        let screen_of = |agent: &str| ProviderReport {
+            agent: Some(agent.into()),
+            state: "unknown".into(),
+            self_reported: false,
+            detail: None,
+            outcome: None,
+        };
+        let claude = classify_screen(Some(&screen_of("claude")), 80, 24, "hello", "", true, &[]);
+        assert_eq!(claude.state, AgentControlState::Unknown);
+        let droid = classify_screen(Some(&screen_of("droid")), 80, 24, "hello", "", true, &[]);
+        assert_eq!(droid.state, AgentControlState::Idle);
+        assert_eq!(droid.state_source, AgentStateSource::Screen);
+        // Nor does a quiet login or update screen of an agent without idle rules read Idle: the
+        // quiet timer moved both to Idle before, and queued work was typed into them.
+        for asking in [
+            "Welcome to Droid\n\nPlease sign in to continue:\n> ",
+            "Droid v2.1\n\nA new version is available. Press Enter to continue",
+        ] {
+            let held = classify_screen(Some(&screen_of("droid")), 80, 24, asking, "", true, &[]);
+            assert_eq!(held.state, AgentControlState::Unknown, "{asking}");
+        }
     }
 
     #[test]
@@ -3162,10 +3732,42 @@ mod tests {
         let screen = include_str!(
             "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
         );
-        let reading = classify_screen(None, 100, 30, screen, "", true);
+        let reading = classify_screen(None, 100, 30, screen, "", true, &[]);
         assert_eq!(reading.state, AgentControlState::Blocked);
         assert!(reading.prompt_id.is_some(), "the approval card has an id");
         assert_eq!(reading.kind.as_deref(), Some("approval"));
+    }
+
+    #[test]
+    fn an_open_maho_permission_menu_is_blocked_even_while_the_agent_reports_working() {
+        let provider = ProviderReport {
+            agent: Some("maho".into()),
+            state: "working".into(),
+            self_reported: true,
+            detail: None,
+            outcome: None,
+        };
+        let screen = include_str!(
+            "../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/maho-approval.screen"
+        );
+        // The approval card is read only for a permission the agent's own extension holds open;
+        // a menu a command merely prints is still blocked, but only the terminal can answer it.
+        let held = [ferryx_remote_chat::types::PendingPermission {
+            id: "permission-1".to_string(),
+            session_id: "s".to_string(),
+            permission: "todo".to_string(),
+            tool: "todo".to_string(),
+            input: serde_json::json!({ "op": "init" }),
+        }];
+        let reading = classify_screen(Some(&provider), 120, 32, screen, "", false, &held);
+        assert_eq!(reading.state, AgentControlState::Blocked);
+        assert_eq!(reading.kind.as_deref(), Some("approval"));
+        let unheld = classify_screen(Some(&provider), 120, 32, screen, "", false, &[]);
+        assert_eq!(unheld.state, AgentControlState::Blocked);
+        assert_eq!(
+            unheld.kind.as_deref(),
+            Some(ferryx_remote_chat::prompts_core::REFERENCE_PROMPT_TERMINAL_ONLY)
+        );
     }
 
     #[test]
@@ -3195,6 +3797,87 @@ mod tests {
             bus.foreign_input_since("busy", cursor, "mine"),
             "a mark evicted after the cursor can no longer be attributed"
         );
+    }
+
+    #[test]
+    fn input_between_two_stamps_is_told_only_while_the_ledger_covers_them() {
+        let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+        let clock = Arc::clone(&now);
+        let bus = AgentEventBus::with_clock(
+            8,
+            Box::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        assert_eq!(
+            bus.input_between("pane", 500, 2_000),
+            None,
+            "before the bus ran"
+        );
+        assert_eq!(bus.input_between("pane", 1_000, 2_000), Some(false));
+        now.store(1_500, std::sync::atomic::Ordering::SeqCst);
+        bus.note_input("pane", None);
+        assert_eq!(bus.input_between("pane", 1_000, 2_000), Some(true));
+        assert_eq!(bus.input_between("pane", 1_500, 2_000), Some(false));
+        assert_eq!(bus.input_between("other", 1_000, 2_000), Some(false));
+        now.store(3_000, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..=INPUT_MARKS_PER_SESSION {
+            bus.note_input("pane", Some("hub"));
+        }
+        assert_eq!(
+            bus.input_between("pane", 1_000, 2_000),
+            None,
+            "a mark that fell out of the ledger after the span's start may have been in it"
+        );
+    }
+
+    /// sps-fix3-queue: maho's reporter stopped publishing after a reload, its idle reading
+    /// predated every later input, and each message after the next waited `AGENT_BUSY` for ever.
+    #[tokio::test(start_paused = true)]
+    async fn an_input_whose_turn_the_transcript_shows_over_needs_no_later_reading() {
+        let bus = AgentEventBus::new(8);
+        let horizon = std::time::Duration::from_secs(3);
+        bus.note_input("pane", Some("probe"));
+        tokio::time::advance(horizon * 2).await;
+        assert!(
+            !bus.input_observed("pane", 0, horizon),
+            "an old reading covers no new input"
+        );
+
+        bus.note_input_answered("pane", "probe");
+        assert!(bus.input_observed("pane", 0, horizon));
+
+        // A newer input keeps its own mark: its turn may run.
+        bus.note_input("pane", Some("first"));
+        bus.note_input("pane", None);
+        bus.note_input_answered("pane", "first");
+        tokio::time::advance(horizon * 2).await;
+        assert!(!bus.input_observed("pane", 0, horizon));
+    }
+
+    /// sps-fix3-queue, nirvana g1-q: the hub answered maho's question under "g1-q-answer"; the
+    /// transcript showed g1-q over, but the answer's mark stayed the newest and the next message
+    /// waited `AGENT_BUSY` for ever.
+    #[tokio::test(start_paused = true)]
+    async fn answers_to_its_prompt_do_not_keep_an_answered_turn_s_input_open() {
+        let bus = AgentEventBus::new(8);
+        let horizon = std::time::Duration::from_secs(3);
+        bus.note_input("pane", Some("g1-q"));
+        bus.note_answer_input("pane", "g1-q-answer");
+        bus.note_answer_input("pane", "g1-q-answer");
+        tokio::time::advance(horizon * 2).await;
+        assert!(!bus.input_observed("pane", 0, horizon));
+        bus.note_input_answered("pane", "g1-q");
+        assert!(
+            bus.input_observed("pane", 0, horizon),
+            "the answers continued g1-q's turn"
+        );
+
+        // Keys that are not an answer may start a turn of their own.
+        bus.note_input("pane", Some("next"));
+        bus.note_answer_input("pane", "next-answer");
+        bus.note_input("pane", None);
+        bus.note_input_answered("pane", "next");
+        tokio::time::advance(horizon * 2).await;
+        assert!(!bus.input_observed("pane", 0, horizon));
     }
 
     #[tokio::test(start_paused = true)]

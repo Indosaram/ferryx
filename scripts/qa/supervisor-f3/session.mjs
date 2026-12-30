@@ -126,7 +126,7 @@ export function startSession({ config, run, lane }) {
     // desktops' composer messages come here, and its core answers them.
     const core = front.kind !== 'loopback' && typingLane(run.lanes) === 'macos' && Boolean(host.mhcBin);
     if (core) {
-      const engine = await helper.call('engine-stub', { profile: setup.profile, mhcBin: host.mhcBin, worktree: host.worktree });
+      const engine = await helper.call('engine-stub', { profile: setup.profile, mhcBin: host.mhcBin });
       lane.write('engine', 'engine-stub.json', engine);
       Object.assign(env, engine.env);
     }

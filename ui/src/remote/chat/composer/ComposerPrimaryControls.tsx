@@ -5,7 +5,9 @@ import { chatDensityClasses, type ChatDensity } from "../ChatDensityContext";
 import { VoiceConversationButton, type VoiceConversationProps } from "../../../components/supervisor/VoiceConversationButton";
 import { conversationAvailability } from "../../../lib/voiceConversation";
 import { coarsePointer, STOP_ARM_MS } from "./composerText";
+import { CHAT_COPY } from "../chatCopy";
 
+import { tr } from "../../../mail/app/i18n/language";
 /** The round icon button classes of the composer toolbar, sized for the chat density. */
 export function composerToolButtonClass(density: ChatDensity): string {
   return cn(
@@ -59,8 +61,8 @@ export const ComposerStopButton: React.FC<{
       type="button"
       data-testid={testId}
       data-armed={stopArmed || undefined}
-      aria-label={stopping ? "Stopping…" : stopArmed ? "Tap again to stop the running turn" : "Stop the running turn"}
-      title={stopping ? "Stopping…" : "Stop the running turn"}
+      aria-label={stopping ? CHAT_COPY.stopping : stopArmed ? CHAT_COPY.stopTurnArmed : CHAT_COPY.stopTurn}
+      title={stopping ? CHAT_COPY.stopping : CHAT_COPY.stopTurn}
       disabled={stopping}
       onClick={handleStop}
       className={cn(
@@ -77,7 +79,7 @@ export const ComposerStopButton: React.FC<{
       ) : (
         <Square aria-hidden="true" className={cn(dc.composerStopIcon, "fill-current")} />
       )}
-      {stopArmed && !stopping ? <span className="whitespace-nowrap text-xs font-medium">Tap again</span> : null}
+      {stopArmed && !stopping ? <span className="whitespace-nowrap text-xs font-medium">{tr("Tap again", "한 번 더 탭")}</span> : null}
     </button>
   );
 };
@@ -146,8 +148,8 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
     <button
       type="button"
       data-testid={sendTestId}
-      aria-label="Sending"
-      title="Sending"
+      aria-label={CHAT_COPY.sending}
+      title={CHAT_COPY.sending}
       disabled
       className={cn(roundAction, "bg-chat-primary text-chat-primary-foreground opacity-60")}
     >
@@ -165,8 +167,8 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
     <button
       type="button"
       data-testid={sendTestId}
-      aria-label="Send message"
-      title="Send message"
+      aria-label={CHAT_COPY.sendMessage}
+      title={CHAT_COPY.sendMessage}
       disabled={!canSubmit}
       onClick={handleSend}
       className={cn(
@@ -188,9 +190,9 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                 <button
                   type="button"
                   data-testid="dictation-mic-button"
-                  aria-label={dictating ? "Stop dictation" : "Start dictation"}
+                  aria-label={dictating ? CHAT_COPY.stopDictation : CHAT_COPY.startDictation}
                   aria-pressed={dictating}
-                  title={dictating ? "Stop dictation" : "Start dictation"}
+                  title={dictating ? CHAT_COPY.stopDictation : CHAT_COPY.startDictation}
                   disabled={disabled || dictationSuspended}
                   onClick={toggleDictation}
                   className={toolButton}
@@ -209,26 +211,26 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                 <button
                   type="button"
                   data-testid="interrupt-button"
-                  aria-label="Interrupt the running turn"
-                  title="Interrupt the running turn"
+                  aria-label={CHAT_COPY.interruptTurn}
+                  title={CHAT_COPY.interruptTurn}
                   onClick={() => onInterrupt?.()}
                   className={cn(dc.composerActionPill, "flex shrink-0 items-center gap-1.5 rounded-full border border-chat-border px-4 font-medium text-chat-foreground hover:bg-chat-surface-hover transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring")}
                 >
                   <Square aria-hidden="true" className="size-3.5 fill-current" />
-                  <span>Interrupt</span>
+                  <span>{tr("Interrupt", "중단")}</span>
                 </button>
               )}
               {offersQueue && offersSteer && primaryFollowUp === "queue" && (
                 <button
                   type="button"
                   data-testid="steer-button"
-                  aria-label="Steer the running turn now"
-                  title="Steer the running turn now"
+                  aria-label={CHAT_COPY.steerTurn}
+                  title={CHAT_COPY.steerTurn}
                   disabled={!canSubmit}
                   onClick={handleSteer}
                   className={cn(dc.composerActionPill, "flex shrink-0 items-center rounded-full px-3 font-medium text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
-                  Steer
+                  {tr("Steer", "끼어들기")}
                 </button>
               )}
               {stopInPrimarySlot ? stopButton : null}
@@ -237,28 +239,28 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                 <button
                   type="button"
                   data-testid="queue-follow-up-button"
-                  aria-label="Queue message to send when the turn ends"
-                  title="Queue message to send when the turn ends"
+                  aria-label={CHAT_COPY.queueMessage}
+                  title={CHAT_COPY.queueMessage}
                   disabled={!canSubmit}
                   onClick={handleQueue}
                   className={cn(dc.composerActionPill, "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
                   <ListPlus aria-hidden="true" className="size-4" />
-                  <span>Queue</span>
+                  <span>{tr("Queue", "대기")}</span>
                 </button>
               )}
               {primaryFollowUp === "steer" && (
                 <button
                   type="button"
                   data-testid="steer-button"
-                  aria-label="Steer the running turn now"
-                  title="Steer the running turn now"
+                  aria-label={CHAT_COPY.steerTurn}
+                  title={CHAT_COPY.steerTurn}
                   disabled={!canSubmit}
                   onClick={handleSteer}
                   className={cn(dc.composerActionPill, "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
                   <CornerDownRight aria-hidden="true" className="size-4" />
-                  <span>Steer</span>
+                  <span>{tr("Steer", "끼어들기")}</span>
                 </button>
               )}
             </div>

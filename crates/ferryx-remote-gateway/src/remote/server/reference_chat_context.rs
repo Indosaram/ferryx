@@ -151,6 +151,7 @@ pub struct ReferenceChatRead {
 pub struct ReferenceChatPromptSession {
     pub jsonl: Option<String>,
     pub agent_status: Option<String>,
+    pub permissions: Vec<reference_types::PendingPermission>,
 }
 
 impl ReferenceChatPromptSession {
@@ -158,6 +159,7 @@ impl ReferenceChatPromptSession {
         reference_prompts::ReferencePromptSession {
             session_jsonl: self.jsonl.as_deref(),
             agent_status: self.agent_status.as_deref(),
+            permissions: &self.permissions,
         }
     }
 }
@@ -245,17 +247,6 @@ pub fn reference_chat_scope(code: ScopeErrorCode, message: impl Into<String>) ->
             ScopeErrorCode::Timeout | ScopeErrorCode::InventoryIncomplete
         ),
         details: serde_json::Value::Null,
-    }
-}
-
-/// Chat text is never typed into a shell: `noAgent` lets a client say that is why.
-pub fn reference_chat_no_agent() -> ScopeError {
-    ScopeError {
-        details: serde_json::json!({ "cause": "noAgent" }),
-        ..reference_chat_scope(
-            ScopeErrorCode::Unsupported,
-            "Chat input cannot be sent to a plain shell; start an agent first",
-        )
     }
 }
 
@@ -629,6 +620,24 @@ pub async fn reference_chat_mutation_context<P>(
     session_id: &str,
     body: &ReferenceChatMutation<P>,
 ) -> Result<(DeviceInfo, reference_types::ReferenceTargetRef), Refusal> {
+    let (device, target) =
+        reference_chat_mutation_identity(state, headers, session_id, body).await?;
+    reference_chat_ensure_live(state, session_id)
+        .await
+        .map_err(|error| reference_chat_refusal(&error))?;
+    reference_chat_ensure_provider(state, &target)
+        .map_err(|error| reference_chat_refusal(&error))?;
+    Ok((device, target))
+}
+
+/// [`reference_chat_mutation_context`] without the checks that need a running pane, for what a
+/// person may still do with a pane that has exited: read and discard its queued messages.
+pub async fn reference_chat_mutation_identity<P>(
+    state: &Arc<RemoteGatewayState>,
+    headers: &HeaderMap,
+    session_id: &str,
+    body: &ReferenceChatMutation<P>,
+) -> Result<(DeviceInfo, reference_types::ReferenceTargetRef), Refusal> {
     let device = authenticate_machine_request_async(state, headers)
         .await
         .map_err(|response| *response)?;
@@ -664,11 +673,6 @@ pub async fn reference_chat_mutation_context<P>(
     .map_err(|error| reference_chat_refusal(&error))?;
     reference_chat_ensure_visible(state, &device, session_id)
         .await
-        .map_err(|error| reference_chat_refusal(&error))?;
-    reference_chat_ensure_live(state, session_id)
-        .await
-        .map_err(|error| reference_chat_refusal(&error))?;
-    reference_chat_ensure_provider(state, &target)
         .map_err(|error| reference_chat_refusal(&error))?;
     Ok((device, target))
 }
@@ -981,6 +985,9 @@ pub async fn reference_chat_prompt_session(
     ReferenceChatPromptSession {
         jsonl: reference_chat_session_jsonl(state, identity).await,
         agent_status,
+        permissions: state
+            .agent_events
+            .permissions(&identity.target.target.backend_session_id),
     }
 }
 
@@ -1032,6 +1039,9 @@ pub async fn reference_chat_prompt_session_for_screen(
     ReferenceChatPromptSession {
         jsonl: None,
         agent_status,
+        permissions: state
+            .agent_events
+            .permissions(&identity.target.target.backend_session_id),
     }
 }
 
@@ -1149,12 +1159,15 @@ pub async fn reference_chat_blocked_prompt(
     let identity = reference_chat_identity(state, target, Some(agent)).await;
     let session =
         reference_chat_prompt_session_for_screen(state, &identity, agent, &snapshot.text).await;
-    match reference_prompts::detect_reference_prompt_in_session(
-        agent,
-        &snapshot.text,
-        &session.borrow(),
-    ) {
-        Some(prompt) => ReferencePromptProbe::Blocked(prompt.id),
+    match reference_prompts::reference_open_prompt(agent, &snapshot.text, &session.borrow()) {
+        Some(reference_prompts::ReferenceOpenPrompt::Card(prompt)) => {
+            ReferencePromptProbe::Blocked(prompt.id)
+        }
+        Some(reference_prompts::ReferenceOpenPrompt::Unreadable(_)) => {
+            ReferencePromptProbe::Unknown(
+                "a dialog is open that only the terminal can answer".to_string(),
+            )
+        }
         None => ReferencePromptProbe::Clear,
     }
 }
@@ -1248,7 +1261,12 @@ pub async fn reference_chat_prune_staged(
     let base = reference_files::reference_staging_base_dir(worktree);
     let _ = ferryx_foundation::blocking::run_blocking(move || {
         for dir in expired {
-            let _ = reference_files::reference_cancel_staged_file(&dir);
+            if !dir
+                .join(reference_files::REFERENCE_STAGING_HELD_MARKER)
+                .exists()
+            {
+                let _ = reference_files::reference_cancel_staged_file(&dir);
+            }
         }
         reference_files::reference_prune_staging_root(&base, ttl);
         if let Some(ledger) = ledger {

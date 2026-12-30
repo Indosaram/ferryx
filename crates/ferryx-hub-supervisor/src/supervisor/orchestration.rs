@@ -31,6 +31,16 @@ pub struct PlanPart {
     pub account: Option<String>,
 }
 
+/// An MCP server an agent connects to (stdio). `command` must be absolute.
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpServer {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    /// Secrets of the server's process, handed again to a continued conversation.
+    pub env: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRequest {
     pub run_id: String,

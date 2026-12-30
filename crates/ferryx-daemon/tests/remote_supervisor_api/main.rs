@@ -37,10 +37,8 @@ mod remote {
                 super::*,
                 axum::extract::rejection::JsonRejection,
                 ferryx_hub::supervisor::request::RequestFailure,
-                ferryx_hub::supervisor_chat::ops::{
-                    ChatCaller, ChatOp, DeferredTurn, PutMemoryInput,
-                },
-                ferryx_hub::supervisor_chat::{CreateThreadInput, SendTurnInput, ThreadListQuery},
+                ferryx_hub::supervisor_chat::ops::{ChatCaller, ChatOp, PutMemoryInput},
+                ferryx_hub::supervisor_chat::{CreateThreadInput, ThreadListQuery},
                 ferryx_hub::sync::MemoryQuery,
             };
 

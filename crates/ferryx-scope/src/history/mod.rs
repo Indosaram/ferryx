@@ -296,6 +296,7 @@ impl History {
             TerminalStartup::AgentResume {
                 agent_type: agent_type.into(),
                 provider_session: s.entry.provider_session.clone(),
+                profile: None,
             },
         )
     }

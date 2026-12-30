@@ -48,6 +48,39 @@ const KIBITZER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 
 const BRIEF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 impl Generation {
+    /// The first step of handing the supervisor on (`supervisor_move`): no message is taken or
+    /// handed to a pane any more. The route and every other task of the generation stop, and the
+    /// route and launcher are withdrawn, while the panes and their credentials still exist, so a
+    /// message is never typed into a pane that is about to stop. [`Self::end`] follows.
+    pub async fn stop_intake(&mut self) {
+        self.supervisor.cancel_generation();
+        ferryx_hub::supervisor::command_guard::end_owner_waits();
+        for task in &self.tasks {
+            task.abort();
+        }
+        for task in self.tasks.drain(..) {
+            if let Err(error) = task.await {
+                if !error.is_cancelled() {
+                    tracing::error!(%error, "a supervisor task failed while the supervisor was handed on");
+                }
+            }
+        }
+        if let Some(mine) = &self.installed.messages {
+            if ferryx_hub::supervisor::messages::installed()
+                .is_some_and(|current| Arc::ptr_eq(&current, mine))
+            {
+                ferryx_hub::supervisor::messages::install(None);
+            }
+        }
+        if let Some(mine) = &self.installed.launcher {
+            if ferryx_hub::supervisor::pane_host::installed()
+                .is_some_and(|current| Arc::ptr_eq(&current, mine))
+            {
+                ferryx_hub::supervisor::pane_host::install(None);
+            }
+        }
+    }
+
     /// Aborts the generation's tasks and waits for them to end, so a following start
     /// reconciles only after the predecessor dispatcher stopped. On every platform: a setup
     /// restart, a lease stand-down and `hub stop` end the generation before the next starts.
@@ -56,15 +89,8 @@ impl Generation {
     /// runtime as the requests' one.
     pub async fn end(self) {
         self.supervisor.cancel_generation();
-        let cancelled = ferryx_hub::supervisor_chat::cancel::cancel_all_active();
-        if !ferryx_hub::supervisor_chat::drain_in_flight_turns(std::time::Duration::from_secs(5))
-            .await
-        {
-            tracing::warn!(
-                cancelled,
-                "supervisor chat in-flight turns did not finish draining within 5s during generation teardown"
-            );
-        }
+        // A command waiting for the owner is refused now, not after its wait ran out.
+        ferryx_hub::supervisor::command_guard::end_owner_waits();
         for task in &self.tasks {
             task.abort();
         }
@@ -90,7 +116,177 @@ impl Generation {
             slot_set(&SUPERVISOR_RUNTIME, None);
         }
         ferryx_hub::supervisor::SupervisorRuntime::clear_current(self.supervisor.id());
-        ferryx_hub::supervisor::core_agent::stop(self.supervisor.id()).await;
+        // The route and launcher go before the credentials: nothing hands a message over to a
+        // pane whose tools already ended.
+        if let Some(mine) = &self.installed.messages {
+            if ferryx_hub::supervisor::messages::installed()
+                .is_some_and(|current| Arc::ptr_eq(&current, mine))
+            {
+                ferryx_hub::supervisor::messages::install(None);
+            }
+        }
+        if let Some(mine) = &self.installed.launcher {
+            if ferryx_hub::supervisor::pane_host::installed()
+                .is_some_and(|current| Arc::ptr_eq(&current, mine))
+            {
+                ferryx_hub::supervisor::pane_host::install(None);
+            }
+        }
+        // No pane session credential or turn outlives the generation that issued it.
+        ferryx_hub::supervisor::pane_tools::end_generation(self.supervisor.id()).await;
+        ferryx_hub::supervisor::core_agent::stop(self.supervisor.id());
+    }
+}
+
+/// The supervisor's pane sessions of this generation: the daemon bridge as the pane host, the
+/// one launcher every role launches through, the sessions and the message route. Installs the
+/// launcher and the route for the process, takes over the guards of the panes a previous hub
+/// started and settles what it left open; the caller runs the route as a generation task.
+async fn start_pane_sessions(
+    launch: &HubLaunch,
+    supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
+    tools: Arc<ferryx_hub::supervisor::pane_tools::PaneTools>,
+    data_dir: &std::path::Path,
+) -> (
+    Arc<ferryx_hub::supervisor::pane_host::PaneLauncher>,
+    Arc<ferryx_hub::supervisor::messages::Messages>,
+) {
+    use ferryx_hub::supervisor::{messages, pane_host, pane_session};
+    let pool = launch.hub.pool.clone();
+    let host: Arc<dyn pane_host::PaneHost> = launch.bridge.clone();
+    let launcher = Arc::new(
+        pane_host::PaneLauncher::new(
+            host,
+            pane_host::GuardContext {
+                pool: pool.clone(),
+                state_dir: data_dir.join("command-guard"),
+                search_path: std::env::var_os("PATH").unwrap_or_default(),
+            },
+        )
+        .with_owner_memory(ferryx_hub::supervisor::memory_name_for(
+            &hosted_bot_or_default(),
+        )),
+    );
+    pane_host::install(Some(Arc::clone(&launcher)));
+    let sessions = Arc::new(pane_session::PaneSessions::new(
+        pool.clone(),
+        Arc::clone(supervisor),
+        Arc::clone(&launcher),
+        tools,
+        data_dir.to_path_buf(),
+        launch.hub.owner_session().storage_key(),
+    ));
+    let fleet: Arc<dyn ferryx_hub::supervisor::session_tools::FleetSource> =
+        Arc::new(panel_autonomy::FullFleet {
+            state: Arc::clone(launch.server.remote_state()),
+        });
+    // Channel and person sessions work in a private folder, never the home folder (decision 7).
+    let channel_folder = pane_host::channel_folder(&data_dir.join("command-guard"));
+    if let Err(error) = tokio::fs::create_dir_all(&channel_folder).await {
+        tracing::warn!(%error, "the channel sessions' private folder was not made; their panes fail to start until it is");
+    }
+    let defaults = messages::SessionDefaults {
+        cwd: channel_folder.to_string_lossy().into_owned(),
+        choice: pane_session::SessionChoice::agent(pane_session::DEFAULT_AGENT),
+    };
+    // What the earlier supervisor left over is carried before the route takes any message; until
+    // it is, the route is not installed and the next hub start tries again.
+    let carried =
+        ferryx_hub::supervisor::carry_over::run(&pool, launcher.host().as_ref(), &defaults).await;
+    let route = Arc::new(messages::Messages::new(
+        pool,
+        sessions,
+        Some(fleet),
+        defaults,
+    ));
+    match carried {
+        Ok(Some(report)) => tracing::info!(
+            carried = report.carried.len(),
+            left = report.left.len(),
+            backup = ?report.backup,
+            "what the earlier supervisor left over was carried into the pane sessions"
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(code = %error.code, message = %error.message, "what the earlier supervisor left over was not carried; the supervisor takes no message until a hub start carries it");
+            return (launcher, route);
+        }
+    }
+    if let Err(error) = route.reconcile().await {
+        tracing::error!(%error, "the supervisor messages a previous hub left open were not reconciled; the route retries them as it runs");
+    }
+    // Renew guards (restarting only panes whose guard could not be taken over) AFTER reconciling
+    // turns completed under the previous hub, and before resuming missing role panes or opening intake.
+    guard_role_panes(route.sessions()).await;
+    // Decision L: the panes the previous hub left are resumed before the route takes messages.
+    supervisor_move::resume_role_panes(Arc::clone(route.sessions())).await;
+    // A message that waited here while its files were staged on another computer never runs without them.
+    supervisor_pane_files::fail_left_behind(&route).await;
+    messages::install(Some(Arc::clone(&route)));
+    (launcher, route)
+}
+
+/// Takes over the guards of the role panes a previous hub left running (E2E-9). The control
+/// socket is served and listening first: a guard is renewed, and a restarted pane armed, only
+/// through it. A pane whose guard is still not renewed is never left running: it is restarted
+/// under a new guard, and closed when that fails.
+pub async fn guard_role_panes(sessions: &Arc<ferryx_hub::supervisor::pane_session::PaneSessions>) {
+    use ferryx_hub::supervisor::pane_session::Demand;
+    if !control_ready(CONTROL_BIND_BOUND).await {
+        tracing::warn!("the hub control socket is not listening yet; the panes whose guard cannot be renewed are restarted or closed");
+    }
+    let unguarded = match sessions.adopt_guards().await {
+        Ok(unguarded) => unguarded,
+        Err(error) => {
+            tracing::warn!(%error, "the supervisor panes' guards were not taken over; every pane is restarted");
+            match sessions.list().await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter(|row| row.pane.is_some())
+                    .map(|row| row.session)
+                    .collect(),
+                Err(error) => {
+                    tracing::error!(%error, "the supervisor pane sessions were not read; their panes are not checked");
+                    return;
+                }
+            }
+        }
+    };
+    if unguarded.is_empty() {
+        return;
+    }
+    let panes: std::collections::HashMap<String, String> = match sessions.list().await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter_map(|row| row.pane.map(|pane| (row.session, pane)))
+            .collect(),
+        Err(_) => std::collections::HashMap::new(),
+    };
+    for session in unguarded {
+        let restarted = sessions
+            .ensure(
+                &session,
+                Demand {
+                    idle: true,
+                    fresh_process: true,
+                    start: false,
+                    stop: false,
+                },
+            )
+            .await;
+        match restarted {
+            Ok(live) => {
+                tracing::info!(%session, pane = %live.pane, "a supervisor pane whose guard was not renewed runs again under a new guard")
+            }
+            Err(error) => {
+                tracing::warn!(%session, %error, "a supervisor pane whose guard was not renewed did not restart; it is closed");
+                if let Some(pane) = panes.get(&session) {
+                    if let Err(error) = sessions.launcher().close(pane).await {
+                        tracing::error!(%session, %error, "a supervisor pane without a renewed guard was not closed");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -104,7 +300,6 @@ pub fn spawn_supervisor_dispatcher(
     supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
     idle: Arc<ferryx_hub::supervisor::receipts::IdleLedger>,
     mut converted: tokio::sync::watch::Receiver<bool>,
-    agent_host: Option<Arc<dyn ferryx_hub::supervisor::orchestration::AgentHost>>,
 ) -> tokio::task::JoinHandle<()> {
     // Each generation is one holder term: its fence reaches every daemon before a dispatch.
     let fence_gate = crate::agent_control::fence::dispatcher_fence_gate(
@@ -112,29 +307,23 @@ pub fn spawn_supervisor_dispatcher(
         launch.bridge.gateway.clone(),
     );
     slot_set(&FENCE_GATE, Some(Arc::clone(&fence_gate)));
-    let mut dispatcher = ferryx_hub::supervisor::dispatcher::Dispatcher::new(
+    // Local work runs in worker panes on the agents the pane host lists; with none usable the goal
+    // waits with the reason.
+    let queue = ferryx_hub::supervisor::run_queue::RunQueue::new(
+        launch.hub.pool.clone(),
+        Arc::clone(supervisor),
+    );
+    ferryx_hub::supervisor::owner_commands::install_run_queue(queue.clone());
+    let dispatcher = ferryx_hub::supervisor::dispatcher::Dispatcher::new(
         launch.hub.pool.clone(),
         Arc::clone(supervisor),
         launch.bridge.clone(),
-        launch.bridge.clone(),
+        queue,
         ferryx_hub::agent_control::LOCAL_HOST_ID,
     )
     .with_idle_ledger(idle)
     .with_fence_gate(fence_gate)
     .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe));
-    // Without a harness host, goals keep launching in panes.
-    if let Some(host) = agent_host {
-        let mut queue = ferryx_hub::supervisor::run_queue::RunQueue::new(
-            launch.hub.pool.clone(),
-            Arc::clone(supervisor),
-            host,
-        );
-        if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
-            queue = queue.with_prompt_gate(autonomy.gate());
-        }
-        ferryx_hub::supervisor::owner_commands::install_run_queue(queue.clone());
-        dispatcher = dispatcher.with_run_queue(queue);
-    }
     // Lanes on a paired host are launched, checked and overseen through that host.
     ferryx_hub::paired_lane::install(Arc::new(paired_lane::PairedLanes(launch.bridge.clone())));
     let wake = supervisor.dispatch_wake();
@@ -156,27 +345,24 @@ pub fn spawn_supervisor_wakes(
     launch: &HubLaunch,
     supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
     judge_pool: ferryx_hub::goals::SqlitePool,
-    agent_host: Option<Arc<dyn ferryx_hub::supervisor::orchestration::AgentHost>>,
 ) -> tokio::task::JoinHandle<()> {
     let pool = launch.hub.pool.clone();
     // Settled runs are verified from their durable receipts: the deterministic state moves,
-    // then the contract's assessment and blind convergence check on fresh evidence.
+    // then fresh checks and the supervisor's verdict on them.
     // Without a pool the configured supervisor budget is not enforced and no judge_calls rows
     // are written.
     let judge = std::sync::Arc::new(
         ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
             .with_pool(judge_pool),
     );
-    let mut driver = ferryx_hub::supervisor::completion::CompletionDriver::new(
+    let driver = ferryx_hub::supervisor::completion::CompletionDriver::new(
         pool.clone(),
         Arc::clone(supervisor),
         judge,
         launch.bridge.clone(),
         ferryx_hub::agent_control::LOCAL_HOST_ID,
-    );
-    if let Some(host) = agent_host {
-        driver = driver.with_agent_host(host);
-    }
+    )
+    .with_workers(ferryx_hub::supervisor::run_queue::Workers::default());
     let handler = std::sync::Arc::new(ferryx_hub::supervisor::completion::CompletionHandler::new(
         pool.clone(),
         driver,
@@ -338,22 +524,6 @@ async fn chat_runtime_on_generation_open(
             tracing::debug!(code = %failure.code, "interrupted supervisor chat turns not swept")
         }
     }
-    let reap_pool = launch.hub.pool.clone();
-    tasks.push(ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            match ferryx_hub::supervisor_chat::reap_stale_turns(&reap_pool).await {
-                Ok(0) => {}
-                Ok(reaped) => tracing::info!(reaped, "stale supervisor chat turns reaped"),
-                Err(failure) => {
-                    tracing::debug!(code = %failure.code, "stale supervisor chat turns not reaped")
-                }
-            }
-        }
-    })));
     let memory = super::memory_sync::on_generation_open(&launch.hub.pool, bot).await;
     tasks.push(super::chat_events::spawn(Arc::clone(
         launch.server.remote_state(),
@@ -403,18 +573,7 @@ pub async fn spawn_generation(
     ferryx_hub::chat::posts::install_pool(launch.hub.pool.clone());
     let mut tasks = Vec::new();
     #[cfg(feature = "hub-discord")]
-    {
-        let control: std::sync::Arc<dyn ferryx_hub::agent_control::AgentControl> =
-            launch.bridge.clone();
-        ferryx_hub::voice_session::install(std::sync::Arc::new(
-            ferryx_hub::voice_session::VoiceTurnContext {
-                pool: launch.hub.pool.clone(),
-                profiles: launch.profiles.clone(),
-                meta_session_id: launch.meta_session_id.clone(),
-                control,
-            },
-        ));
-    }
+    ferryx_hub::voice_session::install(launch.hub.pool.clone());
     let mut events = launch.server.remote_state().agent_events.subscribe();
     let watch_bus = Arc::clone(&launch.server.remote_state().agent_events);
     let instance = watch_bus.instance().to_owned();
@@ -534,39 +693,24 @@ pub async fn spawn_generation(
         }
         conversion_done.send_replace(true);
     })));
-    // The harness host and the core conversation on it; a hub that cannot start them still runs,
-    // and the core watchdog tells the owner.
+    // The core for one-line judgments, which run the installed harness's one-shot mode with
+    // every tool off; conversations, delegated work, reviews and jobs run in panes. A hub that
+    // cannot start it still runs, and the core watchdog tells the owner.
     let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
-    let agent_host = match ferryx_hub::supervisor::core_agent::start(
+    if let Err(error) = ferryx_hub::supervisor::core_agent::start(
         &launch.hub.pool,
         &data_dir,
         Arc::clone(&supervisor),
-        Some(Arc::new(super::orchestration::StoredAccounts)),
     )
     .await
     {
-        Ok(host) => {
-            // An owner message that names a project gets its Project picture, live sessions
-            // read from this computer and the paired hosts.
-            if let Some(core) = ferryx_hub::supervisor::core_agent::installed() {
-                core.set_fleet(Arc::new(panel_autonomy::FullFleet {
-                    state: Arc::clone(launch.server.remote_state()),
-                }));
-            }
-            super::install_orchestration_host(Arc::clone(&host));
-            Some(host)
-        }
-        Err(error) => {
-            tracing::error!(%error, "the supervisor core did not start");
-            None
-        }
-    };
+        tracing::error!(%error, "the supervisor core did not start");
+    }
     tasks.push(spawn_supervisor_dispatcher(
         launch,
         &supervisor,
         idle,
         converted,
-        agent_host.clone(),
     ));
     let mut installed = Installed {
         paired: ferryx_hub::paired_lane::installed_host(),
@@ -577,12 +721,6 @@ pub async fn spawn_generation(
     tasks.push(super::spawn_goal_report_push(
         launch.server.remote_state(),
         &supervisor,
-    ));
-    tasks.push(spawn_supervisor_wakes(
-        launch,
-        &supervisor,
-        launch.hub.pool.clone(),
-        agent_host,
     ));
     tasks.push(spawn_claim_due_driver(launch, &supervisor));
     if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
@@ -694,8 +832,46 @@ pub async fn spawn_generation(
         }
         router.register(WorkScopeKind::Chat, std::sync::Arc::new(chats));
     }
+    // A long-lived pane session's turn acts with the rights of the person whose message it
+    // answers, checked at each call.
+    let mut pane_work = ferryx_hub::supervisor::pane_tools::PaneWorkTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+    );
+    if let Some(sessions) = &sessions {
+        pane_work = pane_work.with_sessions(sessions.clone());
+    }
+    router.register(WorkScopeKind::PaneSession, std::sync::Arc::new(pane_work));
     // Every core turn's tools call this one router.
     ferryx_hub::supervisor::core_tools::install(std::sync::Arc::new(router));
+    let pane_tools = ferryx_hub::supervisor::pane_tools::PaneTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+        ferryx_hub::supervisor::core_tools::hub(),
+        data_dir.join("secrets").join("core-tools").join("sessions"),
+    )
+    .with_admission(Arc::new(ferryx_hub::chat::intake::admits_principal));
+    match ferryx_hub::supervisor::pane_tools::install(pane_tools).await {
+        Ok((tools, _reconciled)) => {
+            let (launcher, messages) =
+                start_pane_sessions(launch, &supervisor, tools, &data_dir).await;
+            tasks.push(ferryx_foundation::task::spawn(
+                ferryx_hub::running_bot::carry(Arc::clone(&messages).run()),
+            ));
+            installed.launcher = Some(launcher);
+            installed.messages = Some(messages);
+        }
+        Err(failure) => {
+            tracing::error!(code = %failure.code, message = %failure.message, "the pane session tools did not start; the supervisor's pane sessions do not run");
+        }
+    }
+    // After the pane sessions: a goal waiting for its verdict asks through their message route,
+    // and one that finds no route is held for the owner.
+    tasks.push(spawn_supervisor_wakes(
+        launch,
+        &supervisor,
+        launch.hub.pool.clone(),
+    ));
     // Owner memory seeding runs as this generation's task: only on
     // the lease holder, and a stand-down ends it with the generation.
     tasks.push(ferryx_foundation::task::spawn(
@@ -822,20 +998,27 @@ pub async fn spawn_generation(
             }),
         ));
     }
-    // Lane events run as model turns only on the supervisor core with its work tools, whatever
-    // chat platform is configured. Without a core they go to the owner through the report gate as
-    // received: no other model answers them, and none is stranded.
+    // Lane events go to the supervisor's pane session through the message route, whatever chat
+    // platform is configured. Without the route they go to the owner through the report gate as
+    // received: no turn runs outside a pane, and none is stranded.
     {
         let pool = launch.hub.pool.clone();
         let (owner, fallback) = (lead_owner.clone(), lead_fallback.clone());
-        let engine = core_conversation();
+        // The route is installed before this loop starts; without it nothing runs a turn.
+        let route = installed.messages.clone();
         let relay_supervisor = Arc::clone(&supervisor);
         tasks.push(ferryx_foundation::task::spawn(
             ferryx_hub::running_bot::carry(async move {
                 let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
-                match engine {
-                    Some(engine) => {
-                        ferryx_hub::supervisor::system_work::serve(pool, engine, lead).await
+                match route {
+                    Some(route) => {
+                        ferryx_hub::supervisor::system_work::serve(
+                            pool,
+                            relay_supervisor,
+                            route,
+                            lead,
+                        )
+                        .await
                     }
                     None => {
                         ferryx_hub::supervisor::system_work::serve_without_engine(
@@ -852,8 +1035,9 @@ pub async fn spawn_generation(
     // The project assistant wakes the engine only when a project changed: on every nudge (a lane
     // event, a lane PR write, a changed PR lane, applied goal state) and on its fallback tick.
     // Each tick reads the pause flag and the settings, so `ferryx-cli supervisor assistant`
-    // takes effect without a restart. Without a core there is no assistant.
-    if let Some(engine) = core_conversation() {
+    // takes effect without a restart. Without the message route there is no assistant: no
+    // project wake runs outside a pane.
+    if let Some(route) = installed.messages.clone() {
         let pool = launch.hub.pool.clone();
         let fleet: Arc<dyn ferryx_hub::supervisor::session_tools::FleetSource> =
             Arc::new(panel_autonomy::FullFleet {
@@ -864,7 +1048,7 @@ pub async fn spawn_generation(
             ferryx_hub::running_bot::carry(async move {
                 let assistant = ferryx_hub::supervisor::assistant::AssistantLoop::new(
                     pool,
-                    engine,
+                    route,
                     fleet,
                     Arc::new(supervisor_prs),
                     assistant_owner_home().await,
@@ -912,14 +1096,14 @@ pub async fn spawn_generation(
                 ferryx_hub::supervisor::core_model::CoreModel::new(core, BRIEF_DEADLINE),
             ))) as Arc<dyn ferryx_hub::secretary::brief::BriefPhraser>
         });
-        let brief_engine = core_conversation();
+        let brief_route = installed.messages.clone();
         tasks.push(ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
             // The Projects section of the briefs, written by the project assistant.
-            let projects = match brief_engine {
-                Some(engine) => {
+            let projects = match brief_route {
+                Some(route) => {
                     let brief = ferryx_hub::supervisor::assistant::AssistantBrief::new(
                         pool.clone(),
-                        engine,
+                        route,
                         assistant_owner_home().await,
                     );
                     Some(Arc::new(brief) as Arc<dyn ferryx_hub::secretary::ProjectBrief>)
@@ -1126,10 +1310,4 @@ async fn post_cron_targets(
 
 pub fn home_dir() -> std::path::PathBuf {
     ferryx_hub::hub_env::home().unwrap_or_else(|| std::path::PathBuf::from("."))
-}
-
-/// The supervisor core as the hub's own conversations use it, when it started.
-fn core_conversation() -> Option<Arc<dyn ferryx_hub::chat::owner_turn::Conversation>> {
-    ferryx_hub::supervisor::core_agent::installed()
-        .map(|core| core as Arc<dyn ferryx_hub::chat::owner_turn::Conversation>)
 }

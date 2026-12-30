@@ -10,6 +10,7 @@ pub mod harness;
 pub mod holder;
 pub mod mcp_client;
 pub mod sessions;
+pub mod silence;
 pub mod supervisor;
 pub mod supervisor_chat;
 pub mod supervisor_home;

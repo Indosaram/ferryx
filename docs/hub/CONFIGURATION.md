@@ -34,9 +34,10 @@ FERRYX_HUB_OWNER_TIMEZONE=America/New_York
 
 | Setting | Config file key | Default | When unset |
 |---|---|---|---|
-| `FERRYX_HUB_SLACK_OWNER` | `ownerSlackId` | none | Falls back to the first `SLACK_ALLOWED_USERS` entry. With neither set, the hub runs with **no owner**. At load it logs the error `no hub owner is configured`. There is no owner DM, so the lead is `OMON_LANE_DEFAULT_LEAD` or the meta session. Nobody can press approval buttons. The hub never falls back to a hardcoded person. |
+| `FERRYX_HUB_SLACK_OWNER` | `ownerSlackId` | none | The owner: the one person who approves held actions and changes owner settings. Only when it is unset does the first `SLACK_ALLOWED_USERS` entry count as the owner; another listed person never does. With neither set, the hub runs with **no owner**. At load it logs the error `no hub owner is configured`. There is no owner DM, so the lead is `OMON_LANE_DEFAULT_LEAD` or the meta session. People may still talk and order work, but nobody can approve a held action. The hub never falls back to a hardcoded person. |
 | `FERRYX_HUB_DISCORD_OWNER` | `ownerDiscordId` | none | The owner's Discord user id. It is the owner DM when `OMON_HOME_PLATFORM` is `discord`; on a Slack hub it is unused. With it unset on a Discord hub, the hub logs `no hub owner is configured` and has no owner DM. |
-| `SLACK_ALLOWED_USERS` | - | empty | Comma or space separated Slack user ids allowed to talk to the bot and press buttons, in addition to the owner. Empty means only the owner. |
+| `SLACK_ALLOW_ALL_USERS` | - | on | Everyone in a Slack channel the app is in, and everyone who can send it a direct message, may talk to the bot, order work and press its buttons. The mention, thread, `SLACK_ALLOWED_CHANNELS`, `SLACK_IGNORED_CHANNELS` and `SLACK_ALLOW_BOTS` rules still apply. `0`/`false`/`no`/`off` limits it to `SLACK_ALLOWED_USERS` and the owner. Approvals of held actions and owner settings stay with the owner whatever this says; with no owner set nobody can approve, and the refusal says how to set one. Each bot reads its own value. |
+| `SLACK_ALLOWED_USERS` | - | empty | Comma or space separated Slack user ids. With `SLACK_ALLOW_ALL_USERS` unset, a non-empty list limits who may talk to the bot, order work and press buttons to these people and the owner. With the flag on it limits nothing. Its first entry is the owner only when `FERRYX_HUB_SLACK_OWNER` and `ownerSlackId` are both unset. |
 | `SLACK_HOME_CHANNEL` | `slackHomeChannel` | none | Informational notices (results, recovered cron jobs) go to the owner DM. The first id in a comma list is used. A leading `#` is dropped. The env value wins over the file. |
 | `DISCORD_HOME_CHANNEL` | `discordHomeChannel` | none | Discord channel id for informational notices when `OMON_HOME_PLATFORM` is `discord`. Unset (or blank) sends them to the owner DM. A leading `#` is dropped, the way a copied channel link arrives. |
 | `OMON_HOME_PLATFORM` | `homePlatform` | `slack` | Which platform carries owner traffic: the owner DM, informational notices, approval cards and the lead session. `discord` uses the Discord owner id and home channel. Anything else, and an unset value, keeps Slack, so a typo never moves the owner's alerts. The environment wins over the file, but an unset environment variable leaves the file's value in place. |
@@ -44,6 +45,8 @@ FERRYX_HUB_OWNER_TIMEZONE=America/New_York
 | `OMON_LANE_DEFAULT_LEAD` | - | the owner DM session | Overrides the lead session key that lane events, the action loop and owner alerts address. |
 | `OMON_SLACK_PERSONA_FROM` | - | none | The omo Slack persona that the owner-DM lead runs as. Its memory repo is `bot-<persona>`. Unset, owner directives are read from the only `bot-*` memory repo, if there is exactly one. There is no built-in persona. |
 | `OMON_OWNER_MEMORY_ROOT` | - | the lead bot's omo memory repo | Owner directives (standing preferences) are read from here. Without it the hub looks for `bot-<OMON_SLACK_PERSONA_FROM>` and then for the only `bot-*` repo under `~/.omo/memory/agents`. If neither is found, prompts carry no owner directives and a warning is logged. |
+
+**Before you open the bot to others** (`SLACK_ALLOWED_USERS`, shared channels, webhooks): Known limit: a channel, another person's direct message or a webhook gets its own session, and your private data is kept out of its prompt. It is **not a sandbox**: that session's agent runs as your operating-system user, so if it has a shell it can still open your files. It also still reads your global agent instruction files (such as `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md`). Open a channel only to people you would let do that.
 
 ## Language and time zone
 
@@ -60,7 +63,8 @@ environment nor the env file sets them. Edit a setting and restart the daemon to
 
 ## Models
 
-The hub chooses no model. Every turn runs on mhc's configuration: its default model, its retry
+The hub chooses no model. The supervisor's conversation runs on the agent and model picked for its session. Every engine
+judgment and cron turn runs on mhc's configuration: its default model, its retry
 model fallback (`retry.modelFallback` and `fallbackChains` in `~/.omo/agent/settings.json`), and
 `--model` only for a cron job with an explicit `model_override` (also exported to its scripts as
 `FERRYX_CRON_MODEL`, which is unset otherwise). Change models with mhc (`/model`, or its

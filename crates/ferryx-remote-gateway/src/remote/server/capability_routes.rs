@@ -158,6 +158,7 @@ pub fn gateway_capability_names(
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);
+        capabilities.push(crate::agent_control::AGENT_CONTROL_TURN_RESULT_CAPABILITY);
         // The machine event socket carries a `panel.session` frame for every agent transition.
         capabilities.push(crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
         // ... and answers the peer's text heartbeat itself.
@@ -174,6 +175,9 @@ pub fn gateway_capability_names(
             capabilities.push("worktreeLaneActionsV1");
             capabilities.extend_from_slice(
                 crate::supervisor_bridge::supervisor_gateway_bridge().supervisor_capabilities(),
+            );
+            capabilities.push(
+                crate::remote::server::agent_control_service::SUPERVISOR_DECISION_REPLY_CAPABILITY,
             );
         }
     } else if control && terminal_ready {
@@ -194,7 +198,7 @@ pub fn reference_chat_read_capabilities() -> [&'static str; 5] {
     ]
 }
 
-pub fn reference_chat_control_capabilities() -> [&'static str; 6] {
+pub fn reference_chat_control_capabilities() -> [&'static str; 7] {
     let [history, payload, image, workspace_files, file_read_v2] =
         reference_chat_read_capabilities();
     [
@@ -204,6 +208,7 @@ pub fn reference_chat_control_capabilities() -> [&'static str; 6] {
         workspace_files,
         file_read_v2,
         reference_control::REFERENCE_COMPOSER_CONTROL_CAPABILITY,
+        reference_types::REFERENCE_SEND_QUEUE_V1,
     ]
 }
 

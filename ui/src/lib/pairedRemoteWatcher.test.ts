@@ -119,6 +119,8 @@ describe("pairedRemoteWatcher", () => {
 
     expect(isTransientRemoteReconnectError({ code: "HOST_UNAVAILABLE", message: "down" })).toBe(true);
     expect(isTransientRemoteReconnectError({ code: "TIMEOUT", message: "timed out" })).toBe(true);
+    // The hub alone resumes a role conversation: a restored pane must not try again and again.
+    expect(isTransientRemoteReconnectError({ code: "LAUNCH_PROFILE_HUB_ONLY", message: "only the hub resumes it" })).toBe(false);
     expect(isTransientRemoteReconnectError({ code: "SPAWN_ATTEMPT_TIMEOUT", message: "Agent reconnect did not finish in time." })).toBe(true);
     expect(isTransientRemoteReconnectError({ code: "PAIRED_PROXY_UNAVAILABLE", message: "proxy down" })).toBe(true);
     expect(isTransientRemoteReconnectError({ code: "OPERATION_OUTCOME_UNKNOWN", message: "ambiguous" })).toBe(true);

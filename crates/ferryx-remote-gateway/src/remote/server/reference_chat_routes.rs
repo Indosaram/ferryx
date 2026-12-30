@@ -1197,11 +1197,9 @@ pub async fn reference_chat_prompt(
     let session =
         reference_chat_prompt_session_for_screen(&state, &read.identity, &agent, &snapshot.text)
             .await;
-    let prompt = reference_prompts::detect_reference_prompt_in_session(
-        &agent,
-        &snapshot.text,
-        &session.borrow(),
-    );
+    let prompt =
+        reference_prompts::reference_open_prompt(&agent, &snapshot.text, &session.borrow())
+            .map(reference_prompts::ReferenceOpenPrompt::into_prompt);
     // The public id a card is answered under has to be the one every surface computes, so this
     // read uses the shared occurrence helper rather than the process-local ledger directly: it is
     // the same call the desktop and the generic agent-control read make, so a second occurrence
@@ -1263,6 +1261,18 @@ pub async fn reference_chat_prompt(
 // Mutations
 // ---------------------------------------------------------------------------------------------
 
+/// Every `@<staging dir>/<attachment id>/name` mention in `text`, with its attachment id.
+pub fn staged_mentions(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.split_whitespace().filter_map(|word| {
+        let relative = word
+            .strip_prefix('@')?
+            .strip_prefix(reference_files::REFERENCE_STAGING_DIR_NAME)?
+            .strip_prefix('/')?;
+        let (id, _) = relative.split_once('/')?;
+        Some((word, id))
+    })
+}
+
 /// POST /api/v1/reference-chat/{sessionId}/submit
 pub async fn reference_chat_submit(
     State(state): State<Arc<RemoteGatewayState>>,
@@ -1321,20 +1331,19 @@ pub async fn reference_chat_submit_with_clock(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if explicit_registry.is_some_and(|id| id.eq_ignore_ascii_case("shell")) {
-        return reference_chat_result_failure(&body.request_id, &reference_chat_no_agent());
+    // Judged now for a prompt answer the client can show at once; the typing gate judges the
+    // pane again under its input step, right before the first byte.
+    if let Err(error) =
+        agent_control_service::typing_gate::refuse_no_agent(&state, &session_id, explicit_registry)
+    {
+        return reference_chat_result_failure(&body.request_id, &error);
     }
-    let mut pane_agent = explicit_registry.map(str::to_string);
-    if let Some(services) = state.machine_services.as_ref() {
-        let detected_agent = services.sessions.session_agent_type(&session_id);
-        let released = services.sessions.session_agent_released(&session_id);
-        if (explicit_registry.is_none() && detected_agent.is_none())
-            || (released && detected_agent.is_none())
-        {
-            return reference_chat_result_failure(&body.request_id, &reference_chat_no_agent());
-        }
-        pane_agent = detected_agent.or(pane_agent);
-    }
+    // The agent the pane runs, as the host detected it, before the one the client named.
+    let pane_agent = state
+        .machine_services
+        .as_ref()
+        .and_then(|services| services.sessions.session_agent_type(&session_id))
+        .or_else(|| explicit_registry.map(str::to_string));
     let remote_turn = request_is_remote_device(&headers);
     let turn_session = session_id.clone();
     // The pane's OWN bracketed-paste mode, as this host's output hub recorded it: the shaping in
@@ -1361,6 +1370,7 @@ pub async fn reference_chat_submit_with_clock(
     let paste_session = session_id.clone();
     let authorize = reference_chat_authorize(&state, &headers, &target);
     let request_id = body.request_id.clone();
+    let unknown_session = session_id.clone();
     // The transaction runs on its own task: a caller that disconnects drops this handler, and
     // must not cancel the transaction between its paste and its Enter.
     let transaction = ferryx_foundation::task::spawn(async move {
@@ -1378,18 +1388,7 @@ pub async fn reference_chat_submit_with_clock(
         let reserved = {
             let mut staged = runtime.staged.lock();
             let mut keys = Vec::new();
-            for word in body.params.text.split_whitespace() {
-                let Some(path) = word.strip_prefix('@') else {
-                    continue;
-                };
-                let Some(relative) =
-                    path.strip_prefix(&format!("{}/", reference_files::REFERENCE_STAGING_DIR_NAME))
-                else {
-                    continue;
-                };
-                let Some((id, _)) = relative.split_once('/') else {
-                    continue;
-                };
+            for (word, id) in staged_mentions(&body.params.text) {
                 let key = reference_chat_staged_key(&target, id);
                 if !staged.get(&key).is_some_and(|entry| {
                     entry.target_key == target_key
@@ -1413,7 +1412,7 @@ pub async fn reference_chat_submit_with_clock(
                                     | AttachmentMediaType::Webp
                             )
                     }) {
-                        if let Some(name) = Path::new(path).file_name() {
+                        if let Some(name) = Path::new(word.trim_start_matches('@')).file_name() {
                             pasted_images.push(reference_input::ReferencePastedImage {
                                 mention: word.to_string(),
                                 path: entry.dir.join(name).to_string_lossy().into_owned(),
@@ -1443,8 +1442,23 @@ pub async fn reference_chat_submit_with_clock(
             last_typed_at_ms: None,
             authorize: authorize.as_ref(),
         };
-        let registry_id = body.registry_id.as_deref();
-        let probe = || reference_chat_blocked_prompt(&state, &target, registry_id);
+        let registry_id = body
+            .registry_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let gated_session = target.target.backend_session_id.clone();
+        // A person's own send may type while the agent works; never into a shell, a booting or
+        // stopped agent, or an open prompt.
+        let probe = || {
+            agent_control_service::typing_gate::admit(
+                &state,
+                &target,
+                &gated_session,
+                registry_id,
+                crate::agent_control::delivery::TypingMode::Explicit,
+            )
+        };
         // Marks the pane's input ledger as each byte goes out, so no supervisor delivery
         // attributes this message's turn to itself.
         let writer = TypingObserver {
@@ -1473,6 +1487,33 @@ pub async fn reference_chat_submit_with_clock(
                 });
                 async move { working }
             });
+        }
+        // A message that may have been typed becomes a visible unknown send that holds the
+        // pane's queue until the person resolves it. The draft tracker is left alone, so a real
+        // draft is never cleared on its behalf.
+        if matches!(
+            outcome,
+            reference_input::ReferenceInputOutcome::OutcomeUnknown { .. }
+        ) && writer.typed.load(std::sync::atomic::Ordering::Acquire)
+        {
+            if let Err(error) = super::reference_chat_queue::hold_unknown_send(
+                &state,
+                super::reference_chat_queue::UnknownSend {
+                    session_id: unknown_session,
+                    request_id: body.request_id.clone(),
+                    text: body.params.text.clone(),
+                    expected_conversation_id: body.provider_session_id.clone(),
+                    registry_id: registry_id.map(str::to_string),
+                },
+            )
+            .await
+            {
+                tracing::error!(
+                    request_id = %body.request_id,
+                    message = %error.message,
+                    "a send with an unknown outcome was not kept as an unknown row"
+                );
+            }
         }
         let mut staged = runtime.staged.lock();
         for key in reserved {

@@ -122,6 +122,36 @@ impl DaemonServer {
             .into_iter()
             .chain(self.test_pane_pids.lock().iter().copied())
             .collect();
+        self.peer_refusal_among(origin, pane_pids).await
+    }
+
+    /// Whether the peer process runs in this session's own pane.
+    pub(super) async fn peer_is_in_pane(
+        &self,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+        session_id: &str,
+    ) -> bool {
+        if !matches!(
+            origin,
+            crate::daemon::supervisor_peer::PeerOrigin::Process(_)
+        ) {
+            return false;
+        }
+        let Some(pid) = self
+            .terminal_service
+            .get_session(session_id)
+            .and_then(|session| session.pid())
+        else {
+            return false;
+        };
+        self.peer_refusal_among(origin, vec![pid]).await.is_some()
+    }
+
+    async fn peer_refusal_among(
+        &self,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+        pane_pids: Vec<u32>,
+    ) -> Option<String> {
         ferryx_foundation::task::spawn_blocking(move || {
             #[cfg(windows)]
             {
@@ -140,6 +170,39 @@ impl DaemonServer {
         })
         .await
         .unwrap_or_else(|error| Some(format!("the peer check failed: {error}")))
+    }
+
+    /// The vault's view of this daemon's panes, for the agent surface and the control socket.
+    pub(super) fn vault_gate(&self) -> crate::daemon::vault_gate::DaemonVaultGate {
+        crate::daemon::vault_gate::DaemonVaultGate {
+            terminal_service: Arc::clone(&self.terminal_service),
+            session_metadata: Arc::clone(&self.session_service.session_metadata),
+            launch_profiles: self.session_service.launch_profile_store(),
+            barred_spawns: self.vault.barred_spawns(),
+        }
+    }
+
+    /// Whether the process behind this connection is served only what a vault-off pane may have:
+    /// there is positive evidence that it came from a vault-off pane (it runs in or below one, or
+    /// it carries the mark of one it left; [`DaemonVaultGate::standing`]). A process the daemon
+    /// cannot place is not one, and neither is a peer it cannot identify: paired and relay frames
+    /// have no local process.
+    ///
+    /// [`DaemonVaultGate::standing`]: crate::daemon::vault_gate::DaemonVaultGate::standing
+    pub(super) async fn peer_is_vault_barred(
+        &self,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+    ) -> bool {
+        use crate::daemon::supervisor_peer::PeerOrigin;
+        if !matches!(origin, PeerOrigin::Process(_)) {
+            return false;
+        }
+        let gate = self.vault_gate();
+        ferryx_foundation::task::spawn_blocking(move || {
+            gate.standing(origin, None) == ferryx_vault::peer_gate::PeerStanding::Barred
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Raw daemon frames admitted over a paired/relay connection must never acquire

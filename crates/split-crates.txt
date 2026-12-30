@@ -61,3 +61,5 @@ crates/ferryx-daemon/Cargo.toml
 crates/ferryx-file-preview/Cargo.toml
 crates/ferryx-rd-viewer/Cargo.toml
 crates/ferryx-cli/Cargo.toml
+crates/keyferryx-core/Cargo.toml
+crates/keyferryx/Cargo.toml

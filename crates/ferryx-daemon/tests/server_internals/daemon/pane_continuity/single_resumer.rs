@@ -34,6 +34,7 @@ fn resume(id: &str) -> Option<TerminalStartup> {
     Some(TerminalStartup::AgentResume {
         agent_type: "claude".into(),
         provider_session: conversation(id),
+        profile: None,
     })
 }
 
@@ -634,6 +635,7 @@ fn a_conversation_whose_agent_survived_is_not_started_again() {
                         command: "claude".into(),
                         args: vec!["--continue".into()],
                         account_id: None,
+                        profile: None,
                     },
                 ),
             ] {

@@ -118,6 +118,7 @@ fn selected_session_exact_typed_resume_and_duplicate_fence() {
     let TerminalStartup::AgentResume {
         agent_type,
         provider_session,
+        ..
     } = startup
     else {
         panic!("expected AgentResume");
@@ -430,6 +431,7 @@ fn kimi_reads_the_wire_stream_and_resolves_its_cwd_from_kimi_json() {
     let TerminalStartup::AgentResume {
         agent_type,
         provider_session,
+        ..
     } = startup
     else {
         panic!("expected AgentResume");

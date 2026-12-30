@@ -125,7 +125,7 @@ impl Leased {
         let state = cp::shared();
         format!(
             "hosted {:?}, lease (role, fence) {lease:?}, hub (pool closed, runs or None if locked) \
-             {hub:?}, followed {}, takeover {:?}, import owed {:?}, staged bytes {staged:?}, \
+             {hub:?}, followed {:?}, takeover {:?}, import owed {:?}, staged bytes {staged:?}, \
              problem {:?}, block {:?}, A's calls:{}\nB's calls:{}",
             hosted_state(),
             *lease_followed().borrow(),
@@ -155,7 +155,7 @@ impl Leased {
         );
         within("the hub opens after a restart", open).await.unwrap();
         let mut followed = lifecycle::lease_followed().subscribe();
-        let _ = tokio::time::timeout(LIMIT, followed.wait_for(|followed| *followed))
+        let _ = tokio::time::timeout(LIMIT, followed.wait_for(|followed| followed.is_some()))
             .await
             .expect("the hub acts on its lease")
             .unwrap();
@@ -258,7 +258,7 @@ async fn a_failed_import_never_turns_the_older_copy_into_the_newest_state() {
     std::fs::write(&staged, "no database").unwrap();
     stop.go_on.notify_one();
     let mut followed = lease_followed().subscribe();
-    let _ = tokio::time::timeout(LIMIT, followed.wait_for(|followed| *followed))
+    let _ = tokio::time::timeout(LIMIT, followed.wait_for(|followed| followed.is_some()))
         .await
         .expect("the takeover ends")
         .unwrap();

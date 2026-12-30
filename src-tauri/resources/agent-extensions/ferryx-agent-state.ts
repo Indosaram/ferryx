@@ -45,7 +45,34 @@ let sendChain: Promise<void> = Promise.resolve();
 // Why: the agent awaits extension handlers, so state delivery must never block a
 // turn. Failures are swallowed on purpose: a missing or stalled Ferryx receiver
 // must not surface as an agent-visible error.
+// A context the agent retired (after a reload or a session switch) throws on every read; the
+// identity then comes from the pane's environment, as when no session manager is handed over.
 function providerSessionFromContext(ctx): unknown {
+  try {
+    return providerSessionFromLiveContext(ctx);
+  } catch {
+    return providerSessionFromLiveContext(undefined);
+  }
+}
+
+// Whether `ctx` belongs to the interactive TUI session; a retired context answers no.
+function isTuiContext(ctx): boolean {
+  try {
+    return ctx?.mode === "tui";
+  } catch {
+    return false;
+  }
+}
+
+function contextIsIdle(ctx): boolean | undefined {
+  try {
+    return ctx?.isIdle?.();
+  } catch {
+    return undefined;
+  }
+}
+
+function providerSessionFromLiveContext(ctx): unknown {
   const explicit = ctx?.providerSession ?? ctx?.session?.providerSession;
   if (explicit && typeof explicit === "object") return explicit;
   // The real pi runtime exposes the agent's own session identity only through
@@ -73,9 +100,9 @@ function providerSessionFromContext(ctx): unknown {
   };
 }
 
-function send(state: AgentState, providerSession?: unknown, detail?: string): void {
+function send(state: AgentState, providerSession?: unknown, detail?: string, permissions?: unknown[]): void {
   if (!enabled()) return;
-  const payload = `${JSON.stringify({ type: "agentState", sessionId, state, agent: reportedAgentId(), providerSession, detail, token: tcpEnabled ? stateToken : undefined })}\n`;
+  const payload = `${JSON.stringify({ type: "agentState", sessionId, state, agent: reportedAgentId(), providerSession, detail, permissions, token: tcpEnabled ? stateToken : undefined })}\n`;
   sendChain = sendChain.then(
     () =>
       new Promise<void>((resolve) => {
@@ -112,6 +139,9 @@ export default function (pi): void {
   // timed-out, and cancelled questions alike.
   const blockingQuestions = new Map<string, string | undefined>();
   const nonBlockingIds = new Set<string>();
+  // Each open permission request with its full tool input: the only source an approval card is
+  // built from, so it is sent whole on every report.
+  const permissions = new Map<string, Record<string, unknown>>();
 
   function desiredState(): AgentState {
     if (blockingQuestions.size > 0) return "blocked";
@@ -148,27 +178,52 @@ export default function (pi): void {
     if (!force && !rotated && next === lastState) return;
     lastState = next;
     if (typeof providerSessionId === "string") lastProviderSession = providerSession;
-    send(next, providerSession, blockedDetail());
+    send(next, providerSession, blockedDetail(), [...permissions.values()]);
   }
 
   pi.on("session_start", (_event, ctx) => {
     // Only an interactive TUI session owns a pane Ferryx can decorate; RPC and
     // print modes are headless yet still report hasUI=true, so gate on mode.
-    if (ctx?.mode !== "tui") return;
+    // A reload (`reason: "reload"`) starts this instance inside a running session: it reports
+    // the state it finds at once, so the daemon never keeps a reading the retired copy left.
+    if (!isTuiContext(ctx)) return;
     rootSession = true;
-    agentActive = ctx?.isIdle?.() === false;
+    agentActive = contextIsIdle(ctx) === false;
     publishState(true, ctx);
   });
 
+  // An instance loaded after the session started (a reload whose `session_start` it did not see)
+  // takes the session from the first run event of the TUI session.
+  function joinsSession(ctx): boolean {
+    if (rootSession) return true;
+    if (!isTuiContext(ctx)) return false;
+    rootSession = true;
+    return true;
+  }
+
   pi.on("agent_start", (_event, ctx) => {
-    if (!rootSession) return;
+    if (!joinsSession(ctx)) return;
     agentActive = true;
     publishState(false, ctx);
   });
 
+  // An aborted turn dismisses its permission dialog without a reply.
+  function dropPermissions(): void {
+    for (const key of blockingQuestions.keys()) {
+      if (key.startsWith("permission:")) blockingQuestions.delete(key);
+    }
+    permissions.clear();
+  }
+
+  // The run is over at `agent_settled`, so the agent takes typed input: idle. `isIdle()` still
+  // reads false here while background work the run started (a command moved to the background,
+  // a monitor) can wake the agent later; that wake starts a run of its own (`agent_start`). Gating
+  // on it left a finished or stopped turn reading working until the background work ended, and
+  // every message in the daemon's queue waited that long.
   pi.on("agent_settled", (_event, ctx) => {
-    if (!rootSession || ctx?.isIdle?.() !== true) return;
+    if (!joinsSession(ctx)) return;
     agentActive = false;
+    dropPermissions();
     publishState(false, ctx);
   });
 
@@ -177,8 +232,9 @@ export default function (pi): void {
   // `agent_end` without the field keeps relying on `agent_settled`. Both reaching idle is
   // harmless: publishState drops a repeated state.
   pi.on("agent_end", (event, ctx) => {
-    if (!rootSession || event?.willContinue !== false) return;
+    if (!joinsSession(ctx) || event?.willContinue !== false) return;
     agentActive = false;
+    dropPermissions();
     publishState(false, ctx);
   });
 
@@ -198,6 +254,39 @@ export default function (pi): void {
     const callId = typeof event?.toolCallId === "string" ? event.toolCallId : undefined;
     if (callId === undefined) return;
     if (blockingQuestions.delete(`tool-approval:${callId}`)) publishState(false, ctx);
+  });
+
+  // senpi's permission system (omo, maho) emits these instead of the omp events above. Its dialog
+  // is open while the agent loop still counts as running, so without them the pane reads working.
+  pi.events?.on?.("permission_asked", (data) => {
+    if (!rootSession) return;
+    const request = data as
+      | { id?: unknown; sessionID?: unknown; permission?: unknown; metadata?: { command?: unknown; filepath?: unknown; toolName?: unknown } }
+      | undefined;
+    if (typeof request?.id !== "string") return;
+    const permission = typeof request.permission === "string" ? request.permission : "tool";
+    const subject = request.metadata?.command ?? request.metadata?.filepath;
+    blockingQuestions.set(
+      `permission:${request.id}`,
+      typeof subject === "string" ? `Allow ${permission}: ${subject}` : `Allow ${permission}`,
+    );
+    permissions.set(request.id, {
+      id: request.id,
+      sessionId: typeof request.sessionID === "string" ? request.sessionID : "",
+      permission,
+      tool: typeof request.metadata?.toolName === "string" ? request.metadata.toolName : permission,
+      input: request.metadata ?? {},
+    });
+    // A second request changes no state, but the card must stop being answerable.
+    publishState(true);
+  });
+
+  pi.events?.on?.("permission_replied", (data) => {
+    if (!rootSession) return;
+    const id = (data as { requestID?: unknown } | undefined)?.requestID;
+    if (typeof id !== "string") return;
+    permissions.delete(id);
+    if (blockingQuestions.delete(`permission:${id}`)) publishState(true);
   });
 
   pi.events?.on?.("ask-user:asked", (data) => {

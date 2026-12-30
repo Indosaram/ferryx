@@ -20,6 +20,7 @@ import React, {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -28,6 +29,7 @@ import { AlertCircle, Check, Loader2, Send } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { haptic } from "../haptics";
 import { userFacingError } from "../userFacingError";
+import { resolveMailLanguage, tr } from "../../mail/app/i18n/language";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 import {
@@ -63,6 +65,7 @@ import {
   type ReferencePromptAnswer,
   type ReferencePromptAnswerPayload,
 } from "./referenceTypes";
+import { CHAT_COPY } from "./chatCopy";
 
 /** The click that asked for an answer, as the card's own handlers see it. */
 export interface ReferencePromptPress {
@@ -102,6 +105,8 @@ export interface ReferencePromptCardProps {
   readonly onTypedAnswerDone?: () => void;
   /** A failure the caller already observed for this card (a transport error, its own refusal). */
   readonly error?: string | null;
+  /** Shows the pane's terminal; offered on a card that can only be answered there. */
+  readonly onOpenTerminal?: () => void;
   readonly className?: string;
 }
 
@@ -117,23 +122,34 @@ function agentName(agent: string): string {
     case "omo":
       return "OmO";
     default:
-      return "The agent";
+      return CHAT_COPY.theAgent;
   }
 }
 
 function queuedCopy(agent: string, queued: "open" | "collapsed"): string {
   const name = agentName(agent);
   return queued === "open"
-    ? `${name} keeps working meanwhile. Answer here; the question holds the terminal's input until it is answered or closed.`
-    : `${name} keeps working meanwhile. Answer here; the message box still talks to ${name === "The agent" ? "the agent" : name}.`;
+    ? CHAT_COPY.queuedOpen(name)
+    : CHAT_COPY.queuedCollapsed(name, name === CHAT_COPY.theAgent ? CHAT_COPY.theAgent.toLowerCase() : name);
 }
 
-const FALLBACK_HINT =
-  "This session is waiting, but Ferryx can't read its question. Answer it in the terminal.";
+/** The fallback card's words, in the app's language. */
+const FALLBACK_COPY = {
+  en: {
+    hint: "This session is waiting, but Ferryx can't read its question. Answer it in the terminal.",
+    terminalOnly: "Answer this dialog in the terminal",
+    openTerminal: "Open terminal",
+  },
+  ko: {
+    hint: "이 세션이 기다리고 있지만 Ferryx가 질문을 읽을 수 없습니다. 터미널에서 답하세요.",
+    terminalOnly: "터미널에서 이 대화상자에 답하세요",
+    openTerminal: "터미널 열기",
+  },
+} as const;
 
 
 export function ReferencePromptCard({
-  prompt,
+  prompt: received,
   screenRevision,
   onAnswer,
   onPromptChanged,
@@ -144,8 +160,18 @@ export function ReferencePromptCard({
   onAttachAnswerFiles,
   answerScope,
   error = null,
+  onOpenTerminal,
   className,
 }: ReferencePromptCardProps) {
+  const fallbackCopy = FALLBACK_COPY[resolveMailLanguage()];
+  // A dialog no reader knows comes with the holder's English title; the card words it here.
+  const prompt = useMemo(
+    () =>
+      received.answerStatus === "terminalOnly"
+        ? { ...received, title: fallbackCopy.terminalOnly, question: fallbackCopy.terminalOnly }
+        : received,
+    [received, fallbackCopy],
+  );
   const dc = chatDensityClasses(useChatDensity());
   const dockedChrome = useDecisionCardChrome();
   const [selected, setSelected] = useState<readonly number[]>([]);
@@ -378,7 +404,7 @@ export function ReferencePromptCard({
           <span className="break-words">{text}</span>
           {recommended && (
             <span className="shrink-0 rounded border border-chat-border px-1 text-xs text-chat-foreground-secondary">
-              Recommended
+              {CHAT_COPY.recommended}
             </span>
           )}
         </span>
@@ -388,7 +414,7 @@ export function ReferencePromptCard({
           </span>
         )}
         {referenceOptionRemembers(text) && (
-          <span className="block text-xs text-status-warning">Remembered for later requests</span>
+          <span className="block text-xs text-status-warning">{CHAT_COPY.rememberedForLater}</span>
         )}
       </span>
     );
@@ -419,7 +445,7 @@ export function ReferencePromptCard({
       const rawLabel = option?.label ?? `Option ${idx + 1}`;
       const remembers = referenceOptionRemembers(rawLabel);
       const warning = remembers
-        ? (option?.description ? `${option.description} Remembered for later requests.` : "Remembered for later requests.")
+        ? (option?.description ? `${option.description} ${CHAT_COPY.rememberedForLater}.` : `${CHAT_COPY.rememberedForLater}.`)
         : option?.description ?? undefined;
       return {
         decision: String(idx),
@@ -503,7 +529,7 @@ export function ReferencePromptCard({
       }}
     >
       <header>
-        <span className="sr-only">Input needed: </span>
+        <span className="sr-only">{CHAT_COPY.inputNeeded}</span>
         <h2
           id={titleId}
           data-kind={prompt.kind}
@@ -521,7 +547,7 @@ export function ReferencePromptCard({
       </header>
 
       {prompt.steps != null && prompt.steps.length > 0 && (
-        <ol className="space-y-1" aria-label="Questions">
+        <ol className="space-y-1" aria-label={tr("Questions", "질문")}>
           {prompt.steps.map((step, index) => (
             <li
               key={index}
@@ -560,14 +586,14 @@ export function ReferencePromptCard({
       {prompt.answerStatus === "outcomeUnknown" && (
         <div role="alert" className="space-y-2 rounded-lg border border-status-warning p-3">
           <p className="text-sm">{onDismissAmbiguous
-            ? "The previous answer may have reached the agent. Choose whether to dismiss this card; no answer will be resent."
-            : "The previous answer may have reached the agent; no answer will be resent."}</p>
+            ? tr("The previous answer may have reached the agent. Choose whether to dismiss this card; no answer will be resent.", "이전 답변이 에이전트에 전달되었을 수 있습니다. 이 카드를 닫을지 고르세요. 답변은 다시 보내지 않습니다.")
+            : tr("The previous answer may have reached the agent; no answer will be resent.", "이전 답변이 에이전트에 전달되었을 수 있습니다. 답변은 다시 보내지 않습니다.")}</p>
           {onDismissAmbiguous ? (
             <button type="button" data-testid="reference-prompt-dismiss-ambiguous" className={cn("rounded border", dc.promptAction)} onClick={() => {
               if (window.confirm("Dismiss this ambiguous prompt? The previous answer may already have been applied. No answer will be resent.")) {
                 void onDismissAmbiguous();
               }
-            }}>Dismiss without retrying</button>
+            }}>{tr("Dismiss without retrying", "다시 시도하지 않고 닫기")}</button>
           ) : null}
         </div>
       )}
@@ -576,8 +602,8 @@ export function ReferencePromptCard({
         <ApprovalActionCard
           bare
           description={approvalQuestion ?? prompt.body ?? prompt.title}
-          confirmLabel={prompt.options[approvalLayout.acceptIndex]?.label ?? "Approve"}
-          declineLabel={prompt.options[approvalLayout.declineIndex]?.label ?? "Decline"}
+          confirmLabel={prompt.options[approvalLayout.acceptIndex]?.label ?? tr("Approve", "승인")}
+          declineLabel={prompt.options[approvalLayout.declineIndex]?.label ?? tr("Decline", "거절")}
           allowCustomFeedback={false}
           onAccept={(_feedback, event) =>
             prompt.answerStatus === "outcomeUnknown" || answerHeldForUploads
@@ -721,8 +747,8 @@ export function ReferencePromptCard({
               )}
               <span>
                 {prompt.multiSelect && selected.length > 0
-                  ? `Send answer (${selected.length})`
-                  : "Send answer"}
+                  ? CHAT_COPY.sendAnswerCount(selected.length)
+                  : CHAT_COPY.sendAnswer}
               </span>
             </button>
           )}
@@ -730,7 +756,7 @@ export function ReferencePromptCard({
             <div className="space-y-1.5">
               {hasChoices && (
                 <span id={customLabelId} className="block text-xs text-chat-foreground-secondary">
-                  Or type your own answer
+                  {CHAT_COPY.typeOwnAnswer}
                 </span>
               )}
               <div className="flex items-center gap-2">
@@ -743,8 +769,8 @@ export function ReferencePromptCard({
                   value={custom}
                   disabled={pending || prompt.answerStatus === "outcomeUnknown"}
                   enterKeyHint="send"
-                  placeholder={prompt.options[customIndex]?.label ?? "Type an answer"}
-                  aria-label={hasChoices ? undefined : "Your answer"}
+                  placeholder={prompt.options[customIndex]?.label ?? CHAT_COPY.typeAnAnswer}
+                  aria-label={hasChoices ? undefined : CHAT_COPY.yourAnswer}
                   aria-labelledby={hasChoices ? customLabelId : undefined}
                   onChange={(event) => setCustom(event.currentTarget.value)}
                   onPaste={(event) => {
@@ -796,7 +822,7 @@ export function ReferencePromptCard({
                   }}
                 >
                   <Send className="size-4" aria-hidden="true" />
-                  <span>Send</span>
+                  <span>{tr("Send", "보내기")}</span>
                 </button>
               </div>
               {onAttachAnswerFiles !== undefined && (
@@ -862,7 +888,7 @@ export function ReferencePromptCard({
               ) : (
                 <Check className="size-4" aria-hidden="true" />
               )}
-              <span>Confirm</span>
+              <span>{tr("Confirm", "확인")}</span>
             </button>
             <button
               type="button"
@@ -874,16 +900,28 @@ export function ReferencePromptCard({
               )}
               onClick={() => onTypedAnswerDone?.()}
             >
-              Cancel
+              {tr("Cancel", "취소")}
             </button>
           </span>
         </div>
       )}
 
       {prompt.fallback === true && (
-        <p data-testid="reference-prompt-fallback" className="text-sm text-chat-foreground-secondary">
-          {FALLBACK_HINT}
-        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <p data-testid="reference-prompt-fallback" className="min-w-0 flex-1 text-sm text-chat-foreground-secondary">
+            {fallbackCopy.hint}
+          </p>
+          {onOpenTerminal ? (
+            <button
+              type="button"
+              data-testid="reference-prompt-open-terminal"
+              onClick={onOpenTerminal}
+              className="inline-flex min-h-9 shrink-0 items-center rounded-md border border-chat-border px-3 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {fallbackCopy.openTerminal}
+            </button>
+          ) : null}
+        </div>
       )}
 
       {shownError !== null && (
@@ -928,14 +966,14 @@ export function inboxAskToReferencePrompt(ask: InboxAskPromptInput): ReferencePr
   const allowFreeText = ask.allowFreeText !== false;
   const customOptionIndex = allowFreeText ? baseOptions.length : null;
   const options = allowFreeText
-    ? [...baseOptions, { label: "Type a custom answer" }]
+    ? [...baseOptions, { get label() { return tr("Type a custom answer", "직접 답변 입력"); } }]
     : baseOptions;
 
   return {
     id: ask.itemId,
     agent: ask.agent ?? "agent",
     kind: "question",
-    title: ask.title ?? "Question",
+    title: ask.title ?? tr("Question", "질문"),
     question: ask.question,
     body: ask.body ?? null,
     options,

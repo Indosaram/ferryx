@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ answer: vi.fn(), enable: vi.fn(), start: vi.fn(), pause: vi.fn() }));
+const mocks = vi.hoisted(() => ({ answer: vi.fn(), converse: vi.fn(), enable: vi.fn(), start: vi.fn(), pause: vi.fn() }));
 
 vi.mock("../tauri", async (importOriginal) => ({
-  converseSupervisor: vi.fn(),
+  converseSupervisor: mocks.converse,
   enableAgentControlOwner: mocks.enable,
   // The real check: a refusal's code is carried only when the daemon sent a structured error.
   isStructuredIpcError: (await importOriginal<typeof import("../tauri")>()).isStructuredIpcError,
@@ -43,6 +43,18 @@ describe("desktop supervisor panel IPC", () => {
     );
   });
 
+  it("sends a typed answer with the same prompt and screen fence", async () => {
+    mocks.answer.mockResolvedValue({ status: "sent" });
+    const decision: PanelDecisionTarget = { sessionRef: "omarchy:s-1", promptId: "p-1", screenRevision: "r-7" };
+    await expect(actions().reply!(decision, "use postgres")).resolves.toEqual({ ok: true });
+    expect(mocks.answer).toHaveBeenCalledWith(
+      { sessionRef: "omarchy:s-1", promptId: "p-1", screenRevision: "r-7", customText: "use postgres" },
+      undefined,
+    );
+    await expect(actions().reply!({ ...decision, screenRevision: null }, "x")).resolves.toMatchObject({ ok: false, stale: true });
+    expect(mocks.answer).toHaveBeenCalledTimes(1);
+  });
+
   it("enables only the owner before starting the hub", async () => {
     mocks.enable.mockResolvedValue({ enabled: true, excludedDeviceIds: [], audit: [] });
     mocks.start.mockResolvedValue(true);
@@ -78,5 +90,19 @@ describe("desktop supervisor panel IPC", () => {
     const invalid = await actions().setPaused(true);
     expect(invalid).toMatchObject({ ok: false, code: "INVALID_STATE" });
     expect(invalid.ok ? "" : invalid.message).not.toBe(generic);
+  });
+
+  // sps b-m2: the holder kept the message and only the reply waits across an update ran out. On
+  // 44433dd01 the panel showed the backend's "ask again with the same requestId" as a failure,
+  // and sending again made a new request id: a second turn.
+  it("reports a message the holder kept as sent when its reply waits ran out", async () => {
+    mocks.converse.mockRejectedValue({
+      code: "SUPERVISOR_REPLY_HANDED_OVER",
+      message: "the reply wait ended; ask again with the same requestId",
+      details: {},
+    });
+    await expect(actions().converse("still there?", [])).resolves.toEqual({ ok: true });
+    mocks.converse.mockRejectedValue({ code: "MHC_NOT_RUNNING", message: "raw", details: {} });
+    await expect(actions().converse("still there?", [])).resolves.toMatchObject({ ok: false, code: "MHC_NOT_RUNNING" });
   });
 });

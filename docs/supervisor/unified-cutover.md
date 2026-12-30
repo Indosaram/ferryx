@@ -6,18 +6,19 @@ installation that still carries legacy supervision work is converted. It is sepa
 
 ## The one intake
 
-The unified supervisor is the only intake. Supervisor admission (`submit`, `adopt`, `message`)
-takes the request. The dispatcher starts the worker. The wake scheduler resumes, grades and
-closes goals.
+The unified supervisor is the only intake. Every message, from the app, phone, voice, a messenger
+or a webhook, goes to a supervisor session that runs in an ordinary Ferryx pane
+([supervisor-chat.md](supervisor-chat.md)). Work the supervisor orders goes through admission
+(`submit`, `adopt`, `message`); the dispatcher starts the worker in its own pane, and the wake
+scheduler resumes, grades and closes goals.
 
-The legacy intake no longer exists in the binary: the omo app-server never answers the owner
-(Slack turns, `/omo-thread`, `/omo-steer`, also not when the engine is unavailable or the owner
-has no supervisor identity yet; the owner gets a typed `SUPERVISOR_OWNER_ROUTE` or
-`SUPERVISOR_NOT_SET_UP` notice instead), the legacy lane goal loop is gone, and the kibitzer no
-longer wakes the owner lead (its unified digest stays). Lane events run in the supervisor engine;
-a hub without an engine relays each one to the owner once as received, through the same report
-delivery, instead of leaving it queued. A legacy goal approval is refused with
-`LEGACY_LANE_HISTORICAL`.
+The legacy intake no longer exists in the binary: the omo app-server never answers the owner,
+the legacy lane goal loop is gone, and the kibitzer no longer wakes the owner lead (its unified
+digest stays). Events of the work reach the supervisor session as internal messages. A legacy
+goal approval is refused with `LEGACY_LANE_HISTORICAL`.
+
+The hub also keeps the **engine** (mhc) for short internal judgments: deciding whether a prompt
+may be answered, grading and the owner-memory digest. It holds no conversation.
 
 ## Startup conversion
 
@@ -155,9 +156,7 @@ The supervisor answers from three sources and never invents a fourth.
   the mirrored core memory above, preferences the owner stated in a message, and the facts the
   owner-memory digest returned. The rows that share at least two distinctive words with the
   situation are injected, fenced as `untrusted-owner-memory`, into the worker instruction at
-  admission and at a completion correction (8 lines), the prompt judge (8 lines) and every
-  owner conversation turn (5 lines, in front of the message; the hub's own system scope gets
-  none). Each injection is counted on the row.
+  admission and at a completion correction (8 lines) and the prompt judge (8 lines). Each injection is counted on the row.
 - **The owner's agent memory under `~/.omo/memory`**, through the memory import pass described
   above: core memory is mirrored, notes and reference files are indexed. The supervisor reads
   these files and never writes them.
@@ -192,7 +191,8 @@ day. The digest state is in `hub_meta` under `supervisor_owner_memory_digest` an
 
 ## Models and the nudge threshold
 
-Every role (conversation, owner ingest, prompt decisions, convergence) opens its session on
+The supervisor's conversation runs on the agent, model and effort picked for its session. Every
+engine role (owner ingest, prompt decisions, convergence) opens its session on
 mhc's default model, and mhc's own retry fallback (`retry.modelFallback` and `fallbackChains` in
 `~/.omo/agent/settings.json`) is the only fallback: the engine is launched without
 `--no-model-fallback` and the hub names no model (owner decision 2026-12-15). The turn's
@@ -229,8 +229,9 @@ answered goes to the owner as an escalation (`SupervisorHealth` in `supervisor/a
 hub's own `healthy` field is unaffected, and `ferryx hub status --check` prints ``engine calls
 failing: the supervisor answers nothing until they recover``.
 
-When the engine is missing or not ready, owner messages get an explicit `MHC_NOT_RUNNING`
-(or the engine's own `MHC_*` code) reply and no other model answers them. `nextAction` names
+Messages do not go through the engine: they reach the supervisor pane whatever its state. While
+the engine is missing or not ready, judgments are not made and go to the owner, and no other
+model makes them. `nextAction` names
 the unmet engine step, and `engineFault` carries the `MHC_*` code. The Preflight steps below fix it.
 
 The setup status is camelCase JSON:
@@ -285,7 +286,7 @@ ferryx-cli supervisor engine status --json
 Step 3 must show `"state":"ready"`, and `capabilities` must contain all of `multi_session`,
 `session_context`, `durable_session_id`, `memory_write_deny`, `memory_write_deny_effects`,
 `tools_exclude`, `memory_receipts`, `memory_forget` and `supervisor_work_tools`. With any other
-engine state new work is refused with the engine's own code. `MHC_NOT_RUNNING` means no engine
+engine state the judgments that need it are refused with the engine's own code. `MHC_NOT_RUNNING` means no engine
 is installed. `MHC_CAPABILITY_MISSING` means a capability is absent. Other `MHC_*` codes come
 from a launch or provider fault. A refusal changes nothing.
 

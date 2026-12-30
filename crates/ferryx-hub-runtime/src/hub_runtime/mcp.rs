@@ -456,8 +456,8 @@ pub async fn forward_core_call(
     forward_to_daemon(envelope, true).await
 }
 
-/// The stdio MCP server of one core turn: only the supervisor tools `credential` grants.
-pub fn run_core_mcp(credential: String) -> i32 {
+/// The stdio MCP server of one core turn: only the supervisor tools its credential grants.
+pub fn run_core_mcp(credential: crate::cli::core_tools::CredentialSource) -> i32 {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -470,7 +470,7 @@ pub fn run_core_mcp(credential: String) -> i32 {
     };
     match runtime.block_on(ferryx_hub::mcp::serve_core(
         Arc::new(DaemonOwnerRoute),
-        credential,
+        Arc::new(credential),
     )) {
         Ok(()) => 0,
         Err(error) => {
@@ -544,9 +544,6 @@ pub fn run_mcp(args: &[String]) -> i32 {
     if let Some(message) = extra {
         eprintln!("ferryx mcp: {message}\nusage: ferryx-cli mcp [--bot <id>]");
         return 2;
-    }
-    if let Some(credential) = crate::cli::core_tools::credential() {
-        return run_core_mcp(credential);
     }
     let requested = crate::cli::supervisor_bots::named_bot();
     let runtime = match tokio::runtime::Builder::new_current_thread()

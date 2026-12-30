@@ -1,6 +1,7 @@
 import { cn } from '../../lib/cn';
 import type { RulesLineProps } from './types';
 
+import { tr } from "../../mail/app/i18n/language";
 export function RulesLine({ text, touch, onChange }: RulesLineProps) {
   return (
     <p className={cn('border-t border-border pt-3 leading-relaxed text-muted-foreground', touch ? 'text-sm' : 'text-xs')} data-testid="rules-line">
@@ -13,7 +14,7 @@ export function RulesLine({ text, touch, onChange }: RulesLineProps) {
           touch && 'min-h-11 min-w-11 px-2',
         )}
       >
-        Change
+        {tr("Change", "변경")}
       </button>
     </p>
   );

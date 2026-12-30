@@ -19,6 +19,7 @@ import {
   type HostSttOption,
 } from "./useMultiDictation";
 
+import { tr } from "../../mail/app/i18n/language";
 export interface VoiceTargetSession {
   readonly sessionId: string;
   readonly label: string;
@@ -69,12 +70,12 @@ export function DictionaryHintsPanel({ hints, onSave }: DictionaryHintsPanelProp
   const overLong = lines.filter((line) => line.length > DICTIONARY_HINT_MAX_LENGTH).length;
   const save = () => {
     const saved = onSave(lines);
-    setNotice(saved ? "Saved." : "Could not save the dictionary on this device. It applies until you close the page.");
+    setNotice(saved ? tr("Saved.", "저장했습니다.") : tr("Could not save the dictionary on this device. It applies until you close the page.", "이 기기에 사전을 저장하지 못했습니다. 페이지를 닫을 때까지 적용됩니다."));
   };
   return (
     <div data-testid="dictionary-hints-panel" className="flex flex-col gap-2">
       <label htmlFor="dictionary-hints-input" className="text-sm font-medium text-chat-foreground">
-        Dictionary
+        {tr("Dictionary", "사전")}
       </label>
       <p className="text-xs text-chat-foreground-secondary">
         One word or name per line, or <code>heard {DICTIONARY_HINT_MAP_ARROW} Correct</code>. Up to{" "}
@@ -103,7 +104,7 @@ export function DictionaryHintsPanel({ hints, onSave }: DictionaryHintsPanelProp
           onClick={save}
           className={cn(ACTION, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
         >
-          Save
+          {tr("Save", "저장")}
         </button>
       </div>
       {notice ? <p role="status" className="text-xs text-chat-foreground-secondary">{notice}</p> : null}
@@ -209,7 +210,7 @@ function VoiceSheetBody({
 
   return (
     <div className="flex flex-col gap-4">
-      <div role="group" aria-label="Target sessions" className="flex flex-wrap gap-2">
+      <div role="group" aria-label={tr("Target sessions", "대상 세션")} className="flex flex-wrap gap-2">
         {sessions.map((session) => {
           const selected = targets.includes(session.sessionId);
           return (
@@ -235,10 +236,10 @@ function VoiceSheetBody({
       <div className="flex items-start gap-2">
         <textarea
           data-testid="voice-sheet-transcript"
-          aria-label="Transcript"
+          aria-label={tr("Transcript", "받아쓴 내용")}
           value={text}
           rows={3}
-          placeholder={dictation.available ? "Tap the microphone and speak…" : "Type the message…"}
+          placeholder={dictation.available ? tr("Tap the microphone and speak…", "마이크를 탭하고 말하세요…") : tr("Type the message…", "메시지 입력…")}
           onChange={(event) => {
             committedRef.current = event.currentTarget.value;
             setText(event.currentTarget.value);
@@ -248,7 +249,7 @@ function VoiceSheetBody({
         <button
           type="button"
           data-testid="voice-sheet-mic"
-          aria-label={dictation.dictating ? "Stop dictation" : "Start dictation"}
+          aria-label={dictation.dictating ? tr("Stop dictation", "받아쓰기 중지") : tr("Start dictation", "받아쓰기 시작")}
           aria-pressed={dictation.dictating}
           onClick={toggleDictation}
           className={cn(
@@ -267,7 +268,7 @@ function VoiceSheetBody({
         </p>
       ) : null}
 
-      <div role="radiogroup" aria-label="When to send" className="flex flex-wrap gap-2">
+      <div role="radiogroup" aria-label={tr("When to send", "보낼 시점")} className="flex flex-wrap gap-2">
         {DESKTOP_CHAT_SEND_CHOICES.map((option) => (
           <button
             key={option.id}
@@ -313,7 +314,7 @@ function VoiceSheetBody({
           className={cn(ACTION, "px-3 text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground")}
         >
           <BookA aria-hidden="true" className="size-4" />
-          Dictionary
+          {tr("Dictionary", "사전")}
         </button>
         <div className="flex items-center gap-2">
           {result && result.retryableSessionIds.length > 0 ? (
@@ -332,12 +333,12 @@ function VoiceSheetBody({
             <button
               type="button"
               data-testid="voice-sheet-new"
-              aria-label="New message (clear results)"
+              aria-label={tr("New message (clear results)", "새 메시지 (결과 지우기)")}
               disabled={sending}
               onClick={startNewMessage}
               className={cn(ACTION, "border border-chat-border text-chat-foreground hover:bg-chat-surface-hover")}
             >
-              New message
+              {tr("New message", "새 메시지")}
             </button>
           ) : null}
           <button
@@ -371,7 +372,7 @@ export function MultiTargetVoiceSheet({ open, onOpenChange, ...body }: MultiTarg
     <MobileSheet
       open={open}
       onOpenChange={onOpenChange}
-      title="Dictate to sessions"
+      title={tr("Dictate to sessions", "세션에 받아쓰기")}
       ariaLabel="Dictate to sessions"
       closeAriaLabel="Close dictation"
       testId="multi-target-voice-sheet"

@@ -843,11 +843,42 @@ impl DaemonSessionService {
         Ok(response)
     }
 
-    /// Leaves of sessions being closed are not served. Stored documents stay as they are.
+    /// Leaves of sessions being closed are not served, nor leaves of the supervisor's panes.
+    /// Stored documents stay as they are.
     pub async fn hide_closing(&self, tabs: &mut Vec<SharedTab>) {
         let intents = self.close_intents().await;
         if !intents.is_empty() {
             remove_leaves(tabs, &|id| intents.iter().any(|intent| intent.names(id)));
+        }
+        self.hide_supervisor_work(tabs).await;
+    }
+
+    /// The supervisor's panes belong to no layout. A document a build that adopted them wrote
+    /// still names one; its leaf is not served, so the next write drops the tab and the pane runs
+    /// on. A role pane waiting for the hub's resume after a crash has no metadata yet, so the
+    /// hub's own role pane records tell it then.
+    async fn hide_supervisor_work(&self, tabs: &mut Vec<SharedTab>) {
+        // Only a leaf without a process here can be a role pane waiting for its resume, so the
+        // records are read only then.
+        let without_process = std::cell::Cell::new(false);
+        remove_leaves(tabs, &|id| {
+            if !self.shown_to_people(id) {
+                return true;
+            }
+            if self.terminal_service.get_session(id).is_none() {
+                without_process.set(true);
+            }
+            false
+        });
+        if !without_process.get() {
+            return;
+        }
+        let panes = self.role_panes();
+        let resumed = ferryx_foundation::blocking::run_blocking(move || Ok(panes.session_ids()))
+            .await
+            .unwrap_or_default();
+        if !resumed.is_empty() {
+            remove_leaves(tabs, &|id| resumed.contains(id));
         }
     }
 }

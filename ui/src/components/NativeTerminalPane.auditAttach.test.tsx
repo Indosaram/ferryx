@@ -289,4 +289,37 @@ describe("NativeTerminalPane auditAttach regression tests", () => {
     expect(attachCalls).toHaveLength(1);
     expect(attachCalls[0].sessionId).toBe(targetSessionId);
   });
+
+  it("attaches a view no layout holds without saving its binding, and its unmount ends nothing", async () => {
+    const targetSessionId = "backend-supervisor";
+    const session: TerminalSession = {
+      ...createSession("supervisor-view:backend-supervisor", targetSessionId),
+      cwd: "",
+      workspaceId: "",
+      worktree: null,
+      daemonEpoch: "41",
+      incarnation: "inc-7",
+    };
+    const commands: Array<{ cmd: string; args: any }> = [];
+    tauriCoreMocks.invoke.mockImplementation(async (cmd, args) => {
+      commands.push({ cmd, args });
+      return undefined;
+    });
+
+    const { unmount } = await renderNative(
+      <NativeTerminalPane sessionId={session.id} session={session} outsideLayout />,
+    );
+
+    const attach = commands.find(({ cmd }) => cmd === "cmd_native_terminal_attach");
+    expect(attach?.args.attachTuple).toMatchObject({
+      backendSessionId: targetSessionId, daemonEpoch: "41", incarnation: "inc-7",
+    });
+    expect(persistedNativeSessions.size).toBe(0);
+
+    act(() => {
+      unmount();
+    });
+    await act(async () => undefined);
+    expect(commands.some(({ cmd }) => cmd.startsWith("cmd_terminal_close") || cmd.startsWith("cmd_terminal_kill"))).toBe(false);
+  });
 });

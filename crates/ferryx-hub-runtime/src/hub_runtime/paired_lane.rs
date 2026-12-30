@@ -531,6 +531,7 @@ impl PairedLaneHost for PairedLanes {
                         command: None,
                         args,
                         request_id: super::hub_spawn_request_id(),
+                        profile: None,
                     },
                 )
                 .await;

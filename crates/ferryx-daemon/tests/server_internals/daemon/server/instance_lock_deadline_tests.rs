@@ -770,6 +770,7 @@ async fn regression_daemon_remote_spawn_8_retry_remote_session_preserves_structu
     server.session_service.session_metadata.write().insert(
         local_id.clone(),
         crate::daemon::session_service::StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             continuity_not_saved: false,
@@ -790,6 +791,8 @@ async fn regression_daemon_remote_spawn_8_retry_remote_session_preserves_structu
                 startup: None,
                 requested_session_id: None,
             },
+            launch_profile: None,
+            pane_name: None,
         },
     );
     let mut json = serde_json::to_string(&DaemonRequest::RetryRemoteSession {

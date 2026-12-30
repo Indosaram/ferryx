@@ -276,6 +276,8 @@ pub struct ModelCall {
     pub usage: TokenUsage,
     /// `ok`, `failed`, `timeout` or `cancelled`.
     pub outcome: String,
+    /// Why a failed call failed, as a short safe text the owner may read.
+    pub error: Option<String>,
     pub ms: u64,
 }
 
@@ -294,6 +296,7 @@ impl ModelCall {
             model: None,
             usage: TokenUsage::default(),
             outcome: String::new(),
+            error: None,
             ms: 0,
         }
     }
@@ -301,6 +304,12 @@ impl ModelCall {
 
 fn to_i64(value: Option<u64>) -> Option<i64> {
     value.map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+fn positive_i64(value: Option<u64>) -> Option<i64> {
+    value
+        .filter(|&value| value > 0)
+        .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
 }
 
 /// Persists one supervisor engine call and observes its role's health against `roles`, the
@@ -317,8 +326,8 @@ pub async fn record_call(
         "INSERT INTO supervisor_model_calls(cause, purpose, role, goal_id, goal_revision,
             wake_turn_id, merged_event_ids, prefix_sha256, prefix_bytes, delta_bytes, prompt_bytes,
             provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-            outcome, ms, created_at, total_tokens)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            outcome, ms, created_at, total_tokens, error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&call.cause.cause)
     .bind(&call.cause.purpose)
@@ -333,14 +342,15 @@ pub async fn record_call(
     .bind(size(call.prompt_bytes))
     .bind(&call.provider)
     .bind(&call.model)
-    .bind(to_i64(call.usage.input))
-    .bind(to_i64(call.usage.output))
-    .bind(to_i64(call.usage.cache_read))
-    .bind(to_i64(call.usage.cache_write))
+    .bind(positive_i64(call.usage.input))
+    .bind(positive_i64(call.usage.output))
+    .bind(positive_i64(call.usage.cache_read))
+    .bind(positive_i64(call.usage.cache_write))
     .bind(&call.outcome)
     .bind(i64::try_from(call.ms).unwrap_or(i64::MAX))
     .bind(chrono::Utc::now().to_rfc3339())
     .bind(to_i64(call.usage.total))
+    .bind(&call.error)
     .execute(pool)
     .await?;
     // A role entering or leaving model failure is logged once; entering it wakes the owner alert

@@ -865,6 +865,7 @@ async fn recover_keeper_session(
     service.session_metadata.write().insert(
         id.clone(),
         crate::daemon::session_service::StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             continuity_not_saved: false,
@@ -885,6 +886,8 @@ async fn recover_keeper_session(
                 provider_claim: None,
                 startup: None,
             },
+            launch_profile: None,
+            pane_name: None,
         },
     );
     assert!(

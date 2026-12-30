@@ -108,6 +108,7 @@ mod ssh_survival_tests;
 mod tests;
 #[cfg(unix)]
 mod transfer_done_tests;
+mod vault_barred_requests_tests;
 
 #[test]
 fn qa_gateway_port_is_qa_only_and_never_falls_back_silently() {

@@ -906,6 +906,9 @@ mod parity_screens {
             ("omp", fixture!("omp", "question-multi")),
             ("omp", fixture!("omp", "idle-resumed")),
             ("omp", fixture!("omp", "approval")),
+            ("omo", fixture!("maho", "idle-after-background")),
+            ("omo", fixture!("maho", "idle-narrow")),
+            ("omo", fixture!("maho", "working")),
             ("pi", fixture!("pi", "done")),
             ("pi", fixture!("pi", "idle")),
             ("pi", fixture!("pi", "resumed")),
@@ -1031,6 +1034,21 @@ mod parity_screens {
         assert_eq!(
             winner(&text, ""),
             Some(("omo".to_string(), AgentActivity::Idle))
+        );
+    }
+
+    // sps-fix3-queue: maho's own idle prompt was matched by no rule, so a maho pane without a
+    // state reporter (one a handover passed on) read unknown for ever and took no message.
+    #[test]
+    fn maho_captured_screens_reach_expected_state() {
+        use AgentActivity::*;
+        assert_wins(
+            "omo",
+            &[
+                (fixture!("maho", "idle-after-background"), Idle),
+                (fixture!("maho", "idle-narrow"), Idle),
+                (fixture!("maho", "working"), Working),
+            ],
         );
     }
 

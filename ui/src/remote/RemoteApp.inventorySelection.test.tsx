@@ -20,7 +20,6 @@ import type {
 import { remoteHostStore } from "../state/remoteHostStore";
 import { referenceDrafts } from "./chat/referenceDraft";
 import { referenceQueues } from "./chat/referenceQueue";
-import { referenceFollowUps } from "./chat/referenceFollowUp";
 import { referenceChatRoute } from "./chat/referenceTypes";
 import { REMOTE_DESKTOP_SIDEBAR_QUERY } from "./RemoteSessionList";
 
@@ -1035,13 +1034,12 @@ describe("RemoteApp machine inventory selection", () => {
     expect(referenceDrafts.read(parityPane(SID_SECOND)).text).toBe("");
   });
 
-  it("takes held and queued messages to the replacement pane and settles the one being sent there", async () => {
+  it("takes held messages to the replacement pane and settles the one being sent there", async () => {
     const submit = deferred<TunnelResponse>();
     const submitPath = referenceChatRoute(SID_SECOND, "submit");
     hostAnswers.set(submitPath, () => submit.promise);
     referenceQueues.add(parityPane(SID_SECOND), "first held");
     referenceQueues.add(parityPane(SID_SECOND), "second held");
-    referenceFollowUps.admit(parityPane(SID_SECOND), "queued later", { requireExplicitIdle: true });
     const harness = await attachSecondSession();
     openRemoteChatView();
     fireEvent.click(await screen.findByTestId("chat-composer-held-toggle"));
@@ -1056,9 +1054,6 @@ describe("RemoteApp machine inventory selection", () => {
     await waitFor(() => expect(referenceQueues.read(parityPane("s-5e-epsilon")).map((held) => held.text))
       .toEqual(["first held", "second held"]));
     expect(referenceQueues.read(parityPane(SID_SECOND))).toEqual([]);
-    expect(referenceFollowUps.read(parityPane("s-5e-epsilon")).map(({ text, phase }) => ({ text, phase })))
-      .toEqual([{ text: "queued later", phase: "queued" }]);
-    expect(referenceFollowUps.read(parityPane(SID_SECOND))).toEqual([]);
 
     await act(async () => {
       submit.resolve(respond({ ok: true, data: { receipt: { requestId: "r1", target: {}, stage: "accepted" } } }));

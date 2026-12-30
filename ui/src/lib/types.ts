@@ -1254,6 +1254,8 @@ export interface PersistedTerminalSession {
   agentSessionId?: string | null;
   /** Authoritative provider session reference. Never minted by Ferryx. */
   providerSession?: AgentProviderSession | null;
+  /** Saved by builds that adopted the supervisor's panes; such a pane is dropped on restore (`isHubPane`). */
+  rolePane?: unknown;
   /** The owner's session id behind a paired proxy. */
   ownerSessionId?: string | null;
   /** Why the pane has no terminal: its first start failed with this. */

@@ -14,6 +14,7 @@ import { SESSION_GLYPH } from "./PanelSurface";
 import { DeliveryPill, HeldDraftIndicator, SnoozedPill, type HeldDraftControls } from "./Rows";
 import { StatusGlyph } from "./StatusGlyph";
 
+import { tr } from "../../mail/app/i18n/language";
 const CARD = "rounded-xl border border-chat-border bg-chat-surface-raised";
 
 export function SessionFeedCard({
@@ -49,7 +50,7 @@ export function SessionFeedCard({
       {line ? <p className="text-[13px] leading-snug text-chat-foreground">{line}</p> : null}
       {goal ? (
         <p data-testid="session-goal" data-paused={goal.paused ? "true" : "false"} className="text-xs text-chat-foreground-secondary">
-          {goal.paused ? "Supervisor paused: " : "Supervisor: "}
+          {goal.paused ? tr("Supervisor paused: ", "수퍼바이저 일시 중지됨: ") : tr("Supervisor: ", "수퍼바이저: ")}
           {goal.text}
         </p>
       ) : null}
@@ -61,10 +62,10 @@ export function SessionFeedCard({
       ) : null}
       {heldDraft ? <HeldDraftIndicator heldDraft={heldDraft} /> : null}
       <div className="flex items-center gap-2">
-        <Button type="button" size="sm" aria-label={`Open ${row.title} terminal`} onClick={onOpen} className="h-7 font-semibold">
+        <Button type="button" size="sm" aria-label={tr(`Open ${row.title} terminal`, `${row.title} 터미널 열기`)} onClick={onOpen} className="h-7 font-semibold">
           {SUPERVISOR_COPY.openTerminal}
         </Button>
-        <OverflowMenu label={`Actions for ${row.title}`} trigger={<Ellipsis aria-hidden className="size-4" />} items={menuItems} />
+        <OverflowMenu label={tr(`Actions for ${row.title}`, `${row.title} 메뉴`)} trigger={<Ellipsis aria-hidden className="size-4" />} items={menuItems} />
       </div>
     </article>
   );
@@ -109,7 +110,7 @@ export function PausedNotice({ disabled, onResume }: { readonly disabled: boolea
         <p className="text-xs text-chat-foreground-secondary">{SUPERVISOR_COPY.pausedDetail}</p>
       </div>
       <Button type="button" size="sm" disabled={disabled} onClick={onResume} className="h-7">
-        Resume
+        {tr("Resume", "재개")}
       </Button>
     </div>
   );
