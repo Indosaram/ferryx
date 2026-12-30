@@ -112,6 +112,7 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     run_mig!(66, migrate_v66);
 
     let _ = ver;
+    super::ensure_perf_schema(conn)?;
     Ok(())
 }
 

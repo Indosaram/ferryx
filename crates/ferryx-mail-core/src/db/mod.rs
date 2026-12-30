@@ -67,9 +67,13 @@ pub fn ensure_perf_schema(conn: &Connection) -> Result<(), AppError> {
             .any(|name| name == "history_exhausted");
         drop(stmt);
         if !has_history_exhausted {
-            conn.execute_batch(
+            if let Err(err) = conn.execute_batch(
                 "ALTER TABLE folders ADD COLUMN history_exhausted INTEGER NOT NULL DEFAULT 0;",
-            )?;
+            ) {
+                if !err.to_string().contains("duplicate column") {
+                    return Err(AppError::Database(err));
+                }
+            }
         }
     }
 
