@@ -658,7 +658,7 @@ fn folder_ids_cache_reuses_across_instances_and_invalidates_on_create() {
     };
     let mut b1 = GraphBackend::new(fake1, "token".into(), mailbox.into());
     let listed = b1.list_folders().unwrap();
-    assert!(listed.iter().any(|f| f.path == "INBOX"));
+    assert!(listed.iter().any(|f| f.raw_path == "INBOX"));
     assert_eq!(
         requests(&b1).len(),
         2,
