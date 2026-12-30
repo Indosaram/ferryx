@@ -2381,6 +2381,8 @@ export const RemoteHostConnection: React.FC<{
   const followUpIdleConsumedRef = useRef(0);
   const followUpIdleDeliveredTurnRef = useRef<string | null>(null);
   const launchPendingSessionsRef = useRef<Set<string>>(new Set());
+  /** Chats this screen started and nobody has written to: choosing another agent may replace one. */
+  const unusedLaunchedChatsRef = useRef<Set<string>>(new Set());
   const pendingLaunchDeliveryRef = useRef<{ readonly sessionId: string; readonly text: string } | null>(null);
   const preserveLaunchFailureOnceRef = useRef(false);
   const chatFollowUpQueueRef = useRef(false);
@@ -7193,6 +7195,7 @@ export const RemoteHostConnection: React.FC<{
         releaseFollowUpLock();
         return false;
       }
+      if (sessionId) unusedLaunchedChatsRef.current.delete(sessionId);
       if (!target || !sessionId || !bearer) {
         releaseFollowUpLock();
         setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
@@ -7933,6 +7936,14 @@ export const RemoteHostConnection: React.FC<{
     return "full-access";
   });
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
+  /** An agent was picked in the open sheet. Once it closes, an empty new chat restarts on that agent. */
+  const swapChatAgentRef = useRef(false);
+  const swapUnusedChatRef = useRef<() => void>(() => undefined);
+  useEffect(() => {
+    if (modelSheetOpen || !swapChatAgentRef.current) return;
+    swapChatAgentRef.current = false;
+    swapUnusedChatRef.current();
+  }, [modelSheetOpen]);
   const [modelSheetHarness, setModelSheetHarness] = useState<HarnessId | null>(null);
   const [cachedHarnessModels, setCachedHarnessModels] = useState<Record<string, readonly ChatModelInfo[]>>(
     () => readCachedHarnessModels(),
@@ -9779,10 +9790,35 @@ export const RemoteHostConnection: React.FC<{
           activeRouteKind === "direct" ? "Direct" : CONNECTION_BADGE_LABEL[transport.type]
         }`,
       };
+  type UnusedChat = { sessionId: string; daemonEpoch: string; baseUrl: string; bearer: string; tunnel: typeof activeTunnelConnection };
+  /** End a chat that was replaced before anyone wrote to it, so its agent does not stay running. */
+  const closeUnusedChat = ({ sessionId, daemonEpoch, baseUrl, bearer, tunnel }: UnusedChat) => {
+    unusedLaunchedChatsRef.current.delete(sessionId);
+    const path = `/api/v1/sessions/${encodeURIComponent(sessionId)}`;
+    const init = {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ requestId: newChatRequestId(), daemonEpoch }),
+    };
+    void (tunnel ? tunnel.transport.fetchLike(path, init) : remoteFetch(baseUrl, path, init)).then(
+      ({ status }) => {
+        if (status < 200 || status >= 300) console.warn("[remote] replaced chat was not closed", status);
+      },
+      (error: unknown) => console.warn("[remote] replaced chat was not closed", error),
+    );
+  };
+  /** The open chat when choosing another agent may replace it: started here, empty, nothing typed. */
+  const replaceableChat: UnusedChat | null =
+    effectiveSessionId !== null && chatDaemonEpoch !== null && token && hostSupportsAgentLaunch &&
+    unusedLaunchedChatsRef.current.has(effectiveSessionId) && chatTranscript.length === 0 &&
+    chatQueued.length === 0 && chatStagedFiles.length === 0 && chatDraftText.trim() === ""
+      ? { sessionId: effectiveSessionId, daemonEpoch: chatDaemonEpoch, baseUrl: transportBaseUrl, bearer: token, tunnel: activeTunnelConnection }
+      : null;
   const launchAgentChat = async (
     providerOverride?: HarnessId,
     initialPrompt?: string,
     targetOverride?: RemoteContextOption,
+    replaces?: UnusedChat,
   ): Promise<boolean> => {
     const accountOverride = targetOverride && (targetOverride as Partial<AccountWorktreeOption>).machineId
       ? (targetOverride as AccountWorktreeOption)
@@ -9852,15 +9888,19 @@ export const RemoteHostConnection: React.FC<{
     setChatLaunchFailure(null);
 
     const requestId = newChatRequestId();
+    let replacementReady = false;
     const finishLaunch = () => {
       chatLaunchingRef.current = false;
       setChatLaunchingAgent(null);
+      if (replacementReady && replaces) closeUnusedChat(replaces);
     };
     const launchOptions: SelectContextLaunchOptions = {
       startup,
       requestId,
       onCreatedSession: (created) => {
         launchPendingSessionsRef.current.add(created.sessionId);
+        if (trimmedPrompt === null) unusedLaunchedChatsRef.current.add(created.sessionId);
+        replacementReady = true;
         setDirectLaunchPollNonce((n) => n + 1);
         if (created.daemonEpoch) {
           sessionEpochsRef.current.set(created.sessionId, created.daemonEpoch);
@@ -9973,6 +10013,11 @@ export const RemoteHostConnection: React.FC<{
   // The notice after a model choice outlives the render that showed it, so its button starts the
   // chat with the choice as it is when pressed.
   mobileNewChatRef.current = handleMobileNewChat;
+  swapUnusedChatRef.current = () => {
+    if (!replaceableChat || runningChatHarnessId === preferredNewChatProvider) return;
+    setViewMode("chat");
+    void launchAgentChat(preferredNewChatProvider, undefined, undefined, replaceableChat);
+  };
   const mobileAttention = firstWaiting
     ? {
         label: firstWaiting.label,
@@ -11337,6 +11382,7 @@ export const RemoteHostConnection: React.FC<{
                 setPreferredModelId(null);
               }
               setPreferredNewChatProvider(nextHarness);
+              swapChatAgentRef.current = true;
               try {
                 localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
               } catch {
@@ -11347,6 +11393,7 @@ export const RemoteHostConnection: React.FC<{
               setModelSheetHarness(nextHarness);
               setPreferredNewChatProvider(nextHarness);
               setPreferredModelId(nextModelId);
+              swapChatAgentRef.current = true;
               try {
                 localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
               } catch {
@@ -11359,7 +11406,7 @@ export const RemoteHostConnection: React.FC<{
                   label: nextModelId,
                   apply: chatPage.composer.models.apply,
                 });
-              } else if (runningChatHarnessId && runningChatHarnessId !== nextHarness) {
+              } else if (runningChatHarnessId && runningChatHarnessId !== nextHarness && !replaceableChat) {
                 // The open chat keeps its agent, so without a word the choice would look ignored.
                 const agentLabel = getChatAgentLaunchCapabilities(nextHarness)?.label ?? nextHarness;
                 toast(`Your next chat uses ${agentLabel}`, {

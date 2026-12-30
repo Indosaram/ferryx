@@ -6104,6 +6104,82 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     expect(JSON.stringify(starts()[0].body)).toContain("codex");
   });
 
+  it("restarts an unused new chat on the agent chosen in ModelReasoningSheet and closes the unused session", async () => {
+    localStorage.setItem("ferryx.mobile.preferredHarness.v1", "claude");
+    const started: string[] = [];
+    const sessionOf = (agentType: string) => `sess-${agentType}`;
+    const harness = installFetch({
+      capabilities: {
+        apiVersion: 1,
+        machineId: "mach-1",
+        daemonEpoch: DAEMON_EPOCH,
+        referenceOwnerId: REFERENCE_OWNER_ID,
+        platform: "linux",
+        capabilities: ["sessionAgentLaunchV1"],
+      },
+      state: () => ({
+        activeContext: {
+          ...remoteState.activeContext,
+          activeTerminal: { sessionId: SESSION_ID, title: "zsh", running: true },
+          terminalTabs: [
+            { id: "tab-shell", sessionId: SESSION_ID, label: "zsh", activityState: "idle", worktreeLabel: "main" },
+            ...started.map((agentType) => ({
+              id: `tab-${agentType}`,
+              sessionId: sessionOf(agentType),
+              label: agentType,
+              agentType,
+              activityState: "idle",
+              worktreeLabel: "main",
+            })),
+          ],
+          activeTabId: "tab-shell",
+        },
+      }),
+      createSession: (body) => {
+        const { agentType } = (body as { startup: { agentType: string } }).startup;
+        started.push(agentType);
+        return {
+          status: 200,
+          body: {
+            sessionId: sessionOf(agentType),
+            daemonEpoch: DAEMON_EPOCH,
+            workspaceId: "ferryx",
+            running: true,
+            title: agentType,
+            agentType,
+          },
+        };
+      },
+      page: () => ({
+        source: "claude-transcript",
+        availability: "notStarted",
+        turns: [],
+        cursor: null,
+        hasMore: false,
+        generation: "gen-not-started",
+        unavailableReason: "This session has not written a turn yet.",
+        composer: null,
+      }),
+    });
+
+    render(<RemoteApp />);
+    await harness.whenCalled("/api/v1/capabilities");
+    // Choosing an agent on a plain shell and starting a chat gives an empty chat this screen owns.
+    fireEvent.click(await screen.findByTestId("mobile-topbar-new-chat"));
+    await waitFor(() => expect(started).toEqual(["claude"]));
+    await harness.whenCalled(`/reference-chat/${sessionOf("claude")}/history`);
+
+    fireEvent.click(await screen.findByTestId("composer-harness-trigger"));
+    const sheet = await screen.findByTestId("model-reasoning-sheet");
+    fireEvent.click(screen.getByTestId("harness-tab-codex"));
+    const closed = harness.whenCalled(`/api/v1/sessions/${sessionOf("claude")}`, 2000, "DELETE");
+    fireEvent.click(within(sheet).getByRole("button", { name: "Codex default" }));
+
+    await waitFor(() => expect(started).toEqual(["claude", "codex"]));
+    expect((await settleRequest(closed)).body).toMatchObject({ daemonEpoch: DAEMON_EPOCH });
+    expect(screen.queryByText("Your next chat uses Codex")).not.toBeInTheDocument();
+  });
+
   it("preserves and delivers the queued first message when POST /api/v1/sessions returns a fresher epoch than cached capabilities", async () => {
     localStorage.setItem("ferryx.mobile.preferredHarness.v1", "claude");
     const staleEpoch = "1";
