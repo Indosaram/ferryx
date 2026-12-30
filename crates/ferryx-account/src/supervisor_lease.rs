@@ -1015,11 +1015,10 @@ mod tests {
         let replica = tempfile::tempdir().expect("replica dir");
         let snapshot = replica.path().join(STORE_SQLITE_FILENAME);
         let snapshot_path = snapshot.to_str().expect("utf8 path").to_string();
-        lease_read(primary.path(), |conn| {
-            conn.execute("VACUUM INTO ?1", params![snapshot_path])
-                .map_err(sql_error("Failed to snapshot primary"))
-        })
-        .expect("snapshot the lagging replica");
+        let conn = Connection::open(primary.path().join(STORE_SQLITE_FILENAME))
+            .expect("open primary for snapshot");
+        conn.execute("VACUUM INTO ?1", params![snapshot_path])
+            .expect("snapshot the lagging replica");
 
         // The primary keeps issuing fences after the snapshot.
         let mut max_issued = first.fence;
@@ -1074,11 +1073,10 @@ mod tests {
         let replica = tempfile::tempdir().expect("replica dir");
         let snapshot = replica.path().join(STORE_SQLITE_FILENAME);
         let snapshot_path = snapshot.to_str().expect("utf8 path").to_string();
-        lease_read(primary, |conn| {
-            conn.execute("VACUUM INTO ?1", params![snapshot_path])
-                .map_err(sql_error("Failed to snapshot primary"))
-        })
-        .expect("snapshot the lagging replica");
+        let conn = Connection::open(primary.join(STORE_SQLITE_FILENAME))
+            .expect("open primary for snapshot");
+        conn.execute("VACUUM INTO ?1", params![snapshot_path])
+            .expect("snapshot the lagging replica");
         replica
     }
 
