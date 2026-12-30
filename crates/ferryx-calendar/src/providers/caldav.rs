@@ -584,12 +584,16 @@ mod tests {
             404,
             "not found",
         ));
+        let store = secrets();
+        store
+            .store(&secret_account("caldav-cache-test"), b"app-specific-pw")
+            .unwrap();
         let caldav = CaldavCalendar::new(
             "caldav-cache-test",
             BASE,
             "u",
             Vec::new(),
-            secrets(),
+            store,
             http.clone(),
         );
         caldav.invalidate_discovery_cache();
