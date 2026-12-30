@@ -141,6 +141,10 @@ pub enum LoadOutcome {
 pub struct BookmarkStore {
     path: PathBuf,
     tree: BookmarkTree,
+    /// Tracks whether `self.path` on disk is known to contain a valid bookmark tree written or
+    /// verified by this store, so `save()` can rotate it to `.bak` via atomic `rename` without
+    /// re-reading and re-parsing the entire file on every mutation.
+    on_disk_good: bool,
 }
 
 fn now_ms() -> i64 {
@@ -210,7 +214,15 @@ impl BookmarkStore {
         };
         let mut tree = tree;
         tree.migrate();
-        (Self { path, tree }, outcome)
+        let on_disk_good = outcome == LoadOutcome::Loaded;
+        (
+            Self {
+                path,
+                tree,
+                on_disk_good,
+            },
+            outcome,
+        )
     }
 
     /// Replaces the whole tree (sync applies a merged tree this way). Call [`Self::save`] after.
@@ -222,7 +234,9 @@ impl BookmarkStore {
         &self.tree
     }
 
-    /// Atomic save: temp file + rename, with the previous good file kept as the backup.
+    /// Atomic save: temp file + rename, with the previous good file rotated into the backup via
+    /// atomic rename (avoiding re-reading, re-parsing, and copying the existing file on every
+    /// mutation).
     pub fn save(&mut self) -> Result<(), BookmarkError> {
         self.tree.version = STORE_VERSION;
         let cutoff = now_ms().saturating_sub(TOMBSTONE_RETENTION_MS);
@@ -235,15 +249,20 @@ impl BookmarkStore {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         std::fs::create_dir_all(&parent)?;
-        let bytes = serde_json::to_vec_pretty(&self.tree)?;
+        let bytes = serde_json::to_vec(&self.tree)?;
         let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
         std::io::Write::write_all(&mut temp, &bytes)?;
         temp.as_file().sync_all()?;
-        if read_tree(&self.path).is_some() {
-            std::fs::copy(&self.path, backup_path(&self.path))?;
+        if self.on_disk_good {
+            match std::fs::rename(&self.path, backup_path(&self.path)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(BookmarkError::Io(error)),
+            }
         }
         temp.persist(&self.path)
             .map_err(|error| BookmarkError::Io(error.error))?;
+        self.on_disk_good = true;
         Ok(())
     }
 
