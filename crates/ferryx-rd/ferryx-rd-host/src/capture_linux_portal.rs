@@ -116,12 +116,13 @@ fn store_token(path: &Path, token: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn packed_frame(
+fn packed_frame_with_alpha(
     data: &[u8],
     width: u32,
     height: u32,
     stride: i32,
     rgb: bool,
+    force_opaque_alpha: bool,
 ) -> Result<CapturedFrame> {
     let row = (width as usize).checked_mul(4).context("row overflow")?;
     let pitch = stride.unsigned_abs() as usize;
@@ -131,21 +132,32 @@ fn packed_frame(
     if width == 0 || height == 0 || pitch < row || data.len() < len {
         bail!("invalid PipeWire frame layout");
     }
-    let mut bgra = vec![0; row * height as usize];
-    for y in 0..height as usize {
-        let sy = if stride < 0 {
-            height as usize - y - 1
-        } else {
-            y
-        };
-        let src = &data[sy * pitch..sy * pitch + row];
-        let dst = &mut bgra[y * row..(y + 1) * row];
-        dst.copy_from_slice(src);
-        for pixel in dst.chunks_exact_mut(4) {
+    let total_bytes = row.checked_mul(height as usize).context("frame overflow")?;
+    let mut bgra = crate::buffer_pool::bgra_buffer_pool().checkout(total_bytes);
+    if !rgb && !force_opaque_alpha && stride > 0 && pitch == row {
+        bgra.extend_from_slice(&data[..total_bytes]);
+    } else {
+        for y in 0..height as usize {
+            let sy = if stride < 0 {
+                height as usize - y - 1
+            } else {
+                y
+            };
+            let src = &data[sy * pitch..sy * pitch + row];
             if rgb {
-                pixel.swap(0, 2);
+                for pixel in src.chunks_exact(4) {
+                    let alpha = if force_opaque_alpha { 255 } else { pixel[3] };
+                    bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], alpha]);
+                }
+            } else if force_opaque_alpha {
+                let start = bgra.len();
+                bgra.extend_from_slice(src);
+                for pixel in bgra[start..].chunks_exact_mut(4) {
+                    pixel[3] = 255;
+                }
+            } else {
+                bgra.extend_from_slice(src);
             }
-            pixel[3] = 255;
         }
     }
     Ok(CapturedFrame {
@@ -156,6 +168,17 @@ fn packed_frame(
         damage: Vec::new(),
         presentation_time_ns: 0,
     })
+}
+
+#[cfg(test)]
+fn packed_frame(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride: i32,
+    rgb: bool,
+) -> Result<CapturedFrame> {
+    packed_frame_with_alpha(data, width, height, stride, rgb, true)
 }
 fn rgb_format(format: spa::param::video::VideoFormat) -> Result<bool> {
     use spa::param::video::VideoFormat;
@@ -277,12 +300,13 @@ fn run_pipewire(
                     std::slice::from_raw_parts(data.data.cast::<u8>(), data.maxsize as usize)
                 };
                 let rgb = rgb_format(format.format())?;
-                packed_frame(
+                packed_frame_with_alpha(
                     &bytes[offset..end],
                     format.size().width,
                     format.size().height,
                     chunk.stride,
                     rgb,
+                    false,
                 )
                 .map(Some)
             })();
