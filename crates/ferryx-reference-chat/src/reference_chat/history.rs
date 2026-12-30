@@ -6036,9 +6036,7 @@ mod tests {
 
         // Appending a context_clear resets the visible conversation cleanly without stale prefix.
         let mut cleared = String::from(THREE_TURNS);
-        cleared.push_str(
-            r#"{"type":"custom_message","customType":"context_clear","content":"cleared"}"#,
-        );
+        cleared.push_str(r#"{"type":"custom","customType":"context_clear","content":"cleared"}"#);
         cleared.push('\n');
         cleared.push_str(
             r#"{"type":"message","id":"m9","timestamp":"2026-10-06T09:00:09.000Z","message":{"role":"user","content":[{"type":"text","text":"after clear"}]}}"#,
