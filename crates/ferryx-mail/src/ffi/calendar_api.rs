@@ -1393,7 +1393,7 @@ async fn deliver_google_calendar_mutation(
 
 static CALENDAR_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
 
-fn shared_calendar_http_client() -> std::result::Result<reqwest::Client, MailFfiError> {
+pub(crate) fn shared_calendar_http_client() -> std::result::Result<reqwest::Client, MailFfiError> {
     if let Some(client) = CALENDAR_HTTP_CLIENT.get() {
         return Ok(client.clone());
     }
@@ -2916,6 +2916,7 @@ pub extern "C" fn MahoMailListCalendarEvents(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                let _ = ensure_calendar_perf_indexes(&db);
                 let show_birthdays = {
                     let value: Option<String> = db
                         .query_row(
@@ -2964,15 +2965,9 @@ pub extern "C" fn MahoMailListCalendarEvents(
                     param_values.push(Box::new(from.clone()));
                 }
                 if let Some(to) = &to_date {
-                    if chrono::NaiveDate::parse_from_str(to, "%Y-%m-%d").is_ok() {
-                        sql.push_str(&format!(
-                            " AND substr(ce.dtstart, 1, 10) <= ?{}",
-                            param_values.len() + 1
-                        ));
-                    } else {
-                        sql.push_str(&format!(" AND ce.dtstart <= ?{}", param_values.len() + 1));
-                    }
-                    param_values.push(Box::new(to.clone()));
+                    let (op, bound) = calendar_upper_bound_clause(to);
+                    sql.push_str(&format!(" AND ce.dtstart {op} ?{}", param_values.len() + 1));
+                    param_values.push(Box::new(bound));
                 }
                 sql.push_str(" ORDER BY ce.dtstart ASC");
 
@@ -4561,6 +4556,107 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
     })
 }
 
+/// Converts an inclusive `YYYY-MM-DD` upper bound into a sargable `dtstart < next_day` bound so
+/// SQLite can use `(account_id, dtstart)` B-tree upper-bound pruning instead of scanning all
+/// future events under `substr(dtstart, 1, 10) <= ?`.
+fn calendar_upper_bound_clause(to: &str) -> (&'static str, String) {
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(to, "%Y-%m-%d") {
+        if let Some(next_day) = date.succ_opt() {
+            return ("<", next_day.format("%Y-%m-%d").to_string());
+        }
+    }
+    ("<=", to.to_string())
+}
+
+/// Builds a safe FTS5 prefix query for `calendar_events_fts` when the user query consists of
+/// alphanumeric/hyphen/underscore tokens of length >= 3; returns `None` to fall back to `LIKE`
+/// for very short or punctuation-heavy queries.
+fn build_calendar_fts_query(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.chars().count() < 3 {
+        return None;
+    }
+    let mut terms = Vec::new();
+    for raw in trimmed.split_whitespace() {
+        if raw.is_empty()
+            || !raw
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return None;
+        }
+        terms.push(format!("\"{raw}\"*"));
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}
+
+/// Idempotently installs additive calendar SQLite indexes and the `calendar_events_fts` FTS5
+/// index without touching `migrations.rs` (zero overlap with concurrent mail-DB migrations and
+/// zero `julianday()` expression indexes).
+pub(crate) fn ensure_calendar_perf_indexes(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension as _;
+
+    let has_table: bool = db
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'calendar_events'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_table {
+        return Ok(());
+    }
+
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_calendar_events_conflict
+             ON calendar_events(account_id, all_day, dtend, dtstart);
+         CREATE INDEX IF NOT EXISTS idx_calendar_events_account_dtstart
+             ON calendar_events(account_id, dtstart);",
+    )?;
+
+    let has_fts: bool = db
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'calendar_events_fts'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_fts {
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS calendar_events_fts USING fts5(
+                 summary,
+                 description,
+                 location,
+                 content='calendar_events',
+                 content_rowid='rowid',
+                 tokenize='unicode61'
+             );
+             CREATE TRIGGER IF NOT EXISTS calendar_events_fts_ai AFTER INSERT ON calendar_events BEGIN
+                 INSERT INTO calendar_events_fts(rowid, summary, description, location)
+                 VALUES (NEW.rowid, NEW.summary, NEW.description, NEW.location);
+             END;
+             CREATE TRIGGER IF NOT EXISTS calendar_events_fts_ad AFTER DELETE ON calendar_events BEGIN
+                 INSERT INTO calendar_events_fts(calendar_events_fts, rowid, summary, description, location)
+                 VALUES ('delete', OLD.rowid, OLD.summary, OLD.description, OLD.location);
+             END;
+             CREATE TRIGGER IF NOT EXISTS calendar_events_fts_au AFTER UPDATE OF summary, description, location ON calendar_events BEGIN
+                 INSERT INTO calendar_events_fts(calendar_events_fts, rowid, summary, description, location)
+                 VALUES ('delete', OLD.rowid, OLD.summary, OLD.description, OLD.location);
+                 INSERT INTO calendar_events_fts(rowid, summary, description, location)
+                 VALUES (NEW.rowid, NEW.summary, NEW.description, NEW.location);
+             END;
+             INSERT INTO calendar_events_fts(calendar_events_fts) VALUES('rebuild');",
+        )?;
+    }
+    Ok(())
+}
+
 #[no_mangle]
 pub extern "C" fn MahoMailSearchCalendarEvents(
     account_id: *const c_char,
@@ -4582,7 +4678,43 @@ pub extern "C" fn MahoMailSearchCalendarEvents(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                let fts_ready = ensure_calendar_perf_indexes(&db).is_ok();
                 let limit_val = if limit <= 0 { 50 } else { limit as usize };
+
+                if fts_ready {
+                    if let Some(fts_query) = build_calendar_fts_query(&query) {
+                        if let Ok(mut stmt) = db.prepare(
+                            "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
+                                    ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
+                                    ce.recurrence_rule, ce.all_day, ce.created_at, ce.updated_at, \
+                                    ce.google_calendar_id, ce.start_tz, ce.end_tz, ce.recurring_event_id, \
+                                    ce.attendees_json, ce.reminders_json, ce.color, ce.hangout_link, \
+                                    gc.background_color AS calendar_color, \
+                                    gc.summary AS calendar_summary, \
+                                    ce.category, ce.travel_time_minutes, ce.event_type \
+                             FROM calendar_events_fts fts \
+                             JOIN calendar_events ce ON ce.rowid = fts.rowid \
+                             LEFT JOIN google_calendars gc \
+                               ON gc.account_id = ce.account_id \
+                              AND gc.calendar_id = ce.google_calendar_id \
+                             WHERE ce.account_id = ?1 \
+                               AND calendar_events_fts MATCH ?2 \
+                             ORDER BY ce.dtstart DESC \
+                             LIMIT ?3",
+                        ) {
+                            if let Ok(rows) = stmt.query_map(
+                                params![account_id, fts_query, limit_val as i64],
+                                map_calendar_event,
+                            ) {
+                                let collected: std::result::Result<Vec<_>, _> = rows.collect();
+                                if let Ok(result) = collected {
+                                    return Ok(result);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let like_query = format!("%{}%", query);
 
                 let mut stmt = db.prepare(
@@ -4647,6 +4779,7 @@ pub extern "C" fn MahoMailCheckEventConflict(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                let _ = ensure_calendar_perf_indexes(&db);
                 let mut sql = String::from(
                     "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
                             ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
@@ -6291,6 +6424,200 @@ mod tests {
             )
             .unwrap();
         assert_eq!(token_after.as_deref(), Some("sync-token-2"));
+    }
+
+    #[test]
+    fn calendar_perf_indexes_and_sargable_queries_use_btree_and_fts5_and_tolerate_now_rows() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        ferryx_mail_core::db::migrations::run_migrations(&db).unwrap();
+        ensure_calendar_perf_indexes(&db).unwrap();
+        // Idempotent second call must succeed.
+        ensure_calendar_perf_indexes(&db).unwrap();
+
+        // Insert a row with literal 'now' in dtstart/dtend to verify no non-deterministic julianday() index exists.
+        db.execute(
+            "INSERT INTO calendar_events (id, account_id, uid, summary, description, dtstart, dtend, location, all_day, created_at, updated_at)
+             VALUES ('e-now', 'acc1', 'u-now', 'Architecture Review', 'Design doc', 'now', 'now', 'HQ', 0, '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO calendar_events (id, account_id, uid, summary, description, dtstart, dtend, location, all_day, created_at, updated_at)
+             VALUES ('e-1', 'acc1', 'u-1', 'Architecture Sync', 'Deep dive', '2026-06-15T10:00:00Z', '2026-06-15T11:00:00Z', 'Room 3', 0, '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+
+        // 1. Upper-bound sargable helper checks.
+        assert_eq!(
+            calendar_upper_bound_clause("2026-06-15"),
+            ("<", "2026-06-16".to_string())
+        );
+        assert_eq!(
+            calendar_upper_bound_clause("2026-06-15T12:00:00Z"),
+            ("<=", "2026-06-15T12:00:00Z".to_string())
+        );
+
+        // 2. EXPLAIN QUERY PLAN for conflict check uses idx_calendar_events_conflict.
+        let conflict_plan: Vec<String> = {
+            let mut stmt = db
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT id FROM calendar_events ce
+                     WHERE ce.account_id = ?1 AND ce.all_day = 0 AND ce.dtstart < ?2 AND ce.dtend > ?3",
+                )
+                .unwrap();
+            stmt.query_map(
+                params!["acc1", "2026-06-15T10:30:00Z", "2026-06-15T09:30:00Z"],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+        };
+        assert!(
+            conflict_plan
+                .iter()
+                .any(|p| p.contains("idx_calendar_events_conflict")),
+            "expected idx_calendar_events_conflict in plan: {conflict_plan:?}"
+        );
+
+        // 3. EXPLAIN QUERY PLAN for range query uses both lower and upper bounds on dtstart index.
+        let (op, bound) = calendar_upper_bound_clause("2026-06-21");
+        let range_sql = format!(
+            "EXPLAIN QUERY PLAN SELECT id FROM calendar_events ce
+             WHERE ce.account_id = ?1 AND ce.dtstart >= ?2 AND ce.dtstart {op} ?3"
+        );
+        let range_plan: Vec<String> = {
+            let mut stmt = db.prepare(&range_sql).unwrap();
+            stmt.query_map(params!["acc1", "2026-06-15", bound], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+        };
+        assert!(
+            range_plan
+                .iter()
+                .any(|p| p.contains("dtstart>?") && p.contains("dtstart<?")),
+            "expected bounded dtstart B-tree range seek in plan: {range_plan:?}"
+        );
+
+        // 4. FTS5 search query helper + EXPLAIN QUERY PLAN + trigger sync.
+        assert_eq!(build_calendar_fts_query("ab"), None);
+        assert_eq!(build_calendar_fts_query("C++"), None);
+        let fts_q = build_calendar_fts_query("Architecture").unwrap();
+        let fts_plan: Vec<String> = {
+            let mut stmt = db
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT ce.id FROM calendar_events_fts fts
+                     JOIN calendar_events ce ON ce.rowid = fts.rowid
+                     WHERE ce.account_id = ?1 AND calendar_events_fts MATCH ?2",
+                )
+                .unwrap();
+            stmt.query_map(params!["acc1", &fts_q], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert!(
+            fts_plan.iter().any(|p| p.contains("calendar_events_fts")),
+            "expected calendar_events_fts in plan: {fts_plan:?}"
+        );
+        let hits: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM calendar_events_fts fts
+                 JOIN calendar_events ce ON ce.rowid = fts.rowid
+                 WHERE ce.account_id = ?1 AND calendar_events_fts MATCH ?2",
+                params!["acc1", &fts_q],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 2);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_calendar_sqlite_50k_events() {
+        use std::time::Instant;
+
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        ferryx_mail_core::db::migrations::run_migrations(&db).unwrap();
+        ensure_calendar_perf_indexes(&db).unwrap();
+
+        {
+            let tx = db.transaction().unwrap();
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO calendar_events
+                     (id, account_id, uid, summary, description, dtstart, dtend, location, all_day, created_at, updated_at)
+                     VALUES (?1, 'acc1', ?2, ?3, ?4, ?5, ?6, 'HQ', 0, '2026-01-01', '2026-01-01')",
+                )
+                .unwrap();
+            let base = chrono::NaiveDate::from_ymd_opt(2016, 1, 1).unwrap();
+            for i in 0..50_000i64 {
+                let day = base + chrono::Duration::days(i / 7);
+                let hour = (i % 7) + 9;
+                let dtstart = format!("{}T{hour:02}:00:00Z", day.format("%Y-%m-%d"));
+                let dtend = format!("{}T{:02}:00:00Z", day.format("%Y-%m-%d"), hour + 1);
+                let summary = if i % 1000 == 0 {
+                    format!("Architecture Review #{i}")
+                } else {
+                    format!("Regular Standup #{i}")
+                };
+                ins.execute(params![
+                    format!("ev-{i}"),
+                    format!("uid-{i}"),
+                    summary,
+                    "Notes for weekly meeting",
+                    dtstart,
+                    dtend,
+                ])
+                .unwrap();
+            }
+            drop(ins);
+            tx.commit().unwrap();
+        }
+
+        let t_conflict = Instant::now();
+        let conflicts: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM calendar_events ce
+                 WHERE ce.account_id = 'acc1' AND ce.all_day = 0
+                   AND ce.dtstart < '2035-06-15T12:00:00Z' AND ce.dtend > '2035-06-15T11:00:00Z'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let conflict_ms = t_conflict.elapsed().as_secs_f64() * 1_000.0;
+
+        let (op, bound) = calendar_upper_bound_clause("2017-01-07");
+        let range_sql = format!(
+            "SELECT COUNT(*) FROM calendar_events ce
+             WHERE ce.account_id = 'acc1' AND ce.dtstart >= '2017-01-01' AND ce.dtstart {op} ?1"
+        );
+        let t_range = Instant::now();
+        let range_hits: i64 = db
+            .query_row(&range_sql, params![bound], |r| r.get(0))
+            .unwrap();
+        let range_ms = t_range.elapsed().as_secs_f64() * 1_000.0;
+
+        let fts_q = build_calendar_fts_query("Architecture").unwrap();
+        let t_search = Instant::now();
+        let search_hits: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM calendar_events_fts fts
+                 JOIN calendar_events ce ON ce.rowid = fts.rowid
+                 WHERE ce.account_id = 'acc1' AND calendar_events_fts MATCH ?1",
+                params![fts_q],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let search_ms = t_search.elapsed().as_secs_f64() * 1_000.0;
+
+        println!(
+            "10WH_BENCH calendar_sqlite_50k conflict_ms={conflict_ms:.3} conflicts={conflicts} range_ms={range_ms:.3} range_hits={range_hits} search_ms={search_ms:.3} search_hits={search_hits}"
+        );
     }
 }
 
