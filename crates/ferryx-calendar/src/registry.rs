@@ -287,7 +287,7 @@ impl Registry {
     /// Every connection's events in `window`. One connection failing (or an unreadable
     /// registry file, reported under the id `registry`) does not fail the read.
     pub async fn events_in(&self, window: &TimeWindow) -> CalendarRead {
-        const CONNECTION_CONCURRENCY: usize = 4;
+        const MAX_CONCURRENT_ACCOUNTS: usize = 6;
         let mut read = CalendarRead::default();
         let connections = match self.connections() {
             Ok(connections) => connections,
@@ -296,7 +296,7 @@ impl Registry {
                 return read;
             }
         };
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(CONNECTION_CONCURRENCY));
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNTS));
         let mut join_set = tokio::task::JoinSet::new();
         let mut indexed_failures: Vec<(usize, String, CalendarError)> = Vec::new();
         let window = *window;

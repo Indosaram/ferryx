@@ -157,6 +157,14 @@ impl MailboxBackend for ImapSmtpBackend {
             .fetch_body_with_mdn_by_uid(folder, message.uid)
     }
 
+    fn fetch_bodies(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+    ) -> Result<std::collections::HashMap<u32, Option<BodyFetchWithMdn>>, AppError> {
+        self.client()?.fetch_bodies_by_uids(folder, uids)
+    }
+
     fn fetch_body_hinted(
         &mut self,
         folder: &str,

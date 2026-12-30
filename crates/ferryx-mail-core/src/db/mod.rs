@@ -27,11 +27,52 @@ pub fn init_database(db_path: &Path) -> Result<Connection, AppError> {
     conn.execute_batch("PRAGMA temp_store=MEMORY;")?;
 
     migrations::run_migrations(&conn)?;
+    ensure_perf_schema(&conn)?;
     ensure_filtered_emails_au_trigger(&conn)?;
     ensure_performance_indexes(&conn)?;
     ensure_email_perf_indexes(&conn)?;
 
     Ok(conn)
+}
+
+/// Applies idempotent performance indexes and additive columns without bumping
+/// the schema migration version number. Safe to run on every open, including
+/// legacy databases and partial-schema test fixtures.
+pub fn ensure_perf_schema(conn: &Connection) -> Result<(), AppError> {
+    if table_exists(conn, "emails") {
+        let email_cols: std::collections::HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(emails)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            cols
+        };
+        if email_cols.contains("account_id") && email_cols.contains("message_id") {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_emails_account_message_id \
+                 ON emails(account_id, message_id) WHERE message_id IS NOT NULL;",
+            )?;
+        }
+        if email_cols.contains("account_id") && email_cols.contains("in_reply_to") {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_emails_account_in_reply_to \
+                 ON emails(account_id, in_reply_to) WHERE in_reply_to IS NOT NULL;",
+            )?;
+        }
+    }
+
+    if table_exists(conn, "folders") && !column_exists(conn, "folders", "history_exhausted") {
+        if let Err(err) = conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN history_exhausted INTEGER NOT NULL DEFAULT 0;",
+        ) {
+            if !err.to_string().contains("duplicate column") {
+                return Err(AppError::Database(err));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn emails_has_columns(conn: &Connection, columns: &[&str]) -> bool {
@@ -448,6 +489,7 @@ fn finish_pool_setup(conn: Connection, db_path: &Path) -> Result<SqlitePool, App
     .map_err(|e| db_step_error("connection pragmas", db_path, &e))?;
 
     migrations::run_migrations(&conn)?;
+    ensure_perf_schema(&conn)?;
     ensure_filtered_emails_au_trigger(&conn)?;
     ensure_performance_indexes(&conn)?;
     ensure_email_perf_indexes(&conn)?;

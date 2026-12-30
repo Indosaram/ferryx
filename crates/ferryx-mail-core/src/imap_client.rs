@@ -1346,6 +1346,26 @@ impl ImapClient {
         Ok(())
     }
 
+    fn parse_body_with_mdn(body_bytes: &[u8]) -> Result<BodyFetchWithMdn, AppError> {
+        let parsed = mail_parser::MessageParser::default()
+            .parse(body_bytes)
+            .ok_or_else(|| AppError::Internal("Failed to parse email body".to_string()))?;
+
+        let body_text = parsed.body_text(0).map(|s| s.to_string());
+        let body_html = parsed.body_html(0).map(|s| s.to_string());
+
+        let mdn_requested = parsed
+            .header_raw("Disposition-Notification-To")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        Ok(BodyFetchWithMdn {
+            body_text,
+            body_html,
+            mdn_requested,
+        })
+    }
+
     pub fn fetch_body_with_mdn_by_uid(
         &mut self,
         folder: &str,
@@ -1474,23 +1494,89 @@ impl ImapClient {
             None => return Ok(None),
         };
 
-        let parsed = mail_parser::MessageParser::default()
-            .parse(body_bytes)
-            .ok_or_else(|| AppError::Internal("Failed to parse email body".to_string()))?;
+        Self::parse_body_with_mdn(body_bytes).map(Some)
+    }
 
-        let body_text = parsed.body_text(0).map(|s| s.to_string());
-        let body_html = parsed.body_html(0).map(|s| s.to_string());
+    /// Fetches multiple message bodies in chunked `UID FETCH u1,...,u25 BODY.PEEK[]`
+    /// commands (capped at 4 MiB per chunk response). On any chunk error, missing UID
+    /// attribute, or oversized response, automatically falls back to 1-by-1 fetches
+    /// for that chunk.
+    pub fn fetch_bodies_by_uids(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+    ) -> Result<std::collections::HashMap<u32, Option<BodyFetchWithMdn>>, AppError> {
+        const BACKFILL_UID_FETCH_CHUNK: usize = 25;
+        const BACKFILL_UID_FETCH_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-        let mdn_requested = parsed
-            .header_raw("Disposition-Notification-To")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let mut results = std::collections::HashMap::with_capacity(uids.len());
+        if uids.is_empty() {
+            return Ok(results);
+        }
 
-        Ok(Some(BodyFetchWithMdn {
-            body_text,
-            body_html,
-            mdn_requested,
-        }))
+        self.select_folder_if_needed(folder)?;
+
+        for chunk in uids.chunks(BACKFILL_UID_FETCH_CHUNK) {
+            let uid_set = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetched = self.session().uid_fetch(&uid_set, "BODY.PEEK[]");
+            let mut use_fallback = false;
+            let mut chunk_results = std::collections::HashMap::with_capacity(chunk.len());
+
+            match fetched {
+                Ok(messages) => {
+                    let mut total_bytes = 0usize;
+                    let requested: std::collections::HashSet<u32> = chunk.iter().copied().collect();
+                    for message in messages.iter() {
+                        let Some(uid) = message.uid else {
+                            use_fallback = true;
+                            break;
+                        };
+                        if !requested.contains(&uid) {
+                            continue;
+                        }
+                        let Some(body_bytes) = message.body() else {
+                            chunk_results.insert(uid, None);
+                            continue;
+                        };
+                        total_bytes = total_bytes.saturating_add(body_bytes.len());
+                        if total_bytes > BACKFILL_UID_FETCH_MAX_BYTES {
+                            use_fallback = true;
+                            break;
+                        }
+                        match Self::parse_body_with_mdn(body_bytes) {
+                            Ok(parsed) => {
+                                chunk_results.insert(uid, Some(parsed));
+                            }
+                            Err(_) => {
+                                use_fallback = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !use_fallback {
+                        for &uid in chunk {
+                            results.insert(uid, chunk_results.remove(&uid).flatten());
+                        }
+                    }
+                }
+                Err(_) => {
+                    use_fallback = true;
+                }
+            }
+
+            if use_fallback {
+                for &uid in chunk {
+                    let body = self.fetch_body_with_mdn_by_uid(folder, uid)?;
+                    results.insert(uid, body);
+                }
+            }
+        }
+
+        Ok(results)
     }
 
     /// APPEND one complete RFC 5322 message to `folder` with `flags`.

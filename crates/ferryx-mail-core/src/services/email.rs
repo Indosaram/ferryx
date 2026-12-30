@@ -97,7 +97,7 @@ pub fn list_thread_emails(
     message_id: &str,
 ) -> Result<Vec<EmailSummary>, AppError> {
     let mut stmt = conn.prepare(
-        "WITH RECURSIVE thread(message_id) AS (
+        "WITH RECURSIVE thread(mid) AS (
              SELECT message_id
              FROM emails
              WHERE account_id = ?1 AND message_id = ?2
@@ -105,26 +105,28 @@ pub fn list_thread_emails(
              UNION
 
              SELECT e.in_reply_to
-             FROM emails e
-             INNER JOIN thread t ON e.message_id = t.message_id
-             WHERE e.account_id = ?1 AND e.in_reply_to IS NOT NULL
+             FROM thread t
+             CROSS JOIN emails e ON e.account_id = ?1 AND e.message_id = t.mid
+             WHERE e.message_id IS NOT NULL AND e.in_reply_to IS NOT NULL
 
              UNION
 
              SELECT e.message_id
-             FROM emails e
-             INNER JOIN thread t ON e.in_reply_to = t.message_id
-             WHERE e.account_id = ?1
+             FROM thread t
+             CROSS JOIN emails e ON e.account_id = ?1 AND e.in_reply_to = t.mid
+             WHERE e.message_id IS NOT NULL
          )
-          SELECT DISTINCT id, account_id, folder_id, message_id, subject, from_address, from_name,
-                 uid, date, snippet, is_read, is_starred, is_draft, has_attachments,
-                 smart_category, is_pinned, snoozed_until, reminder_at
-          FROM emails
-          WHERE account_id = ?1
-            AND (
-             message_id IN (SELECT message_id FROM thread)
-             OR in_reply_to IN (SELECT message_id FROM thread)
-           )",
+         SELECT id, account_id, folder_id, message_id, subject, from_address, from_name,
+                uid, date, snippet, is_read, is_starred, is_draft, has_attachments,
+                smart_category, is_pinned, snoozed_until, reminder_at
+         FROM emails
+         WHERE account_id = ?1 AND message_id IN (SELECT mid FROM thread)
+         UNION
+         SELECT id, account_id, folder_id, message_id, subject, from_address, from_name,
+                uid, date, snippet, is_read, is_starred, is_draft, has_attachments,
+                smart_category, is_pinned, snoozed_until, reminder_at
+         FROM emails
+         WHERE account_id = ?1 AND in_reply_to IN (SELECT mid FROM thread)",
     )?;
     let mut emails = stmt
         .query_map(params![account_id, message_id], row_to_email_summary)?
@@ -395,7 +397,24 @@ pub fn toggle_star(conn: &rusqlite::Connection, email_id: &str) -> Result<(), Ap
     Ok(())
 }
 
-pub fn delete_email(conn: &rusqlite::Connection, email_id: &str) -> Result<(), AppError> {
+pub fn recount_folder(conn: &rusqlite::Connection, folder_id: &str) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE folders SET
+            total_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1),
+            unread_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1 AND is_read = 0)
+         WHERE id = ?1",
+        [folder_id],
+    )?;
+    Ok(())
+}
+
+/// Deletes an email without recounting its folder, returning the touched folder id.
+/// Callers performing bulk operations should collect returned ids and call
+/// [`recount_folder`] once per unique folder before committing.
+pub fn delete_email_no_recount(
+    conn: &rusqlite::Connection,
+    email_id: &str,
+) -> Result<String, AppError> {
     let folder_id: String = conn
         .query_row(
             "SELECT folder_id FROM emails WHERE id = ?1",
@@ -406,22 +425,23 @@ pub fn delete_email(conn: &rusqlite::Connection, email_id: &str) -> Result<(), A
 
     conn.execute("DELETE FROM emails WHERE id = ?1", [email_id])?;
 
-    conn.execute(
-        "UPDATE folders SET
-            total_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1),
-            unread_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1 AND is_read = 0)
-         WHERE id = ?1",
-        [&folder_id],
-    )?;
+    Ok(folder_id)
+}
 
+pub fn delete_email(conn: &rusqlite::Connection, email_id: &str) -> Result<(), AppError> {
+    let folder_id = delete_email_no_recount(conn, email_id)?;
+    recount_folder(conn, &folder_id)?;
     Ok(())
 }
 
-pub fn move_email(
+/// Moves an email without recounting its folders, returning `[old_folder_id, target_folder_id]`.
+/// Callers performing bulk operations should collect returned ids and call
+/// [`recount_folder`] once per unique folder before committing.
+pub fn move_email_no_recount(
     conn: &rusqlite::Connection,
     email_id: &str,
     target_folder_id: &str,
-) -> Result<(), AppError> {
+) -> Result<[String; 2], AppError> {
     let old_folder_id: String = conn
         .query_row(
             "SELECT folder_id FROM emails WHERE id = ?1",
@@ -442,16 +462,19 @@ pub fn move_email(
         ));
     }
 
-    for fid in &[&old_folder_id, &target_folder_id.to_string()] {
-        conn.execute(
-            "UPDATE folders SET
-                total_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1),
-                unread_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1 AND is_read = 0)
-             WHERE id = ?1",
-            [fid],
-        )?;
-    }
+    Ok([old_folder_id, target_folder_id.to_string()])
+}
 
+pub fn move_email(
+    conn: &rusqlite::Connection,
+    email_id: &str,
+    target_folder_id: &str,
+) -> Result<(), AppError> {
+    let [old_folder_id, target_id] = move_email_no_recount(conn, email_id, target_folder_id)?;
+    recount_folder(conn, &old_folder_id)?;
+    if target_id != old_folder_id {
+        recount_folder(conn, &target_id)?;
+    }
     Ok(())
 }
 
@@ -836,6 +859,111 @@ mod tests {
     }
 
     #[test]
+    fn list_thread_emails_uses_partial_indexes_and_returns_chain() {
+        let conn = setup_test_db();
+        seed_test_data(&conn);
+        crate::db::ensure_perf_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type)
+             VALUES ('fold_arch', 'acc1', 'Archive', 'Archive', 'archive')",
+            [],
+        )
+        .unwrap();
+
+        let insert = |id: &str,
+                      acc: &str,
+                      folder: &str,
+                      uid: i64,
+                      mid: &str,
+                      reply_to: Option<&str>,
+                      date: &str| {
+            conn.execute(
+                "INSERT INTO emails (id, account_id, folder_id, uid, message_id, in_reply_to, subject, from_address, date, snippet)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Subj', 'a@b.test', ?7, 'snip')",
+                rusqlite::params![id, acc, folder, uid, mid, reply_to, date],
+            )
+            .unwrap();
+        };
+        insert(
+            "t1",
+            "acc1",
+            "fold1",
+            10,
+            "<t1@test>",
+            None,
+            "2024-02-01T10:00:00Z",
+        );
+        insert(
+            "t2",
+            "acc1",
+            "fold_arch",
+            11,
+            "<t2@test>",
+            Some("<t1@test>"),
+            "2024-02-01T11:00:00Z",
+        );
+        insert(
+            "t3",
+            "acc1",
+            "fold1",
+            12,
+            "<t3@test>",
+            Some("<t2@test>"),
+            "2024-02-01T12:00:00Z",
+        );
+        insert(
+            "other_acc",
+            "acc2",
+            "fold3",
+            1,
+            "<t1@test>",
+            None,
+            "2024-02-01T10:30:00Z",
+        );
+
+        let rows = list_thread_emails(&conn, "acc1", "<t2@test>").unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["t1", "t2", "t3"]);
+
+        // Re-running ensure_perf_schema is idempotent.
+        crate::db::ensure_perf_schema(&conn).unwrap();
+
+        let mut plan_stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 WITH RECURSIVE thread(mid) AS (
+                     SELECT message_id FROM emails WHERE account_id = ?1 AND message_id = ?2
+                     UNION
+                     SELECT e.in_reply_to FROM thread t
+                     CROSS JOIN emails e ON e.account_id = ?1 AND e.message_id = t.mid
+                     WHERE e.message_id IS NOT NULL AND e.in_reply_to IS NOT NULL
+                     UNION
+                     SELECT e.message_id FROM thread t
+                     CROSS JOIN emails e ON e.account_id = ?1 AND e.in_reply_to = t.mid
+                     WHERE e.message_id IS NOT NULL
+                 )
+                 SELECT id FROM emails WHERE account_id = ?1 AND message_id IN (SELECT mid FROM thread)
+                 UNION
+                 SELECT id FROM emails WHERE account_id = ?1 AND in_reply_to IN (SELECT mid FROM thread)",
+            )
+            .unwrap();
+        let plan_lines: Vec<String> = plan_stmt
+            .query_map(rusqlite::params!["acc1", "<t2@test>"], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let joined = plan_lines.join("\n");
+        assert!(
+            joined.contains("idx_emails_account_message_id"),
+            "expected idx_emails_account_message_id in plan:\n{joined}"
+        );
+        assert!(
+            joined.contains("idx_emails_account_in_reply_to"),
+            "expected idx_emails_account_in_reply_to in plan:\n{joined}"
+        );
+    }
+
+    #[test]
     fn test_perf_indexes_used_by_unread_count_and_body_fetch() {
         let conn = setup_test_db();
         seed_test_data(&conn);
@@ -898,6 +1026,43 @@ mod tests {
             !body_fetch_plan_joined.contains("TEMP B-TREE"),
             "expected no temp B-tree sort, got: {body_fetch_plan_joined}"
         );
+    }
+
+    #[test]
+    fn move_and_delete_no_recount_update_counts_on_explicit_recount() {
+        let conn = setup_test_db();
+        seed_test_data(&conn);
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type)
+             VALUES ('fold_arch', 'acc1', 'Archive', 'Archive', 'archive')",
+            [],
+        )
+        .unwrap();
+        let [from, to] = move_email_no_recount(&conn, "em1", "fold_arch").unwrap();
+        assert_eq!(from, "fold1");
+        assert_eq!(to, "fold_arch");
+        let deleted_from = delete_email_no_recount(&conn, "em2").unwrap();
+        assert_eq!(deleted_from, "fold1");
+
+        recount_folder(&conn, "fold1").unwrap();
+        recount_folder(&conn, "fold_arch").unwrap();
+
+        let f1_total: i64 = conn
+            .query_row(
+                "SELECT total_count FROM folders WHERE id = 'fold1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let f2_total: i64 = conn
+            .query_row(
+                "SELECT total_count FROM folders WHERE id = 'fold_arch'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(f1_total, 0);
+        assert_eq!(f2_total, 1);
     }
 
     #[test]
@@ -974,6 +1139,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(clamped, 0);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_list_thread_emails_10wh() {
+        let conn = setup_test_db();
+        seed_test_data(&conn);
+        crate::db::ensure_perf_schema(&conn).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 10..5010_i64 {
+            let reply_to = if i > 10 && i % 5 != 0 {
+                Some(format!("<b{}@example.com>", i - 1))
+            } else {
+                None
+            };
+            conn.execute(
+                "INSERT INTO emails (id, account_id, folder_id, uid, message_id, in_reply_to, subject, from_address, date, snippet)
+                 VALUES (?1, 'acc1', 'fold1', ?2, ?3, ?4, 'Bench', 'a@b.test', '2024-03-01T10:00:00Z', 'snip')",
+                rusqlite::params![
+                    format!("b{i}"),
+                    i,
+                    format!("<b{i}@example.com>"),
+                    reply_to
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+
+        let start = std::time::Instant::now();
+        let rows = list_thread_emails(&conn, "acc1", "<b2502@example.com>").unwrap();
+        let elapsed_us = start.elapsed().as_micros();
+        assert!(!rows.is_empty());
+        println!(
+            "10WH_BENCH list_thread_emails rows={} total_emails=5003 elapsed_us={elapsed_us}",
+            rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_bulk_move_no_recount_10wh() {
+        let conn = setup_test_db();
+        seed_test_data(&conn);
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type)
+             VALUES ('fold_arch', 'acc1', 'Archive', 'Archive', 'archive')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 10..510_i64 {
+            conn.execute(
+                "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, date, snippet)
+                 VALUES (?1, 'acc1', 'fold1', ?2, ?3, 'Bench', 'a@b.test', '2024-03-01T10:00:00Z', 'snip')",
+                rusqlite::params![format!("m{i}"), i, format!("<m{i}@example.com>")],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+
+        let start = std::time::Instant::now();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let mut touched = std::collections::HashSet::new();
+        for i in 10..510_i64 {
+            let [old_f, new_f] =
+                move_email_no_recount(&conn, &format!("m{i}"), "fold_arch").unwrap();
+            touched.insert(old_f);
+            touched.insert(new_f);
+        }
+        for fid in touched {
+            recount_folder(&conn, &fid).unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+        let elapsed_us = start.elapsed().as_micros();
+        println!("10WH_BENCH bulk_move_no_recount moved=500 elapsed_us={elapsed_us}");
     }
 
     #[test]

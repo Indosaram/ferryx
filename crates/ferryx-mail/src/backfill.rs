@@ -85,7 +85,8 @@ async fn backfill_loop(
         let stop = Arc::clone(&loop_stop);
         let session = Arc::clone(&loop_session);
         async move {
-            let outcome = backfill_batch(ctx, &account_id, stop, Arc::clone(&session)).await;
+            let outcome =
+                backfill_batch_reusing(ctx, &account_id, stop, Arc::clone(&session)).await;
             if !matches!(outcome, Ok(count) if count > 0) {
                 close_cached_session(session).await;
             }
@@ -175,7 +176,7 @@ async fn run_backfill_loop<F, Fut>(
     }
 }
 
-async fn backfill_batch(
+async fn backfill_batch_reusing(
     ctx: Arc<AppCtx>,
     account_id: &str,
     stop: Arc<AtomicBool>,
@@ -215,6 +216,18 @@ async fn backfill_batch(
     })
     .await
     .map_err(|e| MailFfiError::Internal(format!("backfill join error: {e}")))?
+}
+
+#[allow(dead_code)]
+async fn backfill_batch(
+    ctx: Arc<AppCtx>,
+    account_id: &str,
+    stop: Arc<AtomicBool>,
+) -> Result<usize> {
+    let session = Arc::new(std::sync::Mutex::new(None));
+    let result = backfill_batch_reusing(ctx, account_id, stop, Arc::clone(&session)).await;
+    close_cached_session(session).await;
+    result
 }
 
 struct BackfillWorker<'a> {
@@ -303,7 +316,6 @@ fn backfill_batch_with_reusable_client<B: Into<Box<dyn MailboxBackend>>>(
     })?;
     // Group by folder so `folder_epoch()` (which sends IMAP `SELECT`) runs once per folder
     // transition instead of once per email.
-    identities.sort_by(|a, b| a.2.cmp(&b.2));
     if cached_client.is_none() {
         // Outside the lease: an OAuth2 refresh is an HTTP round trip (B6).
         let resolved =
@@ -314,9 +326,71 @@ fn backfill_batch_with_reusable_client<B: Into<Box<dyn MailboxBackend>>>(
         .as_mut()
         .expect("backfill client must be connected");
 
-    let mut fetched_bodies = Vec::with_capacity(identities.len());
-    let mut checked_folder_epoch: Option<(String, u32)> = None;
+    type HydratedRow = (
+        String,
+        String,
+        String,
+        u32,
+        u32,
+        Option<ferryx_mail_core::imap_client::BodyFetchWithMdn>,
+    );
+    let mut fetched_bodies: Vec<HydratedRow> = Vec::with_capacity(identities.len());
+
+    // Group UID-addressed (IMAP) messages by (folder_path, epoch) for chunked
+    // UID FETCH; keep remote_id-addressed (Graph/EWS) messages per-message with
+    // size/attachment hints.
+    let mut imap_groups: std::collections::BTreeMap<(String, u32), Vec<(String, String, u32)>> =
+        std::collections::BTreeMap::new();
+    let mut remote_items: Vec<(String, String, String, MessageRef, u32, Option<u64>, bool)> =
+        Vec::new();
     for (email_id, folder_id, folder_path, message, epoch, size_hint, has_attachments) in identities
+    {
+        if message.remote_id.is_none() {
+            imap_groups.entry((folder_path, epoch)).or_default().push((
+                email_id,
+                folder_id,
+                message.uid,
+            ));
+        } else {
+            remote_items.push((
+                email_id,
+                folder_id,
+                folder_path,
+                message,
+                epoch,
+                size_hint,
+                has_attachments,
+            ));
+        }
+    }
+
+    let mut checked_folder_epoch: Option<(String, u32)> = None;
+    for ((folder_path, epoch), items) in imap_groups {
+        if worker.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let epoch_already_verified = checked_folder_epoch
+            .as_ref()
+            .is_some_and(|(f, e)| f == &folder_path && *e == epoch);
+        if !epoch_already_verified {
+            if client.folder_epoch(&folder_path)? != epoch {
+                return Err(MailFfiError::Internal(
+                    "mailbox epoch changed before body fetch".into(),
+                ));
+            }
+            checked_folder_epoch = Some((folder_path.clone(), epoch));
+        }
+        let uids: Vec<u32> = items.iter().map(|(_, _, uid)| *uid).collect();
+        let mut fetched_map = client.fetch_bodies(&folder_path, &uids)?;
+        for (email_id, folder_id, uid) in items {
+            let body = fetched_map.remove(&uid).flatten();
+            fetched_bodies.push((email_id, folder_id, folder_path.clone(), uid, epoch, body));
+        }
+    }
+
+    remote_items.sort_by(|a, b| a.2.cmp(&b.2));
+    for (email_id, folder_id, folder_path, message, epoch, size_hint, has_attachments) in
+        remote_items
     {
         if worker.stop.load(Ordering::SeqCst) {
             break;
@@ -353,6 +427,7 @@ fn backfill_batch_with_reusable_client<B: Into<Box<dyn MailboxBackend>>>(
                 .map_err(|e| MailFfiError::Pool(e.to_string()))?;
             let transaction =
                 conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
             for (email_id, folder_id, folder_path, uid, epoch, body) in fetched_bodies {
                 let current: bool = transaction.query_row(
                     "SELECT EXISTS(SELECT 1 FROM emails e JOIN folders f
@@ -384,7 +459,6 @@ fn backfill_batch_with_reusable_client<B: Into<Box<dyn MailboxBackend>>>(
                         )?;
                     }
                     None => {
-                        let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
                         transaction.execute(
                             "UPDATE emails SET body_fetched_at = ?1 WHERE id = ?2",
                             rusqlite::params![now, email_id],
