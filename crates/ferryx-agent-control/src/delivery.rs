@@ -457,7 +457,9 @@ pub enum Rederived {
     /// The newest turn is over with nothing typed after it and no prompt is open; the bus has
     /// been told, so the pane reads ready.
     Ready,
-    /// The transcript cannot be read: the sender is told, nothing is guessed.
+    /// Neither the transcript nor the screen can be read: the sender is told, nothing is guessed.
+    /// (No transcript but a screen that keeps changing is `Held`; one quiet for the bound with no
+    /// prompt on it is `Ready`.)
     Unreadable,
 }
 
@@ -468,7 +470,9 @@ pub fn rederive_due_in(bus: &AgentEventBus, session_id: &str) -> Option<Duration
     let reading = bus.latest(session_id)?;
     let input_left = bus
         .input_awaiting(session_id)
-        .map_or(Duration::ZERO, |(_, at)| REDERIVE_BOUND.saturating_sub(at.elapsed()));
+        .map_or(Duration::ZERO, |(_, at)| {
+            REDERIVE_BOUND.saturating_sub(at.elapsed())
+        });
     let report_left = if reading.state == AgentControlState::Idle && reading.prompt_id.is_none() {
         Duration::ZERO
     } else {
