@@ -1222,35 +1222,43 @@ async fn flush_pending_events_async(
     }
     let batch = std::mem::take(pending);
     let batch_len = batch.len();
+    let mut rollback_buttons = held_buttons.clone();
+    let mut rollback_keys = held_keys.clone();
+    let mut next_buttons = held_buttons.clone();
+    let mut next_keys = held_keys.clone();
     for event in &batch {
         match event.event_type {
             InputEventType::LeftMouseDown => {
-                held_buttons.insert(MouseButton::Left);
+                rollback_buttons.insert(MouseButton::Left);
+                next_buttons.insert(MouseButton::Left);
             }
             InputEventType::RightMouseDown => {
-                held_buttons.insert(MouseButton::Right);
+                rollback_buttons.insert(MouseButton::Right);
+                next_buttons.insert(MouseButton::Right);
             }
             InputEventType::MiddleMouseDown => {
-                held_buttons.insert(MouseButton::Middle);
+                rollback_buttons.insert(MouseButton::Middle);
+                next_buttons.insert(MouseButton::Middle);
             }
             InputEventType::LeftMouseUp => {
-                held_buttons.remove(&MouseButton::Left);
+                next_buttons.remove(&MouseButton::Left);
             }
             InputEventType::RightMouseUp => {
-                held_buttons.remove(&MouseButton::Right);
+                next_buttons.remove(&MouseButton::Right);
             }
             InputEventType::MiddleMouseUp => {
-                held_buttons.remove(&MouseButton::Middle);
+                next_buttons.remove(&MouseButton::Middle);
             }
             InputEventType::KeyDown => {
-                held_keys.insert(event.key_code, event.modifiers);
+                rollback_keys.insert(event.key_code, event.modifiers);
+                next_keys.insert(event.key_code, event.modifiers);
             }
             InputEventType::KeyUp => {
-                held_keys.remove(&event.key_code);
+                next_keys.remove(&event.key_code);
             }
             InputEventType::Reset => {
-                held_buttons.clear();
-                held_keys.clear();
+                next_buttons.clear();
+                next_keys.clear();
             }
             _ => {}
         }
@@ -1260,16 +1268,20 @@ async fn flush_pending_events_async(
         .await
         .map_err(|e| ActionDispatchError::Backend(e.to_string()))?;
     if let Err(err) = res {
+        held_buttons.clear();
+        held_keys.clear();
         return Err(rollback_held_async(
             backend,
             tracker,
             pos,
-            std::mem::take(held_buttons),
-            std::mem::take(held_keys),
+            rollback_buttons,
+            rollback_keys,
             err,
         )
         .await);
     }
+    *held_buttons = next_buttons;
+    *held_keys = next_keys;
     *total_events += batch_len;
     Ok(())
 }
