@@ -110,6 +110,7 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     run_mig!(64, migrate_v64);
     run_mig!(65, migrate_v65);
     run_mig!(66, migrate_v66);
+    run_mig!(67, migrate_v67);
 
     let _ = ver;
     Ok(())
@@ -2328,6 +2329,92 @@ fn migrate_v66(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
+fn normalize_legacy_email_date(raw: &str) -> Option<String> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw)
+        .or_else(|_| chrono::DateTime::parse_from_rfc2822(raw))
+    {
+        return Some(
+            dt.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(raw, format) {
+            return Some(
+                dt.and_utc()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
+        }
+    }
+    chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|dt| {
+            dt.and_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        })
+}
+
+/// 10WH mail DB performance overhaul:
+/// - Composite expression index for Gatekeeper sender lookups (`idx_emails_account_from_norm_date`)
+/// - Composite index for account unread/read date-ordered search (`idx_emails_account_read_date`)
+/// - Covering index for folder unread recounts (`idx_emails_folder_read`)
+/// - Scope `emails_au` FTS5 update trigger strictly to the 5 indexed text columns
+/// - Normalize any legacy non-UTC-RFC3339 `emails.date` values to sortable UTC `YYYY-MM-DDTHH:MM:SSZ`
+pub(crate) fn migrate_v67(conn: &Connection) -> Result<(), AppError> {
+    if table_exists(conn, "emails") {
+        // Scope `emails_au` first so any date normalization updates below do not re-index FTS5.
+        if table_exists(conn, "emails_fts") {
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS emails_au;
+                 CREATE TRIGGER emails_au AFTER UPDATE OF subject, from_address, from_name, snippet, body_text ON emails BEGIN
+                     INSERT INTO emails_fts(emails_fts, rowid, subject, from_address, from_name, snippet, body_text)
+                     VALUES ('delete', OLD.rowid, OLD.subject, OLD.from_address, OLD.from_name, OLD.snippet, OLD.body_text);
+                     INSERT INTO emails_fts(rowid, subject, from_address, from_name, snippet, body_text)
+                     VALUES (NEW.rowid, NEW.subject, NEW.from_address, NEW.from_name, NEW.snippet, NEW.body_text);
+                 END;",
+            )?;
+        }
+
+        // Normalize legacy non-canonical date strings to UTC RFC3339 (`YYYY-MM-DDTHH:MM:SSZ`)
+        // before creating the date-ordered composite indexes.
+        let legacy_dates: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, date FROM emails
+                 WHERE date IS NOT NULL
+                   AND date != ''
+                   AND date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z'",
+            )?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if !legacy_dates.is_empty() {
+            let mut update_stmt = conn.prepare("UPDATE emails SET date = ?1 WHERE id = ?2")?;
+            for (id, raw_date) in legacy_dates {
+                if let Some(normalized) = normalize_legacy_email_date(&raw_date) {
+                    if normalized != raw_date {
+                        update_stmt.execute(rusqlite::params![normalized, id])?;
+                    }
+                }
+            }
+        }
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_emails_account_from_norm_date
+                 ON emails(account_id, LOWER(TRIM(from_address)), date DESC);
+             CREATE INDEX IF NOT EXISTS idx_emails_account_read_date
+                 ON emails(account_id, is_read, date DESC);
+             CREATE INDEX IF NOT EXISTS idx_emails_folder_read
+                 ON emails(folder_id, is_read, is_draft);",
+        )?;
+    }
+
+    conn.execute_batch("INSERT OR IGNORE INTO schema_version (version) VALUES (67);")?;
+    Ok(())
+}
+
 fn migrate_v31(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         r#"UPDATE emails SET
@@ -2898,5 +2985,203 @@ mod rule_migration_tests {
             })
             .unwrap();
         assert_eq!(executions, 0);
+    }
+}
+
+#[cfg(test)]
+mod perf_v67_migration_tests {
+    fn explain_plan(conn: &rusqlite::Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n")
+    }
+
+    #[test]
+    fn migrate_v67_creates_indexes_scopes_fts_trigger_and_normalizes_dates() {
+        let conn = crate::test_helpers::setup_test_db();
+        crate::test_helpers::seed_test_data(&conn);
+
+        // Re-running migrate_v67 directly must be idempotent.
+        super::migrate_v67(&conn).expect("migrate_v67 must be idempotent");
+
+        // Verify trigger definition is strictly scoped to the 5 FTS5 columns.
+        let trigger_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'emails_au'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            trigger_sql.contains(
+                "AFTER UPDATE OF subject, from_address, from_name, snippet, body_text ON emails"
+            ),
+            "unexpected emails_au trigger SQL: {trigger_sql}"
+        );
+
+        // Flag-only update must NOT fire emails_au (total_changes increases by exactly 1).
+        let total_changes = |c: &rusqlite::Connection| -> i64 {
+            c.query_row("SELECT total_changes()", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before_flag = total_changes(&conn);
+        conn.execute(
+            "UPDATE emails SET is_read = 1, is_starred = 1 WHERE id = 'em1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            total_changes(&conn) - before_flag,
+            1,
+            "flag-only UPDATE must not trigger emails_au FTS5 re-indexing"
+        );
+
+        // Subject/body edits MUST still fire emails_au and keep FTS5 in sync.
+        let before_content = total_changes(&conn);
+        conn.execute(
+            "UPDATE emails SET subject = 'Zebra Quarterly Report', body_text = 'quasar_unique_token' WHERE id = 'em1'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            total_changes(&conn) - before_content > 1,
+            "content UPDATE must fire emails_au FTS5 trigger"
+        );
+        let matched_new: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM emails_fts WHERE emails_fts MATCH 'quasar_unique_token'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(matched_new, 1);
+        let matched_old: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM emails_fts WHERE emails_fts MATCH '\"This is the body of the test email\"'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(matched_old, 0);
+        conn.execute(
+            "INSERT INTO emails_fts(emails_fts) VALUES('integrity-check')",
+            [],
+        )
+        .unwrap();
+
+        // Verify legacy RFC2822 / non-UTC ISO dates are normalized while malformed dates survive.
+        conn.execute(
+            "UPDATE emails SET date = 'Sun, 06 Sep 2026 00:30:00 +0900' WHERE id = 'em1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE emails SET date = '2026-09-05T20:00:00+02:00' WHERE id = 'em2'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE emails SET date = 'not-a-valid-date' WHERE id = 'em3'",
+            [],
+        )
+        .unwrap();
+        super::migrate_v67(&conn).unwrap();
+
+        let d1: String = conn
+            .query_row("SELECT date FROM emails WHERE id = 'em1'", [], |r| r.get(0))
+            .unwrap();
+        let d2: String = conn
+            .query_row("SELECT date FROM emails WHERE id = 'em2'", [], |r| r.get(0))
+            .unwrap();
+        let d3: String = conn
+            .query_row("SELECT date FROM emails WHERE id = 'em3'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(d1, "2026-09-05T15:30:00Z");
+        assert_eq!(d2, "2026-09-05T18:00:00Z");
+        assert_eq!(d3, "not-a-valid-date");
+
+        // Verify EXPLAIN QUERY PLAN uses all 3 new indexes.
+        let plan_folder = explain_plan(
+            &conn,
+            "SELECT COUNT(*) FROM emails WHERE folder_id = 'fold1' AND is_read = 0",
+        );
+        assert!(
+            plan_folder.contains("COVERING INDEX idx_emails_folder_read"),
+            "expected covering index idx_emails_folder_read, got:\n{plan_folder}"
+        );
+
+        let plan_unread = explain_plan(
+            &conn,
+            "SELECT id FROM emails WHERE account_id = 'acc1' AND is_read = 0 ORDER BY date DESC LIMIT 50",
+        );
+        assert!(
+            plan_unread.contains("idx_emails_account_read_date"),
+            "expected idx_emails_account_read_date, got:\n{plan_unread}"
+        );
+
+        let plan_sender = explain_plan(
+            &conn,
+            "SELECT id FROM emails WHERE account_id = 'acc1' AND LOWER(TRIM(from_address)) = +'sender@example.com' ORDER BY date DESC LIMIT 1",
+        );
+        assert!(
+            plan_sender.contains("idx_emails_account_from_norm_date"),
+            "expected idx_emails_account_from_norm_date, got:\n{plan_sender}"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_emails_au_and_folder_unread_count_50k() {
+        let conn = crate::test_helpers::setup_test_db();
+        crate::test_helpers::seed_test_data(&conn);
+        let body = "quarterly financial invoice reconciliation ".repeat(40);
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO emails (id, account_id, folder_id, uid, subject, from_address, date, is_read, body_text)
+                     VALUES (?1, 'acc1', 'fold1', ?2, 'Subject', 'sender@example.com', '2025-06-01T12:00:00Z', ?3, ?4)",
+                )
+                .unwrap();
+            for i in 10..=50_009_i64 {
+                stmt.execute(rusqlite::params![
+                    format!("bench-e-{i}"),
+                    i,
+                    if i % 5 == 0 { 0 } else { 1 },
+                    &body
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            crate::services::folder::update_folder_unread_count(&conn, "bench-e-10").unwrap();
+        }
+        let recount_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE emails SET is_read = 1, is_starred = 0
+                     WHERE folder_id = 'fold1' AND uid = ?1 AND (is_read != 1 OR is_starred != 0)",
+                )
+                .unwrap();
+            for i in 10..510_i64 {
+                stmt.execute([i]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let flag_update_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "10WH_BENCH migrations_v67_50k: 20x_folder_unread_recount={recount_ms:.2}ms 500x_flag_updates={flag_update_ms:.2}ms"
+        );
     }
 }
