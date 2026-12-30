@@ -166,6 +166,9 @@ struct Failure {
     reason: String,
     /// The run met a used-up quota or an offer to spend.
     limited: bool,
+    /// Why, as a short safe text for the call log (no raw stderr or secrets); `None` when the
+    /// reason may carry either.
+    note: Option<String>,
 }
 
 impl Failure {
@@ -174,14 +177,35 @@ impl Failure {
             code: CORE_STOPPED,
             reason: reason.to_string(),
             limited: false,
+            note: None,
         }
     }
 
     fn timed_out() -> Self {
+        let reason = "the judgment ran past its deadline and was stopped";
         Self {
             code: TURN_TIMED_OUT,
-            reason: "the judgment ran past its deadline and was stopped".to_owned(),
+            reason: reason.to_owned(),
             limited: false,
+            note: Some(reason.to_owned()),
+        }
+    }
+
+    /// The harness host refused to start the run. A refusal of the host itself (it is not
+    /// installed here, or cannot run on this platform) carries the host's own fixed sentence,
+    /// which says what to do; any other refusal is named by its code only.
+    fn not_started(error: &HubError) -> Self {
+        let note = match error {
+            HubError::Agent {
+                code: code @ ("HARNESS_HOST_UNAVAILABLE" | "HARNESS_UNSUPPORTED_PLATFORM"),
+                message,
+            } => Some(format!("{code}: {}", crate::outbound_redact::redact(message))),
+            HubError::Agent { code, .. } => Some(format!("the run did not start ({code})")),
+            _ => None,
+        };
+        Self {
+            note,
+            ..Self::before(error)
         }
     }
 }
@@ -212,6 +236,13 @@ impl CallLog {
         if let Some(call) = self.call.as_mut() {
             call.provider = Some(choice.harness.clone());
             call.model.clone_from(&choice.model);
+        }
+    }
+
+    /// Why the call failed, as a short safe text.
+    fn failed_because(&mut self, why: Option<&str>) {
+        if let Some(call) = self.call.as_mut() {
+            call.error = why.map(str::to_owned);
         }
     }
 
@@ -424,7 +455,10 @@ impl AgentCore {
     /// Why no turn can run on this machine, whatever the harness.
     fn runnable(&self) -> std::result::Result<(), Failure> {
         match self.host.unsupported() {
-            Some(reason) => Err(Failure::before(reason)),
+            Some(reason) => Err(Failure::not_started(&HubError::Agent {
+                code: "HARNESS_UNSUPPORTED_PLATFORM",
+                message: reason,
+            })),
             None => Ok(()),
         }
     }
@@ -594,6 +628,7 @@ impl AgentCore {
                 RunEvent::Ended(RunEnd::Failed { code, message }) => {
                     break Err(Failure {
                         limited: self.observe_failed(&log.harness, &message).await,
+                        note: Some(format!("the run failed ({code})")),
                         ..Failure::before(format!("{code}: {message}"))
                     });
                 }
@@ -689,7 +724,7 @@ impl SupervisorCore for AgentCore {
                                     lasting |= error
                                         .to_string()
                                         .contains(super::fap_host::PERMISSION_UNSUPPORTED);
-                                    let failed = Failure::before(error);
+                                    let failed = Failure::not_started(&error);
                                     Err(Failure {
                                         limited: self
                                             .observe_failed(&log.harness, &failed.reason)
@@ -712,8 +747,15 @@ impl SupervisorCore for AgentCore {
             };
             // A question in place of a judgment is a failed call.
             let ended = match &outcome {
-                Ok(reply) if reply.question.is_some() => "failed",
-                outcome => log.outcome(outcome.as_ref().err()),
+                Ok(reply) if reply.question.is_some() => {
+                    log.failed_because(Some("asked a question instead of judging"));
+                    "failed"
+                }
+                outcome => {
+                    let failed = outcome.as_ref().err();
+                    log.failed_because(failed.and_then(|failed| failed.note.as_deref()));
+                    log.outcome(failed)
+                }
             };
             log.end(ended).await;
             match outcome {
@@ -1107,6 +1149,53 @@ mod tests {
             data.0.to_string_lossy().into_owned(),
         );
         (core, host, data)
+    }
+
+    // sps-fix3 item 1: a judge whose runtime is missing failed in milliseconds and the owner only
+    // read "last error `failed`" (on 267995a5a the call row kept no reason at all).
+    #[tokio::test]
+    async fn a_judgment_without_its_runtime_keeps_the_reason_the_owner_reads() {
+        let data = DataDir(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        std::fs::create_dir_all(&data.0).expect("data folder");
+        let pool = crate::storage::connect(&data.0.join("hub.db"))
+            .await
+            .expect("pool");
+        // A harness the host could limit to reading, so the run itself is what fails.
+        save_settings(&pool, &only("omo-compatible"))
+            .await
+            .expect("settings");
+        let host = Arc::new(FapHost::new(FapHostConfig {
+            assets: Err(super::super::fap_assets::FapAssetsError::NotInstalled {
+                searched: Vec::new(),
+            }),
+            state_dir: data.0.join("fap-drivers"),
+            pool: pool.clone(),
+            search_path: std::ffi::OsString::new(),
+            session_totals: std::collections::HashSet::new(),
+        }));
+        let core = AgentCore::new(
+            pool.clone(),
+            host,
+            SupervisorRuntime::new(),
+            data.0.to_string_lossy().into_owned(),
+        );
+
+        let judged = crate::usage::with_role("convergence", core.decide("p", Duration::from_secs(5)));
+        assert!(judged.await.is_err());
+
+        let (outcome, error): (String, Option<String>) =
+            sqlx::query_as("SELECT outcome, error FROM supervisor_model_calls")
+                .fetch_one(&pool)
+                .await
+                .expect("the call row");
+        assert_eq!(outcome, "failed");
+        let error = error.expect("the reason is kept");
+        assert!(error.starts_with("HARNESS_HOST_UNAVAILABLE: "), "{error}");
+        assert!(error.contains("reinstall Ferryx"), "{error}");
+        let health = super::super::role_health::role(&pool, "convergence")
+            .await
+            .expect("health");
+        assert_eq!(health.last_error.as_deref(), Some(error.as_str()));
     }
 
     /// (role, outcome) of every recorded core call, oldest first.
