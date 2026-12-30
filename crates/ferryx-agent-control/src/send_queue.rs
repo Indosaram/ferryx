@@ -1870,6 +1870,13 @@ impl SendQueueWorker {
             held = match self.dispatcher.rederive_busy(session_id.to_string()).await {
                 delivery::Rederived::Held => held,
                 delivery::Rederived::Ready => self.hold_reason(row, now),
+                // A working report or a busy screen is positive evidence of a running turn: the
+                // row waits for its end (bounded by the turn deadline), transcript or not.
+                delivery::Rederived::Unreadable
+                    if self.bus.state_of(session_id) == Some(AgentControlState::Working) =>
+                {
+                    held
+                }
                 // Nothing to judge by: the row fails with the reason, having typed nothing,
                 // instead of waiting for evidence that may never come.
                 delivery::Rederived::Unreadable => {
@@ -2186,9 +2193,16 @@ mod tests {
         alive: AtomicBool,
         occupant: Mutex<delivery::PaneOccupant>,
         failed: Mutex<Vec<MutationFailedEvent>>,
+        /// What the pane's evidence says once a busy hold is re-derived.
+        rederived: Mutex<Option<delivery::Rederived>>,
     }
 
     impl SendDispatcher for Fake {
+        fn rederive_busy(&self, _session_id: String) -> BoxFuture<'static, delivery::Rederived> {
+            let rederived = self.rederived.lock().unwrap_or(delivery::Rederived::Held);
+            Box::pin(async move { rederived })
+        }
+
         fn deliver(&self, row: QueuedSend) -> BoxFuture<'static, DispatchOutcome> {
             self.texts.lock().push(row.text.clone());
             let _ = self.delivered.send(row.request_id.clone());
@@ -2267,6 +2281,7 @@ mod tests {
                     reported: true,
                 }),
                 failed: Mutex::new(Vec::new()),
+                rederived: Mutex::new(None),
             });
             let worker = SendQueueWorker::new(
                 SendQueueStore::new(store),
@@ -2989,6 +3004,34 @@ mod tests {
             "the sender is told: {:?}",
             fx.row("never").status
         );
+    }
+
+    /// A message sent while a real turn runs for 10 min into an agent whose transcript cannot be
+    /// read waits for the turn's end and is typed once; it is not failed at the bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_turn_with_an_unreadable_transcript_holds_the_message_until_it_ends() {
+        let now = clock();
+        let mut fx = Fixture::at(&now);
+        *fx.fake.rederived.lock() = Some(delivery::Rederived::Unreadable);
+        fx.read(AgentControlState::Working);
+        fx.worker.submit(send("long", SendMode::AfterTurn), None).await.unwrap();
+        fx.worker.drain().await;
+        for _ in 0..30 {
+            now.fetch_add(20_000, SeqCst);
+            tokio::time::advance(Duration::from_secs(20)).await;
+            fx.worker.drain().await;
+        }
+        assert!(fx.deliveries().is_empty());
+        assert_eq!(
+            fx.row("long").status,
+            SendStatus::Queued { reason: QueueReason::AgentBusy },
+            "a running turn holds it, transcript or not"
+        );
+        fx.read(AgentControlState::Idle);
+        fx.worker.drain().await;
+        assert_eq!(fx.deliveries(), ["long"]);
+        fx.worker.drain().await;
+        assert!(fx.deliveries().is_empty(), "typed once");
     }
 
     fn chat(request_id: &str, text: &str) -> ChatSend {
