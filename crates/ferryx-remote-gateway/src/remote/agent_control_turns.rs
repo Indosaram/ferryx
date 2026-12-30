@@ -10,15 +10,15 @@ use super::*;
 use crate::agent_control::delivery::pane_ready;
 use crate::agent_control::events::AgentReplay;
 use crate::agent_control::turn_result::{
-    exit_result, judge_turn, later_answers, locate_turn, typed_entry, work_entries, LocatedTurn,
-    TurnAnchor, TurnEnd, TurnEvidence, TurnRecord, TurnResultStore, TurnStoreError, TurnVerdict,
-    TypedTurn, WorkEntry, SLASH_COMMAND,
+    exit_result, judge_turn, later_answers, locate_turn, stamp_of, typed_entry, work_entries,
+    LocatedTurn, TurnAnchor, TurnEnd, TurnEvidence, TurnRecord, TurnResultStore, TurnStoreError,
+    TurnVerdict, TypedTurn, WorkEntry, SLASH_COMMAND,
 };
 use crate::remote::reference_chat::turn_fault::{turn_end, turn_fault};
 use ferryx_agent_control::delivery::{rederive_by_screen, Rederived, ScreenRead};
 use ferryx_agent_control_proto::{
-    TurnResult, TurnResultEvent, TurnResultNotice, TURN_RESULT_PROVIDER_ERROR_CODE,
-    TURN_RESULT_QUOTA_EXCEEDED_CODE,
+    TurnResult, TurnResultEvent, TurnResultNotice, TURN_RESULT_AGENT_EXITED_CODE,
+    TURN_RESULT_PROVIDER_ERROR_CODE, TURN_RESULT_QUOTA_EXCEEDED_CODE,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -465,7 +465,14 @@ pub(crate) async fn rederive_busy(
     .filter(|transcript| transcript.unreadable.is_none() && transcript.page.is_some());
     match transcript {
         Some(transcript) => {
-            if transcript.end.is_none() || !work_settled(transcript.work.as_deref()) {
+            let spawned_ms = state
+                .machine_services
+                .as_ref()
+                .and_then(|services| services.sessions.session_created_at_unix_ms(session_id));
+            if transcript_turn_open(&transcript, spawned_ms)
+                || (transcript.end.is_none()
+                    && !pre_spawn_interrupted(&transcript, spawned_ms))
+            {
                 return Rederived::Held;
             }
         }
@@ -550,7 +557,9 @@ fn pane_conversation(state: &RemoteGatewayState, session_id: &str) -> Option<Str
 }
 
 /// Whether the pane's agent transcript shows a turn open: its newest work record is not a final
-/// text. An unreadable transcript, or one without such records, says nothing (`false`).
+/// text, its newest turn was not interrupted, and its newest typed message was not left behind by
+/// an earlier process before this freshly spawned pane existed. An unreadable transcript, or one
+/// without such records, says nothing (`false`).
 pub(crate) async fn turn_open(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
@@ -561,7 +570,45 @@ pub(crate) async fn turn_open(
         return false;
     };
     let transcript = read_transcript(state, session_id, registry, &conversation, None, true).await;
-    transcript.unreadable.is_none() && !work_settled(transcript.work.as_deref())
+    let spawned_ms = state
+        .machine_services
+        .as_ref()
+        .and_then(|services| services.sessions.session_created_at_unix_ms(session_id));
+    transcript_turn_open(&transcript, spawned_ms)
+}
+
+/// True when `transcript` has an open work record whose newest typed message predates this
+/// freshly spawned pane (`spawned_ms`): a resumed pane after a crash or SIGKILL starts idle at
+/// the prompt (`Interrupted · type to continue`) and will never close that dead predecessor's
+/// entry on its own. Adopted panes carry `spawned_ms = None` (or a time older than the open turn)
+/// and stay guarded.
+fn pre_spawn_interrupted(transcript: &Transcript, spawned_ms: Option<u64>) -> bool {
+    let Some(spawned_ms) = spawned_ms else {
+        return false;
+    };
+    let last_typed_ms = transcript
+        .work
+        .as_deref()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find_map(|entry| match entry {
+            WorkEntry::Typed { started_at, .. } => stamp_of(started_at.as_deref()),
+            _ => None,
+        });
+    last_typed_ms.is_some_and(|typed_ms| typed_ms < spawned_ms)
+}
+
+/// Pure check behind [`turn_open`]: whether `transcript` shows a live open turn for a pane
+/// spawned at `spawned_ms` (`None` when adopted or unknown).
+fn transcript_turn_open(transcript: &Transcript, spawned_ms: Option<u64>) -> bool {
+    if transcript.unreadable.is_some()
+        || transcript.end == Some(TurnEnd::Interrupted)
+        || work_settled(transcript.work.as_deref())
+    {
+        return false;
+    }
+    !pre_spawn_interrupted(transcript, spawned_ms)
 }
 
 /// Whether the newest record is a final text with nothing typed after it: the turn is over (work
@@ -808,7 +855,16 @@ async fn evaluate(
         return settle(state, tracker, record.request_id, result).await;
     }
     match judge_turn(&record.text, &typed, &evidence) {
-        TurnVerdict::Settle(result) => {
+        TurnVerdict::Settle(mut result) => {
+            // Across a daemon restart, the predecessor's PTY died with the daemon rather than
+            // exiting on its own: unless the transcript already proved completion/stop/fault, the
+            // typed turn's side effects are uncertain (`INTERRUPTED_BY_RESTART`), not `AGENT_EXITED`.
+            if typed.instance != instance
+                && gone
+                && matches!(&result, TurnResult::Failed { code, .. } if code == TURN_RESULT_AGENT_EXITED_CODE)
+            {
+                result = restarted();
+            }
             if matches!(
                 located,
                 Some(LocatedTurn::Open { .. } | LocatedTurn::Answer { .. })
@@ -2022,5 +2078,30 @@ mod rederive_tests {
         );
         assert!(!work_settled(Some(&[text("G1E"), typed.clone()])));
         assert!(!work_settled(Some(&[typed, started])));
+    }
+
+    #[test]
+    fn interrupted_or_pre_spawn_transcript_turns_do_not_block_a_resumed_pane() {
+        let open_typed = WorkEntry::Typed {
+            started_at: Some("2026-12-30T04:13:46.730Z".into()),
+            text: "is4-daemon".into(),
+        };
+        let open_ms = stamp_of(Some("2026-12-30T04:13:46.730Z")).unwrap();
+        let transcript = Transcript {
+            work: Some(vec![open_typed.clone()]),
+            ..Transcript::default()
+        };
+        // Adopted pane (no spawn time) or same-generation pane spawned before the open turn stays guarded.
+        assert!(transcript_turn_open(&transcript, None));
+        assert!(transcript_turn_open(&transcript, Some(open_ms - 1_000)));
+        // Freshly resumed pane spawned after the dead predecessor's open turn is not blocked.
+        assert!(!transcript_turn_open(&transcript, Some(open_ms + 1_852)));
+        // An explicitly interrupted turn is never treated as still open.
+        let interrupted = Transcript {
+            end: Some(TurnEnd::Interrupted),
+            work: Some(vec![open_typed]),
+            ..Transcript::default()
+        };
+        assert!(!transcript_turn_open(&interrupted, None));
     }
 }

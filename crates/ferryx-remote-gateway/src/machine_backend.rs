@@ -524,6 +524,11 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn session_shown_provider_session(&self, session_id: &str) -> Option<AgentProviderSession>;
 
+    /// When this daemon or its predecessor spawned the pane (epoch ms); `None` for adopted panes.
+    fn session_created_at_unix_ms(&self, _session_id: &str) -> Option<u64> {
+        None
+    }
+
     /// Oldest write time a guessed (newest-in-folder) transcript of this session may have, or
     /// `None` when it must never be guessed.
     fn newest_transcript_floor(&self, session_id: &str) -> Option<std::time::SystemTime>;

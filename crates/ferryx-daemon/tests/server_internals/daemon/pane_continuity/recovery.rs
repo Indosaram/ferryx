@@ -2003,9 +2003,6 @@ async fn a_queued_restore_spawns_under_its_planned_id_with_the_held_claim() {
     daemon.service.handle_close(&planned).await.unwrap();
 }
 
-/// The real startup order, in a child process with private runtime directories.
-#[cfg(unix)]
-
 /// Writes what the hub's role pane store keeps of a supervisor pane whose process is gone.
 fn hub_role_pane(daemon: &Daemon, session_id: &str) {
     ferryx_daemon::daemon::role_panes::RolePanes::beside(&daemon.service.remote_sessions_path)
@@ -2159,6 +2156,8 @@ async fn the_supervisors_panes_show_nowhere_while_they_wait_after_a_crash() {
     assert!(!successor.service.shown_to_people(&worker));
 }
 
+/// The real startup order, in a child process with private runtime directories.
+#[cfg(unix)]
 mod boot {
     use super::*;
     use ferryx_daemon::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};

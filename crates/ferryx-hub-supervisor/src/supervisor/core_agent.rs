@@ -749,10 +749,12 @@ mod tests {
     async fn a_harness_without_a_tools_off_mode_never_judges() {
         let (core, runner, _data) = agent(only("codex")).await;
         runner.refuse("codex");
-        let error = core
-            .decide("judge", Duration::from_secs(5))
-            .await
-            .expect_err("no tools-off mode, no judgment");
+        let error = crate::usage::with_role(
+            "owner_ingest",
+            core.decide("judge", Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("no tools-off mode, no judgment");
         assert_eq!(error.code(), Some(ONE_SHOT_UNAVAILABLE));
         assert!(recorded(&core).await.is_empty());
         let notices = crate::spend_guard::waiting_notices(&core.pool)

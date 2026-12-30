@@ -1861,6 +1861,10 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         self.0.session_shown_provider_session(session_id)
     }
 
+    fn session_created_at_unix_ms(&self, session_id: &str) -> Option<u64> {
+        self.0.session_created_at_unix_ms(session_id)
+    }
+
     fn newest_transcript_floor(&self, session_id: &str) -> Option<std::time::SystemTime> {
         self.0.newest_transcript_floor(session_id)
     }
@@ -3867,6 +3871,14 @@ impl DaemonSessionService {
     ) -> Option<crate::daemon::protocol::AgentProviderSession> {
         self.session_provider_session(session_id)
             .or_else(|| self.session_launch_provider_session(session_id))
+    }
+
+    /// When this daemon spawned the pane (epoch ms); `None` for older and adopted panes.
+    pub(crate) fn session_created_at_unix_ms(&self, session_id: &str) -> Option<u64> {
+        self.session_metadata
+            .read()
+            .get(session_id)
+            .and_then(|meta| meta.created_at_unix_ms)
     }
 
     /// Fill the labels an inventory listing reads live and never journals: the screen's OSC

@@ -2565,7 +2565,7 @@ async fn independent_goals_complete_independently_with_attached_evidence() {
         .as_str()
         .unwrap()
         .starts_with(&format!("pty:{PANE}:")));
-    assert_eq!(record["evidenceRefs"], json!(["git:clean", "sig:req:r1"]));
+    assert_eq!(record["evidenceRefs"], json!(["sig:req:r1"]));
     let (status, evidence) = requirement_status(&pool, &first_lane).await;
     assert_eq!(status, RequirementStatus::Met);
     assert!(

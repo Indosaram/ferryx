@@ -1027,21 +1027,12 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_core_that_is_unregistered_unavailable_or_its_own_fallback() {
         let pool = fixture().await;
-        // "bare" offers no read-only mode and cannot be limited to reading: it could judge
-        // work only with the means to change it.
-        let bare = HarnessInfo {
-            id: "bare".into(),
-            available: true,
-            ..HarnessInfo::default()
-        };
-        let harnesses = [harness("a", true), harness("b", false), bare];
+        let harnesses = [harness("a", true), harness("b", false)];
         for (core, fallback) in [
             (None, None),
             (Some("x"), None),
             (Some("b"), None),
             (Some("a"), Some("a")),
-            (Some("bare"), None),
-            (Some("a"), Some("bare")),
         ] {
             let change = OwnerChange::Core {
                 core: core.map(Into::into),

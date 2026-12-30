@@ -284,12 +284,15 @@ impl DaemonServer {
             .output_hub()
             .set_program_status_publisher(program_status_publisher);
         let alert_tx = remote_event_tx.clone();
-        let alert_sessions = Arc::clone(&session_service);
+        let alert_sessions = Arc::downgrade(&session_service);
         terminal_service
             .output_hub()
             .set_terminal_alert_publisher(Arc::new(move |session_id, alerts| {
                 // Hidden supervisor/worker/job panes never raise bells or OS notifications.
-                if !alert_sessions.shown_to_people(&session_id) {
+                if alert_sessions
+                    .upgrade()
+                    .is_some_and(|sessions| !sessions.shown_to_people(&session_id))
+                {
                     return;
                 }
                 if alerts.bell_count > 0 {

@@ -745,7 +745,7 @@ fn own_reply(entries: &[WorkEntry], at_ms: u64, now_ms: u64) -> OwnReply {
 }
 
 /// The epoch milliseconds of a transcript stamp.
-fn stamp_of(at: Option<&str>) -> Option<u64> {
+pub fn stamp_of(at: Option<&str>) -> Option<u64> {
     let at = OffsetDateTime::parse(at?, &Rfc3339).ok()?;
     u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
 }

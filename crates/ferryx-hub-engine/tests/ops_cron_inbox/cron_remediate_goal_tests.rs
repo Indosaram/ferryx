@@ -1,13 +1,12 @@
 use async_trait::async_trait;
 use ferryx_hub_engine::cron_remediate::*;
-use ferryx_hub_engine::error::{HubError, Result};
 use ferryx_hub_engine::judge::{Judge, Purpose};
 use ferryx_hub_engine::storage::now_rfc3339;
+use ferryx_hub_engine::supervisor::goal_verdict::{self, AskState, Asker, Verdict};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::Mutex;
 
 async fn status(pool: &SqlitePool, id: i64) -> (String, Detail) {
     let p = problem(pool, id).await.unwrap().unwrap();
@@ -47,17 +46,39 @@ fn git_job_checkout(remote: bool) -> PathBuf {
     dir
 }
 
-/// Answers the completion driver's judge turns in order: the assessment, then the blind check.
-struct ScriptedTurns(Mutex<Vec<&'static str>>);
+/// Answers the completion driver's supervisor verdict ask with `Verdict::Complete`.
+struct CompleteAsker(SqlitePool);
 
 #[async_trait]
-impl ferryx_hub_engine::lanes::kibitzer::ModelTurn for ScriptedTurns {
-    async fn complete(&self, _prompt: &str) -> Result<String> {
-        let mut answers = self.0.lock().unwrap();
-        if answers.is_empty() {
-            return Err(HubError::message("no scripted answer"));
-        }
-        Ok(answers.remove(0).to_owned())
+impl Asker for CompleteAsker {
+    async fn state(&self, _id: &str) -> std::result::Result<Option<AskState>, String> {
+        Ok(None)
+    }
+
+    async fn submit(
+        &self,
+        id: &str,
+        goal_id: &str,
+        _text: String,
+    ) -> std::result::Result<(), String> {
+        let attempt = id
+            .strip_prefix(&format!("goal-verdict:{goal_id}:"))
+            .and_then(|rest| rest.rsplit_once(":r"))
+            .expect("an ask names its goal and revision")
+            .0;
+        goal_verdict::record(
+            &self.0,
+            &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+            Some(id),
+            goal_id,
+            attempt,
+            Verdict::Complete,
+            "verified clean run",
+            &[],
+        )
+        .await
+        .map_err(|rejection| rejection.message)?;
+        Ok(())
     }
 }
 
@@ -196,18 +217,15 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
         "a verified fix is not cancelled as a recovery"
     );
 
-    let model = Arc::new(ScriptedTurns(Mutex::new(vec![
-        r#"{"gaps":[],"decision":{"decision":"complete"}}"#,
-        r#"{"requirements":[{"req_id":"r1","met":true,"evidence_refs":["sig:req:r1"]}]}"#,
-    ])));
-    let judge = Arc::new(Judge::bare().with_pool(pool.clone()).with_fallback(model));
+    let judge = Arc::new(Judge::bare().with_pool(pool.clone()));
     let driver = CompletionDriver::new(
         pool.clone(),
         ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         judge,
         control.clone(),
         LOCAL_HOST_ID,
-    );
+    )
+    .with_asker(Arc::new(CompleteAsker(pool.clone())));
     // The settle's wake moves the goal to verifying and grades it, as the daemon does.
     let tick = ferryx_hub_engine::supervisor::wakes::WakeScheduler::new(
         pool.clone(),

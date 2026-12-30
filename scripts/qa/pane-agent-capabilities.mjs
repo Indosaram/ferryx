@@ -173,6 +173,7 @@ const HARMLESS_TOOLS = /^(todo|tool_search)$/;
 class Ferryx {
   constructor(cli, workDir) {
     this.cli = cli;
+    this.workDir = workDir;
     this.runtime = join(workDir, "rt");
     this.env = {
       ...process.env,
@@ -182,6 +183,62 @@ class Ferryx {
     };
     for (const key of ["FERRYX_SESSION_ID", "FERRYX_LEGACY_RUNTIME_DIR"]) delete this.env[key];
     for (const dir of [this.runtime, this.env.FERRYX_DATA_DIR, this.env.TMPDIR]) mkdirSync(dir, { recursive: true });
+  }
+
+  async daemonAsk(request) {
+    const tokenPath = join(this.runtime, "daemon.token");
+    const token = process.platform === "win32" && existsSync(tokenPath) ? readFileSync(tokenPath, "utf8").trim() : null;
+    const hello = { type: "handshake", version: 7, ...(token ? { token } : {}) };
+    const payload = `${JSON.stringify(hello)}\n${JSON.stringify(request)}\n`;
+    const target =
+      process.platform === "win32"
+        ? { hostname: "127.0.0.1", port: Number(readFileSync(join(this.runtime, "daemon.port"), "utf8").trim().split(":").at(-1)) }
+        : { unix: join(this.runtime, "daemon.sock") };
+    return await new Promise((resolveDone, rejectDone) => {
+      let buf = "";
+      let seen = 0;
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        fn(val);
+      };
+      Bun.connect({
+        ...target,
+        socket: {
+          open(sock) {
+            sock.write(payload);
+          },
+          data(sock, chunk) {
+            buf += new TextDecoder().decode(chunk);
+            for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+              const line = buf.slice(0, nl).trim();
+              buf = buf.slice(nl + 1);
+              if (!line) continue;
+              const msg = JSON.parse(line);
+              seen += 1;
+              if (seen === 1) {
+                if (msg.type !== "handshakeOk") {
+                  sock.end();
+                  done(rejectDone, new Error(`daemon handshake failed: ${line}`));
+                  return;
+                }
+              } else {
+                sock.end();
+                done(resolveDone, msg);
+                return;
+              }
+            }
+          },
+          error(_sock, err) {
+            done(rejectDone, err);
+          },
+          close() {
+            done(rejectDone, new Error("daemon closed connection before replying"));
+          },
+        },
+      }).catch((err) => done(rejectDone, err));
+    });
   }
 
   async start() {
@@ -207,6 +264,12 @@ class Ferryx {
         log(`host daemon pid=${host.pid} (${hostOwner}), left alone`);
       }
     }
+    const reg = await withDeadline(
+      this.daemonAsk({ type: "registerWorkspace", workspaceId: "sps-t1", repoRoot: this.workDir }),
+      10_000,
+      "register sps-t1 workspace",
+    );
+    if (reg.type !== "ok") throw new Error(`registerWorkspace sps-t1 failed: ${JSON.stringify(reg)}`);
   }
 
   async stop() {

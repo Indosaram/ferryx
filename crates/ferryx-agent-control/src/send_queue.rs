@@ -2095,7 +2095,9 @@ impl SendQueueWorker {
             .filter_map(|row| match row.status {
                 SendStatus::Queued {
                     reason: QueueReason::AgentBusy | QueueReason::PromptOpen,
-                } => self.rederive_due_in(&row.session_id),
+                } => self
+                    .rederive_due_in(&row.session_id)
+                    .or(Some(delivery::REDERIVE_BOUND)),
                 SendStatus::Queued {
                     reason: QueueReason::AgentBooting,
                 } if row.expected_conversation_id.is_some() => {

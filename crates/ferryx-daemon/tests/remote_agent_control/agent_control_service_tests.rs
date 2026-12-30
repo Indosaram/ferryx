@@ -1982,6 +1982,9 @@ fn golden_screens() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
             golden!("kimi/idle", None),
             golden!("kimi/resume", None),
             golden!("kimi/working", None),
+            golden!("maho/idle-after-background", None),
+            golden!("maho/idle-narrow", None),
+            golden!("maho/working", None),
             golden!("omp/approval", None),
             golden!("omp/idle-after-cancel-retry", None),
             golden!("omp/idle-after-interrupt", None),
@@ -5247,14 +5250,30 @@ async fn a_hub_launch_is_not_announced_and_waits_for_no_tab() {
                 sink.lock().unwrap().push(payload);
             }
         }));
-        let hub = spawned_id(
-            &handle(
-                state,
-                with_worker_profile(spawn_op(&cwd, None, Some("spawn-ws"), "hub")),
-            )
-            .await
-            .expect("the hub's launch"),
-        );
+        // Stand-in `claude` sleeper so `startup_agent_id` recognizes the agent on a profiled launch.
+        let claude_bin = std::path::Path::new(&cwd).join(if cfg!(windows) {
+            "claude.cmd"
+        } else {
+            "claude"
+        });
+        if cfg!(windows) {
+            std::fs::write(&claude_bin, "@echo off\r\nping -n 120 127.0.0.1 >NUL\r\n")
+                .expect("stand-in claude");
+        } else {
+            std::fs::write(&claude_bin, "#!/bin/sh\nexec sleep 120\n").expect("stand-in claude");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+        }
+        let mut hub_op = with_worker_profile(spawn_op(&cwd, None, Some("spawn-ws"), "hub"));
+        if let AgentControlOp::Spawn { command, args, .. } = &mut hub_op {
+            *command = Some(claude_bin.to_string_lossy().into_owned());
+            args.clear();
+        }
+        let hub = spawned_id(&handle(state, hub_op).await.expect("the hub's launch"));
         let helper = spawned_id(
             &handle(state, spawn_op(&cwd, Some(&hub), None, "helper"))
                 .await

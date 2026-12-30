@@ -2754,22 +2754,6 @@ function useWorkspaceStoreCore({
         const activeTab = snapshot.layout.tabs.find(
           (tab) => isTerminalTab(tab) && sessionWorktreePath(snapshot.sessions[tab.sessionId]) === worktree.path,
         ) ?? snapshot.layout.tabs[0];
-        // A tab whose shell never started holds nothing to return to: a click on its worktree
-        // replaces it with a fresh spawn, as the first click would have opened one.
-        const startFailed =
-          activeTab !== undefined &&
-          isTerminalTab(activeTab) &&
-          snapshot.sessions[activeTab.sessionId]?.backendSessionId === null &&
-          snapshot.sessions[activeTab.sessionId]?.recoveryState?.phase === "startFailed";
-        if (activeTab && startFailed && effectiveAllowCreate) {
-          switchDebug("worktree.ensure.replace-start-failed", {
-            workspaceId,
-            worktreePath: worktree.path,
-            tabId: activeTab.id,
-          });
-          dispatch({ type: "CLOSE_TAB", tabId: activeTab.id });
-          return openNew(worktree);
-        }
         if (activeTab) {
           if (isTerminalTab(activeTab)) {
             const activeSession = snapshot.sessions[activeTab.sessionId];

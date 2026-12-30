@@ -194,6 +194,7 @@ impl PaneActivity {
             Some("working") => Ok(Self::Working),
             Some("blocked") => Ok(Self::Blocked),
             Some("idle") => Ok(Self::Idle),
+            Some("unknown") => Ok(Self::Unknown),
             None if state.is_none_or(serde_json::Value::is_null) => Ok(Self::Unknown),
             _ => Err(format!("the session's state does not fit: {state:?}")),
         }

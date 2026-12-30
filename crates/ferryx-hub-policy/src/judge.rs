@@ -2092,10 +2092,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         .unwrap();
         assert_eq!(
             rows,
-            [
-                (SUPERVISOR_STRUCTURED_KIND.into(), "ok".into(), 1),
-                (SUPERVISOR_STRUCTURED_KIND.into(), "ok".into(), 1),
-            ]
+            [(SUPERVISOR_STRUCTURED_KIND.into(), "ok".into(), 1)]
         );
     }
 

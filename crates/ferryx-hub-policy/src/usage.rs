@@ -306,6 +306,12 @@ fn to_i64(value: Option<u64>) -> Option<i64> {
     value.map(|value| i64::try_from(value).unwrap_or(i64::MAX))
 }
 
+fn positive_i64(value: Option<u64>) -> Option<i64> {
+    value
+        .filter(|&value| value > 0)
+        .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+}
+
 /// Persists one supervisor engine call and observes its role's health against `roles`, the
 /// observations of the hub generation that records it.
 pub async fn record_call(
@@ -336,10 +342,10 @@ pub async fn record_call(
     .bind(size(call.prompt_bytes))
     .bind(&call.provider)
     .bind(&call.model)
-    .bind(to_i64(call.usage.input))
-    .bind(to_i64(call.usage.output))
-    .bind(to_i64(call.usage.cache_read))
-    .bind(to_i64(call.usage.cache_write))
+    .bind(positive_i64(call.usage.input))
+    .bind(positive_i64(call.usage.output))
+    .bind(positive_i64(call.usage.cache_read))
+    .bind(positive_i64(call.usage.cache_write))
     .bind(&call.outcome)
     .bind(i64::try_from(call.ms).unwrap_or(i64::MAX))
     .bind(chrono::Utc::now().to_rfc3339())

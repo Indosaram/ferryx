@@ -249,6 +249,15 @@ impl crate::supervisor::obligations::ObligationNotifier for Lines {
 impl Lines {
     /// Lets the timer check once and returns when it waits for the next check.
     async fn check(&self) {
+        // Wait until the timer has parked at `wait_for` before letting it run one check, so
+        // `before` never observes 0 and returns while `send_holding` has not run yet.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.checks.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.parked.notified().await;
+            }
+        })
+        .await
+        .expect("the timer parked before its first check");
         let before = self.checks.load(std::sync::atomic::Ordering::SeqCst);
         self.go.add_permits(1);
         tokio::time::timeout(Duration::from_secs(10), async {
