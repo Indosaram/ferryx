@@ -553,6 +553,7 @@ fn hydrate_remote_search_envelopes_inserts_without_advancing_last_synced_uid() {
 fn hydrate_remote_search_envelopes_batches_dedupes_and_tolerates_outer_tx() {
     let ctx = fixture();
     ctx.with_db(|conn| {
+        conn.execute("DELETE FROM emails WHERE folder_id = 'fold1'", [])?;
         assert_eq!(
             hydrate_remote_search_envelopes(conn, "acc1", "fold1", &[]).unwrap(),
             0
@@ -636,6 +637,7 @@ fn bench_10wh_hydrate_remote_search_200_envelopes() {
         .collect();
 
     ctx.with_db(|conn| {
+        conn.execute("DELETE FROM emails WHERE folder_id = 'fold1'", [])?;
         let t0 = std::time::Instant::now();
         let inserted = hydrate_remote_search_envelopes(conn, "acc1", "fold1", &batch).unwrap();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
