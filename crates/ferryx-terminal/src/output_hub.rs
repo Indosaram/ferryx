@@ -6865,13 +6865,14 @@ mod tests {
         let primary_rows = {
             let session_hub = hub.sessions.read().get("deep-scroll").cloned().unwrap();
             let guard = session_hub.read();
-            guard
+            let rows = guard
                 .screen
                 .as_ref()
                 .unwrap()
                 .lock()
                 .grid_history_rows()
-                .unwrap()
+                .unwrap();
+            rows
         };
         let deep_back = primary_rows + 50;
         let mut sink = TestGridSink { back: deep_back };
@@ -6880,10 +6881,11 @@ mod tests {
         let frame1 = hub.grid_frame("deep-scroll", &mut sink).unwrap();
         let rebuilds_after_first = {
             let session_hub = hub.sessions.read().get("deep-scroll").cloned().unwrap();
-            session_hub
+            let rebuilds = session_hub
                 .read()
                 .deep_scroll_rebuilds
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(std::sync::atomic::Ordering::Relaxed);
+            rebuilds
         };
         assert_eq!(rebuilds_after_first, 1);
 
@@ -6901,10 +6903,11 @@ mod tests {
         }
         let rebuilds_after_live = {
             let session_hub = hub.sessions.read().get("deep-scroll").cloned().unwrap();
-            session_hub
+            let rebuilds = session_hub
                 .read()
                 .deep_scroll_rebuilds
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(std::sync::atomic::Ordering::Relaxed);
+            rebuilds
         };
         assert_eq!(
             rebuilds_after_live, 1,
@@ -6929,10 +6932,11 @@ mod tests {
         let _ = hub.grid_frame("deep-scroll", &mut sink).unwrap();
         let rebuilds_after_gap = {
             let session_hub = hub.sessions.read().get("deep-scroll").cloned().unwrap();
-            session_hub
+            let rebuilds = session_hub
                 .read()
                 .deep_scroll_rebuilds
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(std::sync::atomic::Ordering::Relaxed);
+            rebuilds
         };
         assert!(
             rebuilds_after_gap >= 3,
@@ -6975,13 +6979,14 @@ mod tests {
                 .cloned()
                 .unwrap();
             let guard = session_hub.read();
-            guard
+            let rows = guard
                 .screen
                 .as_ref()
                 .unwrap()
                 .lock()
                 .grid_history_rows()
-                .unwrap()
+                .unwrap();
+            rows
         };
         let mut sink = TestGridSink {
             back: primary_rows + 100,
@@ -7006,10 +7011,11 @@ mod tests {
                 .get("bench-deep-scroll")
                 .cloned()
                 .unwrap();
-            session_hub
+            let count = session_hub
                 .read()
                 .deep_scroll_rebuilds
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(std::sync::atomic::Ordering::Relaxed);
+            count
         };
         println!(
             "10WH_BENCH terminal_deep_scroll_grid_frame chunks={} rebuilds={} elapsed_ms={:.3} per_chunk_ms={:.4}",
