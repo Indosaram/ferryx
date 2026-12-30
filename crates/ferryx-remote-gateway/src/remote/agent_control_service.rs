@@ -508,17 +508,27 @@ async fn observe_entry(
     session_id: &str,
     with_last_line: bool,
 ) -> Result<Observed, ScopeError> {
+    observe_entry_inner(state, session_id, with_last_line, None, None).await
+}
+
+async fn observe_entry_inner(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    with_last_line: bool,
+    prefetched_details: Option<Result<crate::terminal::RemoteSessionDetails, String>>,
+    prescanned_siblings: Option<&[reference_history::ReferenceHistorySibling]>,
+) -> Result<Observed, ScopeError> {
     // One state reading of a session at a time: a stalled older read must not take a newer stamp.
     let observing = state
         .agent_events
         .observation_lock(session_id)
         .lock_owned()
         .await;
-    let details = state
-        .session_backend
-        .describe_session(session_id)
-        .await
-        .map_err(|message| reference_chat_scope(ScopeErrorCode::NotFound, message))?;
+    let details = match prefetched_details {
+        Some(result) => result,
+        None => state.session_backend.describe_session(session_id).await,
+    }
+    .map_err(|message| reference_chat_scope(ScopeErrorCode::NotFound, message))?;
     let target = control_target(state, session_id);
     // List and Read only poll; every mutation path observes without the line and must see the
     // pane as it is now.
@@ -688,7 +698,7 @@ async fn observe_entry(
     if let Some(agent) = agent.as_ref().filter(|_| with_last_line) {
         let ticket = state.agent_events.begin_line_read();
         let identity = reference_chat_identity(state, &target, Some(agent)).await;
-        let stream = local_history_stream(state, session_id, &identity).await;
+        let stream = local_history_stream(state, session_id, &identity, prescanned_siblings).await;
         let line = match &stream {
             Some(stream) => last_assistant_line(stream, &identity).await,
             None => None,
@@ -1213,12 +1223,20 @@ async fn local_history_stream(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
     identity: &reference_history::ReferenceHistoryIdentity,
+    prescanned_siblings: Option<&[reference_history::ReferenceHistorySibling]>,
 ) -> Option<reference_history::ReferenceHistoryStream> {
     if reference_chat_session_is_remote(state, session_id).await {
         return None;
     }
     let home = reference_chat_history_home(state)?;
-    let siblings = reference_chat_siblings(state, session_id).await;
+    let siblings = match prescanned_siblings {
+        Some(all) => all
+            .iter()
+            .filter(|sibling| sibling.session_id != session_id)
+            .cloned()
+            .collect(),
+        None => reference_chat_siblings(state, session_id).await,
+    };
     reference_chat_resolve_history(
         home,
         identity.clone(),
@@ -1609,29 +1627,56 @@ pub async fn dispatch(
 }
 
 pub async fn list_sessions(state: &Arc<RemoteGatewayState>) -> serde_json::Value {
+    // Describe every session once up front so `local_history_stream` reuses a shared O(N) sibling
+    // snapshot instead of re-listing and re-describing all N-1 siblings per session (O(N^2)).
+    let all_ids = state.session_backend.list_sessions().await;
+    let described: Vec<(
+        String,
+        Result<crate::terminal::RemoteSessionDetails, String>,
+    )> = stream::iter(all_ids)
+        .map(|id| async move {
+            let details = state.session_backend.describe_session(&id).await;
+            (id, details)
+        })
+        .buffered(LIST_CONCURRENCY)
+        .collect()
+        .await;
+    let all_siblings = Arc::new(
+        described
+            .iter()
+            .map(|(id, details)| reference_history::ReferenceHistorySibling {
+                session_id: id.clone(),
+                cwd: details
+                    .as_ref()
+                    .ok()
+                    .and_then(|d| d.worktree_path.as_ref())
+                    .map(|path| path.to_string_lossy().into_owned()),
+            })
+            .collect::<Vec<_>>(),
+    );
     // Paired-host proxy sessions (`daemon-session:*`) mirror panes owned by another
     // machine that already reports them in the fleet under its own host id; listing
     // proxies here would surface every paired pane twice in the panel and Inbox.
-    let ids: Vec<String> = state
-        .session_backend
-        .list_sessions()
-        .await
+    let local_sessions: Vec<_> = described
         .into_iter()
-        .filter(|id| !crate::terminal::paired_runtime::Runtime::owns(id))
+        .filter(|(id, _)| !crate::terminal::paired_runtime::Runtime::owns(id))
         .collect();
-    let entries: Vec<serde_json::Value> = stream::iter(ids)
-        .map(|id| async move {
-            match observe_with_line(state, &id).await {
-                Ok(observed) => observed.entry,
-                // A session that vanished between the list and its read is reported, not dropped.
-                Err(error) => serde_json::json!({
-                    "sessionId": id,
-                    "running": false,
-                    "tier": AgentTier::Screen,
-                    "state": AgentControlState::Unknown,
-                    "stateSource": AgentStateSource::None,
-                    "error": error.message,
-                }),
+    let entries: Vec<serde_json::Value> = stream::iter(local_sessions)
+        .map(|(id, details)| {
+            let siblings = Arc::clone(&all_siblings);
+            async move {
+                match observe_entry_inner(state, &id, true, Some(details), Some(&siblings)).await {
+                    Ok(observed) => observed.entry,
+                    // A session that vanished between the list and its read is reported, not dropped.
+                    Err(error) => serde_json::json!({
+                        "sessionId": id,
+                        "running": false,
+                        "tier": AgentTier::Screen,
+                        "state": AgentControlState::Unknown,
+                        "stateSource": AgentStateSource::None,
+                        "error": error.message,
+                    }),
+                }
             }
         })
         .buffered(LIST_CONCURRENCY)
@@ -6055,6 +6100,8 @@ mod observe_and_detection_cache_tests {
             Arc::clone(&backend) as Arc<dyn RemoteSessionBackend>,
             crate::worktree::WorkspaceRegistry::new(),
         ));
+        let normal_home = tempfile::tempdir().unwrap();
+        *state.agent_history_home.write() = Some(normal_home.path().to_path_buf());
 
         let listed = list_sessions(&state).await;
         assert_eq!(listed["sessions"].as_array().unwrap().len(), 10);
@@ -6065,13 +6112,13 @@ mod observe_and_detection_cache_tests {
             1,
             "normal non-form screens must never invoke reference_chat_siblings"
         );
-        // Each pane is described twice (once in `observe_entry`, once in
-        // `ReferenceScreenCache::read_passive`) — strictly O(N) with zero O(N^2) sibling
-        // describes and zero redundant `reference_chat_identity` describes on non-form screens.
+        // Strictly O(N): 1 describe in `list_sessions` pre-scan (reused by `observe_entry`),
+        // 1 in `ReferenceScreenCache::read_passive`, and 1 in `reference_chat_identity` for
+        // `with_last_line` — ZERO O(N^2) sibling describes (would be 130+ without pre-scan).
         assert_eq!(
             backend.describe_calls.load(Ordering::SeqCst),
-            20,
-            "normal non-form screens must stay O(N) with 2 describe_session calls per pane"
+            30,
+            "normal non-form screens must stay O(N) with 3 describe_session calls per pane"
         );
 
         // Now verify an OmO screen carrying an actual OmO form marker DOES take the OmO
