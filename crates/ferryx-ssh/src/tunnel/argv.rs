@@ -16,9 +16,86 @@
 use super::{validate_spec, TunnelSpec, UNSUPPORTED_CONFIG_PIECES};
 use crate::{SshAuthMethod, SshHost, SshHostSource};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+const TUNNEL_ARGV_CACHE_MAX_ENTRIES: usize = 64;
+
+#[cfg(unix)]
+type FileFingerprint = Option<(Option<SystemTime>, u64, u64)>;
+#[cfg(not(unix))]
+type FileFingerprint = Option<(Option<SystemTime>, u64)>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TunnelArgvCacheKey {
+    ssh_home: PathBuf,
+    empty_config: PathBuf,
+    hostname: String,
+    port: Option<u16>,
+    username: Option<String>,
+    identity_file: Option<String>,
+    jump_host: Option<String>,
+    auth_method: String,
+    source: String,
+}
+
+impl TunnelArgvCacheKey {
+    fn new(host: &SshHost, empty_config: &Path) -> Self {
+        Self {
+            ssh_home: ssh_home(),
+            empty_config: empty_config.to_path_buf(),
+            hostname: host.hostname.clone(),
+            port: host.port,
+            username: host.username.clone(),
+            identity_file: host.identity_file.clone(),
+            jump_host: host.jump_host.clone(),
+            auth_method: format!("{:?}", host.auth_method),
+            source: format!("{:?}", host.source),
+        }
+    }
+}
+
+struct CachedTunnelPrefix {
+    prefix: Vec<String>,
+    watched_paths: Vec<(PathBuf, FileFingerprint)>,
+}
+
+fn stat_fingerprint(path: &Path) -> FileFingerprint {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.modified().ok(), meta.len(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((meta.modified().ok(), meta.len()))
+    }
+}
+
+fn fingerprints_match(watched: &[(PathBuf, FileFingerprint)]) -> bool {
+    watched
+        .iter()
+        .all(|(path, expected)| stat_fingerprint(path) == *expected)
+}
+
+fn tunnel_argv_cache() -> &'static Mutex<HashMap<TunnelArgvCacheKey, CachedTunnelPrefix>> {
+    static CACHE: OnceLock<Mutex<HashMap<TunnelArgvCacheKey, CachedTunnelPrefix>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn format_forward_arg(spec: &TunnelSpec, local_port: u16) -> String {
+    let remote = if spec.remote_host.contains(':') && !spec.remote_host.starts_with('[') {
+        format!("[{}]", spec.remote_host)
+    } else {
+        spec.remote_host.clone()
+    };
+    format!("-L127.0.0.1:{local_port}:{remote}:{}", spec.remote_port)
+}
 
 type Settings = BTreeMap<String, Vec<String>>;
 
@@ -422,6 +499,7 @@ fn scan_text(
     depth: usize,
     seen: &mut BTreeSet<PathBuf>,
     out: &mut Vec<Directive>,
+    watched: &mut Vec<(PathBuf, FileFingerprint)>,
 ) -> Result<(), IpcError> {
     if depth > 32 {
         return Err(unsupported("bad_option"));
@@ -438,12 +516,21 @@ fn scan_text(
         }
         if key == "include" {
             for pattern in fields {
-                for path in include_paths(&pattern, base)? {
+                let paths = include_paths(&pattern, base)?;
+                if pattern.contains('*') || pattern.contains('?') {
+                    for path in &paths {
+                        if let Some(parent) = path.parent() {
+                            watched.push((parent.to_path_buf(), stat_fingerprint(parent)));
+                        }
+                    }
+                }
+                for path in paths {
                     if !seen.insert(path.clone()) {
                         return Err(unsupported("bad_option"));
                     }
+                    watched.push((path.clone(), stat_fingerprint(&path)));
                     match std::fs::read_to_string(&path) {
-                        Ok(text) => scan_text(&text, base, depth + 1, seen, out)?,
+                        Ok(text) => scan_text(&text, base, depth + 1, seen, out, watched)?,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(_) => return Err(unsupported("bad_option")),
                     }
@@ -462,6 +549,7 @@ fn scan_text(
 
 struct Config {
     directives: Vec<Directive>,
+    watched_paths: Vec<(PathBuf, FileFingerprint)>,
     // -F fixture only; production deliberately has NO left-side -F.
     fixture: Option<tempfile::NamedTempFile>,
 }
@@ -469,13 +557,21 @@ struct Config {
 impl Config {
     fn load(source: &ConfigSource<'_>) -> Result<Self, IpcError> {
         let mut directives = Vec::new();
+        let mut watched_paths = Vec::new();
         let user_base = ssh_home().join(".ssh");
         let mut seen = BTreeSet::new();
         let fixture = match source {
             ConfigSource::Fixture { user, system } => {
                 // Fixture includes must use absolute paths, never operator files.
                 let dir = tempfile::tempdir().map_err(|_| unsupported("bad_option"))?;
-                scan_text(user, dir.path(), 0, &mut seen, &mut directives)?;
+                scan_text(
+                    user,
+                    dir.path(),
+                    0,
+                    &mut seen,
+                    &mut directives,
+                    &mut watched_paths,
+                )?;
                 let fixture_text = directives
                     .iter()
                     .map(|d| {
@@ -494,7 +590,14 @@ impl Config {
                     key: "host".into(),
                     values: vec!["*".into()],
                 });
-                scan_text(system, dir.path(), 0, &mut seen, &mut directives)?;
+                scan_text(
+                    system,
+                    dir.path(),
+                    0,
+                    &mut seen,
+                    &mut directives,
+                    &mut watched_paths,
+                )?;
                 let file = tempfile::NamedTempFile::new().map_err(|_| unsupported("bad_option"))?;
                 std::fs::write(file.path(), fixture_text).map_err(|_| unsupported("bad_option"))?;
                 Some(file)
@@ -507,23 +610,34 @@ impl Config {
                         PathBuf::from("/etc/ssh"),
                     ),
                 ] {
-                    match std::fs::read_to_string(path) {
+                    watched_paths.push((path.clone(), stat_fingerprint(&path)));
+                    match std::fs::read_to_string(&path) {
                         Ok(text) => {
                             directives.push(Directive {
                                 key: "host".into(),
                                 values: vec!["*".into()],
                             });
-                            scan_text(&text, &base, 0, &mut seen, &mut directives)?;
+                            scan_text(
+                                &text,
+                                &base,
+                                0,
+                                &mut seen,
+                                &mut directives,
+                                &mut watched_paths,
+                            )?;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(_) => return Err(unsupported("bad_option")),
                     }
                 }
+                watched_paths.sort_by(|a, b| a.0.cmp(&b.0));
+                watched_paths.dedup_by(|a, b| a.0 == b.0);
                 None
             }
         };
         Ok(Self {
             directives,
+            watched_paths,
             fixture,
         })
     }
@@ -931,6 +1045,27 @@ pub fn tunnel_argv(
     validate_spec(spec)?;
     let host = validate_inputs(host)?;
     validate_empty_config(empty_config)?;
+    let cache_key = if matches!(config_source, ConfigSource::Real) {
+        let key = TunnelArgvCacheKey::new(&host, empty_config);
+        let cached = tunnel_argv_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .and_then(|entry| {
+                if fingerprints_match(&entry.watched_paths) {
+                    Some(entry.prefix.clone())
+                } else {
+                    None
+                }
+            });
+        if let Some(mut args) = cached {
+            args.push(format_forward_arg(spec, local_port));
+            return Ok(args);
+        }
+        Some(key)
+    } else {
+        None
+    };
     let config = Config::load(config_source)?;
     let aliases = aliases(&config, &host)?;
     let multiple = aliases.len() > 1;
@@ -979,26 +1114,34 @@ pub fn tunnel_argv(
             let right = read_g(&right_args)?;
             compare(&left, &right, &host, false)?;
             args.push(resolved.target());
-            let remote = if spec.remote_host.contains(':') && !spec.remote_host.starts_with('[') {
-                format!("[{}]", spec.remote_host)
-            } else {
-                spec.remote_host.clone()
-            };
-            args.push(format!(
-                "-L127.0.0.1:{local_port}:{remote}:{}",
-                spec.remote_port
-            ));
             result = Some(args);
         }
         result.ok_or_else(|| unsupported("config_alias"))
     };
-    build().map_err(|e| {
+    let mut prefix = build().map_err(|e| {
         if multiple {
             unsupported("config_alias")
         } else {
             e
         }
-    })
+    })?;
+    if let Some(key) = cache_key {
+        let mut cache = tunnel_argv_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= TUNNEL_ARGV_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedTunnelPrefix {
+                prefix: prefix.clone(),
+                watched_paths: config.watched_paths,
+            },
+        );
+    }
+    prefix.push(format_forward_arg(spec, local_port));
+    Ok(prefix)
 }
 
 #[cfg(test)]
@@ -2199,5 +2342,50 @@ mod tests {
         assert!(f.argv(&h, "", "").is_ok());
         h.hostname = "[fd00::5]".into();
         assert!(f.argv(&h, "", "").is_ok());
+    }
+
+    #[test]
+    fn tunnel_argv_cache_invalidates_on_config_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        assert!(stat_fingerprint(&cfg).is_none());
+        let absent_watch = vec![(cfg.clone(), stat_fingerprint(&cfg))];
+        assert!(fingerprints_match(&absent_watch));
+
+        std::fs::write(&cfg, "Host a\n  HostName 127.0.0.1\n").unwrap();
+        assert!(!fingerprints_match(&absent_watch));
+
+        let present_watch = vec![(cfg.clone(), stat_fingerprint(&cfg))];
+        assert!(fingerprints_match(&present_watch));
+
+        std::fs::write(&cfg, "Host a\n  HostName 127.0.0.2\n  Port 2222\n").unwrap();
+        assert!(!fingerprints_match(&present_watch));
+
+        let v4_spec = spec();
+        assert_eq!(
+            format_forward_arg(&v4_spec, 18080),
+            format!("-L127.0.0.1:18080:127.0.0.1:{}", v4_spec.remote_port)
+        );
+        let mut v6_spec = v4_spec;
+        v6_spec.remote_host = "::1".into();
+        assert_eq!(
+            format_forward_arg(&v6_spec, 18080),
+            format!("-L127.0.0.1:18080:[::1]:{}", v6_spec.remote_port)
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_tunnel_argv_cache_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(&cfg, "Host dev\n  HostName 127.0.0.1\n").unwrap();
+        let watched = vec![(cfg.clone(), stat_fingerprint(&cfg))];
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            assert!(fingerprints_match(&watched));
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("10WH_BENCH tunnel_argv_stat_check_10_tunnels ms={elapsed_ms:.4}");
     }
 }

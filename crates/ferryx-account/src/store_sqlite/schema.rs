@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 15;
+pub const CURRENT_SCHEMA_VERSION: u32 = 16;
 
 /// Schema version written by the original table set, before the onboarding migration.
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -42,6 +42,8 @@ const MAIL_ALERTS_SCHEMA_VERSION: u32 = 13;
 const MAIL_HOST_WATCH_SCHEMA_VERSION: u32 = 14;
 /// Schema version written by the mail decision sync migration.
 const MAIL_SYNC_SCHEMA_VERSION: u32 = 15;
+/// Schema version written by the mail alert secondary indexes migration.
+const MAIL_ALERTS_INDEXES_SCHEMA_VERSION: u32 = 16;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
 pub const INIT_LOCK_FILENAME: &str = "account-store.init.lock";
@@ -343,6 +345,9 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     }
     if user_version < MAIL_SYNC_SCHEMA_VERSION && !read_only {
         migrate_to_v15(conn)?;
+    }
+    if user_version < MAIL_ALERTS_INDEXES_SCHEMA_VERSION && !read_only {
+        migrate_to_v16(conn)?;
     }
     if !read_only {
         ensure_mail_alert_indexes(conn)?;
@@ -969,8 +974,9 @@ fn migrate_to_v15(conn: &mut Connection) -> Result<(), String> {
         .map_err(|error| format!("Failed to commit v15 mail sync migration: {error}"))
 }
 
-/// Covering and partial indexes for `mail_alert_*` scheduler, expiry, pruning, and watcher queries.
-const MAIL_ALERT_INDEXES: [(&str, &str, &str); 6] = [
+/// Covering and partial indexes for `mail_alert_*` scheduler, expiry, pruning, challenge lookup,
+/// and watcher queries.
+const MAIL_ALERT_INDEXES: [(&str, &str, &str); 7] = [
     (
         "mail_alert_devices",
         "mail_alert_devices_last_checkin",
@@ -982,6 +988,12 @@ const MAIL_ALERT_INDEXES: [(&str, &str, &str); 6] = [
         "mail_alert_challenges_expires",
         "CREATE INDEX IF NOT EXISTS mail_alert_challenges_expires \
          ON mail_alert_challenges(expires_at);",
+    ),
+    (
+        "mail_alert_challenges",
+        "mail_alert_challenges_token",
+        "CREATE INDEX IF NOT EXISTS mail_alert_challenges_token \
+         ON mail_alert_challenges(push_token_hmac);",
     ),
     (
         "mail_alert_mailboxes",
@@ -1010,16 +1022,38 @@ const MAIL_ALERT_INDEXES: [(&str, &str, &str); 6] = [
     ),
 ];
 
-/// Idempotently creates the 6 covering/partial indexes on `mail_alert_*` tables for both fresh
-/// and existing v15 databases without bumping `user_version` (purely additive, rollback-safe).
-/// Checks `sqlite_master` first so already-indexed databases avoid taking a write lock on open,
-/// and guards each index with `table_exists` for synthetic/partial test schemas.
+/// Adds secondary covering/partial indexes on `mail_alert_*` hot predicate columns and bumps
+/// `user_version` to [`MAIL_ALERTS_INDEXES_SCHEMA_VERSION`].
+fn migrate_to_v16(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v16 migration transaction: {error}"))?;
+    for (table, _index_name, ddl) in MAIL_ALERT_INDEXES {
+        if super::codec::table_exists(&tx, table)? {
+            tx.execute_batch(ddl).map_err(|error| {
+                format!("Failed to apply v16 mail_alert index on {table}: {error}")
+            })?;
+        }
+    }
+    tx.pragma_update(None, "user_version", MAIL_ALERTS_INDEXES_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {MAIL_ALERTS_INDEXES_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v16 mail alert indexes migration: {error}"))
+}
+
+/// Idempotently creates any missing covering/partial indexes in [`MAIL_ALERT_INDEXES`] for
+/// existing v15/v16 databases (for example, databases upgraded to v16 before all 7 indexes were
+/// unified). Checks `sqlite_master` first so already-indexed databases avoid taking a write lock
+/// on open, and guards each index with `table_exists` for synthetic/partial test schemas.
 fn ensure_mail_alert_indexes(conn: &mut Connection) -> Result<(), String> {
     let existing: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN (\
              'mail_alert_devices_last_checkin',\
              'mail_alert_challenges_expires',\
+             'mail_alert_challenges_token',\
              'mail_alert_mailboxes_expires',\
              'mail_alert_pending_watcher_deletions_handle',\
              'mail_alert_pending_watcher_deletions_created',\
@@ -1784,6 +1818,7 @@ mod tests {
                 "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN (\
                  'mail_alert_devices_last_checkin',\
                  'mail_alert_challenges_expires',\
+                 'mail_alert_challenges_token',\
                  'mail_alert_mailboxes_expires',\
                  'mail_alert_pending_watcher_deletions_handle',\
                  'mail_alert_pending_watcher_deletions_created',\
@@ -1793,10 +1828,10 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(count_indexes(&conn), 6);
+        assert_eq!(count_indexes(&conn), 7);
 
-        // Simulate an existing v15 database from before the index migration: drop all 6 indexes,
-        // verify standby skips them, then verify primary recreates all 6 idempotently.
+        // Simulate an existing v16 database from before the index migration: drop all 7 indexes,
+        // verify standby skips them, then verify primary recreates all 7 idempotently.
         for (_, idx, _) in MAIL_ALERT_INDEXES {
             conn.execute_batch(&format!("DROP INDEX {idx};")).unwrap();
         }
@@ -1806,11 +1841,11 @@ mod tests {
         init_schema(&mut conn, false).unwrap();
         assert_eq!(
             count_indexes(&conn),
-            6,
-            "existing v15 db gains all 6 indexes"
+            7,
+            "existing v16 db gains all 7 indexes"
         );
 
-        // Verify EXPLAIN QUERY PLAN uses every single new index.
+        // Verify EXPLAIN QUERY PLAN uses every single index.
         let plan_for = |sql: &str| -> String {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let details: Vec<String> = stmt
@@ -1829,6 +1864,10 @@ mod tests {
             (
                 "DELETE FROM mail_alert_challenges WHERE expires_at < 1000",
                 "mail_alert_challenges_expires",
+            ),
+            (
+                "DELETE FROM mail_alert_challenges WHERE push_token_hmac = x'00'",
+                "mail_alert_challenges_token",
             ),
             (
                 "SELECT m.device_id, m.mailbox_handle, m.expires_at \
@@ -1864,12 +1903,96 @@ mod tests {
             );
         }
 
-        // Bad-condition: synthetic v15 database missing mail_alert_* tables must not fail.
+        // Bad-condition: synthetic v16 database missing mail_alert_* tables must not fail.
         let mut synthetic = Connection::open_in_memory().unwrap();
         synthetic
             .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .unwrap();
         init_schema(&mut synthetic, false).unwrap();
+    }
+
+    /// A v15 store upgrades additively to v16, creating all 7 `mail_alert_*` secondary indexes
+    /// (and skipping on a read-only standby), and SQLite's query planner uses each index.
+    #[test]
+    fn v15_upgrades_to_v16_adding_mail_alert_indexes_and_skips_standby() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_schema(&mut conn, false).unwrap();
+        // Roll back to a v15 database (drop v16 indexes and set user_version = 15).
+        for (_, idx, _) in MAIL_ALERT_INDEXES {
+            conn.execute_batch(&format!("DROP INDEX IF EXISTS {idx};"))
+                .unwrap();
+        }
+        conn.pragma_update(None, "user_version", MAIL_SYNC_SCHEMA_VERSION)
+            .unwrap();
+
+        let index_exists = |conn: &Connection, name: &str| -> bool {
+            conn.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [name],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+                > 0
+        };
+
+        // Standby skips v16 migration.
+        init_schema(&mut conn, true).unwrap();
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, MAIL_SYNC_SCHEMA_VERSION);
+        for (_, idx, _) in MAIL_ALERT_INDEXES {
+            assert!(
+                !index_exists(&conn, idx),
+                "standby must not create index {idx}"
+            );
+        }
+
+        // Writable open upgrades v15 -> v16 idempotently and creates all 7 indexes.
+        init_schema(&mut conn, false).unwrap();
+        init_schema(&mut conn, false).unwrap();
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        for (_, idx, _) in MAIL_ALERT_INDEXES {
+            assert!(index_exists(&conn, idx), "v16 must create index {idx}");
+        }
+
+        // Verify SQLite uses each index in EXPLAIN QUERY PLAN.
+        let plan_for = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            details.join(" | ")
+        };
+        assert!(
+            plan_for("DELETE FROM mail_alert_challenges WHERE expires_at < 100")
+                .contains("mail_alert_challenges_expires")
+        );
+        assert!(
+            plan_for("DELETE FROM mail_alert_challenges WHERE push_token_hmac = x'00'")
+                .contains("mail_alert_challenges_token")
+        );
+        assert!(
+            plan_for("SELECT device_id FROM mail_alert_devices WHERE last_checkin_at < 100")
+                .contains("mail_alert_devices_last_checkin")
+        );
+        assert!(
+            plan_for(
+                "SELECT EXISTS(SELECT 1 FROM mail_alert_pending_watcher_deletions WHERE mailbox_handle = 'h')"
+            )
+            .contains("mail_alert_pending_watcher_deletions_handle")
+        );
+        assert!(
+            plan_for(
+                "SELECT mailbox_handle FROM mail_alert_mailboxes WHERE expires_at IS NOT NULL AND expires_at < 100"
+            )
+            .contains("mail_alert_mailboxes_expires")
+        );
     }
 
     #[test]

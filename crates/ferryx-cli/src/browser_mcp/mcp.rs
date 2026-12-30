@@ -10,6 +10,9 @@
 //! authority path, with the paired controller credential. There is no policy in this module:
 //! a revoked controller or a missing grant comes back as a tool error carrying the app's code.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
@@ -614,12 +617,40 @@ fn initialize(params: Option<&Value>) -> Value {
     })
 }
 
+fn cached_tools() -> &'static [McpTool] {
+    static CACHED_TOOLS: OnceLock<Vec<McpTool>> = OnceLock::new();
+    CACHED_TOOLS.get_or_init(tools).as_slice()
+}
+
+fn tool_op(name: &str) -> Option<&'static str> {
+    static TOOL_OPS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    let map = TOOL_OPS.get_or_init(|| {
+        let mut ops = HashMap::with_capacity(cached_tools().len());
+        for tool in cached_tools() {
+            ops.entry(tool.name.as_str()).or_insert(tool.op);
+        }
+        ops
+    });
+    map.get(name).copied()
+}
+
 fn list_tools() -> Value {
-    let tools: Vec<Value> = tools()
-        .into_iter()
-        .map(|tool| json!({ "name": tool.name, "description": tool.description, "inputSchema": tool.schema }))
-        .collect();
-    json!({ "tools": tools })
+    static TOOLS_LIST: OnceLock<Value> = OnceLock::new();
+    TOOLS_LIST
+        .get_or_init(|| {
+            let tools: Vec<Value> = cached_tools()
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "inputSchema": tool.schema,
+                    })
+                })
+                .collect();
+            json!({ "tools": tools })
+        })
+        .clone()
 }
 
 async fn call_tool<T: Transport>(transport: &T, id: Value, params: Option<&Value>) -> Value {
@@ -629,7 +660,7 @@ async fn call_tool<T: Transport>(transport: &T, id: Value, params: Option<&Value
     else {
         return rpc_error(id, INVALID_PARAMS, "tools/call needs a tool name", None);
     };
-    let Some(tool) = tools().into_iter().find(|tool| tool.name == name) else {
+    let Some(op) = tool_op(name) else {
         return rpc_error(
             id,
             INVALID_PARAMS,
@@ -661,15 +692,15 @@ async fn call_tool<T: Transport>(transport: &T, id: Value, params: Option<&Value
         Some(other) => Some(other),
         None => transport.default_host(),
     };
-    if tool.op == "list" && effective_host == Some("all") {
+    if op == "list" && effective_host == Some("all") {
         let outcome = transport.list_all_hosts().await;
         return result(id, tool_result(outcome));
     }
-    let outcome = match pipe::translate(tool.op, &arguments) {
+    let outcome = match pipe::translate(op, &arguments) {
         Ok(call) => pipe::execute_on_host(transport, explicit_host.as_deref(), call).await,
         Err(error) => Err(error),
     };
-    if tool.op == "screenshot" {
+    if op == "screenshot" {
         let is_remote = effective_host.is_some();
         return result(id, screenshot_result(outcome, is_remote).await);
     }
@@ -1932,5 +1963,43 @@ mod host_tests {
         .await
         .expect("invalid params response");
         assert_eq!(bad["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn cached_tool_ops_and_list_tools_match_fresh_tools_and_reject_unknown() {
+        let fresh = tools();
+        let listed = list_tools();
+        let listed_arr = listed["tools"].as_array().expect("tools array");
+        assert_eq!(listed_arr.len(), fresh.len());
+        for (idx, tool) in fresh.iter().enumerate() {
+            assert_eq!(tool_op(&tool.name), Some(tool.op));
+            assert_eq!(listed_arr[idx]["name"].as_str(), Some(tool.name.as_str()));
+            assert_eq!(listed_arr[idx]["inputSchema"], tool.schema);
+        }
+        assert_eq!(tool_op("browser_does_not_exist"), None);
+        assert_eq!(tool_op(""), None);
+        // Repeated list_tools calls return identical payload.
+        assert_eq!(list_tools(), listed);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_browser_mcp_tool_op_lookup() {
+        let names: Vec<String> = cached_tools().iter().map(|t| t.name.clone()).collect();
+        assert!(!names.is_empty());
+        // Warm OnceLock.
+        let _ = tool_op(&names[0]);
+        let started = std::time::Instant::now();
+        let mut hits = 0usize;
+        for i in 0..10_000usize {
+            if tool_op(&names[i % names.len()]).is_some() {
+                hits += 1;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH browser_mcp_tool_op_10000_calls elapsed_ms={elapsed_ms:.3} hits={hits}"
+        );
+        assert_eq!(hits, 10_000);
     }
 }

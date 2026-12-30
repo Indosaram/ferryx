@@ -196,8 +196,9 @@ impl History {
         let mut items = vec![];
         let mut fingerprints = String::new();
         let mut sources = HashMap::new();
+        let mut sqlite_cache = readers_sqlite::SqliteCache::default();
         for cand in cands {
-            let decoded = match decode(provider, &cand, budget) {
+            let decoded = match decode_cached(provider, &cand, budget, Some(&mut sqlite_cache)) {
                 Ok(v) => v,
                 Err(e) => {
                     warnings.push(format!("{e:?}"));
@@ -429,6 +430,14 @@ fn accepts(provider: CanonicalProvider, name: &str) -> bool {
     }
 }
 fn decode(provider: CanonicalProvider, cand: &Candidate, budget: usize) -> Result<Decoded> {
+    decode_cached(provider, cand, budget, None)
+}
+fn decode_cached(
+    provider: CanonicalProvider,
+    cand: &Candidate,
+    budget: usize,
+    sqlite_cache: Option<&mut readers_sqlite::SqliteCache>,
+) -> Result<Decoded> {
     use CanonicalProvider::*;
     let mut decoded = match provider {
         Codex | Claude => {
@@ -448,8 +457,14 @@ fn decode(provider: CanonicalProvider, cand: &Candidate, budget: usize) -> Resul
         Kimi => readers_envelope::kimi(cand, budget),
         Grok => readers_envelope::grok(cand, budget),
         Cline => readers_json::cline(cand, budget),
-        Opencode => readers_sqlite::opencode(cand),
-        Crush => readers_sqlite::crush(cand),
+        Opencode => match sqlite_cache {
+            Some(cache) => readers_sqlite::opencode_cached(cand, cache),
+            None => readers_sqlite::opencode(cand),
+        },
+        Crush => match sqlite_cache {
+            Some(cache) => readers_sqlite::crush_cached(cand, cache),
+            None => readers_sqlite::crush(cand),
+        },
         Cursor => readers_sqlite::cursor(cand),
         Antigravity => readers_sqlite::antigravity(cand, budget),
     }?;

@@ -8,7 +8,7 @@
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { Bot, CircleAlert, EyeOff, Globe, GripVertical, Minus, Monitor, PanelRight, X } from "lucide-react";
-import { useEffect, useId, useRef } from "react";
+import { memo, useEffect, useId, useRef } from "react";
 import { toast } from "sonner";
 import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 import { handleContextMenuKeyDown, type NativeMenuPoint } from "../../../lib/contextMenu";
@@ -45,7 +45,7 @@ export type MahoBrowserTabRowProps = {
   syncedTabActions?: SyncedTabActions;
 };
 
-export function MahoBrowserTabRow({
+export const MahoBrowserTabRow = memo(function MahoBrowserTabRow({
   tab,
   store = browserStore,
   active = false,
@@ -245,4 +245,4 @@ export function MahoBrowserTabRow({
       </span>
     </div>
   );
-}
+});

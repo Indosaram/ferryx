@@ -181,6 +181,30 @@ pub fn has_pending_mail_mutation(
     )?)
 }
 
+/// All UIDs in `(account, folder)` with a live (non-dead-letter) pending mail
+/// mutation. Preloading this set once per folder sync avoids N+1 JSON-parsing
+/// scans under the global `DbPool` mutex while preserving exact parity with
+/// [`has_pending_mail_mutation`].
+pub fn pending_mail_mutation_uids(
+    conn: &Connection,
+    account: &str,
+    folder: &str,
+) -> Result<std::collections::HashSet<u32>, AppError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT email_uid FROM pending_mutations
+         WHERE account_id = ?1 AND folder_path = ?2 AND email_uid IS NOT NULL
+           AND calendar_event_id IS NULL AND {LIVE_MUTATION}"
+    ))?;
+    let rows = stmt.query_map(params![account, folder], |row| row.get::<_, i64>(0))?;
+    let mut uids = std::collections::HashSet::new();
+    for row in rows {
+        if let Ok(uid) = u32::try_from(row?) {
+            uids.insert(uid);
+        }
+    }
+    Ok(uids)
+}
+
 /// Whether an undelivered mail intent still names `folder` as its source or
 /// target. Sync must not delete such a folder's local copy (B8).
 pub fn has_live_mail_mutation_for_folder(
@@ -765,5 +789,72 @@ mod tests {
             .unwrap()
             .expect("replaced row must be retrievable by its new primary key");
         assert_eq!(fetched_replaced.target_folder.as_deref(), Some("Trash"));
+    }
+
+    #[test]
+    fn pending_mail_mutation_uids_matches_per_uid_predicate_for_dead_letter_and_malformed_json() {
+        let conn = setup_test_db();
+        seed_account(&conn);
+
+        // Live mutation (UID 10)
+        queue_mutation(&conn, "acc1", 10, "INBOX", "mark_read", None).unwrap();
+        // Multiple live mutations on the same UID (UID 11)
+        queue_mutation(&conn, "acc1", 11, "INBOX", "mark_read", None).unwrap();
+        queue_mutation(&conn, "acc1", 11, "INBOX", "star", None).unwrap();
+        // Dead-lettered mutation (UID 12) -> must NOT be returned
+        queue_mutation(&conn, "acc1", 12, "INBOX", "delete", None).unwrap();
+        let dead_id: String = conn
+            .query_row(
+                "SELECT id FROM pending_mutations WHERE account_id = 'acc1' AND email_uid = 12",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            record_mutation_failure(&conn, &dead_id, "permanent", true).unwrap(),
+            MutationFailure::DeadLettered
+        );
+        // Malformed JSON payload (UID 13) -> treated as live by LIVE_MUTATION
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, payload_json)
+             VALUES ('malformed-13', 'acc1', 13, 'INBOX', 'star', '{not-valid-json')",
+            [],
+        )
+        .unwrap();
+        // NULL payload (UID 14) -> treated as live by LIVE_MUTATION
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, payload_json)
+             VALUES ('null-14', 'acc1', 14, 'INBOX', 'star', NULL)",
+            [],
+        )
+        .unwrap();
+        // Negative placeholder UID -> skipped cleanly
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, payload_json)
+             VALUES ('neg-1', 'acc1', -5, 'INBOX', 'move', '{\"uid_validity\":1}')",
+            [],
+        )
+        .unwrap();
+        // Different folder (UID 15) & calendar mutation (UID 16) -> excluded
+        queue_mutation(&conn, "acc1", 15, "Archive", "mark_read", None).unwrap();
+        conn.execute(
+            "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, calendar_event_id, payload_json)
+             VALUES ('cal-16', 'acc1', 16, 'INBOX', 'calendar_update', 'evt-1', '{}')",
+            [],
+        )
+        .unwrap();
+
+        let set = pending_mail_mutation_uids(&conn, "acc1", "INBOX").unwrap();
+        let expected: std::collections::HashSet<u32> = [10, 11, 13, 14].into_iter().collect();
+        assert_eq!(set, expected);
+
+        // Verify 1-to-1 parity with has_pending_mail_mutation for every tested UID.
+        for uid in 10..=16_u32 {
+            assert_eq!(
+                set.contains(&uid),
+                has_pending_mail_mutation(&conn, "acc1", "INBOX", uid).unwrap(),
+                "parity mismatch for uid={uid}"
+            );
+        }
     }
 }

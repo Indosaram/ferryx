@@ -11,7 +11,6 @@ import { deriveContinuitySelection } from "./lib/continuitySelection";
 import { BootSplash } from "./components/BootSplash";
 import { DemoModeBanner } from "./components/DemoModeBanner";
 import { createDemoWorkspaceFixture, isDemoModeSearch } from "./lib/demoMode";
-import { DesktopCommandPalette } from "./components/DesktopCommandPalette";
 import { ACTIVITY_BAR_MODES, DesktopActivityBar, MAC_TRAFFIC_LIGHT_OVERHANG } from "./components/activity/DesktopActivityBar";
 import { BrowserAgentApprovalCard } from "./components/BrowserAgentApprovalCard";
 import { VaultApprovalCard } from "./components/VaultApprovalCard";
@@ -24,13 +23,15 @@ import { Sidebar, type SidebarShortcutViewState } from "./components/Sidebar";
 import { SupervisorBotHost } from "./components/supervisorBots/SupervisorBotHost";
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
-import { LocalChatPane } from "./components/LocalChatPane";
+const LocalChatPane = lazy(() =>
+  import("./components/LocalChatPane").then((m) => ({ default: m.LocalChatPane })),
+);
 import { MailPane } from "./components/MailPane";
+import { DesktopCommandPalette } from "./components/DesktopCommandPalette";
 import { RemoteBrowserPickerDialog } from "./components/RemoteBrowserPickerDialog";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
-import { RemoteHostConnection } from "./remote/RemoteApp";
 import { RemoteBrowserSharingIndicator } from "./components/RemoteBrowserSharingIndicator";
 import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remoteHostStore";
 import { pairedHostInventory } from "./lib/pairedHostInventory";
@@ -41,8 +42,6 @@ import { effectiveCollapsedGroupIds, seedCollapsedProjects } from "./components/
 import { liveAccountCollapse, useAccountCollapse } from "./components/sidebar/useAccountCollapse";
 import { getAccountSidebarView } from "./lib/accountSidebarView";
 import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
-import { WorktreeDiskDialog } from "./components/WorktreeDiskDialog";
-import { AgentHistoryDialog } from "./components/AgentHistoryDialog";
 import { agentHistoryProviderLabel, type AgentHistoryEntry } from "./lib/agentHistory";
 import { ConfirmCloseTabDialog } from "./components/ConfirmCloseTabDialog";
 import { TerminalLinkActions } from "./components/TerminalLinkActions";
@@ -278,7 +277,7 @@ import {
 } from "./lib/tauri";
 import * as tauriApi from "./lib/tauri";
 import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLifecycle";
-import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
+import { extractIpcErrorMessage, getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { isUnadoptedPane, retryUnadoptedPane, settleExitedPairedPane, settleLostPairedPane } from "./lib/pairedPaneRebind";
@@ -426,6 +425,21 @@ const WelcomeWizard = lazy(() =>
 const WhatsNewDialog = lazy(() =>
   import("./components/onboarding/WhatsNewDialog").then((m) => ({
     default: m.WhatsNewDialog,
+  }))
+);
+const RemoteHostConnection = lazy(() =>
+  import("./remote/RemoteApp").then((m) => ({
+    default: m.RemoteHostConnection,
+  }))
+);
+const WorktreeDiskDialog = lazy(() =>
+  import("./components/WorktreeDiskDialog").then((m) => ({
+    default: m.WorktreeDiskDialog,
+  }))
+);
+const AgentHistoryDialog = lazy(() =>
+  import("./components/AgentHistoryDialog").then((m) => ({
+    default: m.AgentHistoryDialog,
   }))
 );
 let settingsDialogPreloaded = false;
@@ -601,7 +615,7 @@ function formatIpcErrorSummary(error: { code: string; message: string }): string
 // the failure is shown with its reason and a retry instead of only reaching the console.
 export function reportLocalRegistrationFailure(project: RegisteredProject, error: unknown): void {
   const name = project.repoRoot.split(/[\\/]/).filter(Boolean).pop() ?? project.workspaceId;
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = extractIpcErrorMessage(error, "UNKNOWN");
   toast.error(`Couldn't open project "${name}"`, {
     id: `local-registration:${project.workspaceId}`,
     description: `New terminals in this project will fail until it registers. ${reason}`,
@@ -1338,7 +1352,11 @@ export function deriveFocusedTerminal(
 
 /** No daemon judgment yet (or a store double without one): every pane uses groupOf's state mapping. */
 // Module-level so the split view's memoized panes see one identity across App renders.
-const renderLocalChatPane: RenderChatPane = (args) => <LocalChatPane {...args} />;
+const renderLocalChatPane: RenderChatPane = (args) => (
+  <Suspense fallback={null}>
+    <LocalChatPane {...args} />
+  </Suspense>
+);
 
 /*
  * WorkspaceApp subscribes to the workspace's structure only. Everything a title, activity or
@@ -2132,16 +2150,31 @@ function WorkspaceApp({
     const { code, message, details } = toIpcError(error);
     suppressedRegistrationRuntimeErrorRef.current = { workspaceId, code, message };
     failedListingRef.current = workspaceId;
-    // Opening a project lists it twice; only the listing of the open project counts.
+    const previous = registrationRetryStateRef.current;
+    const dismissed = previous?.workspaceId === workspaceId && previous.dismissed;
+    // Opening a project lists it twice for SSH; only the listing of the open project counts.
     if (sshContactKey && registeredProjectIdRef.current === workspaceId) {
-      const previous = registrationRetryStateRef.current;
       registrationRetryStateRef.current = {
         ...afterFailedAttempt(previous, workspaceId),
-        dismissed: previous?.workspaceId === workspaceId && previous.dismissed,
+        dismissed,
         successCount: machineSuccessCount(sshContactKey),
       };
+    } else if (activeProjectRef.current.target?.kind === "pairedDaemon") {
+      registrationRetryStateRef.current = {
+        ...afterFailedAttempt(previous, workspaceId),
+        dismissed,
+      };
     }
-    setRegistrationError({ workspaceId, code, message, details });
+    if (!dismissed) {
+      setRegistrationError((current) =>
+        current &&
+        current.workspaceId === workspaceId &&
+        current.code === code &&
+        current.message === message
+          ? current
+          : { workspaceId, code, message, details },
+      );
+    }
   };
   /** Whatever asked again, an answer ends the failure. */
   const endListingFailure = (workspaceId: string) => {
@@ -2166,6 +2199,19 @@ function WorkspaceApp({
       : null,
     // `retryRegistration` asks again after a failed listing, and pauses between failures.
     isFocusRefreshHeld: () => failedListingRef.current === activeProject.workspaceId,
+    onRefreshSuccess: activeProject.target?.kind === "pairedDaemon"
+      ? (workspaceId, { authoritative }) => {
+          if (activeProjectRef.current.workspaceId === workspaceId && authoritative) {
+            noteMachineAnswered(workspaceId);
+            endListingFailure(workspaceId);
+          }
+        }
+      : undefined,
+    onRefreshError: activeProject.target?.kind === "pairedDaemon"
+      ? (workspaceId, error) => {
+          keepListingFailure(workspaceId, error);
+        }
+      : undefined,
     services: activeProject.target?.kind === "pairedDaemon"
       ? {
           ensureTerminalEvents,
@@ -2173,16 +2219,7 @@ function WorkspaceApp({
             const listing = { workspaceId: activeProject.workspaceId };
             // The project can already be open with its saved tabs, so a long wait is explained here.
             const slow = setTimeout(() => setSlowPairedListings((current) => [...current, listing]), SLOW_CONNECT_NOTICE_MS);
-            return listPairedProjectWorktrees(activeProject).then((listed) => {
-              if (listed) {
-                noteMachineAnswered(activeProject.workspaceId);
-                endListingFailure(activeProject.workspaceId);
-              }
-              return listed;
-            }).catch((error: unknown) => {
-              keepListingFailure(activeProject.workspaceId, error);
-              throw error;
-            }).finally(() => {
+            return listPairedProjectWorktrees(activeProject).finally(() => {
               clearTimeout(slow);
               setSlowPairedListings((current) => current.includes(listing) ? current.filter((other) => other !== listing) : current);
             });
@@ -2355,7 +2392,6 @@ function WorkspaceApp({
     const suppressed = suppressedRegistrationRuntimeErrorRef.current;
     suppressedRegistrationRuntimeErrorRef.current = null;
     if (
-      !activeRemoteHostRef.current &&
       suppressed &&
       suppressed.workspaceId === activeProjectRef.current.workspaceId &&
       suppressed.code === runtimeError.code &&
@@ -2519,7 +2555,10 @@ function WorkspaceApp({
         switchDebug("project.register.refresh.start", {
           workspaceId: activeProject.workspaceId,
         });
-        await refreshWorktreesRef.current({ allowCreate: false });
+        await refreshWorktreesRef.current({
+          allowCreate: false,
+          registrationHandoff: activeProject.target?.kind === "pairedDaemon",
+        });
         if (cancelled) {
           switchDebug("project.register.refresh.ignored", {
             workspaceId: activeProject.workspaceId,
@@ -2530,7 +2569,9 @@ function WorkspaceApp({
           workspaceId: activeProject.workspaceId,
         });
         registrationInFlightRef.current = false;
-        registrationRetryStateRef.current = null;
+        if (activeProject.target?.kind !== "pairedDaemon") {
+          registrationRetryStateRef.current = null;
+        }
         setRegisteredProjectId(activeProject.workspaceId);
         // A retry got through.
         if (registrationAttempt > 0 && activeProject.target?.kind === "ssh") void askSshMachineAgain(activeProject.target.hostId);
@@ -2581,6 +2622,7 @@ function WorkspaceApp({
     if (registeredProjectIdRef.current !== null) {
       // The project is open and only its listing failed.
       if (failedListingRef.current !== workspaceId) return;
+      if (target?.kind === "pairedDaemon" && retryState?.dismissed && !isMachineBack) return;
       // A machine that has done something else since is worth asking at once.
       const hasSucceededSince = target?.kind === "ssh" &&
         machineSuccessCount(sshMachineKey(target.hostId)) !== retryState?.successCount;
@@ -2747,6 +2789,9 @@ function WorkspaceApp({
   const cachedLoadedSessionRef = useRef<PersistedWorkspaceSession | null>(null);
   // Fingerprint of the last document that reached disk; an identical save is skipped.
   const lastSavedSessionFingerprintRef = useRef<string | null>(null);
+  // Inactive workspaces already confirmed to hold a daemon layout at revision > 0.
+  const publishedLayoutWorkspaceIdsRef = useRef<Set<string>>(new Set());
+  const publishedLayoutDaemonEpochRef = useRef<string | null>(null);
   const persistSessionStrict = useCallback((workspaceId: string, repoRoot: string, currentState: WorkspaceState, current?: () => boolean) => {
     return enqueueStrictPersistence(saveChainRef, async () => {
         if (current && !current()) throw new Error("Recovery admission cancelled");
@@ -2774,10 +2819,22 @@ function WorkspaceApp({
         // Layout sync: workspaces this window is not showing still have to reach the daemon, or
         // a paired client could never sync them (it never publishes over revision 0).
         if (isNativeRuntime && isPrimary) {
+          // A new local daemon epoch means the daemon may have restarted with fresh revision-0
+          // layouts, so re-check inactive workspaces once for the new epoch.
+          const activeEpoch = Object.values(currentState.sessions).find(
+            (candidate) => candidate.daemonEpoch,
+          )?.daemonEpoch ?? null;
+          if (activeEpoch && activeEpoch !== publishedLayoutDaemonEpochRef.current) {
+            if (publishedLayoutDaemonEpochRef.current !== null) {
+              publishedLayoutWorkspaceIdsRef.current.clear();
+            }
+            publishedLayoutDaemonEpochRef.current = activeEpoch;
+          }
           void publishPersistedLayouts(
             Object.values(session.workspaces),
             layoutSyncHostTransport,
             activeProjectRef.current?.workspaceId ?? null,
+            { confirmedPublished: publishedLayoutWorkspaceIdsRef.current },
           ).catch((error) => console.error("Layout sync publish failed:", error));
         }
     });
@@ -8904,12 +8961,14 @@ function WorkspaceApp({
         {!activeRemoteHost ? <DesktopSupervisorSetupBanner projects={setupProjects} className="mx-3 mt-2" /> : null}
         {activeRemoteHost ? (
           <div className="flex-1 flex flex-col min-h-0 bg-background overflow-hidden">
-            <RemoteHostConnection
-              key={activeRemoteHost.hostId}
-              hostId={activeRemoteHost.hostId}
-              relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
-              readUrlHints={false}
-            />
+            <Suspense fallback={null}>
+              <RemoteHostConnection
+                key={activeRemoteHost.hostId}
+                hostId={activeRemoteHost.hostId}
+                relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
+                readUrlHints={false}
+              />
+            </Suspense>
           </div>
         ) : projects.length === 0 ? (
           <GettingStartedChecklist
@@ -9406,16 +9465,19 @@ function WorkspaceApp({
         />
       ) : null}
       {diskManageProject ? (
-        <WorktreeDiskDialog
-          workspaceId={diskManageProject.workspaceId}
-          projectName={diskManageProject.workspaceId}
-          repoRoot={diskManageProject.repoRoot}
-          onClose={() => setDiskManageProject(null)}
-          onWorktreeDeleted={(path) => markWorktreeDeleted(path, diskManageProject.workspaceId)}
-        />
+        <Suspense fallback={null}>
+          <WorktreeDiskDialog
+            workspaceId={diskManageProject.workspaceId}
+            projectName={diskManageProject.workspaceId}
+            repoRoot={diskManageProject.repoRoot}
+            onClose={() => setDiskManageProject(null)}
+            onWorktreeDeleted={(path) => markWorktreeDeleted(path, diskManageProject.workspaceId)}
+          />
+        </Suspense>
       ) : null}
       {historyProject ? (
-        <AgentHistoryDialog
+        <Suspense fallback={null}>
+          <AgentHistoryDialog
           workspaceId={historyProject.workspaceId}
           projectName={historyProject.workspaceId}
           cwd={historyProject.repoRoot || null}
@@ -9497,7 +9559,8 @@ function WorkspaceApp({
               void attempt?.finish();
             }
           }}
-        />
+          />
+        </Suspense>
       ) : null}
       {/* Browser mode's overlay surfaces (Command Bar, Ctrl+Tab switcher). They render nothing
           while closed, and their `role="dialog"` is what occludes the native page underneath. */}

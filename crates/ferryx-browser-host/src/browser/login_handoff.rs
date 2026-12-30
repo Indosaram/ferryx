@@ -1735,13 +1735,11 @@ impl DaemonLoginHandoffBrowserAdapter {
             .map_err(|e| LoginHandoffError::BrowserUnavailable(e.to_string()))?;
         let tab = state.webview_label.clone();
 
-        // Inject cookies directly in memory through CDP Network.setCookie.
+        // Inject cookies directly in memory through batched CDP Network.setCookies.
         if cef_engine::is_cef_tab(&tab) {
-            for cookie in &payload.cookies {
-                cef_backend::set_cookie(&tab, cookie, &payload.tab_url)
-                    .await
-                    .map_err(|e| LoginHandoffError::BrowserUnavailable(e.to_string()))?;
-            }
+            cef_backend::set_cookies(&tab, &payload.cookies, &payload.tab_url)
+                .await
+                .map_err(|e| LoginHandoffError::BrowserUnavailable(e.to_string()))?;
         }
 
         // Ensure the tab is on the target origin before writing localStorage in memory.
@@ -1822,19 +1820,24 @@ impl DaemonLoginHandoffBrowserAdapter {
         // local or remote pages are not prematurely classified as `Unknown`.
         let reload_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let mut status_code: Option<u16> = None;
+        let mut last_network_gen: Option<u64> = None;
         let is_cef = cef_engine::is_cef_tab(&tab);
         loop {
             if is_cef {
-                if let Ok(listing) = cdp_automation::network_list(&tab, Some(32), false).await {
-                    status_code = listing
-                        .entries
-                        .into_iter()
-                        .rev()
-                        .find(|entry| {
-                            entry.resource_type.as_deref() == Some("Document")
-                                && entry.status.is_some()
-                        })
-                        .and_then(|entry| entry.status);
+                let network_gen = cdp_automation::network_generation(&tab);
+                if last_network_gen != Some(network_gen) {
+                    if let Ok(listing) = cdp_automation::network_list(&tab, Some(32), false).await {
+                        last_network_gen = Some(cdp_automation::network_generation(&tab));
+                        status_code = listing
+                            .entries
+                            .into_iter()
+                            .rev()
+                            .find(|entry| {
+                                entry.resource_type.as_deref() == Some("Document")
+                                    && entry.status.is_some()
+                            })
+                            .and_then(|entry| entry.status);
+                    }
                 }
             }
             let still_loading = headless

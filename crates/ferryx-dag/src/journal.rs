@@ -3,8 +3,10 @@ pub use ferryx_daemon_client::dag::journal::{
     DagNodeState, DagResultArtifact, DagRoute, DagRunCounts, DagRunSnapshot, DagRunStatus, DagWave,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DagJournalError {
@@ -110,13 +112,39 @@ struct RawCheckpoint {
     bottlenecks: Vec<DagBottleneck>,
 }
 
-pub fn derive_counts(nodes: &[DagNodeSnapshot]) -> Counts {
+#[derive(Deserialize)]
+struct NodeStateOnly {
+    state: DagNodeState,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSummaryCheckpoint {
+    run_id: String,
+    run_key: String,
+    name: String,
+    status: DagRunStatus,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    amend_count: Option<usize>,
+    #[serde(default)]
+    amend_history: Option<Vec<serde::de::IgnoredAny>>,
+    #[serde(default)]
+    nodes: Vec<NodeStateOnly>,
+}
+
+fn derive_counts_from_states(states: impl ExactSizeIterator<Item = DagNodeState>) -> Counts {
     let mut counts = DagRunCounts {
-        total: nodes.len(),
+        total: states.len(),
         ..Default::default()
     };
-    for node in nodes {
-        match node.state {
+    for state in states {
+        match state {
             DagNodeState::Completed => counts.completed += 1,
             DagNodeState::Failed => counts.failed += 1,
             DagNodeState::Cancelled => counts.cancelled += 1,
@@ -130,6 +158,46 @@ pub fn derive_counts(nodes: &[DagNodeSnapshot]) -> Counts {
         }
     }
     counts
+}
+
+pub fn derive_counts(nodes: &[DagNodeSnapshot]) -> Counts {
+    derive_counts_from_states(nodes.iter().map(|n| n.state))
+}
+
+/// Parses only the summary metadata and node state counts from a checkpoint JSON string,
+/// skipping `edges`, `waves`, `diagnostics`, `criticalPath`, `bottlenecks`, and per-node
+/// payloads (`prompt`, `runStats`, `resultArtifact`, etc.).
+pub fn parse_run_summary(json: &str) -> Result<DagRunSummary, DagJournalError> {
+    let raw: RawSummaryCheckpoint = serde_json::from_str(json)?;
+    let counts = derive_counts_from_states(raw.nodes.into_iter().map(|n| n.state));
+    let amend_count = raw
+        .amend_count
+        .unwrap_or_else(|| raw.amend_history.as_ref().map_or(0, Vec::len));
+    Ok(DagRunSummary {
+        run_id: raw.run_id,
+        run_key: raw.run_key,
+        name: raw.name,
+        status: raw.status,
+        started_at: raw.started_at,
+        completed_at: raw.completed_at,
+        updated_at: raw.updated_at,
+        amend_count,
+        counts,
+    })
+}
+
+type FileStamp = (u64, Option<SystemTime>);
+
+const MAX_SUMMARY_CACHE_ENTRIES: usize = 2048;
+
+fn summary_cache() -> &'static Mutex<HashMap<PathBuf, (FileStamp, DagRunSummary)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, DagRunSummary)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(path: &Path) -> std::io::Result<FileStamp> {
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.len(), meta.modified().ok()))
 }
 
 pub fn parse_run_checkpoint(json: &str) -> Result<DagRunSnapshot, DagJournalError> {
@@ -175,12 +243,37 @@ pub fn list_run_summaries(dir: &Path) -> Result<Vec<DagRunSummary>, DagJournalEr
     let runs_dir = dir.join("runs");
     let target_dir = if runs_dir.is_dir() { &runs_dir } else { dir };
     let mut summaries = Vec::new();
+    let cache = summary_cache();
 
     for entry in std::fs::read_dir(target_dir)? {
         let path = entry?.path();
         if path.is_file() && path.extension().is_some_and(|ext| ext == "json") {
-            let content = std::fs::read_to_string(&path)?;
-            summaries.push(DagRunSummary::from(parse_run_checkpoint(&content)?));
+            let stamp = file_stamp(&path)?;
+            let cached = {
+                let guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .get(&path)
+                    .filter(|(cached_stamp, _)| *cached_stamp == stamp)
+                    .map(|(_, summary)| summary.clone())
+            };
+            let summary = match cached {
+                Some(summary) => summary,
+                None => {
+                    let content = std::fs::read_to_string(&path)?;
+                    let parsed = parse_run_summary(&content)?;
+                    let mut guard = cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.len() >= MAX_SUMMARY_CACHE_ENTRIES && !guard.contains_key(&path) {
+                        guard.clear();
+                    }
+                    guard.insert(path, (stamp, parsed.clone()));
+                    parsed
+                }
+            };
+            summaries.push(summary);
         }
     }
 

@@ -5,8 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { copyTextToClipboard } from "../lib/clipboard";
-import type { LaneLifecycleState, LaneLifecycleView } from "../lib/sidebarPersistence";
-import { LANE_LIFECYCLE_UNDO_MS, type LaneLifecycleAction } from "../state/workspaceStore";
+import { LANE_LIFECYCLE_UNDO_MS, type LaneLifecycleAction, type LaneLifecycleState, type LaneLifecycleView } from "../lib/sidebarPersistence";
 import { MobileSheet } from "./chat/MobileSheet";
 import type { RemoteSidebarTarget } from "./RemoteSidebar";
 import { WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeRetirementReceipt, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";

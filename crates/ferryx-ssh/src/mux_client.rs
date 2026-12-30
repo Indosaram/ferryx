@@ -99,9 +99,6 @@ impl MuxKind {
     }
 }
 
-/// Flush batching ceiling for [`write_task`] (64 KiB, matching the transport `BufWriter`).
-const MUX_WRITE_FLUSH_BATCH_BYTES: usize = 64 * 1024;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MuxFrame {
     channel: u32,
@@ -109,19 +106,24 @@ struct MuxFrame {
     payload: Vec<u8>,
 }
 
-fn encode_mux_frame_into(buf: &mut Vec<u8>, frame: &MuxFrame) {
-    buf.clear();
-    buf.reserve(9 + frame.payload.len());
-    buf.extend_from_slice(&((5 + frame.payload.len()) as u32).to_be_bytes());
-    buf.extend_from_slice(&frame.channel.to_be_bytes());
-    buf.push(frame.kind as u8);
-    buf.extend_from_slice(&frame.payload);
+/// Coalescing caps for `write_task`: collapses already-queued burst frames into a single
+/// `write_all` + `flush` while keeping single-frame interactive keystrokes immediate.
+const WRITE_BATCH_MAX_BYTES: usize = 16 * 1024;
+const WRITE_BATCH_MAX_FRAMES: usize = 32;
+const WRITE_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+
+fn encode_mux_frame_into(frame: &MuxFrame, out: &mut Vec<u8>) {
+    out.reserve(9 + frame.payload.len());
+    out.extend_from_slice(&((5 + frame.payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(&frame.channel.to_be_bytes());
+    out.push(frame.kind as u8);
+    out.extend_from_slice(&frame.payload);
 }
 
 #[cfg(test)]
 fn encode_mux_frame(frame: &MuxFrame) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(9 + frame.payload.len());
-    encode_mux_frame_into(&mut bytes, frame);
+    encode_mux_frame_into(frame, &mut bytes);
     bytes
 }
 
@@ -628,11 +630,11 @@ async fn write_task<W: AsyncWrite + Unpin>(
     mux: Weak<HostMux>,
 ) {
     use tokio::io::AsyncWriteExt;
+    let mut out = Vec::with_capacity(WRITE_BATCH_MAX_BYTES);
     let mut high_open = true;
     let mut background_open = true;
-    let mut encode_buf: Vec<u8> = Vec::with_capacity(MUX_WRITE_FLUSH_BATCH_BYTES);
 
-    'outer: while high_open || background_open {
+    while high_open || background_open {
         let first = match high.try_recv() {
             Ok(frame) => Some(frame),
             Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -640,10 +642,7 @@ async fn write_task<W: AsyncWrite + Unpin>(
                 if !background_open {
                     break;
                 }
-                match background.recv().await {
-                    Some(frame) => Some(frame),
-                    None => break,
-                }
+                background.recv().await
             }
             Err(mpsc::error::TryRecvError::Empty) => {
                 tokio::select! {
@@ -665,57 +664,48 @@ async fn write_task<W: AsyncWrite + Unpin>(
                 }
             }
         };
-        let Some(mut frame) = first else {
+        let Some(frame) = first else {
             break;
         };
-
-        // Drain already-queued frames (always preferring `high` over `background`) into the
-        // buffered writer up to `MUX_WRITE_FLUSH_BATCH_BYTES` before issuing a single flush.
-        let mut bytes_since_flush = 0usize;
-        loop {
-            encode_mux_frame_into(&mut encode_buf, &frame);
-            if writer.write_all(&encode_buf).await.is_err() {
-                break 'outer;
-            }
-            bytes_since_flush += encode_buf.len();
-            if bytes_since_flush >= MUX_WRITE_FLUSH_BATCH_BYTES {
-                break;
-            }
-
-            let next = if high_open {
+        out.clear();
+        encode_mux_frame_into(&frame, &mut out);
+        let mut frames = 1usize;
+        // Drain already-queued frames without blocking so interactive single-frame keystrokes
+        // flush immediately while bursts collapse into one write_all + flush.
+        while frames < WRITE_BATCH_MAX_FRAMES && out.len() < WRITE_BATCH_MAX_BYTES {
+            if high_open {
                 match high.try_recv() {
-                    Ok(f) => Some(f),
+                    Ok(extra) => {
+                        encode_mux_frame_into(&extra, &mut out);
+                        frames += 1;
+                        continue;
+                    }
                     Err(mpsc::error::TryRecvError::Disconnected) => {
                         high_open = false;
-                        None
                     }
-                    Err(mpsc::error::TryRecvError::Empty) => None,
+                    Err(mpsc::error::TryRecvError::Empty) => {}
                 }
-            } else {
-                None
-            };
-
-            let next = match next {
-                Some(f) => Some(f),
-                None if background_open => match background.try_recv() {
-                    Ok(f) => Some(f),
+            }
+            if background_open {
+                match background.try_recv() {
+                    Ok(extra) => {
+                        encode_mux_frame_into(&extra, &mut out);
+                        frames += 1;
+                        continue;
+                    }
                     Err(mpsc::error::TryRecvError::Disconnected) => {
                         background_open = false;
-                        None
                     }
-                    Err(mpsc::error::TryRecvError::Empty) => None,
-                },
-                None => None,
-            };
-
-            match next {
-                Some(f) => frame = f,
-                None => break,
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
             }
-        }
-
-        if writer.flush().await.is_err() {
             break;
+        }
+        if writer.write_all(&out).await.is_err() || writer.flush().await.is_err() {
+            break;
+        }
+        if out.capacity() > WRITE_BUF_SHRINK_THRESHOLD {
+            out = Vec::with_capacity(WRITE_BATCH_MAX_BYTES);
         }
     }
     if let Some(mux) = mux.upgrade() {

@@ -3181,3 +3181,101 @@ async fn debug_clock_advance_still_valid_real_ts_returns_payment_required_stoppe
     assert_eq!(stale_err.status, axum::http::StatusCode::FORBIDDEN);
     assert_eq!(stale_err.code, "MACHINE_SIGNATURE_STALE");
 }
+
+#[tokio::test]
+async fn billing_index_matches_unindexed_and_skips_write_when_clean() {
+    let server = start_commercial_server().await;
+    let fixture = seed_org_fixture(&server);
+    let now = billing_now();
+
+    seed_store(&server.data_dir, |store| {
+        store.subscriptions.insert(
+            "sub-idx-base".to_string(),
+            SubscriptionRecord {
+                subscription_id: "sub-idx-base".to_string(),
+                owner_user_id: "u1".to_string(),
+                org_id: Some(fixture.org_id.clone()),
+                plan_key: "team_annual".to_string(),
+                seats: 2,
+                host_packs: 0,
+                kind: KIND_BASE.to_string(),
+                status: "active".to_string(),
+                ends_at: Some(now + 86400 * 30),
+                ls_customer_id: Some("cust-idx".to_string()),
+                ls_updated_at: 10,
+                manage_url: None,
+            },
+        );
+    });
+
+    // Indexed evaluation matches unindexed entitlement_for_user_in_store.
+    let mut store = crate::store::AccountStore::load(&server.data_dir).unwrap();
+    let owner_id = store
+        .org_members
+        .values()
+        .find(|m| m.org_id == fixture.org_id)
+        .map(|m| m.user_id.clone())
+        .unwrap();
+    let index = BillingIndex::build(&store);
+    let (indexed_ent, dirty) = index.evaluate_user_transition(&store, &owner_id, now);
+    let unindexed_ent = entitlement_for_user_in_store(&mut store, &owner_id, now);
+    assert_eq!(indexed_ent, unindexed_ent);
+    assert!(dirty.is_none(), "healthy account must produce 0 dirty rows");
+
+    // 0-dirty evaluate_in_store_if_dirty skips SQLite write-lock rewrite.
+    let db_path = server
+        .data_dir
+        .join(crate::store::store_sqlite::STORE_SQLITE_FILENAME);
+    let before = std::fs::metadata(&db_path).and_then(|m| m.modified()).ok();
+    let result = evaluate_in_store_if_dirty(&server.state, |s| {
+        let idx = BillingIndex::build(s);
+        let (ent, tr) = idx.evaluate_user_transition(s, &owner_id, now);
+        (ent, tr.into_iter().collect())
+    })
+    .unwrap();
+    let after = std::fs::metadata(&db_path).and_then(|m| m.modified()).ok();
+    assert_eq!(result, indexed_ent);
+    assert_eq!(before, after, "0-dirty tick must not rewrite SQLite db");
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_billing_index_sweep() {
+    let mut store = crate::store::AccountStore::default();
+    let now = billing_now();
+    for i in 0..10_000usize {
+        let owner = format!("u-{}", i % 4000);
+        let mid = format!("m-{i}");
+        store.machines.insert(
+            mid.clone(),
+            MachineRecord {
+                machine_record_id: format!("mr-{i}"),
+                owner_user_id: owner,
+                machine_id: mid,
+                display_name: format!("host-{i}"),
+                public_key: String::new(),
+                attach_public_key: String::new(),
+                relay_origin: String::new(),
+                platform: "linux".into(),
+                enrollment_epoch: 1,
+                enrolled_at: now,
+                last_seen_at: now,
+                device_key: None,
+            },
+        );
+    }
+    let start = std::time::Instant::now();
+    let index = BillingIndex::build(&store);
+    let mut ok_count = 0usize;
+    for i in 0..2000 {
+        let mid = format!("m-{i}");
+        if let Some((_, owner)) = index.machine_owner(&mid) {
+            let (ent, _) = index.evaluate_user_transition(&store, owner, now);
+            if ent.status == EntitlementStatus::Ok {
+                ok_count += 1;
+            }
+        }
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    println!("10WH_BENCH billing_index_sweep_10k_machines ms={elapsed_ms:.3} ok={ok_count}");
+}

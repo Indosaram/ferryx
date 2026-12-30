@@ -733,3 +733,187 @@ fn only_a_busy_server_counts_as_unreachable() {
         assert!(matches!(error(status), AppError::Server(_)), "{status}");
     }
 }
+
+#[test]
+fn fetch_body_uses_fast_body_fields_without_mime_content_and_preserves_mdn() {
+    let fake = server(
+        "Basic",
+        vec![results(&success(
+            "<m:Items><t:Message>\
+                <t:ItemClass>IPM.Note</t:ItemClass>\
+                <t:Body BodyType=\"HTML\">&lt;p&gt;Quarterly update&lt;/p&gt;</t:Body>\
+                <t:TextBody>Quarterly update</t:TextBody>\
+                <t:InternetMessageHeaders>\
+                    <t:InternetMessageHeader HeaderName=\"Disposition-Notification-To\">boss@corp.example</t:InternetMessageHeader>\
+                </t:InternetMessageHeaders>\
+                <t:Attachments>\
+                    <t:FileAttachment><t:AttachmentId Id=\"att-1\"/><t:Name>deck.pdf</t:Name><t:Size>26214400</t:Size></t:FileAttachment>\
+                </t:Attachments>\
+            </t:Message></m:Items>",
+        ))],
+    );
+    let mut backend = fake.backend(PASSWORD);
+    let msg = MessageRef {
+        uid: 42,
+        remote_id: Some("item-25mb".into()),
+    };
+
+    let fetched = backend.fetch_body("INBOX", &msg).unwrap().unwrap();
+    assert_eq!(
+        fetched.body_html.as_deref(),
+        Some("<p>Quarterly update</p>")
+    );
+    assert_eq!(fetched.body_text.as_deref(), Some("Quarterly update"));
+    assert_eq!(fetched.mdn_requested.as_deref(), Some("boss@corp.example"));
+
+    let get_items = fake.bodies_with("<m:GetItem>");
+    assert_eq!(get_items.len(), 1, "fast path must complete in 1 GetItem");
+    assert!(
+        !get_items[0].contains("<t:IncludeMimeContent>true</t:IncludeMimeContent>"),
+        "fast path must not request IncludeMimeContent"
+    );
+    assert!(get_items[0].contains("<t:BodyType>Best</t:BodyType>"));
+    assert!(get_items[0].contains("FieldURI=\"item:Body\""));
+}
+
+#[test]
+fn fetch_body_falls_back_to_mime_for_smime_empty_body_and_invalid_property() {
+    let raw_mime = b"From: a@corp.example\r\nSubject: Fallback\r\nDisposition-Notification-To: mdn@corp.example\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nRecovered via MIME\r\n";
+    let mime_b64 = BASE64_STANDARD.encode(raw_mime);
+    let mime_reply = || {
+        results(&success(&format!(
+            "<m:Items><t:Message><t:MimeContent CharacterSet=\"UTF-8\">{mime_b64}</t:MimeContent></t:Message></m:Items>"
+        )))
+    };
+
+    // 1. S/MIME item triggers fallback.
+    let smime_fake = server(
+        "Basic",
+        vec![
+            results(&success(
+                "<m:Items><t:Message><t:ItemClass>IPM.Note.SMIME.MultipartSigned</t:ItemClass><t:Body BodyType=\"Text\">partial</t:Body></t:Message></m:Items>",
+            )),
+            mime_reply(),
+        ],
+    );
+    let msg = MessageRef {
+        uid: 1,
+        remote_id: Some("smime-1".into()),
+    };
+    let fetched = smime_fake
+        .backend(PASSWORD)
+        .fetch_body("INBOX", &msg)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fetched.body_text.as_deref().map(str::trim),
+        Some("Recovered via MIME")
+    );
+    assert_eq!(fetched.mdn_requested.as_deref(), Some("mdn@corp.example"));
+    let reqs = smime_fake.bodies_with("<m:GetItem>");
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1].contains("<t:IncludeMimeContent>true</t:IncludeMimeContent>"));
+
+    // 2. Empty Body/UniqueBody triggers fallback.
+    let empty_fake = server(
+        "Basic",
+        vec![
+            results(&success(
+                "<m:Items><t:Message><t:ItemClass>IPM.Note</t:ItemClass><t:Body BodyType=\"HTML\"></t:Body></t:Message></m:Items>",
+            )),
+            mime_reply(),
+        ],
+    );
+    let fetched = empty_fake
+        .backend(PASSWORD)
+        .fetch_body("INBOX", &msg)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fetched.body_text.as_deref().map(str::trim),
+        Some("Recovered via MIME")
+    );
+    assert_eq!(empty_fake.bodies_with("<m:GetItem>").len(), 2);
+
+    // 3. ErrorInvalidPropertyRequest (older Exchange schema) triggers fallback.
+    let legacy_fake = server(
+        "Basic",
+        vec![
+            results(
+                "<m:M ResponseClass=\"Error\"><m:ResponseCode>ErrorInvalidPropertyRequest</m:ResponseCode></m:M>",
+            ),
+            mime_reply(),
+        ],
+    );
+    let fetched = legacy_fake
+        .backend(PASSWORD)
+        .fetch_body("INBOX", &msg)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fetched.body_text.as_deref().map(str::trim),
+        Some("Recovered via MIME")
+    );
+    assert_eq!(legacy_fake.bodies_with("<m:GetItem>").len(), 2);
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_ews_fetch_body_fast_vs_mime() {
+    use std::time::Instant;
+
+    let html = format!("<p>{}</p>", "Hello world ".repeat(400));
+    let fast_xml = format!(
+        "<m:Items><t:Message><t:ItemClass>IPM.Note</t:ItemClass><t:Body BodyType=\"HTML\">{}</t:Body><t:TextBody>Hello world</t:TextBody></t:Message></m:Items>",
+        soap::escape(&html)
+    );
+    let fast_reply = results(&success(&fast_xml));
+
+    // Build a realistic 5 MiB attachment inside MIME (double-base64 in MimeContent).
+    let attachment = vec![0x5Au8; 5 * 1024 * 1024];
+    let att_b64 = BASE64_STANDARD.encode(&attachment);
+    let raw_mime = format!(
+        "From: a@corp.example\r\nSubject: Big\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n--b\r\nContent-Type: application/pdf; name=big.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n{att_b64}\r\n--b--\r\n"
+    );
+    let mime_b64 = BASE64_STANDARD.encode(raw_mime.as_bytes());
+    let mime_bytes = mime_b64.len();
+    let fast_bytes = fast_xml.len();
+    let mime_reply = results(&success(&format!(
+        "<m:Items><t:Message><t:MimeContent CharacterSet=\"UTF-8\">{mime_b64}</t:MimeContent></t:Message></m:Items>"
+    )));
+
+    let msg = MessageRef {
+        uid: 1,
+        remote_id: Some("bench-1".into()),
+    };
+
+    let fast_fake = server("Basic", vec![fast_reply]);
+    let t_fast = Instant::now();
+    let _ = fast_fake
+        .backend(PASSWORD)
+        .fetch_body("INBOX", &msg)
+        .unwrap()
+        .unwrap();
+    let fast_ms = t_fast.elapsed().as_secs_f64() * 1_000.0;
+
+    let mime_fake = server(
+        "Basic",
+        vec![
+            results(&success(
+                "<m:Items><t:Message><t:ItemClass>IPM.Note.SMIME</t:ItemClass></t:Message></m:Items>",
+            )),
+            mime_reply,
+        ],
+    );
+    let t_mime = Instant::now();
+    let _ = mime_fake
+        .backend(PASSWORD)
+        .fetch_body("INBOX", &msg)
+        .unwrap()
+        .unwrap();
+    let mime_ms = t_mime.elapsed().as_secs_f64() * 1_000.0;
+
+    println!(
+        "10WH_BENCH ews_fetch_body fast_ms={fast_ms:.3} mime_ms={mime_ms:.3} fast_bytes={fast_bytes} mime_bytes={mime_bytes}"
+    );
+}

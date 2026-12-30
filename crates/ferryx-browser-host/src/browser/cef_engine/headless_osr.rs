@@ -17,7 +17,7 @@ use ferryx_browser_engine_protocol::Rect;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs::File;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// The latest page of a headless tab: 32-bit BGRA, `width * 4` bytes per row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub struct Frame {
     pub height: u32,
     /// Counts the frames read into this copy, from 1; a new buffer (resize) does not reset it.
     pub sequence: u64,
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<Vec<u8>>,
 }
 
 struct Surface {
@@ -101,7 +101,7 @@ pub fn set_buffer(
         width: layout.width,
         height: layout.height,
         sequence,
-        bgra: vec![0; layout.width as usize * layout.height as usize * 4],
+        bgra: Arc::new(vec![0; layout.width as usize * layout.height as usize * 4]),
     };
     surfaces.insert(
         tab.to_string(),
@@ -152,7 +152,7 @@ impl Surface {
                 (slot_offset + band.y as usize * stride) as u64,
             )?;
             copy_rects(
-                &mut self.frame.bgra,
+                Arc::make_mut(&mut self.frame.bgra).as_mut_slice(),
                 layout.width as usize * 4,
                 &rows,
                 stride,
@@ -208,13 +208,23 @@ fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<
     Ok(())
 }
 
-/// The latest page of `tab`, once a frame was read.
+/// The latest page of `tab`, once a frame was read. Clones only the `Arc` pointer under
+/// `SURFACES.lock()` rather than copying megabytes of pixel data.
 pub fn frame(tab: &str) -> Option<Frame> {
     SURFACES
         .lock()
         .get(tab)
         .filter(|surface| surface.frame.sequence > 0)
         .map(|surface| surface.frame.clone())
+}
+
+/// The sequence number of `tab`'s latest painted frame, without cloning or touching pixel data.
+pub fn frame_sequence(tab: &str) -> Option<u64> {
+    SURFACES
+        .lock()
+        .get(tab)
+        .filter(|surface| surface.frame.sequence > 0)
+        .map(|surface| surface.frame.sequence)
 }
 
 /// The tab closed: its buffer goes.
@@ -362,5 +372,64 @@ mod tests {
         assert_eq!(&target[0..8], &[0; 8]);
         assert_eq!(&target[8..16], &rows[0..8]);
         assert_eq!(&target[16..24], &rows[12..20]);
+    }
+
+    #[test]
+    fn frame_shares_arc_zero_copy_and_sequence_increments_monotonically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = BufferLayout::new(4, 3, 2).expect("layout");
+        let path = buffer_file(dir.path(), layout);
+        let tab = "headless-osr-arc-cow";
+        set_buffer(
+            tab,
+            1,
+            layout.width,
+            layout.height,
+            layout.stride,
+            layout.slots,
+            path.to_str().expect("utf-8"),
+        )
+        .expect("set_buffer");
+
+        assert_eq!(frame_sequence(tab), None, "no frame painted yet");
+
+        // First paint: sequence becomes 1 and repeated frame() calls share the exact Arc allocation.
+        assert!(present(tab, 1, 0, &[layout.full_rect()]));
+        assert_eq!(frame_sequence(tab), Some(1));
+        let f1a = frame(tab).expect("frame 1a");
+        let f1b = frame(tab).expect("frame 1b");
+        assert!(
+            Arc::ptr_eq(&f1a.bgra, &f1b.bgra),
+            "frame() must share Arc<Vec<u8>> without cloning pixel data"
+        );
+        assert!(f1a.bgra.iter().all(|byte| *byte == 1));
+
+        // Second paint while f1a/f1b are still held: copy-on-write isolates the in-flight snapshot.
+        assert!(present(tab, 1, 1, &[layout.full_rect()]));
+        assert_eq!(frame_sequence(tab), Some(2));
+        let f2 = frame(tab).expect("frame 2");
+        assert_eq!(f2.sequence, 2);
+        assert!(
+            !Arc::ptr_eq(&f1a.bgra, &f2.bgra),
+            "present() must copy-on-write when readers still hold the prior Arc"
+        );
+        assert!(
+            f1a.bgra.iter().all(|byte| *byte == 1),
+            "prior snapshot remains untouched"
+        );
+        assert!(f2.bgra.iter().all(|byte| *byte == 2));
+
+        // Dropping all external handles allows in-place mutation on the next present.
+        drop(f1a);
+        drop(f1b);
+        drop(f2);
+        assert!(present(tab, 1, 0, &[layout.full_rect()]));
+        assert_eq!(frame_sequence(tab), Some(3));
+        let f3 = frame(tab).expect("frame 3");
+        assert_eq!(f3.sequence, 3);
+        assert!(f3.bgra.iter().all(|byte| *byte == 1));
+
+        forget(tab);
+        assert_eq!(frame_sequence(tab), None);
     }
 }

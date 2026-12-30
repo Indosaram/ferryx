@@ -1146,6 +1146,62 @@ export function RemoteTerminal({
   const searchJumpedRef = useRef(false);
   const [terminalOutcome, setTerminalOutcome] = useState<TerminalOutcomeFrame | null>(null);
   const [grid, setGrid] = useState<TerminalGridState | null>(null);
+  // Coalesce high-frequency WS gridDiff bursts to display cadence (<= 1 React commit per rAF)
+  // while flushing the leading frame immediately when idle so first-paint and single-frame latency stay 0ms.
+  const pendingGridRef = useRef<TerminalGridState | null>(null);
+  const gridFlushRafRef = useRef<number | null>(null);
+  const gridDirtyRef = useRef(false);
+  const cancelPendingGridFlush = useCallback(() => {
+    if (gridFlushRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(gridFlushRafRef.current);
+    }
+    gridFlushRafRef.current = null;
+    gridDirtyRef.current = false;
+  }, []);
+  const resetGridState = useCallback(() => {
+    cancelPendingGridFlush();
+    pendingGridRef.current = null;
+    setGrid(null);
+  }, [cancelPendingGridFlush]);
+  const enqueueGridUpdate = useCallback(
+    (
+      updater: (current: TerminalGridState | null) => TerminalGridState | null,
+      coalesce = false,
+    ) => {
+      const prev = pendingGridRef.current;
+      const next = updater(prev);
+      pendingGridRef.current = next;
+      const canCoalesce =
+        coalesce &&
+        typeof requestAnimationFrame === "function" &&
+        prev !== null &&
+        next !== null &&
+        prev.cols === next.cols &&
+        prev.rows === next.rows &&
+        prev.bracketedPaste === next.bracketedPaste &&
+        prev.search === next.search;
+      if (!canCoalesce) {
+        cancelPendingGridFlush();
+        setGrid(next);
+        return;
+      }
+      if (gridFlushRafRef.current === null) {
+        gridDirtyRef.current = false;
+        setGrid(next);
+        gridFlushRafRef.current = requestAnimationFrame(() => {
+          gridFlushRafRef.current = null;
+          if (gridDirtyRef.current) {
+            gridDirtyRef.current = false;
+            setGrid(pendingGridRef.current);
+          }
+        });
+      } else {
+        gridDirtyRef.current = true;
+      }
+    },
+    [cancelPendingGridFlush],
+  );
+  useEffect(() => cancelPendingGridFlush, [cancelPendingGridFlush]);
   const [viewportWidth, setViewportWidth] = useState(0);
   const [cellMetrics, setCellMetrics] = useState<CellMetrics>({ width: 0, height: 0 });
   const [preedit, setPreedit] = useState<string | null>(null);
@@ -1608,7 +1664,7 @@ export function RemoteTerminal({
       if (!socketRequestMatches(scheduledSocketRequestRef.current, sessionId, token)) {
         const nextRequest = { sessionId, token, geometry };
         scheduledSocketRequestRef.current = nextRequest;
-        setGrid(null);
+        resetGridState();
         setConnected(false);
         setReplayGap(false);
         isTerminalReadyRef.current = false;
@@ -1749,7 +1805,7 @@ export function RemoteTerminal({
 
   useEffect(() => {
     if (!socketRequest) return;
-    setGrid(null);
+    resetGridState();
     setConnected(false);
     setTerminalOutcome(null);
     isTerminalReadyRef.current = false;
@@ -2247,12 +2303,12 @@ export function RemoteTerminal({
                       setConnected(true);
                       flushOutboundBuffer();
                     }
-                    setGrid((current) => applyGridFrame(current, gridFrame));
+                    enqueueGridUpdate((current) => applyGridFrame(current, gridFrame), gridFrame.type === "gridDiff");
                   } else {
                     const tail = stripTerminalControlSequences(wireFrame.payload);
                     if (tail) {
                       presentationSequence += 1;
-                      setGrid((current) => {
+                      enqueueGridUpdate((current) => {
                         if (!current) {
                           return {
                             cols: Math.max(80, tail.length),
@@ -2283,7 +2339,7 @@ export function RemoteTerminal({
                     setConnected(true);
                     flushOutboundBuffer();
                   }
-                  setGrid((current) => applyGridFrame(current, gridFrame));
+                  enqueueGridUpdate((current) => applyGridFrame(current, gridFrame), gridFrame.type === "gridDiff");
                   return;
                 }
               }
@@ -2422,7 +2478,7 @@ export function RemoteTerminal({
                 const tail = typeof parsed?.tail === "string" ? parsed.tail : (typeof parsed?.data === "string" ? parsed.data : null);
                 if (tail) {
                   presentationSequence += 1;
-                  setGrid((current) => {
+                  enqueueGridUpdate((current) => {
                     if (!current) {
                       return {
                         cols: Math.max(80, tail.length),
@@ -2505,7 +2561,7 @@ export function RemoteTerminal({
             }
             flushOutboundBuffer();
           }
-          setGrid((current) => applyGridFrame(current, frame));
+          enqueueGridUpdate((current) => applyGridFrame(current, frame), frame.type === "gridDiff");
         };
 
         if (socket.readyState === 1) {
@@ -2682,6 +2738,7 @@ export function RemoteTerminal({
 
     return () => {
       cancelAttemptObservation();
+      cancelPendingGridFlush();
       disposed = true;
       retryOwnerRef.current = () => {};
       observation?.dispose();
@@ -3467,6 +3524,16 @@ export function RemoteTerminal({
     });
   }, [serverSearch, loadedMatches, serverResult, searchView, activeIndex, grid]);
   const activeSearchMatch = visibleMatches.find((match) => match.active) ?? null;
+  const matchesByLine = useMemo(() => {
+    if (visibleMatches.length === 0) return null;
+    const map = new Map<number, (typeof visibleMatches)[number][]>();
+    for (const match of visibleMatches) {
+      const bucket = map.get(match.lineIndex);
+      if (bucket) bucket.push(match);
+      else map.set(match.lineIndex, [match]);
+    }
+    return map;
+  }, [visibleMatches]);
 
   useEffect(() => {
     searchRequestRef.current += 1;
@@ -4455,21 +4522,18 @@ export function RemoteTerminal({
             clearPendingCompositionInput();
           }}
         />
-        {grid?.lines.map((line) => {
-          const lineMatches = visibleMatches.filter((match) => match.lineIndex === line.index);
-          return (
-            <GridLineView
-              key={line.index}
-              line={line}
-              cols={grid.cols}
-              cellWidth={cellMetrics.width}
-              cellHeight={cellMetrics.height}
-              fg={settings.theme.foreground}
-              bg={settings.theme.background}
-              lineMatches={lineMatches.length > 0 ? lineMatches : undefined}
-            />
-          );
-        })}
+        {grid?.lines.map((line) => (
+          <GridLineView
+            key={line.index}
+            line={line}
+            cols={grid.cols}
+            cellWidth={cellMetrics.width}
+            cellHeight={cellMetrics.height}
+            fg={settings.theme.foreground}
+            bg={settings.theme.background}
+            lineMatches={matchesByLine?.get(line.index)}
+          />
+        ))}
         {grid?.cursor.visible && cellMetrics.width > 0 && cellMetrics.height > 0 ? (
           <span
             aria-hidden="true"
