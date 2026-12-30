@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::store::{
     AccountStore, BillingStateRecord, DeviceAuthRecord, EnrollmentCodeRecord, GrantRecord,
@@ -54,14 +54,292 @@ pub fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
 /// True when `table` has a column named `column`. A read-only replica never runs the v7
 /// migration, so `machines.device_key` may be absent there.
 pub fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
-    let count: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2",
-            params![table, column],
-            |row| row.get(0),
-        )
+    let mut stmt = conn
+        .prepare_cached("SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2")
+        .map_err(|err| format!("Failed to prepare column check for {table}.{column}: {err}"))?;
+    let count: i64 = stmt
+        .query_row(params![table, column], |row| row.get(0))
         .map_err(|err| format!("Failed to check for column {table}.{column}: {err}"))?;
     Ok(count > 0)
+}
+
+fn machine_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MachineRecord> {
+    Ok(MachineRecord {
+        machine_record_id: row.get(0)?,
+        owner_user_id: row.get(1)?,
+        machine_id: row.get(2)?,
+        display_name: row.get(3)?,
+        public_key: row.get(4)?,
+        attach_public_key: row.get(5)?,
+        relay_origin: row.get(6)?,
+        platform: row.get(7)?,
+        enrollment_epoch: row.get::<_, i64>(8)? as u64,
+        enrolled_at: row.get::<_, i64>(9)? as u64,
+        last_seen_at: row.get::<_, i64>(10)? as u64,
+        device_key: row.get(11)?,
+    })
+}
+
+fn subscription_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubscriptionRecord> {
+    let ends_at: Option<i64> = row.get(8)?;
+    Ok(SubscriptionRecord {
+        subscription_id: row.get(0)?,
+        owner_user_id: row.get(1)?,
+        org_id: row.get(2)?,
+        plan_key: row.get(3)?,
+        seats: row.get::<_, i64>(4)? as u32,
+        host_packs: row.get::<_, i64>(5)? as u32,
+        kind: row.get(6)?,
+        status: row.get(7)?,
+        ends_at: ends_at.map(|v| v as u64),
+        ls_customer_id: row.get(9)?,
+        ls_updated_at: row.get::<_, i64>(10)? as u64,
+        manage_url: row.get(11)?,
+    })
+}
+
+/// Targeted indexed lookup of one user by primary key (`users.user_id`).
+pub fn load_user_by_id(conn: &Connection, user_id: &str) -> Result<Option<UserRecord>, String> {
+    let mut stmt = conn
+        .prepare_cached("SELECT user_id, email, created_at FROM users WHERE user_id = ?1")
+        .map_err(|err| format!("Failed to prepare user lookup: {err}"))?;
+    stmt.query_row(params![user_id], |row| {
+        Ok(UserRecord {
+            user_id: row.get(0)?,
+            email: row.get(1)?,
+            created_at: row.get::<_, i64>(2)? as u64,
+        })
+    })
+    .optional()
+    .map_err(|err| format!("Failed to query user by id: {err}"))
+}
+
+/// Targeted indexed session authentication (`sessions` PK JOIN `users` PK).
+/// Matches `AccountStore::user_for_session`: requires `expires_at > now`.
+pub fn load_user_for_session_hash(
+    conn: &Connection,
+    session_token_hash: &str,
+    now: u64,
+) -> Result<Option<UserRecord>, String> {
+    let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT u.user_id, u.email, u.created_at \
+             FROM sessions s \
+             JOIN users u ON u.user_id = s.user_id \
+             WHERE s.token_hash = ?1 AND s.expires_at > ?2",
+        )
+        .map_err(|err| format!("Failed to prepare session user lookup: {err}"))?;
+    stmt.query_row(params![session_token_hash, now_i64], |row| {
+        Ok(UserRecord {
+            user_id: row.get(0)?,
+            email: row.get(1)?,
+            created_at: row.get::<_, i64>(2)? as u64,
+        })
+    })
+    .optional()
+    .map_err(|err| format!("Failed to query session user: {err}"))
+}
+
+/// Targeted indexed lookup of one machine by `machine_id` (`machines_machine_id_unique`).
+pub fn load_machine_by_id(
+    conn: &Connection,
+    machine_id: &str,
+) -> Result<Option<MachineRecord>, String> {
+    let sql = if column_exists(conn, "machines", "device_key")? {
+        "SELECT machine_record_id, user_id, machine_id, display_name, public_key, \
+         attach_public_key, relay_origin, platform, enrollment_epoch, enrolled_at, \
+         last_seen_at, device_key FROM machines WHERE machine_id = ?1"
+    } else {
+        "SELECT machine_record_id, user_id, machine_id, display_name, public_key, \
+         attach_public_key, relay_origin, platform, enrollment_epoch, enrolled_at, \
+         last_seen_at, NULL FROM machines WHERE machine_id = ?1"
+    };
+    let mut stmt = conn
+        .prepare_cached(sql)
+        .map_err(|err| format!("Failed to prepare machine lookup: {err}"))?;
+    stmt.query_row(params![machine_id], machine_from_row)
+        .optional()
+        .map_err(|err| format!("Failed to query machine by id: {err}"))
+}
+
+/// Targeted indexed lookup of one machine by `(machine_id, user_id)`.
+pub fn load_machine_for_owner(
+    conn: &Connection,
+    user_id: &str,
+    machine_id: &str,
+) -> Result<Option<MachineRecord>, String> {
+    let sql = if column_exists(conn, "machines", "device_key")? {
+        "SELECT machine_record_id, user_id, machine_id, display_name, public_key, \
+         attach_public_key, relay_origin, platform, enrollment_epoch, enrolled_at, \
+         last_seen_at, device_key FROM machines WHERE machine_id = ?1 AND user_id = ?2"
+    } else {
+        "SELECT machine_record_id, user_id, machine_id, display_name, public_key, \
+         attach_public_key, relay_origin, platform, enrollment_epoch, enrolled_at, \
+         last_seen_at, NULL FROM machines WHERE machine_id = ?1 AND user_id = ?2"
+    };
+    let mut stmt = conn
+        .prepare_cached(sql)
+        .map_err(|err| format!("Failed to prepare owner machine lookup: {err}"))?;
+    stmt.query_row(params![machine_id, user_id], machine_from_row)
+        .optional()
+        .map_err(|err| format!("Failed to query machine for owner: {err}"))
+}
+
+/// Lightweight indexed lookup returning `(machine_id, owner_user_id)` for suspension sweeps.
+pub fn load_machine_owner(
+    conn: &Connection,
+    machine_id: &str,
+) -> Result<Option<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare_cached("SELECT machine_id, user_id FROM machines WHERE machine_id = ?1")
+        .map_err(|err| format!("Failed to prepare machine owner lookup: {err}"))?;
+    stmt.query_row(params![machine_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(|err| format!("Failed to query machine owner: {err}"))
+}
+
+/// Lexicographically smallest `(org_id, role)` membership for `user_id` whose org exists in
+/// `orgs` (matching `owner_scope_for_user` / `owner_key_for_user`).
+pub fn load_primary_org_membership(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Option<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT m.org_id, m.role \
+             FROM org_members m \
+             JOIN orgs o ON o.org_id = m.org_id \
+             WHERE m.user_id = ?1 \
+             ORDER BY m.org_id ASC \
+             LIMIT 1",
+        )
+        .map_err(|err| format!("Failed to prepare org membership lookup: {err}"))?;
+    stmt.query_row(params![user_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(|err| format!("Failed to query org membership: {err}"))
+}
+
+/// Sorted distinct member `user_id`s of `org_id` using `PRIMARY KEY (org_id, user_id)`.
+pub fn load_org_member_user_ids(conn: &Connection, org_id: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare_cached("SELECT user_id FROM org_members WHERE org_id = ?1 ORDER BY user_id ASC")
+        .map_err(|err| format!("Failed to prepare org members query: {err}"))?;
+    let rows = stmt
+        .query_map(params![org_id], |row| row.get::<_, String>(0))
+        .map_err(|err| format!("Failed to query org members: {err}"))?;
+    let mut user_ids = Vec::new();
+    for row in rows {
+        user_ids.push(row.map_err(|err| format!("Failed to read org member row: {err}"))?);
+    }
+    Ok(user_ids)
+}
+
+/// Individual (non-org) subscriptions owned by `owner_user_id` (`subscriptions_owner` index).
+pub fn load_subscriptions_for_user(
+    conn: &Connection,
+    owner_user_id: &str,
+) -> Result<Vec<SubscriptionRecord>, String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT subscription_id, owner_user_id, org_id, plan_key, seats, host_packs, \
+             kind, status, ends_at, ls_customer_id, ls_updated_at, manage_url \
+             FROM subscriptions \
+             WHERE owner_user_id = ?1 AND org_id IS NULL",
+        )
+        .map_err(|err| format!("Failed to prepare user subscriptions query: {err}"))?;
+    let rows = stmt
+        .query_map(params![owner_user_id], subscription_from_row)
+        .map_err(|err| format!("Failed to query user subscriptions: {err}"))?;
+    let mut subs = Vec::new();
+    for row in rows {
+        subs.push(row.map_err(|err| format!("Failed to read subscription row: {err}"))?);
+    }
+    Ok(subs)
+}
+
+/// Team subscriptions owned by `org_id` (`subscriptions_org` index).
+pub fn load_subscriptions_for_org(
+    conn: &Connection,
+    org_id: &str,
+) -> Result<Vec<SubscriptionRecord>, String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT subscription_id, owner_user_id, org_id, plan_key, seats, host_packs, \
+             kind, status, ends_at, ls_customer_id, ls_updated_at, manage_url \
+             FROM subscriptions \
+             WHERE org_id = ?1",
+        )
+        .map_err(|err| format!("Failed to prepare org subscriptions query: {err}"))?;
+    let rows = stmt
+        .query_map(params![org_id], subscription_from_row)
+        .map_err(|err| format!("Failed to query org subscriptions: {err}"))?;
+    let mut subs = Vec::new();
+    for row in rows {
+        subs.push(row.map_err(|err| format!("Failed to read subscription row: {err}"))?);
+    }
+    Ok(subs)
+}
+
+/// Counts enrolled machines for one user using covering index `machines_user_id`.
+pub fn count_machines_for_user(conn: &Connection, user_id: &str) -> Result<u32, String> {
+    let mut stmt = conn
+        .prepare_cached("SELECT count(*) FROM machines WHERE user_id = ?1")
+        .map_err(|err| format!("Failed to prepare machine count query: {err}"))?;
+    let count: i64 = stmt
+        .query_row(params![user_id], |row| row.get(0))
+        .map_err(|err| format!("Failed to count machines for user: {err}"))?;
+    Ok(count.max(0) as u32)
+}
+
+/// Targeted lookup of one `billing_states` row by primary key (`owner_key`).
+pub fn load_billing_state(
+    conn: &Connection,
+    owner_key: &str,
+) -> Result<Option<BillingStateRecord>, String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT owner_key, grace_started_at, stopped_at, last_notice \
+             FROM billing_states WHERE owner_key = ?1",
+        )
+        .map_err(|err| format!("Failed to prepare billing_state lookup: {err}"))?;
+    stmt.query_row(params![owner_key], |row| {
+        let grace: Option<i64> = row.get(1)?;
+        let stopped: Option<i64> = row.get(2)?;
+        Ok(BillingStateRecord {
+            owner_key: row.get(0)?,
+            grace_started_at: grace.map(|v| v as u64),
+            stopped_at: stopped.map(|v| v as u64),
+            last_notice: row.get(3)?,
+        })
+    })
+    .optional()
+    .map_err(|err| format!("Failed to query billing_state: {err}"))
+}
+
+/// Targeted single-row upsert of `billing_states`, preserving `last_notice` on existing rows.
+pub fn upsert_billing_state(
+    tx: &Transaction<'_>,
+    owner_key: &str,
+    grace_started_at: Option<u64>,
+    stopped_at: Option<u64>,
+) -> Result<(), String> {
+    let mut stmt = tx
+        .prepare_cached(
+            "INSERT INTO billing_states (owner_key, grace_started_at, stopped_at, last_notice) \
+             VALUES (?1, ?2, ?3, NULL) \
+             ON CONFLICT(owner_key) DO UPDATE SET \
+                 grace_started_at = excluded.grace_started_at, \
+                 stopped_at = excluded.stopped_at",
+        )
+        .map_err(|err| format!("Failed to prepare billing_state upsert: {err}"))?;
+    stmt.execute(params![
+        owner_key,
+        grace_started_at.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+        stopped_at.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+    ])
+    .map_err(|err| format!("Failed to upsert billing_state for {owner_key}: {err}"))?;
+    Ok(())
 }
 
 pub fn load_store_from_connection(conn: &Connection) -> Result<AccountStore, String> {
