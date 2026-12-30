@@ -367,3 +367,175 @@ async fn desktop_focus_change_is_published_to_machine_subscribers_once() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn filesystem_wakeup_suppresses_noop_source_edit_and_emits_on_external_worktree_change() {
+    let (root, owner, token, repo) = ferryx_foundation::blocking::run_blocking(|| {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("project");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        crate::worktree::run_git(&repo, &["init", "--quiet"]).unwrap();
+        crate::worktree::run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Review",
+                "-c",
+                "user.email=review@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )
+        .unwrap();
+        let owner = DaemonServer::new_with_paths(
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        );
+        let auth = &owner.remote_state().auth_manager;
+        let pin = auth
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = auth
+            .exchange_pairing_code(&pin, "filesystem-dedupe")
+            .unwrap();
+        owner
+            .remote_state()
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces
+            .register_machine(repo.to_str().unwrap())
+            .unwrap();
+        Ok((root, owner, token, repo))
+    })
+    .await
+    .unwrap();
+    let state = owner.remote_state().clone();
+    let service = state.machine_services.as_ref().unwrap().workspaces.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let router = create_remote_router(state.clone());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let result = std::panic::AssertUnwindSafe(async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let ticket: Value = serde_json::from_str(
+            &client
+                .post(format!("http://{address}/api/v1/socket-ticket"))
+                .bearer_auth(&token)
+                .header("content-type", "application/json")
+                .body(json!({"target":"/api/v1/events"}).to_string())
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{address}/api/v1/events?ticket={}",
+            ticket["ticket"].as_str().unwrap()
+        ))
+        .await
+        .unwrap();
+
+        // Consume initial subscribe boundary.
+        let initial = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let initial: Value = serde_json::from_str(initial.to_text().unwrap()).unwrap();
+        assert_eq!(initial["type"], "inventoryInvalidated");
+
+        // 1. A plain source-file edit changes neither root project metadata nor linked worktrees:
+        //    must NOT emit a redundant inventoryInvalidated boundary.
+        let src_file = repo.join("src/main.rs");
+        ferryx_foundation::blocking::run_blocking(move || {
+            std::fs::write(src_file, "fn main() {}\n").unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let unexpected = tokio::time::timeout(Duration::from_millis(600), socket.next()).await;
+        assert!(
+            unexpected.is_err(),
+            "no-op source edit must not emit inventoryInvalidated, got {unexpected:?}"
+        );
+
+        // 2. An external `git worktree add` changes `<common_dir>/worktrees`:
+        //    MUST emit inventoryInvalidated with reason == "filesystem" (after cooldown).
+        let ext_wt = root.path().join("external-wt");
+        let repo_for_add = repo.clone();
+        let wt_for_add = ext_wt.clone();
+        ferryx_foundation::blocking::run_blocking(move || {
+            crate::worktree::run_git(
+                &repo_for_add,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feat/external-wt",
+                    wt_for_add.to_str().unwrap(),
+                ],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let invalidated = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let msg = socket.next().await.unwrap().unwrap();
+                if !msg.is_text() {
+                    continue;
+                }
+                let ev: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                if ev["type"] == "inventoryInvalidated" {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("external git worktree add must emit filesystem inventoryInvalidated");
+        assert_eq!(invalidated["reason"], "filesystem");
+        socket.close(None).await.unwrap();
+    })
+    .catch_unwind()
+    .await;
+    let mut count = service.machine_events.subscription_count();
+    tokio::time::timeout(Duration::from_secs(10), count.wait_for(|n| *n == 0))
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+    owner.tunnel_dispatch.stop_background_tasks().await;
+    drop((service, state, owner));
+    ferryx_foundation::blocking::run_blocking(move || {
+        root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

@@ -490,6 +490,11 @@ pub async fn serve(
         None;
     let mut reason = events.initial_boundary_reason();
     let mut stale_sequence = None;
+    let mut last_inventory: Option<(
+        super::machine_protocol::Projects,
+        super::workspace_api::WorktreeAdminFingerprint,
+    )> = None;
+    let mut emitted_sequence: u64 = 0;
     let mut metadata_forwarders = tokio::task::JoinSet::new();
     let mut forwarded_targets =
         std::collections::HashMap::<String, tokio::sync::watch::Receiver<bool>>::new();
@@ -601,18 +606,31 @@ pub async fn serve(
                 let _slot = events.snapshot_slots.acquire().await.map_err(|_| {
                     ferryx_foundation::ipc_error::IpcError::internal("MACHINE_SERVICE_UNAVAILABLE")
                 })?;
-                let catalog = match super::workspace_api::event_projects(workspaces).await {
-                    Ok(catalog) => catalog,
-                    Err(error) if error == "STALE_REVISION" => {
-                        return Ok((
-                            json!({"completeness":"partial","error":"STALE_REVISION"}),
-                            watch,
-                        ))
+                let (catalog, worktree_fp) =
+                    match super::workspace_api::event_projects_with_worktree_fingerprint(workspaces)
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(error) if error == "STALE_REVISION" => {
+                            return Ok((
+                                Some(json!({"completeness":"partial","error":"STALE_REVISION"})),
+                                None,
+                                watch,
+                            ))
+                        }
+                        Err(error) => {
+                            return Err(ferryx_foundation::ipc_error::IpcError::internal(error))
+                        }
+                    };
+                if reason == "filesystem" {
+                    if let (Some(fp), Some((prev_catalog, prev_fp))) =
+                        (worktree_fp.as_ref(), last_inventory.as_ref())
+                    {
+                        if prev_catalog == &catalog && prev_fp == fp {
+                            return Ok((None, None, watch));
+                        }
                     }
-                    Err(error) => {
-                        return Err(ferryx_foundation::ipc_error::IpcError::internal(error))
-                    }
-                };
+                }
                 let mut inventory = sessions
                     .machine_sessions_routed(epoch)
                     .await
@@ -679,7 +697,11 @@ pub async fn serve(
                         "OUTPUT_LIMIT_EXCEEDED",
                     ));
                 }
-                Ok::<_, ferryx_foundation::ipc_error::IpcError>((payload, watch))
+                Ok::<_, ferryx_foundation::ipc_error::IpcError>((
+                    Some(payload),
+                    worktree_fp.map(|fp| (catalog, fp)),
+                    watch,
+                ))
             };
             let snapshot = async {
                 tokio::time::timeout(std::time::Duration::from_secs(10), snapshot)
@@ -697,80 +719,93 @@ pub async fn serve(
                 }
             }
         };
-        let (payload, refreshed_watch) = match snapshot {
-            Ok((value, watch)) => (value, Some(watch)),
+        let (payload, next_inventory, refreshed_watch) = match snapshot {
+            Ok((value, inventory_state, watch)) => (value, inventory_state, Some(watch)),
             Err(error) => {
                 tracing::warn!(%error, "Machine inventory snapshot failed");
+                last_inventory = None;
                 (
-                    json!({"completeness":"partial","error":"MACHINE_SERVICE_UNAVAILABLE"}),
+                    Some(json!({"completeness":"partial","error":"MACHINE_SERVICE_UNAVAILABLE"})),
+                    None,
                     None,
                 )
             }
         };
-        let revision = sequence.to_string();
-        let completeness = if payload["sessions"]["completeness"] == "partial"
-            || payload["projects"]["completeness"] == "partial"
-            || payload["completeness"] == "partial"
-        {
-            "partial"
-        } else {
-            "complete"
-        };
-        let mut payload = payload;
-        payload["completeness"] = json!(completeness);
-        let boundary = json!({"sequence":sequence.to_string(),"revision":revision,
-            "type":"inventoryInvalidated","reason":reason,"payload":payload});
-        if !matches!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                socket.send(Message::Text(boundary.to_string().into()))
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            return;
-        }
-        // A reading made before this subscription moves no transition: the sessions already working
-        // or waiting say so now, or a client that just connected shows them idle.
-        for session in payload["sessions"]["sessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let Some(observation) = session["target"]["sessionId"]
-                .as_str()
-                .and_then(|id| state.agent_events.latest(id))
-            else {
-                continue;
-            };
-            if matches!(
-                observation.state,
-                ferryx_agent_control_proto::AgentControlState::Working
-                    | ferryx_agent_control_proto::AgentControlState::Blocked
-            ) && panel.moved(&observation)
-                && work_tx.try_send(observation).is_err()
-            {
-                panel.clear();
-                if !push_text(&mut socket, panel_resync_frame("backlog", None, None)).await {
+        let mut watch = match payload {
+            Some(mut payload) => {
+                last_inventory = next_inventory;
+                let revision = sequence.to_string();
+                let completeness = if payload["sessions"]["completeness"] == "partial"
+                    || payload["projects"]["completeness"] == "partial"
+                    || payload["completeness"] == "partial"
+                {
+                    "partial"
+                } else {
+                    "complete"
+                };
+                payload["completeness"] = json!(completeness);
+                let boundary = json!({"sequence":sequence.to_string(),"revision":revision,
+                    "type":"inventoryInvalidated","reason":reason,"payload":payload});
+                if !matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        socket.send(Message::Text(boundary.to_string().into()))
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     return;
                 }
-                break;
+                emitted_sequence = sequence;
+                // A reading made before this subscription moves no transition: the sessions already working
+                // or waiting say so now, or a client that just connected shows them idle.
+                for session in payload["sessions"]["sessions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(observation) = session["target"]["sessionId"]
+                        .as_str()
+                        .and_then(|id| state.agent_events.latest(id))
+                    else {
+                        continue;
+                    };
+                    if matches!(
+                        observation.state,
+                        ferryx_agent_control_proto::AgentControlState::Working
+                            | ferryx_agent_control_proto::AgentControlState::Blocked
+                    ) && panel.moved(&observation)
+                        && work_tx.try_send(observation).is_err()
+                    {
+                        panel.clear();
+                        if !push_text(&mut socket, panel_resync_frame("backlog", None, None)).await
+                        {
+                            return;
+                        }
+                        break;
+                    }
+                }
+                let Some(watch) = refreshed_watch else {
+                    let _closed = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        socket.send(Message::Close(None)),
+                    )
+                    .await;
+                    return;
+                };
+                if payload["error"] == "STALE_REVISION" {
+                    watcher = Some(watch);
+                    stale_sequence = Some(sequence);
+                    reason = "concurrentCommit";
+                    continue;
+                }
+                watch
             }
-        }
-        let Some(mut watch) = refreshed_watch else {
-            let _closed = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                socket.send(Message::Close(None)),
-            )
-            .await;
-            return;
+            None => match refreshed_watch {
+                Some(watch) => watch,
+                None => return,
+            },
         };
-        if payload["error"] == "STALE_REVISION" {
-            watcher = Some(watch);
-            stale_sequence = Some(sequence);
-            reason = "concurrentCommit";
-            continue;
-        }
         loop {
             tokio::select! {
                 () = async { let _retired = retirement.wait_for(|retired| *retired).await; } => {
@@ -902,7 +937,7 @@ pub async fn serve(
                 },
                 event = receiver.recv() => match event {
                     Ok(event) => {
-                        if event["sequence"].as_str().and_then(|v| v.parse::<u64>().ok()).is_some_and(|v| v <= sequence) { continue; }
+                        if event["sequence"].as_str().and_then(|v| v.parse::<u64>().ok()).is_some_and(|v| v <= emitted_sequence) { continue; }
                         if !matches!(tokio::time::timeout(std::time::Duration::from_secs(10), socket.send(Message::Text(event.to_string().into()))).await, Ok(Ok(()))) { return; }
                         if matches!(event["type"].as_str(), Some("projectRegistered" | "projectRemoved" | "inventoryInvalidated")) { reason = "registration"; break; }
                     },

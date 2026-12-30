@@ -3,6 +3,26 @@ use super::DaemonWorkspaceService;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
+/// Minimum interval between consecutive filesystem-driven inventory invalidations so sustained
+/// writes inside a watched tree cannot spin full inventory rebuilds at 10 Hz.
+const MIN_FILESYSTEM_INVALIDATION_SPACING: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitAdminDepth {
+    None,
+    GitDir,
+    WorktreesDir,
+    WorktreeEntry,
+}
+
+fn is_transient_git_entry(name: &str) -> bool {
+    matches!(
+        name,
+        "objects" | "logs" | "index" | "index.lock" | "FETCH_HEAD" | "COMMIT_EDITMSG" | "ORIG_HEAD"
+    )
+}
+
 /// Build output, dependency trees and Git object/log churn never change inventory. Only the
 /// part below the deepest watched root is inspected, so a root whose own path contains such
 /// a name keeps reporting.
@@ -14,34 +34,57 @@ fn is_noise_path(roots: &[PathBuf], path: &std::path::Path) -> bool {
     else {
         return false;
     };
-    let mut previous: Option<&std::ffi::OsStr> = None;
+    let mut git_depth = GitAdminDepth::None;
     for component in relative.components() {
         let std::path::Component::Normal(name) = component else {
-            previous = None;
+            git_depth = GitAdminDepth::None;
+            continue;
+        };
+        let Some(name_str) = name.to_str() else {
+            git_depth = GitAdminDepth::None;
             continue;
         };
         if matches!(
-            name.to_str(),
-            Some(
-                "target"
-                    | "node_modules"
-                    | ".next"
-                    | "dist"
-                    | "build"
-                    | ".turbo"
-                    | ".cache"
-                    | ".venv"
-                    | "__pycache__"
-                    | ".ferryx-worktrees"
-                    | ".orca-worktrees"
-            )
+            name_str,
+            "target"
+                | "node_modules"
+                | ".next"
+                | "dist"
+                | "build"
+                | ".build"
+                | ".turbo"
+                | ".cache"
+                | ".venv"
+                | "__pycache__"
+                | ".ferryx-worktrees"
+                | ".orca-worktrees"
+                | ".omo"
+                | ".openpeach-cache"
+                | ".gradle"
+                | ".swiftpm"
+                | ".dart_tool"
+                | "DerivedData"
+                | ".DS_Store"
         ) {
             return true;
         }
-        if previous == Some(std::ffi::OsStr::new(".git")) && (name == "objects" || name == "logs") {
-            return true;
+        match git_depth {
+            GitAdminDepth::GitDir if is_transient_git_entry(name_str) => return true,
+            GitAdminDepth::GitDir if name_str == "worktrees" => {
+                git_depth = GitAdminDepth::WorktreesDir;
+            }
+            GitAdminDepth::WorktreesDir => {
+                git_depth = GitAdminDepth::WorktreeEntry;
+            }
+            GitAdminDepth::WorktreeEntry if is_transient_git_entry(name_str) => return true,
+            _ => {
+                git_depth = if name_str == ".git" {
+                    GitAdminDepth::GitDir
+                } else {
+                    GitAdminDepth::None
+                };
+            }
         }
-        previous = Some(name);
     }
     false
 }
@@ -53,6 +96,7 @@ pub struct WorkspaceWatch {
     noise_roots: Arc<parking_lot::RwLock<Vec<PathBuf>>>,
     changed: tokio::sync::mpsc::Receiver<()>,
     debounce: Option<tokio::time::Instant>,
+    last_wakeup: Option<tokio::time::Instant>,
     // The worker, not its cancellable caller, owns refresh admission.
     refresh_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -90,6 +134,7 @@ impl WorkspaceWatch {
             noise_roots,
             changed,
             debounce: None,
+            last_wakeup: None,
             refresh_slot: None,
         })
     }
@@ -180,12 +225,21 @@ impl WorkspaceWatch {
             if self.changed.recv().await.is_none() {
                 std::future::pending::<()>().await;
             }
-            self.debounce = Some(tokio::time::Instant::now() + Duration::from_millis(100));
+            let now = tokio::time::Instant::now();
+            let mut due = now + WATCH_DEBOUNCE;
+            if let Some(last) = self.last_wakeup {
+                let earliest = last + MIN_FILESYSTEM_INVALIDATION_SPACING;
+                if earliest > due {
+                    due = earliest;
+                }
+            }
+            self.debounce = Some(due);
         }
         // Retain the deadline across select cancellation by another event.
         tokio::time::sleep_until(self.debounce.expect("pending invalidation")).await;
         while self.changed.try_recv().is_ok() {}
         self.debounce = None;
+        self.last_wakeup = Some(tokio::time::Instant::now());
     }
 }
 
@@ -352,8 +406,101 @@ mod tests {
         }
         assert!(is_noise_path(&roots, &root.join(".git/objects/ab/1234")));
         assert!(is_noise_path(&roots, &root.join(".git/logs/HEAD")));
+        assert!(is_noise_path(&roots, &root.join(".DS_Store")));
+        for dir in [
+            ".build",
+            ".omo",
+            ".openpeach-cache",
+            ".gradle",
+            ".swiftpm",
+            ".dart_tool",
+            "DerivedData",
+        ] {
+            assert!(
+                is_noise_path(&roots, &root.join(dir).join("entry")),
+                "expected {dir} to be classified as noise"
+            );
+        }
+        for git_file in [
+            ".git/index",
+            ".git/index.lock",
+            ".git/FETCH_HEAD",
+            ".git/COMMIT_EDITMSG",
+            ".git/ORIG_HEAD",
+            ".git/worktrees/feat/index",
+            ".git/worktrees/feat/index.lock",
+            ".git/worktrees/feat/logs/HEAD",
+        ] {
+            assert!(
+                is_noise_path(&roots, &root.join(git_file)),
+                "expected {git_file} to be classified as noise"
+            );
+        }
         // A normal file under a root whose own ancestor contains `build` must still report.
         assert!(!is_noise_path(&roots, &root.join("src/main.rs")));
         assert!(!is_noise_path(&roots, &root.join(".git/HEAD")));
+        assert!(!is_noise_path(
+            &roots,
+            &root.join(".git/worktrees/feat/HEAD")
+        ));
+        assert!(!is_noise_path(
+            &roots,
+            &root.join(".git/worktrees/feat/gitdir")
+        ));
+        assert!(!is_noise_path(
+            &roots,
+            &root.join(".git/worktrees/feat/locked")
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changed_debounces_paces_recovers_and_preserves_deadline_across_select_cancel() {
+        let (sender, changed) = tokio::sync::mpsc::channel(1);
+        let mut watch = WorkspaceWatch {
+            watcher: notify::recommended_watcher(|_| {}).unwrap(),
+            paths: BTreeMap::new(),
+            noise_roots: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            changed,
+            debounce: None,
+            last_wakeup: None,
+            refresh_slot: None,
+        };
+        // First wakeup after idle fires quickly near WATCH_DEBOUNCE.
+        let t0 = tokio::time::Instant::now();
+        sender.try_send(()).unwrap();
+        watch.changed().await;
+        let first_elapsed = t0.elapsed();
+        assert!(
+            first_elapsed >= WATCH_DEBOUNCE && first_elapsed < Duration::from_millis(250),
+            "first wakeup should fire near WATCH_DEBOUNCE, got {first_elapsed:?}"
+        );
+
+        // Consecutive burst is paced to MIN_FILESYSTEM_INVALIDATION_SPACING, and select
+        // cancellation mid-wait retains the scheduled deadline rather than resetting it.
+        let t1 = tokio::time::Instant::now();
+        sender.try_send(()).unwrap();
+        tokio::select! {
+            _ = watch.changed() => panic!("cooldown wakeup fired too early"),
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        watch.changed().await;
+        let second_elapsed = t1.elapsed();
+        assert!(
+            second_elapsed >= MIN_FILESYSTEM_INVALIDATION_SPACING
+                && second_elapsed
+                    < MIN_FILESYSTEM_INVALIDATION_SPACING + Duration::from_millis(250),
+            "consecutive burst must respect original cooldown deadline, got {second_elapsed:?}"
+        );
+
+        // After staying idle past MIN_FILESYSTEM_INVALIDATION_SPACING, wakeup is fast again.
+        tokio::time::sleep(MIN_FILESYSTEM_INVALIDATION_SPACING + Duration::from_millis(100)).await;
+        let t2 = tokio::time::Instant::now();
+        sender.try_send(()).unwrap();
+        watch.changed().await;
+        let third_elapsed = t2.elapsed();
+        assert!(
+            third_elapsed >= WATCH_DEBOUNCE && third_elapsed < Duration::from_millis(250),
+            "idle recovery should return to WATCH_DEBOUNCE, got {third_elapsed:?}"
+        );
     }
 }
