@@ -15,7 +15,7 @@ use crate::agent_control::turn_result::{
     TypedTurn, WorkEntry, SLASH_COMMAND,
 };
 use crate::remote::reference_chat::turn_fault::{turn_end, turn_fault};
-use ferryx_agent_control::delivery::Rederived;
+use ferryx_agent_control::delivery::{rederive_by_screen, Rederived, ScreenRead};
 use ferryx_agent_control_proto::{
     TurnResult, TurnResultEvent, TurnResultNotice, TURN_RESULT_PROVIDER_ERROR_CODE,
     TURN_RESULT_QUOTA_EXCEEDED_CODE,
@@ -469,20 +469,18 @@ pub(crate) async fn rederive_busy(
                 return Rederived::Held;
             }
         }
-        // No transcript to read: the screen decides. One that changed since the last look or
-        // reads busy is a running turn; only one that reads idle, stayed the same for a whole
-        // bound and has no prompt or dialog on it is an idle agent; anything else leaves nothing
-        // to judge by.
-        None => match screen_quiet(state, session_id, registry).await {
-            ScreenSeen::Changing => return Rederived::Held,
-            ScreenSeen::Unknown => {
-                tracing::info!(
-                    session_id,
-                    "a busy hold was not re-derived: neither transcript nor screen can be read"
-                );
-                return Rederived::Unreadable;
+        // No transcript to read: the screen decides (delivery::rederive_by_screen).
+        None => match rederive_by_screen(screen_read(state, session_id, registry).await) {
+            Rederived::Ready => {}
+            judged => {
+                if judged == Rederived::Unreadable {
+                    tracing::info!(
+                        session_id,
+                        "a busy hold was not re-derived: neither transcript nor screen can be read"
+                    );
+                }
+                return judged;
             }
-            ScreenSeen::Quiet => {}
         },
     }
     if working {
@@ -503,33 +501,16 @@ pub(crate) async fn rederive_busy(
     Rederived::Ready
 }
 
-/// What the pane's screen showed at a re-derivation, against the look one bound earlier.
-enum ScreenSeen {
-    Changing,
-    Quiet,
-    Unknown,
-}
-
-/// Each pane's screen revision at its last re-derivation, and since when it has been the same.
-static SCREEN_LOOKS: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// Whether `session_id`'s screen reads idle, stayed the same for [`REDERIVE_BOUND`] and holds no
-/// prompt or dialog. Quiet alone is not idle: a static tool line or a long silent command reads
-/// busy and holds. Re-derivations come once per bound, so a screen seen the same twice was quiet
-/// that long.
-///
-/// [`REDERIVE_BOUND`]: ferryx_agent_control::delivery::REDERIVE_BOUND
-async fn screen_quiet(
+/// What `session_id`'s screen reads now, by the screen classifier and the prompt probe.
+async fn screen_read(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
     registry: Option<&str>,
-) -> ScreenSeen {
+) -> ScreenRead {
     let target = control_target(state, session_id);
     let snapshot = match reference_chat_snapshot_screen(state, &target).await {
         Ok(snapshot) if snapshot.is_answerable() => snapshot,
-        _ => return ScreenSeen::Unknown,
+        _ => return ScreenRead::Unknown,
     };
     let activity = crate::agent_detect::default_engine()
         .detect(
@@ -542,27 +523,14 @@ async fn screen_quiet(
         .map(|found| found.state);
     match activity {
         Some(crate::agent_detect::AgentActivity::Idle) => {}
-        Some(_) => return ScreenSeen::Changing,
-        None => return ScreenSeen::Unknown,
-    }
-    let now = std::time::Instant::now();
-    let since = {
-        let mut looks = SCREEN_LOOKS.lock();
-        let look = looks
-            .entry(session_id.to_string())
-            .or_insert_with(|| (snapshot.revision.clone(), now));
-        if look.0 != snapshot.revision {
-            *look = (snapshot.revision.clone(), now);
-        }
-        look.1
-    };
-    if now.duration_since(since) < ferryx_agent_control::delivery::REDERIVE_BOUND {
-        return ScreenSeen::Changing;
+        Some(crate::agent_detect::AgentActivity::Blocked) => return ScreenRead::Prompt,
+        Some(crate::agent_detect::AgentActivity::Working) => return ScreenRead::Busy,
+        None => return ScreenRead::Unknown,
     }
     match typing_gate::prompt_open(state, &target, registry).await {
-        reference_input::ReferencePromptProbe::Clear => ScreenSeen::Quiet,
-        reference_input::ReferencePromptProbe::Blocked(_) => ScreenSeen::Changing,
-        _ => ScreenSeen::Unknown,
+        reference_input::ReferencePromptProbe::Clear => ScreenRead::Idle,
+        reference_input::ReferencePromptProbe::Blocked(_) => ScreenRead::Prompt,
+        _ => ScreenRead::Unknown,
     }
 }
 
