@@ -6171,13 +6171,13 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
 
     fireEvent.click(await screen.findByTestId("composer-harness-trigger"));
     const sheet = await screen.findByTestId("model-reasoning-sheet");
-    fireEvent.click(screen.getByTestId("harness-tab-codex"));
+    fireEvent.click(screen.getByTestId("harness-tab-opencode"));
     const closed = harness.whenCalled(`/api/v1/sessions/${sessionOf("claude")}`, 2000, "DELETE");
-    fireEvent.click(within(sheet).getByRole("button", { name: "Codex default" }));
+    fireEvent.click(within(sheet).getByRole("button", { name: "OpenCode default" }));
 
-    await waitFor(() => expect(started).toEqual(["claude", "codex"]));
+    await waitFor(() => expect(started).toEqual(["claude", "opencode"]));
     expect((await settleRequest(closed)).body).toMatchObject({ daemonEpoch: DAEMON_EPOCH });
-    expect(screen.queryByText("Your next chat uses Codex")).not.toBeInTheDocument();
+    expect(screen.queryByText("Your next chat uses OpenCode")).not.toBeInTheDocument();
   });
 
   it("preserves and delivers the queued first message when POST /api/v1/sessions returns a fresher epoch than cached capabilities", async () => {
