@@ -269,6 +269,7 @@ fn status(code: &str) -> u16 {
         "REQUEST_CONFLICT"
         | "PROJECT_BUSY"
         | "WORKTREE_BUSY"
+        | "WORKTREE_SUPERVISOR_WORK"
         | "DIRTY_WORKTREE"
         | "WORKTREE_LOCKED"
         | "WORKTREE_PANES_UNKNOWN"

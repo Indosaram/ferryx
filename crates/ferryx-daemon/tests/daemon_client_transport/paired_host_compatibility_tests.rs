@@ -26,7 +26,6 @@ async fn session_summaries_use_one_request_and_follow_connection_capabilities() 
             daemon_epoch: Some("9007199254740993".into()),
             incarnation: Some("inc-1".into()),
             target_epoch: Some("41".into()),
-            role_pane: None,
             continuity: None,
         },
         SessionSummaryEntry {
@@ -36,7 +35,6 @@ async fn session_summaries_use_one_request_and_follow_connection_capabilities() 
             daemon_epoch: None,
             incarnation: None,
             target_epoch: None,
-            role_pane: None,
             continuity: None,
         },
     ];
@@ -620,7 +618,6 @@ async fn session_summaries_reconnects_once_on_stale_cached_connection() {
         daemon_epoch: Some("55".into()),
         incarnation: Some("inc-2".into()),
         target_epoch: None,
-        role_pane: None,
         continuity: None,
     }];
 

@@ -158,15 +158,15 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
     expect((screen.getByTestId("delete-worktree-confirm") as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("names the role panes working in the worktree and never sends the delete", async () => {
+  it("says the supervisor's work runs there and never sends the delete", async () => {
     const send = vi.fn(async (_machineId: string | null, _path: string, init: { method: "GET" | "DELETE"; body?: string }) => (
       init.method === "GET"
-        ? { status: 200, body: JSON.stringify({ revision: 1, dirtyCount: 0, liveSessionIds: ["w"], branchDeletion: { merged: true } }) }
+        ? { status: 200, body: JSON.stringify({ revision: 1, dirtyCount: 0, liveSessionIds: [], supervisorWork: true, branchDeletion: { merged: true } }) }
         : { status: 200, body: "{}" }
     ));
     render(
       <RemoteWorktreeDeleteSheet
-        target={{ ...TARGET, rolePanes: ["Worker: fix login"] }}
+        target={TARGET}
         send={send}
         retireCapable={true}
         onClose={vi.fn()}
@@ -174,7 +174,7 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
       />,
     );
 
-    expect(await screen.findByTestId("delete-worktree-role-panes")).toHaveTextContent("Worker: fix login");
+    expect(await screen.findByTestId("delete-worktree-supervisor-work")).toBeInTheDocument();
     const confirm = screen.getByTestId("delete-worktree-confirm") as HTMLButtonElement;
     await waitFor(() => expect(send).toHaveBeenCalled());
     expect(confirm.disabled).toBe(true);

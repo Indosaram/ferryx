@@ -10,10 +10,12 @@ import { isTerminalTab, type TerminalSession, type Worktree } from "./types";
 type PaneState = Pick<WorkspaceState, "sessions" | "layout" | "worktreeLayouts" | "activityBySessionId">;
 type Pane = TerminalSession & { backendSessionId: string };
 
-/** The user's panes in `worktree`. A role pane belongs to the supervisor's hub and is never ended here. */
+/**
+ * The user's panes in `worktree`. The supervisor's panes are never among them: no layout holds one,
+ * so none is counted or ended here.
+ */
 function panesIn(state: PaneState, worktree: Worktree): Pane[] {
   return Object.values(state.sessions).filter((session): session is Pane => Boolean(session.backendSessionId)
-    && !session.rolePane
     && session.workspaceId === worktree.workspaceId && (session.worktreePath ?? session.cwd) === worktree.path);
 }
 

@@ -20,10 +20,6 @@ import {
   useBrowserSettings,
 } from "../lib/browserSettings";
 import { copyTextToClipboard } from "../lib/clipboard";
-import { rolePaneLabel, type RolePane } from "../lib/rolePanes";
-import type { SupervisorSessionOutcome } from "../lib/supervisorSession";
-import type { RolePaneMenu } from "../state/useRolePanes";
-import { toast } from "./ui/sonner";
 import { openContextMenu, type NativeMenuCommand, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { disambiguateFileTabLabels } from "../lib/fileTabLabels";
 import { chatSupportedAgents, loadLastChatAgentId, orderChatAgents } from "../lib/paneChatPreferences";
@@ -40,28 +36,6 @@ import { SortableTab, type TabConnectionState } from "./tab-dnd/SortableTab";
 import type { TabDropEdge } from "./tab-dnd/tabDragTypes";
 import { IconButton } from "./ui/IconButton";
 import { fileManagerActionLabel } from "./WorktreeList";
-import { resolveMailLanguage } from "../mail/app/i18n/language";
-
-/** A refused Stop or start says why; a stop the owner did not confirm says nothing. */
-/** The role-pane menu items this change added, in the app's language. */
-const TAB_COPY = {
-  en: {
-    hideTab: "Hide Tab",
-    show: (label: string) => `Show ${label}`,
-    stopSupervisor: "Stop Supervisor…",
-    startSupervisor: "Start Supervisor",
-  },
-  ko: {
-    hideTab: "탭 숨기기",
-    show: (label: string) => `${label} 보이기`,
-    stopSupervisor: "수퍼바이저 중지…",
-    startSupervisor: "수퍼바이저 시작",
-  },
-} as const;
-
-function reportSupervisorRefusal(outcome: SupervisorSessionOutcome | null): void {
-  if (outcome && !outcome.ok) toast.error(outcome.error.message);
-}
 
 type TabBarProps = {
   groupId?: string;
@@ -74,10 +48,6 @@ type TabBarProps = {
   onCloseToLeft?: (id: string) => void;
   onRenameTab?: (id: string, newLabel: string) => void;
   onTogglePin?: (id: string, pinned: boolean) => void;
-  /** The pane the supervisor's hub launched that a tab shows, and whether its process runs. */
-  rolePaneOfTab?: (tab: WorkspaceTab) => { readonly pane: RolePane; readonly running: boolean } | null;
-  /** Hidden role panes to show again, and the owner's Stop and start of the supervisor. */
-  rolePanes?: RolePaneMenu;
   onResetAgentState?: (tabId: string) => void;
   /** Restart the tab's pane process in place instead of tearing the session down. */
   onRestartPane?: (sessionId: string) => void;
@@ -201,8 +171,6 @@ export function TabBar({
   onCloseToLeft,
   onRenameTab,
   onTogglePin,
-  rolePaneOfTab,
-  rolePanes,
   onResetAgentState,
   onRestartPane,
   onMoveTabToWindow,
@@ -370,16 +338,7 @@ export function TabBar({
       });
   }, []);
 
-  // A hub pane's tab is named as the daemon lists it (a channel by its session title, a worker by
-  // its task), not by the agent's own terminal title; a name the owner gave it wins.
-  const roleTabText = (tab: WorkspaceTab): string | undefined => {
-    if (isTerminalTab(tab) && tab.customLabel) return undefined;
-    const rolePane = rolePaneOfTab?.(tab);
-    return rolePane && rolePane.pane.role !== "supervisor" && rolePane.pane.name ? rolePaneLabel(rolePane.pane) : undefined;
-  };
-
   const openNewTabMenuAt = useCallback((position: NativeMenuPoint, onError?: () => void) => {
-    const language = resolveMailLanguage();
     contextMenuSeqRef.current += 1;
     const newTerminalShortcut = shortcutAccelerator("tab.newTerminal", isMac, shortcutOverrides);
     const items: NativeMenuEntry[] = [
@@ -559,16 +518,6 @@ export function TabBar({
         }
       }
     }
-    if (rolePanes && rolePanes.hidden.length > 0) {
-      items.push({ kind: "separator" });
-      for (const hidden of rolePanes.hidden) {
-        const id = `show-role-pane:${hidden.key}`;
-        items.push({ kind: "item", id, label: TAB_COPY[language].show(hidden.label), icon: "terminal" });
-        actions[id] = () => {
-          void rolePanes.reopen(hidden.key);
-        };
-      }
-    }
     if (onOpenSettings) {
       items.push({ kind: "separator" });
       items.push({
@@ -579,7 +528,7 @@ export function TabBar({
       });
     }
     openMenu("cmd_native_new_tab_menu", items, position, actions, onError, "New tab actions");
-  }, [rolePanes, accountLaunchAvailable, advancedFeatures, agents, browserSettings, chatAgents, defaultAgentId, effectiveAccountProfiles, isMac, isWindows, offerBrowser, onAdd, onAddBrowser, onAddRemoteBrowser, onLaunchAgent, onNewChat, onOpenSettings, openMenu, shortcutOverrides]);
+  }, [accountLaunchAvailable, advancedFeatures, agents, browserSettings, chatAgents, defaultAgentId, effectiveAccountProfiles, isMac, isWindows, offerBrowser, onAdd, onAddBrowser, onAddRemoteBrowser, onLaunchAgent, onNewChat, onOpenSettings, openMenu, shortcutOverrides]);
 
   const handleNewTabClick = () => {
     const rect = addButtonRef.current?.getBoundingClientRect();
@@ -600,7 +549,6 @@ export function TabBar({
   }, [onRenameTab, tabDisplayById, fileTabLabelById]);
 
   const openTabContextMenuAt = useCallback((position: NativeMenuPoint, tab: WorkspaceTab) => {
-    const language = resolveMailLanguage();
     const seq = ++contextMenuSeqRef.current;
     menuUnlistenRef.current?.();
     const index = tabs.findIndex((candidate) => candidate.id === tab.id);
@@ -775,29 +723,11 @@ export function TabBar({
       items.push({ kind: "item", id: "rename", label: "Rename Tab" });
       actions["rename"] = () => handleStartRename(tab);
     }
-    // A role pane's agent state is the hub's: a reset is never offered for it (the daemon leaves it
-    // alone anyway).
-    const rolePane = rolePaneOfTab?.(tab) ?? null;
-    if (canSplitTerminal && onResetAgentState && !rolePane) {
+    if (canSplitTerminal && onResetAgentState) {
       items.push({ kind: "item", id: "reset-agent-state", label: "Reset Agent State", icon: "refresh" });
       actions["reset-agent-state"] = () => onResetAgentState(tab.id);
     }
-    if (rolePane?.pane.role === "supervisor" && rolePanes) {
-      items.push({ kind: "separator" });
-      if (rolePane.running) {
-        items.push({ kind: "item", id: "stop-supervisor", label: TAB_COPY[language].stopSupervisor, destructive: true });
-        actions["stop-supervisor"] = () => {
-          void rolePanes.stopSupervisor().then(reportSupervisorRefusal);
-        };
-      } else {
-        items.push({ kind: "item", id: "start-supervisor", label: TAB_COPY[language].startSupervisor });
-        actions["start-supervisor"] = () => {
-          void rolePanes.startSupervisor().then(reportSupervisorRefusal);
-        };
-      }
-    }
-    // The hub restarts its own panes; a restart from here would end the process it runs.
-    if (isTerminalTab(tab) && !rolePane) {
+    if (isTerminalTab(tab)) {
       const lifecycleSessionId = sessionIdForLifecycle?.(tab) ?? tab.sessionId;
       items.push({ kind: "separator" });
       items.push({ kind: "item", id: "restart-session", label: onRestartPane ? "Restart Pane" : "Restart Session" });
@@ -809,12 +739,9 @@ export function TabBar({
       };
     }
     items.push({ kind: "separator" });
-    // A role pane's tab only hides: its process keeps running and it opens again from "+".
-    // A pinned role pane (adoption pins the supervisor's) can still be hidden: nothing is lost.
-    const closable = !tab.pinned || rolePane !== null;
-    items.push({ kind: "item", id: "close", label: rolePane ? TAB_COPY[language].hideTab : "Close Tab", enabled: closable, destructive: !rolePane });
+    items.push({ kind: "item", id: "close", label: "Close Tab", enabled: !tab.pinned, destructive: true });
     actions["close"] = () => {
-      if (closable) onClose(tab.id);
+      if (!tab.pinned) onClose(tab.id);
     };
     if (onCloseOthers) {
       items.push({ kind: "item", id: "close-others", label: "Close Other Tabs", enabled: hasOtherTabs });
@@ -861,7 +788,7 @@ export function TabBar({
       return;
     }
     void listOtherWindows().catch(() => [] as string[]).then(openWithWindows);
-  }, [advancedFeatures, browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitWithMail, onSplitChat, chatAgents, onTogglePin, rolePaneOfTab, rolePanes, openMenu, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
+  }, [advancedFeatures, browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitWithMail, onSplitChat, chatAgents, onTogglePin, openMenu, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
 
   const handleContextMenu = useCallback((event: React.MouseEvent, tab: WorkspaceTab) => {
     event.preventDefault();
@@ -957,7 +884,7 @@ export function TabBar({
                 activity={activityByTabId?.[tab.id]}
                 supervisorActing={Boolean(supervisorActingTabIds?.[tab.id])}
                 connectionState={connectionStateByTabId?.[tab.id]}
-                displayText={roleTabText(tab) ?? tabDisplayById?.[tab.id]?.text ?? fileTabLabelById[tab.id]}
+                displayText={tabDisplayById?.[tab.id]?.text ?? fileTabLabelById[tab.id]}
                 displayTooltip={tabDisplayById?.[tab.id]?.tooltip}
                 fileTitle={fileTitle}
                 isRenaming={renamingTabId === tab.id}

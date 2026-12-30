@@ -10,7 +10,7 @@ import {
   verifiedContinuationModes,
 } from "./agentResume";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "./remoteProject";
-import { LAUNCH_PROFILE_HUB_ONLY, resumesOnlyInHub } from "./rolePanes";
+import { LAUNCH_PROFILE_HUB_ONLY } from "./rolePanes";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
 import type { AgentContinueMode, AgentContinueStartup } from "./tauri";
 import type {
@@ -138,9 +138,9 @@ export function getAgentReconnectAffordance(
   }
 
   // Only the hub resumes a supervisor, channel or job conversation (the daemon refuses anyone else
-  // with LAUNCH_PROFILE_HUB_ONLY): no resume is offered or tried, whatever the pane remembers.
+  // with LAUNCH_PROFILE_HUB_ONLY): once refused, no resume is offered or tried again.
   const exitedHere = session.lifecycle === "exited" && !hasLiveBackend(session);
-  if (exitedHere && (resumesOnlyInHub(session.rolePane) || session.reconnectError?.code === LAUNCH_PROFILE_HUB_ONLY)) {
+  if (exitedHere && session.reconnectError?.code === LAUNCH_PROFILE_HUB_ONLY) {
     return affordance("hub_only", session, { reason: "Only the supervisor's hub resumes this conversation" });
   }
 

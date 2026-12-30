@@ -3458,7 +3458,6 @@ mod tests {
                 daemon_epoch: Some("7".into()),
                 incarnation: Some("inc-1".into()),
                 target_epoch: Some("41".into()),
-                role_pane: None,
                 continuity: None,
             },
             SessionSummaryEntry {
@@ -3468,7 +3467,6 @@ mod tests {
                 daemon_epoch: None,
                 incarnation: None,
                 target_epoch: None,
-                role_pane: None,
                 continuity: None,
             },
         ];
@@ -3503,28 +3501,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn a_session_summary_names_a_role_pane_and_an_older_one_names_none() {
-        let older: SessionSummaryEntry = serde_json::from_value(serde_json::json!({
-            "sessionId": "s", "cwd": null, "running": true, "daemonEpoch": null, "incarnation": null,
-        }))
-        .unwrap();
-        assert_eq!(older.role_pane, None);
-        let role: SessionSummaryEntry = serde_json::from_value(serde_json::json!({
-            "sessionId": "s", "cwd": "/repo", "running": true, "daemonEpoch": "1", "incarnation": null,
-            "rolePane": {"role": "channel", "name": "#ops"},
-        }))
-        .unwrap();
-        assert_eq!(
-            role.role_pane,
-            Some(ferryx_agent_control_proto::RolePane {
-                role: ferryx_agent_control_proto::LaunchRole::Channel,
-                name: Some("#ops".into()),
-            })
-        );
-        assert!(!serde_json::to_string(&older).unwrap().contains("rolePane"));
     }
 
     #[test]

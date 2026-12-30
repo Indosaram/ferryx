@@ -2,7 +2,7 @@
 // sends DELETE /api/v1/workspace/worktrees through the same gateway that created it.
 import { useEffect, useRef, useState } from "react";
 
-import { rolePanesBlockDelete } from "../lib/rolePanes";
+import { supervisorWorkBlocksDelete, WORKTREE_SUPERVISOR_WORK } from "../lib/rolePanes";
 import { inUseElsewhereCopy } from "../lib/recoveryReasonCopy";
 import { MobileSheet } from "./chat/MobileSheet";
 import { userFacingError } from "./userFacingError";
@@ -18,8 +18,6 @@ export type WorktreeDeleteTarget = {
   readonly wsId: string;
   readonly slug: string;
   readonly label: string;
-  /** The role panes running in it, by name: the supervisor's work there blocks the delete. */
-  readonly rolePanes?: readonly string[];
 };
 
 export type WorktreeResponse = { readonly status: number; readonly body: string };
@@ -38,6 +36,8 @@ type Preview = {
   readonly liveSessionIds: readonly string[];
   /** Those of them another device controls, as far as that computer knows; an older one never says. */
   readonly elsewhereCount: number;
+  /** The supervisor's work runs there too (its panes are not in `liveSessionIds`). */
+  readonly supervisorWork: boolean;
   readonly branchMerged: boolean | null;
 };
 
@@ -92,6 +92,7 @@ function parsePreview(body: string): Preview | null {
       liveSessionIds: Array.isArray(value.liveSessionIds)
         ? value.liveSessionIds.filter((id): id is string => typeof id === "string") : [],
       elsewhereCount: Array.isArray(value.elsewhereSessionIds) ? value.elsewhereSessionIds.length : 0,
+      supervisorWork: value.supervisorWork === true,
       branchMerged: typeof branch?.merged === "boolean" ? branch.merged : null,
     };
   } catch (error) {
@@ -193,7 +194,8 @@ export function RemoteWorktreeDeleteSheet({
   const ssh = target?.workspaceId.startsWith("ssh:") ?? false;
   const needsArchive = ssh ? dirty > 0 : retireCapable && (dirty > 0 || (deleteBranch && branchUnmerged));
   // Like the desktop, an SSH delete waits for the host's report of what would be lost.
-  const blocked = (target?.rolePanes?.length ?? 0) > 0
+  const supervisorWork = ready?.supervisorWork === true;
+  const blocked = supervisorWork
     || (ssh ? preview.kind !== "ready" : live > 0 || (!retireCapable && dirty > 0));
 
   const submit = async () => {
@@ -244,7 +246,7 @@ export function RemoteWorktreeDeleteSheet({
       }
       console.warn("Worktree delete refused", response.status, code);
       if (code === "WORKTREE_NOT_FOUND" || code === "STALE_REVISION") onListStale?.(target);
-      setError((code === "WORKTREE_BUSY" ? rolePanesBlockDelete(target.rolePanes ?? []) : null)
+      setError((code === WORKTREE_SUPERVISOR_WORK ? supervisorWorkBlocksDelete() : null)
         ?? (code && ((ssh && SSH_REFUSAL_COPY[code]) || REFUSAL_COPY[code])) ?? userFacingError({ status: response.status, ...(code ? { code } : {}) }, { action: "delete the worktree" }));
     } catch (reason) {
       console.warn("Worktree delete failed", reason);
@@ -286,9 +288,9 @@ export function RemoteWorktreeDeleteSheet({
             Confirm archive: this will move the worktree and its uncommitted or unmerged changes to Archive.
           </p>
         ) : null}
-        {(target?.rolePanes?.length ?? 0) > 0 ? (
-          <p data-testid="delete-worktree-role-panes" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">
-            {rolePanesBlockDelete(target?.rolePanes ?? [])}
+        {supervisorWork ? (
+          <p data-testid="delete-worktree-supervisor-work" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">
+            {supervisorWorkBlocksDelete()}
           </p>
         ) : live > 0 ? (
           <p data-testid="delete-worktree-live" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">

@@ -150,7 +150,7 @@ impl SpawnedPane<'_> {
 
 /// Whether a supervisor hub started the pane for its own work: it says so when it asks for one on
 /// another machine, and its request ids do here.
-pub(super) fn is_background(record: &PaneRecord) -> bool {
+pub(crate) fn is_background(record: &PaneRecord) -> bool {
     record.tab == Some(PaneTab::Background) || record.client_request_id.starts_with("hub-")
 }
 

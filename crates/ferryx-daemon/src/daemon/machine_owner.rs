@@ -363,6 +363,7 @@ impl DaemonSessionService {
                     completeness = Completeness::Partial;
                 }
 
+                sessions.retain(|session| service.shown_to_people(&session.target.session_id));
                 service.label_inventory_sessions(&mut sessions);
                 Ok::<_, String>(Sessions {
                     revision: revision?,

@@ -2089,6 +2089,36 @@ async fn a_restart_leaves_a_lost_role_pane_to_the_hub_and_restores_the_shell_bes
     assert!(successor.service.terminal_service.list_sessions().is_empty());
 }
 
+/// D-A: in the gap after a crash, neither a role pane waiting for the hub's resume nor a worker
+/// waiting for its restore shows in a layout a client reads or in a listing a person reads; the
+/// shell beside them does. The stored document keeps the role pane's leaf until a client writes.
+#[tokio::test]
+async fn the_supervisors_panes_show_nowhere_while_they_wait_after_a_crash() {
+    let host = Host::new();
+    let first = host.start();
+    hub_role_pane(&first, "role");
+    let mut worker = host.pane("worker");
+    worker.client_request_id = "hub-worker".into();
+    first.seed(vec![host.pane("shell"), worker]).await;
+    first.publish(tabs(&["role", "shell", "worker"])).await;
+    drop(first);
+
+    let successor = host.start();
+    successor.plan().await;
+    let shell = successor.replacement("shell");
+    let worker = successor.replacement("worker");
+
+    let served = successor
+        .service
+        .read_layout("ws", None)
+        .await
+        .expect("the project's layout");
+    assert_eq!(sessions(&served), [shell.clone()]);
+    assert!(sessions(&successor.layout()).contains(&"role".to_string()));
+    assert!(successor.service.shown_to_people(&shell));
+    assert!(!successor.service.shown_to_people(&worker));
+}
+
 mod boot {
     use super::*;
     use ferryx_daemon::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};

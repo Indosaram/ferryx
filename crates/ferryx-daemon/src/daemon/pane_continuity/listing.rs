@@ -662,7 +662,6 @@ impl DaemonSessionService {
             pid: None,
             thread_title: None,
             foreground: None,
-            role_pane: self.role_pane(session_id),
             continuity,
         })
     }

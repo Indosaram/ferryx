@@ -891,29 +891,6 @@ describe("useWorkspaceStore terminal ownership", () => {
     expect(services.closeTerminal).not.toHaveBeenCalled();
   });
 
-  it("hides a pinned role pane's tab on close and leaves its process running", async () => {
-    const { services } = createServices();
-    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree, featureWorktree], services }));
-    const state = restoredSplitState();
-    const supervisor: TerminalTab = { id: "tab-supervisor", label: "Supervisor", sessionId: "session-3", pinned: true };
-    state.sessions["session-3"] = { ...restoredSession("session-3", "restored-backend-3", featureWorktree.path), rolePane: { role: "supervisor" } };
-    state.layout.tabs.push(supervisor);
-    state.layout.layoutsByTabId[supervisor.id] = {
-      root: { type: "leaf", leafId: "leaf-3" },
-      activeLeafId: "leaf-3",
-      expandedLeafId: null,
-      sessionIdsByLeafId: { "leaf-3": "session-3" },
-    };
-
-    act(() => result.current.restoreWorkspace(state));
-    await act(async () => {
-      await result.current.closeTab("tab-supervisor");
-    });
-
-    expect(result.current.state.layout.tabs.some((tab) => tab.id === "tab-supervisor")).toBe(false);
-    expect(vi.mocked(services.closeTerminal).mock.calls.some(([backendSessionId]) => backendSessionId === "restored-backend-3")).toBe(false);
-  });
-
   it("closes every backend session shown by a tab", async () => {
     const { services } = createServices();
     const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree, featureWorktree], services }));

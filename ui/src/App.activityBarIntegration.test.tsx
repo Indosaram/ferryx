@@ -382,7 +382,7 @@ const workspace = {
 };
 
 const workspaceStoreModule = await import("./state/workspaceStore");
-const { NO_ROLE_PANES, workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
+const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 
 vi.mock("./state/workspaceRuntime", () => ({
   useWorkspaceRuntime: () => ({
@@ -421,7 +421,6 @@ describe("Activity Bar shell integration", () => {
     vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((() => ({
       state: workspace.storeState,
       activity: storeActivity,
-      rolePaneMenu: NO_ROLE_PANES,
       agents: [],
       tabActivity: {},
       worktreeActivity: {},

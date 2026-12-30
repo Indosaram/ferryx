@@ -58,7 +58,6 @@ export function planOrphanAdoption(
         sessionId,
         daemonEpoch: summary.targetEpoch ?? summary.daemonEpoch ?? null,
         incarnation: summary.incarnation ?? null,
-        ...(summary.rolePane ? { rolePane: summary.rolePane } : {}),
         ...(attemptGenerations[sessionId] !== undefined ? { attemptGeneration: attemptGenerations[sessionId] } : {}),
       },
     });
@@ -89,8 +88,6 @@ export function planWorktreeSessionAdoption(
   const attached = attachedBackendSessionIds(state);
   for (const summary of liveSessions) {
     if (summary.running === false) continue;
-    // A role pane is the supervisor's, never the shell a worktree click opens.
-    if (summary.rolePane) continue;
     if (attached.has(summary.sessionId)) continue;
     if (canonicalPath(summary.worktreePath) !== key) continue;
     return {

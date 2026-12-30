@@ -89,9 +89,10 @@ pub fn vault_barred_listing(
             epoch,
             sessions: sessions.into_iter().filter(|id| keep(id)).collect(),
         },
-        DaemonResponse::ListSessionSummariesOk { epoch, sessions } => {
+        DaemonResponse::ListSessionSummariesOk { epoch, completeness, sessions } => {
             DaemonResponse::ListSessionSummariesOk {
                 epoch,
+                completeness,
                 sessions: sessions
                     .into_iter()
                     .filter(|entry| keep(&entry.session_id))
@@ -1888,6 +1889,8 @@ impl DaemonServer {
                     let unplanned = self.session_service.recovery_unplanned();
                     let mut listed = self.session_router.list_sessions().await;
                     self.session_service.hide_closing_sessions(&mut listed).await;
+                    // The supervisor's panes are in no listing a person reads (`shown_to_people`).
+                    listed.retain(|session_id| self.session_service.shown_to_people(session_id));
                     // A session that cannot be described is named, not dropped.
                     let described: Vec<_> = stream::iter(listed)
                         .map(|session_id| async move {
@@ -1905,7 +1908,6 @@ impl DaemonServer {
                             if recovery.is_err() { return Err(session_id); }
                             match self.describe_session_identity(&session_id).await {
                                 DaemonResponse::DescribeSessionOk { session, daemon_epoch } => {
-                                    let role_pane = self.session_service.role_pane(&session_id);
                                     Ok(crate::daemon::protocol::SessionSummaryEntry {
                                         session_id,
                                         cwd: session.cwd,
@@ -1913,7 +1915,6 @@ impl DaemonServer {
                                         daemon_epoch,
                                         incarnation: session.incarnation,
                                         target_epoch: session.target_epoch,
-                                        role_pane,
                                         continuity: session.continuity,
                                     })
                                 }
@@ -1933,7 +1934,9 @@ impl DaemonServer {
                     }
                     // Panes without a process are still panes of this daemon.
                     for session_id in self.session_service.processless_ids() {
-                        if sessions.iter().any(|entry| entry.session_id == session_id) {
+                        if sessions.iter().any(|entry| entry.session_id == session_id)
+                            || !self.session_service.shown_to_people(&session_id)
+                        {
                             continue;
                         }
                         if let Some(DaemonResponse::DescribeSessionOk { session, daemon_epoch }) = self
@@ -1947,7 +1950,6 @@ impl DaemonServer {
                                 daemon_epoch,
                                 incarnation: None,
                                 target_epoch: None,
-                                role_pane: self.session_service.role_pane(&session_id),
                                 continuity: session.continuity,
                             });
                         }

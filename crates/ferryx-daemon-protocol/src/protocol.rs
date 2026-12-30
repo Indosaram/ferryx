@@ -68,10 +68,6 @@ pub struct SessionSummaryEntry {
     /// See `DaemonSessionDetails::target_epoch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_epoch: Option<String>,
-    /// The supervisor role of a pane its hub launched; absent for every other pane and from
-    /// older daemons.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role_pane: Option<ferryx_agent_control_proto::RolePane>,
     /// See [`PaneContinuity`]. Absent from older daemons.
     #[serde(
         default,

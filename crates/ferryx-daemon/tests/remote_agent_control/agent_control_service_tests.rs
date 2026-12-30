@@ -5231,6 +5231,65 @@ async fn spawn_takes_the_parents_workspace_stores_lineage_and_announces_the_pane
     finish(&server, outcome).await;
 }
 
+/// D-A: a pane the hub launches (with a launch profile) and the panes it starts are the
+/// supervisor's work. No desktop is told to open a tab for them, no layout waits for one, and no
+/// listing a person reads names them; a pane started without a profile is announced as before.
+#[tokio::test]
+async fn a_hub_launch_is_not_announced_and_waits_for_no_tab() {
+    let (_root, server, cwd) = spawn_fixture().await;
+    use futures_util::FutureExt as _;
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let state = server.remote_state();
+        let announced = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&announced);
+        state.set_desktop_event_sink(Arc::new(move |event, payload| {
+            if event == AGENT_SPAWNED_EVENT {
+                sink.lock().unwrap().push(payload);
+            }
+        }));
+        let hub = spawned_id(
+            &handle(
+                state,
+                with_worker_profile(spawn_op(&cwd, None, Some("spawn-ws"), "hub")),
+            )
+            .await
+            .expect("the hub's launch"),
+        );
+        let helper = spawned_id(
+            &handle(state, spawn_op(&cwd, Some(&hub), None, "helper"))
+                .await
+                .expect("the worker's helper"),
+        );
+        let opened = spawned_id(
+            &handle(state, spawn_op(&cwd, None, Some("spawn-ws"), "opened"))
+                .await
+                .expect("a pane without a profile"),
+        );
+
+        let announced: Vec<String> = announced
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| event["sessionId"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(announced, [opened.clone()]);
+        let sessions = &state.machine_services.as_ref().unwrap().sessions;
+        assert!(!sessions.shown_to_people(&hub));
+        assert!(!sessions.shown_to_people(&helper));
+        assert!(sessions.shown_to_people(&opened));
+        for id in [&hub, &helper] {
+            let continuity = server.session_service.pane_continuity_of(id);
+            assert!(
+                continuity.is_none_or(|continuity| continuity.awaits_tab_in.is_none()),
+                "no layout waits for a tab of {id}"
+            );
+        }
+    })
+    .catch_unwind()
+    .await;
+    finish(&server, outcome).await;
+}
+
 #[tokio::test]
 async fn spawn_depth_cap_refuses_a_grandchilds_child_with_spawn_limit() {
     let (_root, server, cwd) = spawn_fixture().await;

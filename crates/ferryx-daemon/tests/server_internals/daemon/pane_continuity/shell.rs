@@ -527,7 +527,6 @@ fn journal_exit(daemon: &Daemon, session_id: &str, code: Option<i32>) {
         thread_title: None,
         foreground: None,
         launch_provider_session: None,
-        role_pane: None,
         continuity: None,
     };
     daemon

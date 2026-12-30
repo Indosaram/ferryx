@@ -450,10 +450,6 @@ pub struct TerminalSessionSummary {
     /// See `DaemonSessionDetails::target_epoch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_epoch: Option<String>,
-    /// The supervisor role of a pane its hub launched; absent for every other pane and when the
-    /// daemon is too old to list summaries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role_pane: Option<ferryx_agent_control_proto::RolePane>,
     /// See `DaemonSessionDetails::continuity`.
     #[serde(
         default,
@@ -2016,7 +2012,6 @@ pub async fn list_terminal_sessions<L: DaemonLifecycle>(
                 daemon_epoch: entry.daemon_epoch,
                 incarnation: entry.incarnation,
                 target_epoch: entry.target_epoch,
-                role_pane: entry.role_pane,
                 continuity: entry.continuity,
             })
             .collect();
@@ -2041,7 +2036,6 @@ pub async fn list_terminal_sessions<L: DaemonLifecycle>(
                 daemon_epoch,
                 incarnation: details.incarnation,
                 target_epoch: details.target_epoch,
-                role_pane: None,
                 continuity: details.continuity,
             })
         })
@@ -2394,7 +2388,6 @@ mod tests {
             pid: None,
             thread_title: None,
             foreground: None,
-            role_pane: None,
             continuity: None,
         }
     }

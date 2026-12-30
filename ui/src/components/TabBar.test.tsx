@@ -431,57 +431,6 @@ describe("TabBar", () => {
     expect(onResetAgentState).toHaveBeenCalledWith("tab-a");
   });
 
-  it("names a channel pane's tab by the session title the daemon lists it under", () => {
-    render(
-      <TabBar
-        tabs={[terminalTab("tab-a", "maho")]}
-        activeTabId="tab-a"
-        onActivate={vi.fn()}
-        onClose={vi.fn()}
-        rolePaneOfTab={() => ({ pane: { role: "channel", name: "#eng · Engineering" }, running: true })}
-        onAdd={vi.fn()}
-      />,
-    );
-
-    expect(getTab("#eng · Engineering")).toBeInTheDocument();
-  });
-
-  it("never offers Reset Agent State on a role pane's tab, whose agent state is the hub's", () => {
-    render(
-      <TabBar
-        tabs={[terminalTab("tab-a", "main")]}
-        activeTabId="tab-a"
-        onActivate={vi.fn()}
-        onClose={vi.fn()}
-        onResetAgentState={vi.fn()}
-        rolePaneOfTab={() => ({ pane: { role: "worker", name: "fix login" }, running: true })}
-        onAdd={vi.fn()}
-      />,
-    );
-
-    fireEvent.contextMenu(getTab("fix login"));
-    expect(findEntryRecursively(menuItems(), "reset-agent-state")).toBeUndefined();
-  });
-
-  it("hides a pinned role pane's tab from its menu, since hiding loses nothing", () => {
-    const onClose = vi.fn();
-    render(
-      <TabBar
-        tabs={[terminalTab("tab-a", "main", true)]}
-        activeTabId="tab-a"
-        onActivate={vi.fn()}
-        onClose={onClose}
-        rolePaneOfTab={() => ({ pane: { role: "supervisor" }, running: true })}
-        onAdd={vi.fn()}
-      />,
-    );
-
-    fireEvent.contextMenu(getTab("main"));
-    expect(menuItem("close")).toMatchObject({ label: "Hide Tab", enabled: true });
-    clickMenuItem("close");
-    expect(onClose).toHaveBeenCalledWith("tab-a");
-  });
-
   it("no longer offers copy-debug-info in the terminal tab menu", () => {
     render(
       <TabBar

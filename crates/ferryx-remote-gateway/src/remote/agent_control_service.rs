@@ -2172,11 +2172,6 @@ async fn spawn_agent(
     };
     // Recorded before the pane exists. A store that cannot be written does not refuse the spawn:
     // the prompt's result is then Unknown. Only the same id with another brief refuses it.
-    // Only a pane without a parent can be a role pane (`SessionService::role_pane`).
-    let role = profile
-        .as_ref()
-        .filter(|_| lineage.is_none())
-        .map(|profile| profile.role);
     let prompt_request_id = turns::spawn_prompt_id(&request_id);
     let prompt_record = match &prompt {
         Some(prompt) => turns::record_queued(state, &prompt_request_id, "", prompt, None).await?,
@@ -2209,20 +2204,23 @@ async fn spawn_agent(
         record.attach(&session_id).await;
     }
     drop(admission);
-    state.emit_desktop_event(
-        AGENT_SPAWNED_EVENT,
-        serde_json::json!({
-            "sessionId": session_id,
-            "parentSessionId": lineage.as_ref().map(|lineage| lineage.parent.clone()),
-            "depth": lineage.as_ref().map_or(0, |lineage| lineage.depth),
-            "workspaceId": workspace_id,
-            "cwd": cwd,
-            "agent": spec.id,
-            "name": name,
-            "role": role,
-            "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
-        }),
-    );
+    // The desktop adopts a spawned pane as a tab; the supervisor's work (a pane its hub launched
+    // and the panes those start) is in no person's layout, so it is not announced.
+    if sessions.shown_to_people(&session_id) {
+        state.emit_desktop_event(
+            AGENT_SPAWNED_EVENT,
+            serde_json::json!({
+                "sessionId": session_id,
+                "parentSessionId": lineage.as_ref().map(|lineage| lineage.parent.clone()),
+                "depth": lineage.as_ref().map_or(0, |lineage| lineage.depth),
+                "workspaceId": workspace_id,
+                "cwd": cwd,
+                "agent": spec.id,
+                "name": name,
+                "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
+            }),
+        );
+    }
     if let Some(prompt) = prompt {
         let state = Arc::clone(state);
         let session_id = session_id.clone();

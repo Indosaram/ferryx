@@ -133,11 +133,9 @@ fn session_labels_are_optional_and_roundtrip() {
     assert_eq!(parsed.thread_title, None);
     assert_eq!(parsed.foreground, None);
     assert_eq!(parsed.launch_provider_session, None);
-    assert_eq!(parsed.role_pane, None, "an older host names no role pane");
     assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
 
     let mut labelled = legacy.clone();
-    labelled["rolePane"] = json!({"role": "supervisor"});
     labelled["threadTitle"] = json!("fix the login bug");
     labelled["foreground"] = json!({"name": "bun dev", "shell": false});
     labelled["launchProviderSession"] = json!({"key": "session_id", "id": "started-with"});
@@ -147,13 +145,6 @@ fn session_labels_are_optional_and_roundtrip() {
     )
     .unwrap();
     assert_eq!(parsed.thread_title.as_deref(), Some("fix the login bug"));
-    assert_eq!(
-        parsed.role_pane,
-        Some(ferryx_agent_control_proto::RolePane {
-            role: ferryx_agent_control_proto::LaunchRole::Supervisor,
-            name: None,
-        })
-    );
     assert_eq!(
         parsed.foreground,
         Some(ForegroundProgram {

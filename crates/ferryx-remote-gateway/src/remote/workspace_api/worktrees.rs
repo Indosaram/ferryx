@@ -370,6 +370,31 @@ fn fold_path_text(raw: &str) -> String {
     }
 }
 
+/// A delete preview's live panes: the ones a person may see, and whether the supervisor's work
+/// runs there too (which blocks the delete the same way, see [`busy_code`]).
+fn preview_sessions(
+    state: &RemoteGatewayState,
+    path: &std::path::Path,
+) -> Result<(Vec<String>, bool), String> {
+    let backend = &state.machine_services.as_ref().expect("services").sessions;
+    let (shown, hidden): (Vec<String>, Vec<String>) = sessions(state, path)?
+        .into_iter()
+        .partition(|id| backend.shown_to_people(id));
+    Ok((shown, !hidden.is_empty()))
+}
+
+/// The refusal for a delete while panes still run in the worktree: the supervisor's work when any
+/// of them is one of its panes (they are in no listing a person reads, so naming terminals would
+/// send him looking for ones he cannot find), else `WORKTREE_BUSY`.
+fn busy_code(state: &RemoteGatewayState, live: &[String]) -> &'static str {
+    let backend = &state.machine_services.as_ref().expect("services").sessions;
+    if live.iter().any(|id| !backend.shown_to_people(id)) {
+        ferryx_foundation::role_pane_codes::WORKTREE_SUPERVISOR_WORK
+    } else {
+        "WORKTREE_BUSY"
+    }
+}
+
 pub fn sessions(state: &RemoteGatewayState, path: &std::path::Path) -> Result<Vec<String>, String> {
     let backend = &state.machine_services.as_ref().expect("services").sessions;
     tokio::runtime::Handle::current().block_on(async {
@@ -491,12 +516,14 @@ pub async fn read(
                         (None, Some(code))
                     }
                 };
+                let (shown, supervisor_work) = preview_sessions(state, path)?;
                 return Ok(serde_json::json!({"revision":revision, "dirtyInspection":"unavailable", "dirtyFiles":null, "dirtyCount":null,
-                    "branchDeletion":branch, "branchDeletionError":branch_error, "locked":row.locked, "prunable":row.prunable, "liveSessionIds":sessions(state, path)?}));
+                    "branchDeletion":branch, "branchDeletionError":branch_error, "locked":row.locked, "prunable":row.prunable, "liveSessionIds":shown, "supervisorWork":supervisor_work}));
             }
             let dirty = manager.check_dirty(path).map_err(domain)?;
             let branch = manager.branch_deletion_preview(path).map_err(domain)?;
-            Ok::<_, String>(serde_json::json!({"revision":revision, "dirtyFiles":dirty.files, "dirtyCount":dirty.files.len(), "branchDeletion":branch, "locked":row.locked, "prunable":row.prunable, "liveSessionIds":sessions(state, path)?}))
+            let (shown, supervisor_work) = preview_sessions(state, path)?;
+            Ok::<_, String>(serde_json::json!({"revision":revision, "dirtyFiles":dirty.files, "dirtyCount":dirty.files.len(), "branchDeletion":branch, "locked":row.locked, "prunable":row.prunable, "liveSessionIds":shown, "supervisorWork":supervisor_work}))
         });
         match result {
             Ok(value) => response(200, value),
@@ -619,6 +646,20 @@ pub async fn owner_mutation(
                         }));
                     }
                     let live_session_ids = sessions(&state, &path)?;
+                    if busy_code(&state, &live_session_ids)
+                        == ferryx_foundation::role_pane_codes::WORKTREE_SUPERVISOR_WORK
+                    {
+                        return Ok(crate::daemon::protocol::DaemonResponse::WorktreeError {
+                            error: ferryx_foundation::ipc_error::IpcError::new(
+                                ferryx_foundation::ipc_error::IpcErrorCode::Custom(
+                                    ferryx_foundation::role_pane_codes::WORKTREE_SUPERVISOR_WORK
+                                        .into(),
+                                ),
+                                "The supervisor's work is still running in this worktree. Delete it once that work has ended.",
+                            )
+                            .with_details(serde_json::json!({ "path": path })),
+                        });
+                    }
                     if !live_session_ids.is_empty() {
                         return Ok(typed(WorktreeError::WorktreeBusy {
                             path,
@@ -764,8 +805,9 @@ pub async fn legacy(
                     if canonical != path || canonical == manager.repo_root() {
                         return Err("INVALID_WORKTREE".into());
                     }
-                    if !sessions(&state, &path)?.is_empty() {
-                        return Err("WORKTREE_BUSY".into());
+                    let live = sessions(&state, &path)?;
+                    if !live.is_empty() {
+                        return Err(busy_code(&state, &live).into());
                     }
                     let row = crate::worktree::git_worktree_list(manager.repo_root())
                         .map_err(domain)?
@@ -942,8 +984,9 @@ pub async fn mutate_worktree(
                         if user_lock(row.locked.as_deref()).is_some() {
                             return Err("WORKTREE_LOCKED".into());
                         }
-                        if !sessions(state, &path)?.is_empty() {
-                            return Err("WORKTREE_BUSY".into());
+                        let live = sessions(state, &path)?;
+                        if !live.is_empty() {
+                            return Err(busy_code(state, &live).into());
                         }
                         let destructive = payload.destructive == Some(true);
                         if !destructive {

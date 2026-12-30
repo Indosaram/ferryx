@@ -71,15 +71,6 @@ describe("endWorktreePanes", () => {
     expect(countWorktreePanes([state, state], worktree)).toEqual({ terminals: 3, agents: 0, elsewhere: 1 });
   });
 
-  it("leaves a role pane running and out of the count", async () => {
-    const supervisor = { ...pane("supervisor"), rolePane: { role: "supervisor" } } as TerminalSession;
-    const close = refusing({});
-    const state = { ...shown(supervisor, pane("live")), activityBySessionId: {} } as Parameters<typeof countWorktreePanes>[0][number];
-    expect(countWorktreePanes([state], worktree)).toEqual({ terminals: 1, agents: 0, elsewhere: 0 });
-    await expect(endWorktreePanes([state], worktree, close)).resolves.toBe(true);
-    expect(close.mock.calls).toEqual([["backend-live"]]);
-  });
-
   it("answers that this window has no pane there", async () => {
     await expect(endWorktreePanes([shown(pane("else", "running", "/repo"))], worktree, refusing({}))).resolves.toBe(false);
   });

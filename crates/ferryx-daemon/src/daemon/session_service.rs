@@ -438,6 +438,33 @@ pub fn transcript_floor_of(meta: Option<&StoredSessionMeta>) -> Option<std::time
     Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(created))
 }
 
+/// Whether a person may see this pane in a listing, as its metadata tells: the half of the one
+/// visibility rule ([`DaemonSessionService::shown_to_people`]) every listing meant for people
+/// applies (the desktop's session summaries, the machine inventory the phone, remote and paired
+/// clients read, `ferryx-cli session list` and the panes a worktree delete counts and ends). A pane the supervisor's hub launched,
+/// whatever its role, lives in the hub's own workspace and is left out, so a client that knows
+/// nothing of roles never shows or adopts it. A pane a person opened stays listed, also while the
+/// supervisor writes to it, and so does a continued History chat (it has no role). The supervisor
+/// screen reaches its own pane by id, never through a listing. A pane a hidden pane started (a
+/// worker's helper) is part of the same work and is hidden with it.
+pub fn shown_to_people(records: &HashMap<String, StoredSessionMeta>, session_id: &str) -> bool {
+    let mut id = session_id;
+    // Lineage is bounded by the spawn depth limit; the guard only stops a corrupt cycle.
+    for _ in 0..64 {
+        let Some(meta) = records.get(id) else {
+            return true;
+        };
+        if role_pane_of(meta).is_some() {
+            return false;
+        }
+        match &meta.lineage {
+            Some(lineage) => id = &lineage.parent,
+            None => return true,
+        }
+    }
+    true
+}
+
 /// See [`SessionService::role_pane`].
 pub fn role_pane_of(meta: &StoredSessionMeta) -> Option<ferryx_agent_control_proto::RolePane> {
     if meta.lineage.is_some() || meta.spawned_agent.is_none() {
@@ -1766,6 +1793,10 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
 
     fn session_is_held(&self, session_id: &str) -> bool {
         self.0.session_is_held(session_id)
+    }
+
+    fn shown_to_people(&self, session_id: &str) -> bool {
+        self.0.shown_to_people(session_id)
     }
 
     fn stop_role_panes<'a>(&'a self) -> futures_util::future::BoxFuture<'a, Vec<(String, String)>> {
@@ -3747,6 +3778,18 @@ impl DaemonSessionService {
         role_pane_of(metadata.get(session_id)?)
     }
 
+    /// See [`shown_to_people`]. A pane whose continuity record says the supervisor started it for
+    /// its own work (a worker, a pane a worker started, a lane shell) is hidden too: that record
+    /// outlives the process, so such a pane stays out of every listing while it waits for its
+    /// restore after a crash, when its metadata is gone.
+    pub fn shown_to_people(&self, session_id: &str) -> bool {
+        shown_to_people(&self.session_metadata.read(), session_id)
+            && !self
+                .pane_records
+                .get(session_id)
+                .is_some_and(|record| super::pane_continuity::records::is_background(&record))
+    }
+
     /// Whether a pane whose conversation is not known yet may be shown the newest transcript of
     /// its folder, and how old that transcript may be. `None` for a supervisor, channel, person,
     /// worker or job pane: another pane's chat, the owner's private one included, could be there.
@@ -3811,7 +3854,6 @@ impl DaemonSessionService {
         let mut listing: Option<Option<crate::terminal::foreground::ProcessSnapshot>> = None;
         for session in sessions.iter_mut().filter(|session| session.running) {
             let id = session.target.session_id.clone();
-            session.role_pane = self.role_pane(&id);
             if session.provider_session.is_none() {
                 session.launch_provider_session = self.session_launch_provider_session(&id);
             }
@@ -4221,7 +4263,6 @@ impl DaemonSessionService {
                 thread_title: None,
                 foreground: None,
                 launch_provider_session: None,
-                role_pane: None,
                 continuity: None,
             });
         }
@@ -4255,7 +4296,6 @@ impl DaemonSessionService {
                 thread_title: None,
                 foreground: None,
                 launch_provider_session: None,
-                role_pane: None,
                 continuity: self.pane_continuity_of(session_id),
             });
         }
@@ -4355,7 +4395,6 @@ impl DaemonSessionService {
                     thread_title: None,
                     foreground: None,
                     launch_provider_session: None,
-                    role_pane: None,
                     continuity: self.pane_continuity_of(session_id),
                 });
             }
@@ -4382,7 +4421,6 @@ impl DaemonSessionService {
             thread_title: None,
             foreground: None,
             launch_provider_session: None,
-            role_pane: None,
             continuity: self.pane_continuity_of(session_id),
         })
     }
@@ -6725,6 +6763,8 @@ impl DaemonSessionService {
                 cwds.entry(id).or_insert(Some(PathBuf::from(record.cwd)));
             }
         }
+        // The supervisor's panes are not the project's: no worktree delete counts or ends them.
+        cwds.retain(|id, _| self.shown_to_people(id));
         if crate::ssh::projects::is_remote(workspace_id) {
             // After a restart only the durable record still ties an SSH pane to its project.
             let panes = self.paired_ssh_panes_path();
@@ -8057,7 +8097,6 @@ impl DaemonSessionService {
                             thread_title: None,
                             foreground: None,
                             launch_provider_session: None,
-                            role_pane: None,
                             continuity: None,
                         },
                         exit: None,

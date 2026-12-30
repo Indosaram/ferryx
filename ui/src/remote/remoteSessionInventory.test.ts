@@ -127,19 +127,17 @@ describe("parseSessionsPayload", () => {
     expect(byId.get("s-root-done")).not.toHaveProperty("foreground");
   });
 
-  it("carries a role pane, and an older host or an unknown role gives none", () => {
+  it("leaves out the supervisor's panes a host built before they left its listing still names", () => {
     const payload = boundaryPayload();
     Object.assign(payload.sessions[0]!, { rolePane: { role: "supervisor" } });
-    Object.assign(payload.sessions[1]!, { rolePane: { role: "channel", name: " slack:#ops " } });
     Object.assign(payload.sessions[3]!, { rolePane: { role: "janitor" } });
     const result = parseSessionsPayload(MACHINE, payload);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    const byId = new Map(result.inventory.entries.map((entry) => [entry.sessionId, entry]));
-    expect(byId.get("s-1a-working")?.rolePane).toEqual({ role: "supervisor" });
-    expect(byId.get("s-1b-waiting")?.rolePane).toEqual({ role: "channel", name: "slack:#ops" });
-    expect(byId.get("s-docs-working")).not.toHaveProperty("rolePane");
-    expect(byId.get("s-root-done")).not.toHaveProperty("rolePane");
+    const ids = result.inventory.entries.map((entry) => entry.sessionId);
+    expect(ids).not.toContain("s-1a-working");
+    expect(ids).not.toContain("s-docs-working");
+    expect(ids).toEqual(expect.arrayContaining(["s-1b-waiting", "s-root-done"]));
   });
 
   it("reports an invalid payload instead of treating it as an empty machine", () => {

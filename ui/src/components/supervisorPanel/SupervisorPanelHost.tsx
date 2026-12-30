@@ -53,6 +53,7 @@ import { desktopProjectMemoryActions } from '../../lib/supervisorSetup';
 import type { ProjectMemoryActions } from '../../lib/projectMemory';
 import { ProjectMemorySwitches } from '../supervisor/ProjectMemorySwitches';
 import { CHAT_COPY } from '../../remote/chat/chatCopy';
+import { desktopSupervisorSession } from '../../lib/supervisorSession';
 
 export type SupervisorPanelHostProps = {
   onFocusSession: (sessionRef: SessionRef) => void;
@@ -762,6 +763,7 @@ export function SupervisorPanelHost({
           feed={sidebarFeed}
           decisionItems={decisionItems}
           onOpenSession={awayBot ? undefined : onFocusSession}
+          supervisorSession={awayBot ? undefined : (verb) => desktopSupervisorSession(verb, sidebarChatClient.botId)}
           voicePort={awayBot || readOnlySidebar ? null : resolvedVoicePort}
           active={isVisible}
           readOnly={false}

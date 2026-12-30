@@ -850,7 +850,6 @@ async fn recover_keeper_session(
         thread_title: None,
         foreground: None,
         launch_provider_session: None,
-        role_pane: None,
         continuity: None,
     };
     service
