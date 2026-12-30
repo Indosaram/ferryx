@@ -1025,7 +1025,7 @@ mod w3_mbox_perf_tests {
             guard.clone()
         }
     }
-    unsafe extern "C" fn capture_cb(user_data: *mut c_void, ok: bool, payload: *const c_char) {
+    unsafe extern "C" fn capture_cb(ok: bool, payload: *const c_char, user_data: *mut c_void) {
         let pair = Arc::from_raw(user_data as *const (Mutex<Option<(bool, String)>>, Condvar));
         let text = if payload.is_null() {
             String::new()
