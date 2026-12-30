@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use ferryx_rd_app::frame_queue::{FrameQueue, FrameQueueConfig, PlayoutMode, QueuedFrame};
 use ferryx_rd_app::{ClientSession, PairingRecord, ReconnectState, SessionEvent};
-#[cfg(not(target_os = "macos"))]
-use ferryx_rd_decode::DecodedVideoFrame;
-use ferryx_rd_decode::{detect_codec, CodecKind, HardwareAcceleration, HevcDecoder, Nv12FrameRef};
+use ferryx_rd_decode::{
+    detect_codec, CodecKind, DecodedVideoFrame, HardwareAcceleration, HevcDecoder, Nv12FrameRef,
+};
 use ferryx_rd_proto::{
     ControlMessage, DisplayModeStatus, StreamCodecPreference, StreamOptionsActive,
     StreamOptionsRequest,
