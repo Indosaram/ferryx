@@ -83,7 +83,10 @@ async fn hub_row(hold: HubHold) -> Option<String> {
         }
         Err(reason)
             if row.state == MessageState::Typed
-                || !row.detail.as_deref().is_some_and(|detail| detail.starts_with(reason)) =>
+                || !row
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with(reason)) =>
         {
             problems.push(format!(
                 "a held message must name {reason}: {:?} {:?}",
