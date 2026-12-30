@@ -23,9 +23,9 @@ inputs:
     required: false
     default: ferryx-sccache
   region:
-    description: S3 region (R2 takes auto)
+    description: S3 region; the cache server refuses requests signed for another one
     required: false
-    default: auto
+    default: garage
   use-ssl:
     description: Talk to the endpoint over TLS
     required: false
@@ -111,14 +111,14 @@ runs:
             ;;
         esac
         # A server that cannot start must fail the job here, not leave every rustc call to hang.
-        "$BIN" --start-server >/dev/null 2>&1 &
+        "$BIN" --start-server >"$TMPD/sccache-start.log" 2>&1 &
         start_pid=$!
         for _ in $(seq 60); do kill -0 "$start_pid" 2>/dev/null || break; sleep 1; done
         if kill -0 "$start_pid" 2>/dev/null; then
           kill "$start_pid" 2>/dev/null || true
           echo "::error::sccache: the server did not start within 60 s"; exit 1
         fi
-        wait "$start_pid" || { echo "::error::sccache: the server failed to start"; exit 1; }
+        wait "$start_pid" || { cat "$TMPD/sccache-start.log"; echo "::error::sccache: the server failed to start"; exit 1; }
         "$BIN" "$RUSTC" -vV >/dev/null || { echo "::error::sccache could not run rustc"; exit 1; }
         {
           echo "RUSTC_WRAPPER=$BIN"
