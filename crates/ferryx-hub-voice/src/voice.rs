@@ -6,6 +6,54 @@ const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com/v1";
 const DEFAULT_STT_MODEL: &str = "whisper-1";
 const DEFAULT_TTS_MODEL: &str = "tts-1";
 const DEFAULT_TTS_VOICE: &str = "alloy";
+#[cfg(feature = "hub-voice")]
+const SPEECH_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(feature = "hub-voice")]
+const SPEECH_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(feature = "hub-voice")]
+const SPEECH_HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[cfg(feature = "hub-voice")]
+pub(crate) fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(SPEECH_HTTP_TIMEOUT)
+            .connect_timeout(SPEECH_HTTP_CONNECT_TIMEOUT)
+            .pool_idle_timeout(SPEECH_HTTP_POOL_IDLE_TIMEOUT)
+            .build()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "falling back to default speech reqwest client");
+                reqwest::Client::new()
+            })
+    })
+}
+
+#[cfg(feature = "hub-voice")]
+pub(crate) fn shared_http_client_for(endpoint: &str) -> &'static reqwest::Client {
+    if is_loopback_http(endpoint) {
+        static NO_PROXY_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        NO_PROXY_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(SPEECH_HTTP_TIMEOUT)
+                .connect_timeout(SPEECH_HTTP_CONNECT_TIMEOUT)
+                .pool_idle_timeout(SPEECH_HTTP_POOL_IDLE_TIMEOUT)
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "falling back to default loopback speech reqwest client");
+                    reqwest::Client::new()
+                })
+        })
+    } else {
+        shared_http_client()
+    }
+}
+
+#[cfg(feature = "hub-voice")]
+pub(crate) fn is_loopback_http(endpoint: &str) -> bool {
+    endpoint.starts_with("http://127.0.0.1") || endpoint.starts_with("http://localhost")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpeechEndpoint {
@@ -348,12 +396,9 @@ pub async fn synthesize_pcm(
         voice: &'a str,
         response_format: &'static str,
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|error| error.to_string())?;
-    let response = client
-        .post(tts_url(endpoint))
+    let url = tts_url(endpoint);
+    let response = shared_http_client_for(&url)
+        .post(url)
         .bearer_auth(&endpoint.api_key)
         .json(&Request {
             model: &endpoint.model,
@@ -400,7 +445,8 @@ fn duration_ms(lookup: &dyn Fn(&str) -> Option<String>, name: &str, default_ms: 
 
 #[cfg(feature = "hub-voice")]
 pub async fn transcribe(endpoint: &SpeechEndpoint, wav: &[u8]) -> Result<String, String> {
-    let client = reqwest::Client::new();
+    let url = stt_url(endpoint);
+    let client = shared_http_client_for(&url);
     let part = reqwest::multipart::Part::bytes(wav.to_vec())
         .file_name("audio.wav")
         .mime_str("audio/wav")
@@ -409,7 +455,7 @@ pub async fn transcribe(endpoint: &SpeechEndpoint, wav: &[u8]) -> Result<String,
         .text("model", endpoint.model.clone())
         .part("file", part);
     let response = client
-        .post(stt_url(endpoint))
+        .post(url)
         .bearer_auth(&endpoint.api_key)
         .multipart(form)
         .send()
@@ -530,5 +576,54 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[cfg(feature = "hub-voice")]
+    #[test]
+    fn shared_http_client_reuses_pool_and_isolates_loopback_no_proxy() {
+        let a = shared_http_client();
+        let b = shared_http_client();
+        assert!(std::ptr::eq(a, b));
+
+        let remote_a = shared_http_client_for("https://api.openai.com/v1/audio/speech");
+        assert!(std::ptr::eq(a, remote_a));
+
+        let local_a = shared_http_client_for("http://127.0.0.1:8080/audio/speech");
+        let local_b = shared_http_client_for("http://localhost:8080/audio/transcriptions");
+        assert!(std::ptr::eq(local_a, local_b));
+        assert!(!std::ptr::eq(a, local_a));
+
+        assert!(is_loopback_http("http://127.0.0.1:1234/v1"));
+        assert!(is_loopback_http("http://localhost/v1"));
+        assert!(!is_loopback_http("https://api.openai.com/v1"));
+        assert!(!is_loopback_http(""));
+    }
+
+    #[cfg(feature = "hub-voice")]
+    #[test]
+    #[ignore = "10WH benchmark"]
+    #[allow(clippy::print_stdout)]
+    fn bench_shared_http_client_vs_per_call_builder() {
+        let iterations = 200u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iterations {
+            let client = reqwest::Client::builder()
+                .timeout(SPEECH_HTTP_TIMEOUT)
+                .build()
+                .expect("client build");
+            std::hint::black_box(client);
+        }
+        let unpooled_us = t0.elapsed().as_micros();
+
+        let _ = shared_http_client();
+        let t1 = std::time::Instant::now();
+        for _ in 0..iterations {
+            let client = shared_http_client();
+            std::hint::black_box(client);
+        }
+        let pooled_us = t1.elapsed().as_micros();
+        println!(
+            "10WH_BENCH ferryx_hub_voice.shared_http_client iterations={iterations} unpooled_us={unpooled_us} pooled_us={pooled_us}"
+        );
     }
 }

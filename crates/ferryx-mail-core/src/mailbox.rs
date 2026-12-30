@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 use crate::folder_normalize::FolderMetadata;
-use crate::imap_client::{BodyFetchWithMdn, ImapEnvelope, ImapSearchCriteria, UidFlagsSnapshot};
+use crate::imap_client::{
+    BodyFetchWithMdn, FolderStatus, ImapEnvelope, ImapSearchCriteria, UidFlagsSnapshot,
+};
 use crate::models::account::Encryption;
 use crate::smtp_client::{CalendarAlternativePart, ComposeAttachment};
 
@@ -270,6 +272,12 @@ pub trait MailboxBackend: Send {
 
     fn folder_epoch(&mut self, folder: &str) -> Result<u32, AppError>;
 
+    /// Lightweight folder status (`UIDVALIDITY`, `UIDNEXT`, `MESSAGES`, `HIGHESTMODSEQ`),
+    /// when supported by the backend, used to skip redundant envelope re-fetches.
+    fn folder_status(&mut self, _folder: &str) -> Result<Option<FolderStatus>, AppError> {
+        Ok(None)
+    }
+
     /// Verifies the epoch before a mutation addresses messages by id.
     fn validate_epoch(&mut self, folder: &str, expected: u32) -> Result<(), AppError> {
         if expected == 0 || self.folder_epoch(folder)? != expected {
@@ -292,6 +300,19 @@ pub trait MailboxBackend: Send {
         folder: &str,
         message: &MessageRef,
     ) -> Result<Option<BodyFetchWithMdn>, AppError>;
+
+    /// Like [`Self::fetch_body`], with optional size and attachment hints from the local store
+    /// so small attachment-free messages avoid an extra `BODYSTRUCTURE` probe roundtrip.
+    fn fetch_body_hinted(
+        &mut self,
+        folder: &str,
+        message: &MessageRef,
+        size_hint: Option<u64>,
+        has_attachments: bool,
+    ) -> Result<Option<BodyFetchWithMdn>, AppError> {
+        let _ = (size_hint, has_attachments);
+        self.fetch_body(folder, message)
+    }
 
     /// `part_id` is the one the message's envelope listed.
     fn fetch_attachment(

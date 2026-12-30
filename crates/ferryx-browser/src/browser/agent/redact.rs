@@ -12,23 +12,33 @@ use regex::Regex;
 /// Replacement for a redacted value.
 pub const REDACTED: &str = "[redacted]";
 
-static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
-        // Authorization header values.
-        r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}",
-        // JSON Web Tokens.
-        r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}",
-        // Well-known API key shapes.
-        r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}",
-        r"\bgh[pousr]_[A-Za-z0-9]{20,}",
-        r"\bgithub_pat_[A-Za-z0-9_]{20,}",
-        r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
-        r"\bAKIA[0-9A-Z]{16}\b",
-        r"\bAIza[0-9A-Za-z_-]{35}\b",
-    ]
-    .iter()
-    .map(|pattern| Regex::new(pattern).expect("valid secret pattern"))
-    .collect()
+/// Shortest possible match across all secret patterns (`xox[abprs]-` + 10 chars = 15 bytes).
+const MIN_SECRET_LEN: usize = 15;
+
+/// Shortest possible match for [`OPAQUE_TOKEN`].
+const MIN_OPAQUE_LEN: usize = 32;
+
+/// Combined single-pass regex for all well-known secret shapes (preserving per-pattern case
+/// sensitivity: only `bearer` is case-insensitive).
+static SECRET_PATTERNS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        [
+            // Authorization header values.
+            r"(?i:\bbearer\s+[A-Za-z0-9._~+/=-]{16,})",
+            // JSON Web Tokens.
+            r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}",
+            // Well-known API key shapes.
+            r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}",
+            r"\bgh[pousr]_[A-Za-z0-9]{20,}",
+            r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+            r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
+            r"\bAKIA[0-9A-Z]{16}\b",
+            r"\bAIza[0-9A-Za-z_-]{35}\b",
+        ]
+        .join("|")
+        .as_str(),
+    )
+    .expect("valid combined secret pattern")
 });
 
 /// A run of 32+ token characters; redacted when it looks random (see [`looks_opaque`]).
@@ -38,28 +48,41 @@ static OPAQUE_TOKEN: LazyLock<Regex> =
 /// An opaque token rather than a slug or a long word: digit-heavy (hex ids), or mixed case
 /// with digits and no word separators (base64-style keys).
 fn looks_opaque(candidate: &str) -> bool {
-    let digits = candidate.chars().filter(char::is_ascii_digit).count();
-    let letters = candidate.chars().filter(char::is_ascii_alphabetic).count();
+    let mut digits = 0usize;
+    let mut letters = 0usize;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_dash = false;
+    for b in candidate.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b.is_ascii_uppercase() {
+            letters += 1;
+            has_upper = true;
+        } else if b.is_ascii_lowercase() {
+            letters += 1;
+            has_lower = true;
+        } else if b == b'-' {
+            has_dash = true;
+        }
+    }
     if letters < 6 || digits == 0 {
         return false;
     }
-    let mixed_case = candidate.chars().any(|c| c.is_ascii_uppercase())
-        && candidate.chars().any(|c| c.is_ascii_lowercase())
-        && !candidate.contains('-');
+    let mixed_case = has_upper && has_lower && !has_dash;
     digits * 5 >= candidate.len() || mixed_case
 }
 
 /// Redacts secrets in page text.
 pub fn redact_text(text: &str) -> Cow<'_, str> {
-    let mut out = Cow::Borrowed(text);
-    for pattern in SECRET_PATTERNS.iter() {
-        if pattern.is_match(&out) {
-            out = Cow::Owned(pattern.replace_all(&out, REDACTED).into_owned());
-        }
+    if text.len() < MIN_SECRET_LEN {
+        return Cow::Borrowed(text);
     }
-    if OPAQUE_TOKEN
-        .find_iter(&out)
-        .any(|found| looks_opaque(found.as_str()))
+    let mut out = SECRET_PATTERNS.replace_all(text, REDACTED);
+    if out.len() >= MIN_OPAQUE_LEN
+        && OPAQUE_TOKEN
+            .find_iter(&out)
+            .any(|found| looks_opaque(found.as_str()))
     {
         let replaced = OPAQUE_TOKEN.replace_all(&out, |caps: &regex::Captures<'_>| {
             let found = &caps[0];
@@ -253,6 +276,73 @@ mod tests {
         assert_eq!(
             redact_url("not a url Bearer abcdefghij0123456"),
             "not a url [redacted]"
+        );
+    }
+
+    #[test]
+    fn fast_path_and_all_secret_patterns_parity() {
+        // Strings shorter than MIN_SECRET_LEN return borrowed unchanged.
+        for short in ["", "ok", "text/html", "max-age=3600", "12345678901234"] {
+            assert!(short.len() < MIN_SECRET_LEN);
+            assert!(matches!(redact_text(short), Cow::Borrowed(s) if s == short));
+        }
+        // Shortest possible pattern: xoxb- + 10 chars = 15 bytes.
+        assert_eq!(redact_text("xoxb-1234567890"), REDACTED);
+        assert_eq!(redact_text("xoxp-abcdefghij"), REDACTED);
+        assert_eq!(redact_text("xoxa-0123456789"), REDACTED);
+        assert_eq!(redact_text("xoxr-0123456789"), REDACTED);
+        assert_eq!(redact_text("xoxs-0123456789"), REDACTED);
+        // Case-insensitive bearer, case-sensitive other prefixes.
+        let bearer = ["BEARER ", "abcdefghijklmnop"].concat();
+        assert_eq!(redact_text(&bearer), REDACTED);
+        assert_eq!(redact_text("pk-ABCDEFGHIJKLMNOP"), REDACTED);
+        assert_eq!(redact_text("rk-ABCDEFGHIJKLMNOP"), REDACTED);
+        assert_eq!(redact_text("gho_ABCDEFGHIJKLMNOPQRST"), REDACTED);
+        assert_eq!(redact_text("ghu_ABCDEFGHIJKLMNOPQRST"), REDACTED);
+        assert_eq!(redact_text("ghs_ABCDEFGHIJKLMNOPQRST"), REDACTED);
+        assert_eq!(redact_text("ghr_ABCDEFGHIJKLMNOPQRST"), REDACTED);
+        assert_eq!(redact_text("github_pat_ABCDEFGHIJKLMNOPQRST"), REDACTED);
+        assert_eq!(
+            redact_text("AIza01234567890123456789012345678901234"),
+            REDACTED
+        );
+        // Case sensitivity preserved for non-bearer patterns.
+        let non_match_case = "akia0123456789012345";
+        assert_eq!(redact_text(non_match_case), non_match_case);
+        // Non-opaque long words and slugs stay borrowed.
+        let slug = "getting-started-with-rust-2024-edition-guide";
+        assert!(matches!(redact_text(slug), Cow::Borrowed(s) if s == slug));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_redact_text_headers() {
+        let headers = [
+            "text/html; charset=utf-8",
+            "application/json",
+            "gzip, deflate, br",
+            "no-cache, no-store",
+            "max-age=3600",
+            "keep-alive",
+            "same-origin",
+            "nosniff",
+            "DENY",
+            "https://app.example.test/api/v1/items?page=2&sort=asc",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36",
+            "getting-started-with-rust-2024-edition-guide",
+        ];
+        let iters = 500usize * 25;
+        let start = std::time::Instant::now();
+        let mut owned = 0usize;
+        for i in 0..iters {
+            if matches!(redact_text(headers[i % headers.len()]), Cow::Owned(_)) {
+                owned += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "10WH_BENCH redact_text_single_pass iters={iters} elapsed_ms={:.3} owned={owned}",
+            elapsed.as_secs_f64() * 1000.0
         );
     }
 }

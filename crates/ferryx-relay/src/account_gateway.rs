@@ -769,31 +769,17 @@ impl LocalAccountGateway {
         let account = Arc::clone(&self.account);
         store_task(move || {
             let now = ferryx_account::billing::routes::billing_now();
-            ferryx_account::billing::routes::evaluate_in_store_if_dirty(&account, |store| {
-                let index = ferryx_account::billing::routes::BillingIndex::build(store);
-                let mut dirty = Vec::new();
-                let mut dirty_owners = HashSet::new();
-                let map = owner_user_ids
-                    .into_iter()
-                    .map(|owner| {
-                        let (entitlement, transition) =
-                            index.evaluate_user_transition(store, &owner, now);
-                        let stopped_at = transition
-                            .as_ref()
-                            .and_then(|t| t.stopped_at)
-                            .or_else(|| index.owner_stopped_at(store, &owner));
-                        if let Some(record) = transition {
-                            if dirty_owners.insert(record.owner_key.clone()) {
-                                dirty.push(record);
-                            }
-                        }
-                        let access = remote_access(&entitlement, || stopped_at);
-                        (owner, access.map(grace_left))
-                    })
-                    .collect();
-                (map, dirty)
-            })
-            .map_err(refused)
+            let owners: Vec<String> = owner_user_ids.into_iter().collect();
+            let evaluated =
+                ferryx_account::billing::routes::evaluate_owners_batch(&account, &owners, now)
+                    .map_err(refused)?;
+            Ok(evaluated
+                .into_iter()
+                .map(|(owner, (entitlement, stopped_at))| {
+                    let access = remote_access(&entitlement, || stopped_at);
+                    (owner, access.map(grace_left))
+                })
+                .collect())
         })
         .await
     }
@@ -1862,8 +1848,8 @@ fn answer_supervisor_bot(
 
 /// Blocking half of [`AccountGateway::suspension_targets`]: resolves every candidate machine
 /// to its account record, evaluates each distinct owner once at `now`, and returns the
-/// machines owned by an owner whose grace period has ended. All of it is one store transaction,
-/// however many machines this relay and its data nodes hold.
+/// machines owned by an owner whose grace period has ended. Uses targeted indexed SQL and
+/// writes ONLY `billing_states` rows that transitioned (zero writes when steady).
 ///
 /// A store read error is never defaulted to healthy: the next tick retries.
 fn suspension_targets(
@@ -1871,31 +1857,10 @@ fn suspension_targets(
     candidates: &[String],
     now: u64,
 ) -> Result<SuspensionTargets, ferryx_account::service::ApiError> {
-    ferryx_account::billing::routes::evaluate_in_store_if_dirty(account, |store| {
-        let index = ferryx_account::billing::routes::BillingIndex::build(store);
-        let dirty = std::cell::RefCell::new(Vec::new());
-        let dirty_owners = std::cell::RefCell::new(HashSet::new());
-        let targets = suspension_targets_with(
-            candidates,
-            |machine_id| {
-                Ok(index
-                    .machine_owner(machine_id)
-                    .map(|(mid, owner)| (mid.to_string(), owner.to_string())))
-            },
-            |owner_user_id| {
-                let (entitlement, transition) =
-                    index.evaluate_user_transition(store, owner_user_id, now);
-                if let Some(record) = transition {
-                    if dirty_owners.borrow_mut().insert(record.owner_key.clone()) {
-                        dirty.borrow_mut().push(record);
-                    }
-                }
-                Ok(entitlement.status
-                    == ferryx_remote_core::billing::entitlement::EntitlementStatus::Stopped)
-            },
-        );
-        (targets, dirty.into_inner())
-    })
+    let (owners, machines) = ferryx_account::billing::routes::evaluate_machines_for_suspension(
+        account, candidates, now,
+    )?;
+    Ok(SuspensionTargets { owners, machines })
 }
 
 /// [`suspension_targets`] over injected reads: `machine` resolves a candidate to its

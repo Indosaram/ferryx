@@ -892,6 +892,52 @@ impl Inventory {
             .insert(id.to_owned(), self.next_generation(id)?);
         self.commit(candidate, id)
     }
+
+    /// Forgets multiple hosts in one atomic inventory commit and one SSH-alias update, skipping
+    /// any target whose generation went stale since the caller's snapshot. Returns the
+    /// `(host_id, expected_generation)` pairs that were actually forgotten.
+    pub fn forget_many(&mut self, targets: &[(String, Epoch)]) -> Result<Vec<(String, Epoch)>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.fenced.is_some() {
+            return Err(InventoryError::Unavailable);
+        }
+        let mut candidate = self.disk.clone();
+        let mut forgotten: Vec<(String, Epoch)> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (id, generation) in targets {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            match self.validate_generation(id, *generation) {
+                Ok(()) => {}
+                Err(InventoryError::StaleGeneration) => continue,
+                Err(error) => return Err(error),
+            }
+            let next_gen = self.next_generation(id)?;
+            candidate.hosts.remove(id);
+            candidate.generations.insert(id.clone(), next_gen);
+            forgotten.push((id.clone(), *generation));
+        }
+        if forgotten.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.update_ssh_aliases(|aliases| {
+            let mut changed = false;
+            for (id, _) in &forgotten {
+                if aliases.remove(id).is_some() {
+                    changed = true;
+                }
+            }
+            changed
+        })?;
+        self.write_disk(candidate)?;
+        for (id, _) in &forgotten {
+            self.invalidate(id);
+        }
+        Ok(forgotten)
+    }
     /// Records the origins a host reported for itself, replacing whatever it reported before.
     ///
     /// Bound to the generation the publisher held when it observed them: once a host is
@@ -1077,6 +1123,105 @@ mod publish_origins_perf_tests {
         drop(store);
         let reopened = Inventory::open(root.path()).unwrap();
         assert_eq!(reopened.list()[0].published_origins, updated);
+        root.close().unwrap();
+    }
+
+    #[test]
+    fn forget_many_commits_once_skips_stale_and_invalidates_forgotten_leases() {
+        let root = tempfile::Builder::new()
+            .prefix("perf-forget-many-")
+            .tempdir()
+            .unwrap();
+        let mut store = Inventory::open(root.path()).unwrap();
+        let mut views = Vec::new();
+        for idx in 0..5usize {
+            let saved = store
+                .pair(&Pairing {
+                    relay_origin: "https://relay.example".into(),
+                    machine_id: format!("machine-{idx}"),
+                    display_label: format!("Machine {idx}"),
+                    grant_scope: GrantScope::Machine,
+                    device_token: format!("token-{idx}"),
+                })
+                .unwrap();
+            views.push(saved);
+        }
+        let lease_forgotten = store
+            .capture(&views[0].host_id, views[0].generation)
+            .unwrap();
+        let lease_stale = store
+            .capture(&views[2].host_id, views[2].generation)
+            .unwrap();
+        let lease_kept = store
+            .capture(&views[4].host_id, views[4].generation)
+            .unwrap();
+        let c_forgotten = lease_forgotten.cancellation();
+        let c_stale = lease_stale.cancellation();
+        let c_kept = lease_kept.cancellation();
+
+        // Forget 0, 1, 2 (with stale generation), 3, plus duplicate of 0.
+        let targets = vec![
+            (views[0].host_id.clone(), views[0].generation),
+            (views[0].host_id.clone(), views[0].generation),
+            (views[1].host_id.clone(), views[1].generation),
+            (views[2].host_id.clone(), Epoch(views[2].generation.0 + 99)),
+            (views[3].host_id.clone(), views[3].generation),
+        ];
+        let forgotten = store.forget_many(&targets).unwrap();
+        assert_eq!(forgotten.len(), 3);
+        assert_eq!(forgotten[0].0, views[0].host_id);
+        assert_eq!(forgotten[1].0, views[1].host_id);
+        assert_eq!(forgotten[2].0, views[3].host_id);
+        assert!(*c_forgotten.borrow(), "forgotten lease must be cancelled");
+        assert!(!*c_stale.borrow(), "stale-generation host must stay live");
+        assert!(!*c_kept.borrow(), "untargeted host must stay live");
+
+        // All-stale batch must be a clean no-op with zero disk writes.
+        let file = root.path().join(FILE_NAME);
+        let temp = file.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        let noop = store
+            .forget_many(&[(views[2].host_id.clone(), Epoch(999))])
+            .unwrap();
+        assert!(noop.is_empty());
+        std::fs::remove_dir(&temp).unwrap();
+
+        drop(store);
+        let reopened = Inventory::open(root.path()).unwrap();
+        let remaining: Vec<String> = reopened.list().into_iter().map(|row| row.host_id).collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&views[2].host_id));
+        assert!(remaining.contains(&views[4].host_id));
+        root.close().unwrap();
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_inventory_forget_many_100_hosts() {
+        let root = tempfile::Builder::new()
+            .prefix("bench-forget-many-")
+            .tempdir()
+            .unwrap();
+        let mut store = Inventory::open(root.path()).unwrap();
+        let mut targets = Vec::with_capacity(100);
+        for idx in 0..100usize {
+            let saved = store
+                .pair(&Pairing {
+                    relay_origin: "https://relay.example".into(),
+                    machine_id: format!("bench-machine-{idx:03}"),
+                    display_label: format!("Bench {idx:03}"),
+                    grant_scope: GrantScope::Machine,
+                    device_token: format!("bench-token-{idx:03}"),
+                })
+                .unwrap();
+            targets.push((saved.host_id, saved.generation));
+        }
+        let started = std::time::Instant::now();
+        let forgotten = store.forget_many(&targets).unwrap();
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(forgotten.len(), 100);
+        assert!(store.list().is_empty());
+        println!("10WH_BENCH inventory::forget_many hosts=100 elapsed_ms={elapsed_ms:.3}");
         root.close().unwrap();
     }
 }

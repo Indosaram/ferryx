@@ -8,7 +8,7 @@
 //!
 //! The session key is omo-gateway's. A session keeps the harness thread of its restricted turns
 //! (`metadata.guest_thread` in `sessions`). One turn per session runs at a time.
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -1457,12 +1457,11 @@ fn interim_route(text: &str, salience: Option<crate::report_gate::Salience>) -> 
 /// True when an interim text's prose is not in the owner's language. Code spans, links and
 /// identifiers (`wishket.ts`, paths, ids) are not prose and do not count.
 fn is_foreign_interim(text: &str) -> bool {
-    static NOT_PROSE: OnceLock<regex::Regex> = OnceLock::new();
-    let not_prose = NOT_PROSE.get_or_init(|| {
+    static NOT_PROSE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"`[^`]*`|<[^>\s]*>|https?://\S+|\S*\w[/._:@#=]\w\S*")
             .expect("valid prose regex")
     });
-    crate::locale::current().is_foreign_prose(&not_prose.replace_all(text, " "))
+    crate::locale::current().is_foreign_prose(&NOT_PROSE.replace_all(text, " "))
 }
 
 /// The session the report gate files a Slack turn's reports under.
@@ -1948,8 +1947,8 @@ async fn thread_replies_context(
     let rows: Vec<(String, String, String)> = match sqlx::query_as(
         "SELECT session_key, role, content FROM messages
          WHERE session_key <> ? AND role IN ('user', 'assistant')
-           AND julianday(created_at) > julianday(?)
-         ORDER BY sequence",
+           AND created_at > ?
+         ORDER BY +sequence",
     )
     .bind(&storage_key)
     .bind(since.to_rfc3339())
@@ -4420,5 +4419,98 @@ mod tests {
         .await;
         assert!(reply.unwrap().contains("codex"));
         assert!(unproven.1.runs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn thread_replies_context_uses_created_at_index_and_handles_utc_edge_cases() {
+        let pool = crate::storage::memory().await.unwrap();
+        let lead = SessionKey::new("slack", None::<String>, "D1", None::<String>, "UOWNER");
+        let thread = SessionKey::new("slack", None::<String>, "D1", Some("88.1"), "UOWNER");
+        let now = chrono::Utc::now();
+        let old_ts = (now - chrono::Duration::hours(25)).to_rfc3339();
+        let recent_z = (now - chrono::Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let recent_plus = (now - chrono::Duration::minutes(30)).to_rfc3339();
+
+        sqlx::query(
+            "INSERT INTO messages(id, session_key, role, content, sequence, created_at)
+             VALUES
+               ('m-old', ?, 'user', 'expired reply', 1, ?),
+               ('m-z', ?, 'user', 'recent z reply', 2, ?),
+               ('m-plus', ?, 'assistant', 'recent plus reply', 3, ?)",
+        )
+        .bind(thread.storage_key())
+        .bind(&old_ts)
+        .bind(thread.storage_key())
+        .bind(&recent_z)
+        .bind(thread.storage_key())
+        .bind(&recent_plus)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN
+             SELECT session_key, role, content FROM messages
+             WHERE session_key <> ? AND role IN ('user', 'assistant')
+               AND created_at > ?
+             ORDER BY +sequence",
+        )
+        .bind(lead.storage_key())
+        .bind((now - chrono::Duration::hours(THREAD_CONTEXT_HOURS)).to_rfc3339())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            plan.iter()
+                .any(|(_, _, _, detail)| detail.contains("idx_messages_created_at")),
+            "expected idx_messages_created_at in query plan, got {plan:?}"
+        );
+
+        let context = thread_replies_context(&pool, &lead, now).await.unwrap();
+        assert!(!context.contains("expired reply"), "{context}");
+        assert!(context.contains("recent z reply"), "{context}");
+        assert!(context.contains("recent plus reply"), "{context}");
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_thread_replies_context_sargable_index() {
+        use crate::storage::WriteTx;
+        let pool = crate::storage::memory().await.unwrap();
+        let lead = SessionKey::new("slack", None::<String>, "D1", None::<String>, "UOWNER");
+        let thread = SessionKey::new("slack", None::<String>, "D1", Some("99.1"), "UOWNER");
+        let now = chrono::Utc::now();
+        let old_ts = (now - chrono::Duration::hours(48)).to_rfc3339();
+        let recent_ts = (now - chrono::Duration::minutes(10)).to_rfc3339();
+
+        let mut tx = pool.begin_write().await.unwrap();
+        for i in 1..=20_000i64 {
+            let ts = if i > 19_990 { &recent_ts } else { &old_ts };
+            sqlx::query(
+                "INSERT INTO messages(id, session_key, role, content, sequence, created_at)
+                 VALUES(?, ?, 'user', 'bench payload', ?, ?)",
+            )
+            .bind(format!("bench-{i}"))
+            .bind(thread.storage_key())
+            .bind(i)
+            .bind(ts)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            let ctx = thread_replies_context(&pool, &lead, now).await;
+            assert!(ctx.is_some());
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH slack_turn_thread_replies_context rows=20000 iters=50 total_ms={elapsed_ms:.2} per_call_ms={:.3}",
+            elapsed_ms / 50.0
+        );
     }
 }

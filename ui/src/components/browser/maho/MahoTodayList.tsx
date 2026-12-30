@@ -4,6 +4,7 @@
 // keyed on the active Space and its rows carry the worktree tag (a browser tab
 // opened from a worktree split) plus hover close and a pin action.
 
+import { useCallback, useMemo } from "react";
 import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 
@@ -62,13 +63,22 @@ export function MahoTodayList({
   const selectedBrowserId = activeBrowserId ?? storeActiveBrowserId;
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "today" }) });
 
-  const activate = (browserId: string) => {
+  const activate = useCallback((browserId: string) => {
     if (onActivateTab) {
       onActivateTab(browserId);
       return;
     }
     store.touch(browserId);
-  };
+  }, [onActivateTab, store]);
+
+  const handleClose = useCallback((browserId: string) => {
+    closeMahoTabFromRow(store, browserId, onSessionClosed);
+  }, [onSessionClosed, store]);
+
+  const sortableItems = useMemo(
+    () => tabs.map((tab) => mahoDragId({ kind: "tab", tabId: tab.browserId })),
+    [tabs],
+  );
 
   return (
     <section
@@ -82,7 +92,7 @@ export function MahoTodayList({
         null
       ) : (
         <SortableContext
-          items={tabs.map((tab) => mahoDragId({ kind: "tab", tabId: tab.browserId }))}
+          items={sortableItems}
           strategy={verticalListSortingStrategy}
         >
           {tabs.map((tab) => (
@@ -93,7 +103,7 @@ export function MahoTodayList({
               sectionLabel="Today"
               active={tab.browserId === selectedBrowserId}
               onActivate={activate}
-              onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
+              onClose={handleClose}
               onOpenBesideTerminal={onOpenBesideTerminal}
               localWorkspaceKeys={localWorkspaceKeys}
               remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, localMachineId)}

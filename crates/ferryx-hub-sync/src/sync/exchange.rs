@@ -699,21 +699,29 @@ pub async fn import_from_hub(
     .await?;
     let ids: HashSet<&str> = memories.iter().map(|m| m.memory_id.as_str()).collect();
     let mut hub_tx = hub_pool.begin_write().await?;
-    for id in ids {
+    for id in &ids {
         sqlx::query("DELETE FROM synced_memories WHERE memory_id = ?")
             .bind(id)
             .execute(&mut *hub_tx)
             .await?;
-        if has_fts.is_some() {
-            sqlx::query("DELETE FROM synced_memories_fts WHERE memory_id = ?")
-                .bind(id)
-                .execute(&mut *hub_tx)
-                .await?;
-        }
     }
     let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM synced_memories")
         .fetch_one(&mut *hub_tx)
         .await?;
+    if has_fts.is_some() {
+        if remaining == 0 {
+            sqlx::query("DELETE FROM synced_memories_fts")
+                .execute(&mut *hub_tx)
+                .await?;
+        } else {
+            sqlx::query(
+                "DELETE FROM synced_memories_fts
+                  WHERE memory_id NOT IN (SELECT memory_id FROM synced_memories)",
+            )
+            .execute(&mut *hub_tx)
+            .await?;
+        }
+    }
     if remaining == 0 {
         mark_hub_memories_migrated(&mut hub_tx).await?;
     }

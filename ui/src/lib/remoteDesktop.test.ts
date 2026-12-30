@@ -34,7 +34,9 @@ import {
   RD_MOD_META,
   RD_MOD_SHIFT,
   rdModeForViewport,
+  rdMetaRendersSame,
   rdReadLocalClipboard,
+  type RdSessionMeta,
   rdSetDisplayMode,
   rdSetInputCapture,
   rdWriteLocalClipboard,
@@ -770,5 +772,69 @@ describe("commands", () => {
       if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
       else Reflect.deleteProperty(navigator, "clipboard");
     }
+  });
+
+  it("compares RdSessionMeta fields in rdMetaRendersSame while ignoring packetLossRatio and sub-ms RTT jitter", () => {
+    const base: RdSessionMeta = {
+      route: "direct",
+      hostName: "studio",
+      hostOs: "macos",
+      displays: [
+        { index: 0, name: "Built-in", width: 2560, height: 1440, primary: true },
+        { index: 1, name: "External", width: 3840, height: 2160, primary: false },
+      ],
+      activeDisplay: 0,
+      supportsStreamOptions: true,
+      width: 2560,
+      height: 1440,
+      codec: "h264",
+      targetFps: 60,
+      scalePermille: 1000,
+      jpegQuality: 72,
+      maxPresentFps: 60,
+      fps: 60,
+      rttMs: 12.4,
+      packetLossRatio: 0.01,
+      clipboardAllowed: true,
+      inputAllowed: true,
+      inputUnavailable: false,
+      audioAvailable: true,
+      audioMuted: false,
+      displayModes: [
+        {
+          displayIndex: 0,
+          customAllowed: true,
+          changed: false,
+          current: { width: 2560, height: 1440, logicalWidth: 1280, logicalHeight: 720, refreshMillihertz: 60000 },
+          modes: [
+            { width: 2560, height: 1440, logicalWidth: 1280, logicalHeight: 720, refreshMillihertz: 60000 },
+            { width: 1920, height: 1080, logicalWidth: 1920, logicalHeight: 1080, refreshMillihertz: 60000 },
+          ],
+        },
+      ],
+      displayModeError: null,
+    };
+    const clone = (): RdSessionMeta => structuredClone(base);
+
+    expect(rdMetaRendersSame(null, base)).toBe(false);
+    expect(rdMetaRendersSame(base, base)).toBe(true);
+    expect(rdMetaRendersSame(base, { ...clone(), rttMs: 11.6, packetLossRatio: 0.42 })).toBe(true);
+    expect(rdMetaRendersSame(base, { ...clone(), rttMs: 12.6 })).toBe(false);
+    expect(rdMetaRendersSame(base, { ...clone(), rttMs: null })).toBe(false);
+    expect(rdMetaRendersSame(base, { ...clone(), fps: 59 })).toBe(false);
+    expect(rdMetaRendersSame(base, { ...clone(), inputAllowed: false })).toBe(false);
+    expect(rdMetaRendersSame(base, { ...clone(), displayModeError: "unsupported" })).toBe(false);
+
+    const diffDisplay = clone();
+    diffDisplay.displays[1].height = 1440;
+    expect(rdMetaRendersSame(base, diffDisplay)).toBe(false);
+
+    const diffMode = clone();
+    diffMode.displayModes[0].modes[1].refreshMillihertz = 120000;
+    expect(rdMetaRendersSame(base, diffMode)).toBe(false);
+
+    const diffModeFlag = clone();
+    diffModeFlag.displayModes[0].changed = true;
+    expect(rdMetaRendersSame(base, diffModeFlag)).toBe(false);
   });
 });

@@ -29,6 +29,11 @@ pub const MAX_WORKSPACE_VIEWS: usize = 256;
 /// How long after a refused or failed write the marks are read and written again.
 const MARKS_RETRY: Duration = Duration::from_secs(1);
 
+/// Trailing coalescing window for bursts of agent observations, layout ticks, and pane record
+/// updates inside `WorkspaceViewService::follow()`, collapsing burst double-`fsync` storms into
+/// a single atomic `write_private_json` commit.
+const MARKS_DEBOUNCE: Duration = Duration::from_millis(150);
+
 /// What the agent in one session is doing, as far as marks care.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PaneReading {
@@ -397,7 +402,17 @@ impl WorkspaceViewService {
         self: Arc<Self>,
         bus: Arc<AgentEventBus>,
         recorder: Arc<PaneRecorder>,
+        layouts: watch::Receiver<u64>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.follow_with_debounce(bus, recorder, layouts, MARKS_DEBOUNCE)
+    }
+
+    fn follow_with_debounce(
+        self: Arc<Self>,
+        bus: Arc<AgentEventBus>,
+        recorder: Arc<PaneRecorder>,
         mut layouts: watch::Receiver<u64>,
+        debounce: Duration,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let mut observations = bus.subscribe();
         let mut records = recorder.subscribe();
@@ -406,6 +421,11 @@ impl WorkspaceViewService {
             let mut seen: HashMap<String, PaneReading> = HashMap::new();
             // When marks that were not saved are due again.
             let mut retry_at: Option<tokio::time::Instant> = None;
+            // Pending changes accumulated during the coalescing window.
+            let mut pending_sessions: HashMap<String, PaneReading> = HashMap::new();
+            let mut pending_full_refresh = false;
+            let mut flush_at: Option<tokio::time::Instant> = None;
+
             loop {
                 let retry = async {
                     match retry_at {
@@ -414,54 +434,278 @@ impl WorkspaceViewService {
                     }
                     self.store.writes_open().await;
                 };
+                let flush = async {
+                    match flush_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
+
+                let mut closed = false;
+                let mut do_flush = false;
+
                 // Ticks first: they read every pane's current state, which covers what is queued.
-                let observation = tokio::select! {
+                tokio::select! {
                     biased;
                     changed = layouts.changed() => match changed {
-                        Ok(()) => None,
-                        Err(_) => break,
+                        Ok(()) => {
+                            pending_full_refresh = true;
+                            flush_at.get_or_insert_with(|| tokio::time::Instant::now() + debounce);
+                        }
+                        Err(_) => closed = true,
                     },
                     changed = records.changed() => match changed {
-                        Ok(()) => None,
-                        Err(_) => break,
-                    },
-                    () = retry => None,
-                    observation = observations.recv() => match observation {
-                        Ok(observation) => Some(observation),
-                        Err(broadcast::error::RecvError::Lagged(_)) => None,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    },
-                };
-                match observation {
-                    Some(observation) => {
-                        let session_id = observation.session_id;
-                        let Some(reading) = PaneReading::current(&bus, &session_id) else {
-                            continue;
-                        };
-                        if seen.get(&session_id) == Some(&reading) {
-                            continue;
+                        Ok(()) => {
+                            pending_full_refresh = true;
+                            flush_at.get_or_insert_with(|| tokio::time::Instant::now() + debounce);
                         }
-                        seen.insert(session_id.clone(), reading.clone());
-                        let saved = self
-                            .refresh(&recorder, move |id| {
-                                (id == session_id).then(|| reading.clone())
-                            })
-                            .await;
-                        if !saved {
-                            retry_at
-                                .get_or_insert_with(|| tokio::time::Instant::now() + MARKS_RETRY);
+                        Err(_) => closed = true,
+                    },
+                    () = retry => {
+                        pending_full_refresh = true;
+                        do_flush = true;
+                    }
+                    () = flush => {
+                        do_flush = true;
+                    }
+                    observation = observations.recv() => match observation {
+                        Ok(observation) => {
+                            if !pending_full_refresh {
+                                let session_id = observation.session_id;
+                                if let Some(reading) = PaneReading::current(&bus, &session_id) {
+                                    if seen.get(&session_id) != Some(&reading) {
+                                        seen.insert(session_id.clone(), reading.clone());
+                                        pending_sessions.insert(session_id, reading);
+                                        flush_at.get_or_insert_with(|| {
+                                            tokio::time::Instant::now() + debounce
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            pending_full_refresh = true;
+                            flush_at.get_or_insert_with(|| tokio::time::Instant::now() + debounce);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => closed = true,
+                    },
+                }
+
+                // Drain any additional queued ticks/observations before deciding whether to commit.
+                if !closed {
+                    if layouts.has_changed().unwrap_or(false) {
+                        let _ = layouts.borrow_and_update();
+                        pending_full_refresh = true;
+                        flush_at.get_or_insert_with(|| tokio::time::Instant::now() + debounce);
+                    }
+                    if records.has_changed().unwrap_or(false) {
+                        let _ = records.borrow_and_update();
+                        pending_full_refresh = true;
+                        flush_at.get_or_insert_with(|| tokio::time::Instant::now() + debounce);
+                    }
+                    loop {
+                        match observations.try_recv() {
+                            Ok(observation) => {
+                                if !pending_full_refresh {
+                                    let session_id = observation.session_id;
+                                    if let Some(reading) = PaneReading::current(&bus, &session_id) {
+                                        if seen.get(&session_id) != Some(&reading) {
+                                            seen.insert(session_id.clone(), reading.clone());
+                                            pending_sessions.insert(session_id, reading);
+                                            flush_at.get_or_insert_with(|| {
+                                                tokio::time::Instant::now() + debounce
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            Err(broadcast::error::TryRecvError::Empty) => break,
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                                pending_full_refresh = true;
+                                flush_at
+                                    .get_or_insert_with(|| tokio::time::Instant::now() + debounce);
+                            }
+                            Err(broadcast::error::TryRecvError::Closed) => {
+                                closed = true;
+                                break;
+                            }
                         }
                     }
-                    None => {
+                }
+
+                let has_pending = pending_full_refresh || !pending_sessions.is_empty();
+                if (do_flush || closed) && has_pending {
+                    flush_at = None;
+                    if pending_full_refresh {
+                        pending_full_refresh = false;
+                        pending_sessions.clear();
                         seen.clear();
                         let bus = Arc::clone(&bus);
                         let saved = self
                             .refresh(&recorder, move |id| PaneReading::current(&bus, id))
                             .await;
                         retry_at = (!saved).then(|| tokio::time::Instant::now() + MARKS_RETRY);
+                    } else {
+                        let batch = std::mem::take(&mut pending_sessions);
+                        let saved = self
+                            .refresh(&recorder, move |id| batch.get(id).cloned())
+                            .await;
+                        if !saved {
+                            retry_at
+                                .get_or_insert_with(|| tokio::time::Instant::now() + MARKS_RETRY);
+                        }
                     }
+                } else if do_flush {
+                    flush_at = None;
+                }
+
+                if closed {
+                    break;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_control::events::ObservationDraft;
+    use ferryx_agent_control_proto::{AgentStateSource, AgentTier};
+
+    fn make_draft(session_id: &str, state: AgentControlState) -> ObservationDraft {
+        ObservationDraft {
+            session_id: session_id.to_string(),
+            state,
+            state_source: AgentStateSource::Provider,
+            tier: AgentTier::Native,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_coalesces_burst_of_agent_transitions_into_single_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PaneContinuityStore::load(dir.path()));
+        let service = Arc::new(WorkspaceViewService::new(Arc::clone(&store)));
+        let recorder = Arc::new(PaneRecorder::new(Arc::clone(&store)));
+        let bus = Arc::new(AgentEventBus::new(128));
+        let (layouts_tx, layouts_rx) = watch::channel(0_u64);
+
+        let follow_task = tokio::spawn(Arc::clone(&service).follow_with_debounce(
+            Arc::clone(&bus),
+            Arc::clone(&recorder),
+            layouts_rx,
+            Duration::from_millis(80),
+        ));
+
+        // Burst of 30 transitions across 10 sessions + 5 layout ticks within a few milliseconds.
+        for i in 0..30usize {
+            let state = if i % 2 == 0 {
+                AgentControlState::Working
+            } else {
+                AgentControlState::Idle
+            };
+            bus.publish(make_draft(&format!("sess-{}", i % 10), state));
+            if i % 6 == 0 {
+                layouts_tx.send_modify(|v| *v += 1);
+            }
+        }
+
+        // Wait for the single coalesced commit.
+        let mut gen_rx = service.generation.subscribe();
+        tokio::time::timeout(Duration::from_secs(2), gen_rx.changed())
+            .await
+            .expect("coalesced commit must fire within bound")
+            .unwrap();
+        let commits = *gen_rx.borrow();
+        assert!(
+            commits <= 2,
+            "30 burst transitions + 5 layout ticks must coalesce into 1-2 commits (got {commits})"
+        );
+
+        drop(layouts_tx);
+        tokio::time::timeout(Duration::from_secs(2), follow_task)
+            .await
+            .expect("follow task exits cleanly on shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn follow_flushes_pending_changes_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PaneContinuityStore::load(dir.path()));
+        let service = Arc::new(WorkspaceViewService::new(Arc::clone(&store)));
+        let recorder = Arc::new(PaneRecorder::new(Arc::clone(&store)));
+        let bus = Arc::new(AgentEventBus::new(32));
+        let (layouts_tx, layouts_rx) = watch::channel(0_u64);
+
+        // Long debounce (10s) to verify shutdown flushes pending work immediately without waiting.
+        let follow_task = tokio::spawn(Arc::clone(&service).follow_with_debounce(
+            Arc::clone(&bus),
+            Arc::clone(&recorder),
+            layouts_rx,
+            Duration::from_secs(10),
+        ));
+
+        bus.publish(make_draft("sess-shutdown", AgentControlState::Blocked));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(layouts_tx);
+
+        tokio::time::timeout(Duration::from_secs(2), follow_task)
+            .await
+            .expect("follow must flush and exit immediately on channel close")
+            .unwrap();
+        assert!(
+            *service.generation.borrow() >= 1,
+            "pending transitions must be flushed before follow exits"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_workspace_view_follow_burst() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PaneContinuityStore::load(dir.path()));
+        let service = Arc::new(WorkspaceViewService::new(Arc::clone(&store)));
+        let recorder = Arc::new(PaneRecorder::new(Arc::clone(&store)));
+        let bus = Arc::new(AgentEventBus::new(256));
+        let (layouts_tx, layouts_rx) = watch::channel(0_u64);
+
+        let follow_task = tokio::spawn(Arc::clone(&service).follow(
+            Arc::clone(&bus),
+            Arc::clone(&recorder),
+            layouts_rx,
+        ));
+
+        let mut gen_rx = service.generation.subscribe();
+        let t0 = std::time::Instant::now();
+        for i in 0..30usize {
+            let state = if i % 2 == 0 {
+                AgentControlState::Working
+            } else {
+                AgentControlState::Idle
+            };
+            bus.publish(make_draft(&format!("bench-sess-{}", i % 10), state));
+        }
+        tokio::time::timeout(Duration::from_secs(5), gen_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let commits = *gen_rx.borrow();
+        println!(
+            "10WH_BENCH workspace_view_follow_burst events=30 commits={} elapsed_ms={:.2}",
+            commits, elapsed_ms
+        );
+
+        drop(layouts_tx);
+        let _ = follow_task.await;
     }
 }

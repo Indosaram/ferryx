@@ -75,37 +75,51 @@ pub(super) fn apply(
     folder: &FolderSyncTarget,
     snapshot: &Snapshot,
 ) -> Result<()> {
-    let (current_cursor, current_version): (u32, i64) = conn.query_row(
-        "SELECT reconciliation_uid, reconciliation_version FROM folders WHERE id=?1",
+    apply_with_options(conn, folder, snapshot, None, true)
+}
+
+pub(super) fn apply_with_options(
+    conn: &rusqlite::Connection,
+    folder: &FolderSyncTarget,
+    snapshot: &Snapshot,
+    preloaded_pending_uids: Option<&std::collections::HashSet<u32>>,
+    update_counts: bool,
+) -> Result<()> {
+    let (current_cursor, current_version, account): (u32, i64, String) = conn.query_row(
+        "SELECT reconciliation_uid, reconciliation_version, account_id FROM folders WHERE id=?1",
         [&folder.id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     if current_cursor != snapshot.selection.cursor || current_version != snapshot.selection.version
     {
         return Ok(());
     }
+    let owned_pending_uids;
+    let pending_uids = match preloaded_pending_uids {
+        Some(set) => set,
+        None => {
+            owned_pending_uids =
+                ferryx_mail_core::services::offline_queue::pending_mail_mutation_uids(
+                    conn,
+                    &account,
+                    &folder.path,
+                )?;
+            &owned_pending_uids
+        }
+    };
     let flags: HashMap<u32, (bool, bool)> = snapshot
         .flags
         .iter()
         .map(|(uid, read, starred)| (*uid, (*read, *starred)))
         .collect();
     for MessageRef { uid, .. } in &snapshot.selection.messages {
-        let account: String = conn.query_row(
-            "SELECT account_id FROM folders WHERE id=?1",
-            [&folder.id],
-            |r| r.get(0),
-        )?;
-        if ferryx_mail_core::services::offline_queue::has_pending_mail_mutation(
-            conn,
-            &account,
-            &folder.path,
-            *uid,
-        )? {
+        if pending_uids.contains(uid) {
             continue;
         }
         if let Some((read, starred)) = flags.get(uid) {
             conn.execute(
-                "UPDATE emails SET is_read=?1, is_starred=?2 WHERE folder_id=?3 AND uid=?4",
+                "UPDATE emails SET is_read=?1, is_starred=?2
+                 WHERE folder_id=?3 AND uid=?4 AND (is_read != ?1 OR is_starred != ?2)",
                 params![read, starred, folder.id, uid],
             )?;
         } else {
@@ -120,12 +134,20 @@ pub(super) fn apply(
         .messages
         .last()
         .map_or(0, |last| last.uid);
-    conn.execute(
-        "UPDATE folders SET reconciliation_uid=?1, reconciliation_version=reconciliation_version+1,
-        total_count=(SELECT count(*) FROM emails WHERE folder_id=?2),
-        unread_count=(SELECT count(*) FROM emails WHERE folder_id=?2 AND is_read=0) WHERE id=?2",
-        params![cursor, folder.id],
-    )?;
+    if update_counts {
+        conn.execute(
+            "UPDATE folders SET reconciliation_uid=?1, reconciliation_version=reconciliation_version+1,
+            total_count=(SELECT count(*) FROM emails WHERE folder_id=?2),
+            unread_count=(SELECT count(*) FROM emails WHERE folder_id=?2 AND is_read=0) WHERE id=?2",
+            params![cursor, folder.id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE folders SET reconciliation_uid=?1, reconciliation_version=reconciliation_version+1
+             WHERE id=?2",
+            params![cursor, folder.id],
+        )?;
+    }
     Ok(())
 }
 

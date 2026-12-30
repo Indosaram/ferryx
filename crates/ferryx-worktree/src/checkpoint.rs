@@ -13,7 +13,7 @@
 //! Every function here is synchronous and spawns git subprocesses; callers on the async runtime
 //! must run them inside [`ferryx_foundation::blocking::run_blocking`] (see `ipc::worktree_custody`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -64,12 +64,25 @@ pub fn create_checkpoint(
 
     let index = TempIndex::new().map_err(|error| ipc_to_worktree("temporary index", error))?;
     let parent = head_commit(&root)?;
-    if parent.is_some() {
-        // Tracked files that also match `.gitignore` stay in the snapshot only when the index
-        // starts from HEAD; `add -A` then records every modification and deletion.
-        index_run(&index, &root, &["read-tree", "HEAD"])?;
+    if index.seed_from_git_index(&root) {
+        // Warm stat-cache path: `add -A` only hashes files whose stat metadata differs from the
+        // copied `.git/index`. Fall back to `read-tree HEAD` if the copied index cannot be used
+        // (for example, split-index repositories).
+        if index_run(&index, &root, &["add", "-A", "--", "."]).is_err() {
+            let _ = std::fs::remove_file(&index.path);
+            if parent.is_some() {
+                index_run(&index, &root, &["read-tree", "HEAD"])?;
+            }
+            index_run(&index, &root, &["add", "-A", "--", "."])?;
+        }
+    } else {
+        if parent.is_some() {
+            // Tracked files that also match `.gitignore` stay in the snapshot only when the index
+            // starts from HEAD; `add -A` then records every modification and deletion.
+            index_run(&index, &root, &["read-tree", "HEAD"])?;
+        }
+        index_run(&index, &root, &["add", "-A", "--", "."])?;
     }
-    index_run(&index, &root, &["add", "-A", "--", "."])?;
     let tree_oid = index_run(&index, &root, &["write-tree"])?
         .trim()
         .to_string();
@@ -178,12 +191,7 @@ pub fn restore_checkpoint(
     validate_checkpoint_ref(ref_name)?;
     let root = checkout_root(worktree_path)?;
     let key = worktree_key(&root)?;
-    let checkpoint = list_checkpoints(&root, None)?
-        .into_iter()
-        .find(|checkpoint| checkpoint.ref_name == ref_name)
-        .ok_or_else(|| WorktreeError::InvalidNamespace {
-            reason: format!("checkpoint '{ref_name}' does not exist"),
-        })?;
+    let checkpoint = load_checkpoint_ref(&root, ref_name)?;
     if checkpoint.worktree_path != key {
         return Err(WorktreeError::InvalidNamespace {
             reason: format!("checkpoint '{ref_name}' was taken from a different checkout"),
@@ -197,25 +205,164 @@ pub fn restore_checkpoint(
     }
 
     let index = TempIndex::new().map_err(|error| ipc_to_worktree("temporary index", error))?;
-    index_run(&index, &root, &["read-tree", tree_oid.as_str()])?;
+    if !try_selective_restore(&index, &root, &tree_oid)? {
+        let _ = std::fs::remove_file(&index.path);
+        full_restore(&index, &root, &tree_oid)?;
+    }
+    Ok(checkpoint)
+}
+
+fn load_checkpoint_ref(root: &Path, ref_name: &str) -> Result<WorktreeCheckpoint, WorktreeError> {
+    let output = run_git(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(tree)%00%(parent)%00%(contents)%01",
+            ref_name,
+        ],
+    )?;
+    output
+        .split('\u{1}')
+        .filter_map(parse_checkpoint_record)
+        .find(|checkpoint| checkpoint.ref_name == ref_name)
+        .ok_or_else(|| WorktreeError::InvalidNamespace {
+            reason: format!("checkpoint '{ref_name}' does not exist"),
+        })
+}
+
+/// Selective restore via a stat-cached copy of `.git/index`: diffs working tree vs index
+/// (`diff-files`), index vs target checkpoint tree (`diff-index --cached`), and untracked files
+/// (`ls-files -o`), then removes only paths absent from the target tree and checks out only
+/// changed/missing paths via `checkout-index -f -z --stdin`.
+///
+/// Unchanged tracked files are never rewritten, keeping `.git/index`'s stat cache warm.
+/// Returns `Ok(false)` when the repo has no usable `.git/index` or contains unmerged/exotic
+/// entries so the caller can fall back to [`full_restore`].
+fn try_selective_restore(
+    index: &TempIndex,
+    root: &Path,
+    tree_oid: &str,
+) -> Result<bool, WorktreeError> {
+    if !index.seed_from_git_index(root) {
+        return Ok(false);
+    }
+    let Ok(diff_index_out) = index_run(
+        index,
+        root,
+        &[
+            "diff-index",
+            "--cached",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            tree_oid,
+        ],
+    ) else {
+        return Ok(false);
+    };
+
+    let mut added_in_index: HashSet<&str> = HashSet::new();
+    let mut deleted_in_index: HashSet<&str> = HashSet::new();
+    let mut to_checkout: BTreeSet<&str> = BTreeSet::new();
+
+    let mut tokens = diff_index_out.split('\0').filter(|entry| !entry.is_empty());
+    while let Some(status) = tokens.next() {
+        let Some(path) = tokens.next() else {
+            return Ok(false);
+        };
+        match status.as_bytes().first().copied() {
+            // In index I, absent from checkpoint tree T -> remove from working tree.
+            Some(b'A') => {
+                added_in_index.insert(path);
+            }
+            // In checkpoint tree T, absent from index I -> check out from T.
+            Some(b'D') => {
+                deleted_in_index.insert(path);
+                to_checkout.insert(path);
+            }
+            // Present in both T and I with different content/mode/type -> check out from T.
+            Some(b'M' | b'T') => {
+                to_checkout.insert(path);
+            }
+            // Unmerged (`U`) or unexpected status -> fall back to full restore.
+            _ => return Ok(false),
+        }
+    }
+
+    let Ok(diff_files_out) = index_run(index, root, &["diff-files", "--name-only", "-z"]) else {
+        return Ok(false);
+    };
+    for path in diff_files_out.split('\0').filter(|entry| !entry.is_empty()) {
+        if !added_in_index.contains(path) {
+            to_checkout.insert(path);
+        }
+    }
+
+    let Ok(untracked_out) = index_run(
+        index,
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    ) else {
+        return Ok(false);
+    };
+
+    let mut to_remove: Vec<&str> = added_in_index.iter().copied().collect();
+    for path in untracked_out.split('\0').filter(|entry| !entry.is_empty()) {
+        if !deleted_in_index.contains(path) && !added_in_index.contains(path) {
+            to_remove.push(path);
+        }
+    }
+    remove_extra_paths(root, &to_remove)?;
+
+    if !to_checkout.is_empty() {
+        index_run(index, root, &["read-tree", tree_oid])?;
+        let mut stdin_bytes = Vec::new();
+        for path in &to_checkout {
+            stdin_bytes.extend_from_slice(path.as_bytes());
+            stdin_bytes.push(0);
+        }
+        index_run_with_stdin(
+            index,
+            root,
+            &["checkout-index", "-f", "-z", "--stdin"],
+            &stdin_bytes,
+        )?;
+    }
+
+    Ok(true)
+}
+
+fn full_restore(index: &TempIndex, root: &Path, tree_oid: &str) -> Result<(), WorktreeError> {
+    index_run(index, root, &["read-tree", tree_oid])?;
     let in_tree_entries = split_z(&index_run(
-        &index,
-        &root,
-        &["ls-tree", "-r", "--name-only", "-z", tree_oid.as_str()],
+        index,
+        root,
+        &["ls-tree", "-r", "--name-only", "-z", tree_oid],
     )?);
     let in_tree: HashSet<&str> = in_tree_entries.iter().map(String::as_str).collect();
     let present = split_z(&index_run(
-        &index,
-        &root,
+        index,
+        root,
         &["ls-files", "-co", "--exclude-standard", "-z"],
     )?);
 
+    let to_remove: Vec<&str> = present
+        .iter()
+        .map(String::as_str)
+        .filter(|relative| !in_tree.contains(*relative))
+        .collect();
+    remove_extra_paths(root, &to_remove)?;
+    index_run(index, root, &["checkout-index", "-a", "-f"])?;
+    Ok(())
+}
+
+fn remove_extra_paths(root: &Path, relatives: &[&str]) -> Result<(), WorktreeError> {
     let mut remove_errors = Vec::new();
-    for relative in &present {
-        if in_tree.contains(relative.as_str()) || relative.ends_with('/') {
+    for &relative in relatives {
+        if relative.ends_with('/') {
             continue;
         }
-        let Some(path) = jailed_join(&root, relative) else {
+        let Some(path) = jailed_join(root, relative) else {
             continue;
         };
         if let Err(error) = std::fs::remove_file(&path) {
@@ -224,7 +371,7 @@ pub fn restore_checkpoint(
             }
             continue;
         }
-        prune_empty_parents(&root, path.parent());
+        prune_empty_parents(root, path.parent());
     }
     if !remove_errors.is_empty() {
         return Err(WorktreeError::Io(std::io::Error::other(format!(
@@ -232,8 +379,7 @@ pub fn restore_checkpoint(
             remove_errors.join("; ")
         ))));
     }
-    index_run(&index, &root, &["checkout-index", "-a", "-f"])?;
-    Ok(checkpoint)
+    Ok(())
 }
 
 /// Deletes one checkpoint ref; an already-absent ref is not an error. Objects become
@@ -455,6 +601,17 @@ fn head_commit(root: &Path) -> Result<Option<String>, WorktreeError> {
 fn index_run(index: &TempIndex, root: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     index
         .run(root, args)
+        .map_err(|error| ipc_to_worktree(&args.join(" "), error))
+}
+
+fn index_run_with_stdin(
+    index: &TempIndex,
+    root: &Path,
+    args: &[&str],
+    stdin_bytes: &[u8],
+) -> Result<String, WorktreeError> {
+    index
+        .run_with_stdin(root, args, stdin_bytes)
         .map_err(|error| ipc_to_worktree(&args.join(" "), error))
 }
 
@@ -708,5 +865,189 @@ mod tests {
             MAX_LABEL_CHARS
         );
         assert_eq!(sanitize_label("\u{7}\u{85}"), "checkpoint");
+    }
+
+    #[test]
+    fn selective_restore_preserves_unchanged_files_and_handles_spaces_deletions_and_symlinks() {
+        let (_temp, manager) = setup_test_repo();
+        let root = manager.repo_root().to_path_buf();
+        fs::write(root.join("untouched.txt"), "stable content\n").unwrap();
+        fs::create_dir_all(root.join("dir with spaces")).unwrap();
+        fs::write(
+            root.join("dir with spaces/file 'one'.txt"),
+            "spaced original\n",
+        )
+        .unwrap();
+        fs::write(root.join("to_delete.txt"), "will be deleted later\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("untouched.txt", root.join("link.txt")).unwrap();
+        run_git(&root, &["add", "-A"]).unwrap();
+        run_git(
+            &root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "seed files",
+            ],
+        )
+        .unwrap();
+
+        fs::write(root.join("untracked_in_cp.txt"), "kept in cp\n").unwrap();
+        let cp = create_checkpoint(&root, "selective-parity", 1_765_000_000_100).unwrap();
+
+        #[cfg(unix)]
+        let untouched_ino_before = {
+            use std::os::unix::fs::MetadataExt as _;
+            fs::symlink_metadata(root.join("untouched.txt"))
+                .unwrap()
+                .ino()
+        };
+
+        // Mutate tracked, spaced, deleted, symlink, newly staged, and newly untracked files.
+        fs::write(
+            root.join("dir with spaces/file 'one'.txt"),
+            "spaced modified\n",
+        )
+        .unwrap();
+        fs::remove_file(root.join("to_delete.txt")).unwrap();
+        fs::write(root.join("untracked_in_cp.txt"), "overwritten\n").unwrap();
+        fs::create_dir_all(root.join("ephemeral/nested")).unwrap();
+        fs::write(root.join("ephemeral/nested/drop.txt"), "remove me\n").unwrap();
+        fs::write(root.join("staged_after.txt"), "staged after cp\n").unwrap();
+        run_git(&root, &["add", "staged_after.txt"]).unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_file(root.join("link.txt")).unwrap();
+            fs::write(root.join("link.txt"), "regular file now\n").unwrap();
+        }
+
+        let index_before = fs::read(real_index(&root)).unwrap();
+        restore_checkpoint(&root, &cp.ref_name).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("untouched.txt")).unwrap(),
+            "stable content\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let untouched_ino_after = fs::symlink_metadata(root.join("untouched.txt"))
+                .unwrap()
+                .ino();
+            assert_eq!(
+                untouched_ino_after, untouched_ino_before,
+                "selective restore must not rewrite unchanged tracked files"
+            );
+            assert!(fs::symlink_metadata(root.join("link.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                fs::read_link(root.join("link.txt")).unwrap(),
+                PathBuf::from("untouched.txt")
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("dir with spaces/file 'one'.txt")).unwrap(),
+            "spaced original\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("to_delete.txt")).unwrap(),
+            "will be deleted later\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("untracked_in_cp.txt")).unwrap(),
+            "kept in cp\n"
+        );
+        assert!(!root.join("ephemeral/nested/drop.txt").exists());
+        assert!(!root.join("ephemeral").exists());
+        assert!(!root.join("staged_after.txt").exists());
+        assert_eq!(
+            fs::read(real_index(&root)).unwrap(),
+            index_before,
+            "real .git/index must remain byte-identical after selective restore"
+        );
+    }
+
+    #[test]
+    fn checkpoint_create_and_restore_succeed_with_concurrent_index_lock_and_missing_index() {
+        let (_temp, manager) = setup_test_repo();
+        let root = manager.repo_root().to_path_buf();
+        let lock_path = real_index(&root).with_extension("lock");
+        fs::write(&lock_path, b"simulated concurrent git lock").unwrap();
+
+        fs::write(root.join("README.md"), "# locked index edit\n").unwrap();
+        let cp = create_checkpoint(&root, "under-lock", 1_765_000_000_200).unwrap();
+        fs::write(root.join("README.md"), "# mutated\n").unwrap();
+        restore_checkpoint(&root, &cp.ref_name).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "# locked index edit\n"
+        );
+        fs::remove_file(&lock_path).unwrap();
+
+        // Missing real index must fall back cleanly to full restore.
+        fs::remove_file(real_index(&root)).unwrap();
+        fs::write(root.join("README.md"), "# mutated without index\n").unwrap();
+        restore_checkpoint(&root, &cp.ref_name).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "# locked index edit\n"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_checkpoint_create_and_restore() {
+        let (_temp, manager) = setup_test_repo();
+        let root = manager.repo_root().to_path_buf();
+        for pkg in 0..10 {
+            let dir = root.join(format!("pkg-{pkg:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            for i in 0..200 {
+                fs::write(
+                    dir.join(format!("file-{i:04}.txt")),
+                    format!("package {pkg} file {i}\n"),
+                )
+                .unwrap();
+            }
+        }
+        run_git(&root, &["add", "-A"]).unwrap();
+        run_git(
+            &root,
+            &[
+                "-c",
+                "user.name=Bench",
+                "-c",
+                "user.email=bench@example.com",
+                "commit",
+                "-m",
+                "seed 2000 files",
+            ],
+        )
+        .unwrap();
+
+        fs::write(root.join("pkg-00/file-0001.txt"), "edited 1\n").unwrap();
+        fs::write(root.join("pkg-05/file-0010.txt"), "edited 2\n").unwrap();
+        fs::write(root.join("untracked-bench.txt"), "untracked\n").unwrap();
+
+        let t0 = std::time::Instant::now();
+        let cp = create_checkpoint(&root, "bench", 1_765_000_000_300).unwrap();
+        let create_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        fs::write(root.join("pkg-00/file-0001.txt"), "after cp\n").unwrap();
+        fs::write(root.join("extra-after-cp.txt"), "drop me\n").unwrap();
+
+        let t1 = std::time::Instant::now();
+        restore_checkpoint(&root, &cp.ref_name).unwrap();
+        let restore_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "10WH_BENCH checkpoint_files=2000 create_ms={create_ms:.2} restore_ms={restore_ms:.2}"
+        );
     }
 }

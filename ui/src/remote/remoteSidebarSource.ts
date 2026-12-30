@@ -265,24 +265,43 @@ async function readOwner(fetchLike: SidebarFetch, removed?: ReadonlySet<string>)
   let next = 0;
   const worker = async () => {
     while (next < ready.length) {
-      const { workspaceId } = ready[next++];
+      const { workspaceId, repoRoot } = ready[next++];
       try {
-        const data = await requireOk(fetchLike, `/api/v1/workspace/worktrees?workspaceId=${encodeURIComponent(workspaceId)}`);
+        // Fetch worktrees and optional workspace view in parallel instead of serially.
+        const [data, decoded] = await Promise.all([
+          requireOk(fetchLike, `/api/v1/workspace/worktrees?workspaceId=${encodeURIComponent(workspaceId)}`),
+          readRemoteView(fetchLike, workspaceId),
+        ]);
         const answered = Array.isArray(data.worktrees) ? data.worktrees : [];
         rows[workspaceId] = answered.flatMap((raw) => worktreeOf(raw) ?? []);
         if (Array.isArray(data.worktrees) && rows[workspaceId].length === answered.length) listed.add(workspaceId);
-        // Optional: a machine without `workspaceViewV1` keeps its own listing order, as does one
-        // whose view read fails.
-        const decoded = await readRemoteView(fetchLike, workspaceId);
         if (decoded?.worktreeOrder.length) ownerOrders[workspaceId] = decoded.worktreeOrder;
         const unreadLeaves = new Set(decoded?.marks.filter((mark) => mark.readAt === undefined).map((mark) => mark.leafId));
-        if (unreadLeaves.size > 0) {
-          const repoRoot = ready.find((project) => project.workspaceId === workspaceId)?.repoRoot;
-          for (const row of rows[workspaceId]) {
-            if (await showsLeaf(fetchLike, workspaceId, wireWorktreeKey(row, repoRoot), unreadLeaves)) {
-              unreadKeys[worktreeActivityKey(workspaceId, row.path)] = true;
+        const worktreeRows = rows[workspaceId];
+        if (unreadLeaves.size > 0 && worktreeRows.length > 0) {
+          // Bounded concurrent pool with early-exit once all unread leaves are located.
+          const remainingLeaves = new Set(unreadLeaves);
+          let rowIndex = 0;
+          const poolSize = Math.min(8, worktreeRows.length);
+          const leafWorker = async () => {
+            while (remainingLeaves.size > 0 && rowIndex < worktreeRows.length) {
+              const row = worktreeRows[rowIndex++]!;
+              const leaves = await layoutLeaves(fetchLike, workspaceId, wireWorktreeKey(row, repoRoot));
+              if (!leaves || leaves.length === 0) continue;
+              let matched = false;
+              for (const leaf of leaves) {
+                const leafId = String(leaf.leafId);
+                if (unreadLeaves.has(leafId)) {
+                  matched = true;
+                  remainingLeaves.delete(leafId);
+                }
+              }
+              if (matched) {
+                unreadKeys[worktreeActivityKey(workspaceId, row.path)] = true;
+              }
             }
-          }
+          };
+          await Promise.all(Array.from({ length: poolSize }, leafWorker));
         }
       } catch (err) {
         if (!(err instanceof SidebarRequestError)) throw err;
@@ -430,16 +449,6 @@ async function layoutLeaves(
   };
   const tabs = objectOf(objectOf(answer.data)?.layout)?.tabs;
   return Array.isArray(tabs) ? tabs.flatMap((tab) => leavesOf(objectOf(tab)?.paneTree)) : [];
-}
-
-/** Whether a worktree's shared layout shows one of `leafIds`. */
-async function showsLeaf(
-  fetchLike: SidebarFetch,
-  workspaceId: string,
-  worktreeKey: string | undefined,
-  leafIds: ReadonlySet<string>,
-): Promise<boolean> {
-  return (await layoutLeaves(fetchLike, workspaceId, worktreeKey))?.some((leaf) => leafIds.has(String(leaf.leafId))) ?? false;
 }
 
 /**
