@@ -125,8 +125,6 @@ struct Pane {
     typed: Mutex<Vec<Typed>>,
     /// The agent type the daemon's session records name (the gateway's `session_agent_type`).
     registry: Mutex<Option<String>>,
-    /// The gateway's look at the screen at each re-derivation: what it showed and since when.
-    look: Mutex<Option<(Screen, tokio::time::Instant)>>,
 }
 
 impl Pane {
@@ -284,34 +282,21 @@ impl SendDispatcher for Pane {
             } else {
                 Transcript::Unreadable
             };
-            // No transcript: the screen decides, as the gateway does (6aa78e221). A busy reading
-            // or a revision that changed within the bound holds; an idle reading the same for a
-            // bound with no prompt is ready; a dialog or an unknown screen leaves nothing.
-            let screen = *self.screen.lock();
-            let now = tokio::time::Instant::now();
-            let since = {
-                let mut look = self.look.lock();
-                match *look {
-                    Some((seen, since)) if seen == screen => since,
-                    _ => {
-                        *look = Some((screen, now));
-                        now
-                    }
+            // No transcript: the screen decides, through the same function the gateway calls.
+            let read = match *self.screen.lock() {
+                Screen::Idle => delivery::ScreenRead::Idle,
+                Screen::Streaming | Screen::Tool | Screen::Compacting | Screen::Retrying => {
+                    delivery::ScreenRead::Busy
+                }
+                Screen::Question | Screen::Approval => delivery::ScreenRead::Prompt,
+                Screen::Trust | Screen::Login | Screen::Update | Screen::Unknown => {
+                    delivery::ScreenRead::Unknown
                 }
             };
-            let quiet = now.duration_since(since) >= delivery::REDERIVE_BOUND;
-            let by_screen = match screen {
-                Screen::Idle if quiet => Transcript::Over,
-                Screen::Idle => Transcript::Open,
-                Screen::Streaming
-                | Screen::Tool
-                | Screen::Compacting
-                | Screen::Retrying
-                | Screen::Question
-                | Screen::Approval => Transcript::Open,
-                Screen::Trust | Screen::Login | Screen::Update | Screen::Unknown => {
-                    Transcript::Unreadable
-                }
+            let by_screen = match delivery::rederive_by_screen(read) {
+                delivery::Rederived::Ready => Transcript::Over,
+                delivery::Rederived::Held => Transcript::Open,
+                delivery::Rederived::Unreadable => Transcript::Unreadable,
             };
             let judged_by = if transcript == Transcript::Unreadable { by_screen } else { transcript };
             match judged_by {
@@ -374,7 +359,6 @@ impl Rig {
             observer: Mutex::new(Observer::PromptsOnly),
             typed: Mutex::new(Vec::new()),
             registry: Mutex::new(Some("maho".into())),
-            look: Mutex::new(None),
         });
         // A running agent has named its conversation; rows that lose it say so.
         bus.set_provider_session_id(PANE, Some("conv-1"));
