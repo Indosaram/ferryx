@@ -282,6 +282,16 @@ pub struct ChatSend {
     pub agent_mark: Option<String>,
 }
 
+/// How long a row held on an unrecognised screen may still wait: until the screen has read as
+/// nothing known for [`delivery::UNRECOGNIZED_SCREEN_BOUND`], or, when the bus keeps no time for
+/// that screen, until the row has waited that long.
+fn unrecognized_left(bus: &AgentEventBus, row: &QueuedSend, now: u64) -> Duration {
+    delivery::unrecognized_due_in(bus, &row.session_id).unwrap_or_else(|| {
+        delivery::UNRECOGNIZED_SCREEN_BOUND
+            .saturating_sub(Duration::from_millis(now.saturating_sub(row.created_at_ms)))
+    })
+}
+
 fn valid_text(text: &str) -> bool {
     !text.trim().is_empty() && !text.contains('\0') && text.len() <= TEXT_MAX_BYTES
 }
@@ -1367,7 +1377,6 @@ pub struct SendQueueWorker {
 /// passed by the bus's own clock too.
 const BOOT_QUIET_MARGIN: Duration = Duration::from_millis(250);
 
-
 fn timer_of(row: &QueuedSend, now_ms: u64) -> Option<u64> {
     match (row.mode, &row.status) {
         (SendMode::AtMs(at), SendStatus::Queued { .. }) if at > now_ms => Some(at),
@@ -1407,7 +1416,12 @@ impl SendQueueWorker {
     fn identity_due_in(&self, row: &QueuedSend, now: u64, start: bool) -> Duration {
         let mut state = self.state.lock();
         let since = if start {
-            Some(*state.identity_since.entry(row.request_id.clone()).or_insert(now))
+            Some(
+                *state
+                    .identity_since
+                    .entry(row.request_id.clone())
+                    .or_insert(now),
+            )
         } else {
             state.identity_since.get(&row.request_id).copied()
         };
@@ -1415,8 +1429,7 @@ impl SendQueueWorker {
         let Some(since) = since else {
             return delivery::REDERIVE_BOUND;
         };
-        delivery::REDERIVE_BOUND
-            .saturating_sub(Duration::from_millis(now.saturating_sub(since)))
+        delivery::REDERIVE_BOUND.saturating_sub(Duration::from_millis(now.saturating_sub(since)))
     }
 
     /// How long until `session_id`'s busy hold is re-derived: the bound, and at most once per
@@ -1870,26 +1883,26 @@ impl SendQueueWorker {
             held = match self.dispatcher.rederive_busy(session_id.to_string()).await {
                 delivery::Rederived::Held => held,
                 delivery::Rederived::Ready => self.hold_reason(row, now),
-                // A working report or a busy screen is positive evidence of a running turn: the
-                // row waits for its end (bounded by the turn deadline), transcript or not.
-                delivery::Rederived::Unreadable
-                    if self.bus.state_of(session_id) == Some(AgentControlState::Working) =>
-                {
-                    held
-                }
                 // Nothing to judge by: the row fails with the reason, having typed nothing,
                 // instead of waiting for evidence that may never come.
                 delivery::Rederived::Unreadable => {
-                    self.refuse(
-                        row,
-                        delivery::SCREEN_UNRECOGNIZED,
-                        "the agent's state could not be read from its transcript or screen; nothing was typed, send it again".into(),
-                        now,
-                    )
-                    .await?;
+                    let message = "the agent's state could not be read from its transcript or \
+                                   screen; nothing was typed, send it again";
+                    self.refuse(row, delivery::SCREEN_UNRECOGNIZED, message.into(), now)
+                        .await?;
                     return Ok(());
                 }
             };
+        }
+        // A screen that reads as nothing known (a trust, login or update screen, an unknown
+        // dialog) is never typed into, and the row does not wait for it past its bound either.
+        if held == Some(QueueReason::ScreenUnrecognized)
+            && unrecognized_left(&self.bus, row, now).is_zero()
+        {
+            let message = delivery::GateRefusal::Unrecognized.message();
+            self.refuse(row, delivery::SCREEN_UNRECOGNIZED, message, now)
+                .await?;
+            return Ok(());
         }
         // A ready reading is checked against the transcript before waiting text goes in: a
         // duplicated idle or one adopted over a handover must not type into a running turn.
@@ -1915,8 +1928,10 @@ impl SendQueueWorker {
                 // A starting agent names its conversation a little after it is ready (LiveA2:
                 // 25 s to start). A booting agent is held above for its whole start; from the
                 // moment it reads ready the row waits up to the bound, then the sender is told.
-                if matches!(guard_err, crate::events::ConversationGuardError::IdentityUnknown { .. })
-                    && self.identity_due_in(row, now, true) > Duration::ZERO
+                if matches!(
+                    guard_err,
+                    crate::events::ConversationGuardError::IdentityUnknown { .. }
+                ) && self.identity_due_in(row, now, true) > Duration::ZERO
                 {
                     let id = row.request_id.clone();
                     self.blocking(move |queue| queue.hold(&id, QueueReason::AgentBooting, now))
@@ -2086,6 +2101,9 @@ impl SendQueueWorker {
                 } if row.expected_conversation_id.is_some() => {
                     Some(self.identity_due_in(row, now, false))
                 }
+                SendStatus::Queued {
+                    reason: QueueReason::ScreenUnrecognized,
+                } => Some(unrecognized_left(&self.bus, row, now)),
                 // A draft cleared or a pane resumed may publish no edge: judged again each bound.
                 SendStatus::Queued {
                     reason: QueueReason::HumanDraftPresent | QueueReason::Suspended,
@@ -2950,7 +2968,9 @@ mod tests {
                 .await;
             assert_eq!(
                 fx.row("slow").status,
-                SendStatus::Queued { reason: QueueReason::AgentBooting },
+                SendStatus::Queued {
+                    reason: QueueReason::AgentBooting
+                },
                 "held while the agent starts"
             );
             now.fetch_add(start_ms, SeqCst);
@@ -2961,7 +2981,10 @@ mod tests {
             fx.worker
                 .drain_sessions([SESSION.to_string()].into_iter().collect())
                 .await;
-            assert!(fx.deliveries().is_empty(), "ready, but its conversation is not named yet");
+            assert!(
+                fx.deliveries().is_empty(),
+                "ready, but its conversation is not named yet"
+            );
             assert!(matches!(fx.row("slow").status, SendStatus::Queued { .. }));
             now.fetch_add(5_000, SeqCst);
             tokio::time::advance(Duration::from_secs(5)).await;
@@ -2986,18 +3009,18 @@ mod tests {
         payload.expected_conversation_id = Some("conv-A".into());
         fx.worker.submit(payload, None).await.unwrap();
         fx.worker
-                .drain_sessions([SESSION.to_string()].into_iter().collect())
-                .await;
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
         fx.read(AgentControlState::Idle);
         fx.worker
-                .drain_sessions([SESSION.to_string()].into_iter().collect())
-                .await;
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
         assert!(matches!(fx.row("never").status, SendStatus::Queued { .. }));
         now.fetch_add(delivery::REDERIVE_BOUND.as_millis() as u64, SeqCst);
         tokio::time::advance(delivery::REDERIVE_BOUND).await;
         fx.worker
-                .drain_sessions([SESSION.to_string()].into_iter().collect())
-                .await;
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
         assert!(fx.deliveries().is_empty());
         assert!(
             matches!(&fx.row("never").status, SendStatus::Failed { code, .. } if code == crate::CONVERSATION_IDENTITY_UNKNOWN_CODE),
@@ -3007,14 +3030,19 @@ mod tests {
     }
 
     /// A message sent while a real turn runs for 10 min into an agent whose transcript cannot be
-    /// read waits for the turn's end and is typed once; it is not failed at the bound.
+    /// read (its screen keeps changing) waits for the turn's end and is typed once; it is not
+    /// failed at the bound.
     #[tokio::test(start_paused = true)]
     async fn a_long_turn_with_an_unreadable_transcript_holds_the_message_until_it_ends() {
         let now = clock();
         let mut fx = Fixture::at(&now);
-        *fx.fake.rederived.lock() = Some(delivery::Rederived::Unreadable);
+        // No transcript; the gateway reads the screen: it keeps changing, a running turn.
+        *fx.fake.rederived.lock() = Some(delivery::Rederived::Held);
         fx.read(AgentControlState::Working);
-        fx.worker.submit(send("long", SendMode::AfterTurn), None).await.unwrap();
+        fx.worker
+            .submit(send("long", SendMode::AfterTurn), None)
+            .await
+            .unwrap();
         fx.worker.drain().await;
         for _ in 0..30 {
             now.fetch_add(20_000, SeqCst);
@@ -3024,7 +3052,9 @@ mod tests {
         assert!(fx.deliveries().is_empty());
         assert_eq!(
             fx.row("long").status,
-            SendStatus::Queued { reason: QueueReason::AgentBusy },
+            SendStatus::Queued {
+                reason: QueueReason::AgentBusy
+            },
             "a running turn holds it, transcript or not"
         );
         fx.read(AgentControlState::Idle);

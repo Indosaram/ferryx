@@ -51,6 +51,8 @@ pub mod turn_result;
 
 #[cfg(test)]
 mod inbox_tests;
+#[cfg(test)]
+mod send_queue_table_tests;
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_INVALID: i32 = 2;

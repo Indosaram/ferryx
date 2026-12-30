@@ -8,7 +8,6 @@
 use super::*;
 
 use crate::agent_control::delivery::pane_ready;
-use ferryx_agent_control::delivery::Rederived;
 use crate::agent_control::events::AgentReplay;
 use crate::agent_control::turn_result::{
     exit_result, judge_turn, later_answers, locate_turn, typed_entry, work_entries, LocatedTurn,
@@ -16,6 +15,7 @@ use crate::agent_control::turn_result::{
     TypedTurn, WorkEntry, SLASH_COMMAND,
 };
 use crate::remote::reference_chat::turn_fault::{turn_end, turn_fault};
+use ferryx_agent_control::delivery::{rederive_by_screen, Rederived, ScreenRead};
 use ferryx_agent_control_proto::{
     TurnResult, TurnResultEvent, TurnResultNotice, TURN_RESULT_PROVIDER_ERROR_CODE,
     TURN_RESULT_QUOTA_EXCEEDED_CODE,
@@ -456,18 +456,32 @@ pub(crate) async fn rederive_busy(
     ) {
         return Rederived::Held;
     }
-    let (Some(registry), Some(conversation)) = (registry, pane_conversation(state, session_id))
-    else {
-        tracing::info!(session_id, "a busy hold was not re-derived: no agent conversation is known");
-        return Rederived::Unreadable;
-    };
-    let transcript =
-        read_transcript(state, session_id, registry, &conversation, None, true).await;
-    if transcript.unreadable.is_some() || transcript.page.is_none() {
-        return Rederived::Unreadable;
+    let transcript = match (registry, pane_conversation(state, session_id)) {
+        (Some(registry), Some(conversation)) => Some(
+            read_transcript(state, session_id, registry, &conversation, None, true).await,
+        ),
+        _ => None,
     }
-    if transcript.end.is_none() || !work_settled(transcript.work.as_deref()) {
-        return Rederived::Held;
+    .filter(|transcript| transcript.unreadable.is_none() && transcript.page.is_some());
+    match transcript {
+        Some(transcript) => {
+            if transcript.end.is_none() || !work_settled(transcript.work.as_deref()) {
+                return Rederived::Held;
+            }
+        }
+        // No transcript to read: the screen decides (delivery::rederive_by_screen).
+        None => match rederive_by_screen(screen_read(state, session_id, registry).await) {
+            Rederived::Ready => {}
+            judged => {
+                if judged == Rederived::Unreadable {
+                    tracing::info!(
+                        session_id,
+                        "a busy hold was not re-derived: neither transcript nor screen can be read"
+                    );
+                }
+                return judged;
+            }
+        },
     }
     if working {
         bus.note_turn_over(&reading);
@@ -478,20 +492,61 @@ pub(crate) async fn rederive_busy(
     if let Some((mark, _)) = mark {
         bus.settle_input(session_id, mark);
     }
-    tracing::info!(session_id, prompt, working, "a busy hold was re-derived from the pane's evidence: ready");
+    tracing::info!(
+        session_id,
+        prompt,
+        working,
+        "a busy hold was re-derived from the pane's evidence: ready"
+    );
     Rederived::Ready
+}
+
+/// What `session_id`'s screen reads now, by the screen classifier and the prompt probe.
+async fn screen_read(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    registry: Option<&str>,
+) -> ScreenRead {
+    let target = control_target(state, session_id);
+    let snapshot = match reference_chat_snapshot_screen(state, &target).await {
+        Ok(snapshot) if snapshot.is_answerable() => snapshot,
+        _ => return ScreenRead::Unknown,
+    };
+    let activity = crate::agent_detect::default_engine()
+        .detect(
+            &crate::agent_detect::ScreenInput {
+                rows: snapshot.text.lines().map(str::to_string).collect(),
+                title: snapshot.title.clone(),
+            },
+            None,
+        )
+        .map(|found| found.state);
+    match activity {
+        Some(crate::agent_detect::AgentActivity::Idle) => {}
+        Some(crate::agent_detect::AgentActivity::Blocked) => return ScreenRead::Prompt,
+        Some(crate::agent_detect::AgentActivity::Working) => return ScreenRead::Busy,
+        None => return ScreenRead::Unknown,
+    }
+    match typing_gate::prompt_open(state, &target, registry).await {
+        reference_input::ReferencePromptProbe::Clear => ScreenRead::Idle,
+        reference_input::ReferencePromptProbe::Blocked(_) => ScreenRead::Prompt,
+        _ => ScreenRead::Unknown,
+    }
 }
 
 /// The conversation the pane's agent writes: the bus's, else the daemon's record of it (a reload
 /// of the agent's extension may leave the bus without one).
 fn pane_conversation(state: &RemoteGatewayState, session_id: &str) -> Option<String> {
-    state.agent_events.provider_session_id(session_id).or_else(|| {
-        state
-            .machine_services
-            .as_ref()
-            .and_then(|services| services.sessions.session_provider_session(session_id))
-            .map(|session| session.id)
-    })
+    state
+        .agent_events
+        .provider_session_id(session_id)
+        .or_else(|| {
+            state
+                .machine_services
+                .as_ref()
+                .and_then(|services| services.sessions.session_provider_session(session_id))
+                .map(|session| session.id)
+        })
 }
 
 /// Whether the pane's agent transcript shows a turn open: its newest work record is not a final
@@ -1952,10 +2007,17 @@ mod rederive_tests {
         let started = WorkEntry::Started {
             tasks: vec!["bash_1".into()],
         };
-        assert!(work_settled(None), "an agent without such records goes by its end record");
+        assert!(
+            work_settled(None),
+            "an agent without such records goes by its end record"
+        );
         assert!(work_settled(Some(&[typed.clone(), text("G1E")])));
         assert!(
-            work_settled(Some(&[typed.clone(), started.clone(), text("in the background")])),
+            work_settled(Some(&[
+                typed.clone(),
+                started.clone(),
+                text("in the background")
+            ])),
             "background work goes on after the turn: the agent takes input"
         );
         assert!(!work_settled(Some(&[text("G1E"), typed.clone()])));

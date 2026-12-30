@@ -457,8 +457,34 @@ pub enum Rederived {
     /// The newest turn is over with nothing typed after it and no prompt is open; the bus has
     /// been told, so the pane reads ready.
     Ready,
-    /// The transcript cannot be read: the sender is told, nothing is guessed.
+    /// Neither the transcript nor the screen can be read: the sender is told, nothing is guessed.
+    /// (No transcript but a screen that keeps changing is `Held`; one quiet for the bound with no
+    /// prompt on it is `Ready`.)
     Unreadable,
+}
+
+/// What the pane's screen reads at a re-derivation with no transcript to judge by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenRead {
+    /// The screen classifier reads the agent idle and no prompt or dialog is open.
+    Idle,
+    /// The classifier reads it working (a spinner, a static tool line, a silent command).
+    Busy,
+    /// A question, approval or other dialog is open.
+    Prompt,
+    /// The screen cannot be read, or reads as nothing known.
+    Unknown,
+}
+
+/// The re-derivation's decision when the transcript cannot be read: only a screen that
+/// positively reads idle lets text in; a busy screen or an open prompt holds, quiet or not; an
+/// unknown screen leaves nothing to judge by.
+pub fn rederive_by_screen(read: ScreenRead) -> Rederived {
+    match read {
+        ScreenRead::Idle => Rederived::Ready,
+        ScreenRead::Busy | ScreenRead::Prompt => Rederived::Held,
+        ScreenRead::Unknown => Rederived::Unreadable,
+    }
 }
 
 /// How long until `session_id` has read busy (or held a prompt) for [`REDERIVE_BOUND`]: its
@@ -468,7 +494,9 @@ pub fn rederive_due_in(bus: &AgentEventBus, session_id: &str) -> Option<Duration
     let reading = bus.latest(session_id)?;
     let input_left = bus
         .input_awaiting(session_id)
-        .map_or(Duration::ZERO, |(_, at)| REDERIVE_BOUND.saturating_sub(at.elapsed()));
+        .map_or(Duration::ZERO, |(_, at)| {
+            REDERIVE_BOUND.saturating_sub(at.elapsed())
+        });
     let report_left = if reading.state == AgentControlState::Idle && reading.prompt_id.is_none() {
         Duration::ZERO
     } else {

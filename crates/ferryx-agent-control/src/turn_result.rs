@@ -2092,7 +2092,10 @@ mod tests {
         else {
             panic!("g1-bg settles");
         };
-        assert!(text.ends_with("\n\nG1-BG-DONE"), "the answer stays the reply to its notice");
+        assert!(
+            text.ends_with("\n\nG1-BG-DONE"),
+            "the answer stays the reply to its notice"
+        );
     }
 
     #[test]
