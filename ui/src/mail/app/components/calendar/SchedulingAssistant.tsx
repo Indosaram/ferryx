@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { fromZonedTime, toZonedTime } from "date-fns-tz";
+import { fromZonedTime } from "date-fns-tz";
 import { Search, Loader2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import * as api from "../../api";
@@ -18,32 +18,205 @@ interface SchedulingAssistantProps {
   searchFrom?: string;
 }
 
-type FreeBusyItem = { start: string; end: string };
+export type FreeBusyItem = { start: string; end: string };
 type FreeBusyResponse = {
   calendars?: Record<string, { busy: FreeBusyItem[]; errors?: Array<{ domain: string; reason: string }> }>;
 };
 
-const freeBusyCache: Record<string, { timestamp: number; data: FreeBusyResponse }> = {};
+const FREE_BUSY_CACHE_TTL_MS = 5 * 60 * 1000;
+const FREE_BUSY_CACHE_MAX = 32;
+const freeBusyCache = new Map<string, { timestamp: number; data: FreeBusyResponse }>();
 
-function ensureUtcMs(iso: string): number {
-  const d = new Date(iso);
-  return isNaN(d.getTime()) ? 0 : d.getTime();
+/** Clears the bounded free/busy LRU cache (used in tests). */
+export function clearFreeBusyCache(): void {
+  freeBusyCache.clear();
 }
 
-function overlapsBusy(startMs: number, endMs: number, busy: FreeBusyItem[]): boolean {
-  for (const b of busy) {
-    const bs = ensureUtcMs(b.start);
-    const be = ensureUtcMs(b.end);
-    if (startMs < be && endMs > bs) return true;
+function getCachedFreeBusy(cacheKey: string, now: number): FreeBusyResponse | null {
+  const cached = freeBusyCache.get(cacheKey);
+  if (!cached) return null;
+  if (now - cached.timestamp >= FREE_BUSY_CACHE_TTL_MS) {
+    freeBusyCache.delete(cacheKey);
+    return null;
   }
-  return false;
+  // Refresh LRU recency
+  freeBusyCache.delete(cacheKey);
+  freeBusyCache.set(cacheKey, cached);
+  return cached.data;
+}
+
+function setCachedFreeBusy(cacheKey: string, data: FreeBusyResponse, now: number): void {
+  if (freeBusyCache.has(cacheKey)) {
+    freeBusyCache.delete(cacheKey);
+  } else if (freeBusyCache.size >= FREE_BUSY_CACHE_MAX) {
+    const oldest = freeBusyCache.keys().next().value;
+    if (oldest !== undefined) freeBusyCache.delete(oldest);
+  }
+  freeBusyCache.set(cacheKey, { timestamp: now, data });
+}
+
+export type BusyIntervalMs = readonly [startMs: number, endMs: number];
+
+/**
+ * Parses ISO busy blocks once into sorted, merged epoch-millisecond intervals so
+ * slot overlap checks run in O(log B) / O(1) amortized instead of O(slots * B) Date parses.
+ */
+export function mergeBusyIntervals(busy: readonly FreeBusyItem[]): BusyIntervalMs[] {
+  if (busy.length === 0) return [];
+  const parsed: Array<[number, number]> = [];
+  for (let i = 0; i < busy.length; i++) {
+    const s = Date.parse(busy[i].start);
+    const e = Date.parse(busy[i].end);
+    if (!Number.isNaN(s) && !Number.isNaN(e) && s < e) parsed.push([s, e]);
+  }
+  if (parsed.length <= 1) return parsed;
+  parsed.sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [parsed[0]];
+  for (let i = 1; i < parsed.length; i++) {
+    const prev = merged[merged.length - 1];
+    const curr = parsed[i];
+    if (curr[0] <= prev[1]) {
+      if (curr[1] > prev[1]) prev[1] = curr[1];
+    } else {
+      merged.push(curr);
+    }
+  }
+  return merged;
+}
+
+const WALL_CLOCK_FMT_MAX = 16;
+const wallClockFmtCache = new Map<string, Intl.DateTimeFormat>();
+const slotLabelFmtCache = new Map<string, { startFmt: Intl.DateTimeFormat; endFmt: Intl.DateTimeFormat }>();
+
+function getWallClockFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = wallClockFmtCache.get(timeZone);
+  if (fmt) return fmt;
+  if (wallClockFmtCache.size >= WALL_CLOCK_FMT_MAX) {
+    const oldest = wallClockFmtCache.keys().next().value;
+    if (oldest !== undefined) wallClockFmtCache.delete(oldest);
+  }
+  fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  wallClockFmtCache.set(timeZone, fmt);
+  return fmt;
+}
+
+function readWallClock(ms: number, fmt: Intl.DateTimeFormat): { dayKey: string; isWeekend: boolean; minutes: number } {
+  const parts = fmt.formatToParts(ms);
+  let year = "";
+  let month = "";
+  let day = "";
+  let weekday = "";
+  let hour = 0;
+  let minute = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    switch (p.type) {
+      case "year": year = p.value; break;
+      case "month": month = p.value; break;
+      case "day": day = p.value; break;
+      case "weekday": weekday = p.value; break;
+      case "hour": {
+        const h = Number(p.value);
+        hour = h === 24 ? 0 : h;
+        break;
+      }
+      case "minute": minute = Number(p.value); break;
+    }
+  }
+  return {
+    dayKey: `${year}-${month}-${day}`,
+    isWeekend: weekday === "Sat" || weekday === "Sun",
+    minutes: hour * 60 + minute,
+  };
+}
+
+export function findAvailableSlots(params: {
+  timeMinMs: number;
+  timeMaxMs: number;
+  durationMs: number;
+  stepMs: number;
+  timeZone: string;
+  workStartMin: number;
+  workEndMin: number;
+  hideWeekends: boolean;
+  busy: readonly FreeBusyItem[];
+  maxResults?: number;
+}): Array<{ startMs: number; endMs: number }> {
+  const {
+    timeMinMs,
+    timeMaxMs,
+    durationMs,
+    stepMs,
+    timeZone,
+    workStartMin,
+    workEndMin,
+    hideWeekends,
+    busy,
+    maxResults = 10,
+  } = params;
+
+  const mergedBusy = mergeBusyIntervals(busy);
+  const fmt = getWallClockFormatter(timeZone);
+  const found: Array<{ startMs: number; endMs: number }> = [];
+  let cursor = timeMinMs;
+  let busyIdx = 0;
+
+  while (cursor + durationMs <= timeMaxMs && found.length < maxResults) {
+    const slotEnd = cursor + durationMs;
+
+    // Sweep-line pointer advance: skip merged busy intervals ending at or before `cursor`.
+    while (busyIdx < mergedBusy.length && mergedBusy[busyIdx][1] <= cursor) {
+      busyIdx++;
+    }
+    // Check overlap BEFORE formatting wall-clock times (O(1) rejection for busy slots!).
+    if (busyIdx < mergedBusy.length && mergedBusy[busyIdx][0] < slotEnd) {
+      cursor += stepMs;
+      continue;
+    }
+
+    const startWall = readWallClock(cursor, fmt);
+    if (
+      !(hideWeekends && startWall.isWeekend) &&
+      startWall.minutes >= workStartMin &&
+      startWall.minutes < workEndMin
+    ) {
+      const endWall = readWallClock(slotEnd, fmt);
+      if (startWall.dayKey === endWall.dayKey && endWall.minutes <= workEndMin) {
+        found.push({ startMs: cursor, endMs: slotEnd });
+      }
+    }
+    cursor += stepMs;
+  }
+
+  return found;
 }
 
 function formatSlotLabel(startMs: number, endMs: number, timeZone: string): string {
-  const time: Intl.DateTimeFormatOptions = { timeZone, hour: "numeric", minute: "2-digit", hour12: false };
-  const start = new Intl.DateTimeFormat(mailIntlLocale(), { ...time, weekday: "short", month: "short", day: "numeric" }).format(new Date(startMs));
-  const end = new Intl.DateTimeFormat(mailIntlLocale(), time).format(new Date(endMs));
-  return `${start} – ${end}`;
+  const locale = mailIntlLocale();
+  const key = `${locale}|${timeZone}`;
+  let pair = slotLabelFmtCache.get(key);
+  if (!pair) {
+    if (slotLabelFmtCache.size >= WALL_CLOCK_FMT_MAX) {
+      const oldest = slotLabelFmtCache.keys().next().value;
+      if (oldest !== undefined) slotLabelFmtCache.delete(oldest);
+    }
+    const time: Intl.DateTimeFormatOptions = { timeZone, hour: "numeric", minute: "2-digit", hour12: false };
+    pair = {
+      startFmt: new Intl.DateTimeFormat(locale, { ...time, weekday: "short", month: "short", day: "numeric" }),
+      endFmt: new Intl.DateTimeFormat(locale, time),
+    };
+    slotLabelFmtCache.set(key, pair);
+  }
+  return `${pair.startFmt.format(startMs)} – ${pair.endFmt.format(endMs)}`;
 }
 
 function parseClockMinutes(value: string | null, fallbackHour: number): number {
@@ -103,14 +276,18 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
       let hideWeekends = false;
 
       try {
-        workStartMin = parseClockMinutes(await api.getAppSetting("calendar.working_hours_start"), 9);
-        workEndMin = parseClockMinutes(await api.getAppSetting("calendar.working_hours_end"), 18);
-        hideWeekends = (await api.getAppSetting("calendar.hide_weekends")) === "true";
+        const [startSetting, endSetting, hideWeekendsSetting] = await Promise.all([
+          api.getAppSetting("calendar.working_hours_start"),
+          api.getAppSetting("calendar.working_hours_end"),
+          api.getAppSetting("calendar.hide_weekends"),
+        ]);
+        workStartMin = parseClockMinutes(startSetting, 9);
+        workEndMin = parseClockMinutes(endSetting, 18);
+        hideWeekends = hideWeekendsSetting === "true";
       } catch (err) {
         console.error("Failed to load settings in SchedulingAssistant", err);
       }
 
-      const isWeekend = (day: number) => day === 0 || day === 6;
       const stepMinutes = Math.min(15, durationMinutes);
       const stepMs = stepMinutes * 60 * 1000;
       const earliest = Date.now() + 30 * 60 * 1000;
@@ -123,9 +300,9 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
       const cacheKey = `${accountId}|${sortedAttendees}|${timeMin.toISOString()}|${timeMax.toISOString()}`;
       
       let raw: FreeBusyResponse;
-      const cached = freeBusyCache[cacheKey];
-      if (cached && Date.now() - cached.timestamp < 5 * 60 * 1000) {
-        raw = cached.data;
+      const cached = getCachedFreeBusy(cacheKey, Date.now());
+      if (cached) {
+        raw = cached;
       } else {
         raw = await fetchWithRetry(() =>
           api.googleCalendarFreeBusy(
@@ -135,10 +312,7 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
             timeMax.toISOString(),
           )
         ) as FreeBusyResponse;
-        freeBusyCache[cacheKey] = {
-          timestamp: Date.now(),
-          data: raw,
-        };
+        setCachedFreeBusy(cacheKey, raw, Date.now());
       }
 
       const warningEmails: string[] = [];
@@ -157,29 +331,18 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
       }
 
       const durationMs = durationMinutes * 60 * 1000;
-      const found: Array<{ startMs: number; endMs: number }> = [];
-      let cursor = timeMin.getTime();
-      const end = timeMax.getTime();
-
-      while (cursor + durationMs <= end && found.length < 10) {
-        // Wall-clock start and end in the event's zone, not the device's.
-        const zonedStart = toZonedTime(new Date(cursor), timeZone);
-        const zonedEnd = toZonedTime(new Date(cursor + durationMs), timeZone);
-        const startMin = zonedStart.getHours() * 60 + zonedStart.getMinutes();
-        const endMin = zonedEnd.getHours() * 60 + zonedEnd.getMinutes();
-        const sameDay = zonedStart.toDateString() === zonedEnd.toDateString();
-        const valid = sameDay
-          && !(hideWeekends && isWeekend(zonedStart.getDay()))
-          && startMin >= workStartMin
-          && endMin <= workEndMin;
-
-        if (valid) {
-          if (!overlapsBusy(cursor, cursor + durationMs, allBusy)) {
-            found.push({ startMs: cursor, endMs: cursor + durationMs });
-          }
-        }
-        cursor += stepMs;
-      }
+      const found = findAvailableSlots({
+        timeMinMs: timeMin.getTime(),
+        timeMaxMs: timeMax.getTime(),
+        durationMs,
+        stepMs,
+        timeZone,
+        workStartMin,
+        workEndMin,
+        hideWeekends,
+        busy: allBusy,
+        maxResults: 10,
+      });
 
       setSuggestions(found);
       if (found.length === 0) {

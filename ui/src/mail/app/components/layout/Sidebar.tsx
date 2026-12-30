@@ -137,9 +137,13 @@ interface SidebarCustomFolderNode {
   name: string;
   depth: number;
   hasChildren: boolean;
-  isExpanded: boolean;
   children: SidebarCustomFolderNode[];
 }
+
+const CUSTOM_FOLDER_WINDOW_THRESHOLD = 100;
+const CUSTOM_FOLDER_ROW_HEIGHT = 32;
+const CUSTOM_FOLDER_VIEWPORT_HEIGHT = 416;
+const CUSTOM_FOLDER_OVERSCAN = 8;
 
 interface SidebarCustomFoldersSectionNode {
   type: "custom-folders-section";
@@ -193,17 +197,15 @@ interface SidebarSection {
   rows: SidebarRowNode[];
 }
 
-function buildCustomFolderTree(
-  folders: Folder[],
-  expandedParents: Set<string>,
-): SidebarCustomFolderNode[] {
-  if (folders.length === 0) return [];
+function buildCustomFolderTree(folders: Folder[]): SidebarCustomFolderNode[] {
+  const customFolders = folders.filter((folder) => folder.folder_type === "Custom");
+  if (customFolders.length === 0) return [];
 
-  const delimiter = folders.some((f) => f.path.includes("/")) ? "/" : ".";
+  const delimiter = customFolders.some((f) => f.path.includes("/")) ? "/" : ".";
   const nodeMap = new Map<string, SidebarCustomFolderNode>();
   const roots: SidebarCustomFolderNode[] = [];
 
-  const sortedFolders = [...folders].sort((a, b) => a.path.localeCompare(b.path));
+  const sortedFolders = [...customFolders].sort((a, b) => a.path.localeCompare(b.path));
 
   for (const folder of sortedFolders) {
     const parts = folder.path.split(delimiter);
@@ -217,7 +219,6 @@ function buildCustomFolderTree(
       name,
       depth: parts.length - 1,
       hasChildren: false,
-      isExpanded: expandedParents.has(`custom-${folder.id}`),
       children: [],
     };
 
@@ -239,6 +240,7 @@ function buildSections(
   folders: Folder[],
   accounts: AccountSummary[],
   expandedParents: Set<string>,
+  customFolderTree: SidebarCustomFolderNode[],
 ): SidebarSection[] {
   const accountMap = new Map(accounts.map((account) => [account.id, account]));
   const accountOrder = new Map(accounts.map((account, index) => [account.id, index]));
@@ -396,9 +398,6 @@ function buildSections(
     type: "footer-network",
     id: "footer-network",
   });
-
-  const customFolders = folders.filter((folder) => folder.folder_type === "Custom");
-  const customFolderTree = buildCustomFolderTree(customFolders, expandedParents);
 
   const sections: SidebarSection[] = [
     { id: "top-mailboxes", kind: "top", rows: topRows },
@@ -658,9 +657,24 @@ export function Sidebar({
     const byId = new Map(accounts.map((account) => [account.id, account]));
     return orderAccounts(accounts.map((account) => account.id), accountDisplay).flatMap((id) => byId.get(id) ?? []);
   }, [accounts, accountDisplay]);
+  const customFolderTree = useMemo(() => buildCustomFolderTree(folders), [folders]);
+  const [customFolderScrollTop, setCustomFolderScrollTop] = useState(0);
+  const visibleCustomFolderRows = useMemo(() => {
+    const rows: SidebarCustomFolderNode[] = [];
+    const visit = (nodes: SidebarCustomFolderNode[]) => {
+      for (const node of nodes) {
+        rows.push(node);
+        if (node.hasChildren && expandedParents.has(node.id)) {
+          visit(node.children);
+        }
+      }
+    };
+    visit(customFolderTree);
+    return rows;
+  }, [customFolderTree, expandedParents]);
   const sections = useMemo(
-    () => buildSections(folders, orderedAccounts, expandedParents),
-    [folders, orderedAccounts, expandedParents],
+    () => buildSections(folders, orderedAccounts, expandedParents, customFolderTree),
+    [folders, orderedAccounts, expandedParents, customFolderTree],
   );
 
   const footerSection = sections.find((section) => section.kind === "footer");
@@ -992,13 +1006,21 @@ export function Sidebar({
     }
   }, [contextMenu, onDeleteFolder, confirm, t]);
 
-  const renderCustomFolderNode = (node: SidebarCustomFolderNode): React.ReactNode => {
+  const renderCustomFolderNode = (
+    node: SidebarCustomFolderNode,
+    flatWindowed = false,
+  ): React.ReactNode => {
+    const isExpanded = expandedParents.has(node.id);
     const isSelected = selectedFolderId === node.folder.id;
     const isRenaming = renamingFolderId === node.folder.id;
     const isCreatingSubfolder = newSubfolderParent?.parentPath === node.folder.path;
 
     return (
-      <div key={node.id} className="group">
+      <div
+        key={node.id}
+        className="group"
+        style={flatWindowed && node.depth > 0 ? { paddingLeft: node.depth * 12 } : undefined}
+      >
         <div
           className={`flex items-center gap-1 rounded-2xl px-2 py-1 transition-colors ${
             isSelected
@@ -1011,10 +1033,10 @@ export function Sidebar({
               type="button"
               onClick={() => toggleParent(node.id)}
               className={`${LEADING_SLOT_CLASSNAME} rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
-              aria-label={node.isExpanded ? t("sidebar.collapseItem", { name: node.name }) : t("sidebar.expandItem", { name: node.name })}
-              aria-expanded={node.isExpanded}
+              aria-label={isExpanded ? t("sidebar.collapseItem", { name: node.name }) : t("sidebar.expandItem", { name: node.name })}
+              aria-expanded={isExpanded}
             >
-              <ChevronRight size={12} className={cn("mail-disclosure", node.isExpanded && "rotate-90")} />
+              <ChevronRight size={12} className={cn("mail-disclosure", isExpanded && "rotate-90")} />
             </button>
           ) : (
             <span aria-hidden="true" className={LEADING_SLOT_CLASSNAME} />
@@ -1065,9 +1087,9 @@ export function Sidebar({
           )}
         </div>
 
-        {node.isExpanded && node.hasChildren && (
+        {!flatWindowed && isExpanded && node.hasChildren && (
           <div className="ml-1.5 mt-0.5 space-y-0.5 border-l border-border/80 pl-2">
-            {node.children.map(renderCustomFolderNode)}
+            {node.children.map((child) => renderCustomFolderNode(child, false))}
           </div>
         )}
 
@@ -1277,11 +1299,32 @@ export function Sidebar({
             </button>
           </div>
 
-          {node.isExpanded && (
-            <div className="ml-1.5 mt-1 space-y-0.5 border-l border-border/80 pl-2">
-              {node.customFolderTree.map(renderCustomFolderNode)}
-            </div>
-          )}
+          {node.isExpanded && (() => {
+            if (visibleCustomFolderRows.length <= CUSTOM_FOLDER_WINDOW_THRESHOLD) {
+              return (
+                <div className="ml-1.5 mt-1 space-y-0.5 border-l border-border/80 pl-2">
+                  {node.customFolderTree.map((child) => renderCustomFolderNode(child, false))}
+                </div>
+              );
+            }
+            const total = visibleCustomFolderRows.length;
+            const startIdx = Math.max(0, Math.floor(customFolderScrollTop / CUSTOM_FOLDER_ROW_HEIGHT) - CUSTOM_FOLDER_OVERSCAN);
+            const visibleCount = Math.ceil(CUSTOM_FOLDER_VIEWPORT_HEIGHT / CUSTOM_FOLDER_ROW_HEIGHT) + CUSTOM_FOLDER_OVERSCAN * 2;
+            const endIdx = Math.min(total, startIdx + visibleCount);
+            const topSpacer = startIdx * CUSTOM_FOLDER_ROW_HEIGHT;
+            const bottomSpacer = Math.max(0, (total - endIdx) * CUSTOM_FOLDER_ROW_HEIGHT);
+            return (
+              <div
+                className="ml-1.5 mt-1 max-h-[416px] overflow-y-auto space-y-0.5 border-l border-border/80 pl-2"
+                data-windowed-folders="true"
+                onScroll={(e) => setCustomFolderScrollTop(e.currentTarget.scrollTop)}
+              >
+                {topSpacer > 0 && <div aria-hidden="true" style={{ height: topSpacer }} />}
+                {visibleCustomFolderRows.slice(startIdx, endIdx).map((row) => renderCustomFolderNode(row, true))}
+                {bottomSpacer > 0 && <div aria-hidden="true" style={{ height: bottomSpacer }} />}
+              </div>
+            );
+          })()}
         </div>
       );
     }

@@ -304,7 +304,8 @@ export function useCalendarClient({
 
   const handleDeleteSelectedEvents = useCallback(() => {
     if (selectedEventIds.length === 0) return;
-    const eventsToDelete = events.filter(e => selectedEventIds.includes(e.id));
+    const idSet = new Set(selectedEventIds);
+    const eventsToDelete = events.filter(e => idSet.has(e.id));
     if (eventsToDelete.length === 0) return;
 
     // Clear cache
@@ -313,7 +314,15 @@ export function useCalendarClient({
     const ids = [...selectedEventIds];
     setSelectedEventIds([]);
 
-    setEvents(prev => prev.filter(e => !ids.includes(e.id)));
+    setEvents(prev => prev.filter(e => !idSet.has(e.id)));
+
+    const restoreDeletedEvents = (prev: typeof events) => {
+      const existingIds = new Set(prev.map(x => x.id));
+      const toAdd = eventsToDelete.filter(e => !existingIds.has(e.id));
+      return toAdd.length === 0
+        ? prev
+        : [...prev, ...toAdd].sort((a, b) => a.dtstart.localeCompare(b.dtstart));
+    };
 
     const timeoutId = setTimeout(async () => {
       try {
@@ -328,10 +337,7 @@ export function useCalendarClient({
         void reloadEvents();
       } catch (err) {
         toast("error", err instanceof Error ? err.message : String(err));
-        setEvents(prev => {
-          const toAdd = eventsToDelete.filter(e => !prev.some(x => x.id === e.id));
-          return [...prev, ...toAdd].sort((a, b) => a.dtstart.localeCompare(b.dtstart));
-        });
+        setEvents(restoreDeletedEvents);
       } finally {
         setLoading(false);
       }
@@ -351,10 +357,7 @@ export function useCalendarClient({
         label: t("common.undo"),
         onClick: () => {
           clearTimeout(timeoutId);
-          setEvents(prev => {
-            const toAdd = eventsToDelete.filter(e => !prev.some(x => x.id === e.id));
-            return [...prev, ...toAdd].sort((a, b) => a.dtstart.localeCompare(b.dtstart));
-          });
+          setEvents(restoreDeletedEvents);
           setPendingDeletions(prev => {
             const next = { ...prev };
             ids.forEach(id => delete next[id]);

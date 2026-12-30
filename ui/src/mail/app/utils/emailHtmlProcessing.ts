@@ -2,7 +2,7 @@
  * Email HTML processing utilities for security and display
  */
 
-import { blockExternalResources } from './trackerBlocker';
+import { blockExternalResources, blockExternalResourcesInDoc } from './trackerBlocker';
 import { isHomographDomain } from './languageDetect';
 import { sanitizeEmailDocumentHtml } from './sanitizeHtml';
 
@@ -269,6 +269,50 @@ export function proxyRemoteImages(doc: Document): void {
   }
 }
 
+type PrepareIframeHtmlResult = {
+  html: string;
+  blockedCount: number;
+  trackersBlocked: number;
+  trackerDomains: string[];
+};
+
+const PREPARE_IFRAME_CACHE_MAX = 32;
+const PREPARE_IFRAME_CACHE_MAX_HTML_CHARS = 512_000;
+const prepareIframeHtmlCache = new Map<string, PrepareIframeHtmlResult>();
+
+/** Clears the bounded LRU cache for `prepareIframeHtml` (used in tests). */
+export function clearPrepareIframeHtmlCache(): void {
+  prepareIframeHtmlCache.clear();
+}
+
+function resolveDarkInvertBg(): string {
+  const fallback = "#e8e8e8";
+  if (typeof window === "undefined" || typeof document === "undefined") return fallback;
+  try {
+    const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--background").trim();
+    if (!raw) return fallback;
+    const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(raw);
+    if (hexMatch) {
+      const hex = hexMatch[1];
+      const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
+      const r = 255 - parseInt(full.slice(0, 2), 16);
+      const g = 255 - parseInt(full.slice(2, 4), 16);
+      const b = 255 - parseInt(full.slice(4, 6), 16);
+      return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+    }
+    const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(raw);
+    if (rgbMatch) {
+      const r = 255 - Math.min(255, Math.max(0, Number(rgbMatch[1])));
+      const g = 255 - Math.min(255, Math.max(0, Number(rgbMatch[2])));
+      const b = 255 - Math.min(255, Math.max(0, Number(rgbMatch[3])));
+      return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+    }
+  } catch {
+    // Fallback for non-browser environments.
+  }
+  return fallback;
+}
+
 /**
  * Prepares fully sandboxed HTML content for iframe rendering, wrapping styling and observers.
  */
@@ -281,19 +325,42 @@ export function prepareIframeHtml(
     readonly fontFamily?: "system-ui" | "Georgia" | "Courier New";
     readonly fontSize?: number;
   }
-): { html: string; blockedCount: number; trackersBlocked: number; trackerDomains: string[] } {
+): PrepareIframeHtmlResult {
+  const fontSize = Math.min(Math.max(options.fontSize ?? 14, 10), 24);
+  const darkInvertBg = resolveDarkInvertBg();
+  const cacheable = html.length <= PREPARE_IFRAME_CACHE_MAX_HTML_CHARS;
+  const cacheKey = cacheable
+    ? `${options.blockImages ? 1 : 0}|${options.blockTrackers ? 1 : 0}|${options.isDark ? 1 : 0}|${options.fontFamily ?? "system-ui"}|${fontSize}|${darkInvertBg}|${html}`
+    : null;
+
+  if (cacheKey !== null) {
+    const hit = prepareIframeHtmlCache.get(cacheKey);
+    if (hit) {
+      prepareIframeHtmlCache.delete(cacheKey);
+      prepareIframeHtmlCache.set(cacheKey, hit);
+      return {
+        html: hit.html,
+        blockedCount: hit.blockedCount,
+        trackersBlocked: hit.trackersBlocked,
+        trackerDomains: [...hit.trackerDomains],
+      };
+    }
+  }
+
   // 0. Sanitize first: the sandbox and CSP below are one layer, DOMPurify is the second (F0).
   const sanitized = sanitizeEmailDocumentHtml(html);
 
-  // 1. Block external resources / trackers
-  const trackerResult = blockExternalResources(sanitized, {
+  // 1. Parse once, then run tracker blocking + link safety + email linkification in-place
+  //    on the same Document (eliminating a full DOMParser + outerHTML round-trip).
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(sanitized, "text/html");
+
+  const trackerResult = blockExternalResourcesInDoc(doc, {
     blockImages: options.blockImages,
     blockTrackers: options.blockTrackers,
   });
 
   // 2. Process links for safety (homograph + domain mismatch)
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(trackerResult.html, "text/html");
   for (const element of doc.querySelectorAll('meta[http-equiv="refresh" i], base')) {
     element.remove();
   }
@@ -327,37 +394,6 @@ export function prepareIframeHtml(
     : options.fontFamily === "Courier New"
       ? "'Courier New', Courier, monospace"
       : "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-  const fontSize = Math.min(Math.max(options.fontSize ?? 14, 10), 24);
-  // Compute the exact RGB inverse of Ferryx's active `--background` token so the inverted
-  // email surface matches Charcoal (#171717 -> #e8e8e8), Pure Dark (#111111 -> #eeeeee), and
-  // custom themes seamlessly without any zinc seam.
-  const darkInvertBg = (() => {
-    const fallback = "#e8e8e8";
-    if (typeof window === "undefined" || typeof document === "undefined") return fallback;
-    try {
-      const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--background").trim();
-      if (!raw) return fallback;
-      const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(raw);
-      if (hexMatch) {
-        const hex = hexMatch[1];
-        const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
-        const r = 255 - parseInt(full.slice(0, 2), 16);
-        const g = 255 - parseInt(full.slice(2, 4), 16);
-        const b = 255 - parseInt(full.slice(4, 6), 16);
-        return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
-      }
-      const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(raw);
-      if (rgbMatch) {
-        const r = 255 - Math.min(255, Math.max(0, Number(rgbMatch[1])));
-        const g = 255 - Math.min(255, Math.max(0, Number(rgbMatch[2])));
-        const b = 255 - Math.min(255, Math.max(0, Number(rgbMatch[3])));
-        return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
-      }
-    } catch {
-      // Fallback for non-browser environments.
-    }
-    return fallback;
-  })();
   const style = doc.createElement("style");
   style.textContent = `
     /*
@@ -405,10 +441,25 @@ export function prepareIframeHtml(
     doc.documentElement.classList.remove("dark");
   }
 
-  return {
+  const result: PrepareIframeHtmlResult = {
     html: "<!DOCTYPE html>\n" + doc.documentElement.outerHTML,
     blockedCount: trackerResult.imagesBlocked,
     trackersBlocked: trackerResult.trackersBlocked,
     trackerDomains: trackerResult.trackerDomains,
   };
+
+  if (cacheKey !== null) {
+    if (prepareIframeHtmlCache.size >= PREPARE_IFRAME_CACHE_MAX) {
+      const oldest = prepareIframeHtmlCache.keys().next().value;
+      if (oldest !== undefined) prepareIframeHtmlCache.delete(oldest);
+    }
+    prepareIframeHtmlCache.set(cacheKey, {
+      html: result.html,
+      blockedCount: result.blockedCount,
+      trackersBlocked: result.trackersBlocked,
+      trackerDomains: [...result.trackerDomains],
+    });
+  }
+
+  return result;
 }

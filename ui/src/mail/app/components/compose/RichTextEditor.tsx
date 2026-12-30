@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -19,11 +19,15 @@ import {
   Check,
   X,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import type { MutableRefObject, ReactNode } from "react";
 import { useToast } from "../ui/Toast";
 import { Input } from "../ui/Input";
 import { cn } from "../../lib/utils";
 import { isMobile } from "../../utils/platform";
+
+export type RichTextEditorFlushResult = { html: string; text: string } | null;
+
+const DEFAULT_ONCHANGE_DEBOUNCE_MS = 150;
 
 interface RichTextEditorProps {
   content: string;
@@ -31,6 +35,12 @@ interface RichTextEditorProps {
   placeholder?: string;
   ariaLabel?: string;
   autoFocus?: boolean;
+  /** Debounce delay (ms) for onChange HTML/text serialization. Defaults to 150ms; 0 emits synchronously. */
+  debounceMs?: number;
+  /** Optional ref populated with a synchronous flush() function for send/save/switch boundaries. */
+  flushRef?: MutableRefObject<(() => RichTextEditorFlushResult) | null>;
+  /** Optional lightweight dirty signal fired synchronously on the first buffered edit before debounce settles. */
+  onPendingEdit?: () => void;
 }
 
 function ToolbarButton({
@@ -62,13 +72,48 @@ function ToolbarButton({
   );
 }
 
-export function RichTextEditor({ content, onChange, placeholder, ariaLabel, autoFocus }: RichTextEditorProps) {
+export function RichTextEditor({
+  content,
+  onChange,
+  placeholder,
+  ariaLabel,
+  autoFocus,
+  debounceMs = DEFAULT_ONCHANGE_DEBOUNCE_MS,
+  flushRef,
+  onPendingEdit,
+}: RichTextEditorProps) {
   const { t } = useTranslation();
   const { toast } = useToast();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mobile = isMobile();
   const [showLinkInput, setShowLinkInput] = useState(false);
   const [linkValue, setLinkValue] = useState("");
+  const lastEmittedHtmlRef = useRef<string | null>(content);
+  const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasPendingUpdateRef = useRef(false);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const onPendingEditRef = useRef(onPendingEdit);
+  onPendingEditRef.current = onPendingEdit;
+  const debounceMsRef = useRef(debounceMs);
+  debounceMsRef.current = debounceMs;
+  const editorRef = useRef<ReturnType<typeof useEditor> | null>(null);
+
+  const flushPending = useCallback((): RichTextEditorFlushResult => {
+    if (pendingTimerRef.current !== null) {
+      clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+    if (!hasPendingUpdateRef.current) return null;
+    const currentEditor = editorRef.current;
+    hasPendingUpdateRef.current = false;
+    if (!currentEditor) return null;
+    const html = currentEditor.getHTML();
+    const text = currentEditor.getText();
+    lastEmittedHtmlRef.current = html;
+    onChangeRef.current(html, text);
+    return { html, text };
+  }, []);
 
   useEffect(() => {
     if (!showLinkInput) return;
@@ -96,8 +141,34 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
       ...mahoComposeMarkers,
     ],
     content,
-    onUpdate: ({ editor }) => {
-      onChange(editor.getHTML(), editor.getText());
+    onUpdate: ({ editor: activeEditor }) => {
+      editorRef.current = activeEditor;
+      const delay = debounceMsRef.current;
+      if (delay <= 0) {
+        if (pendingTimerRef.current !== null) {
+          clearTimeout(pendingTimerRef.current);
+          pendingTimerRef.current = null;
+        }
+        hasPendingUpdateRef.current = false;
+        const html = activeEditor.getHTML();
+        const text = activeEditor.getText();
+        lastEmittedHtmlRef.current = html;
+        onChangeRef.current(html, text);
+        return;
+      }
+      if (!hasPendingUpdateRef.current) {
+        hasPendingUpdateRef.current = true;
+        onPendingEditRef.current?.();
+      }
+      if (pendingTimerRef.current !== null) {
+        clearTimeout(pendingTimerRef.current);
+      }
+      pendingTimerRef.current = setTimeout(() => {
+        flushPending();
+      }, delay);
+    },
+    onBlur: () => {
+      flushPending();
     },
     editorProps: {
       attributes: {
@@ -112,13 +183,42 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
     },
   });
 
+  editorRef.current = editor;
+
+  useEffect(() => {
+    if (!flushRef) return;
+    flushRef.current = flushPending;
+    return () => {
+      if (flushRef.current === flushPending) {
+        flushRef.current = null;
+      }
+    };
+  }, [flushRef, flushPending]);
+
+  useEffect(() => {
+    return () => {
+      flushPending();
+    };
+  }, [flushPending]);
+
   useEffect(() => {
     if (!editor) return;
+
+    // Fast path: skip the redundant editor.getHTML() serialization when `content`
+    // matches the HTML we just emitted to the parent.
+    if (content === lastEmittedHtmlRef.current) return;
+
+    if (pendingTimerRef.current !== null) {
+      clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+    hasPendingUpdateRef.current = false;
 
     const currentHtml = editor.getHTML();
     if (currentHtml !== content) {
       editor.commands.setContent(content, { emitUpdate: false });
     }
+    lastEmittedHtmlRef.current = content;
   }, [content, editor]);
 
   useEffect(() => {
