@@ -31,6 +31,7 @@
 //! transaction re-reads the store and re-validates the owner, the event key and the ordering
 //! timestamp before it writes.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -542,6 +543,215 @@ fn evaluate_owner(store: &AccountStore, scope: &OwnerScope, now: u64) -> OwnerEv
     let records = owner_subscriptions(store, scope);
     let previous = store.billing_states.get(&scope.owner_key);
     evaluate_owner_from_parts(scope, &records, machines_used(store, scope), previous, now)
+}
+
+/// Single-pass ephemeral index over an [`AccountStore`] so batch entitlement evaluations
+/// (suspension sweeps, data-node `owner_access`) avoid quadratic rescans of machines,
+/// subscriptions, and org memberships.
+pub struct BillingIndex<'a> {
+    machine_owner_by_id: HashMap<&'a str, (&'a str, &'a str)>,
+    user_org: HashMap<&'a str, (&'a str, &'a str)>,
+    org_members: HashMap<&'a str, Vec<&'a str>>,
+    machines_by_user: HashMap<&'a str, u32>,
+    subscriptions_by_owner: HashMap<String, Vec<&'a SubscriptionRecord>>,
+}
+
+impl<'a> BillingIndex<'a> {
+    pub fn build(store: &'a AccountStore) -> Self {
+        let mut machine_owner_by_id = HashMap::with_capacity(store.machines.len());
+        let mut machines_by_user: HashMap<&'a str, u32> = HashMap::new();
+        for machine in store.machines.values() {
+            machine_owner_by_id.insert(
+                machine.machine_id.as_str(),
+                (machine.machine_id.as_str(), machine.owner_user_id.as_str()),
+            );
+            *machines_by_user
+                .entry(machine.owner_user_id.as_str())
+                .or_insert(0) += 1;
+        }
+
+        let mut user_org: HashMap<&'a str, (&'a str, &'a str)> = HashMap::new();
+        let mut org_members: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        for member in store.org_members.values() {
+            org_members
+                .entry(member.org_id.as_str())
+                .or_default()
+                .push(member.user_id.as_str());
+            if store.orgs.contains_key(&member.org_id) {
+                match user_org.get_mut(member.user_id.as_str()) {
+                    Some((existing_org, existing_role)) => {
+                        if member.org_id.as_str() < *existing_org {
+                            *existing_org = member.org_id.as_str();
+                            *existing_role = member.role.as_str();
+                        }
+                    }
+                    None => {
+                        user_org.insert(
+                            member.user_id.as_str(),
+                            (member.org_id.as_str(), member.role.as_str()),
+                        );
+                    }
+                }
+            }
+        }
+        for members in org_members.values_mut() {
+            members.sort_unstable();
+            members.dedup();
+        }
+
+        let mut subscriptions_by_owner: HashMap<String, Vec<&'a SubscriptionRecord>> =
+            HashMap::new();
+        for record in store.subscriptions.values() {
+            let key = match record.org_id.as_deref() {
+                Some(org_id) => format!("org:{org_id}"),
+                None => record.owner_user_id.clone(),
+            };
+            subscriptions_by_owner.entry(key).or_default().push(record);
+        }
+
+        Self {
+            machine_owner_by_id,
+            user_org,
+            org_members,
+            machines_by_user,
+            subscriptions_by_owner,
+        }
+    }
+
+    pub fn machine_owner(&self, machine_id: &str) -> Option<(&'a str, &'a str)> {
+        self.machine_owner_by_id.get(machine_id).copied()
+    }
+
+    pub fn owner_key_for_user(&self, user_id: &str) -> String {
+        match self.user_org.get(user_id) {
+            Some((org_id, _)) => format!("org:{org_id}"),
+            None => user_id.to_string(),
+        }
+    }
+
+    pub fn owner_stopped_at(&self, store: &AccountStore, user_id: &str) -> Option<u64> {
+        let key = self.owner_key_for_user(user_id);
+        store.billing_states.get(&key).and_then(|b| b.stopped_at)
+    }
+
+    /// Evaluates `user_id` using the prebuilt indexes and returns the entitlement plus the
+    /// updated [`BillingStateRecord`] only if `grace_started_at` or `stopped_at` changed.
+    pub fn evaluate_user_transition(
+        &self,
+        store: &AccountStore,
+        user_id: &str,
+        now: u64,
+    ) -> (Entitlement, Option<BillingStateRecord>) {
+        let scope = match self.user_org.get(user_id) {
+            Some((org_id, role)) => {
+                let mut user_ids: Vec<String> = self
+                    .org_members
+                    .get(org_id)
+                    .map(|members| members.iter().map(|id| (*id).to_string()).collect())
+                    .unwrap_or_default();
+                if user_ids.is_empty() {
+                    user_ids.push(user_id.to_string());
+                }
+                OwnerScope {
+                    owner_key: format!("org:{org_id}"),
+                    org_id: Some((*org_id).to_string()),
+                    owner_user_id: user_id.to_string(),
+                    user_ids,
+                    role: Some((*role).to_string()),
+                }
+            }
+            None => OwnerScope {
+                owner_key: user_id.to_string(),
+                org_id: None,
+                owner_user_id: user_id.to_string(),
+                user_ids: vec![user_id.to_string()],
+                role: None,
+            },
+        };
+        let records = self
+            .subscriptions_by_owner
+            .get(&scope.owner_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let used: u32 = scope
+            .user_ids
+            .iter()
+            .map(|uid| {
+                self.machines_by_user
+                    .get(uid.as_str())
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .sum();
+        let previous = store.billing_states.get(&scope.owner_key);
+        let evaluation = evaluate_owner_from_parts(&scope, records, used, previous, now);
+        let dirty = dirty_billing_state(store, &evaluation);
+        (evaluation.entitlement, dirty)
+    }
+}
+
+fn dirty_billing_state(
+    store: &AccountStore,
+    evaluation: &OwnerEvaluation,
+) -> Option<BillingStateRecord> {
+    let violated = evaluation.entitlement.status != EntitlementStatus::Ok;
+    match store.billing_states.get(&evaluation.scope.owner_key) {
+        Some(entry) => {
+            if entry.grace_started_at == evaluation.grace_started_at
+                && entry.stopped_at == evaluation.stopped_at
+            {
+                None
+            } else {
+                Some(BillingStateRecord {
+                    owner_key: evaluation.scope.owner_key.clone(),
+                    grace_started_at: evaluation.grace_started_at,
+                    stopped_at: evaluation.stopped_at,
+                    last_notice: entry.last_notice.clone(),
+                })
+            }
+        }
+        None if violated => Some(BillingStateRecord {
+            owner_key: evaluation.scope.owner_key.clone(),
+            grace_started_at: evaluation.grace_started_at,
+            stopped_at: evaluation.stopped_at,
+            last_notice: None,
+        }),
+        None => None,
+    }
+}
+
+/// Evaluates entitlements on a read-only store snapshot first, acquiring the SQLite write
+/// lock and full-store rewrite transaction only when at least one `billing_states` record
+/// actually changed. On a warm standby (read-only), dirty updates are discarded.
+pub fn evaluate_in_store_if_dirty<T>(
+    state: &AccountState,
+    evaluate: impl FnOnce(&AccountStore) -> (T, Vec<BillingStateRecord>),
+) -> Result<T, ApiError> {
+    let store = load_store(state)?;
+    let (result, dirty) = evaluate(&store);
+    if dirty.is_empty() || state.is_read_only() {
+        return Ok(result);
+    }
+    state.mutate(|mutable_store| {
+        let mut seen = HashSet::new();
+        for record in dirty {
+            if !seen.insert(record.owner_key.clone()) {
+                continue;
+            }
+            match mutable_store.billing_states.get_mut(&record.owner_key) {
+                Some(entry) => {
+                    entry.grace_started_at = record.grace_started_at;
+                    entry.stopped_at = record.stopped_at;
+                }
+                None => {
+                    mutable_store
+                        .billing_states
+                        .insert(record.owner_key.clone(), record);
+                }
+            }
+        }
+        Ok(result)
+    })
 }
 
 fn prev_entitlement_status(previous: Option<&BillingStateRecord>) -> EntitlementStatus {
