@@ -32,6 +32,32 @@ impl TempIndex {
         Ok(Self { path })
     }
 
+    /// Copies the checkout's real `.git/index` (including its stat cache) into this temporary
+    /// index without spawning `git` or taking `.git/index.lock`. Preserves the source mtime so
+    /// Git's racy-git check remains accurate. Returns `true` when seeded, `false` when no usable
+    /// `.git/index` exists (e.g. an unborn repository).
+    pub fn seed_from_git_index(&self, cwd: &Path) -> bool {
+        let Some(real_index) = resolve_git_index_path(cwd) else {
+            return false;
+        };
+        let Ok(meta) = std::fs::metadata(&real_index) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        if std::fs::copy(&real_index, &self.path).is_err() {
+            let _ = std::fs::remove_file(&self.path);
+            return false;
+        }
+        if let Ok(mtime) = meta.modified() {
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+                let _ = file.set_modified(mtime);
+            }
+        }
+        true
+    }
+
     pub fn run(
         &self,
         cwd: &Path,
@@ -47,6 +73,8 @@ impl TempIndex {
             .args(args)
             .env("GIT_INDEX_FILE", &self.path)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(std::process::Stdio::null())
             .output()
             .map_err(|error| {
                 ferryx_foundation::ipc_error::IpcError::internal(format!(
@@ -65,6 +93,97 @@ impl TempIndex {
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+
+    /// Runs `git` against this temporary index while streaming `stdin_bytes` on a scoped writer
+    /// thread so large NUL-delimited path lists cannot deadlock on pipe buffers.
+    pub fn run_with_stdin(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        stdin_bytes: &[u8],
+    ) -> Result<String, ferryx_foundation::ipc_error::IpcError> {
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .arg("-c")
+            .arg("core.autocrlf=false")
+            .args(args)
+            .env("GIT_INDEX_FILE", &self.path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "git {} could not start: {error}",
+                    args.join(" ")
+                ))
+            })?;
+        let mut stdin = child.stdin.take();
+        let (write_result, output_result) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                if let Some(mut pipe) = stdin.take() {
+                    use std::io::Write as _;
+                    pipe.write_all(stdin_bytes)
+                } else {
+                    Ok(())
+                }
+            });
+            let output_result = child.wait_with_output();
+            let write_result = writer
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
+            (write_result, output_result)
+        });
+        let output = output_result.map_err(|error| {
+            ferryx_foundation::ipc_error::IpcError::internal(format!(
+                "git {} failed to wait: {error}",
+                args.join(" ")
+            ))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ferryx_foundation::ipc_error::IpcError::internal(format!(
+                "git {} exited {}: {}",
+                args.join(" "),
+                output.status.code().unwrap_or(-1),
+                stderr.trim()
+            )));
+        }
+        if let Err(error) = write_result {
+            if error.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "git {} stdin write failed: {error}",
+                    args.join(" ")
+                )));
+            }
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+/// Resolves `<git-dir>/index` for a checkout root without spawning `git`, handling both primary
+/// `.git/` directories and linked worktree `.git` pointer files (`gitdir: ...`).
+fn resolve_git_index_path(cwd: &Path) -> Option<PathBuf> {
+    let dot_git = cwd.join(".git");
+    let meta = std::fs::metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(dot_git.join("index"));
+    }
+    if meta.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let first_line = raw.lines().next()?.trim();
+        let gitdir_raw = first_line.strip_prefix("gitdir:")?.trim();
+        let gitdir = if Path::new(gitdir_raw).is_absolute() {
+            PathBuf::from(gitdir_raw)
+        } else {
+            crate::manager::join_git_relative_path(cwd, gitdir_raw)
+        };
+        return Some(gitdir.join("index"));
+    }
+    None
 }
 
 impl Drop for TempIndex {
@@ -158,5 +277,30 @@ mod tests {
             std::fs::read_to_string(root.join("crlf.txt")).expect("read crlf"),
             "line one\r\nline two\r\n"
         );
+    }
+
+    #[test]
+    fn seed_from_git_index_works_for_primary_and_linked_worktree_and_handles_missing() {
+        let (_temp, manager) = setup_test_repo();
+        let root = manager.repo_root().to_path_buf();
+
+        let primary_seed = TempIndex::new().expect("temp index");
+        assert!(primary_seed.seed_from_git_index(&root));
+        assert!(primary_seed.path.is_file());
+
+        let wt_path = manager.worktree_path_for("ws-seed", "linked").unwrap();
+        let wt = manager
+            .create_worktree(crate::CreateWorktreeOptions::new(
+                "ws-seed", "linked", &wt_path,
+            ))
+            .unwrap();
+        let linked_seed = TempIndex::new().expect("temp index");
+        assert!(linked_seed.seed_from_git_index(&wt.path));
+        assert!(linked_seed.path.is_file());
+
+        let empty = tempfile::TempDir::new().unwrap();
+        let missing_seed = TempIndex::new().expect("temp index");
+        assert!(!missing_seed.seed_from_git_index(empty.path()));
+        assert!(!missing_seed.path.exists());
     }
 }
