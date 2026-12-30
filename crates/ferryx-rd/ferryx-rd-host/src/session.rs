@@ -3925,8 +3925,7 @@ fn bgra_to_nv12_rect_into(
     for row in (y0..y1).step_by(2) {
         let src0 = &bgra[row * stride..row * stride + w * 4];
         let src1 = &bgra[(row + 1) * stride..(row + 1) * stride + w * 4];
-        let y_row0 = &mut y_plane[row * w..(row + 1) * w];
-        let y_row1 = &mut y_plane[(row + 1) * w..(row + 2) * w];
+        let (y_row0, y_row1) = y_plane[row * w..(row + 2) * w].split_at_mut(w);
         let uv_row = &mut uv_plane[(row / 2) * w..(row / 2 + 1) * w];
         for col in (x0..x1).step_by(2) {
             let p0 = col * 4;
