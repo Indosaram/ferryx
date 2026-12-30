@@ -18,6 +18,7 @@
 //!
 //! Pure: it reads the bytes the resolver handed over and never resolves a session itself.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -374,10 +375,20 @@ fn system_message(content: &str) -> String {
         .map(|line| {
             line.strip_prefix("[Message] timestamp=")
                 .and_then(|header| header.split_once(" content="))
-                .map_or(line, |(_, text)| text)
+                .map_or(Cow::Borrowed(line), |(_, text)| task_notice(text))
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Names a finished task as agy names a running one ("Background command is still running"),
+/// without its internal id.
+fn task_notice(text: &str) -> Cow<'_, str> {
+    text.strip_prefix("Task id \"")
+        .and_then(|rest| rest.split_once("\" "))
+        .map_or(Cow::Borrowed(text), |(_, outcome)| {
+            Cow::Owned(format!("Background command {outcome}"))
+        })
 }
 
 #[cfg(test)]
@@ -465,6 +476,23 @@ mod tests {
             turns[1].parts.last(),
             Some(ReferencePart::Text { text, .. }) if text.starts_with("Icon generation complete.")
         ));
+    }
+
+    #[test]
+    fn antigravity_task_notices_do_not_show_the_task_id() {
+        let header = "[Message] timestamp=2026-12-30T02:38:11Z sender=c1/task-52 priority=MESSAGE_PRIORITY_HIGH content=";
+        for (sent, shown) in [
+            (
+                "Task id \"c1/task-52\" finished with result:\nDuration: 24s",
+                "Background command finished with result:\nDuration: 24s",
+            ),
+            (
+                "Background command is still running after 480s: ls",
+                "Background command is still running after 480s: ls",
+            ),
+        ] {
+            assert_eq!(system_message(&format!("{header}{sent}")), shown);
+        }
     }
 
     #[test]
