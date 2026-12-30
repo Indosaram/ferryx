@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone)]
 struct RequestContext {
     cancelled: Arc<AtomicBool>,
     cancellation: Arc<tokio::sync::Notify>,
@@ -138,13 +139,15 @@ pub async fn admit_until_class(
         if auth_state.machine_services.is_some() {
             probe(&auth_state, "authEntry");
         }
-        Ok(authorize_device(&auth_state, &auth_headers).and_then(|device| {
-            let revoked = auth_state
-                .auth_manager
-                .device_revocation(&device.id)
-                .map_err(|_| "UNAUTHORIZED".to_string())?;
-            Ok((device, revoked))
-        }))
+        Ok(
+            authorize_device(&auth_state, &auth_headers).and_then(|device| {
+                let revoked = auth_state
+                    .auth_manager
+                    .device_revocation(&device.id)
+                    .map_err(|_| "UNAUTHORIZED".to_string())?;
+                Ok((device, revoked))
+            }),
+        )
     });
     let (device, revoked) = match tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
@@ -481,9 +484,26 @@ fn git(
 #[cfg(all(any(test, feature = "test-support"), unix))]
 thread_local! { static CHILD_STARTED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<u32>>> = const { std::cell::RefCell::new(None) }; }
 
+fn workspace_child_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, ()>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("workspace-child-rt")
+                .enable_all()
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_string())
+}
+
 /// Synchronous domain callers may themselves be inside either Tokio runtime
 /// flavor. Never nest block_on or depend on that runtime making progress: drive
-/// the child supervisor on a scoped worker with its own IO/time driver instead.
+/// the child supervisor on a single shared background Tokio runtime and block
+/// on a `sync_channel` instead of spawning an OS thread + runtime per call.
 /// Async transports must still put the enclosing transaction in run_blocking.
 fn run_child(
     command: tokio::process::Command,
@@ -492,27 +512,29 @@ fn run_child(
     context.check()?;
     #[cfg(all(any(test, feature = "test-support"), unix))]
     let started = CHILD_STARTED.with(|slot| slot.borrow_mut().take());
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("workspace-child".into())
-            .spawn_scoped(scope, move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_string())?;
-                #[cfg(all(any(test, feature = "test-support"), unix))]
-                CHILD_STARTED.with(|slot| *slot.borrow_mut() = started);
-                runtime.block_on(run_child_async(command, context))
-            })
-            .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_string())?
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+    let runtime = workspace_child_runtime()?;
+    let context = context.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    runtime.spawn(async move {
+        let result = run_child_async(
+            command,
+            context,
+            #[cfg(all(any(test, feature = "test-support"), unix))]
+            started,
+        )
+        .await;
+        let _ = tx.send(result);
+    });
+    rx.recv()
+        .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_string())?
 }
 
 async fn run_child_async(
     mut command: tokio::process::Command,
-    context: &RequestContext,
+    context: RequestContext,
+    #[cfg(all(any(test, feature = "test-support"), unix))] started: Option<
+        tokio::sync::oneshot::Sender<u32>,
+    >,
 ) -> Result<Option<String>, String> {
     context.check()?;
     use tokio::io::AsyncReadExt;
@@ -522,13 +544,11 @@ async fn run_child_async(
         .kill_on_drop(true);
     let mut child = command.spawn().map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?;
     #[cfg(all(any(test, feature = "test-support"), unix))]
-    CHILD_STARTED.with(|slot| {
-        if let Some(started) = slot.borrow_mut().take() {
-            started
-                .send(child.id().expect("active child"))
-                .expect("child observer");
-        }
-    });
+    if let Some(started) = started {
+        started
+            .send(child.id().expect("active child"))
+            .expect("child observer");
+    }
     let _stdin = child.stdin.take();
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
@@ -762,6 +782,79 @@ mod child_tests {
         blocked.stdin(std::process::Stdio::piped());
         assert_eq!(run_child(blocked, &context).unwrap_err(), "TIMEOUT");
         eprintln!("R12 child output_limit=65536 timeout=TIMEOUT both_children_waited=true");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_child_50_concurrent_calls_reuse_shared_runtime_and_respect_cancellation() {
+        // Verify the shared runtime singleton is reused across calls.
+        let rt_a = workspace_child_runtime().unwrap() as *const tokio::runtime::Runtime;
+        let rt_b = workspace_child_runtime().unwrap() as *const tokio::runtime::Runtime;
+        assert_eq!(
+            rt_a, rt_b,
+            "workspace_child_runtime must return one singleton"
+        );
+
+        // Run 25 concurrent calls from plain OS threads and 25 from Tokio blocking workers.
+        let mut os_handles = Vec::with_capacity(25);
+        for i in 0..25usize {
+            os_handles.push(std::thread::spawn(move || {
+                let (_grant, ctx) = child_fixture();
+                let mut cmd = tokio::process::Command::new("/bin/echo");
+                cmd.arg(format!("os-{i}"));
+                run_child(cmd, &ctx)
+            }));
+        }
+        let mut tokio_handles = Vec::with_capacity(25);
+        for i in 0..25usize {
+            tokio_handles.push(tokio::task::spawn_blocking(move || {
+                let (_grant, ctx) = child_fixture();
+                let mut cmd = tokio::process::Command::new("/bin/echo");
+                cmd.arg(format!("tokio-{i}"));
+                run_child(cmd, &ctx)
+            }));
+        }
+        for (i, handle) in os_handles.into_iter().enumerate() {
+            assert_eq!(
+                handle.join().unwrap().unwrap().as_deref(),
+                Some(format!("os-{i}").as_str())
+            );
+        }
+        for (i, handle) in tokio_handles.into_iter().enumerate() {
+            assert_eq!(
+                handle.await.unwrap().unwrap().as_deref(),
+                Some(format!("tokio-{i}").as_str())
+            );
+        }
+
+        // Verify cancellation still interrupts an active child on the shared runtime.
+        let (_grant, mut ctx) = child_fixture();
+        ctx.deadline = Instant::now() + Duration::from_millis(50);
+        let mut blocked = tokio::process::Command::new("/bin/cat");
+        blocked.stdin(std::process::Stdio::piped());
+        assert_eq!(run_child(blocked, &ctx).unwrap_err(), "TIMEOUT");
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_run_child_100_calls() {
+        let (_grant, ctx) = child_fixture();
+        // Warm up the shared runtime singleton once.
+        let mut warmup = tokio::process::Command::new("/bin/echo");
+        warmup.arg("warmup");
+        assert_eq!(run_child(warmup, &ctx).unwrap().as_deref(), Some("warmup"));
+
+        let start = Instant::now();
+        for _ in 0..100 {
+            let mut cmd = tokio::process::Command::new("/bin/echo");
+            cmd.arg("ok");
+            assert_eq!(run_child(cmd, &ctx).unwrap().as_deref(), Some("ok"));
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "10WH_BENCH run_child_100_calls elapsed_ms={:.3} per_call_ms={:.3}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 10.0
+        );
     }
 }
 
@@ -1278,8 +1371,9 @@ fn sanitize_git_remote(s: String) -> Option<String> {
     }
 }
 
-/// Computes a cheap stat fingerprint of `root` and its Git metadata files so unchanged
-/// repositories (and missing roots) skip spawning `git rev-parse`.
+/// Computes a cheap stat fingerprint of `root`, its Git metadata files, and (when `root/.git`
+/// is absent) the nearest ancestor `.git` so unchanged repositories, non-git directories, nested
+/// invalid subdirectories, and missing roots skip spawning `git rev-parse`.
 fn probe_fingerprint(
     root: &std::path::Path,
 ) -> crate::daemon::workspace_service::ProjectProbeFingerprint {
@@ -1289,6 +1383,8 @@ fn probe_fingerprint(
         return ProjectProbeFingerprint {
             root: None,
             dot_git: None,
+            ancestor_dot_git_path: None,
+            ancestor_dot_git: None,
             head: None,
             resolved_ref_path: None,
             resolved_ref: None,
@@ -1300,6 +1396,8 @@ fn probe_fingerprint(
         return ProjectProbeFingerprint {
             root: root_stamp,
             dot_git: None,
+            ancestor_dot_git_path: None,
+            ancestor_dot_git: None,
             head: None,
             resolved_ref_path: None,
             resolved_ref: None,
@@ -1309,6 +1407,25 @@ fn probe_fingerprint(
     }
     let dot_git_path = root.join(".git");
     let dot_git = FsStamp::of(&dot_git_path);
+    let (ancestor_dot_git_path, ancestor_dot_git) = if dot_git.is_none() {
+        let mut found = (None, None);
+        let mut cursor = root.parent();
+        while let Some(ancestor) = cursor {
+            let candidate = ancestor.join(".git");
+            match std::fs::symlink_metadata(&candidate) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    cursor = ancestor.parent();
+                }
+                _ => {
+                    found = (Some(candidate.clone()), FsStamp::of(&candidate));
+                    break;
+                }
+            }
+        }
+        found
+    } else {
+        (None, None)
+    };
     let (git_dir, common_dir) = match &dot_git {
         Some(dg) if dg.is_dir => (Some(dot_git_path.clone()), Some(dot_git_path.clone())),
         Some(_) => {
@@ -1322,7 +1439,11 @@ fn probe_fingerprint(
                 .filter(|s| !s.is_empty())
                 .map(|target| {
                     let p = PathBuf::from(target);
-                    if p.is_absolute() { p } else { root.join(p) }
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        root.join(p)
+                    }
                 });
             let common = resolved.as_ref().map(|gd| {
                 read_small_text(&gd.join("commondir"), 4096)
@@ -1330,7 +1451,11 @@ fn probe_fingerprint(
                     .filter(|s| !s.is_empty())
                     .map(|rel| {
                         let p = PathBuf::from(rel);
-                        if p.is_absolute() { p } else { gd.join(p) }
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            gd.join(p)
+                        }
                     })
                     .unwrap_or_else(|| gd.clone())
             });
@@ -1361,6 +1486,8 @@ fn probe_fingerprint(
     ProjectProbeFingerprint {
         root: root_stamp,
         dot_git,
+        ancestor_dot_git_path,
+        ancestor_dot_git,
         head,
         resolved_ref_path,
         resolved_ref,
@@ -1501,10 +1628,13 @@ fn project_cached(
         return Ok(cached);
     }
     let probed = project(id, root, revision, context)?;
-    // Cache Missing roots and Ready Git roots (whose fingerprint covers root + all Git refs/config).
-    if probed.availability == Availability::Missing
-        || (probed.availability == Availability::Ready && probed.git_root.is_some())
-    {
+    // Cache all deterministic outcomes (Ready with or without git_root, Invalid, and Missing)
+    // keyed by the root + git + ancestor-.git stat fingerprint. PermissionDenied is omitted
+    // because OS permission grants (e.g. macOS TCC) can change without updating directory mtime.
+    if matches!(
+        probed.availability,
+        Availability::Ready | Availability::Invalid | Availability::Missing
+    ) {
         service
             .project_inventory_cache
             .insert(root.to_path_buf(), fp, probed.clone());
@@ -1540,13 +1670,11 @@ pub async fn event_projects(
         .enter_singleflight(revision, 0)
     {
         crate::daemon::workspace_service::SingleflightSlot::Wait(mut rx) => {
-            let waited = tokio::time::timeout(
-                Duration::from_secs(10),
-                rx.wait_for(|done| done.is_some()),
-            )
-            .await
-            .map_err(|_| "TIMEOUT".to_owned())?
-            .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_owned())?;
+            let waited =
+                tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|done| done.is_some()))
+                    .await
+                    .map_err(|_| "TIMEOUT".to_owned())?
+                    .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_owned())?;
             waited
                 .clone()
                 .unwrap_or_else(|| Err("MACHINE_SERVICE_UNAVAILABLE".to_owned()))
@@ -1649,7 +1777,10 @@ fn project_inventory(
     }
     if roots.len() <= 1 {
         if let Some((id, root)) = roots.first() {
-            probed.insert((*root).clone(), project_cached(service, id, root, c.revision, context));
+            probed.insert(
+                (*root).clone(),
+                project_cached(service, id, root, c.revision, context),
+            );
         }
     } else {
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -2128,10 +2259,7 @@ async fn mutate(
                             if let Some((existing, row)) =
                                 c.workspaces.iter().find(|(_, r)| &r.repo_root == root)
                             {
-                                if c.ownership
-                                    .get(existing)
-                                    .is_some_and(|owner| owner.machine)
-                                {
+                                if c.ownership.get(existing).is_some_and(|owner| owner.machine) {
                                     context.check()?;
                                     authorize(state, headers)?;
                                     let mut p = prepared_project.clone();
@@ -2557,6 +2685,157 @@ mod fast_git_probe_tests {
             worktree_admin_fingerprint(&projects),
             None,
             "reftable repo conservatively disables fingerprint suppression"
+        );
+    }
+
+    fn test_request_context() -> (tokio::sync::watch::Sender<bool>, RequestContext) {
+        let (grant, revoked) = tokio::sync::watch::channel(false);
+        (
+            grant,
+            RequestContext {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                cancellation: Arc::new(tokio::sync::Notify::new()),
+                deadline: Instant::now() + Duration::from_secs(30),
+                revoked,
+            },
+        )
+    }
+
+    #[test]
+    fn project_cached_caches_invalid_and_nongit_dirs_and_invalidates_on_git_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let service = crate::daemon::workspace_service::DaemonWorkspaceService::new(
+            crate::worktree::WorkspaceRegistry::new(),
+            base.join("catalog.json"),
+        );
+        let (_grant, ctx) = test_request_context();
+        let rev = crate::scoped_contracts::Epoch(1);
+
+        // 1. Plain non-git directory is Ready with git_root: None and MUST be cached.
+        let plain = base.join("plain-dir");
+        std::fs::create_dir_all(&plain).unwrap();
+        let p1 = project_cached(&service, "plain", &plain, rev, &ctx).unwrap();
+        assert_eq!(p1.availability, Availability::Ready);
+        assert!(p1.git_root.is_none());
+        let fp_plain = probe_fingerprint(&plain);
+        assert!(fp_plain.dot_git.is_none());
+        assert!(fp_plain.ancestor_dot_git_path.is_none());
+        assert!(
+            service
+                .project_inventory_cache
+                .get(&plain, &fp_plain)
+                .is_some(),
+            "non-git Ready directory must be cached"
+        );
+
+        // 2. Creating `root/.git` inside the plain directory invalidates the cache immediately.
+        create_valid_git_dir(&plain.join(".git"));
+        let fp_after_init = probe_fingerprint(&plain);
+        assert_ne!(fp_plain, fp_after_init);
+        assert!(service
+            .project_inventory_cache
+            .get(&plain, &fp_after_init)
+            .is_none());
+        let p2 = project_cached(&service, "plain", &plain, rev, &ctx).unwrap();
+        assert_eq!(p2.availability, Availability::Ready);
+        assert_eq!(
+            p2.git_root.as_deref(),
+            Some(plain.to_string_lossy().as_ref())
+        );
+
+        // 3. Removing `root/.git` invalidates the cache and returns to non-git Ready.
+        std::fs::remove_dir_all(plain.join(".git")).unwrap();
+        let fp_after_remove = probe_fingerprint(&plain);
+        assert_ne!(fp_after_init, fp_after_remove);
+        let p3 = project_cached(&service, "plain", &plain, rev, &ctx).unwrap();
+        assert_eq!(p3.availability, Availability::Ready);
+        assert!(p3.git_root.is_none());
+
+        // 4. Nested subdirectory inside a Git repo is Invalid and MUST be cached.
+        let parent_repo = base.join("parent-repo");
+        let nested = parent_repo.join("sub").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        // First probe while parent_repo has no `.git` -> Ready (non-git).
+        let n1 = project_cached(&service, "nested", &nested, rev, &ctx).unwrap();
+        assert_eq!(n1.availability, Availability::Ready);
+        assert!(n1.git_root.is_none());
+        let fp_n1 = probe_fingerprint(&nested);
+        assert!(fp_n1.ancestor_dot_git_path.is_none());
+
+        // Now create ancestor `.git` -> fingerprint changes -> cache invalidates -> Invalid!
+        create_valid_git_dir(&parent_repo.join(".git"));
+        let fp_n2 = probe_fingerprint(&nested);
+        assert_ne!(fp_n1, fp_n2);
+        assert_eq!(
+            fp_n2.ancestor_dot_git_path.as_deref(),
+            Some(parent_repo.join(".git").as_path())
+        );
+        assert!(fp_n2.ancestor_dot_git.is_some());
+        let n2 = project_cached(&service, "nested", &nested, rev, &ctx).unwrap();
+        assert_eq!(n2.availability, Availability::Invalid);
+        assert!(
+            service
+                .project_inventory_cache
+                .get(&nested, &fp_n2)
+                .is_some(),
+            "Invalid nested git directory must be cached"
+        );
+
+        // Removing ancestor `.git` invalidates the Invalid cache entry -> Ready again!
+        std::fs::remove_dir_all(parent_repo.join(".git")).unwrap();
+        let fp_n3 = probe_fingerprint(&nested);
+        assert_ne!(fp_n2, fp_n3);
+        assert!(fp_n3.ancestor_dot_git_path.is_none());
+        let n3 = project_cached(&service, "nested", &nested, rev, &ctx).unwrap();
+        assert_eq!(n3.availability, Availability::Ready);
+        assert!(n3.git_root.is_none());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_project_cached_20_nested_and_nongit_polls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let service = crate::daemon::workspace_service::DaemonWorkspaceService::new(
+            crate::worktree::WorkspaceRegistry::new(),
+            base.join("catalog.json"),
+        );
+        let (_grant, ctx) = test_request_context();
+        let rev = crate::scoped_contracts::Epoch(1);
+
+        let repo = base.join("monorepo");
+        create_valid_git_dir(&repo.join(".git"));
+        let mut roots = Vec::with_capacity(20);
+        for i in 0..10usize {
+            let nested = repo.join(format!("nested-{i}"));
+            std::fs::create_dir_all(&nested).unwrap();
+            roots.push((format!("nested-{i}"), nested));
+        }
+        for i in 0..10usize {
+            let plain = base.join(format!("plain-{i}"));
+            std::fs::create_dir_all(&plain).unwrap();
+            roots.push((format!("plain-{i}"), plain));
+        }
+
+        // Prime cache (initial cold probe).
+        let cold_start = Instant::now();
+        for (id, root) in &roots {
+            let _ = project_cached(&service, id, root, rev, &ctx).unwrap();
+        }
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Measure 20 steady-state poll sweeps across all 20 nested/non-git workspaces.
+        let warm_start = Instant::now();
+        for _ in 0..20 {
+            for (id, root) in &roots {
+                let _ = project_cached(&service, id, root, rev, &ctx).unwrap();
+            }
+        }
+        let warm_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "10WH_BENCH project_cached_20_nested_nongit cold_ms={cold_ms:.3} warm_20_sweeps_ms={warm_ms:.3} per_sweep_ms={:.3}",
+            warm_ms / 20.0
         );
     }
 }

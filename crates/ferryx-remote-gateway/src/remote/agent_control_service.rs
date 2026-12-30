@@ -462,6 +462,47 @@ pub async fn observe_with_line(
     observe_entry(state, session_id, true).await
 }
 
+const SCREEN_DETECTION_CACHE_MAX_ENTRIES: usize = 512;
+
+/// Memoize `DetectionEngine::detect` by `(screen_revision, title)` since `screen_revision`
+/// is a deterministic content hash of `snapshot.text` (`v1-<16-hex>`). Empty revisions bypass
+/// the cache so synthetic/unhashed screens are never falsely aliased.
+fn detect_screen_cached(
+    revision: &str,
+    title: &str,
+    text: &str,
+) -> Option<crate::agent_detect::Detection> {
+    if revision.is_empty() {
+        let input = crate::agent_detect::ScreenInput {
+            rows: text.lines().map(str::to_string).collect(),
+            title: title.to_string(),
+        };
+        return crate::agent_detect::default_engine().detect(&input, None);
+    }
+    static CACHE: std::sync::OnceLock<
+        parking_lot::Mutex<
+            std::collections::HashMap<(String, String), Option<crate::agent_detect::Detection>>,
+        >,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE
+        .get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::with_capacity(128)));
+    let key = (revision.to_string(), title.to_string());
+    if let Some(hit) = cache.lock().get(&key) {
+        return hit.clone();
+    }
+    let input = crate::agent_detect::ScreenInput {
+        rows: text.lines().map(str::to_string).collect(),
+        title: title.to_string(),
+    };
+    let detected = crate::agent_detect::default_engine().detect(&input, None);
+    let mut guard = cache.lock();
+    if guard.len() >= SCREEN_DETECTION_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, detected.clone());
+    detected
+}
+
 async fn observe_entry(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
@@ -489,11 +530,7 @@ async fn observe_entry(
     .ok();
     let provider = provider_report(state, session_id);
     let detection = screen.as_ref().and_then(|snapshot| {
-        let input = crate::agent_detect::ScreenInput {
-            rows: snapshot.text.lines().map(str::to_string).collect(),
-            title: snapshot.title.clone(),
-        };
-        crate::agent_detect::default_engine().detect(&input, None)
+        detect_screen_cached(&snapshot.revision, &snapshot.title, &snapshot.text)
     });
     let screen_working = detection
         .as_ref()
@@ -509,8 +546,18 @@ async fn observe_entry(
         (Some(agent), Some(snapshot))
             if readable && reference_prompts::ReferencePromptFamily::of_agent(agent).is_some() =>
         {
-            let identity = reference_chat_identity(state, &target, Some(agent)).await;
-            let session = reference_chat_prompt_session(state, &identity).await;
+            let session = if crate::remote::reference_chat::prompt_omo::omo_reads_forms(agent)
+                && crate::remote::reference_chat::prompt_omo::omo_form_on_screen(&snapshot.text)
+            {
+                let identity = reference_chat_identity(state, &target, Some(agent)).await;
+                reference_chat_prompt_session_for_screen(state, &identity, agent, &snapshot.text)
+                    .await
+            } else {
+                ReferenceChatPromptSession {
+                    jsonl: None,
+                    agent_status: reference_chat_agent_status(state, session_id),
+                }
+            };
             let detected = reference_prompts::detect_reference_prompt_in_session(
                 agent,
                 &snapshot.text,
@@ -3983,8 +4030,18 @@ async fn deliver_durable_answer(
     };
     let state_owned = Arc::clone(state);
     let transaction = ferryx_foundation::task::spawn(async move {
-        let identity = reference_chat_identity(&state_owned, &target, Some(&agent)).await;
-        let prompt_session = reference_chat_prompt_session(&state_owned, &identity).await;
+        let prompt_session = if crate::remote::reference_chat::prompt_omo::omo_reads_forms(&agent) {
+            let identity = reference_chat_identity(&state_owned, &target, Some(&agent)).await;
+            reference_chat_prompt_session(&state_owned, &identity).await
+        } else {
+            ReferenceChatPromptSession {
+                jsonl: None,
+                agent_status: reference_chat_agent_status(
+                    &state_owned,
+                    &target.target.backend_session_id,
+                ),
+            }
+        };
         let payload = reference_types::ReferencePromptAnswerPayload {
             prompt_id,
             screen_revision,
@@ -5813,5 +5870,283 @@ mod conversation_guard_tests {
                 other => panic!("expected CONVERSATION_MISMATCH error, got {other:?}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod observe_and_detection_cache_tests {
+    use super::*;
+    use crate::remote::backend::{RemoteSessionBackend, RemoteSessionDetails};
+    use crate::terminal::{SessionAttachment, TerminalOutputHub, TerminalSignal};
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingScreenBackend {
+        sessions: Vec<String>,
+        hub: Arc<TerminalOutputHub>,
+        list_calls: AtomicUsize,
+        describe_calls: AtomicUsize,
+    }
+
+    impl CountingScreenBackend {
+        fn new(sessions: Vec<(String, String)>) -> Arc<Self> {
+            let hub = Arc::new(TerminalOutputHub::default());
+            let mut ids = Vec::with_capacity(sessions.len());
+            for (id, screen) in sessions {
+                hub.register_session(&id);
+                hub.record_initial_size(&id, 120, 40);
+                hub.publish(&id, screen.into_bytes());
+                ids.push(id);
+            }
+            Arc::new(Self {
+                sessions: ids,
+                hub,
+                list_calls: AtomicUsize::new(0),
+                describe_calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl RemoteSessionBackend for CountingScreenBackend {
+        fn grid_hub(&self, _session_id: &str) -> Option<Arc<TerminalOutputHub>> {
+            Some(Arc::clone(&self.hub))
+        }
+
+        fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            let sessions = self.sessions.clone();
+            Box::pin(async move { sessions })
+        }
+
+        fn describe_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<RemoteSessionDetails, String>> {
+            self.describe_calls.fetch_add(1, Ordering::SeqCst);
+            let exists = self.sessions.iter().any(|id| id == session_id);
+            let id = session_id.to_string();
+            Box::pin(async move {
+                if !exists {
+                    return Err("unknown session".into());
+                }
+                Ok(RemoteSessionDetails {
+                    session_id: id,
+                    workspace_id: None,
+                    worktree_label: None,
+                    worktree_path: None,
+                    running: true,
+                    cols: 120,
+                    rows: 40,
+                    hub_owned: false,
+                })
+            })
+        }
+
+        fn attach_with_sequence<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _after_sequence: Option<u64>,
+        ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
+            Box::pin(async { Err("attach unsupported".into()) })
+        }
+
+        fn write_input<'a>(
+            &'a self,
+            _id: &'a str,
+            _data: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn resize<'a>(
+            &'a self,
+            _id: &'a str,
+            _c: u16,
+            _r: u16,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal<'a>(
+            &'a self,
+            _id: &'a str,
+            _s: TerminalSignal,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn detect_screen_cached_matches_engine_and_invalidates_on_revision_or_title_change() {
+        let working_text = "normal line\n";
+        let working_title = "⠋ Claude Code";
+        let idle_title = "Claude Code";
+        let direct_working = crate::agent_detect::default_engine().detect(
+            &crate::agent_detect::ScreenInput {
+                rows: working_text.lines().map(str::to_string).collect(),
+                title: working_title.to_string(),
+            },
+            None,
+        );
+        let direct_idle = crate::agent_detect::default_engine().detect(
+            &crate::agent_detect::ScreenInput {
+                rows: working_text.lines().map(str::to_string).collect(),
+                title: idle_title.to_string(),
+            },
+            None,
+        );
+        assert_ne!(direct_working, direct_idle);
+
+        // Cache miss then cache hit for (rev-1, working_title).
+        assert_eq!(
+            detect_screen_cached("v1-test-rev-0001", working_title, working_text),
+            direct_working
+        );
+        assert_eq!(
+            detect_screen_cached("v1-test-rev-0001", working_title, working_text),
+            direct_working
+        );
+
+        // Title change with same revision invalidates cache.
+        assert_eq!(
+            detect_screen_cached("v1-test-rev-0001", idle_title, working_text),
+            direct_idle
+        );
+
+        // Revision change with same title computes fresh detection.
+        let other_text = "plain shell prompt $\n";
+        let direct_other = crate::agent_detect::default_engine().detect(
+            &crate::agent_detect::ScreenInput {
+                rows: other_text.lines().map(str::to_string).collect(),
+                title: String::new(),
+            },
+            None,
+        );
+        assert_eq!(
+            detect_screen_cached("v1-test-rev-0002", "", other_text),
+            direct_other
+        );
+
+        // Empty revision bypasses cache completely.
+        assert_eq!(
+            detect_screen_cached("", working_title, working_text),
+            direct_working
+        );
+        assert_eq!(
+            detect_screen_cached("", idle_title, working_text),
+            direct_idle
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_entry_and_list_sessions_skip_siblings_on_normal_screens_and_read_on_omo_form()
+    {
+        // 10 normal Claude Code panes (agent recognized by title, no OmO form on screen).
+        let sessions: Vec<(String, String)> = (0..10)
+            .map(|i| {
+                (
+                    format!("sess-normal-{i}"),
+                    format!("\x1b]2;⠋ Claude Code\x07Normal terminal output for pane {i}\r\n"),
+                )
+            })
+            .collect();
+        let backend = CountingScreenBackend::new(sessions);
+        let state = Arc::new(RemoteGatewayState::new_with_backend(
+            Arc::clone(&backend) as Arc<dyn RemoteSessionBackend>,
+            crate::worktree::WorkspaceRegistry::new(),
+        ));
+
+        let listed = list_sessions(&state).await;
+        assert_eq!(listed["sessions"].as_array().unwrap().len(), 10);
+        // Only the single outer `list_sessions` call should happen — ZERO calls from
+        // `reference_chat_siblings`!
+        assert_eq!(
+            backend.list_calls.load(Ordering::SeqCst),
+            1,
+            "normal non-form screens must never invoke reference_chat_siblings"
+        );
+        // Each pane is described twice (once in `observe_entry`, once in
+        // `ReferenceScreenCache::read_passive`) — strictly O(N) with zero O(N^2) sibling
+        // describes and zero redundant `reference_chat_identity` describes on non-form screens.
+        assert_eq!(
+            backend.describe_calls.load(Ordering::SeqCst),
+            20,
+            "normal non-form screens must stay O(N) with 2 describe_session calls per pane"
+        );
+
+        // Now verify an OmO screen carrying an actual OmO form marker DOES take the OmO
+        // prompt-session path (calling `reference_chat_siblings` -> `list_sessions`).
+        let omo_form_screen = [
+            "   Ask user · 30m",
+            "     Step 1 ✓  → Mode    Submit",
+            "   Pick a mode?",
+            "  → 1. Fast",
+            "  2. Safe",
+            "  Type your own answer...",
+            "  Submit (1/2 answered) — Enter advances",
+            "  ↑↓ move  1-9 select  space select  enter next  tab next question  c comment  esc cancel",
+            " ────────────────",
+            " ~/dev/ferryx (main)",
+            " omo 5.1.19 ·  · 12.3k tokens",
+        ]
+        .join("\r\n");
+        let omo_backend =
+            CountingScreenBackend::new(vec![("sess-omo-form".to_string(), omo_form_screen)]);
+        let omo_state = Arc::new(RemoteGatewayState::new_with_backend(
+            Arc::clone(&omo_backend) as Arc<dyn RemoteSessionBackend>,
+            crate::worktree::WorkspaceRegistry::new(),
+        ));
+        let empty_home = tempfile::tempdir().unwrap();
+        *omo_state.agent_history_home.write() = Some(empty_home.path().to_path_buf());
+        let observed = observe(&omo_state, "sess-omo-form").await.unwrap();
+        assert_eq!(
+            omo_backend.list_calls.load(Ordering::SeqCst),
+            1,
+            "genuine OmO form screen must still resolve prompt session via reference_chat_siblings"
+        );
+        assert!(
+            observed.pending.is_some(),
+            "genuine OmO form screen must still detect the pending OmO prompt"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_list_sessions_50_panes() {
+        let sessions: Vec<(String, String)> = (0..50)
+            .map(|i| {
+                let mut screen = String::from("\x1b]2;Claude Code\x07");
+                for row in 0..40 {
+                    screen.push_str(&format!(
+                        "pane {i:02} row {row:02}: normal agent output without form markers\r\n"
+                    ));
+                }
+                (format!("bench-pane-{i:02}"), screen)
+            })
+            .collect();
+        let backend = CountingScreenBackend::new(sessions);
+        let state = Arc::new(RemoteGatewayState::new_with_backend(
+            Arc::clone(&backend) as Arc<dyn RemoteSessionBackend>,
+            crate::worktree::WorkspaceRegistry::new(),
+        ));
+
+        // Warm one sweep, then time 10 full 50-pane sweeps.
+        let _ = list_sessions(&state).await;
+        backend.list_calls.store(0, Ordering::SeqCst);
+        backend.describe_calls.store(0, Ordering::SeqCst);
+
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            let listed = list_sessions(&state).await;
+            assert_eq!(listed["sessions"].as_array().unwrap().len(), 50);
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "10WH_BENCH list_sessions_50_panes_x10 elapsed_ms={:.3} per_sweep_ms={:.3} list_calls={} describe_calls={}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 100.0,
+            backend.list_calls.load(Ordering::SeqCst),
+            backend.describe_calls.load(Ordering::SeqCst),
+        );
     }
 }

@@ -58,6 +58,8 @@ impl FsStamp {
 pub struct ProjectProbeFingerprint {
     pub root: Option<FsStamp>,
     pub dot_git: Option<FsStamp>,
+    pub ancestor_dot_git_path: Option<PathBuf>,
+    pub ancestor_dot_git: Option<FsStamp>,
     pub head: Option<FsStamp>,
     pub resolved_ref_path: Option<PathBuf>,
     pub resolved_ref: Option<FsStamp>,
@@ -138,7 +140,13 @@ impl ProjectInventoryCache {
         if entries.len() >= 512 && !entries.contains_key(&root) {
             entries.clear();
         }
-        entries.insert(root, CachedProjectProbe { fingerprint, project });
+        entries.insert(
+            root,
+            CachedProjectProbe {
+                fingerprint,
+                project,
+            },
+        );
     }
 
     pub fn enter_singleflight(
