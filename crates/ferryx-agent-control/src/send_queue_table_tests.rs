@@ -129,7 +129,8 @@ struct Pane {
 
 impl Pane {
     fn provider(&self, state: AgentControlState) {
-        self.bus.publish(draft(state, AgentStateSource::Provider, None));
+        self.bus
+            .publish(draft(state, AgentStateSource::Provider, None));
     }
 
     /// The screen changes to `screen`; the observer publishes it when it is running.
@@ -255,7 +256,8 @@ impl SendDispatcher for Pane {
     /// The transcript shows a turn still open (the gateway: its newest work record is not a final
     /// text).
     fn turn_open(&self, session_id: String) -> BoxFuture<'static, bool> {
-        let open = self.transcript_known(&session_id) && *self.transcript.lock() == Transcript::Open;
+        let open =
+            self.transcript_known(&session_id) && *self.transcript.lock() == Transcript::Open;
         Box::pin(async move { open })
     }
 
@@ -266,59 +268,63 @@ impl SendDispatcher for Pane {
         let prompt = bus.latest(&session_id).is_some_and(|reading| {
             reading.prompt_id.is_some() || reading.state == AgentControlState::Blocked
         });
-        let judged = if !delivery::busy_past_bound(bus, &session_id) || bus.latest(&session_id).is_none()
-        {
-            delivery::Rederived::Held
-        } else if prompt && self.screen.lock().reading().1.is_some() {
-            delivery::Rederived::Held
-        } else if !matches!(
-            delivery::pane_verdict(bus, &session_id, &self.occupant.lock().clone()),
-            delivery::PaneVerdict::Agent { .. }
-        ) {
-            delivery::Rederived::Held
-        } else {
-            let transcript = if self.transcript_known(&session_id) {
-                *self.transcript.lock()
+        let judged =
+            if !delivery::busy_past_bound(bus, &session_id) || bus.latest(&session_id).is_none() {
+                delivery::Rederived::Held
+            } else if prompt && self.screen.lock().reading().1.is_some() {
+                delivery::Rederived::Held
+            } else if !matches!(
+                delivery::pane_verdict(bus, &session_id, &self.occupant.lock().clone()),
+                delivery::PaneVerdict::Agent { .. }
+            ) {
+                delivery::Rederived::Held
             } else {
-                Transcript::Unreadable
-            };
-            // No transcript: the screen decides, through the same function the gateway calls.
-            let read = match *self.screen.lock() {
-                Screen::Idle => delivery::ScreenRead::Idle,
-                Screen::Streaming | Screen::Tool | Screen::Compacting | Screen::Retrying => {
-                    delivery::ScreenRead::Busy
-                }
-                Screen::Question | Screen::Approval => delivery::ScreenRead::Prompt,
-                Screen::Trust | Screen::Login | Screen::Update | Screen::Unknown => {
-                    delivery::ScreenRead::Unknown
-                }
-            };
-            let by_screen = match delivery::rederive_by_screen(read) {
-                delivery::Rederived::Ready => Transcript::Over,
-                delivery::Rederived::Held => Transcript::Open,
-                delivery::Rederived::Unreadable => Transcript::Unreadable,
-            };
-            let judged_by = if transcript == Transcript::Unreadable { by_screen } else { transcript };
-            match judged_by {
-                Transcript::Unreadable => delivery::Rederived::Unreadable,
-                Transcript::Open => delivery::Rederived::Held,
-                Transcript::Over => {
-                    if let Some(reading) = bus
-                        .latest(&session_id)
-                        .filter(|reading| !prompt && reading.state != AgentControlState::Idle)
-                    {
-                        bus.note_turn_over(&reading);
+                let transcript = if self.transcript_known(&session_id) {
+                    *self.transcript.lock()
+                } else {
+                    Transcript::Unreadable
+                };
+                // No transcript: the screen decides, through the same function the gateway calls.
+                let read = match *self.screen.lock() {
+                    Screen::Idle => delivery::ScreenRead::Idle,
+                    Screen::Streaming | Screen::Tool | Screen::Compacting | Screen::Retrying => {
+                        delivery::ScreenRead::Busy
                     }
-                    if prompt {
-                        bus.close_prompt(&session_id);
+                    Screen::Question | Screen::Approval => delivery::ScreenRead::Prompt,
+                    Screen::Trust | Screen::Login | Screen::Update | Screen::Unknown => {
+                        delivery::ScreenRead::Unknown
                     }
-                    if let Some((mark, _)) = bus.input_awaiting(&session_id) {
-                        bus.settle_input(&session_id, mark);
+                };
+                let by_screen = match delivery::rederive_by_screen(read) {
+                    delivery::Rederived::Ready => Transcript::Over,
+                    delivery::Rederived::Held => Transcript::Open,
+                    delivery::Rederived::Unreadable => Transcript::Unreadable,
+                };
+                let judged_by = if transcript == Transcript::Unreadable {
+                    by_screen
+                } else {
+                    transcript
+                };
+                match judged_by {
+                    Transcript::Unreadable => delivery::Rederived::Unreadable,
+                    Transcript::Open => delivery::Rederived::Held,
+                    Transcript::Over => {
+                        if let Some(reading) = bus
+                            .latest(&session_id)
+                            .filter(|reading| !prompt && reading.state != AgentControlState::Idle)
+                        {
+                            bus.note_turn_over(&reading);
+                        }
+                        if prompt {
+                            bus.close_prompt(&session_id);
+                        }
+                        if let Some((mark, _)) = bus.input_awaiting(&session_id) {
+                            bus.settle_input(&session_id, mark);
+                        }
+                        delivery::Rederived::Ready
                     }
-                    delivery::Rederived::Ready
                 }
-            }
-        };
+            };
         Box::pin(async move { judged })
     }
 }
@@ -336,9 +342,8 @@ impl Rig {
     fn new() -> Self {
         let start = tokio::time::Instant::now();
         let epoch_ms: i64 = 1_700_000_000_000;
-        let bus_clock = move || {
-            epoch_ms + i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX)
-        };
+        let bus_clock =
+            move || epoch_ms + i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         let bus = Arc::new(AgentEventBus::with_clock(256, Box::new(bus_clock)));
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(
@@ -512,7 +517,10 @@ enum Case {
 
 const BUSY: &[QueueReason] = &[QueueReason::AgentBusy];
 const PROMPT: &[QueueReason] = &[QueueReason::PromptOpen];
-const DRAFT: &[QueueReason] = &[QueueReason::HumanDraftPresent, QueueReason::HumanDraftUnknown];
+const DRAFT: &[QueueReason] = &[
+    QueueReason::HumanDraftPresent,
+    QueueReason::HumanDraftUnknown,
+];
 
 /// Plays `case` up to its last event and names what it must end in by [`BOUND`] after it. The row
 /// under test is always "next".
@@ -769,7 +777,12 @@ async fn play(rig: &Rig, case: Case) -> Want {
                 let status = rig.status("next");
                 rig.expect(
                     rig.typed("next").is_empty()
-                        && matches!(status, SendStatus::Queued { reason: QueueReason::AgentBusy }),
+                        && matches!(
+                            status,
+                            SendStatus::Queued {
+                                reason: QueueReason::AgentBusy
+                            }
+                        ),
                     &format!("minute {minute} of a static busy screen: row {status:?}"),
                 );
             }
@@ -790,8 +803,16 @@ async fn play(rig: &Rig, case: Case) -> Want {
                 let status = rig.status("next");
                 rig.expect(
                     rig.typed("next").is_empty()
-                        && matches!(status, SendStatus::Queued { reason: QueueReason::AgentBusy }),
-                    &format!("{} s into a turn that keeps reporting: row {status:?}", tick * 10),
+                        && matches!(
+                            status,
+                            SendStatus::Queued {
+                                reason: QueueReason::AgentBusy
+                            }
+                        ),
+                    &format!(
+                        "{} s into a turn that keeps reporting: row {status:?}",
+                        tick * 10
+                    ),
                 );
             }
             pane.provider(AgentControlState::Idle);
@@ -863,7 +884,9 @@ fn verdict(rig: &Rig, want: Want) -> Option<String> {
         }
         Want::Held(reasons) => match status {
             SendStatus::Queued { reason } if typed == 0 && reasons.contains(&reason) => {}
-            other => problems.push(format!("want held {reasons:?}: typed {typed}x, row {other:?}")),
+            other => problems.push(format!(
+                "want held {reasons:?}: typed {typed}x, row {other:?}"
+            )),
         },
         Want::Failed(code) => match &status {
             SendStatus::Failed { code: got, .. } if typed == 0 && got == code => {}
@@ -1013,20 +1036,33 @@ async fn play_state(rig: &Rig, evidence: Evidence, shown: Shown, reporter: Repor
 /// - the screen is unknown with no readable transcript and no fresh report: failed
 ///   SCREEN_UNRECOGNIZED by the bound, never typed;
 /// - the screen is unknown with a readable transcript or a fresh report: typed once or failed.
-async fn judge_state(rig: &Rig, evidence: Evidence, shown: Shown, reporter: Reporter) -> Vec<String> {
+async fn judge_state(
+    rig: &Rig,
+    evidence: Evidence,
+    shown: Shown,
+    reporter: Reporter,
+) -> Vec<String> {
     let pane = &rig.pane;
     let mut problems = Vec::new();
     let typed = |rig: &Rig| rig.typed("next").len();
     match shown {
         Shown::Idle => {
             if typed(rig) != 1 || !matches!(rig.status("next"), SendStatus::Sent { .. }) {
-                problems.push(format!("idle screen: not typed once: {:?}", rig.status("next")));
+                problems.push(format!(
+                    "idle screen: not typed once: {:?}",
+                    rig.status("next")
+                ));
             }
         }
         Shown::Busy => {
             let status = rig.status("next");
             if typed(rig) != 0
-                || !matches!(status, SendStatus::Queued { reason: QueueReason::AgentBusy })
+                || !matches!(
+                    status,
+                    SendStatus::Queued {
+                        reason: QueueReason::AgentBusy
+                    }
+                )
             {
                 problems.push(format!("busy screen: must wait AGENT_BUSY: {status:?}"));
             }
@@ -1072,7 +1108,11 @@ async fn judge_state(rig: &Rig, evidence: Evidence, shown: Shown, reporter: Repo
 fn no_accepted_message_outlives_the_bound_in_any_evidence_state() {
     let mut failures = Vec::new();
     let mut states = 0;
-    for evidence in [Evidence::Readable, Evidence::Unreadable, Evidence::ConversationUnknown] {
+    for evidence in [
+        Evidence::Readable,
+        Evidence::Unreadable,
+        Evidence::ConversationUnknown,
+    ] {
         for shown in [Shown::Idle, Shown::Busy, Shown::Unknown] {
             for reporter in [Reporter::Silent, Reporter::Stale, Reporter::Fresh] {
                 states += 1;
@@ -1090,7 +1130,10 @@ fn no_accepted_message_outlives_the_bound_in_any_evidence_state() {
                     problems.extend(judge_state(&rig, evidence, shown, reporter).await);
                     problems.extend(typing_violations(&rig));
                     (!problems.is_empty()).then(|| {
-                        format!("{evidence:?} x {shown:?} x {reporter:?}: {}", problems.join("; "))
+                        format!(
+                            "{evidence:?} x {shown:?} x {reporter:?}: {}",
+                            problems.join("; ")
+                        )
                     })
                 });
                 failures.extend(failure);
