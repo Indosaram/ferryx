@@ -32,7 +32,9 @@ use super::account_mailbox_state::{
     VaultSyncRoute, VaultSyncStatusReport, REMOVE_MACHINE_CONFIRM_TEXT,
 };
 use super::broker_host::{VaultBrokerError, VaultBrokerSlot};
-use super::device_sync::{DevicePubkeys, VaultDeviceIntroV1, VaultSyncV1, VAULT_CAUSAL_CAPABILITY};
+use super::device_sync::{
+    DevicePubkeys, SyncItemRecord, VaultDeviceIntroV1, VaultSyncV1, VAULT_CAUSAL_CAPABILITY,
+};
 use super::joiner::{self, SyncTransport};
 use super::owner_ipc::{OwnerError, OwnerResult, PairedHostSyncTransport};
 use super::policy_sync;
@@ -273,7 +275,6 @@ pub(crate) async fn status_report_for_home(
                 load_removal_state(&home_owned).filter(|s| s.step != RemovalRotationStep::Done);
             let policy_status = policy_sync::load_policy_sync_status(&home_owned);
             let mut enrolled: Vec<(String, String)> = Vec::new();
-            let mut items_map: BTreeMap<String, (i64, String, bool)> = BTreeMap::new();
             let mut loaded_from_store = false;
             if let Ok(identity) = super::owner_ipc::load_identity(&home_owned) {
                 let own_id = identity.device_id().to_string();
@@ -287,16 +288,6 @@ pub(crate) async fn status_report_for_home(
                                 if id != own_id {
                                     enrolled.push((id, device.name));
                                 }
-                            }
-                        }
-                    }
-                    if let Ok(ids) = store.all_item_ids() {
-                        for id in ids {
-                            if let Ok(Some(row)) = store.sync_row(&id) {
-                                items_map.insert(
-                                    id.to_string(),
-                                    (row.version, row.writer_device_id, row.deleted),
-                                );
                             }
                         }
                     }
@@ -320,23 +311,9 @@ pub(crate) async fn status_report_for_home(
                             }
                         }
                     }
-                    if let Ok(mut stmt) =
-                        conn.prepare("SELECT id, version, deleted FROM items ORDER BY id")
-                    {
-                        if let Ok(rows) = stmt.query_map([], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, i64>(2)? != 0,
-                            ))
-                        }) {
-                            for (id, version, deleted) in rows.flatten() {
-                                items_map.insert(id, (version, String::new(), deleted));
-                            }
-                        }
-                    }
                 }
             }
+            let items_map = load_item_versions_readonly(&home_owned).unwrap_or_default();
             (cfg, telemetry, removal, policy_status, enrolled, items_map)
         })
         .await
@@ -663,7 +640,7 @@ async fn sync_host(
         forget_state(&host.host_id);
         return Err(DEVICE_REMOVED.to_owned());
     }
-    match exchange(vault, service, host, &link).await {
+    match exchange(vault, service, home, host, &link).await {
         Err(code) if code == HOST_VAULT_CHANGED => {
             // The host answers with a different vault than the one enrolled: drop the link so
             // the next round enrolls this device in the new vault.
@@ -700,6 +677,7 @@ async fn host_supports_causal(service: &PairedHostService, host: &HostView) -> b
 async fn exchange(
     vault: &VaultBrokerSlot,
     service: &PairedHostService,
+    home: &Path,
     host: &HostView,
     link: &HostLink,
 ) -> Result<(), String> {
@@ -760,6 +738,26 @@ async fn exchange(
     }
     for batch in &pulled {
         owner(vault, "device.sync_apply", json!(batch)).await?;
+    }
+
+    if let (Some(prev_digest), Some(own_device_id)) = (
+        state_digest(&host.host_id, |state| state.pushed_digest),
+        local_intro
+            .get("senderDeviceId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    ) {
+        let home_owned = home.to_path_buf();
+        let fast_digest = ferryx_foundation::task::spawn_blocking(move || {
+            fast_push_digest_from_home(&home_owned, &own_device_id, peer_supports_causal)
+        })
+        .await
+        .ok()
+        .flatten();
+        if fast_digest == Some(prev_digest) {
+            exchange_policy_direct(vault, service, host).await;
+            return Ok(());
+        }
     }
 
     let local = owner(
@@ -1043,6 +1041,177 @@ async fn host_call(
 
 fn digest(value: &Value) -> [u8; 32] {
     Sha256::digest(value.to_string().as_bytes()).into()
+}
+
+/// Reads `(version, writer_device_id, deleted)` for every item in `<home>/vault.db` in one
+/// read-only SQLite metadata query without loading encrypted `blob` or `tombstone_blob` payloads.
+fn load_item_versions_readonly(home: &Path) -> Option<BTreeMap<String, (i64, String, bool)>> {
+    let db_path = home.join("vault.db");
+    let conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    conn.busy_timeout(Duration::from_millis(5_000)).ok()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT i.id, i.version, i.deleted, w.value \
+             FROM items i \
+             LEFT JOIN meta w ON w.key = 'sync_writer:' || i.id \
+             ORDER BY i.id",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |row| {
+            let writer = row
+                .get::<_, Option<Vec<u8>>>(3)?
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .unwrap_or_default();
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                writer,
+                row.get::<_, i64>(2)? != 0,
+            ))
+        })
+        .ok()?;
+    let mut items_map = BTreeMap::new();
+    for (id, version, writer, deleted) in rows.flatten() {
+        items_map.insert(id, (version, writer, deleted));
+    }
+    Some(items_map)
+}
+
+/// Computes the exact steady-state `push_digest` from SQLite metadata alone (matching the SHA-256
+/// over `device.sync_snapshot` byte-for-byte) so unchanged 20-second sync ticks skip reading
+/// encrypted blobs, base64 encoding, Ed25519 signing, and batch serialization.
+fn fast_push_digest_from_home(
+    home: &Path,
+    own_device_id: &str,
+    peer_supports_causal: bool,
+) -> Option<[u8; 32]> {
+    if own_device_id.is_empty() {
+        return None;
+    }
+    let db_path = home.join("vault.db");
+    let conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    conn.busy_timeout(Duration::from_millis(5_000)).ok()?;
+    fast_push_digest_from_conn(&conn, own_device_id, peer_supports_causal)
+}
+
+fn fast_push_digest_from_conn(
+    conn: &rusqlite::Connection,
+    own_device_id: &str,
+    peer_supports_causal: bool,
+) -> Option<[u8; 32]> {
+    let mut entries: Vec<(String, i64, String, bool, bool)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT \
+                     i.id, \
+                     i.version, \
+                     i.deleted, \
+                     i.tombstone_blob IS NOT NULL, \
+                     w.value, \
+                     s.value \
+                 FROM items i \
+                 LEFT JOIN meta w ON w.key = 'sync_writer:' || i.id \
+                 LEFT JOIN meta s ON s.key = 'vault.sync_signature:' || i.id \
+                 ORDER BY i.id",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, i64>(3)? != 0,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(5)?,
+                ))
+            })
+            .ok()?;
+        for row in rows {
+            let (id, version, deleted, has_db_tombstone, writer_bytes, sig_bytes) = row.ok()?;
+            let row_writer = writer_bytes
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .unwrap_or_default();
+            let relayed_tombstone_sig = if row_writer.is_empty() || row_writer == own_device_id {
+                None
+            } else {
+                sig_bytes.as_deref().and_then(|bytes| {
+                    super::device_sync::cached_signature_has_tombstone(bytes, version)
+                })
+            };
+            let (writer_device_id, has_tombstone_blob) = match relayed_tombstone_sig {
+                Some(has_tsig) => (
+                    row_writer,
+                    peer_supports_causal && deleted && has_db_tombstone && has_tsig,
+                ),
+                None => (
+                    own_device_id.to_owned(),
+                    peer_supports_causal && has_db_tombstone,
+                ),
+            };
+            entries.push((id, version, writer_device_id, deleted, has_tombstone_blob));
+        }
+    }
+
+    let parked_index_bytes: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [super::device_sync::PARKED_ITEM_INDEX_KEY],
+            |row| row.get(0),
+        )
+        .ok();
+    if let Some(bytes) = parked_index_bytes.filter(|bytes| !bytes.is_empty()) {
+        let parked_ids: std::collections::BTreeSet<String> = serde_json::from_slice(&bytes).ok()?;
+        if !parked_ids.is_empty() {
+            let item_count = entries.len();
+            let mut added_parked = false;
+            for id_str in parked_ids {
+                if entries[..item_count]
+                    .binary_search_by(|entry| entry.0.as_str().cmp(id_str.as_str()))
+                    .is_ok()
+                {
+                    continue;
+                }
+                let parked_key =
+                    format!("{}{id_str}", super::device_sync::PARKED_RECORD_KEY_PREFIX);
+                let record_bytes: Option<Vec<u8>> = conn
+                    .query_row(
+                        "SELECT value FROM meta WHERE key = ?1",
+                        [parked_key],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                if let Some(record_bytes) = record_bytes.filter(|b| !b.is_empty()) {
+                    let records: Vec<SyncItemRecord> =
+                        serde_json::from_slice(&record_bytes).ok()?;
+                    if let Some(parked) = records.into_iter().next() {
+                        entries.push((
+                            parked.id,
+                            parked.version,
+                            parked.writer_device_id,
+                            parked.deleted,
+                            peer_supports_causal && parked.tombstone_blob_b64.is_some(),
+                        ));
+                        added_parked = true;
+                    }
+                }
+            }
+            if added_parked {
+                entries.sort_by(|left, right| left.0.cmp(&right.0));
+            }
+        }
+    }
+
+    Some(digest(&json!({
+        "causal": peer_supports_causal,
+        "items": entries,
+    })))
 }
 
 fn state_digest(

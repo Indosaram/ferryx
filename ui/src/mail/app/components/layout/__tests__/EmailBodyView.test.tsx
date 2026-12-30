@@ -101,8 +101,9 @@ describe("EmailBodyView link navigation", () => {
 });
 
 describe("EmailBodyView dark-mode toggle performance", () => {
-  it("toggles iframe dark class in-place without re-running prepareIframeHtml or changing srcDoc", () => {
-    const prepareSpy = vi.spyOn(emailHtmlProcessing, "prepareIframeHtml");
+  it("toggles iframe dark class in-place without re-running sanitization, theme rebuild, or changing srcDoc", () => {
+    const sanitizeSpy = vi.spyOn(emailHtmlProcessing, "prepareSanitizedIframeDocument");
+    const themeSpy = vi.spyOn(emailHtmlProcessing, "applyIframeThemeAndFont");
     const newsletterBlocks = Array.from(
       { length: 40 },
       (_, i) => `<section><h2>Item ${i}</h2><p>Body paragraph ${i} with <a href="https://example.test/${i}">link</a>.</p></section>`,
@@ -122,7 +123,8 @@ describe("EmailBodyView dark-mode toggle performance", () => {
     fireEvent.load(iframe);
 
     const initialSrcDoc = iframe.srcdoc;
-    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(sanitizeSpy).toHaveBeenCalledTimes(1);
+    expect(themeSpy).toHaveBeenCalledTimes(1);
     expect(iframe.getAttribute("sandbox")).toBe("allow-same-origin");
     expect(initialSrcDoc).toContain('http-equiv="Content-Security-Policy"');
     const initialDark = doc.documentElement.classList.contains("dark");
@@ -139,15 +141,17 @@ describe("EmailBodyView dark-mode toggle performance", () => {
 
     expect(doc.documentElement.classList.contains("dark")).toBe(!initialDark);
     expect(iframe.srcdoc).toBe(initialSrcDoc);
-    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(sanitizeSpy).toHaveBeenCalledTimes(1);
+    expect(themeSpy).toHaveBeenCalledTimes(1);
 
     // Toggle back to original state
     fireEvent.click(darkToggle);
     expect(doc.documentElement.classList.contains("dark")).toBe(initialDark);
     expect(iframe.srcdoc).toBe(initialSrcDoc);
-    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(sanitizeSpy).toHaveBeenCalledTimes(1);
+    expect(themeSpy).toHaveBeenCalledTimes(1);
 
-    console.info(`10WH_BENCH email_body_dark_toggle_ms=${toggleMs.toFixed(4)} prepare_calls=${prepareSpy.mock.calls.length}`);
+    console.info(`10WH_BENCH email_body_dark_toggle_ms=${toggleMs.toFixed(4)} sanitize_calls=${sanitizeSpy.mock.calls.length} theme_calls=${themeSpy.mock.calls.length}`);
   });
 
   it("syncs toggled dark mode class when iframe finishes loading afterward", () => {

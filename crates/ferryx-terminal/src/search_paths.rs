@@ -110,29 +110,204 @@ fn platform_bundle_fallback_candidates() -> Vec<(&'static Path, &'static str)> {
 // mise, ~/.local/bin) is the search space that matches what a launched agent
 // would actually resolve against - the GUI process PATH alone misses most of it.
 //
-// The wait below is bounded because of a measured hang: `-lic` makes the shell
-// source the user's whole rc chain, and on a host whose rc chain runs `pyenv
-// rehash` (pyenv's 60 s lock wait) the spawned child outlives any fixed caller
-// budget - a live sample showed `zsh -lic printf %s "$PATH"` hanging alongside
-// an 18 s-old `pyenv-rehash`, with `zsh -lic true` measuring 60.41 s wall, so
-// session creation (`POST /api/v1/sessions`) never returned inside its 10 s
-// budget. Resolution is now capped: on expiry the child is killed and reaped,
-// and `None` keeps meaning "could not resolve", so callers fall back to the
-// process PATH that `search_paths()` already collected.
+// We invoke the login shell non-interactively (`-lc`, matching
+// `ferryx_hub_core::child_env::login_shell_path`) so interactive prompt/completion
+// frameworks and slow `.zshrc` hooks (like `pyenv rehash` which previously hung
+// for 60.41 s under `-lic`) never stall daemon boot or cause the 2 s kill cap to
+// discard the user's login PATH. We also cache the resolved PATH on disk keyed on
+// `$SHELL` and the mtime+size of shell profile files so repeat cold boots return
+// in <0.1 ms with zero subprocess spawn while auto-invalidating on any profile edit.
 //
 // The daemon resolves it at boot through `prewarm_search_paths`, and a spawn waits for that
 // value at most 2 s through `await_search_paths`; both run it on a blocking worker, so a spawn
 // never makes a tokio worker wait on the login shell.
+const LOGIN_PATH_CACHE_VERSION: u32 = 1;
+const LOGIN_PATH_CACHE_FILE_NAME: &str = "login_path_cache.v1.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ProfileFileStamp {
+    exists: bool,
+    mtime_secs: Option<u64>,
+    mtime_nanos: Option<u32>,
+    size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct LoginPathCacheEntry {
+    version: u32,
+    shell: String,
+    stamps: Vec<(String, ProfileFileStamp)>,
+    path: String,
+}
+
+fn stamp_profile_path(path: &Path) -> ProfileFileStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let (mtime_secs, mtime_nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or((None, None), |d| {
+                    (Some(d.as_secs()), Some(d.subsec_nanos()))
+                });
+            ProfileFileStamp {
+                exists: true,
+                mtime_secs,
+                mtime_nanos,
+                size: Some(meta.len()),
+            }
+        }
+        Err(_) => ProfileFileStamp {
+            exists: false,
+            mtime_secs: None,
+            mtime_nanos: None,
+            size: None,
+        },
+    }
+}
+
+fn collect_profile_stamps(watched_paths: &[PathBuf]) -> Vec<(String, ProfileFileStamp)> {
+    watched_paths
+        .iter()
+        .map(|path| {
+            (
+                path.to_string_lossy().into_owned(),
+                stamp_profile_path(path),
+            )
+        })
+        .collect()
+}
+
+fn watched_login_profile_paths(home: Option<&Path>, zdotdir: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = home {
+        for name in [
+            ".zshrc",
+            ".zprofile",
+            ".zshenv",
+            ".bashrc",
+            ".bash_profile",
+            ".profile",
+        ] {
+            paths.push(home.join(name));
+        }
+    }
+    if let Some(zdotdir) = zdotdir {
+        if home != Some(zdotdir) {
+            for name in [".zshrc", ".zprofile", ".zshenv"] {
+                paths.push(zdotdir.join(name));
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        for sys_path in [
+            "/etc/profile",
+            "/etc/zprofile",
+            "/etc/paths",
+            "/etc/paths.d",
+        ] {
+            paths.push(PathBuf::from(sys_path));
+        }
+    }
+    paths
+}
+
+fn default_login_path_cache_path(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|h| h.join(".ferryx").join(LOGIN_PATH_CACHE_FILE_NAME))
+}
+
+fn read_valid_login_path_cache(
+    cache_path: &Path,
+    shell: &str,
+    expected_stamps: &[(String, ProfileFileStamp)],
+) -> Option<OsString> {
+    let bytes = std::fs::read(cache_path).ok()?;
+    let entry: LoginPathCacheEntry = serde_json::from_slice(&bytes).ok()?;
+    if entry.version != LOGIN_PATH_CACHE_VERSION
+        || entry.shell != shell
+        || entry.path.is_empty()
+        || entry.stamps != expected_stamps
+    {
+        return None;
+    }
+    Some(OsString::from(entry.path))
+}
+
+fn write_login_path_cache(
+    cache_path: &Path,
+    shell: &str,
+    stamps: Vec<(String, ProfileFileStamp)>,
+    resolved: &OsString,
+) {
+    let Some(path_str) = resolved.to_str() else {
+        return;
+    };
+    if path_str.is_empty() {
+        return;
+    }
+    let entry = LoginPathCacheEntry {
+        version: LOGIN_PATH_CACHE_VERSION,
+        shell: shell.to_string(),
+        stamps,
+        path: path_str.to_string(),
+    };
+    if let Err(error) = ferryx_foundation::remote_paths::write_private_json(cache_path, &entry) {
+        tracing::debug!(
+            %error,
+            path = %cache_path.display(),
+            "Could not persist login PATH cache; continuing with live probe result"
+        );
+    }
+}
+
+fn resolve_login_shell_path_with_cache<F>(
+    shell: &str,
+    cache_path: Option<&Path>,
+    watched_paths: &[PathBuf],
+    probe: F,
+) -> Option<OsString>
+where
+    F: FnOnce(&str) -> Option<OsString>,
+{
+    let stamps = collect_profile_stamps(watched_paths);
+    if let Some(cache_path) = cache_path {
+        if let Some(cached) = read_valid_login_path_cache(cache_path, shell, &stamps) {
+            return Some(cached);
+        }
+    }
+    let resolved = probe(shell)?;
+    if let Some(cache_path) = cache_path {
+        write_login_path_cache(cache_path, shell, stamps, &resolved);
+    }
+    Some(resolved)
+}
+
 fn login_shell_path() -> Option<OsString> {
-    // 2 s: a healthy login shell resolves PATH in the tens-to-hundreds of ms
-    // range (the measured pathological case was 60 s, 30x this bound), this
-    // OnceLock runs at most once per process, and the caller's session-creation
-    // budget is 10 s - leaving room for the rest of spawn on the fallback path.
-    const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
     let shell = env::var("SHELL").ok().filter(|s| !s.trim().is_empty())?;
-    let mut command = ferryx_foundation::util::no_window_command(&shell);
+    let home = ferryx_foundation::runtime_paths::home_dir();
+    let zdotdir = env::var_os("ZDOTDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let watched = watched_login_profile_paths(home.as_deref(), zdotdir.as_deref());
+    let cache_path = default_login_path_cache_path(home.as_deref());
+    resolve_login_shell_path_with_cache(
+        &shell,
+        cache_path.as_deref(),
+        &watched,
+        probe_login_shell_path,
+    )
+}
+
+fn probe_login_shell_path(shell: &str) -> Option<OsString> {
+    // 2 s: a healthy non-interactive login shell resolves PATH in tens-to-hundreds
+    // of ms, this OnceLock runs at most once per process, and the caller's
+    // session-creation budget is 10 s - leaving room for the rest of spawn on the
+    // fallback path.
+    const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut command = ferryx_foundation::util::no_window_command(shell);
     command
-        .args(["-lic", "printf %s \"$PATH\""])
+        .args(["-lc", "printf %s \"$PATH\""])
         .env("PROMPT_EOL_MARK", "")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -165,8 +340,8 @@ fn login_shell_path() -> Option<OsString> {
             // Deadline expired or the child is unreapable: kill so it cannot
             // leak, then reap it, and treat the resolution as "could not
             // resolve" (None). Note this reaps the direct child only; a
-            // grandchild the rc chain already spawned (e.g. `pyenv-rehash`)
-            // is orphaned and finishes on its own.
+            // grandchild the rc chain already spawned is orphaned and finishes
+            // on its own.
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -446,6 +621,193 @@ mod tests {
         assert!(bin_dirs.contains(&Path::new(
             "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin"
         )));
+    }
+
+    #[test]
+    fn login_path_cache_hit_skips_probe_when_profiles_unchanged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let zprofile = temp.path().join(".zprofile");
+        let zshrc = temp.path().join(".zshrc");
+        std::fs::write(&zprofile, b"export PATH=/opt/homebrew/bin:$PATH\n").expect("write");
+        std::fs::write(&zshrc, b"# interactive rc\n").expect("write");
+        let watched = vec![zprofile, zshrc, temp.path().join(".bash_profile")];
+        let cache_path = temp.path().join("cache").join(LOGIN_PATH_CACHE_FILE_NAME);
+        let probes = AtomicUsize::new(0);
+
+        let first =
+            resolve_login_shell_path_with_cache("/bin/zsh", Some(&cache_path), &watched, |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some(OsString::from("/opt/homebrew/bin:/usr/bin:/bin"))
+            });
+        assert_eq!(
+            first,
+            Some(OsString::from("/opt/homebrew/bin:/usr/bin:/bin"))
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert!(cache_path.is_file(), "cache file should be written");
+
+        let second =
+            resolve_login_shell_path_with_cache("/bin/zsh", Some(&cache_path), &watched, |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some(OsString::from("/should/not/be/probed"))
+            });
+        assert_eq!(
+            second,
+            Some(OsString::from("/opt/homebrew/bin:/usr/bin:/bin"))
+        );
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "cache hit must not invoke probe"
+        );
+    }
+
+    #[test]
+    fn login_path_cache_invalidates_on_profile_change_and_shell_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let zprofile = temp.path().join(".zprofile");
+        std::fs::write(&zprofile, b"export PATH=/v1:$PATH\n").expect("write");
+        let watched = vec![zprofile.clone(), temp.path().join(".profile")];
+        let cache_path = temp.path().join(LOGIN_PATH_CACHE_FILE_NAME);
+        let probes = AtomicUsize::new(0);
+
+        let v1 =
+            resolve_login_shell_path_with_cache("/bin/zsh", Some(&cache_path), &watched, |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some(OsString::from("/v1:/usr/bin"))
+            });
+        assert_eq!(v1, Some(OsString::from("/v1:/usr/bin")));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Changing profile file size/content must invalidate the cache.
+        std::fs::write(&zprofile, b"export PATH=/v2/extra/bin:$PATH\n").expect("rewrite");
+        let v2 =
+            resolve_login_shell_path_with_cache("/bin/zsh", Some(&cache_path), &watched, |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some(OsString::from("/v2/extra/bin:/usr/bin"))
+            });
+        assert_eq!(v2, Some(OsString::from("/v2/extra/bin:/usr/bin")));
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        // Creating a previously-missing watched profile must invalidate the cache.
+        std::fs::write(&watched[1], b"export PATH=/profile/bin:$PATH\n").expect("create .profile");
+        let v3 =
+            resolve_login_shell_path_with_cache("/bin/zsh", Some(&cache_path), &watched, |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some(OsString::from("/profile/bin:/usr/bin"))
+            });
+        assert_eq!(v3, Some(OsString::from("/profile/bin:/usr/bin")));
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+
+        // Switching SHELL must invalidate the cache.
+        let v4 =
+            resolve_login_shell_path_with_cache("/bin/bash", Some(&cache_path), &watched, |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some(OsString::from("/bash/bin:/usr/bin"))
+            });
+        assert_eq!(v4, Some(OsString::from("/bash/bin:/usr/bin")));
+        assert_eq!(probes.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn login_path_cache_falls_back_cleanly_on_corrupt_or_unwritable_cache() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let zprofile = temp.path().join(".zprofile");
+        std::fs::write(&zprofile, b"export PATH=/ok:$PATH\n").expect("write");
+        let watched = vec![zprofile];
+
+        // Corrupt JSON cache file must fall back to probe and self-heal.
+        let corrupt_cache = temp.path().join("corrupt.json");
+        std::fs::write(&corrupt_cache, b"{not valid json").expect("write corrupt");
+        let recovered =
+            resolve_login_shell_path_with_cache("/bin/zsh", Some(&corrupt_cache), &watched, |_| {
+                Some(OsString::from("/recovered:/usr/bin"))
+            });
+        assert_eq!(recovered, Some(OsString::from("/recovered:/usr/bin")));
+        let hit_after_heal =
+            resolve_login_shell_path_with_cache("/bin/zsh", Some(&corrupt_cache), &watched, |_| {
+                panic!("healed cache should hit without probing")
+            });
+        assert_eq!(hit_after_heal, Some(OsString::from("/recovered:/usr/bin")));
+
+        // Unwritable cache path (parent is a regular file) must still return probe result.
+        let blocker = temp.path().join("not-a-directory");
+        std::fs::write(&blocker, b"file").expect("write blocker");
+        let unwritable_cache = blocker.join(LOGIN_PATH_CACHE_FILE_NAME);
+        let fallback = resolve_login_shell_path_with_cache(
+            "/bin/zsh",
+            Some(&unwritable_cache),
+            &watched,
+            |_| Some(OsString::from("/fallback:/usr/bin")),
+        );
+        assert_eq!(fallback, Some(OsString::from("/fallback:/usr/bin")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_login_shell_uses_non_interactive_lc_flag() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_shell = temp.path().join("fake-shell.sh");
+        write_mode(&fake_shell, 0o755);
+        // Echo the first flag so we verify `-lc` (and specifically NOT `-lic`).
+        std::fs::write(
+            &fake_shell,
+            b"#!/bin/sh\nif [ \"$1\" = \"-lc\" ]; then printf '/fake/lc/bin'; else exit 42; fi\n",
+        )
+        .expect("write fake shell");
+        let result = probe_login_shell_path(fake_shell.to_str().expect("utf8 path"));
+        assert_eq!(result, Some(OsString::from("/fake/lc/bin")));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_login_path_cache_hit() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path();
+        for name in [
+            ".zshrc",
+            ".zprofile",
+            ".zshenv",
+            ".bashrc",
+            ".bash_profile",
+            ".profile",
+        ] {
+            std::fs::write(home.join(name), b"export PATH=/opt/homebrew/bin:$PATH\n")
+                .expect("write profile");
+        }
+        let watched = watched_login_profile_paths(Some(home), None);
+        let cache_path = default_login_path_cache_path(Some(home)).expect("cache path");
+
+        // Warm cache once.
+        let _ =
+            resolve_login_shell_path_with_cache("/bin/zsh", Some(&cache_path), &watched, |_| {
+                Some(OsString::from(
+                    "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                ))
+            });
+
+        let iterations: u32 = 200;
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            let hit = resolve_login_shell_path_with_cache(
+                "/bin/zsh",
+                Some(&cache_path),
+                &watched,
+                |_| panic!("benchmark cache hit must not invoke probe"),
+            );
+            assert!(hit.is_some());
+        }
+        let elapsed = start.elapsed();
+        let per_call_us = elapsed.as_secs_f64() * 1_000_000.0 / f64::from(iterations);
+        println!(
+            "10WH_BENCH login_path_cache iterations={iterations} total_ms={:.3} per_call_us={:.2}",
+            elapsed.as_secs_f64() * 1000.0,
+            per_call_us
+        );
     }
 }
 

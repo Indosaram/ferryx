@@ -254,14 +254,33 @@ fn keeper_signal_name(signal: crate::terminal::TerminalSignal) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnershipFileStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedOwnership {
+    stamp: OwnershipFileStamp,
+    table: OwnershipTable,
+}
+
 /// The durable ownership store: one file, atomic replace, owner-only mode.
 pub struct OwnershipStore {
     path: PathBuf,
+    cache: parking_lot::RwLock<Option<CachedOwnership>>,
 }
 
 impl OwnershipStore {
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            cache: parking_lot::RwLock::new(None),
+        }
     }
 
     /// `~/.ferryx/pty-ownership.json`, beside the daemon's other durable state.
@@ -285,15 +304,67 @@ impl OwnershipStore {
         &self.path
     }
 
-    pub fn load(&self) -> Result<OwnershipTable, OwnershipError> {
-        match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| OwnershipError::Corrupt(error.to_string())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(OwnershipTable::default())
+    fn current_file_stamp(&self) -> Result<OwnershipFileStamp, OwnershipError> {
+        match fs::metadata(&self.path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                let ino = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    meta.ino()
+                };
+                Ok(OwnershipFileStamp {
+                    exists: true,
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    #[cfg(unix)]
+                    ino,
+                })
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(OwnershipFileStamp {
+                exists: false,
+                len: 0,
+                modified: None,
+                #[cfg(unix)]
+                ino: 0,
+            }),
             Err(error) => Err(OwnershipError::Io(error.to_string())),
         }
+    }
+
+    fn with_table<R>(&self, f: impl FnOnce(&OwnershipTable) -> R) -> Result<R, OwnershipError> {
+        let stamp = self.current_file_stamp()?;
+        {
+            let guard = self.cache.read();
+            if let Some(cached) = guard.as_ref() {
+                if cached.stamp == stamp {
+                    let result = f(&cached.table);
+                    return Ok(result);
+                }
+            }
+        }
+        let table = if !stamp.exists {
+            OwnershipTable::default()
+        } else {
+            match fs::read(&self.path) {
+                Ok(bytes) => serde_json::from_slice(&bytes)
+                    .map_err(|error| OwnershipError::Corrupt(error.to_string()))?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    OwnershipTable::default()
+                }
+                Err(error) => return Err(OwnershipError::Io(error.to_string())),
+            }
+        };
+        let result = f(&table);
+        if self.current_file_stamp().ok().as_ref() == Some(&stamp) {
+            *self.cache.write() = Some(CachedOwnership { stamp, table });
+        } else {
+            *self.cache.write() = None;
+        }
+        Ok(result)
+    }
+
+    pub fn load(&self) -> Result<OwnershipTable, OwnershipError> {
+        self.with_table(Clone::clone)
     }
 
     /// Publishes the table atomically: a reader either sees the previous document or this one.
@@ -349,10 +420,20 @@ impl OwnershipStore {
             }
         };
         drop(file);
-        fs::rename(&tmp, &self.path).map_err(|error| {
+        if let Err(error) = fs::rename(&tmp, &self.path) {
             let _ = fs::remove_file(&tmp);
-            OwnershipError::Io(error.to_string())
-        })
+            *self.cache.write() = None;
+            return Err(OwnershipError::Io(error.to_string()));
+        }
+        if let Ok(stamp) = self.current_file_stamp() {
+            *self.cache.write() = Some(CachedOwnership {
+                stamp,
+                table: table.clone(),
+            });
+        } else {
+            *self.cache.write() = None;
+        }
+        Ok(())
     }
 
     /// Serializes every load -> modify -> save transaction in this process. Hold the guard across
@@ -402,11 +483,14 @@ impl OwnershipStore {
 
     /// The principal recorded for a keeper-owned session, when one was.
     pub fn vault_principal(&self, session_id: &str) -> Option<String> {
-        self.load()
-            .ok()?
-            .sessions
-            .get(session_id)
-            .and_then(|record| record.vault_principal.clone())
+        self.with_table(|table| {
+            table
+                .sessions
+                .get(session_id)
+                .and_then(|record| record.vault_principal.clone())
+        })
+        .ok()
+        .flatten()
     }
 
     /// Drops a session's recorded principal once its capability has been revoked.
@@ -447,8 +531,7 @@ impl OwnershipStore {
 
     /// Every principal whose revocation is still owed, in sorted order.
     pub fn pending_vault_revocations(&self) -> Vec<String> {
-        self.load()
-            .map(|table| table.pending_vault_revocations.into_iter().collect())
+        self.with_table(|table| table.pending_vault_revocations.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -464,10 +547,11 @@ impl OwnershipStore {
 
     /// The rollback gate. Refused, with the exact count, while any keeper-owned session is recorded.
     pub fn refuse_rollback_if_keeper_sessions(&self) -> Result<(), OwnershipRefusal> {
-        let table = self.load().map_err(|error| OwnershipRefusal::Unsupported {
-            detail: error.to_string(),
-        })?;
-        let count = table.keeper_owned_count();
+        let count = self
+            .with_table(OwnershipTable::keeper_owned_count)
+            .map_err(|error| OwnershipRefusal::Unsupported {
+                detail: error.to_string(),
+            })?;
         if count > 0 {
             return Err(OwnershipRefusal::RollbackWithKeeperSessions { count });
         }

@@ -8,7 +8,7 @@ use std::time::Duration;
 use ferryx_mail_core::folder_normalize::{
     classify_folder, folder_type_to_string, is_visible_folder,
 };
-use ferryx_mail_core::imap_client::ImapEnvelope;
+use ferryx_mail_core::imap_client::{FolderStatus, ImapEnvelope};
 use ferryx_mail_core::mailbox::{
     store, ListRange, ListRequest, MailboxBackend, MessageList, MessageRef,
 };
@@ -59,6 +59,10 @@ struct FolderFetchResult {
     flag_snapshot: Option<reconciliation::Snapshot>,
     /// Set for backends that list by cursor rather than by UID.
     cursor: Option<CursorUpdate>,
+    /// Latest IMAP STATUS snapshot (when the server supports CONDSTORE/HIGHESTMODSEQ).
+    folder_status: Option<FolderStatus>,
+    /// True when STATUS matched the last synced snapshot and full fetch was skipped.
+    unchanged: bool,
 }
 
 struct CursorUpdate {
@@ -118,6 +122,8 @@ fn fetch_by_cursor(
             to: list.sync_state,
             removed: list.removed,
         }),
+        folder_status: None,
+        unchanged: false,
     })
 }
 
@@ -162,6 +168,13 @@ const FOLDER_MISSING_LISTS_BEFORE_DELETE: u32 = 3;
 /// purpose: a restart starts counting again, which only delays a deletion.
 static FOLDER_LIST_MISSES: std::sync::LazyLock<
     std::sync::Mutex<HashMap<(String, String, String), u32>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Last successfully synced IMAP STATUS `(UIDVALIDITY, UIDNEXT, MESSAGES, HIGHESTMODSEQ)`
+/// per `(database, account_id, folder_id)`. In memory only so no DB migration is required;
+/// on restart the first pass refreshes normally and repopulates the cache.
+static FOLDER_STATUS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(String, String, String), FolderStatus>>,
 > = std::sync::LazyLock::new(Default::default);
 
 pub fn start_sync_worker(ctx: Arc<AppCtx>, account_id: String) -> WorkerHandle {
@@ -294,11 +307,18 @@ async fn idle_loop(
     stop: Arc<AtomicBool>,
     token: CancellationToken,
 ) {
+    let persistent_client: Arc<std::sync::Mutex<Option<Box<dyn MailboxBackend>>>> =
+        Arc::new(std::sync::Mutex::new(None));
     loop {
         if stop.load(Ordering::SeqCst) {
-            return;
+            break;
         }
-        let idle = idle_wait_once(Arc::clone(&ctx), &account_id).await;
+        let idle = idle_wait_once_with_client(
+            Arc::clone(&ctx),
+            &account_id,
+            Arc::clone(&persistent_client),
+        )
+        .await;
         match idle {
             Ok(true) => {
                 let _ = sync_account_once(Arc::clone(&ctx), &account_id).await;
@@ -312,10 +332,20 @@ async fn idle_loop(
             }
         }
         tokio::select! {
-            _ = token.cancelled() => return,
+            _ = token.cancelled() => break,
             () = tokio::time::sleep(Duration::from_secs(5)) => {}
         }
     }
+    let _ = tokio::task::spawn_blocking(move || {
+        let held = persistent_client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(client) = held {
+            safe_logout(client);
+        }
+    })
+    .await;
 }
 
 /// Keeps the time the account's alert status shows. A failed write only leaves the older time.
@@ -1111,6 +1141,7 @@ where
         let conn = history_pool
             .get()
             .map_err(|error| MailFfiError::Pool(error.to_string()))?;
+        let db_key = conn.path().unwrap_or_default().to_string();
         let oldest_uid: Option<u32> = conn.query_row(
             "SELECT MIN(uid) FROM emails WHERE account_id=?1 AND folder_id=?2 AND uid>0",
             params![resolved.account.id, fetched_folder.id],
@@ -1124,6 +1155,42 @@ where
             let fetched = fetch_by_cursor(client.as_mut(), fetched_folder, cursor);
             safe_logout(client);
             return fetched;
+        }
+        let status_key = (
+            db_key,
+            resolved.account.id.clone(),
+            fetched_folder.id.clone(),
+        );
+        let status_probe = client.folder_status(&fetched_folder.path)?;
+        if let Some(status) = status_probe {
+            // Only short-circuit when the server reports CONDSTORE HIGHESTMODSEQ so
+            // remote flag changes are never missed, the folder is already bootstrapped,
+            // and no older history backfill remains pending.
+            if status.highest_modseq.is_some()
+                && fetched_folder.uid_validity != 0
+                && status.uid_validity == fetched_folder.uid_validity
+                && oldest_uid.is_none_or(|uid| uid <= 1)
+            {
+                let cached = FOLDER_STATUS_CACHE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&status_key)
+                    .copied();
+                if cached == Some(status) {
+                    safe_logout(client);
+                    return Ok(FolderFetchResult {
+                        folder: fetched_folder,
+                        envelopes: Vec::new(),
+                        server_uid_validity: status.uid_validity,
+                        reconciliation: Vec::new(),
+                        reconciliation_exists: status.messages,
+                        flag_snapshot: None,
+                        cursor: None,
+                        folder_status: Some(status),
+                        unchanged: true,
+                    });
+                }
+            }
         }
         let initial_since_uid = if fetched_folder.uid_validity == 0 {
             0
@@ -1183,6 +1250,12 @@ where
             } else {
                 None
             };
+        let verified_status = status_probe.filter(|status| {
+            status.highest_modseq.is_some()
+                && status.uid_validity == server_uid_validity
+                && status.messages == reconciliation_exists
+                && envelopes.iter().all(|env| env.uid < status.uid_next)
+        });
         safe_logout(client);
         Ok(FolderFetchResult {
             folder: fetched_folder,
@@ -1192,6 +1265,8 @@ where
             reconciliation_exists,
             flag_snapshot: flag_snapshot.transpose()?,
             cursor: None,
+            folder_status: verified_status,
+            unchanged: false,
         })
     })
     .await?;
@@ -1215,12 +1290,17 @@ async fn store_folder(
         _permit,
     } = fetched;
     let result_folder = fetched.folder.clone();
+    if fetched.unchanged {
+        return Ok((result_folder, 0, Vec::new()));
+    }
+    let folder_status = fetched.folder_status;
     let (inserted, arrivals) = spawn_blocking_result("message batch write", move || {
         let mut conn = ctx
             .pool
             .get()
             .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        sync_envelopes_with_cursor(
+        let db_key = conn.path().unwrap_or_default().to_string();
+        let outcome = sync_envelopes_with_cursor(
             &mut conn,
             &account_id,
             &fetched.folder,
@@ -1233,7 +1313,16 @@ async fn store_folder(
             fetched.flag_snapshot.as_ref(),
             Some(fetched.reconciliation_exists),
             fetched.cursor.as_ref(),
-        )
+        )?;
+        if fetched.cursor.is_none() {
+            if let Some(status) = folder_status {
+                FOLDER_STATUS_CACHE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert((db_key, account_id, fetched.folder.id.clone()), status);
+            }
+        }
+        Ok(outcome)
     })
     .await?;
     if inserted > 0 {
@@ -1399,6 +1488,11 @@ fn sync_envelopes_with_cursor(
         let existing = existing_uids(&transaction, &folder.id, &merged)?;
         merged.retain(|env| !existing.contains(&env.uid));
     }
+    let mut pending_uids = ferryx_mail_core::services::offline_queue::pending_mail_mutation_uids(
+        &transaction,
+        account_id,
+        &current_folder.path,
+    )?;
     let (inserted, arrivals, pending_screened) = insert_envelopes_with_arrivals_inner(
         &transaction,
         account_id,
@@ -1406,7 +1500,17 @@ fn sync_envelopes_with_cursor(
         &merged,
         server_uid_validity,
         baseline_end,
+        Some(&pending_uids),
+        false,
     )?;
+    if inserted > 0 && (reconciliation.is_some() || flag_snapshot.is_some()) {
+        // Incoming mail rules may have queued new mutations on freshly inserted UIDs.
+        pending_uids = ferryx_mail_core::services::offline_queue::pending_mail_mutation_uids(
+            &transaction,
+            account_id,
+            &current_folder.path,
+        )?;
+    }
     if let Some(snapshot) = reconciliation {
         // The newest page covers the entire mailbox only when the mailbox's
         // EXISTS (from the same SELECT) fits in one page and the page holds
@@ -1428,29 +1532,29 @@ fn sync_envelopes_with_cursor(
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
         for uid in candidates {
-            if !present.contains(&uid)
-                && !ferryx_mail_core::services::offline_queue::has_pending_mail_mutation(
-                    &transaction,
-                    account_id,
-                    &folder.path,
-                    uid,
-                )?
-            {
+            if !present.contains(&uid) && !pending_uids.contains(&uid) {
                 transaction.execute(
                     "DELETE FROM emails WHERE account_id=?1 AND folder_id=?2 AND uid=?3",
                     params![account_id, folder.id, uid],
                 )?;
             }
         }
-        transaction.execute(
-            "UPDATE folders SET total_count=(SELECT count(*) FROM emails WHERE folder_id=?1),
-             unread_count=(SELECT count(*) FROM emails WHERE folder_id=?1 AND is_read=0) WHERE id=?1",
-            [&folder.id],
-        )?;
     }
     if let Some(snapshot) = flag_snapshot {
-        reconciliation::apply(&transaction, folder, snapshot)?;
+        reconciliation::apply_with_options(
+            &transaction,
+            folder,
+            snapshot,
+            Some(&pending_uids),
+            false,
+        )?;
     }
+    // Recompute folder total & unread counts once at transaction end (covered by idx_emails_folder_read).
+    transaction.execute(
+        "UPDATE folders SET total_count=(SELECT count(*) FROM emails WHERE folder_id=?1),
+         unread_count=(SELECT count(*) FROM emails WHERE folder_id=?1 AND is_read=0) WHERE id=?1",
+        [&folder.id],
+    )?;
     let pending_count = if !pending_screened.is_empty() {
         crate::ffi::gatekeeper_api::pending_count_for_account(&transaction, account_id)
     } else {
@@ -1522,6 +1626,8 @@ fn insert_envelopes_with_arrivals(
         server_uid_validity,
         // Reports the rebuild's mail too.
         rebuilding_baseline.then_some(0),
+        None,
+        true,
     )?;
     Ok((inserted, arrivals))
 }
@@ -1538,6 +1644,7 @@ fn received_before(envelope: &ImapEnvelope, end_ms: i64) -> bool {
 
 /// `baseline_end` is set while the folder's first listing or a rebuild is stored: mail received
 /// before it is history, which no rule acts on and nothing announces.
+#[allow(clippy::too_many_arguments)]
 fn insert_envelopes_with_arrivals_inner(
     conn: &rusqlite::Connection,
     account_id: &str,
@@ -1545,6 +1652,8 @@ fn insert_envelopes_with_arrivals_inner(
     envelopes: &[ImapEnvelope],
     server_uid_validity: u32,
     baseline_end: Option<i64>,
+    preloaded_pending_uids: Option<&std::collections::HashSet<u32>>,
+    update_counts: bool,
 ) -> Result<(usize, Vec<NewMailArrival>, Vec<GatekeeperPendingArrival>)> {
     let rebuilding_baseline = baseline_end.is_some();
     let reset_required = folder.uid_validity != 0
@@ -1559,6 +1668,19 @@ fn insert_envelopes_with_arrivals_inner(
     }
 
     let existing_uids = existing_uids(conn, &folder.id, envelopes)?;
+    let owned_pending_uids;
+    let pending_uids = match preloaded_pending_uids {
+        Some(set) => set,
+        None => {
+            owned_pending_uids =
+                ferryx_mail_core::services::offline_queue::pending_mail_mutation_uids(
+                    conn,
+                    account_id,
+                    &folder.path,
+                )?;
+            &owned_pending_uids
+        }
+    };
     let effective_uid_validity = if server_uid_validity == 0 {
         folder.uid_validity
     } else {
@@ -1580,16 +1702,16 @@ fn insert_envelopes_with_arrivals_inner(
     } else {
         folder.last_synced_uid
     };
+    let enabled_rules = if reset_required || envelopes.is_empty() {
+        Vec::new()
+    } else {
+        crate::ffi::organize_api::load_enabled_rules(conn, account_id)?
+    };
     for env in envelopes {
         if env.uid > max_uid {
             max_uid = env.uid;
         }
-        if ferryx_mail_core::services::offline_queue::has_pending_mail_mutation(
-            conn,
-            account_id,
-            &folder.path,
-            env.uid,
-        )? {
+        if pending_uids.contains(&env.uid) {
             // What the server holds now is read again once the change is settled.
             store::request_reread(conn, account_id, &folder.path, env.uid.into(), None)?;
             continue;
@@ -1597,7 +1719,7 @@ fn insert_envelopes_with_arrivals_inner(
         if existing_uids.contains(&env.uid) {
             conn.execute(
                 "UPDATE emails SET is_read = ?1, is_starred = ?2
-                 WHERE folder_id = ?3 AND uid = ?4",
+                 WHERE folder_id = ?3 AND uid = ?4 AND (is_read != ?1 OR is_starred != ?2)",
                 params![
                     env.flags.iter().any(|flag| flag.contains("Seen")),
                     env.flags.iter().any(|flag| flag.contains("Flagged")),
@@ -1611,6 +1733,8 @@ fn insert_envelopes_with_arrivals_inner(
         let email_id = Uuid::new_v4().to_string();
         let smart_category =
             crate::ffi::organize_api::heuristic_classify(&env.from_address, &env.subject);
+        let to_addresses_json =
+            serde_json::to_string(&env.to_addresses).unwrap_or_else(|_| "[]".to_string());
         let inserted_rows = conn.execute(
             "INSERT OR IGNORE INTO emails
              (id, account_id, folder_id, uid, message_id, in_reply_to, subject,
@@ -1632,7 +1756,7 @@ fn insert_envelopes_with_arrivals_inner(
                 env.subject,
                 env.from_address,
                 env.from_name,
-                serde_json::to_string(&env.to_addresses).unwrap_or_else(|_| "[]".to_string()),
+                &to_addresses_json,
                 serde_json::to_string(&env.cc_addresses).unwrap_or_else(|_| "[]".to_string()),
                 normalize_envelope_date(&env.date),
                 env.subject.chars().take(100).collect::<String>(),
@@ -1695,8 +1819,19 @@ fn insert_envelopes_with_arrivals_inner(
             // Explicit user mail rules always evaluate before Gatekeeper screening.
             // They act on arriving mail, not on the history a first listing brings.
             let rule_trashed = !(is_history || reset_required)
-                && crate::ffi::organize_api::evaluate_rules_for_email_in_tx(
-                    conn, account_id, &email_id,
+                && !enabled_rules.is_empty()
+                && crate::ffi::organize_api::evaluate_loaded_rules_for_email_in_tx(
+                    conn,
+                    account_id,
+                    &email_id,
+                    &enabled_rules,
+                    Some(&crate::ffi::organize_api::EmailForRules {
+                        from_address: env.from_address.clone(),
+                        to_addresses: to_addresses_json,
+                        subject: env.subject.clone(),
+                        body_text: None,
+                        has_attachments: env.has_attachments,
+                    }),
                 )?;
             // A delete rule's mail is never announced, including a copy that
             // another device already moved to Trash.
@@ -1769,12 +1904,19 @@ fn insert_envelopes_with_arrivals_inner(
             }
         }
     }
-    conn.execute(
-        "UPDATE folders SET total_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1),
-             unread_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1 AND is_read = 0),
-             last_synced_uid = ?2, uid_validity = ?3 WHERE id = ?1",
-        params![folder.id, max_uid as i64, effective_uid_validity as i64],
-    )?;
+    if update_counts {
+        conn.execute(
+            "UPDATE folders SET total_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1),
+                 unread_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1 AND is_read = 0),
+                 last_synced_uid = ?2, uid_validity = ?3 WHERE id = ?1",
+            params![folder.id, max_uid as i64, effective_uid_validity as i64],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE folders SET last_synced_uid = ?2, uid_validity = ?3 WHERE id = ?1",
+            params![folder.id, max_uid as i64, effective_uid_validity as i64],
+        )?;
+    }
     Ok((inserted, arrivals, gatekeeper_pending))
 }
 
@@ -1825,7 +1967,23 @@ fn existing_uids(
     Ok(result)
 }
 
-async fn idle_wait_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<bool> {
+/// Selects the single folder to pin IMAP IDLE on: always INBOX when present so
+/// incoming mail is never starved behind 120s sequential IDLE holds on other folders.
+fn select_idle_inbox_target(folders: &[FolderSyncTarget]) -> Option<FolderSyncTarget> {
+    folders
+        .iter()
+        .find(|f| {
+            f.folder_type.eq_ignore_ascii_case("inbox") || f.path.eq_ignore_ascii_case("INBOX")
+        })
+        .or_else(|| folders.first())
+        .cloned()
+}
+
+async fn idle_wait_once_with_client(
+    ctx: Arc<AppCtx>,
+    account_id: &str,
+    persistent_client: Arc<std::sync::Mutex<Option<Box<dyn MailboxBackend>>>>,
+) -> Result<bool> {
     let account_id = account_id.to_string();
     tokio::task::spawn_blocking(move || {
         // The database is one connection behind a mutex, and an IDLE wait blocks
@@ -1833,19 +1991,41 @@ async fn idle_wait_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<bool> {
         let mut resolved =
             resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, &account_id)?;
         if !resolved.account.protocol.capabilities().watch {
+            let held = persistent_client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(client) = held {
+                safe_logout(client);
+            }
             return Ok(false);
         }
         let folders = ctx.with_db(|conn| sync_targets(conn, &account_id))?;
-        for folder in folders {
-            let mut client =
-                connect_mailbox_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?;
-            let changed = client.wait_for_changes(&folder.path, IDLE_TIMEOUT)?;
-            safe_logout(client);
-            if changed {
-                return Ok(true);
+        let Some(inbox) = select_idle_inbox_target(&folders) else {
+            return Ok(false);
+        };
+        let mut client = match persistent_client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            Some(existing) => existing,
+            None => {
+                connect_mailbox_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?
+            }
+        };
+        match client.wait_for_changes(&inbox.path, IDLE_TIMEOUT) {
+            Ok(changed) => {
+                *persistent_client
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(client);
+                Ok(changed)
+            }
+            Err(err) => {
+                safe_logout(client);
+                Err(err.into())
             }
         }
-        Ok(false)
     })
     .await
     .map_err(|e| MailFfiError::Internal(format!("idle join error: {e}")))?

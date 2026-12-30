@@ -5,8 +5,21 @@ use ferryx_rd_proto::{FrameNack, FrameParity, MAX_NACK_INDICES};
 const NACK_GRACE: Duration = Duration::from_millis(4);
 const NACK_INTERVAL: Duration = Duration::from_millis(12);
 const RECOVERY_DEADLINE: Duration = Duration::from_millis(100);
-const MAX_NACKS: u8 = 3;
+const MAX_RECOVERY_DEADLINE: Duration = Duration::from_millis(500);
 const MAX_PARITY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_NACKS: u8 = 3;
+
+/// RTT-adaptive recovery deadline: stays at 100 ms on LAN (RTT <= 40 ms) and
+/// scales up to 500 ms on WAN links (100–300 ms RTT) so NACKs do not collapse
+/// to 0% whenever `RTT >= 95 ms`.
+fn adaptive_deadline(rtt: Duration) -> Duration {
+    RECOVERY_DEADLINE
+        .max(
+            rtt.saturating_mul(2)
+                .saturating_add(Duration::from_millis(20)),
+        )
+        .min(MAX_RECOVERY_DEADLINE)
+}
 
 impl FrameAssembler {
     pub fn push_parity(
@@ -15,7 +28,7 @@ impl FrameAssembler {
         now: Instant,
     ) -> Result<Option<AssembledFrame>, MediaAssemblyError> {
         self.completed_started_at = None;
-        self.expire(now);
+        self.maybe_expire(now);
         let frame_id = parity.frame_id;
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Ok(None);
@@ -66,12 +79,13 @@ impl FrameAssembler {
             return;
         };
         let step = usize::from(parity.parity_count);
-        if let Some((index, bytes)) = ferryx_rd_proto::recover_chunk(parity, total, |i| {
-            frame.chunks.get(&i).map(Vec::as_slice)
-        }) {
-            if frame.payload_bytes + bytes.len() <= frame.header.total_size as usize {
+        if let Some((index, bytes)) =
+            ferryx_rd_proto::recover_chunk(parity, total, |i| frame.chunks.get(&i))
+        {
+            if frame.payload_bytes + bytes.len() <= frame.header.total_size as usize
+                && frame.chunks.insert_slice(index, &bytes, &frame.header)
+            {
                 frame.payload_bytes += bytes.len();
-                frame.chunks.insert(index, bytes);
                 frame.recovered += 1;
             }
         }
@@ -87,7 +101,7 @@ impl FrameAssembler {
     /// Prioritize the earliest eligible incomplete dependency, not the newest
     /// header: continuously arriving frames must not starve reference repair.
     /// Reordering gets 4 ms, with at most three requests 12 ms apart; measured
-    /// RTT must fit the remaining 100 ms assembly budget.
+    /// RTT must fit the remaining adaptive assembly budget.
     pub fn recovery_nack(&mut self, now: Instant, loss_ratio: f64) -> Option<FrameNack> {
         self.recovery_nack_with_rtt(now, loss_ratio, Duration::ZERO)
     }
@@ -98,6 +112,7 @@ impl FrameAssembler {
         loss_ratio: f64,
         rtt: Duration,
     ) -> Option<FrameNack> {
+        let deadline = adaptive_deadline(rtt);
         let newest = self.expected_frame_id?.wrapping_sub(1);
         let id = self
             .frames
@@ -105,7 +120,7 @@ impl FrameAssembler {
             .filter(|(_, frame)| {
                 let age = now.saturating_duration_since(frame.started);
                 age >= NACK_GRACE
-                    && age.saturating_add(rtt) < RECOVERY_DEADLINE
+                    && age.saturating_add(rtt) < deadline
                     && frame.nack_count < MAX_NACKS
                     && frame.nack_at.map_or(true, |last| {
                         now.saturating_duration_since(last) >= NACK_INTERVAL
@@ -116,8 +131,8 @@ impl FrameAssembler {
             .map(|(id, _)| *id)?;
         let frame = self.frames.get_mut(&id)?;
         let age = now.saturating_duration_since(frame.started);
-        if age.saturating_add(rtt) >= RECOVERY_DEADLINE
-            || !(NACK_GRACE..RECOVERY_DEADLINE).contains(&age)
+        if age.saturating_add(rtt) >= deadline
+            || !(NACK_GRACE..deadline).contains(&age)
             || frame.nack_count >= MAX_NACKS
             || frame
                 .nack_at
@@ -246,17 +261,58 @@ mod tests {
         let now = Instant::now();
         let mut frames = FrameAssembler::default();
         frames.push_header(header(1, 3), 0, now).unwrap();
-        let at = now + Duration::from_millis(20);
+        // Low LAN RTT (30 ms): deadline stays at 100 ms.
         assert!(frames
-            .recovery_nack_with_rtt(at, 0.1, Duration::from_millis(80))
+            .recovery_nack_with_rtt(
+                now + Duration::from_millis(70),
+                0.1,
+                Duration::from_millis(30)
+            )
             .is_none());
-        assert!(frames
-            .recovery_nack_with_rtt(at, 0.1, Duration::from_millis(81))
-            .is_none());
-        let nack = frames
-            .recovery_nack_with_rtt(at, 0.1, Duration::from_micros(78_001))
+        let lan_nack = frames
+            .recovery_nack_with_rtt(
+                now + Duration::from_millis(69),
+                0.1,
+                Duration::from_micros(29_001),
+            )
             .unwrap();
-        assert_eq!(nack.rtt_ms, 79);
+        assert_eq!(lan_nack.rtt_ms, 30);
+
+        // High WAN RTT (150 ms): deadline scales to 320 ms so NACK is not disabled.
+        let mut wan = FrameAssembler::default();
+        wan.push_header(header(2, 4), 0, now).unwrap();
+        let wan_nack = wan
+            .recovery_nack_with_rtt(
+                now + Duration::from_millis(20),
+                0.03,
+                Duration::from_millis(150),
+            )
+            .unwrap();
+        assert_eq!(wan_nack.frame_id, 2);
+        assert_eq!(wan_nack.rtt_ms, 150);
+        // Past 320 ms adaptive deadline (age 170 + rtt 150 >= 320): rejected.
+        assert!(wan
+            .recovery_nack_with_rtt(
+                now + Duration::from_millis(170),
+                0.03,
+                Duration::from_millis(150),
+            )
+            .is_none());
+
+        // Extreme RTT (480 ms) hits MAX_RECOVERY_DEADLINE (500 ms) cap.
+        let mut extreme = FrameAssembler::default();
+        extreme.push_header(header(3, 4), 0, now).unwrap();
+        let at = now + Duration::from_millis(20);
+        assert!(extreme
+            .recovery_nack_with_rtt(at, 0.1, Duration::from_millis(480))
+            .is_none());
+        assert!(extreme
+            .recovery_nack_with_rtt(at, 0.1, Duration::from_millis(481))
+            .is_none());
+        let edge = extreme
+            .recovery_nack_with_rtt(at, 0.1, Duration::from_micros(478_001))
+            .unwrap();
+        assert_eq!(edge.rtt_ms, 479);
     }
 
     #[test]
@@ -321,7 +377,7 @@ mod tests {
         for parity in ferryx_rd_proto::build_parity(1, &data, 2) {
             assert!(frames.push_parity(parity, now).unwrap().is_none());
         }
-        assert_eq!(frames.frames[&1].chunks[&1], data[1]);
+        assert_eq!(frames.frames[&1].chunks.get(&1), Some(data[1].as_slice()));
         assert_eq!(frames.frames[&1].recovered, 1);
         assert_eq!(
             frames.frames[&1].parity.keys().copied().collect::<Vec<_>>(),
@@ -348,5 +404,62 @@ mod tests {
         parity.parity_count = 4;
         assert!(frames.push_parity(parity, now).is_err());
         assert!(frames.frames[&1].parity.is_empty());
+    }
+
+    #[test]
+    fn wan_high_rtt_and_small_frame_fec_recover_loss_without_collapse() {
+        let now = Instant::now();
+        let rtt = Duration::from_millis(250);
+        let redundancy = 0.04; // 2% loss -> 4% target redundancy
+        let data = [
+            vec![10, 11, 12],
+            vec![20, 21, 22],
+            vec![30, 31, 32],
+            vec![40],
+        ];
+        // Small 4-chunk P-frame gets 1 parity chunk under 2% loss instead of 0.
+        let parity_count = ferryx_rd_proto::parity_count_for(data.len(), redundancy);
+        assert_eq!(parity_count, 1);
+
+        // Single-packet loss recovered immediately via FEC.
+        let mut fec_frames = FrameAssembler::default();
+        fec_frames.push_header(header(10, 4), 100, now).unwrap();
+        for (i, bytes) in data.iter().enumerate() {
+            if i != 1 {
+                fec_frames
+                    .push_chunk(
+                        FrameChunk {
+                            frame_id: 10,
+                            chunk_index: i as u16,
+                            data: bytes.clone(),
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+        }
+        let parity = ferryx_rd_proto::build_parity(10, &data, parity_count).remove(0);
+        let repaired = fec_frames.push_parity(parity, now).unwrap().unwrap();
+        assert_eq!(repaired.data, [10, 11, 12, 20, 21, 22, 30, 31, 32, 40]);
+
+        // Two-packet loss at 250 ms WAN RTT still emits a NACK instead of collapsing.
+        let mut nack_frames = FrameAssembler::default();
+        nack_frames.push_header(header(11, 4), 116, now).unwrap();
+        nack_frames
+            .push_chunk(
+                FrameChunk {
+                    frame_id: 11,
+                    chunk_index: 0,
+                    data: data[0].clone(),
+                },
+                now,
+            )
+            .unwrap();
+        let nack = nack_frames
+            .recovery_nack_with_rtt(now + Duration::from_millis(10), 0.03, rtt)
+            .expect("NACK must remain active at 250 ms WAN RTT");
+        assert_eq!(nack.frame_id, 11);
+        assert_eq!(nack.rtt_ms, 250);
+        assert_eq!(nack.missing, [1, 2, 3]);
     }
 }

@@ -136,6 +136,7 @@ fn request(conn: &rusqlite::Connection, id: &str) -> Result<ComposeEmailRequest>
             .map(serde_json::from_str::<Option<_>>)
             .transpose()?
             .flatten(),
+        preserve_attachments: false,
         in_reply_to: value.9,
         references: value.10,
     })

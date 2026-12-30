@@ -2,7 +2,7 @@
 // models, then one logo per harness), a search field over every harness, the open harness's models
 // under their provider, and a vertical effort slider on the right. Choosing keeps the panel open.
 import * as SliderPrimitive from "@radix-ui/react-slider";
-import { Check, Search, Star, TerminalSquare } from "lucide-react";
+import { Check, Search, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
@@ -10,6 +10,7 @@ import { cn } from "../../lib/cn";
 import type { CoreHarnessView, HarnessModelView, HarnessView } from "../../lib/supervisorChatTypes";
 
 const EFFORT_LABELS: Readonly<Record<string, string>> = {
+  off: "Off",
   minimal: "Minimal",
   low: "Low",
   medium: "Medium",
@@ -89,7 +90,14 @@ export function modelLabel(model: HarnessModelView): string {
 
 export function HarnessLogo({ logo, className }: { readonly logo: string; readonly className?: string }) {
   const src = resolveAgentLogo(logo);
-  if (!src) return <TerminalSquare aria-hidden className={className} />;
+  if (!src) {
+    // A brand without a mark here still has to be told apart from its neighbours.
+    return (
+      <span aria-hidden className={cn("inline-flex items-center justify-center rounded bg-chat-surface-hover text-[10px] font-semibold uppercase leading-none", className)}>
+        {logo.slice(0, 2)}
+      </span>
+    );
+  }
   return <img src={src} alt="" aria-hidden className={cn("object-contain", isMonochromeAgentLogo(logo) && "agent-tab-logo--monochrome", className)} />;
 }
 
@@ -99,10 +107,12 @@ type EffortProps = {
   readonly onEffortChange: (effort: string) => void;
 };
 
-function EffortSlider({ efforts, effort, onEffortChange, orientation }: EffortProps & { readonly orientation: "vertical" | "horizontal" }) {
+/** Moves freely while dragged and picks a level once, on release: each pick can be a command to a running agent. */
+export function EffortSlider({ efforts, effort, onEffortChange, orientation }: EffortProps & { readonly orientation: "vertical" | "horizontal" }) {
   const vertical = orientation === "vertical";
+  const [dragged, setDragged] = useState<number | null>(null);
   // A level the hub does not know the default of stands in the middle, under the name "Default".
-  const index = effort === null ? Math.floor((efforts.length - 1) / 2) : Math.max(0, efforts.indexOf(effort));
+  const index = dragged ?? (effort === null ? Math.floor((efforts.length - 1) / 2) : Math.max(0, efforts.indexOf(effort)));
   return (
     <SliderPrimitive.Root
       orientation={orientation}
@@ -110,20 +120,18 @@ function EffortSlider({ efforts, effort, onEffortChange, orientation }: EffortPr
       max={efforts.length - 1}
       step={1}
       value={[index]}
-      onValueChange={([value]) => {
-        const next = value === undefined ? undefined : efforts[value];
-        if (next) onEffortChange(next);
-      }}
+      onValueChange={([value]) => setDragged(value ?? null)}
       // The middle level is picked by a press on it, which moves no thumb.
       onValueCommit={([value]) => {
+        setDragged(null);
         const next = value === undefined ? undefined : efforts[value];
         if (next && next !== effort) onEffortChange(next);
       }}
-      className={cn("relative flex touch-none select-none items-center", vertical ? "h-[166px] w-5 flex-col" : "h-5 w-full")}
+      className={cn("relative flex touch-none select-none items-center", vertical ? "min-h-0 w-7 flex-1 flex-col" : "h-7 w-full")}
     >
-      <SliderPrimitive.Track className={cn("relative overflow-hidden rounded-full bg-chat-surface-raised", vertical ? "h-full w-5" : "h-5 w-full")}>
-        <SliderPrimitive.Range className={cn("absolute rounded-full", vertical ? "w-full" : "h-full", effort === null ? "bg-chat-foreground-tertiary" : "bg-chat-foreground")} />
-        <span aria-hidden className={cn("absolute flex justify-between", vertical ? "inset-x-0 inset-y-2 flex-col-reverse items-center" : "inset-x-2 inset-y-0 items-center")}>
+      <SliderPrimitive.Track className={cn("relative overflow-hidden rounded-full border border-chat-border bg-chat-screen/40", vertical ? "h-full w-7" : "h-7 w-full")}>
+        <SliderPrimitive.Range className={cn("absolute rounded-full", vertical ? "w-full" : "h-full", "bg-chat-foreground/20")} />
+        <span aria-hidden className={cn("absolute flex justify-between", vertical ? "inset-x-0 inset-y-3 flex-col-reverse items-center" : "inset-x-3 inset-y-0 items-center")}>
           {efforts.map((level) => (
             <span key={level} className="size-1 rounded-full bg-chat-foreground-tertiary" />
           ))}
@@ -132,7 +140,7 @@ function EffortSlider({ efforts, effort, onEffortChange, orientation }: EffortPr
       <SliderPrimitive.Thumb
         aria-label="Effort"
         aria-valuetext={effortLabel(effort)}
-        className="block size-5 rounded-full border border-chat-border bg-chat-screen shadow focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="block size-6 rounded-full bg-chat-foreground shadow focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       />
     </SliderPrimitive.Root>
   );
@@ -162,33 +170,6 @@ function EffortOptions({ efforts, effort, onEffortChange }: EffortProps) {
           </button>
         );
       })}
-    </div>
-  );
-}
-
-/** The effort control on its own, opened from the effort button beside the model. */
-export function SupervisorEffortPicker({ mobile, ...props }: EffortProps & { readonly mobile: boolean }) {
-  if (mobile) {
-    return (
-      <div data-testid="chat-effort-picker" className="p-3">
-        <EffortOptions {...props} />
-      </div>
-    );
-  }
-  return (
-    <div
-      role="dialog"
-      aria-label="Choose the effort"
-      data-testid="chat-effort-picker"
-      className="flex flex-col gap-3 rounded-xl border border-chat-border bg-chat-surface p-3 text-chat-foreground shadow-[0_12px_32px_rgba(0,0,0,0.35)]"
-    >
-      <div className="flex items-baseline justify-between text-xs text-chat-foreground-tertiary">
-        <span>Effort</span>
-        <span aria-live="polite" className="text-[13px] font-semibold text-chat-foreground">
-          {effortLabel(props.effort)}
-        </span>
-      </div>
-      <EffortSlider {...props} orientation="horizontal" />
     </div>
   );
 }
@@ -322,7 +303,7 @@ export function SupervisorModelPicker({
       }}
       className={cn(
         "relative flex shrink-0 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-        mobile ? "size-11" : "size-7",
+        mobile ? "size-11" : "size-8",
         !searching && tab === id ? "bg-chat-surface-hover text-chat-foreground" : "text-chat-foreground-tertiary hover:bg-chat-row-hover hover:text-chat-foreground",
         unavailable && "opacity-40",
       )}
@@ -345,9 +326,9 @@ export function SupervisorModelPicker({
         data-harness-id={harness.id}
         data-model-id={model?.id}
         className={cn(
-          "flex shrink-0 items-center gap-1.5 rounded-md",
-          mobile ? "min-h-11 pl-2 pr-1" : "h-[27px] px-2",
-          isSelected ? "bg-chat-surface-raised" : "hover:bg-chat-row-hover",
+          "flex shrink-0 items-center gap-1.5 rounded-lg has-[[data-model-row]:focus-visible]:ring-1 has-[[data-model-row]:focus-visible]:ring-inset has-[[data-model-row]:focus-visible]:ring-ring",
+          mobile ? "min-h-11 pl-2 pr-1" : "group/model h-8 px-2",
+          isSelected ? "bg-chat-foreground/10" : "hover:bg-chat-row-hover",
           !harness.available && "opacity-40",
         )}
       >
@@ -359,7 +340,7 @@ export function SupervisorModelPicker({
           disabled={!harness.available}
           onClick={() => onSelect(harness.id, model?.id ?? null)}
           className={cn(
-            "flex min-w-0 flex-1 items-center gap-1.5 self-stretch rounded text-left text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            "flex min-w-0 flex-1 items-center gap-1.5 self-stretch text-left text-chat-foreground focus-visible:outline-none",
             mobile ? "min-h-11 text-[15px]" : "text-[13px]",
           )}
         >
@@ -368,7 +349,7 @@ export function SupervisorModelPicker({
           {provider ? <span className="shrink-0 text-[11px] text-chat-foreground-tertiary">{provider}</span> : null}
         </button>
         {context ? (
-          <span data-testid="chat-model-context" className="shrink-0 rounded px-1 text-[10px] font-medium leading-4 tabular-nums text-chat-foreground-secondary ring-1 ring-inset ring-chat-border">
+          <span data-testid="chat-model-context" className="shrink-0 text-xs tabular-nums text-chat-foreground-secondary">
             {context}
           </span>
         ) : null}
@@ -385,6 +366,7 @@ export function SupervisorModelPicker({
               "flex shrink-0 items-center justify-center rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
               mobile ? "size-11" : "h-[22px] w-[18px]",
               starred ? "text-chat-foreground" : "text-chat-foreground-tertiary hover:text-chat-foreground",
+              !mobile && !starred && "opacity-0 focus-visible:opacity-100 group-focus-within/model:opacity-100 group-hover/model:opacity-100",
             )}
           >
             <Star aria-hidden className={cn(mobile ? "size-4" : "size-[11px]", starred && "fill-current")} />
@@ -408,7 +390,7 @@ export function SupervisorModelPicker({
         "flex overflow-hidden bg-chat-surface text-chat-foreground",
         mobile
           ? "h-[min(60dvh,520px)] w-full flex-col"
-          : "h-[360px] w-full rounded-xl border border-chat-border shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
+          : "h-[380px] w-full rounded-2xl border border-chat-border shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
         className,
       )}
     >
@@ -417,8 +399,8 @@ export function SupervisorModelPicker({
           role="group"
           aria-label="Harnesses"
           className={cn(
-            "flex shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-chat-border py-1.5 [scrollbar-width:none]",
-            mobile ? "w-14" : "w-10",
+            "flex shrink-0 flex-col items-center gap-1 overflow-y-auto [scrollbar-width:none]",
+            mobile ? "w-14 border-r border-chat-border py-1.5" : "w-12 py-2",
           )}
         >
           {railButton(FAVORITES, "Starred models", <Star aria-hidden className={cn("fill-current", mobile ? "size-4" : "size-3")} />)}
@@ -432,9 +414,9 @@ export function SupervisorModelPicker({
             ),
           )}
         </div>
-        <div className={cn("flex min-w-0 flex-1 flex-col", mobile ? "px-2 pt-2" : "px-[7px] pt-[7px]")}>
-          <label className={cn("flex shrink-0 items-center rounded-md bg-chat-surface-raised", mobile ? "min-h-11 gap-2 px-3" : "h-7 gap-[7px] px-2")}>
-            <Search aria-hidden className={cn("shrink-0 text-chat-foreground-tertiary", mobile ? "size-4" : "size-3")} />
+        <div className={cn("flex min-w-0 flex-1 flex-col", mobile ? "px-2 pt-2" : "my-2 mr-2 overflow-hidden rounded-xl bg-chat-foreground/5")}>
+          <label className={cn("flex shrink-0 items-center", mobile ? "min-h-11 gap-2 rounded-md bg-chat-surface-raised px-3" : "h-9 gap-2 border-b border-chat-border px-3")}>
+            <Search aria-hidden className={cn("shrink-0 text-chat-foreground-tertiary", mobile ? "size-4" : "size-3.5")} />
             <input
               data-testid="chat-model-search"
               aria-label="Search models"
@@ -447,19 +429,19 @@ export function SupervisorModelPicker({
               )}
             />
           </label>
-          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-1.5 scrollbar-sleek">
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-1 pb-1.5 scrollbar-sleek">
             {!searching && open && !open.available ? (
               <p data-testid="chat-harness-unavailable" className="px-[9px] pt-3 text-xs leading-[1.5] text-chat-foreground-secondary">
                 {open.label} can&apos;t run on the supervisor&apos;s computer. {open.unavailableReason}
               </p>
             ) : sections.length === 0 ? (
-              <p className="px-[9px] py-3 text-xs text-chat-foreground-tertiary">
+              <p className="px-[9px] py-3 text-xs text-chat-foreground-secondary">
                 {searching ? "No models found" : "No starred models yet"}
               </p>
             ) : null}
             {sections.map((section) => (
               <section key={section.key} aria-label={section.title} className="shrink-0">
-                <h3 className="px-[9px] pb-px pt-[9px] text-[11px] font-medium leading-[15px] text-chat-foreground-tertiary">{section.title}</h3>
+                <h3 className="px-[9px] pb-px pt-[9px] text-[11px] font-medium leading-[15px] text-chat-foreground-secondary">{section.title}</h3>
                 <ul className="flex flex-col">{section.rows.map((row) => renderRow(row, searching || !open))}</ul>
               </section>
             ))}
@@ -471,12 +453,11 @@ export function SupervisorModelPicker({
           ) : null}
         </div>
         {!mobile && efforts.length > 1 ? (
-          <div data-testid="chat-effort-column" className="flex w-[74px] shrink-0 flex-col items-center gap-1.5 border-l border-chat-border px-1.5 pt-2">
-            <div aria-live="polite" className="whitespace-nowrap text-[12px] font-semibold leading-4 text-chat-foreground">
+          <div data-testid="chat-effort-column" className="flex w-16 shrink-0 flex-col items-center gap-2 py-3 pr-2">
+            <div aria-live="polite" className="whitespace-nowrap text-xs font-medium leading-4 text-chat-foreground-secondary">
               {effortLabel(effort)}
             </div>
             <EffortSlider efforts={efforts} effort={effort} onEffortChange={onEffortChange} orientation="vertical" />
-            <div className="text-xs text-chat-foreground-tertiary">Effort</div>
           </div>
         ) : null}
       </div>

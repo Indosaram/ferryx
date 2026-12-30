@@ -178,3 +178,97 @@ fn disk_scan_plain_folder_has_no_worktrees() {
             .is_empty()
     );
 }
+
+#[test]
+fn disk_scan_parallel_collect_preserves_order_detached_batch_and_cancellation() {
+    let (_dir, manager) = repository();
+    let mut created_paths = Vec::new();
+    for i in 0..5 {
+        let wt = manager.repo_root().join(format!("detached-{i}"));
+        let wt_arg = git::normalize_path_for_git(&wt);
+        git::run_git(
+            manager.repo_root(),
+            &["worktree", "add", "--detach", wt_arg.to_str().unwrap()],
+        )
+        .unwrap();
+        fs::write(wt.join("payload.bin"), vec![b'x'; (i + 1) * 100]).unwrap();
+        created_paths.push(wt);
+    }
+
+    let mut progress_updates = 0usize;
+    let rows = collect_workspace(&manager, &AtomicBool::new(false), |_| {
+        progress_updates += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows.len(), 6);
+    assert!(progress_updates >= 1);
+    for row in &rows {
+        assert_eq!(row.last_commit_at, Some(1700000000));
+        assert!(row.size_bytes.is_some());
+    }
+    // Verify each detached worktree is dirty and its payload is counted without double-counting
+    // sibling worktrees.
+    for (i, wt_path) in created_paths.iter().enumerate() {
+        let row = rows
+            .iter()
+            .find(|r| r.worktree.path == *wt_path)
+            .expect("detached row present");
+        assert_eq!(row.is_dirty, Some(true));
+        assert!(row.size_bytes.unwrap() >= ((i + 1) * 100) as u64);
+    }
+
+    // Cancellation stops cleanly with ScanCancelled.
+    let cancelled = AtomicBool::new(true);
+    let err = collect_workspace(&manager, &cancelled, |_| Ok(())).unwrap_err();
+    assert_eq!(
+        err.code,
+        ferryx_foundation::ipc_error::IpcErrorCode::ScanCancelled
+    );
+}
+
+#[test]
+fn disk_scan_many_excluded_roots_hashset_accuracy() {
+    let dir = TempDir::new().unwrap();
+    let mut excluded = Vec::new();
+    for i in 0..100 {
+        let sub = dir.path().join(format!("wt-{i:03}"));
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("ignored.txt"), b"should-not-count").unwrap();
+        excluded.push(sub);
+    }
+    for i in 0..50 {
+        fs::write(dir.path().join(format!("own-{i:03}.txt")), b"1234").unwrap();
+    }
+    let result = scan_path(dir.path(), &excluded, &AtomicBool::new(false), |_| Ok(())).unwrap();
+    assert_eq!(result.files, 50);
+    assert_eq!(result.bytes, 200);
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_disk_collect_and_excluded_roots() {
+    let (_dir, manager) = repository();
+    for i in 0..8 {
+        let wt = manager.repo_root().join(format!("bench-wt-{i}"));
+        let wt_arg = git::normalize_path_for_git(&wt);
+        git::run_git(
+            manager.repo_root(),
+            &["worktree", "add", "--detach", wt_arg.to_str().unwrap()],
+        )
+        .unwrap();
+        for f in 0..250 {
+            fs::write(wt.join(format!("file-{f:03}.txt")), b"benchmark-payload").unwrap();
+        }
+    }
+
+    let t0 = std::time::Instant::now();
+    let rows = collect_workspace(&manager, &AtomicBool::new(false), |_| Ok(())).unwrap();
+    let collect_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(rows.len(), 9);
+
+    println!(
+        "10WH_BENCH worktree_disk worktrees={} collect_ms={collect_ms:.2}",
+        rows.len()
+    );
+}

@@ -1331,3 +1331,93 @@ fn every_save_uses_a_unique_create_new_staging_file() {
     );
     assert!(store.load().is_ok(), "the published table is readable");
 }
+
+#[test]
+fn ownership_store_cache_hits_and_detects_external_edits_corruption_and_deletion() {
+    let (dir, store) = temp_store();
+    let path = dir.path().join(OWNERSHIP_FILE_NAME);
+    for i in 0..50 {
+        let id = format!("cached-sess-{i:02}");
+        store
+            .record(OwnershipRecord {
+                owner: SessionOwner::Keeper,
+                vault_principal: Some(format!("principal-{i:02}")),
+                ..keeper_record(&id)
+            })
+            .expect("record");
+    }
+    store
+        .enqueue_vault_revocation("pending-principal-1")
+        .expect("enqueue");
+
+    // Repeated reads hit the hydrated in-memory cache and return exact values.
+    for _ in 0..10 {
+        assert_eq!(
+            store.vault_principal("cached-sess-25").as_deref(),
+            Some("principal-25")
+        );
+        assert_eq!(
+            store.pending_vault_revocations(),
+            vec!["pending-principal-1".to_string()]
+        );
+        assert!(matches!(
+            store.refuse_rollback_if_keeper_sessions(),
+            Err(OwnershipRefusal::RollbackWithKeeperSessions { count: 50 })
+        ));
+    }
+
+    // External writer (simulating another process) updates the file -> cache detects new stamp.
+    let external = OwnershipStore::at(&path);
+    external
+        .record_vault_principal("cached-sess-25", "principal-updated-ext")
+        .expect("external update");
+    assert_eq!(
+        store.vault_principal("cached-sess-25").as_deref(),
+        Some("principal-updated-ext")
+    );
+
+    // External corruption -> cache invalidates and surfaces OwnershipError::Corrupt.
+    std::fs::write(&path, b"{corrupt-json").expect("corrupt write");
+    assert!(matches!(store.load(), Err(OwnershipError::Corrupt(_))));
+
+    // External deletion -> cache invalidates and returns empty default table.
+    std::fs::remove_file(&path).expect("remove");
+    let empty = store.load().expect("empty default");
+    assert!(empty.sessions.is_empty());
+    assert!(store.refuse_rollback_if_keeper_sessions().is_ok());
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_ownership_store_cached_reads() {
+    let (_dir, store) = temp_store();
+    let mut table = OwnershipTable::default();
+    for i in 0..200 {
+        let id = format!("bench-own-{i:03}");
+        table.record(OwnershipRecord {
+            owner: SessionOwner::Keeper,
+            vault_principal: Some(format!("principal-{i:03}")),
+            ..keeper_record(&id)
+        });
+    }
+    store.save(&table).expect("save");
+
+    let iters = 2_000u32;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let p = store.vault_principal("bench-own-100");
+        assert_eq!(p.as_deref(), Some("principal-100"));
+    }
+    let vp_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let loaded = store.load().expect("load");
+        assert_eq!(loaded.sessions.len(), 200);
+    }
+    let load_us = t1.elapsed().as_micros() as f64 / iters as f64;
+
+    println!(
+        "10WH_BENCH ownership_store_cache sessions=200 vault_principal_ns={vp_ns:.1} load_us={load_us:.2}"
+    );
+}

@@ -3,7 +3,10 @@ import { Paperclip, ExternalLink, Download } from "lucide-react";
 import type { EmailDetail } from "../../types";
 import { useSettings } from "../../hooks/useSettings";
 import { useAppDarkTheme } from "../../hooks/useAppDarkTheme";
-import { prepareIframeHtml } from "../../utils/emailHtmlProcessing";
+import {
+  applyIframeThemeAndFont,
+  prepareSanitizedIframeDocument,
+} from "../../utils/emailHtmlProcessing";
 import { isDangerousAttachment } from "../../utils/attachmentSafety";
 import { MAHO_SINK_MARKER } from "../../utils/sanitizeHtml";
 import { AttachmentPreview } from "./EmailContent";
@@ -87,28 +90,33 @@ export function EmailBodyView({
   const shouldBlockImages = blockRemoteImages && imagesBlocked;
   const htmlToRender = (!showOriginalBody && translatedHtml) ? translatedHtml : email.body_html;
 
-  // Decouple dark-mode toggles from HTML sanitization/parsing: seed the initial
-  // `dark` class from `htmlDarkModeRef.current` so first paint matches, then
-  // flip `documentElement.classList` in-place via the effect below (and on
-  // iframe load) without re-running DOMPurify + DOMParser or reloading `srcDoc`.
-  const processedHtmlInfo = useMemo(() => {
+  const sanitizedHtmlInfo = useMemo(() => {
     if (!htmlToRender) {
       return { html: "", blockedCount: 0, trackersBlocked: 0, trackerDomains: [] as string[] };
     }
-    return prepareIframeHtml(htmlToRender, {
+    return prepareSanitizedIframeDocument(htmlToRender, {
       blockImages: shouldBlockImages,
       blockTrackers: blockTrackers,
-      isDark: htmlDarkModeRef.current,
-      fontFamily: emailBodyFontFamily,
-      fontSize: emailBodyFontSize,
     });
-  }, [
-    htmlToRender,
-    shouldBlockImages,
-    blockTrackers,
-    emailBodyFontFamily,
-    emailBodyFontSize,
-  ]);
+  }, [htmlToRender, shouldBlockImages, blockTrackers]);
+
+  // Decouple dark-mode toggles from HTML sanitization/parsing and srcDoc rebuilds:
+  // seed the initial `dark` class from `htmlDarkModeRef.current` so first paint
+  // matches, then flip `documentElement.classList` in-place via the effect below
+  // (and on iframe load) without re-running DOMPurify/DOMParser or reloading `srcDoc`.
+  const processedHtmlInfo = useMemo(() => {
+    if (!sanitizedHtmlInfo.html) {
+      return sanitizedHtmlInfo;
+    }
+    return {
+      ...sanitizedHtmlInfo,
+      html: applyIframeThemeAndFont(sanitizedHtmlInfo.html, {
+        isDark: htmlDarkModeRef.current,
+        fontFamily: emailBodyFontFamily,
+        fontSize: emailBodyFontSize,
+      }),
+    };
+  }, [sanitizedHtmlInfo, emailBodyFontFamily, emailBodyFontSize]);
 
   // Toggle theme class on the iframe HTML element when htmlDarkMode changes
   useEffect(() => {

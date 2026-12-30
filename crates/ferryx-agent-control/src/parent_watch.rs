@@ -139,6 +139,9 @@ struct ChildWatch {
 pub struct ParentWatcher {
     config: ParentWatchConfig,
     children: HashMap<String, ChildWatch>,
+    /// Secondary index: `parent_session_id -> set of child_session_id`s so `observe_parent`
+    /// touches only that parent's children (`O(children_of_parent)` instead of `O(total_children)`).
+    children_by_parent: HashMap<String, HashSet<String>>,
     /// Parents seen gone. A pane that went away is never watched again on this daemon: the
     /// observing ticks keep reporting its children, and re-creating a watch would turn a closed
     /// parent into a delivery loop.
@@ -150,6 +153,7 @@ impl ParentWatcher {
         Self {
             config,
             children: HashMap::new(),
+            children_by_parent: HashMap::new(),
             gone_parents: HashSet::new(),
         }
     }
@@ -165,7 +169,52 @@ impl ParentWatcher {
 
     /// Drop everything remembered about `session_id`, including a notice still waiting.
     pub fn forget_child(&mut self, session_id: &str) {
-        self.children.remove(session_id);
+        if let Some(watch) = self.children.remove(session_id) {
+            if let Some(set) = self.children_by_parent.get_mut(&watch.parent) {
+                set.remove(session_id);
+                if set.is_empty() {
+                    self.children_by_parent.remove(&watch.parent);
+                }
+            }
+        }
+    }
+
+    /// Looks up or inserts a child watch while keeping `children_by_parent` strictly in sync
+    /// on both initial insert and reparenting.
+    fn upsert_child_watch(&mut self, child_id: &str, parent_id: &str) -> &mut ChildWatch {
+        if let Some(existing_parent) = self
+            .children
+            .get(child_id)
+            .map(|watch| watch.parent.as_str())
+        {
+            if existing_parent != parent_id {
+                let old_parent = existing_parent.to_string();
+                if let Some(set) = self.children_by_parent.get_mut(&old_parent) {
+                    set.remove(child_id);
+                    if set.is_empty() {
+                        self.children_by_parent.remove(&old_parent);
+                    }
+                }
+                self.children_by_parent
+                    .entry(parent_id.to_string())
+                    .or_default()
+                    .insert(child_id.to_string());
+            }
+        } else {
+            self.children_by_parent
+                .entry(parent_id.to_string())
+                .or_default()
+                .insert(child_id.to_string());
+        }
+        let watch = self
+            .children
+            .entry(child_id.to_string())
+            .or_insert_with(|| ChildWatch {
+                parent: parent_id.to_string(),
+                ..ChildWatch::default()
+            });
+        watch.parent = parent_id.to_string();
+        watch
     }
 
     /// Judge one child reading and queue whatever notice it opens.
@@ -209,14 +258,7 @@ impl ParentWatcher {
             ));
         }
 
-        let watch = self
-            .children
-            .entry(reading.session_id.clone())
-            .or_insert_with(|| ChildWatch {
-                parent: context.parent.clone(),
-                ..ChildWatch::default()
-            });
-        watch.parent = context.parent.clone();
+        let watch = self.upsert_child_watch(&reading.session_id, &context.parent);
         watch.name = context.name.clone();
         watch.reason = context.reason.clone();
         watch.last_state = Some(reading.state);
@@ -250,14 +292,7 @@ impl ParentWatcher {
         if context.parent == session_id || self.gone_parents.contains(&context.parent) {
             return;
         }
-        let watch = self
-            .children
-            .entry(session_id.to_string())
-            .or_insert_with(|| ChildWatch {
-                parent: context.parent.clone(),
-                ..ChildWatch::default()
-            });
-        watch.parent = context.parent.clone();
+        let watch = self.upsert_child_watch(session_id, &context.parent);
         watch.name = context.name.clone();
         watch.reason = context.reason.clone();
         if matches!(delivery, DeliveryReport::Started { .. }) {
@@ -288,14 +323,7 @@ impl ParentWatcher {
         let text = format_child_result_notice(context, &report);
         let session_id = report.session_id.clone();
 
-        let watch = self
-            .children
-            .entry(session_id.clone())
-            .or_insert_with(|| ChildWatch {
-                parent: context.parent.clone(),
-                ..ChildWatch::default()
-            });
-        watch.parent = context.parent.clone();
+        let watch = self.upsert_child_watch(&session_id, &context.parent);
         watch.name = context.name.clone();
         watch.reason = context.reason.clone();
         if matches!(
@@ -355,14 +383,7 @@ impl ParentWatcher {
         let episode = format!("exit-without-report:{}", reason.as_str());
         let text = format_child_result_notice(context, &report);
 
-        let watch = self
-            .children
-            .entry(session_id.to_string())
-            .or_insert_with(|| ChildWatch {
-                parent: context.parent.clone(),
-                ..ChildWatch::default()
-            });
-        watch.parent = context.parent.clone();
+        let watch = self.upsert_child_watch(session_id, &context.parent);
         watch.name = context.name.clone();
         watch.reason = context.reason.clone();
         watch.last_result = Some(report.clone());
@@ -463,16 +484,26 @@ impl ParentWatcher {
         match presence {
             ParentPresence::Gone => {
                 self.gone_parents.insert(parent_session_id.to_string());
-                self.children
-                    .retain(|_, watch| watch.parent != parent_session_id);
+                if let Some(child_ids) = self.children_by_parent.remove(parent_session_id) {
+                    for child_id in child_ids {
+                        self.children.remove(&child_id);
+                    }
+                }
                 return Vec::new();
             }
             ParentPresence::Working => return Vec::new(),
             ParentPresence::Idle => {}
         }
+        let Some(child_ids) = self.children_by_parent.get(parent_session_id) else {
+            return Vec::new();
+        };
         let mut due = Vec::new();
-        for (session_id, watch) in self.children.iter_mut() {
-            if watch.parent != parent_session_id {
+        for session_id in child_ids {
+            let Some(watch) = self.children.get_mut(session_id) else {
+                continue;
+            };
+            if watch.pending.is_empty() {
+                watch.queued_at_ms = None;
                 continue;
             }
             // A parent that only comes back to idle long after the block still hears about it
@@ -1388,5 +1419,106 @@ mod tests {
             pnr_report.exit_classification.unwrap(),
             silent_report.exit_classification.unwrap(),
         );
+    }
+
+    #[test]
+    fn parent_index_stays_in_sync_across_reparent_forget_and_parent_gone() {
+        let mut watch = ParentWatcher::new(ParentWatchConfig::default());
+        let p1 = ChildContext {
+            parent: "parent-a".into(),
+            name: Some("worker-1".into()),
+            reason: None,
+        };
+        let p2 = ChildContext {
+            parent: "parent-b".into(),
+            name: Some("worker-1".into()),
+            reason: None,
+        };
+        let reading = |sid: &str, prompt: Option<&str>| ChildReading {
+            session_id: sid.into(),
+            state: if prompt.is_some() {
+                AgentControlState::Blocked
+            } else {
+                AgentControlState::Working
+            },
+            state_source: AgentStateSource::Screen,
+            prompt_id: prompt.map(str::to_string),
+            read: false,
+            state_since_ms: Some(1_000),
+            screen_changed_at_ms: Some(1_000),
+            screen_revision: Some("r1".into()),
+        };
+
+        watch.observe_child(&p1, &reading("c1", None), 1_000);
+        watch.observe_child(&p1, &reading("c2", None), 1_000);
+        assert_eq!(watch.watched_children(), 2);
+        assert_eq!(
+            watch.children_by_parent.get("parent-a").map(HashSet::len),
+            Some(2)
+        );
+
+        // Reparent c1 from parent-a to parent-b with a queued notice.
+        watch.observe_child(&p2, &reading("c1", Some("p-reparent")), 2_000);
+        assert_eq!(
+            watch.children_by_parent.get("parent-a").map(HashSet::len),
+            Some(1)
+        );
+        assert_eq!(
+            watch.children_by_parent.get("parent-b").map(HashSet::len),
+            Some(1)
+        );
+        assert!(watch
+            .observe_parent("parent-a", ParentPresence::Idle, 2_000)
+            .is_empty());
+        let due_b = watch.observe_parent("parent-b", ParentPresence::Idle, 2_000);
+        assert_eq!(due_b.len(), 1);
+        assert_eq!(due_b[0].child_session_id, "c1");
+
+        // Forget c2: parent-a entry must be pruned completely.
+        watch.forget_child("c2");
+        assert!(!watch.children_by_parent.contains_key("parent-a"));
+        assert_eq!(watch.watched_children(), 1);
+
+        // Parent-b goes away: c1 is removed from both maps.
+        watch.observe_parent("parent-b", ParentPresence::Gone, 3_000);
+        assert_eq!(watch.watched_children(), 0);
+        assert!(watch.children_by_parent.is_empty());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_parent_watch_observe_parent_idle_500_children() {
+        let mut watch = ParentWatcher::new(ParentWatchConfig::default());
+        for i in 0..500usize {
+            let ctx = ChildContext {
+                parent: format!("parent-{}", i % 100),
+                name: Some(format!("child-{i}")),
+                reason: None,
+            };
+            let reading = ChildReading {
+                session_id: format!("child-{i}"),
+                state: AgentControlState::Working,
+                state_source: AgentStateSource::Screen,
+                prompt_id: None,
+                read: false,
+                state_since_ms: Some(1_000),
+                screen_changed_at_ms: Some(1_000),
+                screen_revision: Some("r0".into()),
+            };
+            watch.observe_child(&ctx, &reading, 1_000);
+        }
+        let started = std::time::Instant::now();
+        let mut emitted = 0usize;
+        for tick in 0..5_000usize {
+            let parent = format!("parent-{}", tick % 100);
+            emitted += watch
+                .observe_parent(&parent, ParentPresence::Idle, 2_000 + tick as i64)
+                .len();
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH parent_watch_observe_parent_5000_ticks elapsed_ms={elapsed_ms:.3} emitted={emitted}"
+        );
+        assert_eq!(emitted, 0);
     }
 }

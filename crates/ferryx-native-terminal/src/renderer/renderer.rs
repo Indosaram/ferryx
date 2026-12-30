@@ -9,7 +9,7 @@ use wgpu::util::DeviceExt;
 use super::atlas::{GlyphAtlasKey, SharedGlyphAtlas};
 use super::gpu_context::GpuContext;
 use super::images::{image_background_occluders, ImageTextures};
-use super::instances::{prepare_visible_glyphs, resident_visible_glyph_hashes};
+use super::instances::prepare_visible_glyphs;
 use super::pass::{
     encode_terminal_passes_with_surface_options, FrameVertexBuffers, TerminalPassOptions,
     TerminalPassResources, TerminalPassTarget,
@@ -52,6 +52,8 @@ pub struct NativeTerminalRenderer {
     atlas_key: GlyphAtlasKey,
     /// Identifies this renderer's live glyphs in the shared atlas.
     atlas_holder: u64,
+    /// Atlas generation for which this renderer last recorded its live glyph set.
+    atlas_live_recorded_generation: Option<u64>,
     target: Option<RenderTarget>,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
@@ -114,6 +116,7 @@ impl NativeTerminalRenderer {
             atlas,
             atlas_key,
             atlas_holder: NEXT_ATLAS_HOLDER.fetch_add(1, Ordering::Relaxed),
+            atlas_live_recorded_generation: None,
             target: None,
             uniform_buffer,
             uniform_bind_group,
@@ -160,12 +163,22 @@ impl NativeTerminalRenderer {
             None,
         ) {
             Ok((rebuilt, reused)) => {
-                // Unchanged rows show unchanged glyphs, so only a changed frame updates the
-                // record a shared atlas is sized by.
-                if atlas_is_shared && rebuilt > 0 {
-                    atlas.record_live_glyphs(self.atlas_holder, |atlas, live| {
-                        live.extend(resident_visible_glyph_hashes(snapshot, atlas));
-                    });
+                // Only update the shared atlas's live-glyph record when this frame actually
+                // changed the pane's visible glyph set (or the atlas generation changed since
+                // our last record). Clean-glyph frames (cursor blink, color/selection changes,
+                // typing already-cached chars) do zero lock work here.
+                if atlas_is_shared {
+                    let generation = atlas.atlas.generation;
+                    if self.atlas_live_recorded_generation != Some(generation)
+                        || (rebuilt > 0 && self.row_cache.live_glyphs_changed())
+                    {
+                        atlas.record_live_glyphs(self.atlas_holder, |_atlas, live| {
+                            live.extend(self.row_cache.live_glyph_hashes());
+                        });
+                        self.atlas_live_recorded_generation = Some(generation);
+                    }
+                } else {
+                    self.atlas_live_recorded_generation = None;
                 }
                 return Ok((rebuilt, reused));
             }
@@ -214,6 +227,7 @@ impl NativeTerminalRenderer {
                 // Atlas generations are process-unique, so the row cache rebuilds every row.
                 self.atlas = self.gpu.shared_glyph_atlas(atlas_key.clone());
                 self.atlas_key = atlas_key;
+                self.atlas_live_recorded_generation = None;
             }
             if geometry_changed {
                 self.target = None;

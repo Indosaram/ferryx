@@ -14,7 +14,8 @@ use ferryx_remote_core::companion_state::{
     AttributionRecord, CompanionState, CompanionStateStore, FileEditStamp,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -152,30 +153,68 @@ pub fn score_commit(
         }
     }
 
-    let files: BTreeSet<&str> = commit.files.iter().map(String::as_str).collect();
-    if !files.is_empty() {
+    let unique_files: BTreeSet<&str> = commit.files.iter().map(String::as_str).collect();
+    if !unique_files.is_empty() {
+        let files: Vec<&str> = unique_files.into_iter().collect();
+        let mut by_basename: HashMap<&str, Vec<(usize, &str)>> =
+            HashMap::with_capacity(files.len());
+        for (file_idx, &file) in files.iter().enumerate() {
+            let norm_file = file.strip_prefix("./").unwrap_or(file);
+            let basename = path_basename(norm_file);
+            by_basename
+                .entry(basename)
+                .or_default()
+                .push((file_idx, norm_file));
+        }
+
+        let mut session_to_token: HashMap<&str, &str> = HashMap::with_capacity(tokens.len());
+        for (token, record) in tokens {
+            session_to_token
+                .entry(record.session_id.as_str())
+                .or_insert(token.as_str());
+        }
+
         let earliest = commit.committed_at_ms.saturating_sub(window_ms);
         let latest = commit.committed_at_ms.saturating_add(FUTURE_SLACK_MS);
         for (session, stamps) in edits {
             if attributed_sessions.contains(session) {
                 continue;
             }
-            let in_window: Vec<&FileEditStamp> = stamps
-                .iter()
-                .filter(|stamp| (earliest..=latest).contains(&stamp.edited_at_ms))
-                .collect();
-            let mut matched_files = Vec::new();
-            let mut newest: Option<&FileEditStamp> = None;
-            for file in &files {
-                let Some(stamp) = in_window
-                    .iter()
-                    .copied()
-                    .filter(|stamp| path_matches(&stamp.path, file))
-                    .max_by_key(|stamp| stamp.edited_at_ms)
-                else {
+            let mut best_by_file: BTreeMap<usize, &FileEditStamp> = BTreeMap::new();
+            for stamp in stamps {
+                if !(earliest..=latest).contains(&stamp.edited_at_ms) {
+                    continue;
+                }
+                let normalized: Cow<'_, str> = if stamp.path.contains('\\') {
+                    Cow::Owned(stamp.path.replace('\\', "/"))
+                } else {
+                    Cow::Borrowed(stamp.path.as_str())
+                };
+                let norm_stamp = normalized.strip_prefix("./").unwrap_or(normalized.as_ref());
+                let basename = path_basename(norm_stamp);
+                let Some(bucket) = by_basename.get(basename) else {
                     continue;
                 };
-                matched_files.push((*file).to_string());
+                for &(file_idx, norm_file) in bucket {
+                    if normalized_path_matches(norm_stamp, norm_file) {
+                        best_by_file
+                            .entry(file_idx)
+                            .and_modify(|current| {
+                                if stamp.edited_at_ms >= current.edited_at_ms {
+                                    *current = stamp;
+                                }
+                            })
+                            .or_insert(stamp);
+                    }
+                }
+            }
+            if best_by_file.is_empty() {
+                continue;
+            }
+            let mut matched_files = Vec::with_capacity(best_by_file.len());
+            let mut newest: Option<&FileEditStamp> = None;
+            for (file_idx, stamp) in best_by_file {
+                matched_files.push(files[file_idx].to_string());
                 if newest.is_none_or(|current| stamp.edited_at_ms > current.edited_at_ms) {
                     newest = Some(stamp);
                 }
@@ -185,10 +224,9 @@ pub fn score_commit(
             let token = Some(newest.attribution_token.clone())
                 .filter(|token| !token.is_empty())
                 .or_else(|| {
-                    tokens
-                        .iter()
-                        .find(|(_, record)| record.session_id == *session)
-                        .map(|(token, _)| token.clone())
+                    session_to_token
+                        .get(session.as_str())
+                        .map(|token| (*token).to_string())
                 });
             let agent = token
                 .as_ref()
@@ -219,13 +257,18 @@ pub fn score_commit(
     candidates
 }
 
-/// Whether an edit stamp names a commit's repository-relative file. Agents usually report
-/// absolute paths, so a stamp also matches when it ends in `/<file>`.
-fn path_matches(stamp: &str, file: &str) -> bool {
-    let stamp = stamp.replace('\\', "/");
-    let stamp = stamp.strip_prefix("./").unwrap_or(&stamp);
-    let file = file.strip_prefix("./").unwrap_or(file);
-    stamp == file || stamp.ends_with(&format!("/{file}"))
+fn path_basename(normalized: &str) -> &str {
+    normalized.rsplit('/').next().unwrap_or(normalized)
+}
+
+/// Zero-allocation equivalent of `norm_stamp == norm_file || norm_stamp.ends_with(&format!("/{norm_file}"))`.
+fn normalized_path_matches(norm_stamp: &str, norm_file: &str) -> bool {
+    if norm_stamp == norm_file {
+        return true;
+    }
+    norm_stamp
+        .strip_suffix(norm_file)
+        .is_some_and(|prefix| prefix.ends_with('/'))
 }
 
 pub fn is_attribution_token(text: &str) -> bool {
@@ -345,6 +388,7 @@ fn run_git(git: &OsStr, repo: &Path, args: &[&str]) -> Result<std::process::Outp
         .args(args)
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| WhyError::Git(error.to_string()))
@@ -732,5 +776,204 @@ mod tests {
             CompanionState::default()
         );
         assert!(!path.exists());
+    }
+
+    /// Reference O(S * F * E) scorer mirroring the pre-optimization algorithm for exact parity tests.
+    fn score_commit_reference(
+        commit: &CommitInfo,
+        tokens: &BTreeMap<String, AttributionRecord>,
+        edits: &BTreeMap<String, Vec<FileEditStamp>>,
+        window_ms: u64,
+    ) -> Vec<AttributionCandidate> {
+        fn ref_path_matches(stamp: &str, file: &str) -> bool {
+            let stamp = stamp.replace('\\', "/");
+            let stamp = stamp.strip_prefix("./").unwrap_or(&stamp);
+            let file = file.strip_prefix("./").unwrap_or(file);
+            stamp == file || stamp.ends_with(&format!("/{file}"))
+        }
+
+        let mut candidates = Vec::new();
+        let mut attributed_sessions = BTreeSet::new();
+        let mut seen_tokens = BTreeSet::new();
+        let exact = [
+            (AttributionSource::Trailer, &commit.trailer_tokens),
+            (AttributionSource::Note, &commit.note_tokens),
+        ];
+        for (source, list) in exact {
+            for token in list {
+                if !seen_tokens.insert(token.as_str()) {
+                    continue;
+                }
+                let record = tokens.get(token);
+                let session_id = record
+                    .map(|record| record.session_id.clone())
+                    .filter(|id| !id.is_empty());
+                if let Some(session) = &session_id {
+                    if !attributed_sessions.insert(session.clone()) {
+                        continue;
+                    }
+                }
+                candidates.push(AttributionCandidate {
+                    session_id,
+                    token: Some(token.clone()),
+                    agent: record.and_then(|record| public_label(&record.actor_id, is_agent_char)),
+                    confidence: 1.0,
+                    source,
+                    evidence: AttributionEvidence {
+                        matched_files: Vec::new(),
+                        delta_ms: None,
+                        session_alive: None,
+                        public_model: None,
+                    },
+                });
+            }
+        }
+        let files: BTreeSet<&str> = commit.files.iter().map(String::as_str).collect();
+        if !files.is_empty() {
+            let earliest = commit.committed_at_ms.saturating_sub(window_ms);
+            let latest = commit.committed_at_ms.saturating_add(FUTURE_SLACK_MS);
+            for (session, stamps) in edits {
+                if attributed_sessions.contains(session) {
+                    continue;
+                }
+                let in_window: Vec<&FileEditStamp> = stamps
+                    .iter()
+                    .filter(|stamp| (earliest..=latest).contains(&stamp.edited_at_ms))
+                    .collect();
+                let mut matched_files = Vec::new();
+                let mut newest: Option<&FileEditStamp> = None;
+                for file in &files {
+                    let Some(stamp) = in_window
+                        .iter()
+                        .copied()
+                        .filter(|stamp| ref_path_matches(&stamp.path, file))
+                        .max_by_key(|stamp| stamp.edited_at_ms)
+                    else {
+                        continue;
+                    };
+                    matched_files.push((*file).to_string());
+                    if newest.is_none_or(|current| stamp.edited_at_ms > current.edited_at_ms) {
+                        newest = Some(stamp);
+                    }
+                }
+                let Some(newest) = newest else { continue };
+                let overlap = matched_files.len() as f64 / files.len() as f64;
+                let token = Some(newest.attribution_token.clone())
+                    .filter(|token| !token.is_empty())
+                    .or_else(|| {
+                        tokens
+                            .iter()
+                            .find(|(_, record)| record.session_id == *session)
+                            .map(|(token, _)| token.clone())
+                    });
+                let agent = token
+                    .as_ref()
+                    .and_then(|token| tokens.get(token))
+                    .and_then(|record| public_label(&record.actor_id, is_agent_char));
+                candidates.push(AttributionCandidate {
+                    session_id: Some(session.clone()),
+                    token,
+                    agent,
+                    confidence: (0.8 * overlap + 0.15).min(0.95),
+                    source: AttributionSource::FileOverlap,
+                    evidence: AttributionEvidence {
+                        matched_files,
+                        delta_ms: Some(commit.committed_at_ms as i64 - newest.edited_at_ms as i64),
+                        session_alive: None,
+                        public_model: None,
+                    },
+                });
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.confidence
+                .total_cmp(&a.confidence)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+                .then_with(|| a.token.cmp(&b.token))
+        });
+        candidates
+    }
+
+    #[test]
+    fn score_commit_matches_reference_across_basenames_ties_and_windows_paths() {
+        let info = commit(&[
+            "packages/a/index.ts",
+            "packages/b/index.ts",
+            "./src/lib.rs",
+            "lib.rs",
+        ]);
+        let edits = BTreeMap::from([
+            (
+                "session-a".to_string(),
+                vec![
+                    stamp(r"C:\work\packages\a\index.ts", TOKEN_A, COMMIT_MS - 500),
+                    // Same timestamp tie on same file: last stamp must win.
+                    stamp("/work/packages/a/index.ts", TOKEN_B, COMMIT_MS - 500),
+                    // Same basename, wrong directory: must NOT match packages/b/index.ts.
+                    stamp("/work/packages/c/index.ts", TOKEN_A, COMMIT_MS - 100),
+                    // Suffix lookalike: must NOT match lib.rs.
+                    stamp("/work/notlib.rs", TOKEN_A, COMMIT_MS - 10),
+                ],
+            ),
+            (
+                "session-b".to_string(),
+                vec![
+                    // Empty stamp token falls back to tokens map.
+                    stamp("./src/lib.rs", "", COMMIT_MS - 200),
+                    // Ties on timestamp across two files: earlier BTreeSet file wins.
+                    stamp("/repo/packages/b/index.ts", TOKEN_B, COMMIT_MS - 200),
+                    // Out of window: ignored.
+                    stamp("lib.rs", TOKEN_B, COMMIT_MS + FUTURE_SLACK_MS + 1),
+                ],
+            ),
+        ]);
+        let actual = score_commit(&info, &tokens(), &edits, DEFAULT_WINDOW_MS);
+        let expected = score_commit_reference(&info, &tokens(), &edits, DEFAULT_WINDOW_MS);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_attribution_score_commit() {
+        let files: Vec<String> = (0..100)
+            .map(|i| format!("crates/pkg-{:02}/src/file_{:03}.rs", i % 10, i))
+            .collect();
+        let info = CommitInfo {
+            sha: "bench".into(),
+            committed_at_ms: COMMIT_MS,
+            files,
+            ..Default::default()
+        };
+        let mut edits = BTreeMap::new();
+        for s in 0..50 {
+            let mut stamps = Vec::with_capacity(200);
+            for e in 0..200 {
+                let path = if e % 20 == 0 {
+                    format!(
+                        "/Users/dev/repo/crates/pkg-{:02}/src/file_{:03}.rs",
+                        (s + e) % 10,
+                        (s + e) % 100
+                    )
+                } else {
+                    format!("/Users/dev/repo/other/mod_{s}/unrelated_{e}.rs")
+                };
+                stamps.push(stamp(&path, TOKEN_A, COMMIT_MS - (e as u64) * 100));
+            }
+            edits.insert(format!("session-{s:03}"), stamps);
+        }
+
+        let t0 = std::time::Instant::now();
+        let actual = score_commit(&info, &tokens(), &edits, DEFAULT_WINDOW_MS);
+        let fast_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let expected = score_commit_reference(&info, &tokens(), &edits, DEFAULT_WINDOW_MS);
+        let ref_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(actual, expected);
+        println!(
+            "10WH_BENCH attribution_pairs=1000000 fast_ms={fast_ms:.2} ref_ms={ref_ms:.2} speedup={:.2}x",
+            ref_ms / fast_ms.max(0.001)
+        );
     }
 }
