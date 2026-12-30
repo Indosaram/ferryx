@@ -1494,6 +1494,7 @@ fn run_session(
                 None,
             );
             restart_pipeline(shared, signals, codec_policy);
+            cursor_encoder.reset();
             last_frame_id = None;
             last_active = None;
             if !reconnecting {
