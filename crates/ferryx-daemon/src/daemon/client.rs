@@ -1022,6 +1022,13 @@ impl DaemonOwner for DaemonClient {
                         continue;
                     }
                     tracing::info!(?result, busy_retries, "Daemon upgrade attempt settled");
+                    // A daemon still busy after every retry is asked again after the cooldown, at
+                    // a later handshake, so a supervisor that stays busy defers the upgrade
+                    // instead of cancelling it for the rest of this run (sps-fix3-queue).
+                    if matches!(&result, HandoverResult::Aborted(code) if code == crate::daemon::handover::HANDOVER_BUSY)
+                    {
+                        target_client.release_upgrade_latch_after_transient_failure();
+                    }
                 }
                 Ok(ControlUpgradeOutcome::LegacyDaemonLeftAlone) => {
                     tracing::info!(

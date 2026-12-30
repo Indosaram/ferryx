@@ -18,6 +18,7 @@ use ferryx_agent_control_proto::{
     classify_exit_without_report, ChildExitContext, TurnResult, MAX_TURN_RESULT_MESSAGE_CHARS,
     MAX_TURN_RESULT_TEXT_CHARS, TURN_RESULT_AGENT_EXITED_CODE,
 };
+use ferryx_hub_proto::silence::is_explicit_silence;
 use ferryx_remote_chat::types::{
     ReferenceNativeHistoryKind, ReferencePart, ReferenceTextPhase, ReferenceTurn, ReferenceTurnRole,
 };
@@ -489,10 +490,10 @@ pub fn judge_turn(sent: &str, typed: &TypedTurn, evidence: &TurnEvidence<'_>) ->
             let reply = evidence.work.map_or(OwnReply::Today, |work| {
                 own_reply(work, at_ms, evidence.now_ms)
             });
-            let finished = |text: String| {
+            let finished = |own: OwnText| {
                 TurnVerdict::Settle(TurnResult::Finished {
-                    truncated: text.chars().count() > MAX_TURN_RESULT_TEXT_CHARS,
-                    text: truncate_chars(&text, MAX_TURN_RESULT_TEXT_CHARS),
+                    text: own.text,
+                    truncated: own.truncated,
                     usage,
                 })
             };
@@ -641,9 +642,45 @@ enum OwnReply {
     /// No background work touches the message: the located answer stands.
     Today,
     Waiting,
-    Reply(String),
+    Reply(OwnText),
     /// The bound passed while its work was still out; the text it has, if any.
-    Lapsed(Option<String>),
+    Lapsed(Option<OwnText>),
+}
+
+/// The text a message settles with, within [`MAX_TURN_RESULT_TEXT_CHARS`].
+struct OwnText {
+    text: String,
+    truncated: bool,
+}
+
+/// `answer` after the `earlier` texts of its message, in the order they were written and a blank
+/// line apart, so the person reads them in that order in one reply. The limit leaves out the
+/// oldest earlier texts first; it cuts the answer only when the answer alone is too long.
+fn composed(earlier: &[&str], answer: &str) -> OwnText {
+    let answer_chars = answer.chars().count();
+    if answer_chars >= MAX_TURN_RESULT_TEXT_CHARS {
+        return OwnText {
+            text: truncate_chars(answer, MAX_TURN_RESULT_TEXT_CHARS),
+            truncated: answer_chars > MAX_TURN_RESULT_TEXT_CHARS || !earlier.is_empty(),
+        };
+    }
+    let mut room = MAX_TURN_RESULT_TEXT_CHARS - answer_chars;
+    let mut kept = vec![answer];
+    let mut truncated = false;
+    for text in earlier.iter().rev() {
+        let needs = text.chars().count() + 2;
+        if needs > room {
+            truncated = true;
+            break;
+        }
+        room -= needs;
+        kept.push(*text);
+    }
+    kept.reverse();
+    OwnText {
+        text: kept.join("\n\n"),
+        truncated,
+    }
 }
 
 /// The reply of the message whose user row is stamped `at_ms`. Its row stays open until the
@@ -672,7 +709,21 @@ fn own_reply(entries: &[WorkEntry], at_ms: u64, now_ms: u64) -> OwnReply {
         None => true,
         Some(notice) => !mine.iter().any(|text| text.entry > notice),
     });
-    let last = mine.last().map(|text| text.text.clone());
+    // Its answer is the last text it wrote for the message, the reply to its own notice included;
+    // an intentional silence after that notice never replaces an answer it already gave. The
+    // texts it wrote before the answer come first in the same reply, silences left out.
+    let last = mine
+        .iter()
+        .rposition(|text| !is_explicit_silence(&text.text))
+        .or(mine.len().checked_sub(1))
+        .map(|answer| {
+            let earlier: Vec<&str> = mine[..answer]
+                .iter()
+                .map(|text| text.text.as_str())
+                .filter(|text| !text.trim().is_empty() && !is_explicit_silence(text))
+                .collect();
+            composed(&earlier, &mine[answer].text)
+        });
     if !outstanding {
         if let Some(text) = last {
             return OwnReply::Reply(text);
@@ -728,7 +779,8 @@ pub struct LaterAnswer {
 /// (by its index); a typed entry it does not name was typed by someone else, and its texts are
 /// never delivered as anyone's answer. A message still running has none: its own result carries
 /// its reply. A finished message's answers are the texts it wrote after the one it finished
-/// with; one whose wait for its background work lapsed ([`BACKGROUND_REPLY_LAPSED`]) has all of
+/// with: the ones before it were in its result, in front of it (silences are dropped where an
+/// answer is delivered); one whose wait for its background work lapsed ([`BACKGROUND_REPLY_LAPSED`]) has all of
 /// its texts; a stopped one has none, and nothing comes after Stop.
 pub fn later_answers(entries: &[WorkEntry], typed: &[(usize, &TurnRecord)]) -> Vec<LaterAnswer> {
     let texts = text_owners(entries);
@@ -754,13 +806,17 @@ pub fn later_answers(entries: &[WorkEntry], typed: &[(usize, &TurnRecord)]) -> V
                 let Some((_, record)) = typed.iter().find(|(entry, _)| *entry == index) else {
                     continue;
                 };
+                // The settled text ends with the answer the message took; the texts before that
+                // answer went out in front of it in the same reply.
                 let delivered = match &record.settled {
                     Some(TurnResult::Finished { text: settled, .. }) => texts
                         .iter()
                         .rev()
                         .find(|own| {
                             own.owner == text.owner
-                                && truncate_chars(&own.text, MAX_TURN_RESULT_TEXT_CHARS) == *settled
+                                && (truncate_chars(&own.text, MAX_TURN_RESULT_TEXT_CHARS)
+                                    == *settled
+                                    || settled.ends_with(&format!("\n\n{}", own.text)))
                         })
                         .is_some_and(|answer| text.entry > answer.entry),
                     Some(TurnResult::Unknown { reason })
@@ -2012,6 +2068,31 @@ mod tests {
         let mut answered = started.to_vec();
         answered.extend([(50, Notice("bash_1")), (52, Text("R1-DONE"))]);
         assert_eq!(mhc_verdict("r1-app", 0, &answered, 53), finished("R1-DONE"));
+        // Live on 3210bc39 (nirvana sps-v5-g, g1-bg): the reply to its own notice is the answer,
+        // not the text that said the work went to the background; that text comes first in the
+        // same reply, in the order it was written.
+        let interim = [
+            (0, User("g1-bg")),
+            (3, Tool),
+            (4, Custody("open", "bash_1")),
+            (
+                6,
+                Text("The command is running in the background as bash_1."),
+            ),
+            (33, Custody("passive", "bash_1")),
+            (33, Notice("bash_1")),
+            (35, Text("G1-BG-DONE")),
+        ];
+        assert_eq!(
+            mhc_verdict("g1-bg", 0, &interim, 36),
+            finished("The command is running in the background as bash_1.\n\nG1-BG-DONE")
+        );
+        let TurnVerdict::Settle(TurnResult::Finished { text, .. }) =
+            mhc_verdict("g1-bg", 0, &interim, 36)
+        else {
+            panic!("g1-bg settles");
+        };
+        assert!(text.ends_with("\n\nG1-BG-DONE"), "the answer stays the reply to its notice");
     }
 
     #[test]
@@ -2035,6 +2116,27 @@ mod tests {
                 reason: Some(BACKGROUND_REPLY_LAPSED.to_string())
             })
         );
+    }
+
+    // Live on e58231ab (nirvana sps-v5-g, g1-d): maho answered G1D, then the notice of the shell
+    // it had moved to the background woke it and it wrote NO_REPLY. The row's answer is G1D.
+    #[test]
+    fn a_silent_reply_to_its_own_notice_does_not_replace_the_answer_to_the_message() {
+        use Mhc::*;
+        let rows = [
+            (0, User("g1-d")),
+            (2, Tool),
+            (7, Custody("open", "bash_2")),
+            (8, Text("G1D")),
+            (17, Custody("passive", "bash_2")),
+            (17, Notice("bash_2")),
+            (19, Text("NO_REPLY")),
+        ];
+        assert_eq!(
+            mhc_verdict("g1-d", 0, &rows[..4], 9),
+            TurnVerdict::Pending(TurnResult::Running)
+        );
+        assert_eq!(mhc_verdict("g1-d", 0, &rows, 20), finished("G1D"));
     }
 
     #[test]
@@ -2094,6 +2196,60 @@ mod tests {
         assert!(later_answers(&work, &[(0, &record("r1", "s", "r1"))]).is_empty());
         // Typed by someone else, the turn is not any message's answer.
         assert!(later_answers(&work, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_message_answers_with_its_earlier_texts_first_in_the_order_they_were_written() {
+        use Mhc::*;
+        // sps-fix3-answers round 3: "run sleep 40 then tell me DONE" said "it runs, I will tell
+        // you" first; the row took DONE and the earlier text came after it, a stale promise below
+        // the result.
+        let rows = [
+            (0, User("run sleep then DONE")),
+            (3, Tool),
+            (9, Custody("open", "bash_1")),
+            (11, Text("bash_1 runs; I will tell you when it ends")),
+            (50, Custody("passive", "bash_1")),
+            (50, Notice("bash_1")),
+            (52, Text("DONE")),
+        ];
+        let both = "bash_1 runs; I will tell you when it ends\n\nDONE";
+        assert_eq!(
+            mhc_verdict("run sleep then DONE", 0, &rows, 53),
+            finished(both)
+        );
+        let work = work_entries(Kind::Omo, mhc(&rows).as_bytes()).unwrap();
+        let answered = settled("r1", finished_result(both));
+        assert!(
+            later_answers(&work, &[(0, &answered)]).is_empty(),
+            "the earlier text went out with the answer, in front of it"
+        );
+
+        // A silence before the answer is left out; a message with one text is unchanged.
+        let mut silent = rows;
+        silent[3] = (11, Text("NO_REPLY"));
+        assert_eq!(
+            mhc_verdict("run sleep then DONE", 0, &silent, 53),
+            finished("DONE")
+        );
+        let one = [(0, User("ping")), (2, Text("pong"))];
+        assert_eq!(mhc_verdict("ping", 0, &one, 3), finished("pong"));
+    }
+
+    #[test]
+    fn the_length_limit_leaves_out_the_earlier_texts_before_it_cuts_the_answer() {
+        // Room for "new" and its blank line, not for "old" as well.
+        let answer = "a".repeat(MAX_TURN_RESULT_TEXT_CHARS - 8);
+        let fits = composed(&["old", "new"], &answer);
+        assert_eq!(fits.text, format!("new\n\n{answer}"));
+        assert!(fits.truncated);
+        let long = "b".repeat(MAX_TURN_RESULT_TEXT_CHARS + 5);
+        let cut = composed(&["old"], &long);
+        assert_eq!(cut.text, "b".repeat(MAX_TURN_RESULT_TEXT_CHARS));
+        assert!(cut.truncated);
+        let whole = composed(&["old"], "new");
+        assert_eq!(whole.text, "old\n\nnew");
+        assert!(!whole.truncated);
     }
 
     #[test]

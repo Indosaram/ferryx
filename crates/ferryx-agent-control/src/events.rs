@@ -634,6 +634,9 @@ struct SessionInputs {
     evicted_through: u64,
     /// When the newest mark that fell out of `marks` arrived (bus clock, ms).
     evicted_ms: i64,
+    /// The marks of `marks` that answered an open prompt: such keys continue the turn that
+    /// asked, they start none.
+    answers: VecDeque<u64>,
     /// The newest mark of any request, raw keys included. Never evicted.
     last: Option<LastMark>,
 }
@@ -1449,9 +1452,9 @@ impl AgentEventBus {
         let Some(since) = reading.state_since_ms else {
             return;
         };
-        if reading.state != AgentControlState::Working
-            || reading.state_source != AgentStateSource::Provider
-        {
+        // Any source: a screen-read working state whose turn the transcript shows over is as stale
+        // as a provider's (TableTest AnswerThenReporterSilent: the prompt closing read working).
+        if reading.state != AgentControlState::Working {
             return;
         }
         // Held across the input check: `note_input` removes the proof under this lock after its
@@ -1486,7 +1489,6 @@ impl AgentEventBus {
     /// ([`Self::note_turn_over`]).
     pub fn turn_over_covers(&self, reading: &AgentObservation) -> bool {
         reading.state == AgentControlState::Working
-            && reading.state_source == AgentStateSource::Provider
             && reading.state_since_ms.is_some()
             && self.turn_over.lock().get(&reading.session_id) == reading.state_since_ms.as_ref()
     }
@@ -1977,19 +1979,71 @@ impl AgentEventBus {
         let Some(session) = ledger.sessions.get_mut(session_id) else {
             return;
         };
-        let Some(last) = session.last else {
-            return;
-        };
+        // Its own input is the newest, or only answers to the prompt its turn opened followed it
+        // (sps-fix3-queue, nirvana g1-q: the hub's answer "g1-q-answer" stayed the newest mark
+        // and held the next message `AGENT_BUSY` for ever).
         let own = session
             .marks
             .iter()
-            .any(|(mark, id, _)| *mark == last.mark && id.as_deref() == Some(request_id));
+            .rev()
+            .find(|(mark, _, _)| !session.answers.contains(mark))
+            .is_some_and(|(_, id, _)| id.as_deref() == Some(request_id));
         if own {
             session.last = None;
         }
     }
 
+    /// The pane's own evidence (its screen shows no prompt, its transcript the turn over) found
+    /// the prompt this bus still holds closed, and no reading said so: it is published closed.
+    pub fn close_prompt(&self, session_id: &str) -> bool {
+        let Some(reading) = self.latest(session_id) else {
+            return false;
+        };
+        if reading.prompt_id.is_none() && reading.state != AgentControlState::Blocked {
+            return false;
+        }
+        let mut draft = draft_of(&reading);
+        draft.prompt_id = None;
+        draft.kind = None;
+        draft.state = AgentControlState::Idle;
+        draft.state_source = AgentStateSource::Screen;
+        self.publish(draft);
+        true
+    }
+
     pub fn note_input(&self, session_id: &str, request_id: Option<&str>) {
+        self.mark_input(session_id, request_id, false);
+    }
+
+    /// The newest input mark of `session_id` that no reading or answered turn has covered yet,
+    /// and when it went out.
+    pub fn input_awaiting(&self, session_id: &str) -> Option<(u64, tokio::time::Instant)> {
+        let ledger = self.inputs.lock();
+        let last = ledger.sessions.get(session_id)?.last?;
+        Some((last.mark, last.at))
+    }
+
+    /// The pane's own evidence (its transcript, screen and process) shows that the input `mark`
+    /// started no turn that still runs: it no longer waits for a reading. A newer input keeps
+    /// its own mark. Returns whether `mark` was still the newest.
+    pub fn settle_input(&self, session_id: &str, mark: u64) -> bool {
+        let mut ledger = self.inputs.lock();
+        let Some(session) = ledger.sessions.get_mut(session_id) else {
+            return false;
+        };
+        if session.last.is_some_and(|last| last.mark == mark) {
+            session.last = None;
+            return true;
+        }
+        false
+    }
+
+    /// [`Self::note_input`] for the keys that answer a prompt open in `session_id`.
+    pub fn note_answer_input(&self, session_id: &str, request_id: &str) {
+        self.mark_input(session_id, Some(request_id), true);
+    }
+
+    fn mark_input(&self, session_id: &str, request_id: Option<&str>, answer: bool) {
         let at = tokio::time::Instant::now();
         let at_ms = (self.now_ms)();
         let mark = {
@@ -2001,12 +2055,17 @@ impl AgentEventBus {
             session
                 .marks
                 .push_back((mark, request_id.map(str::to_string), at_ms));
+            if answer {
+                session.answers.push_back(mark);
+            }
             while session.marks.len() > INPUT_MARKS_PER_SESSION {
                 if let Some((evicted, _, evicted_ms)) = session.marks.pop_front() {
                     session.evicted_through = session.evicted_through.max(evicted);
                     session.evicted_ms = session.evicted_ms.max(evicted_ms);
                 }
             }
+            let through = session.evicted_through;
+            session.answers.retain(|kept| *kept > through);
             session.last = Some(LastMark {
                 mark,
                 at,
@@ -2994,6 +3053,39 @@ impl AgentEventBus {
     }
 }
 
+/// How many of a screen's last non-empty lines [`asks_before_work`] reads: where a login or update
+/// screen asks its question, below whatever the conversation printed.
+const ASKING_LINES: usize = 6;
+
+/// MINOR 9, for an agent whose manifest cannot show its ready input: a quiet screen that asks to
+/// log in or to update is no ready input either. It stays Unknown, so no work is typed into it,
+/// and the send queue reports SCREEN_UNRECOGNIZED once the bound passes.
+fn asks_before_work(text: &str) -> bool {
+    const ASKS: [&str; 13] = [
+        "log in",
+        "login",
+        "sign in",
+        "sign-in",
+        "authenticate",
+        "authorization code",
+        "paste the code",
+        "api key",
+        "update available",
+        "new version",
+        "to update",
+        "updating",
+        "press enter to continue",
+    ];
+    text.lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(ASKING_LINES)
+        .any(|line| {
+            let line = line.to_lowercase();
+            ASKS.iter().any(|ask| line.contains(ask))
+        })
+}
+
 /// Screen + provider reading the observer publishes.
 ///
 /// A self-reported provider state is left alone. A prompt on the screen is blocked. For an
@@ -3040,6 +3132,9 @@ pub fn classify_screen(
         detection.as_ref().map(|found| found.state),
         open.is_some(),
     );
+    let knows_ready_input = agent
+        .as_deref()
+        .is_some_and(|agent| engine.knows_ready_input(agent));
     if quiet_elapsed
         && status.source != AgentStateSource::Provider
         && open.is_none()
@@ -3050,12 +3145,19 @@ pub fn classify_screen(
             status.state,
             AgentControlState::Blocked | AgentControlState::Idle
         )
-        && !agent
-            .as_deref()
-            .is_some_and(|agent| engine.knows_ready_input(agent))
+        && !knows_ready_input
     {
         status.state = AgentControlState::Idle;
         status.source = AgentStateSource::Screen;
+    }
+    // MINOR 9: whatever else its screen matched, a login or update screen of an agent that cannot
+    // show its ready input is no ready input.
+    if status.state == AgentControlState::Idle
+        && status.source != AgentStateSource::Provider
+        && !knows_ready_input
+        && asks_before_work(text)
+    {
+        status.state = AgentControlState::Unknown;
     }
     let revision = ferryx_remote_chat::screen::reference_screen_revision(cols, rows, text);
     // A dialog only the terminal can answer is still its own prompt and episode.
@@ -3572,6 +3674,15 @@ mod tests {
         let droid = classify_screen(Some(&screen_of("droid")), 80, 24, "hello", "", true, &[]);
         assert_eq!(droid.state, AgentControlState::Idle);
         assert_eq!(droid.state_source, AgentStateSource::Screen);
+        // Nor does a quiet login or update screen of an agent without idle rules read Idle: the
+        // quiet timer moved both to Idle before, and queued work was typed into them.
+        for asking in [
+            "Welcome to Droid\n\nPlease sign in to continue:\n> ",
+            "Droid v2.1\n\nA new version is available. Press Enter to continue",
+        ] {
+            let held = classify_screen(Some(&screen_of("droid")), 80, 24, asking, "", true, &[]);
+            assert_eq!(held.state, AgentControlState::Unknown, "{asking}");
+        }
     }
 
     #[test]
@@ -3696,6 +3807,33 @@ mod tests {
         bus.note_input("pane", Some("first"));
         bus.note_input("pane", None);
         bus.note_input_answered("pane", "first");
+        tokio::time::advance(horizon * 2).await;
+        assert!(!bus.input_observed("pane", 0, horizon));
+    }
+
+    /// sps-fix3-queue, nirvana g1-q: the hub answered maho's question under "g1-q-answer"; the
+    /// transcript showed g1-q over, but the answer's mark stayed the newest and the next message
+    /// waited `AGENT_BUSY` for ever.
+    #[tokio::test(start_paused = true)]
+    async fn answers_to_its_prompt_do_not_keep_an_answered_turn_s_input_open() {
+        let bus = AgentEventBus::new(8);
+        let horizon = std::time::Duration::from_secs(3);
+        bus.note_input("pane", Some("g1-q"));
+        bus.note_answer_input("pane", "g1-q-answer");
+        bus.note_answer_input("pane", "g1-q-answer");
+        tokio::time::advance(horizon * 2).await;
+        assert!(!bus.input_observed("pane", 0, horizon));
+        bus.note_input_answered("pane", "g1-q");
+        assert!(
+            bus.input_observed("pane", 0, horizon),
+            "the answers continued g1-q's turn"
+        );
+
+        // Keys that are not an answer may start a turn of their own.
+        bus.note_input("pane", Some("next"));
+        bus.note_answer_input("pane", "next-answer");
+        bus.note_input("pane", None);
+        bus.note_input_answered("pane", "next");
         tokio::time::advance(horizon * 2).await;
         assert!(!bus.input_observed("pane", 0, horizon));
     }

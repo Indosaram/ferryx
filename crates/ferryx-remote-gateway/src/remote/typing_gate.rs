@@ -14,6 +14,7 @@ use crate::agent_control::delivery::{
     pane_verdict, GateRefusal, PaneOccupant, PaneVerdict, TypingMode,
 };
 use crate::daemon::protocol::AgentStateOrigin;
+use ferryx_agent_control::delivery::Rederived;
 use ferryx_terminal::session_lifecycle::SessionProcessState;
 
 /// Who holds `session_id` now, as this daemon knows it. `named_registry` is the agent a caller
@@ -118,7 +119,24 @@ pub async fn admit(
 ) -> reference_input::ReferencePromptProbe {
     let judged = verdict(state, session_id, named_registry);
     if let Some(refusal) = judged.refusal(mode) {
-        return refused(&refusal);
+        // Waiting text held on a pane that reads busy is re-derived from the pane's own evidence
+        // after a bound, in this one place: no hold outlives the reading a pane never published.
+        if mode != TypingMode::WhenIdle || refusal != GateRefusal::Busy {
+            return refused(&refusal);
+        }
+        let registry = match &judged {
+            PaneVerdict::Agent { registry, .. } => registry.clone(),
+            _ => None,
+        }
+        .or_else(|| named_registry.map(str::to_string));
+        match turns::rederive_busy(state, session_id, registry.as_deref()).await {
+            Rederived::Held => return refused(&refusal),
+            Rederived::Unreadable => return refused(&GateRefusal::Unrecognized),
+            Rederived::Ready => {}
+        }
+        if let Some(refusal) = verdict(state, session_id, named_registry).refusal(mode) {
+            return refused(&refusal);
+        }
     }
     let registry = match &judged {
         PaneVerdict::Agent { registry, .. } => registry.clone(),

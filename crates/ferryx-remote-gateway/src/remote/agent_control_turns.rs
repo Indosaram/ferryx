@@ -8,6 +8,7 @@
 use super::*;
 
 use crate::agent_control::delivery::pane_ready;
+use ferryx_agent_control::delivery::Rederived;
 use crate::agent_control::events::AgentReplay;
 use crate::agent_control::turn_result::{
     exit_result, judge_turn, later_answers, locate_turn, typed_entry, work_entries, LocatedTurn,
@@ -416,6 +417,103 @@ fn local_window(path: &std::path::Path) -> std::io::Result<(u64, Vec<u8>)> {
         start += torn as u64;
     }
     Ok((start, bytes))
+}
+
+/// The one place a busy hold is re-derived from evidence (sps-fix3-queue: a reload's raw keys,
+/// a reporter that stopped publishing and an answer to a question each held the next message
+/// `AGENT_BUSY` for ever, one by one). The screen (an open question, approval, trust, login or
+/// update screen) and a person's unsent draft are judged by the gate as before; this only
+/// replaces the reading the pane never published.
+pub(crate) async fn rederive_busy(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    registry: Option<&str>,
+) -> Rederived {
+    use ferryx_agent_control::AgentControlState;
+    let bus = &state.agent_events;
+    if !ferryx_agent_control::delivery::busy_past_bound(bus, session_id) {
+        return Rederived::Held;
+    }
+    let Some(reading) = bus.latest(session_id) else {
+        return Rederived::Held;
+    };
+    let mark = bus.input_awaiting(session_id);
+    // A prompt the bus still holds is closed only when the screen shows none.
+    let prompt = reading.prompt_id.is_some() || reading.state == AgentControlState::Blocked;
+    if prompt
+        && !matches!(
+            typing_gate::prompt_open(state, &control_target(state, session_id), registry).await,
+            reference_input::ReferencePromptProbe::Clear
+        )
+    {
+        return Rederived::Held;
+    }
+    let working = !prompt && reading.state != AgentControlState::Idle;
+    // The process: an agent the daemon no longer sees in the pane is judged by the gate.
+    if !matches!(
+        typing_gate::verdict(state, session_id, registry),
+        ferryx_agent_control::delivery::PaneVerdict::Agent { .. }
+    ) {
+        return Rederived::Held;
+    }
+    let (Some(registry), Some(conversation)) = (registry, pane_conversation(state, session_id))
+    else {
+        tracing::info!(session_id, "a busy hold was not re-derived: no agent conversation is known");
+        return Rederived::Unreadable;
+    };
+    let transcript =
+        read_transcript(state, session_id, registry, &conversation, None, true).await;
+    if transcript.unreadable.is_some() || transcript.page.is_none() {
+        return Rederived::Unreadable;
+    }
+    if transcript.end.is_none() || !work_settled(transcript.work.as_deref()) {
+        return Rederived::Held;
+    }
+    if working {
+        bus.note_turn_over(&reading);
+    }
+    if prompt {
+        bus.close_prompt(session_id);
+    }
+    if let Some((mark, _)) = mark {
+        bus.settle_input(session_id, mark);
+    }
+    tracing::info!(session_id, prompt, working, "a busy hold was re-derived from the pane's evidence: ready");
+    Rederived::Ready
+}
+
+/// The conversation the pane's agent writes: the bus's, else the daemon's record of it (a reload
+/// of the agent's extension may leave the bus without one).
+fn pane_conversation(state: &RemoteGatewayState, session_id: &str) -> Option<String> {
+    state.agent_events.provider_session_id(session_id).or_else(|| {
+        state
+            .machine_services
+            .as_ref()
+            .and_then(|services| services.sessions.session_provider_session(session_id))
+            .map(|session| session.id)
+    })
+}
+
+/// Whether the pane's agent transcript shows a turn open: its newest work record is not a final
+/// text. An unreadable transcript, or one without such records, says nothing (`false`).
+pub(crate) async fn turn_open(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    registry: Option<&str>,
+) -> bool {
+    let (Some(registry), Some(conversation)) = (registry, pane_conversation(state, session_id))
+    else {
+        return false;
+    };
+    let transcript = read_transcript(state, session_id, registry, &conversation, None, true).await;
+    transcript.unreadable.is_none() && !work_settled(transcript.work.as_deref())
+}
+
+/// Whether the newest record is a final text with nothing typed after it: the turn is over (work
+/// it left in the background may go on; such an agent takes input). Agents whose transcript shows
+/// no such records pass on their turn's end record alone.
+fn work_settled(work: Option<&[WorkEntry]>) -> bool {
+    work.is_none_or(|work| matches!(work.last(), Some(WorkEntry::Text { .. }) | None))
 }
 
 async fn read_transcript(
@@ -1829,5 +1927,38 @@ mod tests {
 
         assert!(response.status().is_client_error());
         drop(host.dir);
+    }
+}
+
+#[cfg(test)]
+mod rederive_tests {
+    use super::*;
+
+    fn text(text: &str) -> WorkEntry {
+        WorkEntry::Text {
+            text: text.into(),
+            at: None,
+        }
+    }
+
+    /// sps-fix3-queue, nirvana g1-r: after a reload typed by hand the transcript's newest record is
+    /// the last answer, so no turn runs; a message typed after it, or a turn still writing, holds.
+    #[test]
+    fn a_turn_is_over_only_when_its_final_text_is_the_newest_record() {
+        let typed = WorkEntry::Typed {
+            started_at: None,
+            text: "next".into(),
+        };
+        let started = WorkEntry::Started {
+            tasks: vec!["bash_1".into()],
+        };
+        assert!(work_settled(None), "an agent without such records goes by its end record");
+        assert!(work_settled(Some(&[typed.clone(), text("G1E")])));
+        assert!(
+            work_settled(Some(&[typed.clone(), started.clone(), text("in the background")])),
+            "background work goes on after the turn: the agent takes input"
+        );
+        assert!(!work_settled(Some(&[text("G1E"), typed.clone()])));
+        assert!(!work_settled(Some(&[typed, started])));
     }
 }

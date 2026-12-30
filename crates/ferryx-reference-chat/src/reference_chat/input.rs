@@ -501,6 +501,7 @@ pub struct ReferenceSessionWriter<'a> {
     backend: &'a dyn ferryx_terminal_runtime::remote_backend::RemoteSessionBackend,
     marks: &'a ferryx_agent_control::events::AgentEventBus,
     request_id: &'a str,
+    answer: bool,
 }
 
 impl<'a> ReferenceSessionWriter<'a> {
@@ -513,7 +514,15 @@ impl<'a> ReferenceSessionWriter<'a> {
             backend,
             marks,
             request_id,
+            answer: false,
         }
+    }
+
+    /// The writer of the keys that answer a prompt open in the pane: they continue the turn
+    /// that asked ([ferryx_agent_control::events::AgentEventBus::note_answer_input]).
+    pub fn answering(mut self) -> Self {
+        self.answer = true;
+        self
     }
 }
 
@@ -523,7 +532,11 @@ impl<'b> ReferenceInputWriter for ReferenceSessionWriter<'b> {
         session_id: &'a str,
         data: &'a [u8],
     ) -> BoxFuture<'a, Result<(), String>> {
-        self.marks.note_input(session_id, Some(self.request_id));
+        if self.answer {
+            self.marks.note_answer_input(session_id, self.request_id);
+        } else {
+            self.marks.note_input(session_id, Some(self.request_id));
+        }
         self.backend.write_input(session_id, data)
     }
 }
@@ -2763,6 +2776,7 @@ mod tests {
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
+            pasted_images: &[],
             authorize: &authorize,
         };
         let outcome = queue
