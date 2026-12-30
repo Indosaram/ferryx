@@ -2250,7 +2250,11 @@ async fn missing_or_ambiguous_owner_notes_wait_and_holds_verdict_ask() {
         .await
         .unwrap();
     route.tick().await.unwrap();
-    let pending = route.message("goal-verdict:g1:a1:r1").await.unwrap().unwrap();
+    let pending = route
+        .message("goal-verdict:g1:a1:r1")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(pending.state, MessageState::Accepted);
     assert!(
         pending
@@ -2304,7 +2308,7 @@ async fn stopped_supervisor_session_holds_verdict_ask() {
         .await
         .unwrap();
     sqlx::query("UPDATE supervisor_pane_sessions SET state = ? WHERE session = ?")
-        .bind(SessionState::Stopped.as_str())
+        .bind("stopped")
         .bind(DEFAULT_SESSION)
         .execute(&rig.pool)
         .await

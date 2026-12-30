@@ -1050,7 +1050,9 @@ impl PaneRecorder {
     pub fn opener_below(&self, parent: Option<&str>) -> SessionOpener {
         let background = parent.is_some_and(|parent| {
             self.hub_resumes(parent)
-                || self.get(parent).is_some_and(|record| is_background(&record))
+                || self
+                    .get(parent)
+                    .is_some_and(|record| is_background(&record))
         });
         if background {
             SessionOpener::Supervisor

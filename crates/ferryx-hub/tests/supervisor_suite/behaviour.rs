@@ -851,7 +851,10 @@ async fn s13_a_blocked_worker_waits_for_the_owner_with_one_question() {
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::AwaitingOwner, "{detail}");
     assert!(detail.starts_with(WORKER_BLOCKED), "{detail}");
-    assert!(supervisor.asks().is_empty(), "a blocked run is never graded");
+    assert!(
+        supervisor.asks().is_empty(),
+        "a blocked run is never graded"
+    );
     let reports = reports_of(&pool, &goal).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(

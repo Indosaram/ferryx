@@ -1482,9 +1482,7 @@ mod catalog_tests {
         // An older build's machine-owned `role-panes` row is upgraded to `internal = true`.
         let legacy = root.path().join("legacy-role-panes");
         fs::create_dir(&legacy).unwrap();
-        let legacy_id = service
-            .register_machine(legacy.to_str().unwrap())
-            .unwrap();
+        let legacy_id = service.register_machine(legacy.to_str().unwrap()).unwrap();
         assert!(service
             .catalog()
             .unwrap()
@@ -1504,9 +1502,7 @@ mod catalog_tests {
             .all(|p| p.workspace_id != legacy_id));
 
         // Explicitly registering that path via `register_machine` promotes it back to visible.
-        let promoted = service
-            .register_machine(legacy.to_str().unwrap())
-            .unwrap();
+        let promoted = service.register_machine(legacy.to_str().unwrap()).unwrap();
         assert_eq!(promoted, legacy_id);
         assert!(!service.catalog().unwrap().workspaces[&legacy_id].internal);
         assert!(service

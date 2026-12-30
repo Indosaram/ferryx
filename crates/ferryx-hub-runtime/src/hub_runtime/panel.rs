@@ -192,9 +192,7 @@ pub async fn local_fleet_sessions(
     state: &Arc<RemoteGatewayState>,
 ) -> Vec<ferryx_hub::supervisor::panel_contract::FleetSession> {
     let mut sessions = local_fleet_sessions_all(state).await;
-    sessions.retain(|session| {
-        shown_to_people_in(state, session.session_ref.backend_session_id())
-    });
+    sessions.retain(|session| shown_to_people_in(state, session.session_ref.backend_session_id()));
     sessions
 }
 
@@ -493,18 +491,12 @@ pub async fn supervisor_panel(
     snapshot
         .decisions
         .retain(|decision| visible_ref(&decision.session_ref));
-    snapshot.handling.retain(|entry| {
-        entry
-            .session_ref
-            .as_ref()
-            .is_none_or(&visible_ref)
-    });
-    snapshot.log.retain(|entry| {
-        entry
-            .session_ref
-            .as_ref()
-            .is_none_or(&visible_ref)
-    });
+    snapshot
+        .handling
+        .retain(|entry| entry.session_ref.as_ref().is_none_or(&visible_ref));
+    snapshot
+        .log
+        .retain(|entry| entry.session_ref.as_ref().is_none_or(&visible_ref));
     snapshot.unsupervised_hosts = unsupervised_hosts(state).await;
     let panel = with_pr_lane(snapshot, supervisor_prs().as_ref());
     admitted_is_hosted();

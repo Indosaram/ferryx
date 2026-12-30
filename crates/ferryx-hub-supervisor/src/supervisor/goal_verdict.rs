@@ -140,7 +140,8 @@ impl PaneAsker {
 #[async_trait]
 impl Asker for PaneAsker {
     async fn state(&self, id: &str) -> Result<Option<AskState>, String> {
-        Self::state_on(&route()?, id).await
+        let route = route()?;
+        Self::state_on(&route, id).await
     }
 
     async fn submit(&self, id: &str, goal_id: &str, text: String) -> Result<(), String> {
