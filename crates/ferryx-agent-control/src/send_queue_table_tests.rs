@@ -256,7 +256,12 @@ impl SendDispatcher for Pane {
     /// the pane, its transcript can be read, and its newest turn is over.
     fn rederive_busy(&self, session_id: String) -> BoxFuture<'static, delivery::Rederived> {
         let bus = &self.bus;
+        let prompt = bus.latest(&session_id).is_some_and(|reading| {
+            reading.prompt_id.is_some() || reading.state == AgentControlState::Blocked
+        });
         let judged = if !delivery::busy_past_bound(bus, &session_id) {
+            delivery::Rederived::Held
+        } else if prompt && self.screen.lock().reading().1.is_some() {
             delivery::Rederived::Held
         } else if !matches!(
             delivery::pane_verdict(bus, &session_id, &self.occupant.lock().clone()),
@@ -270,9 +275,12 @@ impl SendDispatcher for Pane {
                 Transcript::Over => {
                     if let Some(reading) = bus
                         .latest(&session_id)
-                        .filter(|reading| reading.state != AgentControlState::Idle)
+                        .filter(|reading| !prompt && reading.state != AgentControlState::Idle)
                     {
                         bus.note_turn_over(&reading);
+                    }
+                    if prompt {
+                        bus.close_prompt(&session_id);
                     }
                     if let Some((mark, _)) = bus.input_awaiting(&session_id) {
                         bus.settle_input(&session_id, mark);
