@@ -17,6 +17,7 @@ import {
   browserStore,
   selectActiveBrowserId,
   selectTodayTabs,
+  shallowArrayEqual,
   useBrowserStore,
   type BrowserStore,
 } from "../../../state/browserStore";
@@ -54,7 +55,7 @@ export function MahoTodayList({
   const activeSpaceId = useBrowserStore((state) => state.activeSpaceId, store);
   const localMachineId = useBrowserStore((state) => state.localMachineId, store);
   const targetSpaceId = spaceId ?? activeSpaceId;
-  const tabs = useBrowserStore((state) => selectTodayTabs(state, targetSpaceId), store);
+  const tabs = useBrowserStore((state) => selectTodayTabs(state, targetSpaceId), store, shallowArrayEqual);
   const storeActiveBrowserId = useBrowserStore(
     (state) => selectActiveBrowserId(state, targetSpaceId),
     store,

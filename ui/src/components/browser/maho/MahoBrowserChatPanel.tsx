@@ -136,50 +136,80 @@ const MAX_PERSISTED_SESSION_AGENT_TYPES = 64;
 /** In-memory fallback for environments where localStorage is unavailable. */
 const knownSessionAgentTypes = new Map<string, string>();
 
-function readPersistedSessionAgentTypes(): Record<string, string> | null {
+let cachedPersistedSessionAgentsRaw: string | null | undefined = undefined;
+let cachedPersistedSessionAgentsMap: Map<string, string> | null = null;
+let sessionAgentsStorageListenerAttached = false;
+
+function attachSessionAgentsStorageListenerOnce(): void {
+  if (sessionAgentsStorageListenerAttached || typeof window === "undefined") return;
+  sessionAgentsStorageListenerAttached = true;
+  window.addEventListener("storage", (event: StorageEvent) => {
+    if (event.key !== null && event.key !== BROWSER_CHAT_SESSION_AGENTS_STORAGE_KEY) return;
+    cachedPersistedSessionAgentsRaw = undefined;
+    cachedPersistedSessionAgentsMap = null;
+  });
+}
+
+function readPersistedSessionAgentTypesMap(): Map<string, string> | null {
   if (typeof window === "undefined" || !window.localStorage) return null;
+  attachSessionAgentsStorageListenerOnce();
   try {
     const raw = window.localStorage.getItem(BROWSER_CHAT_SESSION_AGENTS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out: Record<string, string> = {};
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === "string" && value.trim()) {
-        out[key] = value;
+    if (cachedPersistedSessionAgentsMap !== null && raw === cachedPersistedSessionAgentsRaw) {
+      return cachedPersistedSessionAgentsMap;
+    }
+    const next = new Map<string, string>();
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof value === "string" && value.trim()) {
+            next.set(key, value);
+          }
+        }
       }
     }
-    return out;
+    cachedPersistedSessionAgentsRaw = raw;
+    cachedPersistedSessionAgentsMap = next;
+    return next;
   } catch {
     return null;
   }
 }
 
-function writePersistedSessionAgentTypes(map: Record<string, string>): void {
+function writePersistedSessionAgentTypesMap(map: Map<string, string>): void {
   if (typeof window === "undefined" || !window.localStorage) return;
   try {
-    const entries = Object.entries(map);
-    const trimmed = entries.length > MAX_PERSISTED_SESSION_AGENT_TYPES
-      ? Object.fromEntries(entries.slice(-MAX_PERSISTED_SESSION_AGENT_TYPES))
-      : map;
-    window.localStorage.setItem(BROWSER_CHAT_SESSION_AGENTS_STORAGE_KEY, JSON.stringify(trimmed));
+    while (map.size > MAX_PERSISTED_SESSION_AGENT_TYPES) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+    const out: Record<string, string> = {};
+    for (const [key, value] of map.entries()) {
+      out[key] = value;
+    }
+    const serialized = JSON.stringify(out);
+    window.localStorage.setItem(BROWSER_CHAT_SESSION_AGENTS_STORAGE_KEY, serialized);
+    cachedPersistedSessionAgentsRaw = serialized;
+    cachedPersistedSessionAgentsMap = map;
   } catch {
     // Ignore quota or disabled storage errors.
   }
 }
 
-function getKnownSessionAgentType(sessionId: string): string | undefined {
-  const persisted = readPersistedSessionAgentTypes();
-  return persisted?.[sessionId] ?? knownSessionAgentTypes.get(sessionId);
+export function getKnownSessionAgentType(sessionId: string): string | undefined {
+  const persisted = readPersistedSessionAgentTypesMap();
+  return persisted?.get(sessionId) ?? knownSessionAgentTypes.get(sessionId);
 }
 
-function recordKnownSessionAgentType(sessionId: string, agentType: string): void {
+export function recordKnownSessionAgentType(sessionId: string, agentType: string): void {
   knownSessionAgentTypes.set(sessionId, agentType);
-  const persisted = readPersistedSessionAgentTypes();
+  const persisted = readPersistedSessionAgentTypesMap();
   if (persisted !== null) {
-    delete persisted[sessionId];
-    persisted[sessionId] = agentType;
-    writePersistedSessionAgentTypes(persisted);
+    persisted.delete(sessionId);
+    persisted.set(sessionId, agentType);
+    writePersistedSessionAgentTypesMap(persisted);
   }
 }
 

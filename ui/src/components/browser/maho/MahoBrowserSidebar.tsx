@@ -20,6 +20,7 @@ import {
   selectAgentTabs,
   selectFocusedBrowserId,
   selectSpaceList,
+  shallowArrayEqual,
   useBrowserStore,
   type BrowserAgentTab,
   type BrowserStore,
@@ -134,19 +135,30 @@ export function MahoBrowserSidebar({
   onKeepAgentTab,
 }: MahoBrowserSidebarProps) {
   const [creatingSpace, setCreatingSpace] = useState(false);
-  const state = useBrowserStore((snapshot) => snapshot, store);
-  const agentTabs = useMemo(() => selectAgentTabs(state), [state]);
-  const spaces = useMemo(() => selectSpaceList(state), [state]);
+  const agentTabs = useBrowserStore(selectAgentTabs, store, shallowArrayEqual);
+  const spaces = useBrowserStore(selectSpaceList, store, shallowArrayEqual);
+  const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
+  const lastRegistryError = useBrowserStore((snapshot) => snapshot.lastRegistryError, store);
   const space = useMemo(
-    () => spaces.find((candidate) => candidate.id === (spaceId ?? state.activeSpaceId)) ?? spaces[0],
-    [spaceId, spaces, state.activeSpaceId],
+    () => spaces.find((candidate) => candidate.id === (spaceId ?? activeSpaceId)) ?? spaces[0],
+    [spaceId, spaces, activeSpaceId],
   );
-  const selectedBrowserId = activeBrowserId ?? selectFocusedBrowserId(state, space?.id);
-  const selectedTab = selectedBrowserId ? state.tabs[selectedBrowserId] ?? null : null;
+  const selectedBrowserId = useBrowserStore(
+    (snapshot) => activeBrowserId ?? selectFocusedBrowserId(snapshot, space?.id),
+    store,
+  );
+  const selectedCanGoBack = useBrowserStore(
+    (snapshot) => Boolean(selectedBrowserId ? snapshot.tabs[selectedBrowserId]?.canGoBack : false),
+    store,
+  );
+  const selectedCanGoForward = useBrowserStore(
+    (snapshot) => Boolean(selectedBrowserId ? snapshot.tabs[selectedBrowserId]?.canGoForward : false),
+    store,
+  );
   const navigation = useBrowserTabNavigation(
     selectedBrowserId ?? "",
-    Boolean(selectedTab?.canGoBack),
-    Boolean(selectedTab?.canGoForward),
+    selectedCanGoBack,
+    selectedCanGoForward,
   );
   const resolvedCanGoBack = canGoBack ?? navigation.canGoBack;
   const resolvedCanGoForward = canGoForward ?? navigation.canGoForward;
@@ -299,9 +311,9 @@ export function MahoBrowserSidebar({
           </>
         )}
         {nowPlayingSlot ? <div className="maho-sidebar__now-playing">{nowPlayingSlot}</div> : null}
-        {state.lastRegistryError ? (
+        {lastRegistryError ? (
           <div className="maho-registry-error" role="alert" data-testid="maho-registry-error">
-            <span className="maho-registry-error__text">{state.lastRegistryError.message}</span>
+            <span className="maho-registry-error__text">{lastRegistryError.message}</span>
             <button
               type="button"
               className="maho-registry-error__dismiss"

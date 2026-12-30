@@ -25,6 +25,7 @@ import {
   selectPinnedTabs,
   selectSpaceList,
   selectTabsInSection,
+  shallowArrayEqual,
   useBrowserStore,
   type BrowserFolder,
   type BrowserStore,
@@ -148,7 +149,7 @@ function FolderRow({
   store,
   collapsed,
   onToggleCollapsed,
-  tabs,
+  targetSpaceId,
   selectedBrowserId,
   onActivateTab,
   onOpenBesideTerminal,
@@ -163,7 +164,7 @@ function FolderRow({
   store: BrowserStore;
   collapsed: boolean;
   onToggleCollapsed: (folderId: string) => void;
-  tabs: ReturnType<typeof selectTabsInSection>;
+  targetSpaceId: string;
   selectedBrowserId: string | null;
   onActivateTab: (browserId: string) => void;
   onOpenBesideTerminal?: (browserId: string) => void;
@@ -174,6 +175,11 @@ function FolderRow({
   onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
   syncedTabActions?: SyncedTabActions;
 }) {
+  const tabs = useBrowserStore(
+    (snapshot) => selectTabsInSection(snapshot, targetSpaceId, "pinned", folder.id),
+    store,
+    shallowArrayEqual,
+  );
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(folder.name);
   const menuAbortRef = useRef<AbortController | null>(null);
@@ -328,15 +334,28 @@ export function MahoPinnedSection({
   onViewLiveOnMachine,
   syncedTabActions,
 }: MahoPinnedSectionProps) {
-  const state = useBrowserStore((snapshot) => snapshot, store);
-  const targetSpaceId = spaceId ?? state.activeSpaceId;
+  const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
+  const localMachineId = useBrowserStore((snapshot) => snapshot.localMachineId, store);
+  const targetSpaceId = spaceId ?? activeSpaceId;
+  const spaces = useBrowserStore(selectSpaceList, store, shallowArrayEqual);
   const space = useMemo(
-    () => selectSpaceList(state).find((candidate) => candidate.id === targetSpaceId) ?? selectSpaceList(state)[0],
-    [state, targetSpaceId],
+    () => spaces.find((candidate) => candidate.id === targetSpaceId) ?? spaces[0],
+    [spaces, targetSpaceId],
   );
-  const folders = selectFolders(state, targetSpaceId).filter((folder) => folder.parentId === undefined);
-  const pinnedTabs = selectPinnedTabs(state, targetSpaceId);
-  const selectedBrowserId = activeBrowserId ?? selectActiveBrowserId(state, targetSpaceId);
+  const folders = useBrowserStore(
+    (snapshot) => selectFolders(snapshot, targetSpaceId).filter((folder) => folder.parentId === undefined),
+    store,
+    shallowArrayEqual,
+  );
+  const pinnedTabs = useBrowserStore(
+    (snapshot) => selectPinnedTabs(snapshot, targetSpaceId),
+    store,
+    shallowArrayEqual,
+  );
+  const selectedBrowserId = useBrowserStore(
+    (snapshot) => activeBrowserId ?? selectActiveBrowserId(snapshot, targetSpaceId),
+    store,
+  );
   const [collapsedFolders, setCollapsedFolders] = useState<Readonly<Record<string, boolean>>>({});
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
@@ -416,7 +435,7 @@ export function MahoPinnedSection({
               onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
               onOpenBesideTerminal={onOpenBesideTerminal}
               localWorkspaceKeys={localWorkspaceKeys}
-              remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, state.localMachineId)}
+              remoteLiveTab={findRemoteLiveTabForTab(tab, remoteLiveTabsByTabId, localMachineId)}
               onViewLiveOnMachine={onViewLiveOnMachine}
               syncedTabActions={syncedTabActions}
             />
@@ -431,12 +450,12 @@ export function MahoPinnedSection({
             onToggleCollapsed={(folderId) =>
               setCollapsedFolders((current) => ({ ...current, [folderId]: current[folderId] !== true }))
             }
-            tabs={selectTabsInSection(state, targetSpaceId, "pinned", folder.id)}
+            targetSpaceId={targetSpaceId}
             selectedBrowserId={selectedBrowserId}
             onActivateTab={activate}
             onOpenBesideTerminal={onOpenBesideTerminal}
             onSessionClosed={onSessionClosed}
-            localMachineId={state.localMachineId}
+            localMachineId={localMachineId}
             localWorkspaceKeys={localWorkspaceKeys}
             remoteLiveTabsByTabId={remoteLiveTabsByTabId}
             onViewLiveOnMachine={onViewLiveOnMachine}

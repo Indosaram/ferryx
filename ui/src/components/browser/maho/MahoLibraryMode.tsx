@@ -61,7 +61,7 @@ import {
   type NativeMenuEntry,
   type NativeMenuPoint,
 } from "../../../lib/contextMenu";
-import { browserStore, isSpaceIdentityIcon, selectSpaceList, useBrowserStore, type BrowserStore } from "../../../state/browserStore";
+import { browserStore, isSpaceIdentityIcon, selectSpaceList, shallowArrayEqual, useBrowserStore, type BrowserStore } from "../../../state/browserStore";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 import "./surfaces/library.css";
@@ -277,17 +277,30 @@ function LibraryFrame({ overlay, children }: { overlay: boolean; children: React
 }
 
 function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (id: string) => void }) {
-  const state = useBrowserStore((snapshot) => snapshot, store);
-  const spaces = selectSpaceList(state);
-  const allTabs = Object.values(state.tabs);
+  const spaces = useBrowserStore(selectSpaceList, store, shallowArrayEqual);
+  const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
+  const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
+  const tabs = useBrowserStore((snapshot) => snapshot.tabs, store);
+  const tabsBySpace = useMemo(() => {
+    const map = new Map<string, typeof tabs[string][]>();
+    for (const id in tabs) {
+      const tab = tabs[id];
+      if (tab.browserId === miniBrowserId) continue;
+      let bucket = map.get(tab.spaceId);
+      if (!bucket) {
+        bucket = [];
+        map.set(tab.spaceId, bucket);
+      }
+      bucket.push(tab);
+    }
+    return map;
+  }, [miniBrowserId, tabs]);
 
   return (
     <div className="maho-library-spaces" data-testid="maho-library-spaces">
       {spaces.map((space) => {
-        const isActive = space.id === state.activeSpaceId;
-        const spaceTabs = allTabs.filter(
-          (tab) => tab.spaceId === space.id && tab.browserId !== state.miniBrowserId,
-        );
+        const isActive = space.id === activeSpaceId;
+        const spaceTabs = tabsBySpace.get(space.id) ?? [];
         return (
           <section
             key={space.id}
@@ -367,12 +380,16 @@ function LibraryMedia({
   onOpenTab?: (id: string) => void;
   thumbnails?: Readonly<Record<string, string>>;
 }) {
-  const state = useBrowserStore((snapshot) => snapshot, store);
-  const media = Object.values(state.tabs).filter(
-    (tab) =>
-      !tab.private
-      && tab.browserId !== state.miniBrowserId
-      && /\.(?:mp4|webm|mp3|ogg|wav|png|jpe?g|gif|webp)(?:[?#]|$)/i.test(tab.url),
+  const media = useBrowserStore(
+    (snapshot) =>
+      Object.values(snapshot.tabs).filter(
+        (tab) =>
+          !tab.private
+          && tab.browserId !== snapshot.miniBrowserId
+          && /\.(?:mp4|webm|mp3|ogg|wav|png|jpe?g|gif|webp)(?:[?#]|$)/i.test(tab.url),
+      ),
+    store,
+    shallowArrayEqual,
   );
   if (media.length === 0) {
     return (
@@ -699,35 +716,104 @@ export function downloadTimestampText(timestamp: number, now = Date.now()): stri
   return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
+const DOWNLOADS_RENDER_PAGE_SIZE = 200;
+const HISTORY_SEARCH_DEBOUNCE_MS = 120;
+
+/**
+ * Single-pass download filter, date-group bucketing, and per-bucket newest-first sort.
+ * Hoists `searchTerms(query)` and the local day-start boundaries once per pass instead of
+ * re-allocating them per row and per sort comparison.
+ */
+export function groupAndSortDownloads<
+  T extends { status: string; createdAtMs: number; filePath: string | null; url: string },
+>(
+  downloads: readonly T[],
+  query: string,
+  now = Date.now(),
+): { totalMatched: number; sections: Array<{ title: string; records: T[] }> } {
+  const terms = searchTerms(query);
+  const hasTerms = terms.length > 0;
+  const todayStart = new Date(now).setHours(0, 0, 0, 0);
+  const yesterdayStart = todayStart - 86_400_000;
+  const lastWeekStart = todayStart - 7 * 86_400_000;
+
+  const buckets: [T[], T[], T[], T[], T[]] = [[], [], [], [], []];
+  let totalMatched = 0;
+
+  for (let i = 0; i < downloads.length; i += 1) {
+    const record = downloads[i]!;
+    if (hasTerms) {
+      const haystack = `${extractDownloadName(record.filePath ?? "", record.url)} ${record.url}`;
+      if (!matchesTerms(terms, haystack)) continue;
+    }
+    totalMatched += 1;
+    let bucketIndex: number;
+    if (IN_PROGRESS_STATUSES.has(record.status)) {
+      bucketIndex = 0;
+    } else if (record.createdAtMs >= todayStart) {
+      bucketIndex = 1;
+    } else if (record.createdAtMs >= yesterdayStart) {
+      bucketIndex = 2;
+    } else if (record.createdAtMs >= lastWeekStart) {
+      bucketIndex = 3;
+    } else {
+      bucketIndex = 4;
+    }
+    buckets[bucketIndex]!.push(record);
+  }
+
+  const sections: Array<{ title: string; records: T[] }> = [];
+  for (let b = 0; b < DOWNLOAD_GROUP_ORDER.length; b += 1) {
+    const records = buckets[b]!;
+    if (records.length === 0) continue;
+    if (records.length > 1) {
+      records.sort((left, right) => right.createdAtMs - left.createdAtMs);
+    }
+    sections.push({ title: DOWNLOAD_GROUP_ORDER[b]!, records });
+  }
+  return { totalMatched, sections };
+}
+
 function DownloadsPanel() {
   const [query, setQuery] = useState("");
+  const [visibleLimit, setVisibleLimit] = useState(DOWNLOADS_RENDER_PAGE_SIZE);
   const menuAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => menuAbortRef.current?.abort(), []);
+  useEffect(() => {
+    setVisibleLimit(DOWNLOADS_RENDER_PAGE_SIZE);
+  }, [query]);
   const { downloads, loadErrorCode, loading } = useBrowserDownloads();
   const { missingFileIds, actionErrors, handleCancel, handlePause, handleOpen, handleReveal } =
     useBrowserDownloadActions();
-  const sorted = useMemo(() => [...downloads]
-    .filter((record) => matchesTerms(searchTerms(query), `${extractDownloadName(record.filePath, record.url)} ${record.url}`))
-    .sort((left, right) => {
-      // In Progress first, then newest first inside each dated section.
-      const leftGroup = downloadDateGroup(left.status, left.createdAtMs);
-      const rightGroup = downloadDateGroup(right.status, right.createdAtMs);
-      const rank = DOWNLOAD_GROUP_ORDER.indexOf(leftGroup) - DOWNLOAD_GROUP_ORDER.indexOf(rightGroup);
-      return rank !== 0 ? rank : right.createdAtMs - left.createdAtMs;
-    }), [downloads, query]);
-
-  const sections = useMemo(() => {
-    const grouped: Array<{ title: string; records: typeof sorted }> = [];
-    for (const record of sorted) {
-      const title = downloadDateGroup(record.status, record.createdAtMs);
-      const last = grouped[grouped.length - 1];
-      if (last && last.title === title) last.records.push(record);
-      else grouped.push({ title, records: [record] });
+  const { totalMatched, sections } = useMemo(
+    () => groupAndSortDownloads(downloads, query),
+    [downloads, query],
+  );
+  const visibleSections: Array<{ title: string; totalCount: number; records: typeof downloads }> = useMemo(() => {
+    if (totalMatched <= visibleLimit) {
+      return sections.map((section) => ({
+        title: section.title,
+        totalCount: section.records.length,
+        records: section.records,
+      }));
     }
-    return grouped;
-  }, [sorted]);
+    let remaining = visibleLimit;
+    const sliced: Array<{ title: string; totalCount: number; records: typeof downloads }> = [];
+    for (const section of sections) {
+      if (remaining <= 0) break;
+      const take = Math.min(remaining, section.records.length);
+      sliced.push({
+        title: section.title,
+        totalCount: section.records.length,
+        records: take === section.records.length ? section.records : section.records.slice(0, take),
+      });
+      remaining -= take;
+    }
+    return sliced;
+  }, [sections, totalMatched, visibleLimit]);
+  const hiddenCount = Math.max(0, totalMatched - visibleLimit);
 
-  const openDownloadMenu = (record: (typeof sorted)[number], position: NativeMenuPoint) => {
+  const openDownloadMenu = (record: (typeof downloads)[number], position: NativeMenuPoint) => {
     menuAbortRef.current?.abort();
     const controller = new AbortController();
     menuAbortRef.current = controller;
@@ -774,7 +860,7 @@ function DownloadsPanel() {
           Could not read the download list: {browserErrorText(loadErrorCode)}
         </div>
       ) : null}
-      {sorted.length === 0 && !loading && !loadErrorCode ? (
+      {totalMatched === 0 && !loading && !loadErrorCode ? (
         <div className="maho-library-empty">
           <ArrowDownToLine aria-hidden="true" />
           <strong>{downloads.length ? "No matching downloads" : "No downloads yet"}</strong>
@@ -782,11 +868,13 @@ function DownloadsPanel() {
         </div>
       ) : null}
       <div role="list" aria-label="Downloads" className="maho-library-list maho-library-download-list">
-        {sections.map((section) => (
-          <div role="group" key={section.title} aria-label={`${section.title}, ${section.records.length}`} className="maho-library-section">
+        {visibleSections.map((section) => {
+          const sectionCount = section.totalCount;
+          return (
+          <div role="group" key={section.title} aria-label={`${section.title}, ${sectionCount}`} className="maho-library-section">
             <div className="maho-library-date">
               <span>{section.title}</span>
-              <span className="maho-library-date__count" data-testid={`download-group-count-${section.title}`}>{section.records.length}</span>
+              <span className="maho-library-date__count" data-testid={`download-group-count-${section.title}`}>{sectionCount}</span>
             </div>
             {section.records.map((record) => {
               const name = extractDownloadName(record.filePath, record.url);
@@ -891,7 +979,20 @@ function DownloadsPanel() {
               );
             })}
           </div>
-        ))}
+          );
+        })}
+        {hiddenCount > 0 ? (
+          <div className="px-3 py-2 text-center">
+            <button
+              type="button"
+              className="maho-library-row__action text-xs"
+              data-testid="downloads-show-more"
+              onClick={() => setVisibleLimit((limit) => limit + DOWNLOADS_RENDER_PAGE_SIZE)}
+            >
+              Show more ({hiddenCount} remaining)
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -1297,21 +1398,31 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
   const menuAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => menuAbortRef.current?.abort(), []);
 
+  const didInitialHistoryLoadRef = useRef(false);
   useEffect(() => {
     const seq = ++requestSeqRef.current;
-    void Promise.resolve()
-      .then(() => listHostHistory(query, undefined, HISTORY_LIMIT))
-      .then((page) => {
-        if (seq !== requestSeqRef.current) return;
-        setEntries(page ?? []);
-        setLoaded(true);
-        setError(null);
-      })
-      .catch((err: unknown) => {
-        if (seq !== requestSeqRef.current) return;
-        setLoaded(true);
-        setError(`History failed: ${describeBrowserError(err)}`);
-      });
+    const run = () => {
+      void Promise.resolve()
+        .then(() => listHostHistory(query, undefined, HISTORY_LIMIT))
+        .then((page) => {
+          if (seq !== requestSeqRef.current) return;
+          setEntries(page ?? []);
+          setLoaded(true);
+          setError(null);
+        })
+        .catch((err: unknown) => {
+          if (seq !== requestSeqRef.current) return;
+          setLoaded(true);
+          setError(`History failed: ${describeBrowserError(err)}`);
+        });
+    };
+    if (!didInitialHistoryLoadRef.current) {
+      didInitialHistoryLoadRef.current = true;
+      run();
+      return;
+    }
+    const timer = setTimeout(run, HISTORY_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
   }, [query]);
 
   const terms = useMemo(() => searchTerms(query), [query]);

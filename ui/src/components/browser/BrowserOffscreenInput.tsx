@@ -28,6 +28,37 @@ export function BrowserOffscreenInput({ browserId }: { browserId: string }) {
   const composingRef = useRef(false);
   const pendingMoveRef = useRef<OffscreenInput | null>(null);
   const moveFrameRef = useRef<number | null>(null);
+  const pendingWheelRef = useRef<{
+    x: number;
+    y: number;
+    deltaX: number;
+    deltaY: number;
+    modifiers: number;
+  } | null>(null);
+  const wheelFrameRef = useRef<number | null>(null);
+  const cachedRectRef = useRef<DOMRect | null>(null);
+
+  const getLayerRect = (layer: HTMLElement): DOMRect => {
+    const cached = cachedRectRef.current;
+    if (cached && (cached.width > 0 || cached.height > 0)) return cached;
+    const next = layer.getBoundingClientRect();
+    if (next.width > 0 || next.height > 0) {
+      cachedRectRef.current = next;
+    }
+    return next;
+  };
+
+  const flushPendingWheel = () => {
+    if (wheelFrameRef.current !== null) {
+      cancelAnimationFrame(wheelFrameRef.current);
+      wheelFrameRef.current = null;
+    }
+    const pending = pendingWheelRef.current;
+    pendingWheelRef.current = null;
+    if (pending && (pending.deltaX !== 0 || pending.deltaY !== 0)) {
+      sendRef.current({ kind: "wheel", ...pending });
+    }
+  };
 
   const send = (input: OffscreenInput) => {
     void sendOffscreenInput(browserId, input).catch(() => undefined);
@@ -104,22 +135,72 @@ export function BrowserOffscreenInput({ browserId }: { browserId: string }) {
       menuAbort = null;
       cleanups.forEach((cleanup) => cleanup());
       if (moveFrameRef.current !== null) cancelAnimationFrame(moveFrameRef.current);
+      if (wheelFrameRef.current !== null) {
+        cancelAnimationFrame(wheelFrameRef.current);
+        wheelFrameRef.current = null;
+      }
+      pendingWheelRef.current = null;
     };
   }, [browserId]);
 
   // Wheel listeners added by React are passive, and a passive listener cannot keep the app
-  // from scrolling its own containers.
+  // from scrolling its own containers. High-frequency wheel ticks are coalesced to one IPC per
+  // animation frame with a ResizeObserver/scroll-invalidated bounding rect cache.
   useEffect(() => {
     const layer = layerRef.current;
     if (!layer) return;
+    const invalidateRect = () => {
+      cachedRectRef.current = null;
+    };
+    const resizeObserver = typeof ResizeObserver !== "undefined" ? new ResizeObserver(invalidateRect) : null;
+    resizeObserver?.observe(layer);
+    window.addEventListener("resize", invalidateRect, { passive: true });
+    window.addEventListener("scroll", invalidateRect, { passive: true, capture: true });
+
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
-      const { x, y } = local(layer, event);
-      const { deltaX, deltaY } = wheelDelta(event, layer.clientHeight);
-      sendRef.current({ kind: "wheel", x, y, deltaX, deltaY, modifiers: domModifiers(event) });
+      const rect = getLayerRect(layer);
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      const { deltaX, deltaY } = wheelDelta(event, rect.height || layer.clientHeight);
+      const modifiers = domModifiers(event);
+      const existing = pendingWheelRef.current;
+      if (existing && existing.modifiers !== modifiers) {
+        flushPendingWheel();
+      }
+      const current = pendingWheelRef.current;
+      if (current) {
+        current.x = x;
+        current.y = y;
+        current.deltaX += deltaX;
+        current.deltaY += deltaY;
+      } else {
+        pendingWheelRef.current = { x, y, deltaX, deltaY, modifiers };
+      }
+      if (wheelFrameRef.current === null) {
+        wheelFrameRef.current = requestAnimationFrame(() => {
+          wheelFrameRef.current = null;
+          const pending = pendingWheelRef.current;
+          pendingWheelRef.current = null;
+          if (pending && (pending.deltaX !== 0 || pending.deltaY !== 0)) {
+            sendRef.current({ kind: "wheel", ...pending });
+          }
+        });
+      }
     };
     layer.addEventListener("wheel", onWheel, { passive: false });
-    return () => layer.removeEventListener("wheel", onWheel);
+    return () => {
+      layer.removeEventListener("wheel", onWheel);
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", invalidateRect);
+      window.removeEventListener("scroll", invalidateRect, true);
+      cachedRectRef.current = null;
+      if (wheelFrameRef.current !== null) {
+        cancelAnimationFrame(wheelFrameRef.current);
+        wheelFrameRef.current = null;
+      }
+      pendingWheelRef.current = null;
+    };
   }, []);
 
   const mouse = (event: React.MouseEvent, action: "move" | "down" | "up" | "leave") => {
@@ -127,7 +208,9 @@ export function BrowserOffscreenInput({ browserId }: { browserId: string }) {
     if (!layer) return;
     const button = action === "move" || action === "leave" ? "none" : mouseButton(event.button);
     if (button === null) return;
-    const { x, y } = local(layer, event.nativeEvent);
+    const rect = getLayerRect(layer);
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
     const input: OffscreenInput = {
       kind: "mouse",
       action,
@@ -138,6 +221,7 @@ export function BrowserOffscreenInput({ browserId }: { browserId: string }) {
       modifiers: domModifiers(event.nativeEvent),
     };
     if (action !== "move") {
+      flushPendingWheel();
       pendingMoveRef.current = null;
       sendRef.current(input);
       return;
@@ -239,9 +323,4 @@ export function BrowserOffscreenInput({ browserId }: { browserId: string }) {
       />
     </div>
   );
-}
-
-function local(layer: HTMLElement, event: { clientX: number; clientY: number }): { x: number; y: number } {
-  const rect = layer.getBoundingClientRect();
-  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
 }
