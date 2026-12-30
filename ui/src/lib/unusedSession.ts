@@ -276,7 +276,7 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
     const candidates: { running: boolean; index: number; isLast: boolean; isHere: boolean; isFree: boolean; isYoung: boolean }[] = [];
     const rows = ownerLayoutSessions(sessions, worktreeKey, project.repoRoot, worktreePath, options.worktreePaths);
     for (const [index, row] of rows.entries()) {
-      const { target, continuity } = sessions[index];
+      const { continuity } = sessions[index];
       if (!row.running && !row.held) continue;
       const ownerIds = [row.sessionId, row.recoveredFrom].filter((id): id is string => Boolean(id));
       const isPending = (id: string) => isPendingSshSessionId(id) && ownerIds.some((ownerId) => id.endsWith(ownerId));

@@ -3,7 +3,9 @@ use crate::{
     daemon::client::DaemonClient,
     paired_host::{
         inventory::{HostView, MigrationReceipt},
-        service::{InventoryChangeEvent, MigrationRequest, RedeemGrantRequest, Result, ServiceError},
+        service::{
+            InventoryChangeEvent, MigrationRequest, RedeemGrantRequest, Result, ServiceError,
+        },
     },
 };
 use ferryx_foundation::ipc_error::IpcError;
