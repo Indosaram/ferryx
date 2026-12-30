@@ -152,7 +152,7 @@ impl Surface {
                 (slot_offset + band.y as usize * stride) as u64,
             )?;
             copy_rects(
-                Arc::make_mut(&mut self.frame.bgra),
+                Arc::make_mut(&mut self.frame.bgra).as_mut_slice(),
                 layout.width as usize * 4,
                 &rows,
                 stride,
