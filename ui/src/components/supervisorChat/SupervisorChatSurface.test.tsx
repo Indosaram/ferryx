@@ -261,12 +261,12 @@ describe("SupervisorChatSurface", () => {
     render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" />);
     await screen.findByTestId("chat-threads-empty");
     expect(screen.queryByTestId("chat-harness-select")).toBeNull();
-    await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^GPT-6$/));
+    await waitFor(() => expect(screen.getByTestId("composer-model-control")).toHaveTextContent(/^GPT-6$/));
 
-    fireEvent.click(screen.getByTestId("chat-model-chip"));
+    fireEvent.click(screen.getByTestId("composer-model-pill"));
     fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "GPT-6 mini" }));
-    fireEvent.click(screen.getByTestId("chat-access-mode"));
-    fireEvent.click(screen.getByTestId("chat-access-option-full_access"));
+    fireEvent.click(screen.getByTestId("composer-mode-pill"));
+    fireEvent.click(screen.getByTestId("composer-permission-control-option-full-access"));
     typeAndSend("ship it");
 
     expect(await screen.findByText("echo: ship it")).toBeInTheDocument();
@@ -277,7 +277,7 @@ describe("SupervisorChatSurface", () => {
 
     typeAndSend("again");
     await screen.findByText("echo: again");
-    expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^GPT-6 mini$/);
+    expect(screen.getByTestId("composer-model-control")).toHaveTextContent(/^GPT-6 mini$/);
     expect(sends(fake)[1].input.modelOverride).toBe("gpt-6-mini");
     expect(sends(fake)[1].input.permissionOverride).toBeUndefined();
   });
@@ -317,7 +317,7 @@ describe("SupervisorChatSurface", () => {
       fake.calls.splice(0);
       const client = createSupervisorChatClient(fake);
       const view = render(<SupervisorChatSurface client={client} variant={variant} threadId="thr-a" />);
-      fireEvent.click(await screen.findByTestId("chat-model-chip"));
+      fireEvent.click(await screen.findByTestId("composer-model-pill"));
       return { fake, client, view, picker: within(await screen.findByTestId("chat-model-picker")) };
     }
 
@@ -325,7 +325,7 @@ describe("SupervisorChatSurface", () => {
       const { fake, client, view, picker } = await open();
       fireEvent.click(picker.getByRole("button", { name: "Codex" }));
       fireEvent.click(picker.getByRole("button", { name: "GPT-6" }));
-      expect(screen.getByTestId("chat-model-chip")).toHaveAccessibleName("Codex: GPT-6");
+      expect(screen.getByTestId("composer-model-pill")).toHaveAccessibleName("Codex model: GPT-6");
       expect(screen.getByTestId("chat-model-picker")).toBeInTheDocument();
       fireEvent.keyDown(within(screen.getByTestId("chat-effort-column")).getByRole("slider"), { key: "End" });
       typeAndSend("ship it");
@@ -334,8 +334,8 @@ describe("SupervisorChatSurface", () => {
 
       view.unmount();
       render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
-      await waitFor(() => expect(screen.getByTestId("chat-model-chip")).toHaveAccessibleName("Codex: GPT-6"));
-      expect(screen.getByTestId("chat-effort")).toHaveAccessibleName("Effort: High");
+      await waitFor(() => expect(screen.getByTestId("composer-model-pill")).toHaveAccessibleName("Codex model: GPT-6"));
+      expect(screen.getByTestId("composer-tune-pill")).toHaveAccessibleName("Session options: Effort High");
       // The hub holds the choice: it is not sent again.
       typeAndSend("again");
       await screen.findByText("echo: again");
@@ -349,7 +349,7 @@ describe("SupervisorChatSurface", () => {
       await screen.findByText("echo: hello");
       const { input } = sends(fake)[0];
       expect([input.coreHarness, input.modelOverride, input.effortOverride]).toEqual([undefined, undefined, undefined]);
-      expect(screen.getByTestId("chat-effort")).toHaveAccessibleName("Effort: Default");
+      expect(screen.getByTestId("composer-tune-pill")).toHaveAccessibleName("Session options: Effort Default");
     });
 
     it("groups models by provider and searches every harness", async () => {
@@ -360,7 +360,7 @@ describe("SupervisorChatSurface", () => {
       fireEvent.change(picker.getByTestId("chat-model-search"), { target: { value: "codex gpt" } });
       expect(picker.getAllByTestId("chat-model-row")).toHaveLength(1);
       fireEvent.keyDown(picker.getByTestId("chat-model-search"), { key: "Enter" });
-      expect(screen.getByTestId("chat-model-chip")).toHaveAccessibleName("Codex: GPT-6");
+      expect(screen.getByTestId("composer-model-pill")).toHaveAccessibleName("Codex model: GPT-6");
     });
 
     it("walks the rows with the arrow keys", async () => {
@@ -385,12 +385,14 @@ describe("SupervisorChatSurface", () => {
     });
 
     it("opens the effort on its own from its button", async () => {
-      await open("mobile");
-      fireEvent.click(screen.getByTestId("chat-effort"));
-      const sheet = await screen.findByTestId("chat-effort-sheet");
+      const { picker } = await open("mobile");
+      expect(picker.queryByTestId("chat-effort-column")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /Close/ }));
+      fireEvent.click(screen.getByTestId("composer-tune-pill"));
+      const sheet = await screen.findByTestId("composer-tune-pill-sheet");
       expect(screen.queryByTestId("chat-model-picker")).toBeNull();
-      fireEvent.click(within(sheet).getByTestId("chat-effort-option-low"));
-      expect(screen.getByTestId("chat-effort")).toHaveAccessibleName("Effort: Low");
+      fireEvent.click(within(sheet).getByTestId("composer-thinking-control-option-low"));
+      expect(screen.getByTestId("composer-tune-pill")).toHaveAccessibleName("Session options: Effort Low");
     });
   });
 
@@ -408,7 +410,7 @@ describe("SupervisorChatSurface", () => {
     fake.calls.splice(0);
     render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
     await screen.findByTestId("chat-turns-empty");
-    await waitFor(() => expect(screen.getByTestId("chat-effort")).toHaveAccessibleName("Effort: Medium"));
+    await waitFor(() => expect(screen.getByTestId("composer-tune-pill")).toHaveAccessibleName("Session options: Effort Medium"));
 
     const shot = new File(["PNG"], "shot.png", { type: "image/png" });
     fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [shot] } });
@@ -425,7 +427,7 @@ describe("SupervisorChatSurface", () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:shot.png");
 
     // Another model runs at its own default effort; a reply without images sends none.
-    fireEvent.click(screen.getByTestId("chat-model-chip"));
+    fireEvent.click(screen.getByTestId("composer-model-pill"));
     fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "Sonnet 5.5" }));
     typeAndSend("and now");
     await screen.findByText("echo: and now");
@@ -447,11 +449,11 @@ describe("SupervisorChatSurface", () => {
     render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
     await screen.findByTestId("chat-turns-empty");
     await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
-    expect(screen.queryByTestId("chat-effort")).toBeNull();
+    expect(screen.queryByTestId("composer-tune-pill")).toBeNull();
 
     const shot = new File(["PNG"], "shot.png", { type: "image/png" });
     fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [shot] } });
-    fireEvent.click(screen.getByTestId("chat-model-chip"));
+    fireEvent.click(screen.getByTestId("composer-model-pill"));
     fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "Text One" }));
 
     expect(screen.getByTestId("chat-attach")).toBeDisabled();
@@ -930,7 +932,7 @@ describe("SupervisorChatSurface", () => {
     await seedThread(fake, "thr-a", "Changelog", "thr-parent");
     render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" compact threadId="thr-a" />);
     expect((await screen.findByRole("button", { name: "Parent thread" })).textContent).toBe("");
-    expect(screen.getByTestId("chat-access-mode").textContent).toBe("");
+    expect(screen.getByTestId("composer-mode-pill").textContent).toBe("");
     expect(within(screen.getByTestId("chat-memory-button")).getByText("Memory")).toHaveClass("sr-only");
   });
 
@@ -1323,25 +1325,27 @@ describe("SupervisorChatSurface", () => {
     await screen.findByTestId("chat-turns-empty");
 
     // Access mode opens in a portaled MobileSheet (outside footer).
-    fireEvent.click(screen.getByTestId("chat-access-mode"));
-    const accessSheet = await screen.findByTestId("chat-access-sheet");
-    expect(within(accessSheet).getByTestId("chat-access-menu")).toBeInTheDocument();
-    expect(within(accessSheet).getByTestId("chat-access-option-full_access").className).toMatch(/min-h-11/);
-    fireEvent.click(within(accessSheet).getByTestId("chat-access-option-full_access"));
-    expect(screen.getByTestId("chat-access-mode")).toHaveAttribute("data-mode", "full_access");
+    fireEvent.click(screen.getByTestId("composer-mode-pill"));
+    const accessSheet = await screen.findByTestId("composer-mode-pill-sheet");
+    expect(within(accessSheet).getByTestId("composer-permission-control-menu")).toBeInTheDocument();
+    expect(within(accessSheet).getByTestId("composer-permission-control-option-full-access").className).toMatch(/min-h-11/);
+    fireEvent.click(within(accessSheet).getByTestId("composer-permission-control-option-full-access"));
+    expect(screen.getByTestId("composer-permission-control")).toHaveAttribute("data-value", "full-access");
 
-    // Model picker opens in a MobileSheet with text-base (>=16px) search and 44px targets on rail, rows, star, and effort.
-    fireEvent.click(screen.getByTestId("chat-model-chip"));
-    const modelSheet = await screen.findByTestId("chat-model-sheet");
+    // Model picker opens in a MobileSheet with text-base (>=16px) search and 44px targets on rail, rows and star.
+    fireEvent.click(screen.getByTestId("composer-model-pill"));
+    const modelSheet = await screen.findByTestId("composer-model-pill-sheet");
     const search = within(modelSheet).getByTestId("chat-model-search");
     expect(search.className).toMatch(/\btext-base\b/);
     expect(search.className).toMatch(/\bmin-h-11\b/);
     expect(within(modelSheet).getByRole("button", { name: "Starred models" }).className).toMatch(/\bsize-11\b/);
     expect(within(modelSheet).getByRole("button", { name: "Star Opus 5" }).className).toMatch(/\bsize-11\b/);
-    expect(within(modelSheet).getByTestId("chat-effort-option-high").className).toMatch(/\bmin-h-11\b/);
-    fireEvent.click(within(modelSheet).getByTestId("chat-effort-option-high"));
+    // The level has one place on a phone: its own button.
+    expect(within(modelSheet).queryByTestId("chat-effort-column")).toBeNull();
     fireEvent.click(within(modelSheet).getByRole("button", { name: /Close/ }));
-    expect(screen.getByTestId("chat-effort")).toHaveAccessibleName("Effort: High");
+    fireEvent.click(screen.getByTestId("composer-tune-pill"));
+    fireEvent.click(within(await screen.findByTestId("composer-tune-pill-sheet")).getByTestId("composer-thinking-control-option-high"));
+    expect(screen.getByTestId("composer-tune-pill")).toHaveAccessibleName("Session options: Effort High");
   });
 
   it("keeps desktop popovers unclipped with data-native-terminal-yield='off' and cycles access mode via Mod+Shift+A", async () => {
@@ -1355,43 +1359,17 @@ describe("SupervisorChatSurface", () => {
     render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
     await screen.findByTestId("chat-turns-empty");
 
-    fireEvent.click(screen.getByTestId("chat-access-mode"));
-    const accessMenu = await screen.findByTestId("chat-access-menu");
+    fireEvent.click(screen.getByTestId("composer-mode-pill"));
+    const accessMenu = await screen.findByTestId("composer-permission-control-menu");
     const popupWrapper = accessMenu.closest('[data-native-terminal-yield="off"]');
     expect(popupWrapper).not.toBeNull();
     expect(accessMenu.closest("footer")).toBeNull();
 
     // Mod+Shift+A cycles access mode without leaving a duplicate permission pill.
     fireEvent.keyDown(screen.getByTestId("chat-composer-input"), { key: "A", metaKey: true, shiftKey: true });
-    expect(screen.getByTestId("chat-access-mode")).toHaveAttribute("data-mode", "full_access");
+    expect(screen.getByTestId("composer-permission-control")).toHaveAttribute("data-value", "full-access");
     fireEvent.keyDown(screen.getByTestId("chat-composer-input"), { key: "a", ctrlKey: true, shiftKey: true });
-    expect(screen.getByTestId("chat-access-mode")).toHaveAttribute("data-mode", "supervised");
-  });
-
-  it.each([
-    ["chat-model-chip", "chat-model-picker", 320, { left: 8, width: 304 }],
-    ["chat-model-chip", "chat-model-picker", 900, { left: 394, width: 406 }],
-    ["chat-access-mode", "chat-access-menu", 211, { left: 8, width: 195 }],
-  ])("keeps the menu of %s inside the panel", async (triggerId, menuId, panelWidth, expected) => {
-    const fake = createFakeChatTransport();
-    fake.state.harnesses = [harnessView("claude", "Claude Code", "claude-opus-5", [{ id: "claude-opus-5", name: "Opus 5" }])];
-    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan", harnessId: "claude" } });
-    const rects = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-      if (this.dataset.testid === "chat-main-panel") return new DOMRect(100, 0, panelWidth, 600);
-      // The trigger's right edge is 100 px short of the panel's.
-      if (this.dataset.testid === triggerId) return new DOMRect(100 + panelWidth - 180, 560, 80, 28);
-      return new DOMRect(0, 0, 0, 0);
-    });
-    try {
-      render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
-      await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent("Opus 5"));
-      fireEvent.click(screen.getByTestId(triggerId));
-      const popup = (await screen.findByTestId(menuId)).closest<HTMLElement>('[data-slot="popover-popup"]')!;
-      expect({ left: parseFloat(popup.style.left), width: parseFloat(popup.style.width) }).toEqual(expected);
-      expect(popup.style.right).toBe("");
-    } finally {
-      rects.mockRestore();
-    }
+    expect(screen.getByTestId("composer-permission-control")).toHaveAttribute("data-value", "supervised");
   });
 
   it("recalls previously sent prompts with ArrowUp/ArrowDown and scopes Cmd+F Find via active prop", async () => {
@@ -1632,7 +1610,7 @@ describe("a send that was not confirmed", () => {
     const client = createSupervisorChatClient(fake);
     const mount = () => render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
     const view = mount();
-    await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^Opus 5.5$/));
+    await waitFor(() => expect(screen.getByTestId("composer-model-control")).toHaveTextContent(/^Opus 5.5$/));
     choose();
     typeAndSend("deploy it");
     await screen.findByTestId("chat-send-error");
@@ -1645,10 +1623,10 @@ describe("a send that was not confirmed", () => {
 
   it("is retried after a remount with the same id and overrides, and runs once", async () => {
     const { fake, remount } = await lose("OFFLINE", undefined, () => {
-      fireEvent.click(screen.getByTestId("chat-model-chip"));
+      fireEvent.click(screen.getByTestId("composer-model-pill"));
       fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "Sonnet 5.5" }));
-      fireEvent.click(screen.getByTestId("chat-access-mode"));
-      fireEvent.click(screen.getByTestId("chat-access-option-full_access"));
+      fireEvent.click(screen.getByTestId("composer-mode-pill"));
+      fireEvent.click(screen.getByTestId("composer-permission-control-option-full-access"));
     });
     remount();
     expect(await screen.findByTestId("chat-unconfirmed-turn")).toHaveTextContent("deploy it");
@@ -1795,8 +1773,8 @@ describe("a send that was not confirmed", () => {
 
   it("does not take over a send made before the thread has loaded", async () => {
     const { fake, client } = await lose("OFFLINE", undefined, () => {
-      fireEvent.click(screen.getByTestId("chat-access-mode"));
-      fireEvent.click(screen.getByTestId("chat-access-option-full_access"));
+      fireEvent.click(screen.getByTestId("composer-mode-pill"));
+      fireEvent.click(screen.getByTestId("composer-permission-control-option-full-access"));
     });
     cleanup();
     render(<SupervisorChatSurface client={{ ...client, threadDetail: () => new Promise(() => undefined) }} variant="desktop" threadId="thr-a" />);

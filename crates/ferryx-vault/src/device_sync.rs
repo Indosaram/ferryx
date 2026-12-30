@@ -290,6 +290,22 @@ pub fn pack_batches(
     identity: &Identity,
     records: Vec<SyncItemRecord>,
 ) -> Result<Vec<VaultSyncV1>, DeviceSyncError> {
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn json_len<T: serde::Serialize>(value: &T) -> Result<usize, DeviceSyncError> {
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, value).map_err(|_| DeviceSyncError::InvalidRecord)?;
+        Ok(counter.0)
+    }
+
     let sender_device_id = identity.device_id().to_string();
     if records.len() > MAX_SYNC_ITEMS {
         return Err(DeviceSyncError::ItemLimitReached);
@@ -300,27 +316,28 @@ pub fn pack_batches(
     // estimate with an empty signature would under-count every batch by that much and let the
     // final re-serialize fail the cap instead of packing to fit.
     let signature_placeholder = "A".repeat(88);
-    let encoded_size = |items: &[SyncItemRecord]| -> Result<usize, DeviceSyncError> {
-        serde_json::to_vec(&VaultSyncV1 {
-            sender_device_id: sender_device_id.to_owned(),
-            batch_index: BATCH_INDEX_PLACEHOLDER,
-            total_batches: BATCH_INDEX_PLACEHOLDER,
-            items: items.to_vec(),
-            signature_b64: signature_placeholder.clone(),
-        })
-        .map(|bytes| bytes.len())
-        .map_err(|_| DeviceSyncError::InvalidRecord)
-    };
+    // Compact JSON serializes `items` as `[item_0,item_1,...]`, so the exact envelope byte length
+    // is `empty_envelope_len + sum(item_len) + max(0, k - 1)`.
+    let envelope_overhead = json_len(&VaultSyncV1 {
+        sender_device_id: sender_device_id.to_owned(),
+        batch_index: BATCH_INDEX_PLACEHOLDER,
+        total_batches: BATCH_INDEX_PLACEHOLDER,
+        items: Vec::new(),
+        signature_b64: signature_placeholder,
+    })?;
+    let mut current_bytes = envelope_overhead;
     for record in records {
-        current.push(record);
-        if encoded_size(&current)? <= MAX_SYNC_BATCH_BYTES {
-            continue;
-        }
-        let item = current.pop().ok_or(DeviceSyncError::BatchTooLarge)?;
-        if encoded_size(std::slice::from_ref(&item))? > MAX_SYNC_BATCH_BYTES {
+        let rec_bytes = json_len(&record)?;
+        if envelope_overhead.saturating_add(rec_bytes) > MAX_SYNC_BATCH_BYTES {
             return Err(DeviceSyncError::BatchTooLarge);
         }
-        if !current.is_empty() {
+        let comma_bytes = usize::from(!current.is_empty());
+        if !current.is_empty()
+            && current_bytes
+                .saturating_add(comma_bytes)
+                .saturating_add(rec_bytes)
+                > MAX_SYNC_BATCH_BYTES
+        {
             batches.push(VaultSyncV1 {
                 sender_device_id: sender_device_id.clone(),
                 batch_index: batches.len(),
@@ -328,8 +345,11 @@ pub fn pack_batches(
                 items: std::mem::take(&mut current),
                 signature_b64: String::new(),
             });
+            current_bytes = envelope_overhead;
         }
-        current.push(item);
+        let sep = usize::from(!current.is_empty());
+        current.push(record);
+        current_bytes = current_bytes.saturating_add(sep).saturating_add(rec_bytes);
     }
     if !current.is_empty() || batches.is_empty() {
         // An empty vault still answers with one signed, empty batch: the batch signature is how a

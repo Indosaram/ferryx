@@ -1,7 +1,7 @@
 //! typesafe-judge, then the omo fallback. `TYPESAFE_*` comes from hub config, never `~/.zshenv`.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -238,16 +238,19 @@ pub fn scrub_state_for(purpose: Purpose, state: &str) -> String {
 
 /// [`scrub_for_external`] without its 4000-char cap, for callers that budget the result themselves.
 pub fn scrub_text(input: &str) -> String {
+    static SECRET_TOKEN_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(sk-|ghp_|xox[baprs]-)[A-Za-z0-9_\-]{8,}")
+            .expect("valid secret token regex")
+    });
     let mut scrubbed = input.to_owned();
     if let Ok(home) = crate::hub_env::var("HOME") {
         if !home.is_empty() {
             scrubbed = scrubbed.replace(&home, "~");
         }
     }
-    if let Ok(pattern) = regex::Regex::new(r"(?i)\b(sk-|ghp_|xox[baprs]-)[A-Za-z0-9_\-]{8,}") {
-        scrubbed = pattern.replace_all(&scrubbed, "[redacted]").into_owned();
-    }
-    scrubbed
+    SECRET_TOKEN_RE
+        .replace_all(&scrubbed, "[redacted]")
+        .into_owned()
 }
 
 pub fn typesafe_env(config: &BTreeMap<String, String>) -> Vec<(String, String)> {
@@ -360,13 +363,10 @@ impl Breaker {
 
 /// omo's `is_breaker_trigger`: HTTP 401/429 as a whole token, or an auth/rate-limit message.
 pub fn is_breaker_trigger(text: &str) -> bool {
-    static TRIGGER: OnceLock<regex::Regex> = OnceLock::new();
-    TRIGGER
-        .get_or_init(|| {
-            regex::Regex::new(r"(?i)\b(?:401|429)\b|unauthorized|rate[ _-]?limit")
-                .expect("valid regex")
-        })
-        .is_match(text)
+    static TRIGGER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:401|429)\b|unauthorized|rate[ _-]?limit").expect("valid regex")
+    });
+    TRIGGER.is_match(text)
 }
 
 static BREAKER: BotSlot<Breaker> = BotSlot::new();

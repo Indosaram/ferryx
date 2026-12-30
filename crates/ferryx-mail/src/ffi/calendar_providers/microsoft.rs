@@ -195,13 +195,7 @@ async fn get_graph_client_and_token(
     .await
     .map_err(|e| MailFfiError::Internal(format!("ms graph token join: {e}")))??;
 
-    let client = ferryx_mail_core::tls::http_client_builder()
-        .map_err(MailFfiError::Core)?
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| {
-            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
-        })?;
+    let client = crate::ffi::calendar_api::shared_calendar_http_client()?;
     Ok((client, token))
 }
 
@@ -458,50 +452,70 @@ pub async fn sync_microsoft_calendar(
             )?;
             Ok(())
         })?;
+    }
 
-        let mut url = reqwest::Url::parse(&format!(
-            "{GRAPH_API}/me/calendars/{}/calendarView",
-            encode_segment(&cal.id)
-        ))
-        .map_err(|e| MailFfiError::Internal(format!("graph url: {e}")))?;
-        url.query_pairs_mut()
-            .append_pair("startDateTime", &window_start)
-            .append_pair("endDateTime", &window_end)
-            .append_pair("$top", "200");
+    use futures::stream::{self, StreamExt};
+    const MS_CALENDAR_FETCH_CONCURRENCY: usize = 4;
 
-        let mut next = Some(url.to_string());
-        let mut fetched_events = Vec::new();
-        for _ in 0..MAX_PAGES {
-            let Some(page_url) = next.take() else {
-                break;
-            };
-            let resp = client
-                .get(&page_url)
-                .bearer_auth(&token)
-                .header("Accept", "application/json")
-                .header("Prefer", "outlook.timezone=\"UTC\"")
-                .send()
-                .await
-                .map_err(|e| {
-                    MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
-                })?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(MailFfiError::Core(
-                    ferryx_mail_core::error::AppError::Network(format!(
-                        "Microsoft Graph calendarView HTTP {status}: {body}"
-                    )),
-                ));
+    let mut fetches = stream::iter(cal_list.value.into_iter())
+        .map(|cal| {
+            let client = client.clone();
+            let token = token.clone();
+            let window_start = window_start.clone();
+            let window_end = window_end.clone();
+            async move {
+                let mut url = reqwest::Url::parse(&format!(
+                    "{GRAPH_API}/me/calendars/{}/calendarView",
+                    encode_segment(&cal.id)
+                ))
+                .map_err(|e| MailFfiError::Internal(format!("graph url: {e}")))?;
+                url.query_pairs_mut()
+                    .append_pair("startDateTime", &window_start)
+                    .append_pair("endDateTime", &window_end)
+                    .append_pair("$top", "200");
+
+                let mut next = Some(url.to_string());
+                let mut fetched_events = Vec::new();
+                for _ in 0..MAX_PAGES {
+                    let Some(page_url) = next.take() else {
+                        break;
+                    };
+                    let resp = client
+                        .get(&page_url)
+                        .bearer_auth(&token)
+                        .header("Accept", "application/json")
+                        .header("Prefer", "outlook.timezone=\"UTC\"")
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(
+                                e.to_string(),
+                            ))
+                        })?;
+                    if !resp.status().is_success() {
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        return Err(MailFfiError::Core(
+                            ferryx_mail_core::error::AppError::Network(format!(
+                                "Microsoft Graph calendarView HTTP {status}: {body}"
+                            )),
+                        ));
+                    }
+                    let page: GraphEventPage = resp.json().await.map_err(|e| {
+                        MailFfiError::Core(ferryx_mail_core::error::AppError::Network(format!(
+                            "Microsoft Graph events parse: {e}"
+                        )))
+                    })?;
+                    fetched_events.extend(page.value);
+                    next = page.next_link;
+                }
+                Ok::<_, MailFfiError>((cal, fetched_events))
             }
-            let page: GraphEventPage = resp.json().await.map_err(|e| {
-                MailFfiError::Core(ferryx_mail_core::error::AppError::Network(format!(
-                    "Microsoft Graph events parse: {e}"
-                )))
-            })?;
-            fetched_events.extend(page.value);
-            next = page.next_link;
-        }
+        })
+        .buffer_unordered(MS_CALENDAR_FETCH_CONCURRENCY);
+
+    while let Some(fetched) = fetches.next().await {
+        let (cal, fetched_events) = fetched?;
 
         let (upserted, deleted) = ctx.with_db(|conn| {
             let tx = conn.unchecked_transaction()?;

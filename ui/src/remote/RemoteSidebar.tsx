@@ -653,7 +653,8 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
             const status = sessionStatus(session);
             const logo = resolveAgentLogo(session.agentType);
             const rowTitle = labels[index]!;
-            const showNodeLabel = Boolean(nodeLabel) && nodeLabel !== projectLabel && nodeLabel !== rowTitle;
+            // Its threads are listed together: the first one names the worktree for all of them.
+            const showNodeLabel = index === 0 && Boolean(nodeLabel) && nodeLabel !== projectLabel && nodeLabel !== rowTitle;
             return (
               <Fragment key={session.sessionId}>
                 {index > 0 ? <Hairline /> : null}

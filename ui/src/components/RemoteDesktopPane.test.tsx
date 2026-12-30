@@ -2138,4 +2138,29 @@ describe("RemoteDesktopPane IME proxy, caps, fullscreen and control layout", () 
     expect(clearedCalls).toEqual([]);
     first.unmount();
   });
+
+  it("caches canvas getBoundingClientRect across rapid pointermove events and invalidates on resize", async () => {
+    await renderConnected();
+    const canvas = screen.getByTestId("remote-desktop-canvas") as HTMLCanvasElement;
+    const rectSpy = vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(paneRect(400, 200));
+    act(() => channels[0].onmessage(nativePresentedFrame(400, 200)));
+
+    for (let i = 0; i < 20; i += 1) {
+      fireEvent.pointerMove(canvas, { clientX: 100 + i, clientY: 50, pointerId: 1 });
+    }
+    expect(rectSpy).toHaveBeenCalledTimes(1);
+
+    rectSpy.mockReturnValue(paneRect(800, 400));
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    invoke.mockClear();
+    fireEvent.pointerMove(canvas, { clientX: 400, clientY: 200, pointerId: 1 });
+    expect(rectSpy).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(sentInputEvents()).toContainEqual({
+      kind: "mouseMove",
+      x: 0.5,
+      y: 0.5,
+    }));
+  });
 });

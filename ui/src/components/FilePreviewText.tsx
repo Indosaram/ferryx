@@ -20,7 +20,25 @@ import {
   type PreviewRejectionReason,
 } from "../lib/previewMarkdown";
 import { desktopAssetReader } from "../lib/previewAssetsDesktop";
-import { highlightLines, languageForPath } from "../lib/previewHighlight";
+type PreviewHighlightModule = typeof import("../lib/previewHighlight");
+
+let previewHighlightModule: PreviewHighlightModule | undefined;
+let previewHighlightLoad: Promise<PreviewHighlightModule | undefined> | undefined;
+
+function loadPreviewHighlight(): Promise<PreviewHighlightModule | undefined> {
+  if (previewHighlightModule) return Promise.resolve(previewHighlightModule);
+  previewHighlightLoad ??= import("../lib/previewHighlight").then(
+    (loaded) => {
+      previewHighlightModule = loaded;
+      return loaded;
+    },
+    () => {
+      previewHighlightLoad = undefined;
+      return undefined;
+    },
+  );
+  return previewHighlightLoad;
+}
 import { DocumentImage, keepDocumentUrl, useAssetLoader } from "./preview/documentAssets";
 import { extractMarkdownHeadingIndex, type MarkdownHeadingIndex } from "../lib/markdownToc";
 import { useLineWindow } from "../lib/useLineWindow";
@@ -90,13 +108,29 @@ export function FilePreviewText({
   const lines = useMemo(() => splitPreviewLines(text), [text]);
   const caret = useMemo(() => (target ? clampPreviewTarget(target, lines) : null), [target, lines]);
 
+  const [highlighter, setHighlighter] = useState<PreviewHighlightModule | undefined>(
+    () => previewHighlightModule,
+  );
+
+  useEffect(() => {
+    if (payload.kind !== "text" || highlighter) return;
+    let active = true;
+    void loadPreviewHighlight().then((loaded) => {
+      if (active && loaded) setHighlighter(loaded);
+    });
+    return () => {
+      active = false;
+    };
+  }, [payload.kind, highlighter]);
+
   const highlightLanguage = useMemo(() => {
-    if (payload.kind !== "text") return null;
-    return languageForPath(payload.displayName);
-  }, [payload.kind, payload.displayName]);
+    if (payload.kind !== "text" || !highlighter) return null;
+    return highlighter.languageForPath(payload.displayName);
+  }, [payload.kind, payload.displayName, highlighter]);
 
   const shouldDeferFullHighlight =
     highlightLanguage !== null &&
+    highlighter !== null &&
     text.length <= MAX_HIGHLIGHT_BYTES &&
     lines.length <= MAX_HIGHLIGHT_LINES &&
     (lines.length > ASYNC_HIGHLIGHT_LINE_THRESHOLD || text.length > ASYNC_HIGHLIGHT_BYTE_THRESHOLD);
@@ -108,11 +142,11 @@ export function FilePreviewText({
     readonly partialStart: number;
     readonly partial: readonly string[] | null;
   }>(() => {
-    if (!highlightLanguage || text.length > MAX_HIGHLIGHT_BYTES || lines.length > MAX_HIGHLIGHT_LINES) {
+    if (!highlightLanguage || !highlighter || text.length > MAX_HIGHLIGHT_BYTES || lines.length > MAX_HIGHLIGHT_LINES) {
       return { full: null, partialStart: 0, partial: null };
     }
     if (!shouldDeferFullHighlight) {
-      return { full: highlightLines(text, highlightLanguage), partialStart: 0, partial: null };
+      return { full: highlighter.highlightLines(text, highlightLanguage), partialStart: 0, partial: null };
     }
     const partialStart = Math.max(0, deferredFocusIndex - 60);
     const partialEnd = Math.min(lines.length, partialStart + INITIAL_HIGHLIGHT_WINDOW);
@@ -120,9 +154,9 @@ export function FilePreviewText({
     return {
       full: null,
       partialStart,
-      partial: highlightLines(sliceText, highlightLanguage),
+      partial: highlighter.highlightLines(sliceText, highlightLanguage),
     };
-  }, [text, lines, highlightLanguage, shouldDeferFullHighlight, deferredFocusIndex]);
+  }, [text, lines, highlightLanguage, highlighter, shouldDeferFullHighlight, deferredFocusIndex]);
 
   const [asyncFullHighlight, setAsyncFullHighlight] = useState<{
     readonly text: string;
@@ -131,11 +165,11 @@ export function FilePreviewText({
   } | null>(null);
 
   useEffect(() => {
-    if (!shouldDeferFullHighlight || !highlightLanguage) return;
+    if (!shouldDeferFullHighlight || !highlightLanguage || !highlighter) return;
     let cancelled = false;
     const timer = setTimeout(() => {
       if (cancelled) return;
-      const computed = highlightLines(text, highlightLanguage);
+      const computed = highlighter.highlightLines(text, highlightLanguage);
       if (!cancelled) {
         setAsyncFullHighlight({ text, language: highlightLanguage, lines: computed });
       }
@@ -144,7 +178,7 @@ export function FilePreviewText({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [shouldDeferFullHighlight, highlightLanguage, text]);
+  }, [shouldDeferFullHighlight, highlightLanguage, highlighter, text]);
 
   const fullHighlightedLines =
     syncHighlighted.full ??

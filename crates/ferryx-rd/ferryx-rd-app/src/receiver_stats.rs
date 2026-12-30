@@ -105,13 +105,143 @@ pub struct ReceiverSnapshot {
     pub audio_capture_to_receive_us: Option<LatencyStats>,
 }
 
+/// Bounded expiring map with O(1) amortized FIFO TTL eviction instead of
+/// per-frame O(N) `HashMap::retain()` scans under the session mutex.
+struct ExpiringMap<V> {
+    map: HashMap<u32, (V, Instant)>,
+    order: VecDeque<(u32, Instant)>,
+}
+
+impl<V> Default for ExpiringMap<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<V> ExpiringMap<V> {
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(key, at)) = self.order.front() {
+            if !expired(at, now) {
+                break;
+            }
+            self.order.pop_front();
+            if self.map.get(&key).is_some_and(|(_, stored)| *stored == at) {
+                self.map.remove(&key);
+            }
+        }
+    }
+
+    fn insert_bounded(&mut self, key: u32, value: V, now: Instant, capacity: usize) {
+        self.prune(now);
+        if self.map.len() >= capacity && !self.map.contains_key(&key) {
+            self.clear();
+        }
+        self.map.insert(key, (value, now));
+        self.order.push_back((key, now));
+        while self.order.len() > capacity.saturating_mul(2) {
+            if let Some((old_key, old_at)) = self.order.pop_front() {
+                if self
+                    .map
+                    .get(&old_key)
+                    .is_some_and(|(_, stored)| *stored == old_at)
+                {
+                    self.map.remove(&old_key);
+                }
+            }
+        }
+    }
+
+    fn get(&self, key: &u32) -> Option<&(V, Instant)> {
+        self.map.get(key)
+    }
+
+    fn remove(&mut self, key: &u32) -> Option<(V, Instant)> {
+        self.map.remove(key)
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+/// Sliding serial-number + TTL deduplication window for host frame IDs with
+/// O(1) amortized eviction per advancing frame instead of O(N) `retain()`.
+#[derive(Default)]
+struct HostIdWindow {
+    map: HashMap<u32, Instant>,
+    order: VecDeque<(u32, Instant)>,
+}
+
+impl HostIdWindow {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.map.contains_key(&id)
+    }
+
+    fn insert(&mut self, id: u32, now: Instant) {
+        self.map.insert(id, now);
+        self.order.push_back((id, now));
+        while self.order.len() > RECEIVER_TELEMETRY_CAPACITY * 2 {
+            if let Some((old_id, old_at)) = self.order.pop_front() {
+                if self
+                    .map
+                    .get(&old_id)
+                    .is_some_and(|&stored| stored == old_at)
+                {
+                    self.map.remove(&old_id);
+                }
+            }
+        }
+    }
+
+    fn evict_serial_range(&mut self, old_newest: u32, new_newest: u32) {
+        let delta = new_newest.wrapping_sub(old_newest);
+        if delta == 0 {
+            return;
+        }
+        if delta >= RECEIVER_TELEMETRY_CAPACITY as u32 {
+            self.clear();
+            return;
+        }
+        let oldest_prev = old_newest.wrapping_sub(RECEIVER_TELEMETRY_CAPACITY as u32 - 1);
+        for step in 0..delta {
+            self.map.remove(&oldest_prev.wrapping_add(step));
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(&(id, at)) = self.order.front() {
+            if !expired(at, now) {
+                break;
+            }
+            self.order.pop_front();
+            if self.map.get(&id).is_some_and(|&stored| stored == at) {
+                self.map.remove(&id);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ReceiverStats {
-    input_presented: HashMap<u32, (u64, Instant)>,
-    input_arrived: HashMap<u32, (u64, Instant)>,
+    input_presented: ExpiringMap<u64>,
+    input_arrived: ExpiringMap<u64>,
     input_sends: VecDeque<(u64, u64)>,
-    input_frames: HashMap<u32, (u64, Instant)>,
-    input_echoes: HashMap<u32, (u64, Instant)>,
+    input_frames: ExpiringMap<u64>,
+    input_echoes: ExpiringMap<u64>,
     input_received: LatencyRecorder,
     input_draw: LatencyRecorder,
     last_echo_sequence: u64,
@@ -119,7 +249,7 @@ pub(crate) struct ReceiverStats {
     bytes: u64,
     arrivals: VecDeque<(Instant, u64)>,
     loss: PacketLoss,
-    host_ids: HashMap<u32, Instant>,
+    host_ids: HostIdWindow,
     newest_host_id: Option<(u32, Instant)>,
     ready_to_encode: LatencyRecorder,
     encode: LatencyRecorder,
@@ -130,8 +260,8 @@ pub(crate) struct ReceiverStats {
     capture_to_present: LatencyRecorder,
     network: LatencyRecorder,
     audio_network: LatencyRecorder,
-    frame_times: HashMap<u32, (TimestampStats, Instant)>,
-    frame_arrivals: HashMap<u32, (u64, Instant)>,
+    frame_times: ExpiringMap<TimestampStats>,
+    frame_arrivals: ExpiringMap<u64>,
 }
 
 impl ReceiverStats {
@@ -156,10 +286,6 @@ impl ReceiverStats {
             return;
         };
         self.last_echo_sequence = sequence;
-        self.input_frames.retain(|_, (_, at)| !expired(*at, now));
-        if self.input_frames.len() == 256 {
-            self.input_frames.clear();
-        }
         if let Some((presented, at)) = self.input_presented.remove(&echo.frame_id) {
             if !expired(at, now) {
                 if let Some(duration) = presented.checked_sub(sent) {
@@ -167,18 +293,16 @@ impl ReceiverStats {
                 }
             }
         } else {
-            self.input_frames.insert(echo.frame_id, (sent, now));
+            self.input_frames
+                .insert_bounded(echo.frame_id, sent, now, 256);
         }
         if let Some((arrived, _)) = self.input_arrived.get(&echo.frame_id) {
             if let Some(duration) = arrived.checked_sub(sent) {
                 self.input_received.record_us_at(duration, now);
             }
         } else {
-            self.input_echoes.retain(|_, (_, at)| !expired(*at, now));
-            if self.input_echoes.len() == 256 {
-                self.input_echoes.clear();
-            }
-            self.input_echoes.insert(echo.frame_id, (sent, now));
+            self.input_echoes
+                .insert_bounded(echo.frame_id, sent, now, 256);
         }
     }
 
@@ -205,11 +329,7 @@ impl ReceiverStats {
         client_us: u64,
         clock: &crate::clock::ClockCorrelation,
     ) {
-        self.input_presented.retain(|_, (_, at)| !expired(*at, now));
-        if self.input_presented.len() == 256 {
-            self.input_presented.clear();
-        }
-        self.input_presented.insert(id, (client_us, now));
+        self.input_presented.insert_bounded(id, client_us, now, 256);
         if let Some((sent, received)) = self.input_frames.remove(&id) {
             if !expired(received, now) {
                 if let Some(duration) = client_us.checked_sub(sent) {
@@ -237,11 +357,8 @@ impl ReceiverStats {
         _client_us: u64,
         clock: &crate::clock::ClockCorrelation,
     ) {
-        self.frame_times.retain(|_, (_, at)| !expired(*at, now));
-        if self.frame_times.len() >= RECEIVER_TELEMETRY_CAPACITY {
-            self.frame_times.clear();
-        }
-        self.frame_times.insert(stats.frame_id, (stats, now));
+        self.frame_times
+            .insert_bounded(stats.frame_id, stats, now, RECEIVER_TELEMETRY_CAPACITY);
         if let (Some(sent), Some((arrived, _))) = (
             clock.client_time(stats.send_us),
             self.frame_arrivals.remove(&stats.frame_id),
@@ -253,11 +370,7 @@ impl ReceiverStats {
     }
 
     pub(crate) fn frame_arrived(&mut self, id: u32, client_us: u64, now: Instant) {
-        self.input_arrived.retain(|_, (_, at)| !expired(*at, now));
-        if self.input_arrived.len() == 256 {
-            self.input_arrived.clear();
-        }
-        self.input_arrived.insert(id, (client_us, now));
+        self.input_arrived.insert_bounded(id, client_us, now, 256);
         if let Some((sent, received)) = self.input_echoes.remove(&id) {
             if !expired(received, now) {
                 if let Some(duration) = client_us.checked_sub(sent) {
@@ -265,11 +378,8 @@ impl ReceiverStats {
                 }
             }
         }
-        self.frame_arrivals.retain(|_, (_, at)| !expired(*at, now));
-        if self.frame_arrivals.len() >= RECEIVER_TELEMETRY_CAPACITY {
-            self.frame_arrivals.clear();
-        }
-        self.frame_arrivals.insert(id, (client_us, now));
+        self.frame_arrivals
+            .insert_bounded(id, client_us, now, RECEIVER_TELEMETRY_CAPACITY);
     }
 
     pub(crate) fn set_trace(&mut self, trace: crate::ReceiverTrace) {
@@ -308,7 +418,10 @@ impl ReceiverStats {
         }
         let newest = match self.newest_host_id {
             None => stats.frame_id,
-            Some((id, _)) if ahead(stats.frame_id, id) => stats.frame_id,
+            Some((id, _)) if ahead(stats.frame_id, id) => {
+                self.host_ids.evict_serial_range(id, stats.frame_id);
+                stats.frame_id
+            }
             Some((id, _)) => {
                 // Old/ambiguous serial IDs cannot re-enter after hard-window eviction.
                 if id.wrapping_sub(stats.frame_id) >= RECEIVER_TELEMETRY_CAPACITY as u32 {
@@ -317,10 +430,8 @@ impl ReceiverStats {
                 id
             }
         };
-        self.host_ids.retain(|id, at| {
-            newest.wrapping_sub(*id) < RECEIVER_TELEMETRY_CAPACITY as u32 && !expired(*at, now)
-        });
-        if self.host_ids.contains_key(&stats.frame_id) {
+        self.host_ids.prune_expired(now);
+        if self.host_ids.contains(stats.frame_id) {
             return;
         }
         self.host_ids.insert(stats.frame_id, now);
@@ -965,6 +1076,65 @@ mod tests {
                 .snapshot(now + RECEIVER_REORDER_GRACE)
                 .loss_expected_packets,
             1
+        );
+    }
+
+    #[test]
+    fn receiver_stats_120fps_ring_eviction_preserves_exact_telemetry() {
+        let base = Instant::now();
+        let mut stats = ReceiverStats::default();
+        let clock = crate::clock::ClockCorrelation::default();
+        // Simulate 10 seconds at 120 fps (1200 frames) with TTL expiration kicking in after 5 s.
+        for frame in 0..1200u32 {
+            let at = base + Duration::from_micros(u64::from(frame) * 8_333);
+            let client_us = u64::from(frame) * 8_333 + 10_000;
+            let ts = TimestampStats {
+                frame_id: frame,
+                capture_us: u64::from(frame) * 8_333,
+                encode_start_us: u64::from(frame) * 8_333 + 1_000,
+                encode_end_us: u64::from(frame) * 8_333 + 3_000,
+                send_us: u64::from(frame) * 8_333 + 3_500,
+            };
+            stats.frame_arrived(frame, client_us, at);
+            stats.record_host(ts, at);
+            stats.record_network(ts, at, client_us, &clock);
+            stats.present(frame, at, client_us + 2_000, &clock);
+        }
+        let end = base + Duration::from_micros(1199 * 8_333);
+        let snap = stats.snapshot(end);
+        // Only the last 5 seconds (~600 frames) remain in the window.
+        let enc = snap.host_encode_us.unwrap();
+        assert!((599..=601).contains(&enc.frames));
+        assert_eq!(enc.p50_us, 2_000);
+        assert!(stats.host_ids.len() <= 602);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_receiver_stats_120fps_60s() {
+        let base = Instant::now();
+        let mut stats = ReceiverStats::default();
+        let clock = crate::clock::ClockCorrelation::default();
+        let start = Instant::now();
+        for frame in 0..7200u32 {
+            let at = base + Duration::from_micros(u64::from(frame) * 8_333);
+            let client_us = u64::from(frame) * 8_333 + 10_000;
+            let ts = TimestampStats {
+                frame_id: frame,
+                capture_us: u64::from(frame) * 8_333,
+                encode_start_us: u64::from(frame) * 8_333 + 1_000,
+                encode_end_us: u64::from(frame) * 8_333 + 3_000,
+                send_us: u64::from(frame) * 8_333 + 3_500,
+            };
+            stats.frame_arrived(frame, client_us, at);
+            stats.record_host(ts, at);
+            stats.record_network(ts, at, client_us, &clock);
+            stats.present(frame, at, client_us + 2_000, &clock);
+        }
+        let elapsed_us = start.elapsed().as_micros();
+        println!(
+            "10WH_BENCH receiver_stats_120fps_60s frames=7200 total_us={elapsed_us} host_ids={}",
+            stats.host_ids.len()
         );
     }
 }
