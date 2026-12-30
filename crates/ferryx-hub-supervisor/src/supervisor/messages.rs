@@ -538,6 +538,36 @@ fn owner_decides(prompt: &super::pane_prompt::OpenPrompt) -> bool {
     prompt.approval || offers_spend(prompt)
 }
 
+/// What a message held by its session's open question is told when its sender cannot answer
+/// it: that a question is open and who can, never what it asks.
+fn held_by_question(
+    prompt: &super::pane_prompt::OpenPrompt,
+    leader: &Row,
+    owner: Option<&str>,
+    kind: SessionKind,
+) -> String {
+    let owners = owner_decides(prompt)
+        || leader
+            .requester(owner)
+            .is_some_and(|requester| rank(&requester, owner) == 3);
+    if owners {
+        crate::locale::text(
+            "이 대화에 질문이 열려 있고, 소유자만 답할 수 있습니다. 이 메시지는 그 다음에 처리합니다.",
+            "A question is open here and only the owner can answer it. This message is taken up after it.",
+        )
+    } else if kind == SessionKind::Channel {
+        crate::locale::text(
+            "이 채널에 질문이 열려 있습니다. 질문을 받은 사람이나 이 채널의 다른 멤버가 질문 카드에 답할 수 있습니다. 이 메시지는 그 다음에 처리합니다.",
+            "A question is open in this channel; the person it asked or another member of this channel can answer it on its card. This message is taken up after it.",
+        )
+    } else {
+        crate::locale::text(
+            "이 대화에 질문이 열려 있고, 질문을 받은 사람이 질문 카드에 답할 수 있습니다. 이 메시지는 그 다음에 처리합니다.",
+            "A question is open here; the person it asked can answer it on its card. This message is taken up after it.",
+        )
+    }
+}
+
 fn owner_card_mark(prompt: &str) -> String {
     format!("{OWNER_CARD}{prompt}")
 }
@@ -1418,18 +1448,12 @@ impl Messages {
             }
             _ => true,
         };
+        let owner = self.owner().await?;
         if !shown {
+            let held = held_by_question(&prompt, &leader, owner.as_deref(), session.kind);
+            self.tell_sender(row, &origin, &held).await?;
             return Ok(PromptReply::Unanswered);
         }
-        let owner = self.owner().await?;
-        let Some(answer) = super::pane_prompt::answer_of(&prompt, words) else {
-            self.tell_sender(row, &origin, &crate::locale::text(
-                "질문이 열려 있습니다. 번호나 선택지 이름으로 답해 주세요. 이 메시지는 그 다음에 처리합니다.",
-                "A question is open. Answer it with the number or the option's name; this message is taken up after it.",
-            ))
-            .await?;
-            return Ok(PromptReply::Unanswered);
-        };
         // An approval is the owner's alone. Any other answer follows the rule steering uses: only
         // someone with the turn's rights speaks into it, never a webhook. The sender is told.
         let allowed = if owner_decides(&prompt) {
@@ -1437,6 +1461,18 @@ impl Messages {
                 .is_some_and(|requester| rank(&requester, owner.as_deref()) == 3)
         } else {
             speaks_into(row, &leader, owner.as_deref())
+        };
+        let Some(answer) = super::pane_prompt::answer_of(&prompt, words) else {
+            let told = if allowed {
+                crate::locale::text(
+                    "질문이 열려 있습니다. 번호나 선택지 이름으로 답해 주세요. 이 메시지는 그 다음에 처리합니다.",
+                    "A question is open. Answer it with the number or the option's name; this message is taken up after it.",
+                )
+            } else {
+                held_by_question(&prompt, &leader, owner.as_deref(), session.kind)
+            };
+            self.tell_sender(row, &origin, &told).await?;
+            return Ok(PromptReply::Unanswered);
         };
         if !allowed {
             let refused = if owner_decides(&prompt) {
@@ -3940,6 +3976,7 @@ async fn report_events(
 mod later;
 mod parity;
 mod resume;
+pub use parity::{waiting_of, Waiting};
 pub use resume::claim_retry;
 #[cfg(test)]
 pub(crate) mod tests;
