@@ -45,6 +45,12 @@ const EMPTY_HEADING_INDEX: MarkdownHeadingIndex = { headings: [], slugByLine: ne
 export const SOURCE_WINDOW_THRESHOLD = 2000;
 /** Pitch of one unwrapped source line: `text-[12px] leading-5` is a 20px line box. */
 const SOURCE_LINE_HEIGHT = 20;
+/** Files larger than these thresholds highlight the initial viewport synchronously and defer full-file highlighting. */
+const ASYNC_HIGHLIGHT_LINE_THRESHOLD = 600;
+const ASYNC_HIGHLIGHT_BYTE_THRESHOLD = 32 * 1024;
+const INITIAL_HIGHLIGHT_WINDOW = 160;
+const MAX_HIGHLIGHT_BYTES = 512 * 1024;
+const MAX_HIGHLIGHT_LINES = 20000;
 
 /** A scroll/selection target that waits until its line is mounted by the window. */
 type PendingReveal = { index: number; attempted: boolean };
@@ -89,10 +95,64 @@ export function FilePreviewText({
     return languageForPath(payload.displayName);
   }, [payload.kind, payload.displayName]);
 
-  const highlightedLines = useMemo(() => {
-    if (!highlightLanguage) return null;
-    return highlightLines(text, highlightLanguage);
-  }, [text, highlightLanguage]);
+  const shouldDeferFullHighlight =
+    highlightLanguage !== null &&
+    text.length <= MAX_HIGHLIGHT_BYTES &&
+    lines.length <= MAX_HIGHLIGHT_LINES &&
+    (lines.length > ASYNC_HIGHLIGHT_LINE_THRESHOLD || text.length > ASYNC_HIGHLIGHT_BYTE_THRESHOLD);
+
+  const deferredFocusIndex = shouldDeferFullHighlight && caret ? Math.max(0, caret.line - 1) : 0;
+
+  const syncHighlighted = useMemo<{
+    readonly full: readonly string[] | null;
+    readonly partialStart: number;
+    readonly partial: readonly string[] | null;
+  }>(() => {
+    if (!highlightLanguage || text.length > MAX_HIGHLIGHT_BYTES || lines.length > MAX_HIGHLIGHT_LINES) {
+      return { full: null, partialStart: 0, partial: null };
+    }
+    if (!shouldDeferFullHighlight) {
+      return { full: highlightLines(text, highlightLanguage), partialStart: 0, partial: null };
+    }
+    const partialStart = Math.max(0, deferredFocusIndex - 60);
+    const partialEnd = Math.min(lines.length, partialStart + INITIAL_HIGHLIGHT_WINDOW);
+    const sliceText = lines.slice(partialStart, partialEnd).join("\n");
+    return {
+      full: null,
+      partialStart,
+      partial: highlightLines(sliceText, highlightLanguage),
+    };
+  }, [text, lines, highlightLanguage, shouldDeferFullHighlight, deferredFocusIndex]);
+
+  const [asyncFullHighlight, setAsyncFullHighlight] = useState<{
+    readonly text: string;
+    readonly language: string;
+    readonly lines: readonly string[] | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!shouldDeferFullHighlight || !highlightLanguage) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      const computed = highlightLines(text, highlightLanguage);
+      if (!cancelled) {
+        setAsyncFullHighlight({ text, language: highlightLanguage, lines: computed });
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [shouldDeferFullHighlight, highlightLanguage, text]);
+
+  const fullHighlightedLines =
+    syncHighlighted.full ??
+    (asyncFullHighlight &&
+    asyncFullHighlight.text === text &&
+    asyncFullHighlight.language === highlightLanguage
+      ? asyncFullHighlight.lines
+      : null);
 
   const [query, setQuery] = useState("");
   const [requestedMatch, setRequestedMatch] = useState(0);
@@ -430,11 +490,18 @@ export function FilePreviewText({
               const matchOffset = firstIndexByLine.get(index) ?? -1;
               const ownsActiveMatch =
                 matchOffset >= 0 && activeMatch >= matchOffset && activeMatch < matchOffset + lineMatches.length;
+              const highlightedHtml = fullHighlightedLines
+                ? fullHighlightedLines[index]
+                : syncHighlighted.partial &&
+                    index >= syncHighlighted.partialStart &&
+                    index < syncHighlighted.partialStart + syncHighlighted.partial.length
+                  ? syncHighlighted.partial[index - syncHighlighted.partialStart]
+                  : undefined;
               return (
                 <SourceLine
                   key={index}
                   line={line}
-                  highlightedHtml={highlightedLines?.[index]}
+                  highlightedHtml={highlightedHtml}
                   number={index + 1}
                   caret={caret && caret.line === index + 1 ? caret : null}
                   matches={lineMatches}
@@ -729,7 +796,7 @@ type PreviewMarkdownDocumentProps = {
   slugByLine: ReadonlyMap<number, string>;
 };
 
-function PreviewMarkdownDocument({
+const PreviewMarkdownDocument = memo(function PreviewMarkdownDocument({
   source,
   handle,
   capability,
@@ -774,7 +841,7 @@ function PreviewMarkdownDocument({
   );
 
   return <MarkdownDocument text={source} components={components} urlTransform={keepDocumentUrl} />;
-}
+});
 
 function PreviewHeading({
   level,

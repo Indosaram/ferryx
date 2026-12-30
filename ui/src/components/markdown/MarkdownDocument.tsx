@@ -2,7 +2,7 @@
  * The one Markdown renderer for the desktop app and the phone web build: chat, file preview,
  * notebooks and release notes. Raw HTML is never enabled; it is shown as text (except `<br>`).
  */
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { PluggableList } from "unified";
@@ -32,7 +32,7 @@ function toMathPlugins(loaded: typeof ChatMathModule): MathPlugins {
   });
 }
 
-export function MarkdownDocument({
+export const MarkdownDocument = memo(function MarkdownDocument({
   text,
   variant = "document",
   renderMath,
@@ -85,4 +85,4 @@ export function MarkdownDocument({
     </>
   );
   return className ? <div className={className}>{markdown}</div> : markdown;
-}
+});
