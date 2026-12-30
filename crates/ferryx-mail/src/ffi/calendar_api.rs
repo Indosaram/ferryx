@@ -4693,13 +4693,13 @@ pub extern "C" fn MahoMailSearchCalendarEvents(
                                     gc.background_color AS calendar_color, \
                                     gc.summary AS calendar_summary, \
                                     ce.category, ce.travel_time_minutes, ce.event_type \
-                             FROM calendar_events_fts fts \
-                             JOIN calendar_events ce ON ce.rowid = fts.rowid \
+                             FROM calendar_events_fts \
+                             CROSS JOIN calendar_events ce ON ce.rowid = calendar_events_fts.rowid \
                              LEFT JOIN google_calendars gc \
                                ON gc.account_id = ce.account_id \
                               AND gc.calendar_id = ce.google_calendar_id \
-                             WHERE ce.account_id = ?1 \
-                               AND calendar_events_fts MATCH ?2 \
+                             WHERE calendar_events_fts MATCH ?2 \
+                               AND ce.account_id = ?1 \
                              ORDER BY ce.dtstart DESC \
                              LIMIT ?3",
                         ) {
@@ -6517,9 +6517,9 @@ mod tests {
         let fts_plan: Vec<String> = {
             let mut stmt = db
                 .prepare(
-                    "EXPLAIN QUERY PLAN SELECT ce.id FROM calendar_events_fts fts
-                     JOIN calendar_events ce ON ce.rowid = fts.rowid
-                     WHERE ce.account_id = ?1 AND calendar_events_fts MATCH ?2",
+                    "EXPLAIN QUERY PLAN SELECT ce.id FROM calendar_events_fts
+                     CROSS JOIN calendar_events ce ON ce.rowid = calendar_events_fts.rowid
+                     WHERE calendar_events_fts MATCH ?2 AND ce.account_id = ?1",
                 )
                 .unwrap();
             stmt.query_map(params!["acc1", &fts_q], |r| r.get::<_, String>(3))
@@ -6533,9 +6533,9 @@ mod tests {
         );
         let hits: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM calendar_events_fts fts
-                 JOIN calendar_events ce ON ce.rowid = fts.rowid
-                 WHERE ce.account_id = ?1 AND calendar_events_fts MATCH ?2",
+                "SELECT COUNT(*) FROM calendar_events_fts
+                 CROSS JOIN calendar_events ce ON ce.rowid = calendar_events_fts.rowid
+                 WHERE calendar_events_fts MATCH ?2 AND ce.account_id = ?1",
                 params!["acc1", &fts_q],
                 |r| r.get(0),
             )
@@ -6619,9 +6619,9 @@ mod tests {
         let t_search = Instant::now();
         let search_hits: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM calendar_events_fts fts
-                 JOIN calendar_events ce ON ce.rowid = fts.rowid
-                 WHERE ce.account_id = 'acc1' AND calendar_events_fts MATCH ?1",
+                "SELECT COUNT(*) FROM calendar_events_fts
+                 CROSS JOIN calendar_events ce ON ce.rowid = calendar_events_fts.rowid
+                 WHERE calendar_events_fts MATCH ?1 AND ce.account_id = 'acc1'",
                 params![fts_q],
                 |r| r.get(0),
             )
