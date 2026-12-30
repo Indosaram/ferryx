@@ -3243,4 +3243,246 @@ mod urgent {
             .unwrap();
         assert_eq!(queued, 0);
     }
+
+    async fn explain_plan(pool: &SqlitePool, sql: &str) -> Vec<String> {
+        sqlx::query_as::<_, (i64, i64, i64, String)>(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, _, detail)| detail)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn inbox_queries_use_composite_indexes_without_table_scans() {
+        let pool = crate::storage::memory().await.unwrap();
+
+        let earlier_plan = explain_plan(
+            &pool,
+            "SELECT author, snippet FROM inbox_items
+             WHERE source = 'kakao' AND thread_ref = 'room-1' AND id != 'i1'
+               AND julianday(received_at) <= julianday('2026-12-30T00:00:00Z')
+             ORDER BY julianday(received_at) DESC, id DESC LIMIT 6",
+        )
+        .await;
+        assert!(
+            earlier_plan
+                .iter()
+                .any(|d| d.contains("idx_inbox_items_source_thread_received_jd")),
+            "earlier_in_thread should use composite jd index: {earlier_plan:?}"
+        );
+        assert!(
+            earlier_plan.iter().all(|d| !d.contains("TEMP B-TREE")),
+            "earlier_in_thread should avoid temp B-tree: {earlier_plan:?}"
+        );
+
+        let reconcile_plan = explain_plan(
+            &pool,
+            "SELECT i.id FROM inbox_items i JOIN inbox_decisions d ON d.item_id = i.id
+             WHERE d.status = 'open' AND d.class = 'owner' AND i.thread_ref IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM inbox_items j JOIN inbox_decisions e ON e.item_id = j.id
+                   WHERE e.status = 'open' AND e.class = 'owner'
+                     AND j.source = i.source AND j.thread_ref = i.thread_ref
+                     AND (julianday(j.received_at) > julianday(i.received_at)
+                          OR (julianday(j.received_at) = julianday(i.received_at) AND j.id > i.id)))",
+        )
+        .await;
+        assert!(
+            reconcile_plan
+                .iter()
+                .any(|d| d.contains("idx_inbox_decisions_status_class")),
+            "reconcile_owner_threads should use status_class index: {reconcile_plan:?}"
+        );
+        assert!(
+            reconcile_plan
+                .iter()
+                .any(|d| d.contains("idx_inbox_items_source_thread_received_jd")),
+            "reconcile_owner_threads correlated subquery should use composite jd index: {reconcile_plan:?}"
+        );
+        assert!(
+            reconcile_plan.iter().all(|d| !d.starts_with("SCAN ")),
+            "reconcile_owner_threads must not full-scan tables: {reconcile_plan:?}"
+        );
+
+        let digest_plan = explain_plan(
+            &pool,
+            "SELECT d.item_id AS id, i.source, i.author, i.title, i.snippet, i.link, d.proposed_action, d.due_at
+               FROM inbox_decisions d JOIN inbox_items i ON i.id = d.item_id
+              WHERE d.class = 'owner' AND d.status = 'open'
+                AND (julianday(i.received_at) >= julianday('2026-12-27T00:00:00Z')
+                     OR (d.due_at IS NOT NULL AND julianday(d.due_at) >= julianday('2026-12-30T00:00:00Z')))
+                AND NOT EXISTS (
+                    SELECT 1 FROM inbox_items j JOIN inbox_decisions e ON e.item_id = j.id
+                     WHERE i.thread_ref IS NOT NULL AND j.source = i.source AND j.thread_ref = i.thread_ref
+                       AND j.id != i.id AND julianday(j.received_at) >= julianday(i.received_at)
+                       AND e.status IN ('done', 'approved'))
+              ORDER BY julianday(i.received_at) DESC, i.id",
+        )
+        .await;
+        assert!(
+            digest_plan
+                .iter()
+                .any(|d| d.contains("idx_inbox_decisions_status_class")),
+            "digest_owner_rows should use status_class index: {digest_plan:?}"
+        );
+        assert!(
+            digest_plan
+                .iter()
+                .any(|d| d.contains("idx_inbox_items_source_thread_received_jd")),
+            "digest_owner_rows NOT EXISTS should use composite jd index: {digest_plan:?}"
+        );
+        assert!(
+            digest_plan.iter().all(|d| !d.starts_with("SCAN ")),
+            "digest_owner_rows must not full-scan tables: {digest_plan:?}"
+        );
+
+        let pending_plan = explain_plan(
+            &pool,
+            "SELECT id, source, snippet, title, received_at, thread_ref, author FROM inbox_items
+             WHERE id NOT IN (SELECT item_id FROM inbox_decisions)
+             ORDER BY julianday(received_at), id",
+        )
+        .await;
+        assert!(
+            pending_plan
+                .iter()
+                .any(|d| d.contains("idx_inbox_items_received_jd")),
+            "classify_pending should use received_jd index: {pending_plan:?}"
+        );
+        assert!(
+            pending_plan.iter().all(|d| !d.contains("TEMP B-TREE")),
+            "classify_pending should avoid temp B-tree sort: {pending_plan:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inbox_reconcile_and_earlier_preserve_mixed_timezone_offset_ordering() {
+        let pool = crate::storage::memory().await.unwrap();
+        // 2026-12-30T10:00:00+09:00 == 01:00Z (earlier)
+        // 2026-12-30T02:00:00Z      == 02:00Z (middle)
+        // 2026-12-29T22:00:00-05:00 == 03:00Z (newest)
+        for (id, ts, snippet) in [
+            ("tz-1", "2026-12-30T10:00:00+09:00", "first-kst"),
+            ("tz-2", "2026-12-30T02:00:00Z", "second-utc"),
+            ("tz-3", "2026-12-29T22:00:00-05:00", "third-est"),
+        ] {
+            sqlx::query(
+                "INSERT INTO inbox_items(id, source, source_ref, thread_ref, author, title, snippet, received_at, raw_hash, collected_at)
+                 VALUES(?, 'kakao', ?, 'room-tz', 'Kim', 'Room', ?, ?, 'h', ?)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(snippet)
+            .bind(ts)
+            .bind(ts)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at)
+                 VALUES(?, 'owner', 'owner_must_act', 'open', ?)",
+            )
+            .bind(id)
+            .bind(ts)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let earlier = earlier_in_thread(
+            &pool,
+            "tz-3",
+            "kakao",
+            "room-tz",
+            "2026-12-29T22:00:00-05:00",
+        )
+        .await
+        .unwrap();
+        let snippets: Vec<&str> = earlier.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(snippets, vec!["first-kst", "second-utc"]);
+
+        let dismissed = reconcile_owner_threads(&pool).await.unwrap();
+        assert_eq!(dismissed, 2);
+        let open: Vec<String> = sqlx::query_scalar(
+            "SELECT item_id FROM inbox_decisions WHERE status = 'open' AND class = 'owner'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(open, vec!["tz-3"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_inbox_reconcile_and_digest_60k() {
+        let pool = crate::storage::memory().await.unwrap();
+        let mut tx = pool.begin_write().await.unwrap();
+        for i in 0..60_000usize {
+            let id = format!("item-{i:06}");
+            let thread = format!("kakao:room-{}", i % 300);
+            let ts = format!(
+                "2026-12-{:02}T{:02}:{:02}:{:02}Z",
+                (i % 28) + 1,
+                (i / 3600) % 24,
+                (i / 60) % 60,
+                i % 60
+            );
+            sqlx::query(
+                "INSERT INTO inbox_items(id, source, source_ref, thread_ref, author, title, snippet, received_at, raw_hash, collected_at)
+                 VALUES(?, 'kakao', ?, ?, 'user', 'Room', 'msg', ?, 'h', ?)",
+            )
+            .bind(&id)
+            .bind(format!("ref-{i}"))
+            .bind(&thread)
+            .bind(&ts)
+            .bind(&ts)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            let class = if i % 50 == 0 { "owner" } else { "fyi" };
+            sqlx::query(
+                "INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at)
+                 VALUES(?, ?, 'r', 'open', ?)",
+            )
+            .bind(&id)
+            .bind(class)
+            .bind(&ts)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let t0 = std::time::Instant::now();
+        let dismissed = reconcile_owner_threads(&pool).await.unwrap();
+        let reconcile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let now = DateTime::parse_from_rfc3339("2026-12-29T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = std::time::Instant::now();
+        let rows = digest_owner_rows(&pool, now).await.unwrap();
+        let digest_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = std::time::Instant::now();
+        for k in 0..50usize {
+            let _ = earlier_in_thread(
+                &pool,
+                "item-059999",
+                "kakao",
+                &format!("kakao:room-{}", k % 300),
+                "2026-12-29T00:00:00Z",
+            )
+            .await
+            .unwrap();
+        }
+        let earlier_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "10WH_BENCH ferryx-hub-ops inbox_60k reconcile_ms={reconcile_ms:.3} dismissed={dismissed} digest_ms={digest_ms:.3} digest_rows={} earlier_x50_ms={earlier_ms:.3}",
+            rows.len()
+        );
+    }
 }
