@@ -634,9 +634,11 @@ export function useMahoBrowserShell({
   const [thumbnails, setThumbnails] = useState<Readonly<Record<string, string>>>({});
 
   useEffect(() => {
+    const MAX_THUMBNAIL_ENTRIES = 32;
     let disposed = false;
     let unsupported = false;
     let previousId = selectFocusedBrowserId(store.getState());
+    let previousTabs = store.getState().tabs;
     const inFlight = new Set<string>();
     const recapture = new Set<string>();
     const isPrivateTab = (tab: { private?: boolean; profileId?: string } | undefined) =>
@@ -650,7 +652,19 @@ export function useMahoBrowserShell({
         const data = await captureBrowserThumbnail(browserId);
         const latestTab = store.getState().tabs[browserId];
         if (!disposed && latestTab && !isPrivateTab(latestTab)) {
-          setThumbnails((current) => ({ ...current, [browserId]: data }));
+          setThumbnails((current) => {
+            const keys = Object.keys(current);
+            const hasKey = Object.prototype.hasOwnProperty.call(current, browserId);
+            let skip = hasKey ? 0 : Math.max(0, keys.length + 1 - MAX_THUMBNAIL_ENTRIES);
+            const next: Record<string, string> = {};
+            for (const key of keys) {
+              if (key === browserId) continue;
+              if (skip > 0) { skip -= 1; continue; }
+              next[key] = current[key];
+            }
+            next[browserId] = data;
+            return next;
+          });
         }
       } catch (error) {
         const code = error && typeof error === "object" && "code" in error ? error.code : null;
@@ -666,8 +680,11 @@ export function useMahoBrowserShell({
       const nextId = selectFocusedBrowserId(next);
       if (previousId && previousId !== nextId) void refresh(previousId);
       previousId = nextId;
+      if (next.tabs === previousTabs) return;
+      previousTabs = next.tabs;
       setThumbnails((current) => {
         const ids = Object.keys(current);
+        if (ids.length === 0) return current;
         return ids.some((id) => !next.tabs[id] || isPrivateTab(next.tabs[id]))
           ? Object.fromEntries(ids.filter((id) => next.tabs[id] && !isPrivateTab(next.tabs[id])).map((id) => [id, current[id]]))
           : current;
