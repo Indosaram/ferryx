@@ -572,7 +572,10 @@ async fn a_moved_owner_session_with_cleared_cwd_uses_local_home_and_seeds() {
     let launch = rig.host.state().launches.last().unwrap().clone();
     assert!(launch.resume.is_none());
     let expected_home = crate::hub_env::home_dir().expect("home dir");
-    assert_eq!(launch.cwd, expected_home.to_string_lossy());
+    assert_eq!(
+        rig.sessions.load("default").await.unwrap().cwd,
+        expected_home.to_string_lossy()
+    );
     let seed = std::fs::read_to_string(launch.instructions_file.expect("seeded file")).unwrap();
     assert!(seed.contains("look at the build"), "{seed}");
 }
