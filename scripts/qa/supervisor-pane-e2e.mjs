@@ -107,6 +107,7 @@ const spec = (name, index) => ({
   relay_port: RELAY_PORT,
   chat_port: CHAT_PORT,
   tracker_port: 28990 + index,
+  gateway_port: 28995 + index,
   namespaces: false,
   daemon: binary('ferryx-cli'),
   cli: binary('ferryx-cli'),
@@ -137,7 +138,10 @@ class Machine {
   async boot() {
     await this.call('prepare');
     await this.call('seed', { from: args['agent-home'] });
-    await this.call('write', { path: 'home/.ferryx/hub/env', private: true, text: `SLACK_APP_TOKEN=${SLACK.app}\nSLACK_BOT_TOKEN=${SLACK.bot}\nFERRYX_HUB_SLACK_API=http://127.0.0.1:${CHAT_PORT}\nFERRYX_HUB_SLACK_OWNER=UPSLOWNER\nSLACK_HOME_CHANNEL=CPSLHOME\nSLACK_ALLOWED_USERS=UMEMBER\n` });
+    const diskFloor = process.env.FERRYX_HUB_LANE_MIN_FREE_DISK_GB
+      ? `FERRYX_HUB_LANE_MIN_FREE_DISK_GB=${process.env.FERRYX_HUB_LANE_MIN_FREE_DISK_GB}\n`
+      : '';
+    await this.call('write', { path: 'home/.ferryx/hub/env', private: true, text: `SLACK_APP_TOKEN=${SLACK.app}\nSLACK_BOT_TOKEN=${SLACK.bot}\nFERRYX_HUB_SLACK_API=http://127.0.0.1:${CHAT_PORT}\nFERRYX_HUB_SLACK_OWNER=UPSLOWNER\nSLACK_HOME_CHANNEL=CPSLHOME\nSLACK_ALLOWED_USERS=UMEMBER\n${diskFloor}` });
     await this.call('start', { timeout: 120 }, 150);
   }
   async setup() {
@@ -262,7 +266,14 @@ let accountReady;
 const account = () => (accountReady ??= (async () => {
   await host('spawn', relayArgs());
   await b.boot();
-  for (const machine of [a, b]) await signIn(machine);
+  for (const machine of [a, b]) {
+    await signIn(machine);
+    await until(`${machine.name} has its relay`, async () => {
+      const remote = JSON.parse(await machine.cli('remote', 'status', '--json'));
+      const listed = JSON.parse(await machine.cli('supervisor', 'bots', 'list', '--json'));
+      return remote.relayConnected === true && !listed.registryError && listed.machineId && listed.machineId !== 'local';
+    }, 60);
+  }
 })());
 
 /** Every check names the IS row it proves. Checks run in this order. */
@@ -387,10 +398,28 @@ const checks = [
   }],
   ['IS-6', 'daily limit holds work, then it starts once', async () => {
     const before = await goals();
+    const [project] = await a.sql("SELECT project_id FROM supervisor_projects WHERE name = 'ALPHA'");
+    need(project?.[0], 'project ALPHA not found');
     await a.converse('is6-limit', 'limit day 1');
     let goal;
     try {
-      await a.converse('is6-limit-task', 'Submit a task for project ALPHA with your work tools: create limited.txt containing LIMITED.');
+      const refused = await a.ask({ type: 'supervisorConverseV1', text: 'Answer OK.', mentions: [], requestId: 'is6-limit-refused' }, 60);
+      need(refused.type === 'error' && String(refused.message ?? '').includes('daily usage limit'), `is6-limit-refused was not refused by the daily limit: ${JSON.stringify(refused).slice(0, 400)}`);
+      await a.request({
+        type: 'supervisorDispatch',
+        request: {
+          action: 'submit',
+          messageId: 'is6-limit-goal',
+          body: 'Create limited.txt containing LIMITED.',
+          work: {
+            projectId: project[0],
+            title: 'Create limited.txt',
+            instruction: 'Create limited.txt in the repository root containing LIMITED.',
+            requirements: [{ id: 'limited', text: 'limited.txt contains LIMITED', verifier: 'test -f limited.txt && grep -qx LIMITED limited.txt' }],
+            operations: ['edit', 'test', 'commit'],
+          },
+        },
+      }, 'supervisorDispatchOk');
       goal = await newGoal(before);
       await until(`goal ${goal} is held by the limit`, async () => (await a.sql("SELECT 1 FROM supervisor_goals g LEFT JOIN supervisor_goal_runs r ON r.goal_id = g.goal_id WHERE g.goal_id = ? AND (instr(COALESCE(g.state_detail, ''), 'usage limit') > 0 OR instr(COALESCE(r.queued_reason, ''), 'usage limit') > 0)", [goal])).length, 300);
       const early = (await a.sql("SELECT COUNT(*) FROM supervisor_goal_runs WHERE goal_id = ? AND state != 'queued'", [goal]))[0][0];

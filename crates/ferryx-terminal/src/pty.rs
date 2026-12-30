@@ -243,6 +243,9 @@ const NEUTRAL_OWNER_ENV: &[&str] = &[
     "USER",
     "LOGNAME",
     "USERNAME",
+    // Reach this daemon's own socket (never the host's default daemon when isolated), so vault-off
+    // barring applies to the pane here.
+    "FERRYX_RUNTIME_DIR",
     // The terminal the pane is: the daemon sets `TERM` itself only when its own is missing or
     // `dumb`, so a kept one must survive, with where its description is found.
     "TERM",
@@ -863,6 +866,7 @@ mod vault_env_tests {
     fn the_terminal_proxy_and_certificates_pass_and_owner_access_does_not() {
         for key in [
             "TERM",
+            "FERRYX_RUNTIME_DIR",
             "https_proxy",
             "NO_PROXY",
             "SSL_CERT_FILE",

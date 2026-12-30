@@ -188,8 +188,9 @@ class Ferryx {
   async daemonAsk(request) {
     const tokenPath = join(this.runtime, "daemon.token");
     const token = process.platform === "win32" && existsSync(tokenPath) ? readFileSync(tokenPath, "utf8").trim() : null;
-    const hello = { type: "handshake", version: 7, ...(token ? { token } : {}) };
-    const payload = `${JSON.stringify(hello)}\n${JSON.stringify(request)}\n`;
+    const hello = { type: "handshake", version: 6, ...(token ? { token } : {}) };
+    const helloLine = `${JSON.stringify(hello)}\n`;
+    const reqLine = `${JSON.stringify(request)}\n`;
     const target =
       process.platform === "win32"
         ? { hostname: "127.0.0.1", port: Number(readFileSync(join(this.runtime, "daemon.port"), "utf8").trim().split(":").at(-1)) }
@@ -207,7 +208,7 @@ class Ferryx {
         ...target,
         socket: {
           open(sock) {
-            sock.write(payload);
+            sock.write(helloLine);
           },
           data(sock, chunk) {
             buf += new TextDecoder().decode(chunk);
@@ -223,6 +224,7 @@ class Ferryx {
                   done(rejectDone, new Error(`daemon handshake failed: ${line}`));
                   return;
                 }
+                sock.write(reqLine);
               } else {
                 sock.end();
                 done(resolveDone, msg);
