@@ -3,6 +3,7 @@
 //! child in its own directories; the owner's daemon, runtime directory and accounts are never
 //! touched.
 
+mod batched_close_tests;
 mod harness;
 mod scenarios;
 
