@@ -5,11 +5,13 @@
 //!
 //! - **Read receipt and first answer.** The adapter reacts to the owner's message (an "eyes"
 //!   reaction, or Telegram's typing action where reactions are not available) and opens an
-//!   obligation. A message nothing answered within 60 seconds gets a holding line, at most three,
-//!   one a minute, inside the first 30 minutes.
+//!   obligation. A message nothing answered within 60 seconds gets a holding line inside the
+//!   first 30 minutes, and another only when the reason it waits changes (at most three); the
+//!   request is checked once a minute.
 //! - **Holding lines read like a person wrote them.** In the owner's language (detected from the
-//!   request; Korean by default), they say what is happening: the goal and the step it is at, or
-//!   that the supervisor is still thinking. Never a raw status name.
+//!   request; Korean by default), they say what is happening: the goal and the step it is at, why
+//!   the message is not typed yet in the words the app shows ([`crate::supervisor::wait_words`]),
+//!   or, once it is typed, that the supervisor is still thinking. Never a raw status name.
 //! - **Progress while work runs.** Once the holding lines are done (the owner was answered, or
 //!   all three went out) and the request admitted a goal that is still running, its thread gets
 //!   a progress line every 15 minutes until the goal settles, never more than one per 15
@@ -45,18 +47,14 @@ const REMINDER_LIMIT: i64 = 3;
 const PROGRESS_EVERY_SECS: i64 = 15 * 60;
 /// A progress phase is re-armed after a restart only for requests this recent.
 const PROGRESS_REARM_SECS: i64 = 24 * 60 * 60;
-/// Cataly discord-outbound rule 35: at most 5 requests in a continuation notice.
-pub const NOTICE_LIMIT: usize = 5;
-/// Cataly rule 35: each request causes at most 3 continuations.
-pub const CONTINUATION_LIMIT: i64 = 3;
-/// Cataly rule 34: only the 200 newest obligations count.
-pub const KEEP_NEWEST: i64 = 200;
 /// The first characters of a request kept for the continuation notice (Cataly: 500 units).
 const REQUEST_TEXT_CHARS: usize = 500;
-/// A request quoted in the continuation notice is cut to this many characters.
-const NOTICE_QUOTE_CHARS: usize = 160;
 /// A goal title in a holding or progress line is cut to this many characters.
 const TITLE_CHARS: usize = 80;
+
+/// The `turn_status` of a request whose turn shows the owner a question and waits for his
+/// answer: no holding line is posted while it is open (Q-1).
+pub const QUESTION_OPEN: &str = "question";
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Obligation {
@@ -77,6 +75,8 @@ pub struct Obligation {
     pub request_text: String,
     pub continuations: i64,
     pub last_progress_at: Option<String>,
+    /// The last holding line posted.
+    pub holding_text: Option<String>,
 }
 
 impl Obligation {
@@ -207,8 +207,8 @@ fn short(text: &str, limit: usize) -> String {
 }
 
 /// The holding line of an owner message nothing has answered yet: what is happening, in the
-/// owner's language. `turn_status` is the obligation's own status (`queued` while the message
-/// waits behind another turn); `goal` is the work the message admitted, when it did.
+/// owner's language. `turn_status` is the obligation's own status (`queued` until a turn takes
+/// the message); `goal` is the work the message admitted, when it did.
 pub fn holding_line(
     language: OwnerLanguage,
     turn_status: &str,
@@ -233,14 +233,15 @@ pub fn holding_line(
             }
         };
     }
+    // `queued` is also the status of a message nothing has picked up yet, so the line claims
+    // nothing about a conversation ahead of it (LV-3).
     match (language, turn_status) {
         (OwnerLanguage::Korean, "queued") => {
-            "메시지 받았어요. 앞의 대화를 마치는 대로 바로 답할게요.".to_owned()
+            "메시지 받았어요. 답을 준비하는 대로 바로 보낼게요.".to_owned()
         }
         (OwnerLanguage::Korean, _) => "생각 중이에요. 정리되는 대로 바로 답할게요.".to_owned(),
         (OwnerLanguage::English, "queued") => {
-            "Got your message. I'll answer as soon as the conversation ahead of it is done."
-                .to_owned()
+            "Got your message. I'll answer as soon as I can.".to_owned()
         }
         (OwnerLanguage::English, _) => {
             "Still thinking about it. I'll answer as soon as I have it.".to_owned()
@@ -413,6 +414,27 @@ pub async fn load(pool: &SqlitePool, id: i64) -> crate::error::Result<Option<Obl
     )
 }
 
+/// The supervisor's message route posted the answer to this request itself: it is answered and
+/// delivered, so no holding line follows and nothing answers it again.
+pub async fn answered_by_route(
+    pool: &SqlitePool,
+    adapter: &str,
+    source_message_id: &str,
+) -> crate::error::Result<()> {
+    sqlx::query(
+        "UPDATE owner_answer_obligations
+            SET answered_at = ?, turn_status = 'answered', delivery_state = 'delivered',
+                last_error = NULL, retry_at = NULL
+          WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL",
+    )
+    .bind(Utc::now().to_rfc3339())
+    .bind(adapter)
+    .bind(source_message_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Answers a request outright, for tests that need an answered one.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn mark_answered(
@@ -482,17 +504,43 @@ pub async fn related_goal(
     }))
 }
 
-/// The holding line of `ob` as it stands now.
+/// The holding line of a message not typed into its turn yet: why it waits, in the app's words.
+pub fn waiting_line(language: OwnerLanguage, reason: &str) -> String {
+    let korean = language == OwnerLanguage::Korean;
+    let words = crate::supervisor::wait_words::words(reason, korean).trim_end_matches('.');
+    if korean {
+        format!("아직 에이전트에게 전달하지 않았어요: {words}.")
+    } else {
+        format!("Not given to the agent yet: {words}.")
+    }
+}
+
+/// The holding line of `ob` as it stands now. "Still thinking" only once its message is typed.
 async fn holding_text(pool: &SqlitePool, ob: &Obligation) -> String {
+    use crate::supervisor::messages::Waiting;
+    let language = OwnerLanguage::from_code(&ob.language);
     let goal = related_goal(pool, ob).await.unwrap_or_else(|error| {
         tracing::warn!(%error, "the goal of an owner request was not read for its holding line");
         None
     });
-    holding_line(
-        OwnerLanguage::from_code(&ob.language),
-        &ob.turn_status,
-        goal.as_ref(),
-    )
+    if goal
+        .as_ref()
+        .is_some_and(|goal| !goal.title.trim().is_empty())
+    {
+        return holding_line(language, &ob.turn_status, goal.as_ref());
+    }
+    let waiting = crate::supervisor::messages::waiting_of(pool, &ob.source_message_id)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "an owner request's message was not read for its holding line");
+            None
+        });
+    match waiting {
+        Some(Waiting::Typed) => holding_line(language, "running", None),
+        Some(Waiting::Held(reason)) => waiting_line(language, &reason),
+        Some(Waiting::Queued) => holding_line(language, "queued", None),
+        None => holding_line(language, &ob.turn_status, None),
+    }
 }
 
 fn parse_time(raw: &str) -> crate::error::Result<DateTime<Utc>> {
@@ -510,12 +558,14 @@ pub async fn run_obligation_timer(
     run_progress(&pool, id, notifier.as_ref()).await
 }
 
-/// Up to three holding lines, one a minute, while nothing answered the request.
+/// Holding lines while nothing answered the request: checked once a minute, posted when the
+/// line differs from the last one posted (its message's reason changed), at most three.
 async fn run_holding(
     pool: &SqlitePool,
     id: i64,
     notifier: &dyn ObligationNotifier,
 ) -> crate::error::Result<()> {
+    let mut checked: Option<DateTime<Utc>> = None;
     loop {
         let Some(ob) = load(pool, id).await? else {
             return Ok(());
@@ -524,13 +574,13 @@ async fn run_holding(
             return Ok(());
         }
         let admitted = parse_time(&ob.admitted_at)?;
-        let mut deadline =
-            admitted + chrono::Duration::seconds(HOLDING_AFTER_SECS * (ob.reminded_count + 1));
-        if let Some(last) = &ob.last_reminded_at {
-            // A timer re-armed after a restart never posts the lines it missed in one burst.
-            deadline =
-                deadline.max(parse_time(last)? + chrono::Duration::seconds(HOLDING_AFTER_SECS));
-        }
+        let every = chrono::Duration::seconds(HOLDING_AFTER_SECS);
+        // A timer re-armed after a restart never posts the lines it missed in one burst.
+        let last = ob.last_reminded_at.as_deref().map(parse_time).transpose()?;
+        let deadline = [last, checked]
+            .into_iter()
+            .flatten()
+            .fold(admitted + every, |due, at| due.max(at + every));
         let cutoff = admitted + chrono::Duration::seconds(REMINDER_WINDOW_SECS);
         if deadline >= cutoff {
             return Ok(());
@@ -545,22 +595,35 @@ async fn run_holding(
         let Some(current) = load(pool, id).await? else {
             return Ok(());
         };
-        if !current.awaits_turn() {
+        if !current.awaits_turn() || current.reminded_count >= REMINDER_LIMIT {
             return Ok(());
         }
         let now = Utc::now();
         if now >= cutoff {
             return Ok(());
         }
-        // Claim the slot this timer waited for, not the one it reads after waking: an
-        // overlapping timer that already posted it has advanced the count, and claiming the
-        // advanced count would post the next line long before its deadline.
-        let claimed = sqlx::query("UPDATE owner_answer_obligations SET reminded_count = reminded_count + 1, last_reminded_at = ? WHERE id = ? AND answered_at IS NULL AND reminded_count = ?")
-            .bind(now.to_rfc3339()).bind(id).bind(ob.reminded_count).execute(pool).await?;
+        checked = Some(now);
+        let text = holding_text(pool, &current).await;
+        if current.holding_text.as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        // Claimed against the line and count this timer read: an overlapping timer that posted
+        // first has changed them, and this one posts nothing.
+        let claimed = sqlx::query(
+            "UPDATE owner_answer_obligations
+                SET reminded_count = reminded_count + 1, last_reminded_at = ?, holding_text = ?
+              WHERE id = ? AND answered_at IS NULL AND reminded_count = ? AND holding_text IS ?",
+        )
+        .bind(now.to_rfc3339())
+        .bind(&text)
+        .bind(id)
+        .bind(current.reminded_count)
+        .bind(&current.holding_text)
+        .execute(pool)
+        .await?;
         if claimed.rows_affected() == 0 {
             return Ok(());
         }
-        let text = holding_text(pool, &current).await;
         if !notifier.send_holding(&current, &text).await? {
             return Ok(());
         }
@@ -614,12 +677,11 @@ async fn run_progress(
         let Some(ob) = load(pool, id).await? else {
             return Ok(());
         };
-        // Still in the holding phase: a message nobody answered that has holding lines left.
+        // Still in the holding phase: a message nobody answered, with holding lines left, inside
+        // its first 30 minutes.
         if ob.answered_at.is_none() && ob.reminded_count < REMINDER_LIMIT {
             let admitted = parse_time(&ob.admitted_at)?;
-            let next =
-                admitted + chrono::Duration::seconds(HOLDING_AFTER_SECS * (ob.reminded_count + 1));
-            if next < admitted + chrono::Duration::seconds(REMINDER_WINDOW_SECS) {
+            if Utc::now() < admitted + chrono::Duration::seconds(REMINDER_WINDOW_SECS) {
                 return Ok(());
             }
         }
@@ -772,7 +834,7 @@ pub async fn reconstruct_pending_obligations(
     notifier: Arc<dyn ObligationNotifier>,
 ) -> crate::error::Result<tokio::task::JoinSet<()>> {
     let now = Utc::now();
-    let obligations: Vec<Obligation> = sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE answered_at IS NULL AND turn_status IN ('queued', 'running', 'unanswered') AND reminded_count < ? ORDER BY admitted_at")
+    let obligations: Vec<Obligation> = sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE answered_at IS NULL AND turn_status IN ('queued', 'running', 'question', 'unanswered') AND reminded_count < ? ORDER BY admitted_at")
         .bind(REMINDER_LIMIT).fetch_all(pool).await?;
     let mut pending: Vec<Obligation> = obligations
         .into_iter()
@@ -787,11 +849,13 @@ pub async fn reconstruct_pending_obligations(
     let recent = (now - chrono::Duration::seconds(PROGRESS_REARM_SECS)).to_rfc3339();
     let progressing: Vec<Obligation> = sqlx::query_as(
         "SELECT * FROM owner_answer_obligations
-          WHERE (answered_at IS NOT NULL OR reminded_count >= ?)
+          WHERE (answered_at IS NOT NULL OR reminded_count >= ?
+                 OR julianday(admitted_at) <= julianday(?))
             AND julianday(admitted_at) > julianday(?)
           ORDER BY admitted_at",
     )
     .bind(REMINDER_LIMIT)
+    .bind((now - chrono::Duration::seconds(REMINDER_WINDOW_SECS)).to_rfc3339())
     .bind(recent)
     .fetch_all(pool)
     .await?;
@@ -814,111 +878,6 @@ pub async fn reconstruct_pending_obligations(
         }));
     }
     Ok(timers)
-}
-
-/// One continuation of a lead turn that settled with owner requests still open.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Continuation {
-    /// The message the lead continues with.
-    pub notice: String,
-    /// The (adapter, source message id) of every request the notice covers; a delivered answer
-    /// to the continuation answers all of them.
-    pub requests: Vec<(String, String)>,
-}
-
-/// Cataly discord-outbound rule 35, for one conversation (and thread, where the adapter has
-/// threads): when its lead turn settled and
-/// requests there are still open, the turn continues once with a notice listing at most
-/// [`NOTICE_LIMIT`] of them (newest first, quoted) and how many more exist. A request older
-/// than 30 minutes, one that already caused [`CONTINUATION_LIMIT`] continuations, one outside the
-/// [`KEEP_NEWEST`] newest obligations, one still waiting for its own turn, one the owner
-/// stopped and one whose answer is in doubt (it may have reached the owner) are left out.
-/// Every listed request counts one continuation.
-pub async fn take_continuation(
-    pool: &SqlitePool,
-    adapter: &str,
-    conversation_id: &str,
-    thread_id: Option<&str>,
-    now: DateTime<Utc>,
-) -> crate::error::Result<Option<Continuation>> {
-    let window_start = (now - chrono::Duration::seconds(REMINDER_WINDOW_SECS)).to_rfc3339();
-    let open: Vec<Obligation> = sqlx::query_as(
-        "SELECT * FROM owner_answer_obligations
-          WHERE adapter = ? AND conversation_id = ? AND thread_id IS ? AND answered_at IS NULL
-            AND turn_status = ? AND delivery_state <> 'uncertain' AND continuations < ?
-            AND julianday(admitted_at) > julianday(?)
-            AND id IN (SELECT id FROM owner_answer_obligations
-                        ORDER BY julianday(admitted_at) DESC, id DESC LIMIT ?)
-          ORDER BY julianday(admitted_at) DESC, id DESC",
-    )
-    .bind(adapter)
-    .bind(conversation_id)
-    .bind(thread_id)
-    .bind(UNANSWERED)
-    .bind(CONTINUATION_LIMIT)
-    .bind(window_start)
-    .bind(KEEP_NEWEST)
-    .fetch_all(pool)
-    .await?;
-    if open.is_empty() {
-        return Ok(None);
-    }
-    let mut tx = pool.begin().await?;
-    for ob in &open {
-        sqlx::query(
-            "UPDATE owner_answer_obligations SET continuations = continuations + 1 WHERE id = ?",
-        )
-        .bind(ob.id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    for ob in open
-        .iter()
-        .filter(|ob| ob.continuations + 1 >= CONTINUATION_LIMIT)
-    {
-        tracing::info!(
-            obligation_id = ob.id,
-            "owner request reached its last lead continuation"
-        );
-    }
-    Ok(Some(Continuation {
-        notice: continuation_notice(&open),
-        requests: open
-            .iter()
-            .map(|ob| (ob.adapter.clone(), ob.source_message_id.clone()))
-            .collect(),
-    }))
-}
-
-/// The notice text: at most [`NOTICE_LIMIT`] requests with their time and quoted text, then
-/// `(+N more)`.
-fn continuation_notice(open: &[Obligation]) -> String {
-    let mut lines = vec![
-        "[hub notice] Your last turn ended without answering these owner requests. Answer each \
-         one now in this reply; if work is still running, say what it is doing and when it \
-         will be done. Do not promise an answer later without giving one."
-            .to_owned(),
-    ];
-    for ob in open.iter().take(NOTICE_LIMIT) {
-        let at = DateTime::parse_from_rfc3339(&ob.admitted_at)
-            .map(|at| at.with_timezone(&Utc).format("%H:%M UTC").to_string())
-            .unwrap_or_else(|_| ob.admitted_at.clone());
-        let quoted = short(&ob.request_text, NOTICE_QUOTE_CHARS);
-        let quoted = if quoted.is_empty() {
-            "(no text kept)".to_owned()
-        } else {
-            quoted
-        };
-        lines.push(format!(
-            "- {at} {} {}: \"{quoted}\"",
-            ob.adapter, ob.source_message_id
-        ));
-    }
-    if open.len() > NOTICE_LIMIT {
-        lines.push(format!("(+{} more)", open.len() - NOTICE_LIMIT));
-    }
-    lines.join("\n")
 }
 
 #[cfg(test)]

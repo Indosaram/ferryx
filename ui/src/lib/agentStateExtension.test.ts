@@ -12,7 +12,7 @@ const EXTENSION_PATH = path.resolve(
   "../../../src-tauri/resources/agent-extensions/ferryx-agent-state.ts",
 );
 
-type Captured = { state: string; detail?: string; agent?: string; providerSession?: unknown };
+type Captured = { state: string; detail?: string; agent?: string; permissions?: unknown[]; providerSession?: unknown };
 
 const captured: Captured[] = [];
 let moduleCounter = 0;
@@ -110,9 +110,9 @@ describe("ferryx-agent-state extension", () => {
       socket.on("close", () => {
         for (const line of buffer.split("\n")) {
           if (line.trim().length === 0) continue;
-          const payload = JSON.parse(line) as { type?: string; state?: string; detail?: string; agent?: string; providerSession?: unknown };
+          const payload = JSON.parse(line) as { type?: string; state?: string; detail?: string; agent?: string; permissions?: unknown[]; providerSession?: unknown };
           if (payload.type === "agentState" && typeof payload.state === "string") {
-            recordCapture({ state: payload.state, detail: payload.detail, agent: payload.agent, providerSession: payload.providerSession });
+            recordCapture({ state: payload.state, detail: payload.detail, agent: payload.agent, permissions: payload.permissions, providerSession: payload.providerSession });
           }
         }
       });
@@ -175,6 +175,35 @@ describe("ferryx-agent-state extension", () => {
 
     await waitFor(() => captured.at(-1)?.state === "working");
     expect(captured.at(-1)?.detail).toBeUndefined();
+  });
+
+  it("an open permission dialog publishes blocked with what it asks to run, until answered", async () => {
+    const load = await loadExtension();
+    const h = makeHarness();
+    load(h.pi);
+
+    h.emit("session_start", h.tuiCtx);
+    h.emit("agent_start", h.tuiCtx);
+    await waitFor(() => captured.length >= 1);
+
+    const metadata = { command: "rm -rf build", toolName: "bash" };
+    h.bus("permission_asked", { id: "per-1", sessionID: "s-1", permission: "bash", metadata });
+
+    await waitFor(() => captured.at(-1)?.state === "blocked");
+    expect(captured.at(-1)?.detail).toBe("Allow bash: rm -rf build");
+    expect(captured.at(-1)?.permissions).toEqual([
+      { id: "per-1", sessionId: "s-1", permission: "bash", tool: "bash", input: metadata },
+    ]);
+
+    // A second request leaves the state blocked, and must still be reported.
+    h.bus("permission_asked", { id: "per-2", sessionID: "s-1", permission: "read", metadata: {} });
+    await waitFor(() => captured.at(-1)?.permissions?.length === 2);
+    h.bus("permission_replied", { requestID: "per-2", reply: "once" });
+
+    h.bus("permission_replied", { requestID: "per-1", reply: "once" });
+
+    await waitFor(() => captured.at(-1)?.state === "working");
+    expect(captured.at(-1)?.permissions).toEqual([]);
   });
 
   it("a question keeps naming the conversation it was asked in", async () => {
@@ -255,6 +284,58 @@ describe("ferryx-agent-state extension", () => {
 
     await waitFor(() => captured.at(-1)?.state === "idle");
     expect(captured.at(-1)?.detail).toBeUndefined();
+  });
+
+  // A turn that ends (finished or stopped) with background work still running reports isIdle()
+  // false during agent_settled. The agent takes typed input then, so it must read idle, or the
+  // daemon holds the next message until the background work ends.
+  it("a settled turn that left background work reads idle", async () => {
+    const load = await loadExtension();
+    const h = makeHarness();
+    load(h.pi);
+
+    h.emit("session_start", h.tuiCtx);
+    h.emit("agent_start", h.tuiCtx);
+    await waitFor(() => captured.at(-1)?.state === "working");
+
+    h.emit("agent_settled", { mode: "tui", isIdle: () => false });
+
+    await waitFor(() => captured.at(-1)?.state === "idle");
+  });
+
+  // sps-fix3-queue, nirvana-build: after a hand-over maho hot-reloaded this file. The new copy
+  // never saw `session_start`, so it reported nothing and the daemon kept the retired copy's
+  // reading; the next message waited AGENT_BUSY.
+  it("a copy loaded by a reload inside a running session reports from its first run event", async () => {
+    const load = await loadExtension();
+    const h = makeHarness();
+    load(h.pi);
+
+    h.emit("agent_start", h.tuiCtx);
+    await waitFor(() => captured.at(-1)?.state === "working");
+
+    h.emit("agent_settled", { mode: "tui", isIdle: () => true });
+    await waitFor(() => captured.at(-1)?.state === "idle");
+  });
+
+  // maho printed "This extension ctx is stale after session replacement or reload" for every read
+  // of a retired context. A handler that throws there is an agent-visible error and reports nothing.
+  it("a retired context never throws and a live one still reports", async () => {
+    const load = await loadExtension();
+    const h = makeHarness();
+    load(h.pi);
+    const stale = new Proxy({}, {
+      get() {
+        throw new Error("This extension ctx is stale after session replacement or reload");
+      },
+    });
+
+    expect(() => h.emit("session_start", stale)).not.toThrow();
+    expect(() => h.emit("agent_start", stale)).not.toThrow();
+    expect(() => h.emit("agent_settled", stale)).not.toThrow();
+
+    h.emit("agent_start", h.tuiCtx);
+    await waitFor(() => captured.at(-1)?.state === "working");
   });
 
   // omo and pi (senpi) share one extensions directory when SENPI_CODING_AGENT_DIR=~/.omo/agent,

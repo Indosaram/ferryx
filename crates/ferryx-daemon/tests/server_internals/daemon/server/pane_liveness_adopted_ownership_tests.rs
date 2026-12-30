@@ -9,6 +9,7 @@ fn worktree(slug: &str) -> WorktreeIdentity {
 
 fn owner_record(workspace_id: &str, worktree: Option<WorktreeIdentity>) -> StoredSessionMeta {
     StoredSessionMeta {
+        created_at_unix_ms: None,
         lineage: None,
         spawned_agent: None,
         continuity_not_saved: false,
@@ -29,6 +30,8 @@ fn owner_record(workspace_id: &str, worktree: Option<WorktreeIdentity>) -> Store
             startup: None,
             requested_session_id: None,
         },
+        launch_profile: None,
+        pane_name: None,
     }
 }
 

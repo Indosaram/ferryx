@@ -49,10 +49,7 @@ const imageReceipt = {
 const queuedRow = (id: string, text: string) => ({
   id,
   text,
-  ownerId: "o",
-  epoch: "1",
-  phase: "queued" as const,
-  requestId: null,
+  state: "queued" as const,
 });
 
 function pasteEvent(init: { text?: string; files?: File[] }) {

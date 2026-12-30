@@ -1,7 +1,9 @@
 // The supervisor's words, shared by the desktop workspace, the sidebar panel, the wide remote
 // and the phone, so one thing has one name on every surface.
 
-export const SUPERVISOR_COPY = {
+import { localized, resolveMailLanguage } from '../../mail/app/i18n/language';
+
+const SUPERVISOR_EN = {
   title: 'Supervisor',
   needsYou: 'Needs you',
   nothingNeedsYou: 'Nothing needs you',
@@ -32,7 +34,43 @@ export const SUPERVISOR_COPY = {
   loading: 'Loading supervisor…',
   tryAgain: 'Try again',
   noSessions: 'No active sessions yet.',
-} as const;
+};
+
+export const SUPERVISOR_COPY = localized<typeof SUPERVISOR_EN>({
+  en: SUPERVISOR_EN,
+  ko: {
+    title: '수퍼바이저',
+    needsYou: '확인 필요',
+    nothingNeedsYou: '확인할 항목이 없습니다',
+    questionsShowHere: '질문이 오면 여기에 표시됩니다.',
+    inProgress: '진행 중',
+    doneToday: '오늘 자동으로 처리함',
+    doneTodayEmpty: '오늘 자동으로 처리한 것이 없습니다.',
+    allSessions: '모든 세션',
+    waitingForYou: '내 답변 대기 중',
+    running: '실행 중',
+    runningNow: '지금 실행 중',
+    finished: '완료',
+    work: '작업',
+    rules: '규칙',
+    conversation: '대화',
+    stuck: '응답 없는 세션',
+    stop: '중지',
+    stopping: '중지 중',
+    cancel: '취소',
+    undo: '되돌리기',
+    pause: '수퍼바이저 일시 중지',
+    resume: '수퍼바이저 재개',
+    paused: '수퍼바이저 일시 중지됨',
+    pausedDetail: '재개할 때까지 답변이나 재시도를 하지 않습니다.',
+    pausedNotice: '수퍼바이저를 일시 중지했습니다. 답변이나 재시도를 하지 않습니다.',
+    resumedNotice: '수퍼바이저를 재개했습니다.',
+    openTerminal: '터미널 열기',
+    loading: '수퍼바이저 불러오는 중…',
+    tryAgain: '다시 시도',
+    noSessions: '아직 실행 중인 세션이 없습니다.',
+  },
+});
 
 /** Memory sync in the synced memory drawer. */
 export const MEMORY_SYNC_COPY = {
@@ -69,11 +107,11 @@ export const MEMORY_SYNC_COPY = {
 
 /** "Undone: <summary>" after an accepted undo. */
 export function undoneNotice(summary: string): string {
-  return `Undone: ${summary}`;
+  return resolveMailLanguage() === 'ko' ? `되돌렸습니다: ${summary}` : `Undone: ${summary}`;
 }
 
 /** "Stopped <title>" after an accepted stop. */
 export function stoppedNotice(title: string): string {
-  return `Stopped ${title}`;
+  return resolveMailLanguage() === 'ko' ? `중지했습니다: ${title}` : `Stopped ${title}`;
 }
 

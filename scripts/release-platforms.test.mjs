@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readFileSync, chmodSync, readdirSync, statSync, cpSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 
@@ -28,8 +28,6 @@ import {
   submitForNotarization,
   recreateDmgFromApp,
   finalizeMacosBundle,
-  machoEntitlements,
-  BUN_ENTITLEMENTS,
   verifyMacosFfmpegBundle,
   packageMacosCliBundle,
   importMacosPrebuilt,
@@ -38,7 +36,6 @@ import {
 } from "./lib/release-platforms.mjs";
 import { parseReceipt } from "./lib/release-contract.mjs";
 import { quoteSh } from "./lib/release-hosts.mjs";
-import { REQUIRED_FILES as FAP_REQUIRED_FILES } from "./fetch-fap.mjs";
 import { writeRdClientArtifact } from "./fixtures/rd-client-artifact.mjs";
 
 test("macOS architecture gate accepts only a thin arm64 Mach-O", () => {
@@ -1611,11 +1608,10 @@ function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted", micDriver = 
   const appPath = join(macosDir, "Ferryx.app");
   mkdirSync(join(appPath, "Contents", "MacOS"), { recursive: true });
   writeFileSync(join(appPath, "Contents", "MacOS", "ferryx"), "macho:main");
-  const fapDir = join(appPath, "Contents", "Resources", "fap", "aarch64-apple-darwin");
-  for (const file of FAP_REQUIRED_FILES) {
-    mkdirSync(dirname(join(fapDir, file)), { recursive: true });
-    writeFileSync(join(fapDir, file), file === "bun/bun" ? "macho:fap-bun" : "text:fap");
-  }
+  const resourceDir = join(appPath, "Contents", "Resources", "runtime");
+  mkdirSync(resourceDir, { recursive: true });
+  writeFileSync(join(resourceDir, "tool"), "macho:tool");
+  writeFileSync(join(resourceDir, "LICENSE"), "text:resource");
   if (micDriver) {
     const driver = join(appPath, "Contents", "Resources", "drivers", "macos", "FerryxMic.driver", "Contents", "MacOS");
     mkdirSync(driver, { recursive: true });
@@ -1766,8 +1762,8 @@ test("finalizeMacosBundle: DMG is rebuilt from the signed+stapled app, so binari
     const fixture = createMacFinalizeFixture(tmp);
     const staleDmg = JSON.parse(readFileSync(fixture.dmgPath, "utf8"));
     assert.equal(
-      staleDmg["Contents/Resources/fap/aarch64-apple-darwin/bun/bun"],
-      "macho:fap-bun",
+      staleDmg["Contents/Resources/runtime/tool"],
+      "macho:tool",
       "fixture precondition: bundler DMG starts with unsigned binaries",
     );
 
@@ -1782,10 +1778,10 @@ test("finalizeMacosBundle: DMG is rebuilt from the signed+stapled app, so binari
     });
 
     const shippedDmg = JSON.parse(readFileSync(fixture.dmgPath, "utf8"));
-    const key = "Ferryx.app/Contents/Resources/fap/aarch64-apple-darwin/bun/bun";
-    assert.ok(key in shippedDmg, "DMG must contain the bundled bun");
-    assert.match(shippedDmg[key], /\+signed$/, "the bundled bun inside the DMG must come from the re-signed app");
-    assert.equal(shippedDmg["Ferryx.app/Contents/Resources/fap/aarch64-apple-darwin/fap-drivers/LICENSE"], "text:fap");
+    const key = "Ferryx.app/Contents/Resources/runtime/tool";
+    assert.ok(key in shippedDmg, "DMG must contain the bundled binary");
+    assert.match(shippedDmg[key], /\+signed$/, "the bundled binary inside the DMG must come from the re-signed app");
+    assert.equal(shippedDmg["Ferryx.app/Contents/Resources/runtime/LICENSE"], "text:resource");
     assert.match(shippedDmg["Ferryx.app/Contents/MacOS/ferryx"], /\+signed$/);
     assert.ok("Applications" in shippedDmg, "DMG must keep the /Applications drop target");
   } finally {
@@ -1815,8 +1811,8 @@ test("finalizeMacosBundle: orders DMG creation after app staple and before DMG n
     };
 
     const looseSign = indexOf(
-      (c) => c.startsWith("codesign --force") && c.includes("--timestamp") && c.endsWith("/bun/bun"),
-      "codesign of the bundled bun with --timestamp",
+      (c) => c.startsWith("codesign --force") && c.includes("--timestamp") && c.endsWith("/runtime/tool"),
+      "codesign of the bundled binary with --timestamp",
     );
     const appStaple = indexOf((c) => c.startsWith("xcrun stapler staple") && c.endsWith(".app"), "stapler staple app");
     const dmgCreate = indexOf((c) => c.startsWith("hdiutil create"), "hdiutil create for DMG");
@@ -1910,7 +1906,7 @@ test("finalizeMacosBundle: fails loudly when the sealed bundle does not deep-ver
         return {
           status: 1,
           stdout: "",
-          stderr: `${args[args.length - 1]}: a sealed resource is missing or invalid\nIn subcomponent: /tmp/Ferryx.app/Contents/MacOS/ferryx\nfile modified: Contents/Resources/fap/aarch64-apple-darwin/fap-drivers/LICENSE\n`,
+          stderr: `${args[args.length - 1]}: a sealed resource is missing or invalid\nIn subcomponent: /tmp/Ferryx.app/Contents/MacOS/ferryx\nfile modified: Contents/Resources/runtime/LICENSE\n`,
         };
       }
       return fixture.exec(command, args, opts);
@@ -1927,7 +1923,7 @@ test("finalizeMacosBundle: fails loudly when the sealed bundle does not deep-ver
           approveNotarization: true,
           exec,
         }),
-      /Sealed app bundle does not verify.*file modified: Contents\/Resources\/fap\/aarch64-apple-darwin\/fap-drivers\/LICENSE/s,
+      /Sealed app bundle does not verify.*file modified: Contents\/Resources\/runtime\/LICENSE/s,
     );
     assert.equal(
       fixture.calls.some((c) => c.startsWith("xcrun notarytool submit")),
@@ -2167,12 +2163,11 @@ writeFileSync(target + ".sig", sig);
 });
 
 
-test("finalizeMacosBundle: a bundled binary gets the Developer ID signature, bun also gets its JIT entitlements", () => {
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-bun-sign-"));
+test("finalizeMacosBundle: a bundled binary gets the Developer ID signature and no entitlements, sealed before the app", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-resource-sign-"));
   try {
     const fixture = createMacFinalizeFixture(tmp);
-    const bunDir = join(fixture.appPath, "Contents", "Resources", "fap", "aarch64-apple-darwin", "bun");
-    writeFileSync(join(bunDir, "helper"), "macho:helper");
+    const tool = join(fixture.appPath, "Contents", "Resources", "runtime", "tool");
 
     finalizeMacosBundle({
       appPath: fixture.appPath,
@@ -2185,43 +2180,14 @@ test("finalizeMacosBundle: a bundled binary gets the Developer ID signature, bun
     });
 
     const signs = fixture.calls.filter((c) => c.startsWith("codesign --force"));
-    const signFor = (file) => signs.find((c) => c.endsWith(file));
-    const helper = signFor(join(bunDir, "helper"));
-    assert.ok(helper, "a bundled binary is in the signed set");
-    assert.match(helper, /--options runtime --timestamp --sign Developer ID Application: Indo Yoon \(5DUM8WPB4C\)/);
-    assert.doesNotMatch(helper, /--entitlements/, "only bun gets entitlements");
-    const bun = signFor(join(bunDir, "bun"));
-    assert.ok(bun?.includes(`--entitlements ${BUN_ENTITLEMENTS}`), "the bun is signed with the JIT entitlements");
-    assert.match(bun, /--options runtime --timestamp/);
-    const outer = signs.find((c) => c.endsWith(fixture.appPath));
-    assert.doesNotMatch(outer, /--entitlements/, "the outer app does not inherit bun's entitlements");
+    const signed = signs.find((c) => c.endsWith(tool));
+    assert.ok(signed, "a bundled binary is in the signed set");
+    assert.match(signed, /--options runtime --timestamp --sign Developer ID Application: Indo Yoon \(5DUM8WPB4C\)/);
+    assert.doesNotMatch(signed, /--entitlements/);
     const signedOrder = (file) => signs.findIndex((c) => c.endsWith(file));
-    assert.ok(signedOrder(join(bunDir, "bun")) < signedOrder(fixture.appPath), "bun is sealed before the outer app");
+    assert.ok(signedOrder(tool) < signedOrder(fixture.appPath), "the binary is sealed before the outer app");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("machoEntitlements: only Contents/Resources/fap/<triple>/bun/bun gets the bun entitlements", () => {
-  const app = "/b/Ferryx.app";
-  assert.equal(machoEntitlements(app, `${app}/Contents/Resources/fap/aarch64-apple-darwin/bun/bun`), BUN_ENTITLEMENTS);
-  for (const other of [
-    "/Contents/MacOS/ferryx",
-    "/Contents/Resources/fap/aarch64-apple-darwin/bun/helper",
-    "/Contents/Resources/fap/aarch64-apple-darwin/fap-drivers/bun",
-    "/Contents/Helpers/Ferryx Daemon.app/Contents/MacOS/ferryx",
-  ]) {
-    assert.equal(machoEntitlements(app, `${app}${other}`), null, other);
-  }
-  const plist = readFileSync(BUN_ENTITLEMENTS, "utf8");
-  for (const key of [
-    "com.apple.security.cs.allow-jit",
-    "com.apple.security.cs.allow-unsigned-executable-memory",
-    "com.apple.security.cs.disable-executable-page-protection",
-    "com.apple.security.cs.disable-library-validation",
-    "com.apple.security.cs.allow-dyld-environment-variables",
-  ]) {
-    assert.ok(plist.includes(`<key>${key}</key>`), key);
   }
 });
 

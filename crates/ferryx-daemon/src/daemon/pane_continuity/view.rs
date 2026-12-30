@@ -594,7 +594,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(PaneContinuityStore::load(dir.path()));
         let service = Arc::new(WorkspaceViewService::new(Arc::clone(&store)));
-        let recorder = Arc::new(PaneRecorder::new(Arc::clone(&store)));
+        let recorder = Arc::new(PaneRecorder::new(
+            Arc::clone(&store),
+            crate::daemon::role_panes::RolePanes::beside(&dir.path().join("pane-continuity.json")),
+        ));
         let bus = Arc::new(AgentEventBus::new(128));
         let (layouts_tx, layouts_rx) = watch::channel(0_u64);
 
@@ -642,7 +645,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(PaneContinuityStore::load(dir.path()));
         let service = Arc::new(WorkspaceViewService::new(Arc::clone(&store)));
-        let recorder = Arc::new(PaneRecorder::new(Arc::clone(&store)));
+        let recorder = Arc::new(PaneRecorder::new(
+            Arc::clone(&store),
+            crate::daemon::role_panes::RolePanes::beside(&dir.path().join("pane-continuity.json")),
+        ));
         let bus = Arc::new(AgentEventBus::new(32));
         let (layouts_tx, layouts_rx) = watch::channel(0_u64);
 
@@ -674,7 +680,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(PaneContinuityStore::load(dir.path()));
         let service = Arc::new(WorkspaceViewService::new(Arc::clone(&store)));
-        let recorder = Arc::new(PaneRecorder::new(Arc::clone(&store)));
+        let recorder = Arc::new(PaneRecorder::new(
+            Arc::clone(&store),
+            crate::daemon::role_panes::RolePanes::beside(&dir.path().join("pane-continuity.json")),
+        ));
         let bus = Arc::new(AgentEventBus::new(256));
         let (layouts_tx, layouts_rx) = watch::channel(0_u64);
 

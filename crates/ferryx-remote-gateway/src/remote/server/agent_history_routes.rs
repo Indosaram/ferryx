@@ -37,6 +37,7 @@ pub async fn read_remote_conversation(
     session_id: &str,
     limit: usize,
     before: Option<usize>,
+    guess_floor: Option<std::time::SystemTime>,
 ) -> Result<
     (
         Vec<crate::agent_transcript::ConversationMessage>,
@@ -66,9 +67,20 @@ pub async fn read_remote_conversation(
     // each is a generous ceiling; the remote side reports the file's true size on the first line and
     // then sends only the tail, dropping the partial first line so the parser never sees a truncated
     // record. The reported size is what lets the caller say honestly whether history was cut.
+    // This read is a newest-in-folder guess too. The age is relative, so the hosts' clocks need
+    // not agree.
+    let floor = guess_floor.ok_or_else(not_found)?;
+    let age_filter = match floor.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) if !since.is_zero() => {
+            let minutes = floor.elapsed().map_or(1, |age| age.as_secs() / 60 + 1);
+            format!("[ -n \"$f\" ] && [ -z \"$(find \"$f\" -mmin -{minutes})\" ] && f=; ")
+        }
+        _ => String::new(),
+    };
     let budget = limit.saturating_mul(4096).clamp(64 * 1024, 4 * 1024 * 1024);
     let script = format!(
         "d={dir}; f=$(ls -t \"$d\"/*.jsonl 2>/dev/null | head -n 1); \
+         {age_filter}\
          if [ -n \"$f\" ]; then \
            n=$(wc -c < \"$f\"); printf '%s\\n' \"$n\"; \
            if [ \"$n\" -gt {budget} ]; then tail -c {budget} \"$f\" | tail -n +2; else cat -- \"$f\"; fi; \
@@ -120,21 +132,34 @@ pub async fn reference_chat_remote_history_page(
     ),
     ScopeError,
 > {
-    let scrollback = |reason: &str| {
-        let stream = reference_history::remote_reference_scrollback_stream(
-            identity,
-            format!("{reason}; showing this pane's own output"),
-        );
-        reference_history::reference_history_page_from_window(
-            &stream,
-            identity,
-            0,
-            &[],
-            limit,
-            cursor,
-        )
-        .map(|page| (stream.clone(), page))
-    };
+    let (stream, window_start, body) =
+        match reference_chat_remote_history_bytes(state, identity).await {
+            Ok(read) => read,
+            Err(reason) => {
+                let stream = reference_history::remote_reference_scrollback_stream(
+                    identity,
+                    format!("{reason}; showing this pane's own output"),
+                );
+                (stream, 0, Vec::new())
+            }
+        };
+    let page = reference_history::reference_history_page_from_window(
+        &stream,
+        identity,
+        window_start,
+        &body,
+        limit,
+        cursor,
+    )?;
+    Ok((stream, page))
+}
+
+/// The newest bytes of a paired SSH pane's transcript and where they start in it, or why they
+/// cannot be read.
+pub async fn reference_chat_remote_history_bytes(
+    state: &Arc<RemoteGatewayState>,
+    identity: &reference_history::ReferenceHistoryIdentity,
+) -> Result<(reference_history::ReferenceHistoryStream, u64, Vec<u8>), &'static str> {
     let kind = identity.native_kind();
     #[derive(Clone, Copy)]
     enum SshReadableMode {
@@ -143,10 +168,10 @@ pub async fn reference_chat_remote_history_page(
     }
     let (read_mode, budget) = match reference_history::remote_ssh_history_read_mode(kind) {
         reference_history::RemoteSshHistoryReadMode::Unavailable => {
-            return scrollback("this agent's transcript on the paired host has no remote reader");
+            return Err("this agent's transcript on the paired host has no remote reader");
         }
         reference_history::RemoteSshHistoryReadMode::RequiresDaemonForwarding => {
-            return scrollback(
+            return Err(
                 "this agent's database/projected store on the paired host cannot be streamed over raw SSH; pair the host with ferryx-cli for full history",
             );
         }
@@ -161,7 +186,7 @@ pub async fn reference_chat_remote_history_page(
     };
     let session_id = identity.target.target.backend_session_id.clone();
     let Some(services) = state.machine_services.clone() else {
-        return scrollback("the paired host's session record is unavailable");
+        return Err("the paired host's session record is unavailable");
     };
     let store = services.sessions.remote_sessions_store_path().to_path_buf();
     let raw = ferryx_foundation::blocking::run_blocking(move || {
@@ -171,10 +196,10 @@ pub async fn reference_chat_remote_history_page(
     .await
     .unwrap_or_default();
     let Some(target) = crate::agent_transcript::remote_target_from_store(&raw, &session_id) else {
-        return scrollback("the paired host's transcript directory is unknown");
+        return Err("the paired host's transcript directory is unknown");
     };
     let Ok(host) = serde_json::from_value::<crate::ssh::SshHost>(target.host) else {
-        return scrollback("the paired host's address is unreadable");
+        return Err("the paired host's address is unreadable");
     };
     let named = identity
         .provider_transcript_path
@@ -198,7 +223,7 @@ pub async fn reference_chat_remote_history_page(
                 id = id,
             )
         }
-        _ => return scrollback("the pane's conversation on the paired host is not identified yet"),
+        _ => return Err("the pane's conversation on the paired host is not identified yet"),
     };
     let script = match read_mode {
         SshReadableMode::TailReadable => format!(
@@ -216,7 +241,7 @@ pub async fn reference_chat_remote_history_page(
     };
     let command = format!("sh -c {}", crate::ssh::direct::quote_posix(&script));
     let Ok(plan) = crate::ssh::direct::ssh_plan(&host, command, false) else {
-        return scrollback("the paired host cannot be reached over SSH");
+        return Err("the paired host cannot be reached over SSH");
     };
     let Ok(bytes) = crate::ssh::direct::bounded_output_with_limit(
         &plan,
@@ -225,16 +250,16 @@ pub async fn reference_chat_remote_history_page(
     )
     .await
     else {
-        return scrollback("the paired host did not answer the transcript read");
+        return Err("the paired host did not answer the transcript read");
     };
     let Some(split) = bytes.iter().position(|byte| *byte == b'\n') else {
-        return scrollback("the pane's conversation on the paired host has no transcript yet");
+        return Err("the pane's conversation on the paired host has no transcript yet");
     };
     let remote_path = String::from_utf8_lossy(&bytes[..split]).into_owned();
     let Some((true_bytes, body)) =
         crate::agent_transcript::split_remote_size_line(&bytes[split + 1..])
     else {
-        return scrollback("the paired host's transcript read was incomplete");
+        return Err("the paired host's transcript read was incomplete");
     };
     let window_start = match read_mode {
         SshReadableMode::BoundedFullFile => {
@@ -243,22 +268,14 @@ pub async fn reference_chat_remote_history_page(
                 body.len(),
                 budget,
             ) {
-                return scrollback(reason);
+                return Err(reason);
             }
             0
         }
         SshReadableMode::TailReadable => (true_bytes as u64).saturating_sub(body.len() as u64),
     };
     let stream = reference_history::remote_reference_history_stream(identity, &remote_path);
-    let page = reference_history::reference_history_page_from_window(
-        &stream,
-        identity,
-        window_start,
-        body,
-        limit,
-        cursor,
-    )?;
-    Ok((stream, page))
+    Ok((stream, window_start, body.to_vec()))
 }
 
 pub async fn get_agent_history(
@@ -332,6 +349,12 @@ pub async fn get_agent_history(
             unique
         }
     };
+    let guess_floor = match state.machine_services.as_ref() {
+        Some(services) => services
+            .sessions
+            .newest_transcript_floor(&target_session_id),
+        None => Some(std::time::UNIX_EPOCH),
+    };
     let provider_session = state.machine_services.as_ref().and_then(|ms| {
         ms.sessions
             .session_shown_provider_session(&target_session_id)
@@ -375,19 +398,17 @@ pub async fn get_agent_history(
                             })
                         }) {
                         Some(transcript_path) => Some(transcript_path),
-                        None => {
-                            if cwd_is_unique {
-                                cwd.and_then(|cwd_value| {
-                                    crate::agent_transcript::latest_transcript_for_cwd(
-                                        &home,
-                                        &cwd_value,
-                                        Some(&target_session_id),
-                                    )
-                                })
-                            } else {
-                                None
-                            }
-                        }
+                        None => match (cwd_is_unique, guess_floor) {
+                            (true, Some(floor)) => cwd.and_then(|cwd_value| {
+                                crate::agent_transcript::latest_transcript_for_cwd(
+                                    &home,
+                                    &cwd_value,
+                                    Some(&target_session_id),
+                                    floor,
+                                )
+                            }),
+                            _ => None,
+                        },
                     };
                     match transcript {
                         Some(transcript_path) => crate::agent_transcript::read_conversation(
@@ -420,7 +441,14 @@ pub async fn get_agent_history(
     > = match local {
         Ok(found) => Ok((found.0, found.1, false)),
         Err(code) if code == "TRANSCRIPT_NOT_FOUND" => {
-            read_remote_conversation(&remote_state, &remote_session_id, limit, before).await
+            read_remote_conversation(
+                &remote_state,
+                &remote_session_id,
+                limit,
+                before,
+                guess_floor,
+            )
+            .await
         }
         Err(other) => Err(other),
     };

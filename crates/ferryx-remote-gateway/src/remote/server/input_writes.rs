@@ -235,7 +235,7 @@ pub async fn local_remote_write(
             (data, Some((key, seq)))
         }
     };
-    agent_control_service::note_raw_write(&state.agent_events, session_id);
+    agent_control_service::note_raw_write(&state.agent_events, session_id, data.as_bytes());
     agent_control_service::note_human_keystrokes_bytes(session_id, data.as_bytes());
     note_remote_input(state, data.as_bytes());
     let answer = match &sequenced {

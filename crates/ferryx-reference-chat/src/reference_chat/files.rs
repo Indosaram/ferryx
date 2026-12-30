@@ -72,6 +72,9 @@ use super::types::{
 pub const REFERENCE_STAGING_DIR_NAME: &str = ".ferryx-reference-chat-files";
 /// File, in the gateway's owner-private data directory, listing every staging base it used.
 pub const REFERENCE_STAGING_LEDGER_NAME: &str = "reference-chat-staging-bases.txt";
+/// File inside a staged directory that a queued message still needs: the age sweeps leave that
+/// directory, and the queue removes it when the message settles.
+pub const REFERENCE_STAGING_HELD_MARKER: &str = ".ferryx-held";
 pub use ferryx_foundation::constants::{
     reference_host_id, REFERENCE_HOST_ID_ENV, REFERENCE_LOCAL_HOST_ID,
 };
@@ -455,6 +458,20 @@ pub fn stage_reference_file_with_preview_in(
     worktree: &Path,
     payload: &ReferenceFileStagePayload,
 ) -> Result<(ReferenceFileReceipt, std::fs::File), ScopeErrorCode> {
+    // This route hands the file to the agent as it is, so a type no agent reads is refused here.
+    if !payload.media_type.agent_reads() {
+        return Err(ScopeErrorCode::InvalidRequest);
+    }
+    stage_reference_payload_in(host_id, worktree, payload)
+}
+
+/// Stages a payload of any accepted type, as it is: a caller that takes a type no agent reads
+/// (HEIC, TIFF, ...) converts it before the agent is pointed at it.
+pub fn stage_reference_payload_in(
+    host_id: &str,
+    worktree: &Path,
+    payload: &ReferenceFileStagePayload,
+) -> Result<(ReferenceFileReceipt, std::fs::File), ScopeErrorCode> {
     let name = validate_reference_file_name(&payload.name)?;
     let bytes = decode_reference_file_payload(payload)?;
 
@@ -561,7 +578,10 @@ fn reference_prune_staging_root_with(
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > ttl);
-        if stale && std::fs::remove_dir_all(entry.path()).is_ok() {
+        if stale
+            && !entry.path().join(REFERENCE_STAGING_HELD_MARKER).exists()
+            && std::fs::remove_dir_all(entry.path()).is_ok()
+        {
             removed += 1;
         }
     }
@@ -1196,6 +1216,24 @@ mod tests {
     /// rs-files-routes-r5-1: a drive-prefixed name ('a:x.png') would replace the staging root on
     /// Windows when joined, so ':' is refused like a separator.
     #[test]
+    fn a_type_no_agent_reads_is_refused_by_the_plain_route_and_staged_by_the_converting_one() {
+        let root = scratch_dir();
+        let mut heic = payload("photo.heic", b"ftypheic");
+        heic.media_type = AttachmentMediaType::Heic;
+        assert_eq!(
+            stage_reference_file_in("host", &root, &heic).unwrap_err(),
+            ScopeErrorCode::InvalidRequest
+        );
+        assert!(!reference_staging_base_dir(&root).exists());
+        let (staged, _) = stage_reference_payload_in("host", &root, &heic).unwrap();
+        assert_eq!(staged.receipt.media_type, AttachmentMediaType::Heic);
+        let mut gif = payload("anim.gif", b"GIF89a");
+        gif.media_type = AttachmentMediaType::Gif;
+        stage_reference_file_in("host", &root, &gif).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn file_names_with_a_drive_prefix_are_refused() {
         for bad in ["a:x.png", "C:shot.png", "note:stream"] {
             assert_eq!(
@@ -1254,6 +1292,32 @@ mod tests {
         );
         assert!(fresh.exists(), "a fresh staging directory must be kept");
         assert_eq!(removed, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_directory_a_queued_message_holds_survives_the_age_sweep() {
+        let base = scratch_dir();
+        let held = base.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&held).expect("held dir");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+                .expect("owner-private base");
+        }
+        std::fs::write(held.join(REFERENCE_STAGING_HELD_MARKER), []).expect("marker");
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_millis(ATTACHMENT_UNREFERENCED_TTL_MS + 60_000);
+        std::fs::File::open(&held)
+            .expect("open held dir")
+            .set_modified(old)
+            .expect("age held dir");
+
+        let removed = reference_prune_staging_root(&base, ATTACHMENT_UNREFERENCED_TTL_MS);
+
+        assert_eq!(removed, 0);
+        assert!(held.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

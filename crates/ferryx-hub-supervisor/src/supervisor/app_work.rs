@@ -20,7 +20,7 @@
 //!
 //! This module does not depend on `hub-slack`, so the app path works with Slack compiled out.
 pub use super::turns::{
-    AppTurn, OwnerChannel, Reference, RetryStatus, StalledGoal, TurnOrigin, TurnRecord,
+    AppTurn, OwnerChannel, Reference, Requester, RetryStatus, StalledGoal, TurnOrigin, TurnRecord,
     TurnRegistry,
 };
 use std::sync::Arc;
@@ -72,9 +72,10 @@ pub const SUPERVISOR_TOOL_NOT_ALLOWED: &str = "SUPERVISOR_TOOL_NOT_ALLOWED";
 pub const HUB_EVENT_NEEDS_OWNER: &str =
     "OWNER_APPROVAL_REQUIRED: work proposed for a hub event waits for the owner";
 
-/// Whether a turn the owner did not write (a hub event) may make `call`: reads, status, and a
-/// submit that admission holds for the owner. Every other tool, and any tool added later, is
-/// refused.
+/// Whether a turn the owner did not write (a hub event) may make `call`: reads, status, a
+/// submit that admission holds for the owner, and the goal verdict Ferryx asked of that very turn
+/// ([`super::goal_verdict::record`] refuses it from any other). Every other tool, and any tool
+/// added later, is refused.
 fn hub_event_tool(call: &WorkToolCall) -> bool {
     matches!(
         call,
@@ -83,6 +84,7 @@ fn hub_event_tool(call: &WorkToolCall) -> bool {
             | WorkToolCall::Status { .. }
             | WorkToolCall::ListSessions
             | WorkToolCall::ReadSession { .. }
+            | WorkToolCall::GoalVerdict { .. }
     )
 }
 
@@ -230,8 +232,9 @@ impl AppWorkTools {
 
     /// The question the live turn `turn`'s message answers: the one an earlier run of it recorded,
     /// else the one [`questions::bind`] finds. Only a turn without an outcome answers one, so a
-    /// later submit is the model's own; text the owner did not write answers nothing, and one he
-    /// addressed to a session with @ answers only a question it names.
+    /// later submit is the model's own; text the owner did not write answers nothing, nor does a
+    /// pane session message of anyone else, and one he addressed to a session with @ answers only
+    /// a question it names.
     async fn bound_question(
         &self,
         actor: &ActorContext,
@@ -240,8 +243,14 @@ impl AppWorkTools {
         let live = turn.and_then(|token| {
             let turns = self.runtime.turns().lock();
             let live = turns.live.get(&token)?;
+            // A pane session's message answers only its own sender's questions: another
+            // person's reply never answers the owner's.
+            let own = live
+                .requester
+                .as_ref()
+                .is_none_or(|requester| requester.is(&actor.principal));
             Some((
-                live.record.outcomes.is_empty(),
+                live.record.outcomes.is_empty() && own,
                 live.reference.clone(),
                 live.mentions.is_empty(),
             ))
@@ -776,15 +785,20 @@ impl AppWorkTools {
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
                 let mut work = submit_from_call(&title, &requirements, &checks, worker, &actor)?;
                 hint_project(&self.pool, &actor, &mut work, project.as_deref(), cwd).await?;
+                // Only the owner's own words steer his panes: another person of a pane session
+                // orders work, never a pause, resume or handover.
+                let owner_words = self.channel.owner_authored
+                    && turns
+                        .requester(turn)
+                        .is_none_or(|requester| requester.is(&owner));
                 // The owner's own words pause or resume the ownership loop of a session the
                 // supervisor already owns; nothing is admitted and no text reaches the pane.
                 let command = OwnershipCommand::of(&actor.source_body);
-                let outcome = if let Some(command) = command.filter(|_| self.channel.owner_authored)
-                {
+                let outcome = if let Some(command) = command.filter(|_| owner_words) {
                     ownership_turn(&self.pool, &self.runtime, &owner, command, turn)
                         .await
                         .map_err(|error| refused(&error))?
-                } else if self.channel.owner_authored && asks_for_handover(&actor.source_body) {
+                } else if owner_words && asks_for_handover(&actor.source_body) {
                     // The owner hands an already running session over in its own words, for exactly
                     // one addressed session; admission observes it and types nothing into it.
                     handover_turn(
@@ -1173,6 +1187,32 @@ impl AppWorkTools {
                     "updated": updated,
                     "itemId": item_id,
                 }))
+            }
+            WorkToolCall::GoalVerdict {
+                goal_id,
+                attempt,
+                verdict,
+                reason,
+                operations,
+            } => {
+                let leader = turn.and_then(|token| {
+                    turns
+                        .lock()
+                        .live
+                        .get(&token)
+                        .map(|live| live.request_id.clone())
+                });
+                super::goal_verdict::record(
+                    &self.pool,
+                    &self.runtime,
+                    leader.as_deref(),
+                    &goal_id,
+                    &attempt,
+                    verdict,
+                    &reason,
+                    &operations,
+                )
+                .await
             }
             call => {
                 if !turn_current(turns, &self.channel, turn) {

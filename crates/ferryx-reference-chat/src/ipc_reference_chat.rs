@@ -18,7 +18,9 @@ use ferryx_remote_core::auth::canonical_identity_dir;
 use ferryx_terminal_runtime::paired_runtime::Runtime as PairedRuntime;
 
 use crate::reference_chat::files as reference_files;
-use crate::reference_chat::types::{ReferenceFileReceipt, ReferenceFileStagePayload};
+use crate::reference_chat::types::{
+    ReferenceFileReceipt, ReferenceFileStagePayload, REFERENCE_SEND_QUEUE_V1,
+};
 
 pub use ferryx_daemon_client::daemon::protocol::DesktopChatFileReply;
 
@@ -85,6 +87,12 @@ pub async fn require_daemon_support<L: DaemonLifecycle>(
         && !daemon
             .supports_capability(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
             .await?
+    {
+        return Err(local_daemon_too_old_for_chat());
+    }
+    // A daemon an earlier build left running has no queue route.
+    if kind == DesktopReferenceChatKind::Queue
+        && !daemon.supports_capability(REFERENCE_SEND_QUEUE_V1).await?
     {
         return Err(local_daemon_too_old_for_chat());
     }

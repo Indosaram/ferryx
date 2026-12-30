@@ -22,7 +22,7 @@ import type { ComposerControlChange, ComposerControlNotice } from "./MobileChatC
 import type { ComposerSettings } from "./composer/ComposerSettingPills";
 import type { ComposerHarnessChoices } from "./composer/composerTypes";
 import type { HeldMessage } from "./referenceQueue";
-import type { FollowUpMessage } from "./referenceFollowUp";
+import type { ScheduledSendRow } from "./scheduledSendQueue";
 import type {
   ReferenceAbandonedBranch,
   ReferenceContinueMode,
@@ -70,6 +70,8 @@ import {
   snapshotViewport,
   type TimelineViewportSnapshot,
 } from "./workspace/timelineScrollAnchoring";
+import { CHAT_COPY } from "./chatCopy";
+import { tr } from "../../mail/app/i18n/language";
 export { FOLLOW_THRESHOLD_PX } from "./workspace/timelineScrollAnchoring";
 
 /** Virtualize message rows once a thread exceeds this length and has a measured scroll viewport. */
@@ -111,6 +113,8 @@ function resolveMinimapIndexFromMessageIndex(
  * them once for the page: they are composed here and never forwarded to a turn.
  */
 export interface MobileChatWorkspaceProps {
+  /** A stored transcript that is only read: no composer, decisions or continuation under it. */
+  readonly readOnlyTranscript?: boolean;
   readonly messages: readonly MobileChatMessageProps[];
   /** `false` means the owner kept the draft (held, refused); the box must not clear it. */
   readonly onSendMessage: (text: string) => boolean | void;
@@ -172,7 +176,7 @@ export interface MobileChatWorkspaceProps {
   readonly onSendHeld?: (id: string) => void;
   readonly onRemoveHeld?: (id: string) => void;
   /** Follow-ups waiting for the turn to end. The owner admits, cancels, and delivers them. */
-  readonly queuedMessages?: readonly FollowUpMessage[];
+  readonly queuedMessages?: readonly ScheduledSendRow[];
   readonly onCancelQueued?: (id: string) => void;
   readonly onQueueMessage?: (text: string) => boolean | void;
   readonly onSteerMessage?: (text: string) => boolean | void;
@@ -253,6 +257,7 @@ export interface MobileChatWorkspaceProps {
   readonly onEditQueued?: (id: string, text: string) => void;
   readonly onRemoveQueued?: (id: string) => void;
   readonly onSendQueuedNow?: (id: string) => void;
+  readonly onRetryQueued?: (id: string) => void;
   readonly onInterruptQueued?: (id: string) => void;
   readonly onCiteSelection?: (citation: CitationInsert) => void;
   readonly toolCallVisibility?: ToolCallVisibility;
@@ -281,7 +286,7 @@ export interface MobileChatWorkspaceProps {
   readonly streamFooter?: React.ReactNode;
   /** Optional test id override for the scrollable message stream container. */
   readonly streamTestId?: string;
-  /** Optional ARIA role and label for the message stream container (e.g. role="log", aria-label="Turn feed"). */
+  /** Optional ARIA role and label for the message stream container (e.g. role="log", aria-label={tr("Turn feed", "대화 내용")}). */
   readonly streamRole?: React.AriaRole;
   readonly streamAriaLabel?: string;
   /** Optional test id / label overrides for the header back button. */
@@ -596,6 +601,7 @@ const MobileChatWorkspaceBody: React.FC<
   harnessTrigger,
   minimalEmptyState = false,
   disabled = false,
+  readOnlyTranscript = false,
   composerCapabilities = null,
   harnessChoices,
   onApplyControl,
@@ -619,6 +625,7 @@ const MobileChatWorkspaceBody: React.FC<
   onEditQueued,
   onRemoveQueued,
   onSendQueuedNow,
+  onRetryQueued,
   onInterruptQueued,
   onCiteSelection,
   onOpenFile,
@@ -1037,7 +1044,7 @@ const MobileChatWorkspaceBody: React.FC<
     const items: DecisionShelfItem[] = [];
     if (promptCard !== undefined && promptCard !== null) {
       const key = React.isValidElement(promptCard) && promptCard.key !== null ? String(promptCard.key) : "prompt";
-      items.push({ id: `prompt:${key}`, label: "Needs your answer", tone: "danger", content: promptCard });
+      items.push({ id: `prompt:${key}`, label: CHAT_COPY.needsYourAnswer, tone: "danger", content: promptCard });
     }
     return decisionCards === undefined ? items : [...items, ...decisionCards];
   }, [decisionCards, promptCard]);
@@ -1052,6 +1059,7 @@ const MobileChatWorkspaceBody: React.FC<
     onEditQueued,
     onRemoveQueued,
     onSendQueuedNow,
+    onRetryQueued,
     onInterruptQueued,
   });
   const messageParity = messageSeams({
@@ -1257,13 +1265,13 @@ const MobileChatWorkspaceBody: React.FC<
                   </>
                 ) : null}
                 <h2 className={cn("min-w-10 flex-1 truncate tracking-tight text-chat-foreground", dc.headerTitle)}>
-                  {headerTitle ?? "Chat"}
+                  {headerTitle ?? CHAT_COPY.chat}
                 </h2>
               </>
             ) : (
               <>
                 <h2 className={cn("truncate tracking-tight text-chat-foreground", dc.headerTitle)}>
-                  {headerTitle ?? "Chat"}
+                  {headerTitle ?? CHAT_COPY.chat}
                 </h2>
                 {resolvedHeaderSubtitle ? (
                   <span
@@ -1400,7 +1408,7 @@ const MobileChatWorkspaceBody: React.FC<
               ) : null}
               {emptyStateActions ? (
                 <p className="mx-auto mt-2 max-w-xs text-xs leading-relaxed text-chat-foreground-secondary">
-                  Type a message below to start chatting, or pick an agent.
+                  {tr("Type a message below to start chatting, or pick an agent.", "아래에 메시지를 입력해 대화를 시작하거나 에이전트를 고르세요.")}
                 </p>
               ) : warnings && warnings.some((w) => /no chat to show/i.test(w)) ? (
                 <p
@@ -1412,7 +1420,7 @@ const MobileChatWorkspaceBody: React.FC<
                 </p>
               ) : (
                 <p className="mt-2.5 text-sm text-chat-foreground-secondary">
-                  Messages go to the agent in this session's terminal.
+                  {tr("Messages go to the agent in this session's terminal.", "메시지는 이 세션 터미널의 에이전트에게 갑니다.")}
                 </p>
               )}
               {emptyStateActions ? (
@@ -1491,6 +1499,7 @@ const MobileChatWorkspaceBody: React.FC<
                         durationLabel={msg.durationLabel}
                         durationStartedAt={msg.durationStartedAt}
                         pending={msg.pending ?? msg.id.startsWith("pending-")}
+                        pendingLabel={msg.pendingLabel}
                         referenceParts={msg.referenceParts}
                         referenceSource={msg.referenceSource}
                         referenceMeta={msg.referenceMeta}
@@ -1534,6 +1543,7 @@ const MobileChatWorkspaceBody: React.FC<
                     durationLabel={msg.durationLabel}
                     durationStartedAt={msg.durationStartedAt}
                     pending={msg.pending ?? msg.id.startsWith("pending-")}
+                    pendingLabel={msg.pendingLabel}
                     referenceParts={msg.referenceParts}
                     referenceSource={msg.referenceSource}
                     referenceMeta={msg.referenceMeta}
@@ -1574,8 +1584,15 @@ const MobileChatWorkspaceBody: React.FC<
 
       {/* With the keyboard up a phone leaves about 340px here: 60% holds the message box at its full
           height there, buttons included. A waiting decision takes more, so its answers show too. */}
-      <footer className={cn("relative z-20 flex shrink-0 flex-col", decisionItems.length > 0 ? "max-h-[75%]" : "max-h-[60%]")}>
-        <div className="relative flex min-h-0 flex-col">
+      <footer
+        hidden={readOnlyTranscript}
+        className={cn(
+          "relative z-20 min-h-0 shrink-0 flex-col",
+          !readOnlyTranscript && "flex",
+          decisionItems.length > 0 ? "max-h-[75%]" : "max-h-[60%]",
+        )}
+      >
+        <div className="relative flex min-h-0 flex-1 flex-col">
           {showScrollPill && (
             <div className={cn("absolute z-20", desktop ? "-top-10 left-1/2 -translate-x-1/2" : "-top-14 right-3")}>
               <button
@@ -1592,7 +1609,7 @@ const MobileChatWorkspaceBody: React.FC<
                 )}
               >
                 <ChevronDown aria-hidden="true" className="size-4" />
-                <span>Scroll to end</span>
+                <span>{tr("Scroll to end", "최신 메시지로 이동")}</span>
               </button>
             </div>
           )}
@@ -1606,13 +1623,14 @@ const MobileChatWorkspaceBody: React.FC<
           />
           {decisionItems.length > 0 ? (
             // The card gives up height and scrolls inside, so the message box under it stays whole.
-            <div data-testid="chat-decision-dock" className={cn("flex min-h-36 flex-col has-[[data-folded]]:min-h-0 has-[[data-folded]]:shrink-0", dc.decisionDock)}>
+            <div data-testid="chat-decision-dock" className={cn("flex min-h-0 shrink flex-col overflow-y-auto overscroll-contain has-[[data-folded]]:shrink-0", dc.decisionDock)}>
               <DockedDecisionShelf items={decisionItems} />
             </div>
           ) : null}
           {composerToolbar}
           <MobileChatComposer
             ref={bindComposer}
+            className="min-h-0 shrink"
             value={activeDraft}
             onValueChange={handleDraftChange}
             draftUnsaved={draftUnsaved}

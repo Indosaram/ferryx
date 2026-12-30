@@ -1,7 +1,7 @@
 import type React from "react";
 import type { VoiceConversationProps } from "../../../components/supervisor/VoiceConversationButton";
 import type { HeldMessage } from "../referenceQueue";
-import type { FollowUpMessage } from "../referenceFollowUp";
+import type { ScheduledSendRow } from "../scheduledSendQueue";
 import type {
   ReferenceComposerCapabilities,
   ReferenceComposerModelApply,
@@ -90,7 +90,7 @@ export interface MobileChatComposerProps {
    * Follow-ups admitted while the agent is working. Shown whenever present.
    * Cancel is only offered before delivery.
    */
-  readonly queuedMessages?: readonly FollowUpMessage[];
+  readonly queuedMessages?: readonly ScheduledSendRow[];
   readonly onCancelQueued?: (id: string) => void;
   /** Admit the draft to the target queue. `false` keeps the text in the box. */
   readonly onQueue?: (text: string) => boolean | void;
@@ -156,6 +156,8 @@ export interface MobileChatComposerProps {
   readonly onRemoveQueued?: (id: string) => void;
   /** Send a queued message now, into the running turn when there is one. */
   readonly onSendQueuedNow?: (id: string) => void;
+  /** Send an unconfirmed message again, on the person's say-so. */
+  readonly onRetryQueued?: (id: string) => void;
   /** Interrupt the active turn and run this queued message immediately. */
   readonly onInterruptQueued?: (id: string) => void;
   /** Stop the running turn from the composer when the draft is empty. */

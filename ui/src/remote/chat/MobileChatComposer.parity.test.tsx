@@ -16,10 +16,7 @@ import type { ChipSources } from "./composer/chipTypes";
 const queuedRow = (id: string, text: string) => ({
   id,
   text,
-  ownerId: "o",
-  epoch: "1",
-  phase: "queued" as const,
-  requestId: null,
+  state: "queued" as const,
 });
 
 /** The composer with its own draft state, recording every change. */

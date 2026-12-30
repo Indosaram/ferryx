@@ -8,7 +8,7 @@ use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use ferryx_hub_core::agent_control::{FixedLauncher, RecordingControl, LOCAL_HOST_ID};
+use ferryx_hub_core::agent_control::{RecordingControl, LOCAL_HOST_ID};
 use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::goals::contract::RequirementSpec;
 use ferryx_hub_engine::supervisor::admission::{
@@ -23,6 +23,8 @@ use ferryx_hub_engine::supervisor::orchestration::HarnessInfo;
 use ferryx_hub_engine::supervisor::orchestration::RunEnd;
 use ferryx_hub_engine::supervisor::orchestration::RunEvent;
 use ferryx_hub_engine::supervisor::orchestration::RunRequest;
+use ferryx_hub_engine::supervisor::pane_host::tests::TempDir;
+use ferryx_hub_engine::supervisor::run_queue::pane::agent_panes::{self, AgentPanes};
 use ferryx_hub_engine::supervisor::run_queue::*;
 use ferryx_hub_engine::supervisor::RunState;
 use ferryx_hub_engine::supervisor::SupervisorRuntime;
@@ -42,6 +44,9 @@ struct FakeHost {
     steers: AtomicBool,
     /// No harness can be started while this is set.
     signed_out: AtomicBool,
+    /// While set, a run is announced on `runs` but its start never answers: a hand-over still under
+    /// way when the hub stops.
+    park_runs: AtomicBool,
     /// What the hub told the harness: `steer <text>`, `answer <json>`, `stop <thread>`.
     calls: mpsc::UnboundedSender<String>,
 }
@@ -70,6 +75,9 @@ impl AgentHost for FakeHost {
     ) -> ferryx_hub_core::error::Result<mpsc::Receiver<RunEvent>> {
         let (events, receiver) = mpsc::channel(8);
         let _ = self.runs.send((request, events));
+        if self.park_runs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(receiver)
     }
     async fn steer(&self, _thread: &str, text: &str) -> ferryx_hub_core::error::Result<()> {
@@ -111,6 +119,8 @@ struct Fixture {
     runtime: Arc<SupervisorRuntime>,
     pool: SqlitePool,
     host: Arc<FakeHost>,
+    panes: Arc<AgentPanes>,
+    _guards: TempDir,
     queue: RunQueue,
     dispatcher: Dispatcher,
     runs: mpsc::UnboundedReceiver<Started>,
@@ -119,6 +129,11 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_at("/work/qa/.git").await
+}
+
+/// The fixture with the owner's project checked out at `repo` (its `.git`) on this machine.
+async fn fixture_at(repo: &str) -> Fixture {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     provision_owner(
         &pool,
@@ -126,7 +141,7 @@ async fn fixture() -> Fixture {
         "qa-supervisor",
         "qa:qa-supervisor",
         LOCAL_HOST_ID,
-        "/work/qa/.git",
+        repo,
     )
     .await
     .unwrap();
@@ -138,23 +153,28 @@ async fn fixture() -> Fixture {
         stopped: Mutex::default(),
         steers: AtomicBool::new(false),
         signed_out: AtomicBool::new(false),
+        park_runs: AtomicBool::new(false),
         calls: call_tx,
     });
     let runtime = SupervisorRuntime::of_test_thread();
-    let mut queue = RunQueue::new(pool.clone(), Arc::clone(&runtime), host.clone());
+    let guards = TempDir::new("run-queue-guards");
+    let (workers, panes) = agent_panes::workers(host.clone(), &pool, &guards.0);
+    let mut queue = RunQueue::new(pool.clone(), Arc::clone(&runtime))
+        .with_panes(workers.launcher().expect("the test's panes"));
     queue.ended = Some(ended_tx);
     let dispatcher = Dispatcher::new(
         pool.clone(),
         Arc::clone(&runtime),
         Arc::new(RecordingControl::observing()),
-        Arc::new(FixedLauncher::new("never-launched")),
+        queue.clone(),
         LOCAL_HOST_ID,
-    )
-    .with_run_queue(queue.clone());
+    );
     Fixture {
         pool,
         runtime,
         host,
+        panes,
+        _guards: guards,
         queue,
         dispatcher,
         runs,
@@ -163,7 +183,8 @@ async fn fixture() -> Fixture {
     }
 }
 
-/// Drains one goal into a run that reported `thread`, once the queue recorded the start.
+/// Drains one goal into a run in a pane whose agent reported `thread`, once the queue recorded
+/// the start.
 async fn start(f: &mut Fixture, thread: &str) -> (RunRequest, mpsc::Sender<RunEvent>) {
     let mut changes = f.runtime.changes().subscribe();
     f.dispatcher.drain().await;
@@ -175,8 +196,8 @@ async fn start(f: &mut Fixture, thread: &str) -> (RunRequest, mpsc::Sender<RunEv
         .await
         .unwrap();
     let recorded = "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
-                     WHERE state = 'started' AND provider_session_id = ?)";
-    until(&f.pool, &mut changes, recorded, thread).await;
+                     WHERE state = 'started' AND run_id = ?)";
+    until(&f.pool, &mut changes, recorded, &request.run_id).await;
     (request, events)
 }
 
@@ -226,11 +247,15 @@ async fn correct(f: &Fixture, goal: &str) {
 }
 
 async fn admit(pool: &SqlitePool, message_id: &str) -> String {
+    admit_with(pool, message_id, "Create result.txt containing READY.").await
+}
+
+async fn admit_with(pool: &SqlitePool, message_id: &str, body: &str) -> String {
     let actor = ActorContext {
         principal: OWNER.into(),
         source_adapter: ChannelProvider::CLI,
         source_message_id: message_id.into(),
-        source_body: "Create result.txt containing READY.".into(),
+        source_body: body.into(),
         original_body: None,
         channel_binding_id: None,
         choices: OwnerChoices::default(),
@@ -240,7 +265,7 @@ async fn admit(pool: &SqlitePool, message_id: &str) -> String {
         host_id: None,
         kind: None,
         title: "Write result.txt".into(),
-        instruction: "Create result.txt containing READY.".into(),
+        instruction: body.into(),
         requirements: vec![RequirementSpec {
             id: "r1".into(),
             text: "result.txt contains READY".into(),
@@ -344,6 +369,47 @@ async fn a_listing_that_recovers_within_a_minute_says_nothing() {
             .await
             .unwrap();
     assert_eq!(waiting, 0);
+}
+
+/// Work runs without the harness host: the agents come from the pane host, and with none
+/// installed the goal waits, says why, and nothing is launched.
+#[tokio::test]
+async fn with_no_agent_installed_the_goal_waits_with_the_reason_and_nothing_launches() {
+    use ferryx_hub_engine::supervisor::pane_host::tests::{launcher, FakeHost as PaneFake};
+    let f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let panes = Arc::new(PaneFake::default());
+    let guards = TempDir::new("run-queue-no-agents");
+    let queue = RunQueue::new(f.pool.clone(), Arc::clone(&f.runtime))
+        .with_panes(Arc::new(launcher(&f.pool, &guards, Arc::clone(&panes))));
+    let dispatcher = Dispatcher::new(
+        f.pool.clone(),
+        Arc::clone(&f.runtime),
+        Arc::new(RecordingControl::observing()),
+        queue,
+        LOCAL_HOST_ID,
+    );
+    let results = dispatcher.drain().await;
+    assert!(
+        matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
+        "{results:?}"
+    );
+    assert!(panes.state().launches.is_empty());
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT queued_reason FROM supervisor_goal_runs WHERE goal_id = ? AND state = 'queued'",
+    )
+    .bind(&goal)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|why| why.starts_with(RUN_QUEUED)),
+        "{reason:?}"
+    );
+    let waiting = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(waiting.run_state, RunState::Ready);
 }
 
 #[tokio::test]
@@ -648,6 +714,305 @@ async fn a_restart_stops_the_live_run_before_queueing_the_goal_again() {
 }
 
 #[tokio::test]
+async fn a_pane_opened_before_a_restart_is_found_stopped_and_closed() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    f.host.park_runs.store(true, Ordering::SeqCst);
+    f.dispatcher.drain().await;
+    // The work is being handed over: the pane is on record before anything is typed.
+    next(&mut f.runs).await;
+    let (session, state) = pane_of(&f.pool, &goal).await;
+    let session = session.expect("the opened pane is recorded");
+    assert_eq!(state.as_deref(), Some("open"));
+    // The owning process ends with the hand-over still under way.
+    drop(f.dispatcher);
+
+    f.queue.recover().await.unwrap();
+
+    assert_eq!(f.panes.closed(), [session]);
+    let queued = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(queued.run_state, RunState::Ready);
+}
+
+/// The upgrade from main, which ran a goal's steps on harness threads of its own core: a step it
+/// had started when the update cut it off is never started again by itself. It is ended, its goal
+/// held for the owner, who is told once what was cut off; his approval goes on with it once, and
+/// the new worker is told that the step may be partly done.
+#[tokio::test]
+async fn a_step_main_started_is_held_and_told_once_never_started_again_silently() {
+    let bot = ferryx_hub_core::running_bot::BotScope::open(Default::default(), None);
+    bot.scope(async {
+        let mut f = fixture().await;
+        let goal = admit_with(&f.pool, "m-1", "Append READY to log.txt.").await;
+        let (request, _events) = start(&mut f, "thread-1").await;
+        drop(f.dispatcher);
+        // The run as main left it: on a thread of its core, with no pane (main has no pane columns).
+        sqlx::query(
+            "UPDATE supervisor_goal_runs SET fap_thread = 'main-thread', pane_launch = NULL,
+                    pane_request = NULL, pane_conversation = NULL, pane_guard = NULL,
+                    pane_cwd = NULL, pane_state = NULL
+              WHERE run_id = ?",
+        )
+        .bind(&request.run_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+        f.queue.recover().await.unwrap();
+        // A second start of the new version finds nothing more to settle.
+        f.queue.recover().await.unwrap();
+
+        // This version has no harness host, so it cannot reach that thread to stop it.
+        assert!(f.host.stopped.lock().unwrap().is_empty());
+        let (state, failure): (String, Option<String>) = sqlx::query_as(
+            "SELECT state, failure FROM supervisor_goal_runs WHERE run_id = ?",
+        )
+        .bind(&request.run_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "stopped");
+        assert!(
+            failure.as_deref().is_some_and(|f| f.starts_with("RUN_CUT_OFF")),
+            "{failure:?}"
+        );
+        let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+        assert_eq!(held.run_state, RunState::AwaitingOwner);
+        assert!(
+            held.state_detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with(RUN_UNCONFIRMED)),
+            "{:?}",
+            held.state_detail
+        );
+        let dispatcher = Dispatcher::new(
+            f.pool.clone(),
+            Arc::clone(&f.runtime),
+            Arc::new(RecordingControl::observing()),
+            f.queue.clone(),
+            LOCAL_HOST_ID,
+        );
+        dispatcher.drain().await;
+        assert!(f.runs.try_recv().is_err(), "nothing started by itself");
+        for _ in 0..2 {
+            ferryx_hub_engine::spend_guard::send_notices(&f.pool, "slack:C:U")
+                .await
+                .unwrap();
+        }
+        let told: Vec<String> = sqlx::query_scalar(
+            "SELECT text FROM chat_outbox WHERE cancelled_at IS NULL AND instr(text, 'log.txt') > 0",
+        )
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains(&goal), "{told:?}");
+
+        ferryx_hub_engine::supervisor::request::approve_goal(&f.pool, &f.runtime, &held, OWNER)
+            .await
+            .unwrap();
+        dispatcher.drain().await;
+        let (again, _again_events) = next(&mut f.runs).await;
+        assert!(
+            again.prompt.contains("may be partly done"),
+            "{}",
+            again.prompt
+        );
+        dispatcher.drain().await;
+        assert!(f.runs.try_recv().is_err(), "the step goes on once");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_start_refused_for_want_of_a_guard_waits_without_using_up_a_retry() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    // The goal's latest run was given up a moment ago: no hub control socket listened yet.
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, failure, created_at, ended_at)
+         VALUES('waited', ?, 1, 'alpha', 'stopped', ?, 'now', ?)",
+    )
+    .bind(&goal)
+    .bind(format!("{GUARD_WAIT}GUARD_UNAVAILABLE: no control socket"))
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let results = f.dispatcher.drain().await;
+    assert!(
+        matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
+        "{results:?}"
+    );
+    assert!(
+        f.runs.try_recv().is_err(),
+        "nothing starts during the pause"
+    );
+    // After the pause the goal starts on the same agent: the wait was no failed attempt.
+    sqlx::query("UPDATE supervisor_goal_runs SET ended_at = ? WHERE run_id = 'waited'")
+        .bind((chrono::Utc::now() - chrono::TimeDelta::minutes(1)).to_rfc3339())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.dispatcher.drain().await;
+    let (request, _) = next(&mut f.runs).await;
+    assert_eq!(request.harness_id, "alpha");
+}
+
+/// R2A-6: a guard that never comes up does not restart the goal every ten seconds forever: each
+/// wait in a row doubles the pause, and the owner is told once (and again only after the goals
+/// could start in between).
+#[tokio::test]
+async fn guard_waits_in_a_row_back_off_and_the_owner_is_told_once() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let ended = |seconds_ago: i64| {
+        (chrono::Utc::now() - chrono::TimeDelta::seconds(seconds_ago)).to_rfc3339()
+    };
+    // Three runs in a row given up for want of a guard; the newest 30 s ago, past the first pause
+    // (10 s) but inside the third (40 s).
+    let waited = |goal: String, prefix: &'static str| {
+        let pool = f.pool.clone();
+        async move {
+            for (attempt, ago) in [(1, 120), (2, 90), (3, 30)] {
+                sqlx::query(
+                    "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, failure, created_at, ended_at)
+                     VALUES(?, ?, ?, 'alpha', 'stopped', ?, 'now', ?)",
+                )
+                .bind(format!("{prefix}-{attempt}"))
+                .bind(&goal)
+                .bind(attempt)
+                .bind(format!("{GUARD_WAIT}GUARD_UNAVAILABLE: no control socket"))
+                .bind(ended(ago))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+    };
+    waited(goal.clone(), "waited").await;
+    let results = f.dispatcher.drain().await;
+    assert!(
+        matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
+        "{results:?}"
+    );
+    assert!(f.runs.try_recv().is_err(), "the third wait pauses longer");
+
+    let tell = || ferryx_hub_engine::supervisor::core_watch::guard_tick(&f.pool, "slack:C:U");
+    assert!(tell().await.unwrap(), "the owner hears of it");
+    assert!(!tell().await.unwrap(), "once");
+
+    // m6: a goal cancelled after its waits no longer keeps the stall: it is forgotten, so a later
+    // outage is told again. A cancel fails the goal's lane with it (the lane lifecycle trigger
+    // refuses a cancelled goal on a lane that is not failed or closed), and is final.
+    sqlx::query(
+        "UPDATE lanes SET status = 'failed'
+          WHERE key = (SELECT lane_key FROM supervisor_goals WHERE goal_id = ?)",
+    )
+    .bind(&goal)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE supervisor_goals SET run_state = 'cancelled' WHERE goal_id = ?")
+        .bind(&goal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ferryx_hub_engine::supervisor::run_queue::guard_stalled(&f.pool)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        !tell().await.unwrap(),
+        "nothing to tell; the told mark is cleared"
+    );
+    let later = admit_with(&f.pool, "m-2", "Create later.txt containing READY.").await;
+    waited(later.clone(), "later").await;
+    assert!(tell().await.unwrap(), "a later stall is told again");
+
+    // Past the longer pause the goal is tried again.
+    sqlx::query("UPDATE supervisor_goal_runs SET ended_at = ? WHERE run_id = 'later-3'")
+        .bind(ended(60))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.dispatcher.drain().await;
+    let (request, _) = next(&mut f.runs).await;
+    assert_eq!(request.harness_id, "alpha");
+}
+
+/// A launch refused because the hub's command guard is not armed yet (a hub still starting) is
+/// "not yet", never "this agent cannot work": the run is stopped without a failed attempt, the
+/// goal stays ready, and once the guard is there the same agent takes the work.
+#[tokio::test]
+async fn a_launch_refused_for_want_of_a_guard_is_not_yet_and_the_same_agent_starts_later() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    f.panes.refuse_launches(Some(
+        ferryx_hub_engine::supervisor::pane_host::GUARD_UNAVAILABLE,
+    ));
+
+    f.dispatcher.drain().await;
+    next(&mut f.ended).await;
+
+    let (state, failure): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, failure FROM supervisor_goal_runs WHERE goal_id = ? ORDER BY attempt DESC LIMIT 1",
+    )
+    .bind(&goal)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "stopped", "{failure:?}");
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|why| why.starts_with(GUARD_WAIT)),
+        "{failure:?}"
+    );
+    let waiting = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(waiting.run_state, RunState::Ready);
+    assert!(f.runs.try_recv().is_err(), "nothing reached an agent");
+
+    // The guard is armed; after the pause the work starts on the agent it was meant for.
+    f.panes.refuse_launches(None);
+    sqlx::query("UPDATE supervisor_goal_runs SET ended_at = ? WHERE goal_id = ?")
+        .bind((chrono::Utc::now() - chrono::TimeDelta::minutes(1)).to_rfc3339())
+        .bind(&goal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.dispatcher.drain().await;
+    let (request, _) = next(&mut f.runs).await;
+    assert_eq!(request.harness_id, "alpha");
+}
+
+#[tokio::test]
+async fn a_launch_whose_pane_is_not_known_holds_the_goal_for_the_owner() {
+    let f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    // A run that asked the daemon for its pane and recorded no answer before the hub stopped.
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, pane_launch, created_at)
+         VALUES('lost', ?, 1, 'alpha', 'running', 'lost:launch', 'now')",
+    )
+    .bind(&goal)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    f.queue.recover().await.unwrap();
+
+    assert_eq!(
+        run_states(&f.pool, &goal).await,
+        [("alpha".into(), "stopped".into())]
+    );
+    let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(held.run_state, RunState::AwaitingOwner);
+}
+
+#[tokio::test]
 async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
     let mut f = fixture().await;
     sqlx::query("INSERT INTO supervisor_usage_limits(scope, max_tokens) VALUES('day', 10)")
@@ -660,7 +1025,81 @@ async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
         .fetch_one(&f.pool)
         .await
         .unwrap();
-    assert_eq!(request.env, [("FERRYX_SESSION_ID".to_owned(), run)]);
+    // The daemon names the pane itself (its own `FERRYX_SESSION_ID`, which a profile may not
+    // set, decision 1); the run records that pane, which is who reports for it.
+    assert!(
+        request
+            .env
+            .iter()
+            .all(|(name, _)| name != "FERRYX_SESSION_ID"),
+        "{:?}",
+        request.env
+    );
+    let pane = pane_of(&f.pool, &goal)
+        .await
+        .0
+        .expect("the run names its pane");
+    let lane: String =
+        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&goal)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    use ferryx_hub_engine::lanes::evidence::{self, GitRemote, ReportInput, ReportKind, Reporter};
+    let worker = |session_id: &str| Reporter {
+        host_id: LOCAL_HOST_ID.into(),
+        session_id: session_id.into(),
+    };
+    let progress = ReportInput {
+        lane_key: &lane,
+        kind: ReportKind::Progress,
+        text: "carrying on",
+        files: &[],
+        receipts: &[],
+    };
+    evidence::report(&f.pool, &worker(&pane), &GitRemote, &progress, 1_000)
+        .await
+        .expect("the pane the daemon named reports for its run");
+    assert!(
+        evidence::report(
+            &f.pool,
+            &worker("another-pane"),
+            &GitRemote,
+            &progress,
+            1_000
+        )
+        .await
+        .is_err(),
+        "another pane does not"
+    );
+    // `lane_ask` names its asker the same way: the run's pane asks, another pane may not.
+    ferryx_hub_engine::lanes::ask::ask(
+        &f.pool,
+        &worker(&pane),
+        &GitRemote,
+        &lane,
+        "which branch should the fix go to?",
+        1_100,
+    )
+    .await
+    .expect("the pane the daemon named asks for its run");
+    assert!(
+        ferryx_hub_engine::lanes::ask::ask(
+            &f.pool,
+            &worker("another-pane"),
+            &GitRemote,
+            &lane,
+            "which branch?",
+            1_100
+        )
+        .await
+        .is_err(),
+        "another pane asks nothing"
+    );
+    assert_eq!(
+        request.run_id, run,
+        "the request id of the work is the run id"
+    );
     for tokens in [6, 7] {
         events.send(RunEvent::Usage { tokens }).await.unwrap();
     }
@@ -688,50 +1127,6 @@ async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
         matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
         "{results:?}"
     );
-}
-
-async fn ask(f: &mut Fixture, goal: &str, events: &mpsc::Sender<RunEvent>) -> String {
-    let mut changes = f.runtime.changes().subscribe();
-    events
-        .send(RunEvent::NeedsAnswer {
-            request_id: "q-1".into(),
-            prompt: serde_json::json!({
-                "request_kind": "question",
-                "title": "Which word?",
-                "options": [{"optionId": "a", "name": "READY"}, {"optionId": "b", "name": "STEADY"}],
-            }),
-        })
-        .await
-        .unwrap();
-    let waiting = "SELECT COALESCE(instr(state_detail, 'RUN_NEEDS_ANSWER') = 1, 0)
-                     FROM supervisor_goals WHERE goal_id = ?";
-    until(&f.pool, &mut changes, waiting, goal).await;
-    sqlx::query_scalar("SELECT json_extract(value, '$.code') FROM hub_meta WHERE key = ?")
-        .bind(format!("run_question:{goal}"))
-        .fetch_one(&f.pool)
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn a_question_is_answered_by_its_code_and_the_run_goes_on() {
-    let mut f = fixture().await;
-    let goal = admit(&f.pool, "m-1").await;
-    let (_, events) = start(&mut f, "thread-1").await;
-    let code = ask(&mut f, &goal, &events).await;
-    assert!(f.queue.answer_by_code(&code, "2").await.unwrap().is_some());
-    assert_eq!(next(&mut f.calls).await, r#"answer {"optionId":"b"}"#);
-    assert!(f.queue.answer_by_code(&code, "2").await.unwrap().is_none());
-}
-
-#[tokio::test]
-async fn a_question_of_a_run_lost_in_a_restart_is_closed() {
-    let mut f = fixture().await;
-    let goal = admit(&f.pool, "m-1").await;
-    let (_, events) = start(&mut f, "thread-1").await;
-    let code = ask(&mut f, &goal, &events).await;
-    f.queue.recover().await.unwrap();
-    assert!(f.queue.answer_by_code(&code, "1").await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -793,67 +1188,19 @@ async fn a_correction_is_steered_into_a_run_that_can_take_it() {
     assert_eq!(state, "settled");
 }
 
-#[tokio::test]
-async fn a_correction_restarts_a_run_that_cannot_be_steered() {
-    let mut f = fixture().await;
-    let goal = admit(&f.pool, "m-1").await;
-    let (_, events) = start(&mut f, "thread-1").await;
-    correct(&f, &goal).await;
-    assert_eq!(next(&mut f.calls).await, "stop thread-1");
-    events.send(RunEvent::Ended(RunEnd::Stopped)).await.unwrap();
-    next(&mut f.ended).await;
-    f.dispatcher.drain().await;
-    let (request, _events) = next(&mut f.runs).await;
-    assert!(request.prompt.contains("result.txt containing READY"));
-    assert!(request.prompt.contains("Write STEADY instead."));
-}
-
-/// Every launch waits for a second one, so launches that queue behind each other never finish.
-struct PairedLauncher(tokio::sync::Barrier);
-
-#[async_trait]
-impl ferryx_hub_core::agent_control::TaskLauncher for PairedLauncher {
-    async fn launch_pane(
-        &self,
-        _cwd: &str,
-        _command: &[String],
-    ) -> ferryx_hub_core::error::Result<String> {
-        unreachable!("a supervisor goal launches an agent pane")
-    }
-
-    async fn launch_agent_pane(
-        &self,
-        _cwd: &str,
-    ) -> ferryx_hub_core::error::Result<ferryx_hub_core::agent_control::LaunchedAgent> {
-        let session = if self.0.wait().await.is_leader() {
-            "pane-a"
-        } else {
-            "pane-b"
-        };
-        Ok(ferryx_hub_core::agent_control::LaunchedAgent {
-            agent: "fixed".into(),
-            session_id: session.into(),
-            hold: None,
-        })
-    }
-}
-
+/// Two goals start side by side: the second run is under way before the first reports a start.
 #[tokio::test]
 async fn pane_launches_start_side_by_side() {
-    let f = fixture().await;
+    let mut f = fixture().await;
     admit(&f.pool, "m-1").await;
     admit(&f.pool, "m-2").await;
-    let dispatcher = Dispatcher::new(
-        f.pool.clone(),
-        SupervisorRuntime::of_test_thread(),
-        Arc::new(RecordingControl::observing()),
-        Arc::new(PairedLauncher(tokio::sync::Barrier::new(2))),
-        LOCAL_HOST_ID,
-    );
-    let results = timeout(DEADLINE, dispatcher.drain())
+    let results = timeout(DEADLINE, f.dispatcher.drain())
         .await
-        .expect("both launches under way at once");
+        .expect("the drain does not wait for a run");
     assert_eq!(results.len(), 2, "{results:?}");
+    let (first, _first_events) = next(&mut f.runs).await;
+    let (second, _second_events) = next(&mut f.runs).await;
+    assert_ne!(first.run_id, second.run_id);
 }
 
 #[tokio::test]
@@ -952,4 +1299,397 @@ async fn stopping_everything_never_treats_a_run_thread_as_a_pane() {
         matches!(outcome.failed.as_slice(), [why] if why.starts_with("run ")),
         "{outcome:?}"
     );
+}
+
+/// The pane of the run, as the run row records it.
+async fn pane_of(pool: &SqlitePool, goal: &str) -> (Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT fap_thread, pane_state FROM supervisor_goal_runs
+          WHERE goal_id = ? ORDER BY attempt DESC LIMIT 1",
+    )
+    .bind(goal)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_run_in_a_worker_pane_stores_its_result_and_closes_the_pane() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (request, events) = start(&mut f, "thread-1").await;
+    let launch = f.panes.launches().remove(0);
+    assert_eq!(launch.launch_request, format!("{}:launch", request.run_id));
+    assert_eq!(
+        launch.role,
+        ferryx_hub_engine::supervisor::pane_host::PaneRole::Worker
+    );
+    let (session, _) = pane_of(&f.pool, &goal).await;
+    events
+        .send(RunEvent::Ended(RunEnd::Succeeded {
+            response: "result.txt written".into(),
+        }))
+        .await
+        .unwrap();
+    next(&mut f.ended).await;
+    assert_eq!(
+        final_response(&f.pool, &goal).await.unwrap().as_deref(),
+        Some("result.txt written")
+    );
+    assert_eq!(f.panes.closed(), [session.unwrap()]);
+    assert_eq!(pane_of(&f.pool, &goal).await.1.as_deref(), Some("closed"));
+}
+
+#[tokio::test]
+async fn a_failed_run_keeps_its_pane_for_the_owner() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (_, events) = start(&mut f, "thread-1").await;
+    events
+        .send(RunEvent::Ended(RunEnd::Failed {
+            code: "E_BOOM".into(),
+            message: "it broke".into(),
+        }))
+        .await
+        .unwrap();
+    next(&mut f.ended).await;
+    assert!(f.panes.closed().is_empty());
+    assert_eq!(pane_of(&f.pool, &goal).await.1.as_deref(), Some("kept"));
+}
+
+#[tokio::test]
+async fn a_worker_whose_pane_exits_fails_with_the_reason_and_is_retried() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    // The run's events stay open: a closed stream would end its turn as unknown first.
+    let _run = start(&mut f, "thread-1").await;
+    let (session, _) = pane_of(&f.pool, &goal).await;
+    f.panes.exit(&session.unwrap());
+    next(&mut f.ended).await;
+    let failure: Option<String> = sqlx::query_scalar(
+        "SELECT failure FROM supervisor_goal_runs WHERE goal_id = ? ORDER BY attempt LIMIT 1",
+    )
+    .bind(&goal)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(failure.unwrap_or_default().contains(pane::PANE_GONE));
+    let results = f.dispatcher.drain().await;
+    assert!(
+        matches!(results.as_slice(), [DispatchResult::Launched { .. }]),
+        "{results:?}"
+    );
+    let (request, _) = next(&mut f.runs).await;
+    assert!(
+        request.prompt.contains(pane::PANE_GONE),
+        "{}",
+        request.prompt
+    );
+}
+
+#[tokio::test]
+async fn a_start_whose_handover_may_have_been_typed_holds_the_goal_and_is_never_repeated() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    f.panes.lose_handovers(1);
+    f.dispatcher.drain().await;
+    next(&mut f.ended).await;
+    let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(held.run_state, RunState::AwaitingOwner);
+    assert!(f.dispatcher.drain().await.is_empty());
+    assert!(f.runs.try_recv().is_err(), "nothing was handed over again");
+    assert!(f.panes.closed().is_empty(), "the pane stays for the owner");
+}
+
+/// 3a/3b: a goal held on a run whose end is not known tells the owner's messenger once, not only
+/// the app's transcript. On the old code no line for the owner was kept.
+#[tokio::test]
+async fn a_run_held_as_unconfirmed_is_told_to_the_owner_once() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    f.panes.lose_handovers(1);
+    f.dispatcher.drain().await;
+    next(&mut f.ended).await;
+    let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(held.run_state, RunState::AwaitingOwner);
+    let lines: Vec<String> = sqlx::query_scalar(
+        "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:unconfirmed-run:%'",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(&goal), "{}", lines[0]);
+}
+
+/// A git repository with one commit at `<tmp>/ferryx-rq-<name>-<pid>/app`. Returns the scratch
+/// directory and the repository root, both canonical (and plain on Windows).
+fn git_repo(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = std::env::temp_dir().join(format!("ferryx-rq-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "sv@example.com"],
+        &["config", "user.name", "sv"],
+    ] {
+        git(&root, args);
+    }
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    git(&root, &["add", "a.txt"]);
+    git(&root, &["-c", "commit.gpgsign=false", "commit", "-qm", "a"]);
+    let plain = |path: &std::path::Path| {
+        ferryx_hub_engine::lanes::worktree::without_verbatim_prefix(
+            std::fs::canonicalize(path).unwrap(),
+        )
+    };
+    (plain(&base), plain(&root))
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let output = ferryx_hub_core::child_env::std_command("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn lane_of(pool: &SqlitePool, goal: &str) -> String {
+    goal_of(pool, goal).await.unwrap().unwrap().lane_key
+}
+
+/// Two goals on one project run in their own task-owned worktrees, never in the owner's
+/// checkout, and each lane records its worktree.
+#[tokio::test]
+async fn two_goals_on_one_project_run_in_their_own_worktrees_not_the_checkout() {
+    ferryx_hub_engine::lanes::worktree::isolate_test_env();
+    let (base, root) = git_repo("worktrees");
+    let checkout = root.to_string_lossy().into_owned();
+    let mut f = fixture_at(&format!("{checkout}/.git")).await;
+    let first = admit(&f.pool, "m-1").await;
+    let second = admit_with(&f.pool, "m-2", "Create notes.txt containing DONE.").await;
+    let results = f.dispatcher.drain().await;
+    assert_eq!(results.len(), 2, "{results:?}");
+    let (one, _one_events) = next(&mut f.runs).await;
+    let (two, _two_events) = next(&mut f.runs).await;
+    let lanes_dir = root.parent().unwrap().join("app-lanes");
+    let mut expected = Vec::new();
+    for goal in [&first, &second] {
+        let lane = lane_of(&f.pool, goal).await;
+        let cwd: String = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
+            .bind(&lane)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::path::Path::new(&cwd),
+            lanes_dir.join(&lane),
+            "the lane records its worktree"
+        );
+        expected.push(lanes_dir.join(&lane).to_string_lossy().into_owned());
+    }
+    expected.sort();
+    let mut ran = vec![one.cwd, two.cwd];
+    ran.sort();
+    assert_eq!(
+        ran, expected,
+        "each goal runs in its own task-owned worktree"
+    );
+    assert!(
+        !ran.contains(&checkout),
+        "no worker runs in the owner's checkout"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Two build goals already work on this machine: a third is not claimed and waits with its
+/// reason on the goal and its lane, keeps its intent ready (no retry budget is spent), and
+/// starts on the first pass after a slot frees.
+#[tokio::test]
+async fn a_third_local_build_goal_waits_for_a_slot_without_spending_retries() {
+    use ferryx_hub_engine::lanes::guard::BUILD_LANES_FULL;
+    ferryx_hub_engine::lanes::worktree::isolate_test_env();
+    let (base, root) = git_repo("build-cap");
+    let f = fixture_at(&format!("{}/.git", root.to_string_lossy())).await;
+    let mut goals = Vec::new();
+    for (id, body) in [
+        ("b-1", "Run cargo build --release and fix the errors."),
+        ("b-2", "Run cargo test for the app and fix failures."),
+        ("b-3", "Run cargo clippy and fix the warnings."),
+    ] {
+        goals.push(admit_with(&f.pool, id, body).await);
+    }
+    let launched = |results: &[DispatchResult]| {
+        results
+            .iter()
+            .filter(|result| matches!(result, DispatchResult::Launched { .. }))
+            .count()
+    };
+    let results = f.dispatcher.drain().await;
+    let held = results
+        .iter()
+        .filter(|result| matches!(result, DispatchResult::Skipped { code, .. } if code == BUILD_LANES_FULL))
+        .count();
+    assert_eq!((held, launched(&results)), (1, 2), "{results:?}");
+    let (waiting_goal, waiting_lane): (String, String) =
+        sqlx::query_as("SELECT goal_id, lane_key FROM supervisor_goals WHERE run_state = 'ready'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let detail = goal_of(&f.pool, &waiting_goal)
+        .await
+        .unwrap()
+        .unwrap()
+        .state_detail;
+    assert!(
+        detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(BUILD_LANES_FULL)),
+        "{detail:?}"
+    );
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT queued_reason FROM lanes WHERE key = ?")
+            .bind(&waiting_lane)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(reason, detail, "the lane shows why it is queued");
+    assert_eq!(
+        ferryx_hub_engine::supervisor::auto_retry_count(&f.pool, &waiting_goal)
+            .await
+            .unwrap(),
+        0,
+        "waiting for a slot spends no launch retry"
+    );
+    // A later pass while both still work starts nothing.
+    assert_eq!(launched(&f.dispatcher.drain().await), 0);
+    // One build goal stops: the waiting goal starts on the next pass.
+    let other = goals.iter().find(|goal| **goal != waiting_goal).unwrap();
+    let current = goal_of(&f.pool, other).await.unwrap().unwrap();
+    transition_goal(
+        &f.pool,
+        &f.runtime,
+        other,
+        current.revision,
+        current.run_state,
+        RunState::Paused,
+        Some("the owner paused it"),
+    )
+    .await
+    .unwrap();
+    let results = f.dispatcher.drain().await;
+    assert_eq!(launched(&results), 1, "{results:?}");
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT queued_reason FROM lanes WHERE key = ?")
+            .bind(&waiting_lane)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(reason, None, "a started lane has no queued reason");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The resource bar is checked before anything is claimed: a computer short of disk or memory,
+/// or whose readings are unknown, keeps the goal queued with the reason, opens no pane, and
+/// starts it by itself once that clears.
+#[tokio::test]
+async fn a_computer_short_of_resources_keeps_the_goal_queued() {
+    use ferryx_hub_engine::supervisor::lane_admission::{
+        AdmissionLimits, FixedReadings, HostReadings, LANE_RESOURCES_LOW, LANE_RESOURCES_UNKNOWN,
+    };
+    let ample = HostReadings {
+        disk_free_bytes: Some(500_000_000_000),
+        memory_total_bytes: Some(64_000_000_000),
+        memory_available_bytes: Some(32_000_000_000),
+    };
+    for (readings, code) in [
+        (
+            HostReadings {
+                disk_free_bytes: Some(10_000_000_000),
+                ..ample
+            },
+            LANE_RESOURCES_LOW,
+        ),
+        (
+            HostReadings {
+                memory_available_bytes: Some(1_000_000_000),
+                ..ample
+            },
+            LANE_RESOURCES_LOW,
+        ),
+        (
+            HostReadings {
+                memory_total_bytes: None,
+                ..ample
+            },
+            LANE_RESOURCES_UNKNOWN,
+        ),
+    ] {
+        let mut f = fixture().await;
+        let goal = admit(&f.pool, "m-1").await;
+        let probed = |readings: HostReadings| {
+            Dispatcher::new(
+                f.pool.clone(),
+                Arc::clone(&f.runtime),
+                Arc::new(RecordingControl::observing()),
+                f.queue.clone(),
+                LOCAL_HOST_ID,
+            )
+            .with_resource_probe(Arc::new(FixedReadings(readings)))
+            .with_admission_limits(AdmissionLimits::default())
+        };
+        let results = probed(readings).drain().await;
+        assert!(
+            matches!(&results[..], [DispatchResult::Skipped { code: held, .. }] if held == code),
+            "{readings:?}: {results:?}"
+        );
+        assert!(f.runs.try_recv().is_err(), "no pane opened");
+        let stored = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+        assert_eq!(stored.run_state, RunState::Ready);
+        assert!(stored.state_detail.unwrap_or_default().starts_with(code));
+        // The owner reads a low reading once, with what is low; an unknown one is not his.
+        let told: Vec<String> = sqlx::query_scalar(
+            "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:lane-resources:%'",
+        )
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        let again = probed(readings).drain().await;
+        assert!(!again.is_empty());
+        let told_again: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'spend_notice:lane-resources:%'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if code == LANE_RESOURCES_LOW {
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(
+                told[0].contains(&goal) && told[0].contains("below"),
+                "{}",
+                told[0]
+            );
+            assert_eq!(told_again, 1, "told once");
+        } else {
+            assert!(told.is_empty(), "{told:?}");
+        }
+
+        // The dispatcher owns the run it launched (`own_watch`): it stays alive while the run
+        // goes out, as the hub's dispatcher does for its generation.
+        let dispatcher = probed(ample);
+        let results = dispatcher.drain().await;
+        assert!(
+            matches!(&results[..], [DispatchResult::Launched { .. }]),
+            "{results:?}"
+        );
+        next(&mut f.runs).await;
+        drop(dispatcher);
+    }
 }

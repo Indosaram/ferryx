@@ -29,7 +29,6 @@ import {
 } from "./release-hosts.mjs";
 import { downloadRelayFile, runRelayScript, uploadRelayFile } from "./release-relay.mjs";
 import { verifyMinisign } from "./minisign-verify.mjs";
-import { verifyFapResources } from "../fetch-fap.mjs";
 import {
   assertDsymGate,
   isFile,
@@ -1217,22 +1216,7 @@ chmod -R a+rX "$source_dir"
 for dir in "$CARGO_TARGET_DIR" "$HOME/.cache/tauri"; do
   if [ -d "$dir" ]; then chmod -R a+rX "$dir"; fi
 done
-# linuxdeploy rewrites the rpath of every ELF file it packs, which corrupts the bundled Bun (its
-# program is appended to the executable). Bun needs only glibc, so its rpath edits are skipped.
-system_patchelf="$(command -v patchelf)" || { echo "patchelf is missing on this build host" >&2; exit 1; }
-cat > "$workspace/patchelf" <<PATCHELF_WRAPPER
-#!/bin/sh
-for arg in "\\$@"; do
-  case "\\$arg" in
-    --set-rpath | --remove-rpath | --force-rpath) edit=1 ;;
-    */fap/*/bun/bun) bun=1 ;;
-  esac
-done
-if [ -n "\\$edit" ] && [ -n "\\$bun" ]; then exit 0; fi
-exec "$system_patchelf" "\\$@"
-PATCHELF_WRAPPER
-chmod 700 "$workspace/patchelf"
-(umask 022 && PATCHELF="$workspace/patchelf" ${tauriBuild})
+(umask 022 && ${tauriBuild})
 # The desktop artifacts above stay native. The distributable headless CLI is cross-compiled
 # against glibc 2.28 with zig so it starts on the oldest supported servers: Ubuntu 24.04 ships
 # glibc 2.39, and a native build there died on SLES 15 / RHEL 8-9 / Debian 12 / Ubuntu 22.04
@@ -1381,7 +1365,6 @@ test -s "${"${appimages[0]}"}" && test -s "${"${debs[0]}"}"
 ${ffmpegBundleCheck}cp "${"${appimages[0]}"}" "$out_dir/Ferryx_amd64.AppImage"
 cp "${"${debs[0]}"}" "$out_dir/Ferryx_amd64.deb"
 test -s "$out_dir/Ferryx_amd64.AppImage" && test -s "$out_dir/Ferryx_amd64.deb"
-bun "$source_dir/scripts/fetch-fap.mjs" --verify-linux "$out_dir/Ferryx_amd64.AppImage" "$out_dir/Ferryx_amd64.deb"
 printf '%s\\n' '---BUILD_RESULT---' "{\\"node\\":\\"$(node --version | sed 's/^v//')\\",\\"bun\\":\\"$(bun --version)\\",\\"zig\\":\\"$(zig version)\\",\\"rust\\":\\"$(rustc --version | awk '{print $2}')\\"}"
 `;
 }
@@ -1747,8 +1730,7 @@ const MAC_MIC_DRIVER = "Contents/Resources/drivers/macos/FerryxMic.driver";
  * notarizes the DMG from that final app so the image never ships the bundler's
  * pre-signing copy of the embedded helpers.
  *
- * Signing is inside-out: every loose Mach-O file (the bundled bun with
- * BUN_ENTITLEMENTS, see machoEntitlements, and the main executables), then every
+ * Signing is inside-out: every loose Mach-O file (the main executables), then every
  * nested bundle under Contents/Helpers/*.app (signed as a bundle), and only then
  * the outer app. Nothing in the bundle may change after the outer seal. The outer
  * seal is then deep-verified before anything is zipped for Apple. The FerryxMic
@@ -1803,8 +1785,6 @@ export function finalizeMacosBundle({
     }
   }
 
-  if (isDistributable) verifyFapResources(join(appPath, "Contents", "Resources", "fap"), "aarch64-apple-darwin");
-
   // Re-sign inside-out: the loose Mach-O files, the nested helper bundles, and finally the outer
   // app, so the seal covers every byte written above (a later write to any file is what
   // invalidated the 2026.11.18 seal).
@@ -1816,7 +1796,7 @@ export function finalizeMacosBundle({
         .filter((itemPath) => exec("file", ["-b", itemPath]).stdout.includes("Mach-O"))
     : [];
   const signLooseMachO = (itemPath) =>
-    exec("codesign", [...codesignArgs(signingIdentity, machoEntitlements(appPath, itemPath)), itemPath]);
+    exec("codesign", [...codesignArgs(signingIdentity), itemPath]);
   if (signingIdentity) {
     for (const itemPath of machoFiles) {
       signLooseMachO(itemPath);
@@ -1941,31 +1921,6 @@ export function finalizeMacosBundle({
     dmgPath,
     notarizations,
   };
-}
-
-/**
- * Entitlements the committed plist grants a bundled bun runtime (the fap-drivers host): JavaScriptCore
- * needs JIT and unsigned executable memory under the hardened runtime, the same set Oven signs its
- * own release with. Kept in src-tauri/resources/fap/bun.entitlements.plist.
- */
-export const BUN_ENTITLEMENTS = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  "..",
-  "..",
-  "src-tauri",
-  "resources",
-  "fap",
-  "bun.entitlements.plist",
-);
-
-/**
- * Per-binary entitlements for a loose Mach-O inside the app: a bundled bun
- * (Contents/Resources/fap/<triple>/bun/bun) gets BUN_ENTITLEMENTS; every other file is signed
- * without entitlements.
- */
-export function machoEntitlements(appPath, itemPath) {
-  const relative = itemPath.slice(appPath.length).replace(/\\/g, "/");
-  return /^\/Contents\/Resources\/fap\/[^/]+\/bun\/bun$/.test(relative) ? BUN_ENTITLEMENTS : null;
 }
 
 /** Nested bundles under Contents/Helpers, in a stable order. */

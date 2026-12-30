@@ -209,6 +209,16 @@ export type AgentContinueStartup = {
   readonly mode: AgentContinueMode;
 };
 
+/** An agent pane's launch profile (`agentLaunchProfileV1`); only the local daemon and hub set it. */
+export type LaunchProfile = {
+  role: "supervisor" | "channel" | "worker" | "job";
+  instructionsFile?: string;
+  mcpServers?: Array<{ name: string; command: string; args?: string[]; env?: Record<string, string> }>;
+  permission?: "supervised" | "auto-accept-edits" | "auto" | "full-access" | "readOnly";
+  env?: Record<string, string>;
+  vault?: boolean;
+};
+
 export type SpawnTerminalRequest = {
   workspaceId: string;
   worktree: WorktreeIdentity | null;
@@ -223,6 +233,7 @@ export type SpawnTerminalRequest = {
     kind: "agentResume";
     agentType: string;
     providerSession: AgentProviderSession;
+    profile?: LaunchProfile;
   } | AgentContinueStartup | {
     kind: "pairedDaemon";
     hostId: string;
@@ -233,6 +244,7 @@ export type SpawnTerminalRequest = {
     args: string[];
     /** The account profile picked for this launch; absent, the agent's default account. */
     accountId?: string | null;
+    profile?: LaunchProfile;
   } | {
     kind: "setupCommand";
     command: string;
@@ -960,7 +972,10 @@ export async function undoSupervisorAction(actionId: number, supervisorId?: stri
 }
 
 export async function supervisorAnswer(
-  request: { sessionRef: string; promptId: string; screenRevision: string; optionIndex: number },
+  request: { sessionRef: string; promptId: string; screenRevision: string } & (
+    | { optionIndex: number }
+    | { customText: string }
+  ),
   supervisorId?: string,
 ): Promise<Record<string, unknown> | null> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
@@ -968,7 +983,7 @@ export async function supervisorAnswer(
     sessionRef: request.sessionRef,
     promptId: request.promptId,
     screenRevision: request.screenRevision,
-    optionIndex: request.optionIndex,
+    ...("optionIndex" in request ? { optionIndex: request.optionIndex } : { customText: request.customText }),
     ...botArg(supervisorId),
   });
 }
@@ -1051,6 +1066,7 @@ function sanitizeSpawnStartup(startup: SpawnTerminalRequest["startup"]): SpawnTe
       command: String(startup.command ?? ""),
       args: Array.isArray(startup.args) ? startup.args.map(String) : [],
       ...(typeof startup.accountId === "string" && startup.accountId ? { accountId: startup.accountId } : {}),
+      ...(startup.profile ? { profile: startup.profile as LaunchProfile } : {}),
     };
   }
   if (startup.kind === "setupCommand") {
@@ -1094,6 +1110,7 @@ function sanitizeSpawnStartup(startup: SpawnTerminalRequest["startup"]): SpawnTe
       ...(providerSession.launcher !== undefined ? { launcher: providerSession.launcher } : {}),
       ...(transcriptPath !== undefined ? { transcriptPath } : {}),
     },
+    ...(startup.profile ? { profile: startup.profile as LaunchProfile } : {}),
   };
 }
 
@@ -1825,7 +1842,8 @@ export interface AgentPrompt {
   kind: AgentPromptKind;
   /** An option answer goes out only after a confirm. Absent from older daemons: treat as true. */
   needsConfirmation?: boolean;
-  answerStatus?: "outcomeUnknown";
+  /** `terminalOnly`: a dialog is open but cannot be read; it is answered in the terminal. */
+  answerStatus?: "outcomeUnknown" | "terminalOnly";
 }
 
 /** Exactly one of an option's key or free text. */

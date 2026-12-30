@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { UnifiedHostView } from "../home/usePhoneSupervisor";
 import type { SupervisorFetch } from "../remoteSupervisor";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
-import { effectivePanelState, panelSessionTarget, pinPanelHost, readReferenceHostId } from "./panelHost";
+import { DECISION_REPLY_CAPABILITY, effectivePanelState, panelSessionTarget, pinPanelHost, readPanelHost } from "./panelHost";
 
 function host(machineId: string, over: Partial<UnifiedHostView> = {}): UnifiedHostView {
   return {
@@ -58,18 +58,27 @@ describe("panelSessionTarget", () => {
   });
 });
 
-describe("readReferenceHostId", () => {
+describe("readPanelHost", () => {
   const reply = (status: number, body: unknown): SupervisorFetch => async () => ({ status, body: JSON.stringify(body) });
+  const hostId = async (fetchLike: SupervisorFetch) => (await readPanelHost(fetchLike)).referenceHostId;
 
   it("reads referenceHostId from capabilities", async () => {
-    expect(await readReferenceHostId(reply(200, { machineId: "m", referenceHostId: " local " }))).toBe("local");
+    expect(await hostId(reply(200, { machineId: "m", referenceHostId: " local " }))).toBe("local");
   });
 
   it("is null when absent, blank, not ok, or unreachable", async () => {
-    expect(await readReferenceHostId(reply(200, { machineId: "m" }))).toBeNull();
-    expect(await readReferenceHostId(reply(200, { referenceHostId: " " }))).toBeNull();
-    expect(await readReferenceHostId(reply(500, {}))).toBeNull();
-    expect(await readReferenceHostId(async () => { throw new Error("offline"); })).toBeNull();
+    expect(await hostId(reply(200, { machineId: "m" }))).toBeNull();
+    expect(await hostId(reply(200, { referenceHostId: " " }))).toBeNull();
+    expect(await hostId(reply(500, {}))).toBeNull();
+    expect(await hostId(async () => { throw new Error("offline"); })).toBeNull();
+  });
+
+  it("takes decision replies only from an owner that advertises them", async () => {
+    const takes = async (body: unknown) => (await readPanelHost(reply(200, body))).decisionReply;
+    expect(await takes({ referenceHostId: "local", capabilities: [DECISION_REPLY_CAPABILITY] })).toBe(true);
+    // An older owner lists no such capability: the card shows no reply field.
+    expect(await takes({ referenceHostId: "local", capabilities: ["sendQueueV1"] })).toBe(false);
+    expect(await takes({ referenceHostId: "local" })).toBe(false);
   });
 });
 

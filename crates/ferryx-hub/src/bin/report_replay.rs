@@ -500,81 +500,25 @@ async fn admit(
             );
             (session.storage_key(), report)
         }
-        // slack_turn::emit_result
+        // A supervisor turn's text, as the message route treats it now: interim narration is never
+        // posted, and the final answer is queued for its conversation after
+        // `chat::reply::outgoing_text` (reasoning, scaffolding and claim markers removed; nothing
+        // left, such as `[SILENT]`, posts nothing). The report gate no longer judges it.
         Producer::SlackTurn {
             session,
-            trigger,
-            status_ts,
             final_answer,
-            inbox_item,
+            ..
         } => {
-            #[cfg(feature = "hub-slack")]
-            {
-                if let Some(item) = inbox_item {
-                    ferryx_hub::inbox::ingest(
-                        pool,
-                        &item.item_id,
-                        &item.source,
-                        &item.item_id,
-                        "",
-                        &at.to_rfc3339(),
-                    )
+            if !final_answer {
+                return Ok(("internal".to_owned(), None));
+            }
+            let queued =
+                ferryx_hub::chat::reply::enqueue_reply(&mut *pool.acquire().await?, &session, text)
                     .await?;
-                    sqlx::query("UPDATE inbox_items SET author=? WHERE id=?")
-                        .bind(&item.author)
-                        .bind(&item.item_id)
-                        .execute(pool)
-                        .await?;
-                }
-                let gate_session = SessionKey::new(
-                    "slack",
-                    None::<String>,
-                    session.channel_id.clone(),
-                    session.thread_id.clone(),
-                    "owner",
-                )
-                .storage_key();
-                let turn = ferryx_hub::chat::slack_turn::SessionTurn {
-                    reply_channel: Some(session.channel_id.clone()),
-                    reply_thread: session.thread_id.clone(),
-                    key: session,
-                    text: trigger,
-                    status_ts,
-                };
-                let owner = turn.key.user_id.clone();
-                // Production tracks commitments only on final replies, before the gate.
-                let commitments = if final_answer {
-                    ferryx_hub::chat::slack_turn::track_reply_commitments(
-                        pool, judge, &owner, &turn, text, at,
-                    )
-                    .await?
-                } else {
-                    ferryx_hub::chat::slack_turn::Commitments::default()
-                };
-                let mut report =
-                    ferryx_hub::chat::slack_turn::delivery_report(pool, &turn, text, final_answer)
-                        .await?;
-                ferryx_hub::chat::slack_turn::apply_commitments(&mut report, commitments);
-                if let Err(error) =
-                    report_gate::consolidate_turn_report(pool, &gate_session, &mut report).await
-                {
-                    eprintln!("turn report comparison unavailable; preserving new report: {error}");
-                }
-                (gate_session, report)
-            }
-            #[cfg(not(feature = "hub-slack"))]
-            {
-                let _ = (session, trigger, status_ts, final_answer);
-                if let Some(InboxSource {
-                    item_id,
-                    source,
-                    author,
-                }) = inbox_item
-                {
-                    let _ = (item_id, source, author);
-                }
-                return Err("Slack turn replay requires --features hub-slack".into());
-            }
+            return Ok(match queued {
+                Some(id) => ("sent".to_owned(), Some(id)),
+                None => ("empty".to_owned(), None),
+            });
         }
         // turn_status::may_post identity; production final edits bypass the gate.
         Producer::TurnStatus { session } => {

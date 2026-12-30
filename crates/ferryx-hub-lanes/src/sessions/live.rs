@@ -315,8 +315,52 @@ pub async fn interrupt_on(
         .await
 }
 
-/// Answers the pane's pending question: a number picks that option (1-based), anything else
-/// is typed as the answer, as omo's `answer` took free text.
+/// The option of the pending prompt that `text` names on the card the person saw, `None` for
+/// free text. A number without that card names nothing and is refused.
+fn named_option(
+    pending: &Value,
+    text: &str,
+    card: Option<&str>,
+    shown: Option<&[String]>,
+) -> Result<Option<usize>> {
+    let labels: Vec<&str> = pending
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|option| option.get("label").and_then(Value::as_str).unwrap_or(""))
+        .collect();
+    let shown: Vec<&str> = match shown {
+        Some(shown) if !shown.is_empty() => shown.iter().map(String::as_str).collect(),
+        _ => labels.clone(),
+    };
+    let position = |wanted: &str| {
+        labels
+            .iter()
+            .position(|label| label.eq_ignore_ascii_case(wanted))
+    };
+    let Ok(number) = text.parse::<usize>() else {
+        return Ok(card.and_then(|_| position(text)));
+    };
+    if shown.is_empty() {
+        return Ok(None);
+    }
+    number
+        .checked_sub(1)
+        .filter(|_| card.is_some())
+        .and_then(|index| shown.get(index))
+        .and_then(|label| position(label))
+        .map(Some)
+        .ok_or_else(|| {
+            HubError::message(format!(
+                "option {number} cannot be matched to the card; look at the terminal"
+            ))
+        })
+}
+
+/// Answers the pane's pending question. `request` and `revision` name the card the person saw
+/// and `shown` its option labels; a number or a label picks an option of exactly that card,
+/// anything else is typed as the answer.
 pub async fn answer_on(
     control: &dyn AgentControl,
     paired: Option<&dyn PairedHosts>,
@@ -324,6 +368,8 @@ pub async fn answer_on(
     session_id: &str,
     text: &str,
     request: Option<&str>,
+    revision: Option<&str>,
+    shown: Option<&[String]>,
 ) -> Result<Value> {
     let text = text.trim();
     if text.is_empty() {
@@ -343,18 +389,26 @@ pub async fn answer_on(
         .get("pending")
         .filter(|value| !value.is_null())
         .ok_or_else(|| HubError::message("the session has no pending question"))?;
-    let prompt_id = request
-        .map(str::to_owned)
-        .or_else(|| pending.get("id").and_then(Value::as_str).map(str::to_owned))
-        .ok_or_else(|| HubError::message("the pending question has no id"))?;
-    let revision = session
+    let prompt_id = pending
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| HubError::message("the pending question has no id"))?
+        .to_owned();
+    let current = session
         .get("screenRevision")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let answer = match text.parse::<u64>() {
-        Ok(number) if number >= 1 => json!({"optionIndex": number - 1}),
-        _ => json!({"customText": text}),
+    if request.is_some_and(|named| named != prompt_id)
+        || revision.is_some_and(|named| named != current)
+    {
+        return Err(HubError::message(
+            "the screen changed; look at the terminal",
+        ));
+    }
+    let answer = match named_option(pending, text, request.and(revision), shown)? {
+        Some(index) => json!({"optionIndex": index}),
+        None => json!({"customText": text}),
     };
     control
         .execute(
@@ -362,7 +416,7 @@ pub async fn answer_on(
             AgentOp::Answer {
                 session_id: session_id.to_owned(),
                 prompt_id,
-                screen_revision: revision,
+                screen_revision: current,
                 answer,
                 request_id: Uuid::new_v4().to_string(),
             },

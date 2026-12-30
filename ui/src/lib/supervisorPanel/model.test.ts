@@ -154,23 +154,20 @@ describe("supervisor panel view", () => {
     ]);
   });
 
-  it("filters an escalation without a recommendedIndex and flags it", () => {
-    const broken = { ...panelSnapshotFixture.decisions[0], recommendedIndex: undefined };
+  it("shows an escalation without a recommendedIndex with no option recommended, and filters one out of range", () => {
+    const unrecommended: Escalation = { ...panelSnapshotFixture.decisions[0], recommendedIndex: undefined };
     const outOfRange: Escalation = { ...panelSnapshotFixture.decisions[1], recommendedIndex: 9 };
     const view = buildPanelView(
       {
         ...panelSnapshotFixture,
-        decisions: [broken as unknown as Escalation, outOfRange],
+        decisions: [unrecommended, outOfRange],
       },
       options,
     );
 
-    expect(view.decisions).toEqual([]);
-    expect(view.rejected.map((r) => r.sessionRef)).toEqual(["mac:relay", "win:roblox"]);
-    // Both lanes stay blocked with a prompt: a rejected card may not become an all-clear.
-    expect(view.statusLine).toBe(
-      "2 lanes are waiting for you. The supervisor is still deciding.",
-    );
+    expect(view.decisions.map((d) => d.sessionRef)).toEqual(["mac:relay"]);
+    expect(view.decisions[0].options.some((o) => o.recommended)).toBe(false);
+    expect(view.rejected.map((r) => r.sessionRef)).toEqual(["win:roblox"]);
   });
 
   it("maps unknown state to Idle with 'status unknown', never Working", () => {
@@ -939,6 +936,15 @@ describe("session triage", () => {
     expect(deliveryPill(deliveryStateOfRefusal("OFFLINE", "host offline"))).toEqual({ tone: "queued", label: "queued(offline)", resendAllowed: false });
     expect(deliveryPill(deliveryStateOfRefusal("AGENT_BUSY", "")).label).toBe("queued(agent busy)");
     expect(deliveryPill(deliveryStateOfRefusal("HumanDraftUnknown", "")).label).toBe("queued(draft held)");
+    // The daemon's own hold on an agent screen it does not recognise says what the owner can do.
+    const unrecognised = deliveryPill({ state: "queued", reason: "SCREEN_UNRECOGNIZED" });
+    expect(unrecognised.label).not.toMatch(/screen_unrecognized/i);
+    expect(unrecognised.label).toContain("open the pane");
+    expect(deliveryPill({ state: "queued", reason: "SCREEN_UNRECOGNIZED" }, "ko").label).toContain("터미널을 열어");
+    expect(deliveryPill({ state: "queued", reason: "SOME_NEW_REASON" }).label).toBe("queued(waiting)");
+    // A pane with no agent refuses outright; that is not a wait.
+    expect(deliveryPill(deliveryStateOfRefusal("NO_AGENT", "start an agent first")).tone).toBe("failed");
+    expect(deliveryPill(deliveryStateOfRefusal("PROMPT_OPEN", "")).tone).toBe("queued");
     expect(deliveryPill(deliveryStateOfRefusal("OPERATION_OUTCOME_UNKNOWN", "timeout"))).toEqual({
       tone: "unknown",
       label: UNKNOWN_DELIVERY_LABEL,

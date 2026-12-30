@@ -35,6 +35,11 @@ export interface PanelDecisionTarget {
 export interface PanelActions {
   /** Answer one decision with the option at `optionIndex` of the prompt's own option list. */
   readonly answer: (decision: PanelDecisionTarget, optionIndex: number) => Promise<PanelActionResult>;
+  /**
+   * Answer one decision with typed text, fenced like `answer`. Absent when the surface cannot send
+   * text: the card then offers no reply field.
+   */
+  readonly reply?: (decision: PanelDecisionTarget, text: string) => Promise<PanelActionResult>;
   readonly setPaused: (paused: boolean) => Promise<PanelActionResult>;
   /** Pause or resume one session's legacy supervisor goal (D14); `laneKey` names its lane. */
   readonly setLanePaused: (laneKey: string, paused: boolean) => Promise<PanelActionResult>;

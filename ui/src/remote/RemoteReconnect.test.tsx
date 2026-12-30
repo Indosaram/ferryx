@@ -411,7 +411,8 @@ it("shows the restored pane of a held pick the desktop never focused", async () 
 });
 
 /** A direct phone after the computer rebooted: no desktop window has published a worktree or a tab. */
-async function openWithoutDesktop(restoreRefused = true, takesText = false) {
+/** `queued`: the rows the host's send queue holds for every pane (only with `takesText`). */
+async function openWithoutDesktop(restoreRefused = true, takesText = false, queued: readonly { id: string; text: string; state: string }[] = []) {
   localStorage.setItem(`ferryx_remote_token_local:${window.location.origin}`, "paired");
   vi.stubGlobal("WebSocket", EventSocket);
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -446,6 +447,10 @@ async function openWithoutDesktop(restoreRefused = true, takesText = false) {
     if (path.endsWith("/submit")) {
       return json({ ok: true, data: { receipt: { requestId: "r-1", target: {}, stage: "accepted" } }, requestId: "r-1" });
     }
+    if (path.endsWith("/queue")) {
+      const { requestId } = JSON.parse(String(init?.body ?? "{}")) as { requestId?: string };
+      return json({ ok: true, data: { rows: queued }, requestId: requestId ?? "q-read" });
+    }
     if (path.endsWith("/restore") && restoreRefused) return json({ error: { code: "PANE_NOT_RESTORABLE",
       message: "This pane cannot be restored.", retryable: false, requestId: "req-1",
       details: { survivorPid: 4242, survivorCommand: "codex" } } }, 409);
@@ -456,7 +461,8 @@ async function openWithoutDesktop(restoreRefused = true, takesText = false) {
     if (path === "/api/v1/capabilities") return json({ apiVersion: 1, schemaMajor: 1, daemonEpoch: "7", platform: "linux",
       accessScope: "machine", permission: "control", machineId: "direct-host",
       ...(takesText ? { referenceOwnerId: "owner-1" } : {}),
-      capabilities: ["paneContinuityV1", "terminalContinueV1", "externalWorktreeSpawnV1", "sessionAgentLaunchV1"] });
+      capabilities: ["paneContinuityV1", "terminalContinueV1", "externalWorktreeSpawnV1", "sessionAgentLaunchV1",
+        ...(takesText ? ["sendQueueV1"] : [])] });
     if (path === "/api/v1/sessions") return json({
       revision: "1", completeness: "complete", sessions: rows, unavailableWorkspaceIds: [],
     });
@@ -671,6 +677,16 @@ async function startChatWithText() {
 }
 
 /** The sessions typed text was delivered to. */
+/** The actions this phone asked of the host's send queue, in order. */
+function queueActions() {
+  return vi.mocked(fetch).mock.calls.flatMap(([input, init]) => {
+    const path = String(input instanceof Request ? input.url : input);
+    if (!path.includes("/queue")) return [];
+    const { params } = JSON.parse(String(init?.body ?? "{}")) as { params?: { action?: string } };
+    return params?.action ? [params.action] : [];
+  });
+}
+
 function textDeliveredTo() {
   return vi.mocked(fetch).mock.calls.flatMap(([input]) => {
     const path = String(input instanceof Request ? input.url : input);
@@ -748,8 +764,8 @@ it("sends text to the pane of a desktop window that opens after an ended pick", 
 });
 
 /** The desktop's agent pane is on the phone's screen, picked by nobody. */
-async function followDesktop(agentType: string | null, sessionId: string) {
-  const opened = await openWithoutDesktop(true, true);
+async function followDesktop(agentType: string | null, sessionId: string, queued: readonly { id: string; text: string; state: string }[] = []) {
+  const opened = await openWithoutDesktop(true, true, queued);
   act(() => { openRemoteChatView(); });
   await opened.openDesktop(agentType, sessionId);
   await waitFor(() => { expectPhoneTitle("mix"); });
@@ -785,10 +801,7 @@ it("starts a chat from a shown plain shell that never had an agent", async () =>
 });
 
 it("says that a queued message stays in its row when the shown pane's agent quit", async () => {
-  localStorage.setItem("ferryx.referenceChat.followUp:local|s-mix-running", JSON.stringify({ version: 1, messages: [
-    { id: "q1", text: "queued text", ownerId: "owner-1", epoch: "7", phase: "queued", requestId: null },
-  ] }));
-  const { openDesktop } = await followDesktop("claude", "s-mix-running");
+  const { openDesktop } = await followDesktop("claude", "s-mix-running", [{ id: "q1", text: "queued text", state: "queued" }]);
   await openDesktop(null);
   await waitFor(() => { expect(screen.getByTestId("chat-history-warning")).toHaveTextContent(CHAT_NO_READER); });
   await act(async () => { fireEvent.click(await screen.findByTestId("queued-follow-up-send-now-q1")); });
@@ -798,6 +811,7 @@ it("says that a queued message stays in its row when the shown pane's agent quit
   expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("queued text");
   expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("");
   expect(textDeliveredTo()).toEqual([]);
+  expect(queueActions()).not.toContain("sendNow");
 });
 
 async function findDrawerRow(workspaceId: string, slug: string) {

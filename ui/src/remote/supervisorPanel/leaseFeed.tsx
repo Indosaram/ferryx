@@ -9,6 +9,7 @@ import { isOpaqueMachineId, relayHostMachineId } from "../../lib/machineLabel";
 import { computersText, isStandbyRole, leaseNotices, type ArchivedGoal, type HostNamer } from "../../lib/supervisorModel";
 import type { PhoneSupervisor } from "../home/usePhoneSupervisor";
 
+import { tr } from "../../mail/app/i18n/language";
 /** One thing the supervisor screen tells the owner, drawn as a supervisor message. */
 export type SupervisorNotice = {
   readonly key: string;
@@ -42,14 +43,14 @@ function AdoptableGoals({ goals, adopt }: { goals: readonly ArchivedGoal[]; adop
             <button
               type="button"
               data-testid="supervisor-adopt-archived"
-              aria-label={`Adopt ${goal.title}`}
+              aria-label={tr(`Adopt ${goal.title}`, `${goal.title} 넘겨받기`)}
               aria-busy={lease.adopting.has(goal.goalId) || undefined}
               disabled={lease.adopting.has(goal.goalId)}
               onClick={() => void lease.adopt(goal.goalId)}
               className="group inline-flex min-h-11 shrink-0 items-center focus-visible:outline-none disabled:opacity-50"
             >
               <span className="inline-flex h-8 items-center rounded-full bg-chat-surface-raised px-3.5 text-[13px] font-medium text-chat-foreground transition-colors group-hover:bg-chat-surface-hover group-focus-visible:ring-1 group-focus-visible:ring-ring">
-                Adopt
+                {tr("Adopt", "넘겨받기")}
               </span>
             </button>
           </li>

@@ -19,10 +19,10 @@
 //! by `kill(pid, 0)`) ends the walk; pane descendants of another uid are still caught by the
 //! session and terminal signals above.
 //!
-//! Not caught: a pane process that both calls `setsid` and gives up the pane's terminal and
-//! is then reparented away from the pane. Such a process is a deliberate escape and the
-//! limit of what a same-uid owner socket can tell; the request still needs the owner's
-//! authority on the hub side.
+//! Not caught by these three signals: a pane process that both calls `setsid` and gives up the
+//! pane's terminal (or takes a new one) and is then reparented away from the pane. The daemon's
+//! pane gates and the vault hold such a process by the [`PaneMark`] it took from a vault-off
+//! pane instead (`vault_gate`).
 //!
 //! What is gated (see `server.rs`): `SupervisorRequestV1` (including every write
 //! `ferryx-cli mcp` forwards: submit, adopt, a message with work, goal control, memory), a
@@ -41,6 +41,111 @@
 //! connection whose owner cannot be resolved stays `TokenAuthenticated` and is refused every
 //! gated request with `FORBIDDEN`, like an `Unknown` peer. Reads stay served.
 use std::collections::HashSet;
+
+/// The mark a process carries from the vault-off pane it came from, which it keeps across
+/// `setsid`, a new or dropped terminal, `script`, `tmux`, any reparenting, the end of the pane and a
+/// daemon handover (decision 7, C1-11, B2-3): a vault-off pane child takes it before its program
+/// runs (`terminal::pty` `mark_vault_off`). Only positive evidence restricts: a process without a
+/// mark is the owner's, whoever started it and wherever it runs.
+///
+/// Leaving the mark takes a deliberate act this boundary does not cover: asking another service of
+/// the same user to start the process (`systemd-run --user`, `launchctl`, `at`), or writing one's
+/// own pid to another cgroup (Linux).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneMark {
+    /// No mark, or none that could be read.
+    None,
+    /// Linux: it runs in a vault-off pane's cgroup.
+    VaultOffCgroup,
+    /// macOS: it runs under a vault-off pane's seatbelt profile (`pty::vault_off_seatbelt`).
+    VaultOffSeatbelt,
+}
+
+/// [`PaneMark`] of `pid`. Blocking.
+pub fn pane_mark(pid: u32) -> PaneMark {
+    mark::of(pid)
+}
+
+/// Whether `pid` runs below a pane child the daemon has started and not recorded yet: its
+/// session's leader, or the ancestor the daemon started, is a session leader the daemon (`daemon`)
+/// started that is not in `recorded`. A pane child calls `setsid`; the daemon's own helpers stay
+/// in its session, so they are not taken for it (B2-4). Unreadable means no.
+pub fn below_unrecorded_session(
+    pid: u32,
+    daemon: u32,
+    recorded: &HashSet<u32>,
+    table: &impl ProcTable,
+) -> bool {
+    let daemon_session = table.info(daemon).ok().and_then(|info| info.session);
+    let unrecorded_leader = |leader: u32| {
+        !recorded.contains(&leader)
+            && Some(leader) != daemon_session
+            && table
+                .info(leader)
+                .is_ok_and(|info| info.ppid == daemon && info.session == Some(leader))
+    };
+    let Ok(info) = table.info(pid) else {
+        return false;
+    };
+    if info.session.is_some_and(unrecorded_leader) {
+        return true;
+    }
+    let mut current = pid;
+    for _ in 0..MAX_ANCESTRY {
+        let Ok(info) = table.info(current) else {
+            return false;
+        };
+        if info.ppid == daemon {
+            return unrecorded_leader(current);
+        }
+        if info.ppid <= 1 || info.ppid == current {
+            return false;
+        }
+        current = info.ppid;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+mod mark {
+    use super::PaneMark;
+
+    pub(super) fn of(pid: u32) -> PaneMark {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+            return PaneMark::None;
+        };
+        let marked = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("0::"))
+            .flat_map(|path| path.split('/'))
+            .any(|part| part.starts_with(crate::terminal::pty::VAULT_OFF_CGROUP_PREFIX));
+        if marked {
+            PaneMark::VaultOffCgroup
+        } else {
+            PaneMark::None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mark {
+    use super::PaneMark;
+
+    pub(super) fn of(pid: u32) -> PaneMark {
+        if crate::terminal::pty::vault_off_seatbelt::carried_by(pid) == Some(true) {
+            PaneMark::VaultOffSeatbelt
+        } else {
+            PaneMark::None
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod mark {
+    pub(super) fn of(_pid: u32) -> super::PaneMark {
+        super::PaneMark::None
+    }
+}
 
 /// How deep a parent chain is followed before the walk gives up (and refuses).
 const MAX_ANCESTRY: usize = 128;
@@ -279,23 +384,45 @@ impl PaneSet {
 
 /// Why a peer may not mutate supervisor state, or `None` when it may.
 pub fn refusal(origin: PeerOrigin, panes: &PaneSet, table: &impl ProcTable) -> Option<String> {
+    match position(origin, panes, table) {
+        Position::Inside(why) | Position::Unknown(why) => Some(why),
+        Position::Outside => None,
+    }
+}
+
+/// Whether `origin` provably runs inside one of `panes`: its process is a pane process, in a
+/// pane's session or terminal, or below a pane process. A process that cannot be read is not.
+pub fn inside(origin: PeerOrigin, panes: &PaneSet, table: &impl ProcTable) -> bool {
+    matches!(position(origin, panes, table), Position::Inside(_))
+}
+
+/// Where a peer stands towards `panes`, each with the reason a gated request is refused.
+enum Position {
+    Inside(String),
+    Outside,
+    /// It could not be told (an unidentified connection, an unreadable or reused pid, a parent
+    /// chain that changed or is too deep).
+    Unknown(String),
+}
+
+fn position(origin: PeerOrigin, panes: &PaneSet, table: &impl ProcTable) -> Position {
     let peer = match origin {
         PeerOrigin::TokenAuthenticated => {
-            return Some("this connection proved only the transport token, which a Ferryx pane process can read too, and the daemon cannot identify its process, so it may not change the supervisor".into())
+            return Position::Unknown("this connection proved only the transport token, which a Ferryx pane process can read too, and the daemon cannot identify its process, so it may not change the supervisor".into())
         }
         PeerOrigin::Unknown => {
-            return Some("the daemon cannot identify this connection's process, so it may not change the supervisor".into())
+            return Position::Unknown("the daemon cannot identify this connection's process, so it may not change the supervisor".into())
         }
         PeerOrigin::Process(peer) => peer,
     };
     let pid = peer.pid;
     let info = match table.info(pid) {
         Ok(info) if info.start == peer.start => info,
-        Ok(_) => return Some(format!("process {pid} is not the process that connected (its pid was reused); it may not change the supervisor")),
-        Err(_) => return Some(format!("process {pid} could not be read; it may not change the supervisor")),
+        Ok(_) => return Position::Unknown(format!("process {pid} is not the process that connected (its pid was reused); it may not change the supervisor")),
+        Err(_) => return Position::Unknown(format!("process {pid} could not be read; it may not change the supervisor")),
     };
     let inside = |why: String| {
-        Some(format!("process {pid} runs inside a Ferryx pane ({why}); a pane process may not change the supervisor"))
+        Position::Inside(format!("process {pid} runs inside a Ferryx pane ({why}); a pane process may not change the supervisor"))
     };
     if panes.pids.contains(&pid) {
         return inside(format!("pane process {pid}"));
@@ -312,25 +439,25 @@ pub fn refusal(origin: PeerOrigin, panes: &PaneSet, table: &impl ProcTable) -> O
     let mut current = info.ppid;
     for _ in 0..MAX_ANCESTRY {
         if current <= 1 {
-            return None;
+            return Position::Outside;
         }
         if panes.pids.contains(&current) {
             return inside(format!("pane process {current}"));
         }
         match table.info(current) {
-            Ok(next) if next.ppid == current => return None,
+            Ok(next) if next.ppid == current => return Position::Outside,
             Ok(next) => current = next.ppid,
             // Another uid's process (a root sshd or login): pane descendants of another uid
             // were already caught by session and terminal.
-            Err(ProcError::Unreadable) => return None,
+            Err(ProcError::Unreadable) => return Position::Outside,
             Err(ProcError::Vanished) => {
-                return Some(format!(
+                return Position::Unknown(format!(
                     "the parent chain of process {pid} changed while it was checked (process {current} exited); retry"
                 ))
             }
         }
     }
-    Some(format!(
+    Position::Unknown(format!(
         "the parent chain of process {pid} is deeper than {MAX_ANCESTRY}"
     ))
 }

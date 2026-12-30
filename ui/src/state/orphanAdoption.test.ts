@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { TerminalSession, Worktree } from "../lib/types";
-import { planOrphanAdoption, planWorktreeSessionAdoption } from "./orphanAdoption";
+import { adoptionCanPlan, planOrphanAdoption, planWorktreeSessionAdoption } from "./orphanAdoption";
 import type { WorkspaceState } from "./workspaceStore";
 
 const worktree = (path: string): Worktree => ({ path, head: "abc", branch: null, bare: false, detached: false, locked: null, prunable: null });
@@ -77,6 +77,15 @@ describe("planOrphanAdoption", () => {
   it("falls back to the active worktree for an unknown worktree path", () => {
     const plan = planOrphanAdoption(["b1"], state({}), [{ sessionId: "b1", worktreePath: "/elsewhere" }]);
     expect(plan.adopt[0].worktree.path).toBe("/repo");
+  });
+
+  it("puts a home-folder pane in a plain folder project's root once it is listed, and waits until then", () => {
+    const live = [{ sessionId: "b1", worktreePath: "/home/me" }];
+    expect(adoptionCanPlan(0, false)).toBe(false);
+    expect(planOrphanAdoption(["b1"], state({}, []), live).missing).toEqual(["b1"]);
+    expect(adoptionCanPlan(1, false)).toBe(true);
+    expect(planOrphanAdoption(["b1"], state({}, ["/home/me"]), live).adopt[0].worktree.path).toBe("/home/me");
+    expect(adoptionCanPlan(0, true)).toBe(true);
   });
 
   it("skips sessions already attached here and sessions the daemon no longer runs", () => {

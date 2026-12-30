@@ -111,7 +111,7 @@ export const PURE_RUST_CRATES = new Set([
   "ferryx-hub-proto", "ferryx-hub-sync", "ferryx-hub-voice", "ferryx-mail", "ferryx-mail-core",
   "ferryx-mail-proto", "ferryx-notify", "ferryx-paired-host", "ferryx-power",
   "ferryx-ptykeeper", "ferryx-relay", "ferryx-remote-chat", "ferryx-remote-core",
-  "ferryx-remote-push", "ferryx-terminal-types", "ferryx-theme", "fxsh", "session-core",
+  "ferryx-remote-push", "ferryx-terminal-types", "ferryx-theme", "fxsh", "keyferryx", "keyferryx-core", "session-core",
 ]);
 
 export const VT_RUST_CRATES = new Set([

@@ -382,14 +382,15 @@ pub async fn cmd_session_acknowledge(
     .await
 }
 
-/// The owner taps an option on a decision card. No answer gate: it is the owner's own tap.
+/// The owner answers a decision card. No answer gate: it is the owner's own answer.
 #[tauri::command]
 pub async fn cmd_supervisor_answer(
     daemon_client: tauri::State<'_, Arc<DaemonClient>>,
     session_ref: String,
     prompt_id: String,
     screen_revision: String,
-    option_index: u32,
+    option_index: Option<u32>,
+    custom_text: Option<String>,
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     ferryx_hub_runtime::ipc_supervisor::supervisor_answer(
@@ -398,6 +399,7 @@ pub async fn cmd_supervisor_answer(
         prompt_id,
         screen_revision,
         option_index,
+        custom_text,
         supervisor_id,
     )
     .await

@@ -10,8 +10,10 @@ import type {
 } from "../../lib/unifiedSupervisor";
 import { HEADING, NumberSetting, type Refusal, type Save } from "./orchestrationParts";
 import { TwoStepConfirm } from "./TwoStepConfirm";
+import { localized } from "../../mail/app/i18n/language";
 
-const BACKLOG_COPY = {
+const BACKLOG_COPY = localized({
+  en: {
   backlog: "Backlog",
   backlogEmpty: "Nothing is waiting. To add work, tell the supervisor to do something later.",
   backlogLimit: "Backlog work at once",
@@ -24,16 +26,30 @@ const BACKLOG_COPY = {
   cancelRunning: "This is running now. Cancelling also stops its work.",
   confirmCancel: "Stop and cancel",
   keep: "Keep it",
-} as const;
+  /** By the hub's priority number: the lowest starts first. */
+  priorities: ["Highest", "High", "Normal", "Low"],
+  },
+  ko: {
+    backlog: "백로그",
+    backlogEmpty: "기다리는 작업이 없습니다. 작업을 추가하려면 수퍼바이저에게 나중에 할 일을 말하세요.",
+    backlogLimit: "한 번에 진행할 백로그 작업",
+    backlogPause: "백로그 일시 중지",
+    backlogResume: "백로그 재개",
+    priority: "우선순위",
+    answer: "내 답변",
+    send: "보내기",
+    cancel: "취소",
+    cancelRunning: "지금 실행 중입니다. 취소하면 작업도 멈춥니다.",
+    confirmCancel: "중지하고 취소",
+    keep: "그대로 두기",
+    priorities: ["가장 높음", "높음", "보통", "낮음"],
+  },
+});
 
-/** By the hub's priority number: the lowest starts first. */
-const PRIORITY_LABELS = ["Highest", "High", "Normal", "Low"];
-
-const BACKLOG_STATE_LABELS: Record<BacklogItemState, string> = {
-  queued: "Waiting to start",
-  started: "In progress",
-  question: "Needs your answer",
-};
+const BACKLOG_STATE_LABELS = localized<Record<BacklogItemState, string>>({
+  en: { queued: "Waiting to start", started: "In progress", question: "Needs your answer" },
+  ko: { queued: "시작 대기", started: "진행 중", question: "답변 필요" },
+});
 
 export function Backlog({
   backlog,
@@ -145,7 +161,7 @@ function BacklogEntry({
                 value={item.priority}
                 onChange={(event) => save({ op: "setBacklogPriority", itemId: item.itemId, priority: Number(event.target.value) })}
               >
-                {PRIORITY_LABELS.map((name, priority) => (
+                {BACKLOG_COPY.priorities.map((name, priority) => (
                   <option key={name} value={priority}>
                     {name}
                   </option>

@@ -2,6 +2,7 @@
 // models, then one logo per harness), a search field over every harness, the open harness's models
 // under their provider, and a vertical effort slider on the right. Choosing keeps the panel open.
 import * as SliderPrimitive from "@radix-ui/react-slider";
+import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { Check, Search, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
@@ -19,8 +20,31 @@ const EFFORT_LABELS: Readonly<Record<string, string>> = {
   max: "Max",
   ultra: "Ultra",
 };
+const KO_EFFORT_LABELS: Readonly<Record<string, string>> = {
+  minimal: "최소",
+  low: "낮음",
+  medium: "보통",
+  high: "높음",
+  xhigh: "매우 높음",
+  max: "최대",
+  ultra: "울트라",
+};
 
 /** A harness the composer offers, and what its logo is found by. */
+const KO: Readonly<Record<string, string>> = {
+  "Default": "기본",
+  "Effort": "추론 강도",
+  "Favorites": "즐겨찾기",
+  "Choose a harness and model": "하네스와 모델 선택",
+  "Harnesses": "하네스",
+  "Search models": "모델 검색",
+  "No models found": "모델이 없습니다",
+  "No starred models yet": "즐겨찾는 모델이 없습니다",
+  "Starred": "별표",
+  "Default model": "기본 모델",
+};
+const tr = (text: string): string => (resolveMailLanguage() === "ko" ? (KO[text] ?? text) : text);
+
 export type PickerHarness = CoreHarnessView & { readonly logo: string };
 
 /** A harness that lists no models offers its default one. */
@@ -50,7 +74,7 @@ export function pickerHarnesses(harness: HarnessView | null): readonly PickerHar
       permissionModes: harness.permissionModes ?? [],
       // The supervisor answers for its own model when the hub has not listed it yet.
       images: harness.kind === "mhc",
-      logo: resolveAgentLogo(harness.command) ? harness.command : harness.kind,
+      logo: resolveAgentLogo(harness.command) ? harness.command : (harness.kind ?? harness.id),
     },
   ];
 }
@@ -62,12 +86,9 @@ export function resolveEffort(model: HarnessModelView | null, picked: string | n
   return model?.defaultEffort && efforts.includes(model.defaultEffort) ? model.defaultEffort : null;
 }
 
-/** An image staged in the supervisor chat composer: the file and an object URL for its preview chip. */
-export type StagedImage = { readonly id: string; readonly file: File; readonly url: string };
-
 /** How an effort level (spelled as the CLI takes it) reads in the composer; null is the model's own choice. */
 export function effortLabel(effort: string | null): string {
-  return effort === null ? "Default" : (EFFORT_LABELS[effort] ?? effort);
+  return effort === null ? tr("Default") : ((resolveMailLanguage() === "ko" ? KO_EFFORT_LABELS : EFFORT_LABELS)[effort] ?? effort);
 }
 
 export function contextLabel(tokens: number | undefined): string | null {
@@ -94,7 +115,7 @@ export function HarnessLogo({ logo, className }: { readonly logo: string; readon
     // A brand without a mark here still has to be told apart from its neighbours.
     return (
       <span aria-hidden className={cn("inline-flex items-center justify-center rounded bg-chat-surface-hover text-[10px] font-semibold uppercase leading-none", className)}>
-        {logo.slice(0, 2)}
+        {(logo ?? "").slice(0, 2)}
       </span>
     );
   }
@@ -138,7 +159,7 @@ export function EffortSlider({ efforts, effort, onEffortChange, orientation }: E
         </span>
       </SliderPrimitive.Track>
       <SliderPrimitive.Thumb
-        aria-label="Effort"
+        aria-label={tr("Effort")}
         aria-valuetext={effortLabel(effort)}
         className="block size-6 rounded-full bg-chat-foreground shadow focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       />
@@ -148,7 +169,7 @@ export function EffortSlider({ efforts, effort, onEffortChange, orientation }: E
 
 function EffortOptions({ efforts, effort, onEffortChange }: EffortProps) {
   return (
-    <div role="radiogroup" aria-label="Effort" className="flex flex-wrap gap-1.5">
+    <div role="radiogroup" aria-label={tr("Effort")} className="flex flex-wrap gap-1.5">
       {efforts.map((level) => {
         const active = level === effort;
         return (
@@ -249,7 +270,7 @@ export function SupervisorModelPicker({
       const rows = harnesses.flatMap((harness) =>
         harness.models.filter((model) => favoriteSet.has(favoriteKey(harness.id, model.id))).map((model) => ({ harness, model })),
       );
-      return rows.length > 0 ? [{ key: FAVORITES, title: "Favorites", rows }] : [];
+      return rows.length > 0 ? [{ key: FAVORITES, title: tr("Favorites"), rows }] : [];
     }
     if (open.models.length === 0) {
       return open.available ? [{ key: open.id, title: open.label, rows: [{ harness: open, model: null }] }] : [];
@@ -257,7 +278,7 @@ export function SupervisorModelPicker({
     const starred = open.models.filter((model) => favoriteSet.has(favoriteKey(open.id, model.id)));
     const others = open.models.filter((model) => !starred.includes(model));
     return [
-      ...(starred.length > 0 ? [{ key: "starred", title: "Starred", rows: starred.map((model) => ({ harness: open, model })) }] : []),
+      ...(starred.length > 0 ? [{ key: "starred", title: tr("Starred"), rows: starred.map((model) => ({ harness: open, model })) }] : []),
       ...harnessSections(open, others, false),
     ];
   }, [favoriteSet, harnesses, open, query, searching]);
@@ -314,7 +335,7 @@ export function SupervisorModelPicker({
 
   const renderRow = ({ harness, model }: Row, withLogo: boolean) => {
     const isSelected = harness.id === selectedHarnessId && (model?.id ?? null) === selectedModelId;
-    const name = model ? modelLabel(model) : "Default model";
+    const name = model ? modelLabel(model) : tr("Default model");
     const key = model ? favoriteKey(harness.id, model.id) : null;
     const starred = key !== null && favoriteSet.has(key);
     const context = contextLabel(model?.contextTokens);
@@ -383,7 +404,7 @@ export function SupervisorModelPicker({
     <div
       ref={panelRef}
       role={mobile ? "region" : "dialog"}
-      aria-label="Choose a harness and model"
+      aria-label={tr("Choose a harness and model")}
       data-testid="chat-model-picker"
       onKeyDown={onKeyDown}
       className={cn(
@@ -397,7 +418,7 @@ export function SupervisorModelPicker({
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <div
           role="group"
-          aria-label="Harnesses"
+          aria-label={tr("Harnesses")}
           className={cn(
             "flex shrink-0 flex-col items-center gap-1 overflow-y-auto [scrollbar-width:none]",
             mobile ? "w-14 border-r border-chat-border py-1.5" : "w-12 py-2",
@@ -419,8 +440,8 @@ export function SupervisorModelPicker({
             <Search aria-hidden className={cn("shrink-0 text-chat-foreground-tertiary", mobile ? "size-4" : "size-3.5")} />
             <input
               data-testid="chat-model-search"
-              aria-label="Search models"
-              placeholder="Search models"
+              aria-label={tr("Search models")}
+              placeholder={tr("Search models")}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               className={cn(
@@ -436,7 +457,7 @@ export function SupervisorModelPicker({
               </p>
             ) : sections.length === 0 ? (
               <p className="px-[9px] py-3 text-xs text-chat-foreground-secondary">
-                {searching ? "No models found" : "No starred models yet"}
+                {searching ? tr("No models found") : tr("No starred models yet")}
               </p>
             ) : null}
             {sections.map((section) => (
@@ -464,7 +485,7 @@ export function SupervisorModelPicker({
       {mobile && efforts.length > 1 ? (
         <div data-testid="chat-effort-column" className="flex shrink-0 flex-col gap-2 border-t border-chat-border px-3 py-2.5">
           <div className="flex items-center justify-between text-xs text-chat-foreground-secondary">
-            <span>Effort</span>
+            <span>{tr("Effort")}</span>
             <span aria-live="polite" className="font-semibold text-chat-foreground">
               {effortLabel(effort)}
             </span>

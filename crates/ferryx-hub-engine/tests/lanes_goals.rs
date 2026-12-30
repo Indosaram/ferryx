@@ -10,8 +10,6 @@ mod dispatch_regressions;
 mod goals_assess_tests;
 #[path = "lanes_goals/goals_contract_tests.rs"]
 mod goals_contract_tests;
-#[path = "lanes_goals/goals_converge_tests.rs"]
-mod goals_converge_tests;
 #[path = "lanes_goals/goals_turns_tests.rs"]
 mod goals_turns_tests;
 #[path = "lanes_goals/goals_types_tests.rs"]

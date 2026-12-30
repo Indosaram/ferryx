@@ -23,6 +23,7 @@ import { cn } from "../lib/cn";
 import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
+import { resolveMailLanguage } from "../mail/app/i18n/language";
 import { isListedPane, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { sessionLabels } from "./sessionLabel";
 import { HOST_UNKNOWN, userFacingError } from "./userFacingError";
@@ -361,14 +362,18 @@ export function listedWorktreeSessions(
   return { targetOf: () => target, sessions: owned.get(target.node.key) ?? [], elsewhere, placeOf: () => null };
 }
 
-type PhoneStatus = { readonly dot: string; readonly text: string; readonly tone: string };
+type PhoneStatus = { readonly dot: string; readonly text: string; readonly ko: string; readonly tone: string };
 
 const PHONE_STATUS = {
-  working: { dot: "bg-status-working animate-pulse motion-reduce:animate-none", text: "Working", tone: "text-status-working" },
-  waiting: { dot: "bg-status-warning", text: "Needs you", tone: "text-status-warning" },
-  done: { dot: "bg-status-success", text: "Done", tone: "text-status-success" },
-  failed: { dot: "bg-destructive", text: "Failed", tone: "text-destructive" },
+  working: { dot: "bg-status-working animate-pulse motion-reduce:animate-none", text: "Working", ko: "작업 중", tone: "text-status-working" },
+  waiting: { dot: "bg-status-warning", text: "Needs you", ko: "확인 필요", tone: "text-status-warning" },
+  done: { dot: "bg-status-success", text: "Done", ko: "완료", tone: "text-status-success" },
+  failed: { dot: "bg-destructive", text: "Failed", ko: "실패", tone: "text-destructive" },
 } as const satisfies Record<string, PhoneStatus>;
+
+function statusLabel(status: PhoneStatus): string {
+  return resolveMailLanguage() === "ko" ? status.ko : status.text;
+}
 
 function slotStatus(slot: SidebarRowLive["slot"]): PhoneStatus | null {
   switch (slot) {
@@ -480,7 +485,7 @@ function ThreadRowBody({ leading, title, subtitle, trailing, active }: {
 }
 
 function StatusText({ status, ...props }: ComponentProps<"span"> & { readonly status: PhoneStatus }) {
-  return <span {...props} className={cn("shrink-0 text-xs font-medium", status.tone)}>{status.text}</span>;
+  return <span {...props} className={cn("shrink-0 text-xs font-medium", status.tone)}>{statusLabel(status)}</span>;
 }
 
 function PullRequestLink({ url, prNumber }: { readonly url: string; readonly prNumber: number }) {
@@ -801,7 +806,6 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
   );
 }
 
-/** One machine's projects as folder headings over flat thread rows; folds are this browser's. */
 /** One project's menu, shared by the phone sheet and the desktop-width context menu. */
 function projectMenu(section: RemoteSidebarSection, project: SidebarProjectNode, label: string, actions: RemoteWorktreeRowActions) {
   const workspaceId = project.primaryWorkspaceId;
@@ -865,6 +869,7 @@ function PhoneProjectMenu({ section, project, label, actions }: {
   );
 }
 
+/** One machine's projects as folder headings over flat thread rows; folds are this browser's. */
 function PhoneMachineProjects({ section, model, sidebar, query, dimmed }: {
   readonly section: RemoteSidebarSection;
   readonly model: SidebarModel;
@@ -1052,7 +1057,7 @@ function PhoneThreadList({ sections, sidebar, query }: {
                       model={section.model}
                       sidebar={sidebar}
                       query={query}
-                      dimmed
+                              dimmed
                     />
                   ) : null}
                 </section>

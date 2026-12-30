@@ -240,6 +240,9 @@ impl PtyFd {
 
         let mut cmd = builder.as_command()?;
         let controlling_tty = builder.get_controlling_tty();
+        let mark = mark::Prepared::new(&builder)?;
+        // Held across the fork, and released before `cmd` (and the compiled profile) is dropped.
+        let _libsandbox = mark.exclusive();
 
         unsafe {
             cmd.stdin(self.as_stdio()?)
@@ -283,6 +286,10 @@ impl PtyFd {
                         }
                     }
 
+                    // Before the fds are closed: std reports a failure here through its own
+                    // pipe, so a child that cannot take its mark fails the spawn.
+                    mark.take()?;
+
                     close_random_fds();
 
                     if let Some(mask) = configured_umask {
@@ -307,6 +314,254 @@ impl PtyFd {
         Ok(child)
     }
 }
+
+/// The [`crate::cmdbuilder::InheritedMark`] of a spawn, prepared before the fork so that the
+/// child only makes async-signal-safe calls between fork and exec.
+mod mark {
+    use crate::cmdbuilder::{CommandBuilder, InheritedMark};
+    use std::io;
+
+    pub(super) struct Prepared(Kind);
+
+    enum Kind {
+        None,
+        #[cfg(target_os = "linux")]
+        Cgroup(std::ffi::CString),
+        #[cfg(target_os = "macos")]
+        Seatbelt(seatbelt::Compiled),
+    }
+
+    // SAFETY: the raw pointers below point into buffers this value owns; they are only read, in
+    // the forked child, where no other thread exists.
+    unsafe impl Send for Prepared {}
+    unsafe impl Sync for Prepared {}
+
+    impl Prepared {
+        /// For a mark the child takes through libsandbox (macOS), the lock every libsandbox call
+        /// of this process holds: the fork happens with no other thread inside libsandbox, so the
+        /// child's `sandbox_apply` cannot wait on a lock a thread that does not exist in the child
+        /// held at the fork. Malloc and dyld have libSystem's own fork handlers.
+        pub(super) fn exclusive(&self) -> Option<std::sync::MutexGuard<'static, ()>> {
+            match &self.0 {
+                #[cfg(target_os = "macos")]
+                Kind::Seatbelt(_) => Some(seatbelt::exclusive()),
+                _ => None,
+            }
+        }
+
+        pub(super) fn new(builder: &CommandBuilder) -> io::Result<Self> {
+            Ok(Prepared(match &builder.mark {
+                None => Kind::None,
+                // The reaper program marks itself; nothing to do between fork and exec.
+                #[cfg(target_os = "linux")]
+                Some(InheritedMark::Reaper { .. }) => Kind::None,
+                #[cfg(target_os = "linux")]
+                Some(InheritedMark::Cgroup(dir)) => {
+                    use std::os::unix::ffi::OsStrExt;
+                    let procs = dir.join("cgroup.procs");
+                    Kind::Cgroup(
+                        std::ffi::CString::new(procs.as_os_str().as_bytes())
+                            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+                    )
+                }
+                #[cfg(target_os = "macos")]
+                Some(InheritedMark::Seatbelt(profile)) => {
+                    Kind::Seatbelt(seatbelt::Compiled::new(profile)?)
+                }
+                #[allow(unreachable_patterns)]
+                Some(other) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("{other:?} is not available on this system"),
+                    ))
+                }
+            }))
+        }
+
+        /// Takes the mark: joins its cgroup (Linux) or applies its seatbelt profile (macOS).
+        /// Runs between fork and exec, while std's error pipe is still open, so a child that
+        /// cannot take it fails the spawn instead of running unmarked.
+        pub(super) fn take(&self) -> io::Result<()> {
+            match &self.0 {
+                Kind::None => Ok(()),
+                #[cfg(target_os = "linux")]
+                Kind::Cgroup(procs) => {
+                    // SAFETY: open, write and close are async-signal-safe; `procs` is a valid
+                    // NUL-terminated path owned by `self`.
+                    let joined = unsafe {
+                        let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                        let written = fd >= 0 && libc::write(fd, b"0".as_ptr().cast(), 1) == 1;
+                        if fd >= 0 {
+                            libc::close(fd);
+                        }
+                        written
+                    };
+                    if joined {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from_raw_os_error(libc::EPERM))
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Kind::Seatbelt(compiled) => compiled.apply(),
+            }
+        }
+    }
+
+    /// The private libsandbox calls behind `sandbox-exec`, resolved at run time: compile a
+    /// profile in the parent, apply the compiled form in the child, with no library loading after
+    /// the fork. The daemon has many threads, and after a fork only async-signal-safe calls are
+    /// sure to work: `sandbox_apply` is libsandbox's own code, whose internals are not public.
+    /// What it can share with the parent is serialized here: every call into libsandbox (compile,
+    /// apply, free) holds [`exclusive`], and a spawn holds it across its fork, so no thread was
+    /// inside libsandbox when the child was made. Malloc, dyld and the other libSystem locks are
+    /// reset in the child by libSystem's fork handlers. Should `sandbox_apply` still fail in the
+    /// child, the spawn fails: the program never runs unmarked.
+    #[cfg(target_os = "macos")]
+    mod seatbelt {
+        use std::io;
+
+        static LIBSANDBOX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        /// The lock every call into libsandbox holds.
+        pub(super) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+            LIBSANDBOX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        #[repr(C)]
+        struct Profile {
+            _private: [u8; 0],
+        }
+
+        type CreateParams = unsafe extern "C" fn() -> *mut libc::c_void;
+        type Compile = unsafe extern "C" fn(
+            *const libc::c_char,
+            *mut libc::c_void,
+            *mut *mut libc::c_char,
+        ) -> *mut Profile;
+        type Apply = unsafe extern "C" fn(*mut Profile) -> libc::c_int;
+        type FreeProfile = unsafe extern "C" fn(*mut Profile);
+
+        struct Library {
+            create_params: CreateParams,
+            compile: Compile,
+            apply: Apply,
+            free_profile: FreeProfile,
+        }
+
+        fn library() -> Option<&'static Library> {
+            static LIBRARY: std::sync::OnceLock<Option<Library>> = std::sync::OnceLock::new();
+            LIBRARY
+                .get_or_init(|| {
+                    // SAFETY: dlopen and dlsym with NUL-terminated byte strings; the handle is never
+                    // closed, so the resolved functions stay valid for the process lifetime.
+                    unsafe {
+                        let handle = libc::dlopen(
+                            b"/usr/lib/libsandbox.1.dylib\0".as_ptr().cast(),
+                            libc::RTLD_NOW | libc::RTLD_LOCAL,
+                        );
+                        if handle.is_null() {
+                            return None;
+                        }
+                        let symbol = |name: &[u8]| {
+                            let found = libc::dlsym(handle, name.as_ptr().cast());
+                            (!found.is_null()).then_some(found)
+                        };
+                        Some(Library {
+                            create_params: std::mem::transmute::<*mut libc::c_void, CreateParams>(
+                                symbol(b"sandbox_create_params\0")?,
+                            ),
+                            compile: std::mem::transmute::<*mut libc::c_void, Compile>(symbol(
+                                b"sandbox_compile_string\0",
+                            )?),
+                            apply: std::mem::transmute::<*mut libc::c_void, Apply>(symbol(
+                                b"sandbox_apply\0",
+                            )?),
+                            free_profile: std::mem::transmute::<*mut libc::c_void, FreeProfile>(
+                                symbol(b"sandbox_free_profile\0")?,
+                            ),
+                        })
+                    }
+                })
+                .as_ref()
+        }
+
+        /// Whether this system can compile and apply a seatbelt profile.
+        pub fn available() -> bool {
+            library().is_some()
+        }
+
+        pub(in super::super) struct Compiled {
+            library: &'static Library,
+            profile: *mut Profile,
+        }
+
+        impl Compiled {
+            pub(in super::super) fn new(profile: &str) -> io::Result<Self> {
+                let library = library().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "this system has no seatbelt profile compiler (libsandbox)",
+                    )
+                })?;
+                let text = std::ffi::CString::new(profile)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                let mut error: *mut libc::c_char = std::ptr::null_mut();
+                let _libsandbox = exclusive();
+                // SAFETY: `text` is NUL-terminated and outlives the call; `error` is a valid
+                // out-pointer that libsandbox fills with a malloc'd message on failure.
+                let compiled = unsafe {
+                    let params = (library.create_params)();
+                    (library.compile)(text.as_ptr(), params, &mut error)
+                };
+                if compiled.is_null() {
+                    let message = if error.is_null() {
+                        "the seatbelt profile did not compile".to_owned()
+                    } else {
+                        // SAFETY: a NUL-terminated string libsandbox allocated; freed once here.
+                        unsafe {
+                            let message = std::ffi::CStr::from_ptr(error)
+                                .to_string_lossy()
+                                .into_owned();
+                            libc::free(error.cast());
+                            message
+                        }
+                    };
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+                }
+                Ok(Compiled {
+                    library,
+                    profile: compiled,
+                })
+            }
+
+            /// Applies the profile to this process. Runs between fork and exec.
+            pub(in super::super) fn apply(&self) -> io::Result<()> {
+                // SAFETY: `profile` is the compiled profile this value owns.
+                match unsafe { (self.library.apply)(self.profile) } {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            }
+        }
+
+        impl Drop for Compiled {
+            fn drop(&mut self) {
+                let _libsandbox = exclusive();
+                // SAFETY: compiled in `new` and freed once, here.
+                unsafe { (self.library.free_profile)(self.profile) };
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub use seatbelt::available as seatbelt_available;
+}
+
+#[cfg(target_os = "macos")]
+pub use mark::seatbelt_available;
 
 /// Represents the master end of a pty.
 /// The file descriptor will be closed when the Pty is dropped.

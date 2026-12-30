@@ -87,6 +87,7 @@ impl DaemonServer {
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY.into());
         capabilities.push(crate::agent_control::AGENT_CONTROL_WAIT_MULTI_CAPABILITY.into());
         capabilities.push(crate::agent_control::AGENT_CONTROL_CHILD_RESULT_CAPABILITY.into());
+        capabilities.push(crate::agent_control::AGENT_CONTROL_TURN_RESULT_CAPABILITY.into());
         #[cfg(feature = "hub")]
         {
             capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY.into());
@@ -117,6 +118,7 @@ impl DaemonServer {
         capabilities
             .push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_PROFILE_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY.into());
         #[cfg(feature = "hub")]
         capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY.into());
@@ -124,6 +126,7 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
+        capabilities.push(crate::remote::reference_chat::REFERENCE_SEND_QUEUE_V1.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY.into());
         capabilities
             .push(crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY.into());

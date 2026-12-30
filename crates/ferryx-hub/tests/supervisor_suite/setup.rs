@@ -299,7 +299,6 @@ mod status {
     fn ready() -> CoreReading {
         CoreReading {
             started: true,
-            unsupported: false,
             status: CoreStatus {
                 harness: Some("h".to_owned()),
                 available: true,
@@ -326,14 +325,6 @@ mod status {
         assert_eq!(
             next(&pool, CoreReading::default()).await,
             NextAction::WaitCore
-        );
-        let unsupported = CoreReading {
-            unsupported: true,
-            ..down("unsupported")
-        };
-        assert_eq!(
-            next(&pool, unsupported).await,
-            NextAction::UnsupportedPlatform
         );
         let signed_out = setup_status(&pool, down("not logged in: run the login command"))
             .await

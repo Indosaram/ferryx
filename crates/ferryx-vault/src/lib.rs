@@ -22,6 +22,7 @@ pub mod joiner;
 pub mod joiner_cli;
 pub mod mcp_register;
 pub mod owner_ipc;
+pub mod peer_gate;
 pub mod policy_sync;
 // Test builds, `test-support` dev builds, and QA builds only. A default/release binary without
 // `vault-scripted-presence` does not compile this module at all, so production builds have no
@@ -36,9 +37,10 @@ pub use account_mailbox_state::{
     RemoteApprovalError, VaultDeviceVerifier, REMOTE_APPROVAL_CAPABILITY,
 };
 pub use broker_host::{
-    session_socket, VaultBrokerError, VaultBrokerErrorCode, VaultBrokerHost, VaultBrokerSlot,
-    VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT, PENDING_REVOCATIONS_FILE, VAULT_AGENT_PORT_FILE,
-    VAULT_AGENT_SOCKET_FILE, VAULT_AGENT_TOKEN_FILE, VAULT_BROKER_CAPABILITY,
+    session_socket, BarredSpawn, VaultBrokerError, VaultBrokerErrorCode, VaultBrokerHost,
+    VaultBrokerSlot, VaultBrokerStatus, BROKER_ACQUIRE_TIMEOUT, PENDING_REVOCATIONS_FILE,
+    VAULT_AGENT_PORT_FILE, VAULT_AGENT_SOCKET_FILE, VAULT_AGENT_TOKEN_FILE,
+    VAULT_BROKER_CAPABILITY,
 };
 pub use device_sync::{VAULT_CAUSAL_CAPABILITY, VAULT_SYNC_CAPABILITY};
 pub use joiner::{HostJoinReply, JoinError, JoinOutcome};

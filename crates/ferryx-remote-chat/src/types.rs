@@ -969,6 +969,19 @@ pub struct ReferencePromptStep {
     pub current: bool,
 }
 
+/// A permission request the agent itself holds open, as its state extension reports it: the
+/// structured source of an approval card. What a command prints on screen cannot change it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPermission {
+    pub id: String,
+    pub session_id: String,
+    pub permission: String,
+    pub tool: String,
+    /// The tool call's full input.
+    pub input: serde_json::Value,
+}
+
 /// A prompt detected on the original pane's current screen.
 ///
 /// `id` names what the prompt says and which asking of it this is: an answer names it, and
@@ -1185,6 +1198,9 @@ pub const REFERENCE_IMAGE_V1_CAPABILITY: &str = "referenceImageV1";
 
 /// Capability: the owning host searches relative workspace files inside the pane's working directory.
 pub const REFERENCE_WORKSPACE_FILES_V1_CAPABILITY: &str = "referenceWorkspaceFilesV1";
+
+/// Capability: the owning host keeps a pane's queued chat messages and types them itself.
+pub const REFERENCE_SEND_QUEUE_V1: &str = "sendQueueV1";
 
 /// `cursor` and `after` together are not a query. Callers surface this as `INVALID_REQUEST`.
 pub const REFERENCE_HISTORY_CURSOR_AND_AFTER: &str = "INVALID_REQUEST";

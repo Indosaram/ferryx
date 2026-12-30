@@ -339,32 +339,6 @@ Omitting `--nsis-migration` creates a Store-only Windows plan: it requires MSIX 
 NSIS artifact nor a `windows-x86_64` updater entry. Such a manifest does **not** update legacy
 NSIS clients. Use Store-only only after a separately approved end to legacy updater support.
 
-### Agent runtime (Bun + fap-drivers): bundled on macOS and Linux
-
-The macOS arm64 and Linux apps ship a pinned Bun (1.5.0 or newer) and
-`sisyphuslabs/fap-drivers` at a pinned commit (`src-tauri/resources/fap/pin.json`), which drive the
-agent the user installed. No agent is bundled. Windows packages ship neither. `scripts/fetch-fap.mjs` verifies the sha256 of
-the source archive, the Bun zip (also against `SHASUMS256.txt`) and Bun's licence; the release
-builds run it themselves, so there is no manual step. The build hosts need access to github.com
-and raw.githubusercontent.com.
-
-Release checks, all of which fail the build:
-
-- macOS: a Developer ID finalize refuses an app without the whole runtime and its licence files,
-  and signs the nested `Resources/fap/<triple>/bun/bun` with
-  `src-tauri/resources/fap/bun.entitlements.plist` before sealing the app.
-- Linux: `fetch-fap.mjs --verify-linux` checks that the `.deb` lists every file and that the Bun
-  extracted from the AppImage runs and reports the pinned version.
-
-To move a pin, review the upstream changes and licences, then:
-
-```bash
-bun scripts/bump-fap.mjs --bun-tag bun-vX.Y.Z --fap-commit <40-hex sha>
-git add src-tauri/resources/fap/pin.json && git commit -m "chore(fap): bump the agent runtime pin"
-```
-
-A source checkout used with `cargo tauri dev` needs `bun scripts/fetch-fap.mjs` once.
-
 ### Remote desktop: the LGPL FFmpeg payload
 
 The remote desktop engine (`crates/ferryx-rd`, cargo feature `remote-desktop`, part of the

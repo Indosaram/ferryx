@@ -2,17 +2,16 @@ pub use ferryx_hub_supervisor::chat::*;
 
 pub mod approval;
 pub mod buttons;
-pub mod claims;
 pub mod commands;
 pub mod debounce;
 pub mod discord;
 pub mod discord_supervisor;
 pub mod intake;
-#[cfg(any(test, feature = "test-support"))]
-pub mod memory_adapter;
 pub mod notice_reply;
 #[cfg(feature = "hub-slack")]
 pub mod report_claims;
+#[cfg(feature = "hub-slack")]
+pub mod retry_card;
 pub mod slack;
 #[cfg(feature = "hub-slack")]
 pub mod slack_backfill;
@@ -27,11 +26,8 @@ pub mod slack_turn;
 #[cfg(feature = "hub-slack")]
 pub mod slack_web;
 pub mod slash;
-#[cfg(any(test, feature = "test-support"))]
-pub mod submitting_engine;
 pub mod telegram;
-#[cfg(feature = "hub-slack")]
-pub mod turn_approval;
+pub mod turn_signs;
 #[cfg(feature = "hub-slack")]
 pub mod turn_status;
 pub mod work_tools;
@@ -41,6 +37,4 @@ pub static ADAPTERS: &[&dyn adapter::ChannelAdapter] = &[
     &slack_transport::SlackChannel,
     &discord::DiscordAdapter,
     &telegram::TelegramAdapter,
-    #[cfg(any(test, feature = "test-support"))]
-    &memory_adapter::MemoryAdapter,
 ];

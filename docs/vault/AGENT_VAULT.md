@@ -18,7 +18,9 @@ you, performs the operation and returns the redacted result.
 - "Up to N times without asking" and Settings > Vault > Approvals cover a longer task with a limit
   on time and uses.
 
-The operations and their guarantees are specified in keyferryx `docs/use-layer.md`.
+The broker is `crates/keyferryx-core` and `crates/keyferryx` in this repository, absorbed from
+keyferryx (see `THIRD_PARTY_NOTICES.md`); these copies are the source of truth. The operations and
+their guarantees are specified in `crates/keyferryx-core/src/service/use_layer.rs`.
 
 ## What runs where
 
@@ -92,6 +94,30 @@ Presence is Touch ID or the login password on macOS (LocalAuthentication), Windo
 Windows, and polkit on Linux (action `org.keyferryx.approve`, installed by the .deb and .rpm). There
 is no terminal yes/no fallback. On a Linux machine without a desktop, an owner command run in a
 terminal asks there for the login password through `pkttyagent`.
+
+### Panes whose vault is off
+
+A launch profile with `vault: false` gets no capability, and so does every pane it opens: the bar
+is inherited by every descendant, and an agent pane keeps it in its stored profile, so a resume has
+it too. Such a pane may still report its agent's hooks, ask its supervisor, open child panes (also
+vault-off) and read or drive other vault-off panes. Every other daemon request is refused, among
+them the owner's agent memory, mail and browser and any other pane's screen, replies or input
+(`open_to_vault_barred` in `crates/ferryx-daemon/src/daemon/server/request_dispatch.rs`). The
+daemon reads the caller's standing on every such request, not once per connection. A vault-off
+pane cannot open a pane on an SSH project, whose own daemon could not keep the bar.
+
+A launch profile (role, instructions, MCP servers, permission, vault) is honoured only by the daemon
+that spawns the pane. Paired hosts and SSH projects refuse every profile
+(`LAUNCH_PROFILE_REMOTE_REFUSED`), so a supervisor or worker pane with a profile runs only on the
+machine whose daemon holds it. This fails closed by design: nothing is spawned without its profile.
+
+The daemon also tells the broker how far it trusts each agent-surface connection
+(`CallerTrust`, passed by `crates/ferryx-vault/src/peer_gate.rs`). A process inside a permitted
+pane, or at your own terminal, is verified. A process the daemon cannot tie to a pane (no terminal
+of its own, as a detached or `setsid` descendant has) is unverified: a policy `allow`, wildcard
+included, then asks you instead of answering silently, and listing items needs approval. A
+capability it presents still vouches for it. A process inside a vault-off pane, or one presenting
+a capability of a pane it does not run in, is refused outright.
 
 ## `ferryx-cli vault` commands
 
@@ -440,8 +466,8 @@ request; it can approve only after it was accepted. Removing it takes effect at 
 
 ## What this page does not cover
 
-The pinned `keyferryx` core still has no socket-reachable `status` or `policy.check` handler.
-Ferryx answers `status` in `owner_ipc::dispatch`, and answers the bare `devices` method the pinned
+The `keyferryx` core still has no socket-reachable `status` or `policy.check` handler.
+Ferryx answers `status` in `owner_ipc::dispatch`, and answers the bare `devices` method the
 CLI sends for `ferryx-cli vault devices` with the active device list (the same rows as
 `devices.list`).
 ## Related
@@ -449,4 +475,5 @@ CLI sends for `ferryx-cli vault devices` with the active device list (the same r
 - [SYNC.md](../browser/SYNC.md) for the encrypted account store and browser sync.
 - [PASSWORD_VAULT.md](../browser/PASSWORD_VAULT.md) for the browser login store.
 - [REMOTE_LEASE_THREAT_MODEL.md](./REMOTE_LEASE_THREAT_MODEL.md) for `vaultRemoteLeaseV1`.
-- `keyferryx` `THREAT_MODEL.md` for the full threat model of the core library.
+- [Security boundary](#security-boundary) above for the threat model; the broker source is
+  `crates/keyferryx-core`.

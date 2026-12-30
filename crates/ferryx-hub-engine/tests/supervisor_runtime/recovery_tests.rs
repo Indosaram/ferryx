@@ -613,11 +613,8 @@ async fn an_outage_past_the_budget_escalates_once_with_a_recommendation() {
     );
     let opened = rig.opened();
     assert_eq!(opened.len(), 1, "{opened:?}");
-    assert_eq!(opened[0].recommended_index, 0);
-    assert_eq!(
-        opened[0].prompt.options[opened[0].recommended_index],
-        "Keep retrying"
-    );
+    assert_eq!(opened[0].recommended_index, Some(0));
+    assert_eq!(opened[0].prompt.options[0], "Keep retrying");
     assert!(!opened[0].reason.is_empty());
     assert!(
         opened[0].prompt.question.contains("20 minutes"),
@@ -854,7 +851,9 @@ async fn a_repeated_stall_cancels_and_resumes_once_then_escalates_once() {
     assert_eq!(rig.world.ops().len(), 2, "resumed once only");
     let opened = rig.opened();
     assert_eq!(opened.len(), 1, "{opened:?}");
-    assert!(opened[0].recommended_index < opened[0].prompt.options.len());
+    assert!(opened[0]
+        .recommended_index
+        .is_some_and(|index| index < opened[0].prompt.options.len()));
     assert!(!opened[0].reason.is_empty());
     assert_eq!(rig.rows().len(), 1);
 }
@@ -1916,6 +1915,7 @@ async fn a_working_probe_is_not_resumed_while_another_pane_asks() {
     let (s1, s2) = (rig.refs[0].clone(), rig.refs[1].clone());
     rig.world.push(&s1, "carrying on with the task");
     let asking = ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
+        custom_option_index: None,
         origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
         replace_key: None,
         blocking: false,
@@ -2426,6 +2426,7 @@ async fn an_ordinary_prompt_after_the_probe_send_is_progress_and_sweeps_the_rest
         let s = fleet.iter_mut().find(|s| s.session_ref == s1).unwrap();
         s.pending_prompt = Some(
             ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
+                custom_option_index: None,
                 origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
                 replace_key: None,
                 blocking: false,
@@ -2472,6 +2473,7 @@ async fn a_restarted_stall_that_asks_a_prompt_closes_instead_of_escalating() {
     let mut asking = provider_working(T0 - 10 * MIN);
     asking.pending_prompt = Some(
         ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
+            custom_option_index: None,
             origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
             replace_key: None,
             blocking: false,

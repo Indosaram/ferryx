@@ -13,12 +13,12 @@ import { chatHostRefusalOf } from "../lib/chatHostRefusal";
 import { ChatHostRefusalBanner } from "../remote/chat/ChatHostRefusalBanner";
 import { answerAttachSeam, composerControlsFromCapabilities } from "../remote/chat/workspace/seams";
 import { referenceTargetKey } from "../remote/chat/referenceTypes";
-import { referenceFileLimitMessage } from "../remote/chat/referenceFiles";
 import { referenceAnswerAttachmentStore } from "../remote/chat/promptAttach/referencePromptAttach";
 import type { AnnounceLevel } from "../remote/chat/messages/announcer";
 import { imageActionHandlers } from "../remote/chat/messages/imageActions";
 import type { HostSttOption } from "../remote/chat/useMultiDictation";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
+import type { VoiceCallPort } from "../lib/voiceCall";
 import { desktopVoicePort } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import type { TerminalActivityState } from "../lib/activity";
@@ -46,7 +46,8 @@ export interface DesktopChatPaneProps {
    * not, so its window-scoped shortcuts (Find) stay quiet. Defaults to `visible`.
    */
   readonly active?: boolean;
-  readonly onViewTerminal: () => void;
+  /** Absent where the pane has no terminal view of its own to switch to. */
+  readonly onViewTerminal?: () => void;
   /** Starts the pane's session again once it has ended. */
   readonly onRestartPane?: () => void;
   readonly transport: DesktopChatTransport;
@@ -75,6 +76,20 @@ export interface DesktopChatPaneProps {
   readonly onCopyImage?: (src: string) => void;
   /** Pane-level controls drawn in the chat header beside its own (the owner's mode toggle). */
   readonly headerActions?: ReactNode;
+  /** Notes under the header. */
+  readonly banner?: ReactNode;
+  /** Drawn instead of the new-chat hero while the transcript is empty. */
+  readonly emptyState?: MobileChatWorkspaceProps["emptyState"];
+  /** Decisions pinned above the composer beside the pane's own prompt. */
+  readonly decisionCards?: MobileChatWorkspaceProps["decisionCards"];
+  /** Adds what the owner of this mount knows about the transcript's rows. */
+  readonly decorateMessages?: (messages: MobileChatWorkspaceProps["messages"]) => MobileChatWorkspaceProps["messages"];
+  /** A conversation this person only reads. */
+  readonly readOnly?: boolean;
+  /** See [`UseDesktopChatArgs.readsWithoutAgent`]. */
+  readonly readsWithoutAgent?: boolean;
+  /** The Live conversation port; the desktop one when absent, none when null. */
+  readonly voicePort?: VoiceCallPort | null;
 }
 
 export function DesktopChatPane({
@@ -105,8 +120,15 @@ export function DesktopChatPane({
   onSaveImage,
   onCopyImage,
   headerActions,
+  banner,
+  emptyState,
+  decisionCards,
+  decorateMessages,
+  readOnly = false,
+  readsWithoutAgent,
+  voicePort: ownVoicePort,
 }: DesktopChatPaneProps) {
-  const lane = useDesktopChat({ session, activityState, identity, transport, visible, pollMs, fileStaging });
+  const lane = useDesktopChat({ session, activityState, identity, transport, visible, pollMs, fileStaging, readsWithoutAgent });
   // A pane nobody pointed at is not the active one; a caller that says nothing gets the
   // single-pane behaviour (visible implies active).
   const paneActive = active ?? visible;
@@ -121,7 +143,8 @@ export function DesktopChatPane({
   // anchor download the lightbox falls back to, and the copy is the async clipboard.
   const imageActions = useMemo(() => imageActionHandlers(), []);
   const composerRef = useRef<MobileChatComposerHandle | null>(null);
-  const [voicePort] = useState(() => desktopVoicePort());
+  const [defaultVoicePort] = useState(() => (ownVoicePort === undefined ? desktopVoicePort() : null));
+  const voicePort = ownVoicePort === undefined ? defaultVoicePort : ownVoicePort;
   const voiceConversation = useVoiceConversation({ port: voicePort, send: lane.send, messages: lane.messages });
   const worktreeLabel = session.worktree?.slug ?? undefined;
   const resolvedWorkspaceLabel = workspaceLabel?.trim() || fallbackWorkspaceLabel(session);
@@ -161,7 +184,7 @@ export function DesktopChatPane({
   const answerScope = lane.target === null ? null : referenceTargetKey(lane.target);
   // A file refusal that names the owning host is shown in the host banner, not twice.
   const attachError = lane.attachError !== null && chatHostRefusalOf(lane.attachError) === null
-    ? referenceFileLimitMessage(lane.attachError.code) ?? lane.attachError.message
+    ? lane.attachError.message
     : null;
 
   // A host that refuses the very first read leaves nothing to chat in: the pane shows the refusal
@@ -191,6 +214,7 @@ export function DesktopChatPane({
           if (toMessageBox) composerRef.current?.focus();
         }}
         onTypedAnswerDone={lane.clearTypedAnswer}
+        onOpenTerminal={onViewTerminal}
         {...answerAttachSeam(answerFiles, answerScope)}
       />
     ) : null;
@@ -235,7 +259,11 @@ export function DesktopChatPane({
             onContinueInNewPane={onContinueInNewPane}
             continuationHeld={continuationHeld}
             harnessChoices={harnessChoices}
-            messages={lane.messages}
+            messages={decorateMessages ? decorateMessages(lane.messages) : lane.messages}
+            banner={banner}
+            emptyState={emptyState}
+            decisionCards={decisionCards}
+            readOnlyTranscript={readOnly}
             warnings={lane.warnings}
             isRunning={lane.isRunning}
             activityState={lane.isRunning && lane.prompt === null ? "thinking" : "idle"}
@@ -248,6 +276,7 @@ export function DesktopChatPane({
             onCancelQueued={lane.cancelQueued}
             onEditQueued={lane.editQueued}
             onSendQueuedNow={lane.sendQueuedNow}
+            onRetryQueued={lane.retryQueued}
             onInterruptQueued={lane.interruptQueued}
             pageDisclosure={lane.pageDisclosure}
             hasOlderPage={lane.hasOlderPage}

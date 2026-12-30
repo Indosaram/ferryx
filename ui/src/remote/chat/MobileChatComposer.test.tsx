@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, fireEvent } from "@testing-library/react";
 import { ChatDensityProvider } from "./ChatDensityContext";
 import { MobileChatComposer } from "./MobileChatComposer";
+import { writeMailLanguageOverride } from "../../mail/app/i18n/language";
 import type { VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
 import type { ReferenceFileReceipt } from "./referenceTypes";
 
@@ -462,21 +463,48 @@ describe("MobileChatComposer", () => {
 
   it("shows a queued row and cancels it only before delivery", () => {
     const onCancelQueued = vi.fn();
+    const onRetryQueued = vi.fn();
     render(
       <MobileChatComposer
         onSend={vi.fn()}
         queuedMessages={[
-          { id: "q1", text: "first", ownerId: "o", epoch: "1", phase: "queued", requestId: null },
-          { id: "q2", text: "second", ownerId: "o", epoch: "1", phase: "unknown", requestId: "r2" },
+          { id: "q1", text: "first", state: "queued" },
+          { id: "q2", text: "second", state: "unknown" },
         ]}
         onCancelQueued={onCancelQueued}
+        onRetryQueued={onRetryQueued}
       />,
     );
     expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("first");
     expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("Not confirmed");
     fireEvent.click(screen.getByTestId("queued-follow-up-cancel-q1"));
     expect(onCancelQueued).toHaveBeenCalledWith("q1");
-    expect(screen.getByTestId("queued-follow-up-cancel-q2")).toBeDisabled();
+    // An unconfirmed row offers Retry and Discard, and only the person chooses.
+    expect(screen.queryByTestId("queued-follow-up-retry-q1")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("queued-follow-up-retry-q2"));
+    expect(onRetryQueued).toHaveBeenCalledWith("q2");
+    fireEvent.click(screen.getByTestId("queued-follow-up-cancel-q2"));
+    expect(onCancelQueued).toHaveBeenCalledWith("q2");
+  });
+
+  it("says why a queued row waits on an unrecognised screen, and never shows a code it does not know", () => {
+    const rows = [
+      { id: "q1", text: "first", state: "queued" as const, reason: "SCREEN_UNRECOGNIZED" },
+      { id: "q2", text: "second", state: "queued" as const, reason: "SOME_NEW_REASON" },
+    ];
+    const { unmount } = render(<MobileChatComposer onSend={vi.fn()} queuedMessages={rows} />);
+    expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("Open the pane and look");
+    expect(screen.getByTestId("queued-follow-up-q2")).not.toHaveTextContent("SOME_NEW_REASON");
+    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("not sent yet");
+    unmount();
+    writeMailLanguageOverride("ko");
+    try {
+      render(<MobileChatComposer onSend={vi.fn()} queuedMessages={rows} />);
+      expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("터미널을 열어 확인하세요");
+      expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("보내지 않고");
+    } finally {
+      writeMailLanguageOverride(null);
+    }
   });
 });
 

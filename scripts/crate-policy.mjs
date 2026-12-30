@@ -74,6 +74,18 @@ export function forbiddenEdges(root, rules = FORBIDDEN) {
   });
 }
 
+// Crates absorbed into Ferryx are their own source: none names another repository as its source,
+// the field tools read as the place a crate comes from (decision 10, B2-6).
+export const FERRYX_REPOSITORY = "https://github.com/Indosaram/ferryx";
+export function outsideSources(root, files) {
+  return files
+    .filter(f => /^crates\/[^/]+\/Cargo\.toml$/.test(f))
+    .flatMap(f => {
+      const repository = Bun.TOML.parse(readFileSync(join(root, f), "utf8")).package?.repository;
+      return repository && repository !== FERRYX_REPOSITORY ? [`${f} names ${repository} as its source`] : [];
+    });
+}
+
 export function treeFiles(root) {
   const p = Bun.spawnSync(["git", "ls-files", "crates"], { cwd: root });
   if (p.exitCode) throw new Error(p.stderr.toString());
@@ -83,11 +95,13 @@ export function treeFiles(root) {
 if (import.meta.main) {
   const root = resolve(import.meta.dir, "..");
   const { jobList } = await import("./test-fleet/fleet.mjs");
-  const crates = testedCrates(treeFiles(root), f => readFileSync(join(root, f), "utf8"));
+  const files = treeFiles(root);
+  const crates = testedCrates(files, f => readFileSync(join(root, f), "utf8"));
   const run = jobList({ os: "linux", shards: 1, gha: true, crates }).map(j => j.cmd ?? "").join("\n");
   const problems = [
     ...crates.filter(m => !NOT_ON_LINUX[m] && !run.includes(`--manifest-path ${relative(".", m)} `)).map(m => `${m} has tests and no fleet job`),
     ...forbiddenEdges(root),
+    ...outsideSources(root, files),
   ];
   for (const p of problems) console.log(`crate-policy: ${p}`);
   console.log(`crate-policy: ${crates.length} crates with tests, ${problems.length} problem(s)`);

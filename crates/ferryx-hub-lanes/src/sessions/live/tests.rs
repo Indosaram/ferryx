@@ -183,15 +183,59 @@ async fn an_unreachable_paired_host_is_not_live_and_an_empty_one_is_listed() {
 async fn board_actions_reach_the_pane_through_agent_control() {
     let control = Arc::new(RecordingControl::default());
     *control.result.lock().unwrap() = json!({
-        "session": {"sessionId": "a", "pending": {"id": "prompt-1"}, "screenRevision": "r9"}
+        "session": {"sessionId": "a", "pending": {"id": "prompt-1", "options": [{"label": "Allow"}, {"label": "Deny"}]}, "screenRevision": "r9"}
     });
     let c = control.as_ref();
     send_on(c, None, "local", "a", " hello ").await.unwrap();
     interrupt_on(c, None, "local", "a").await.unwrap();
-    answer_on(c, None, "local", "a", "2", None).await.unwrap();
-    answer_on(c, None, "local", "a", "use main", None)
+    answer_on(
+        c,
+        None,
+        "local",
+        "a",
+        "2",
+        Some("prompt-1"),
+        Some("r9"),
+        None,
+    )
+    .await
+    .unwrap();
+    answer_on(c, None, "local", "a", "use main", None, None, None)
         .await
         .unwrap();
+    // A number without the card it was read from, or past its options, picks nothing.
+    let sent = control.ops().len();
+    assert!(answer_on(c, None, "local", "a", "2", None, None, None)
+        .await
+        .is_err());
+    assert!(answer_on(
+        c,
+        None,
+        "local",
+        "a",
+        "3",
+        Some("prompt-1"),
+        Some("r9"),
+        None
+    )
+    .await
+    .is_err());
+    assert!(answer_on(
+        c,
+        None,
+        "local",
+        "a",
+        "1",
+        Some("prompt-1"),
+        Some("r8"),
+        None
+    )
+    .await
+    .is_err());
+    assert!(control.ops()[sent..]
+        .iter()
+        .all(|(_, op)| matches!(op, AgentOp::Read { .. })));
+    control.ops.lock().unwrap().truncate(sent);
     assert!(send_on(c, None, "local", "a", "  ").await.is_err());
     assert!(send_on(c, None, "nowhere", "a", "hi").await.is_err());
     let ops = control.ops();

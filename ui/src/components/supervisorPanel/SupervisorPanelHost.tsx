@@ -23,10 +23,11 @@ import { isStandbyRole } from '../../lib/supervisorModel';
 import type { SupervisorCallResult, UnifiedSupervisorClient } from '../../lib/unifiedSupervisor';
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
+import { supervisorHolderAwayText, useHeldMessageDelivery } from '../../lib/supervisorPaneChat';
+import { resolveMailLanguage, tr } from '../../mail/app/i18n/language';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
-import { chatView, isUnlistedBot, useServing } from '../supervisorChat/composerKeep';
 import { SupervisorChatSurface, type ChatFeedEntry } from '../supervisorChat/SupervisorChatSurface';
 import { Button } from '../ui/button';
 import { LogLine } from './ActionLog';
@@ -51,6 +52,8 @@ import { useVoiceConversation } from '../../lib/useVoiceConversation';
 import { desktopProjectMemoryActions } from '../../lib/supervisorSetup';
 import type { ProjectMemoryActions } from '../../lib/projectMemory';
 import { ProjectMemorySwitches } from '../supervisor/ProjectMemorySwitches';
+import { CHAT_COPY } from '../../remote/chat/chatCopy';
+import { desktopSupervisorSession } from '../../lib/supervisorSession';
 
 export type SupervisorPanelHostProps = {
   onFocusSession: (sessionRef: SessionRef) => void;
@@ -102,14 +105,6 @@ export type SupervisorPanelHostProps = {
 };
 
 const READ_ERROR = "Couldn't read the supervisor.";
-const SIDEBAR_CHAT_HOLDER_AWAY =
-  "The supervisor's computer is unreachable, so new threads can't start. Messages in open threads are queued and delivered when it returns.";
-
-/** What the bot list says serves a bot this computer hosts; null when it does not say. */
-function listedServing(bot: SupervisorPanelHostProps['bot']): string | null {
-  if (!bot?.holderId || !bot.hereId) return null;
-  return bot.holderId === bot.hereId ? 'here' : bot.holderId;
-}
 
 /** `actions` with every refused write that names an out-of-reach holder reported to `onFailure`. */
 function watchHolderFailures(actions: PanelActions, onFailure: (failure: HolderFailure) => void): PanelActions {
@@ -153,36 +148,6 @@ export function watchClientHolderFailures(
     request: (envelope) => watch(client.request(envelope)),
     remember: (envelope) => watch(client.remember(envelope)),
   };
-}
-
-/**
- * Sends queued in this machine's chat outbox while `enabled` (the holder is out of reach): read
- * once, then again whenever an `outboxChanged` event says an outbox changed. Null while unknown.
- */
-function useQueuedOutboxCount(client: SupervisorChatClient, enabled: boolean): number | null {
-  const [count, setCount] = useState<number | null>(null);
-  useEffect(() => {
-    if (!enabled) {
-      setCount(null);
-      return;
-    }
-    let disposed = false;
-    const read = () =>
-      void client.outboxList().then((result) => {
-        if (!disposed && result.ok) setCount(result.value.entries.filter((entry) => entry.state === 'queued').length);
-      });
-    read();
-    // The event may name another machine's outbox (a holder's frames are relayed here), so the
-    // count always comes from this machine's own list.
-    const stop = client.subscribe((event) => {
-      if (event.kind === 'outboxChanged') read();
-    });
-    return () => {
-      disposed = true;
-      stop();
-    };
-  }, [client, enabled]);
-  return count;
 }
 
 async function adoptResult(call: Promise<SupervisorCallResult>): Promise<LeaseAdoptResult> {
@@ -510,8 +475,9 @@ export function SupervisorPanelHost({
   const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
   const adopt = (goalIds: readonly string[]) => adoptResult(adoptArchived(goalIds));
   const lease = useStandbyLease(adopt);
-  // While the holder is out of reach, sends wait in this machine's outbox; the banner counts them.
-  const outboxCount = useQueuedOutboxCount(chat.client, holderFailure !== null);
+  // While the holder is out of reach, the supervisor chat holds messages here; the banner counts them
+  // and they are offered to the holder again even while no chat is open.
+  const held = useHeldMessageDelivery(chat.client, resolveMailLanguage());
   const retry = useCallback(() => {
     void refreshHub();
     reload();
@@ -531,7 +497,7 @@ export function SupervisorPanelHost({
         lease={lease}
         variant={variant}
         row={variant === 'card' ? { adoptable: hub.hub.adoptable ?? [] } : undefined}
-        outboxCount={outboxCount}
+        heldCount={holderFailure !== null ? held : 0}
         awayText={awayBot && holderFailure ? awayBotText(awayBot, holder, holderFailure) : undefined}
       />
     ) : null;
@@ -546,7 +512,7 @@ export function SupervisorPanelHost({
     layout === 'sidebar' && Boolean(sidebarChatClient) && !standbyCard && Boolean(shownSnapshot && !shownSnapshot.setupRequired);
   const usesChatVoice = layout === 'workspace' || sidebarUsesChat;
   // Legacy actions.converse voice is only used when the fallback PanelSurface is mounted; chat surfaces
-  // route voice directly through SupervisorChatClient.sendTurn.
+  // send what they hear through the pane chat.
   const voiceConversation = useVoiceConversation({
     port: usesChatVoice || awayBot ? null : resolvedVoicePort,
     send: (text) =>
@@ -569,20 +535,6 @@ export function SupervisorPanelHost({
   const sidebarControls = useSupervisorControls(actions, sidebarView?.paused ?? false);
   const sidebarLanes = useLanePause(actions, sidebarControls.feedback);
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
-  const chatHostId = holderMachineId ?? bot?.heldBy ?? chat.client.computer ?? 'local';
-  // What serves the bot, null while that is not known. This computer is always 'here', in the panel
-  // of a backend without bots and in a named bot's. For a bot hosted here only its hub tells: the bot
-  // list may still name the previous holder, so it counts only for a hub that has answered and does
-  // not know leases. The last word stays while the hub cannot be read. A panel without a listed bot
-  // tells nothing: whose conversation it shows is not known.
-  const heldHere = Boolean(hub.hub.role) && !isStandbyRole(hub.hub.role);
-  const hubServing = heldHere || (holderMachineId && holderMachineId === bot?.hereId) ? 'here' : holderMachineId;
-  const lastHubServing = useRef<string | null>(null);
-  const hubAnswered = !hubPending && Boolean(hub.hub.role || holderMachineId || (store.supported() && !hub.hub.error));
-  if (hubAnswered) lastHubServing.current = hubServing ?? (hub.hub.role ? null : listedServing(bot)) ?? lastHubServing.current;
-  const serving = isUnlistedBot(sidebarMoodId) ? null : bot?.heldBy ? (bot.holderId ?? null) : lastHubServing.current;
-  useServing(sidebarMoodId, chatView('desktop', layout !== 'workspace'), serving);
-
   if (layout === 'workspace') {
     const standby = standbyCard ? (
       <StandbyCard
@@ -628,8 +580,6 @@ export function SupervisorPanelHost({
         visible={isVisible}
         chat={{
           ...chat,
-          hostId: chatHostId,
-          serving,
           ...(awayBot && holderFailure ? { holderUnavailableReason: awayBotText(awayBot, holder, holderFailure) } : {}),
         }}
       />
@@ -644,7 +594,7 @@ export function SupervisorPanelHost({
       id: `decision:${decision.promptId}`,
       label: decision.sessionTitle
         ? `${decision.sessionTitle}${decision.hostLabel ? ` · ${decision.hostLabel}` : ''}`
-        : 'Needs your answer',
+        : CHAT_COPY.needsYourAnswer,
       tone: decision.blocking ? 'danger' : 'warning',
       kind: decision.origin === 'inboxAsk' || decision.origin === 'inboxSecret' ? 'question' : 'approval',
       content: (
@@ -748,7 +698,7 @@ export function SupervisorPanelHost({
               onClick={holderShown ? retry : reload}
               className="shrink-0 rounded-md px-2 py-1 font-medium text-chat-foreground hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
-              Try again
+              {tr("Try again", "다시 시도")}
             </button>
           </p>
         ) : null}
@@ -770,9 +720,9 @@ export function SupervisorPanelHost({
           size="sm"
           variant="ghost"
           data-testid="supervisor-details-toggle"
-          aria-label="Supervisor details"
+          aria-label={tr("Supervisor details", "수퍼바이저 세부 정보")}
           aria-expanded={sidebarDetailsOpen}
-          title="Activity, memory and harnesses"
+          title={tr("Activity, memory and harnesses", "활동, 메모리, 하네스")}
           onClick={() => setSidebarDetailsOpen((open) => !open)}
           className={cn(
             'h-7 w-7 p-0 text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground',
@@ -782,7 +732,7 @@ export function SupervisorPanelHost({
           <PanelRight aria-hidden className="size-4" />
         </Button>
         <OverflowMenu
-          label="More supervisor actions"
+          label={tr("More supervisor actions", "수퍼바이저 메뉴")}
           trigger={<Ellipsis aria-hidden className="size-4" />}
           items={[
             {
@@ -808,22 +758,20 @@ export function SupervisorPanelHost({
           client={sidebarChatClient}
           variant="desktop"
           compact
-          nowMs={tick}
           headerActions={sidebarHeaderActions}
           banner={sidebarBanner}
           feed={sidebarFeed}
           decisionItems={decisionItems}
+          onOpenSession={awayBot ? undefined : onFocusSession}
+          supervisorSession={awayBot ? undefined : (verb) => desktopSupervisorSession(verb, sidebarChatClient.botId)}
           voicePort={awayBot || readOnlySidebar ? null : resolvedVoicePort}
-          hostId={chatHostId}
-          serving={serving}
-          offline={readOnlySidebar}
           active={isVisible}
           readOnly={false}
           holderUnavailableReason={
             awayBot && holderFailure
               ? awayBotText(awayBot, holder, holderFailure)
               : readOnlySidebar
-                ? SIDEBAR_CHAT_HOLDER_AWAY
+                ? supervisorHolderAwayText(resolveMailLanguage())
                 : null
           }
           className="min-h-0 flex-1"
@@ -877,7 +825,7 @@ export function SupervisorPanelHost({
                 onClick={holderShown ? retry : reload}
                 className="shrink-0 rounded-md px-2 py-1 font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
-                Try again
+                {tr("Try again", "다시 시도")}
               </button>
             </p>
           ) : null}
@@ -885,7 +833,7 @@ export function SupervisorPanelHost({
           {holderBanner('card')}
           {call ? (
             <div data-testid="supervisor-call" className="flex min-h-9 items-center gap-2">
-              <span className="text-muted-foreground">Talk to the supervisor</span>
+              <span className="text-muted-foreground">{tr("Talk to the supervisor", "수퍼바이저와 대화")}</span>
               <SupervisorCallButton view={call.view} client={call.client} projectId={call.projectId} />
             </div>
           ) : null}
@@ -899,10 +847,10 @@ export function SupervisorPanelHost({
         <div className="flex flex-col gap-3">
           <LeaseNotices hub={hub.hub} here={here} />
           {holderBanner('card')}
-          {holderFailure ? null : <p className="text-muted-foreground">Loading supervisor…</p>}
+          {holderFailure ? null : <p className="text-muted-foreground">{tr("Loading supervisor…", "수퍼바이저 불러오는 중…")}</p>}
         </div>
       ) : (
-        <p className="text-muted-foreground">Loading supervisor…</p>
+        <p className="text-muted-foreground">{tr("Loading supervisor…", "수퍼바이저 불러오는 중…")}</p>
       )}
     </div>
   );

@@ -18,11 +18,11 @@ use std::time::Instant;
 
 pub use ferryx_hub_proto::supervisor::push_policy::{
     arbitrate_alert_surface, classify_attention_edge, classify_frame, decision_deep_link,
-    session_deep_link, supervisor_chat_deep_link, Admission, AlertKind, AlertLoudness,
-    AlertSurface, AttentionEdge, ChatReplyPush, DecisionGate, HeldAlert, PanelFrame, PanelPresence,
-    PresenceFlags, RecipientPresence, ReportPush, Skip, SuppressReason, WindowVerdict,
-    DECISION_BATCH_WINDOW, DESKTOP_FOCUS_STALE, PANEL_DEEP_LINK, PANEL_PRESENCE_STALE,
-    SESSION_PANEL_DEEP_LINK,
+    pane_chat_deep_link, session_deep_link, supervisor_chat_deep_link, Admission, AlertKind,
+    AlertLoudness, AlertSurface, AttentionEdge, ChatReplyPush, DecisionGate, HeldAlert, PanelFrame,
+    PanelPresence, PresenceFlags, RecipientPresence, ReportPush, Skip, SuppressReason,
+    WindowVerdict, DECISION_BATCH_WINDOW, DESKTOP_FOCUS_STALE, PANEL_DEEP_LINK,
+    PANEL_PRESENCE_STALE, SESSION_PANEL_DEEP_LINK,
 };
 
 /// Threads with an unanswered user turn remembered at once. Past the bound the memory restarts;
@@ -411,6 +411,20 @@ mod tests {
             other["type"] = json!(kind);
             assert_eq!(classify_frame(&other), PanelFrame::Ignore, "{kind}");
         }
+        // A card that recommends nothing (a spend offer) still reaches the phone, only to be read:
+        // the push carries a link to the card, never an answer.
+        let mut unrecommended = frame("mac:s1", "p1");
+        unrecommended["decision"]
+            .as_object_mut()
+            .unwrap()
+            .remove("recommendedIndex");
+        assert_eq!(
+            classify_frame(&unrecommended),
+            PanelFrame::Decision {
+                session_ref: "mac:s1".into(),
+                prompt_id: "p1".into()
+            }
+        );
         // A card for another session than the frame names would deep-link to the wrong card.
         let mut crossed = frame("mac:s1", "p1");
         crossed["decision"]["sessionRef"] = json!("mac:s2");

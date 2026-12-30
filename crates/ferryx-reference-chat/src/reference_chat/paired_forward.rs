@@ -106,6 +106,7 @@ impl PairedChatRoute {
             DesktopReferenceChatKind::Payload => "payload",
             DesktopReferenceChatKind::Image => "image",
             DesktopReferenceChatKind::WorkspaceFiles => "workspace-files",
+            DesktopReferenceChatKind::Queue => "queue",
         };
         format!("{}/{leaf}", self.session_path())
     }
@@ -578,7 +579,7 @@ async fn forward_file_bound(
     op: &ReferenceChatFileOp,
 ) -> Result<DesktopChatFileReply, ScopeError> {
     let owner = OwnerHost::lookup(hosts, &route.host_id).await?;
-    let identity = read_identity(hosts, &owner).await?;
+    let identity = read_identity(hosts, &owner, None).await?;
     let request = file_request(route, &route.bind(&identity), op)?;
     let response = ferryx_paired_host_runtime::client::host_secure_request(
         hosts,
@@ -616,7 +617,9 @@ async fn forward_bound(
     request: &DesktopReferenceChatRequest,
 ) -> Result<DesktopReferenceChatReply, ScopeError> {
     let owner = OwnerHost::lookup(hosts, &route.host_id).await?;
-    let identity = read_identity(hosts, &owner).await?;
+    let required = (request.kind == DesktopReferenceChatKind::Queue)
+        .then_some(crate::reference_chat::types::REFERENCE_SEND_QUEUE_V1);
+    let identity = read_identity(hosts, &owner, required).await?;
     let target = route.bind(&identity);
     let (method, path, payload) = match request.kind.is_read() {
         true => {
@@ -662,6 +665,7 @@ const CAPABILITIES_PATH: &str = "/api/v1/capabilities";
 async fn read_identity(
     hosts: &PairedHostService,
     owner: &OwnerHost,
+    required: Option<&str>,
 ) -> Result<OwnerIdentity, ScopeError> {
     let response = ferryx_paired_host_runtime::client::host_secure_request(
         hosts,
@@ -676,7 +680,26 @@ async fn read_identity(
     capability_status(response.status, owner)?;
     let document: Value = serde_json::from_slice(&response.body)
         .map_err(|_| owner.refusal(ScopeErrorCode::Unsupported, RefusalCause::OwnerTooOld))?;
+    if let Some(required) = required {
+        require_owner_capability(&document, required, owner)?;
+    }
     owner_identity(&document, owner)
+}
+
+/// Refuses an owner whose capability document does not name `required`.
+pub fn require_owner_capability(
+    document: &Value,
+    required: &str,
+    owner: &OwnerHost,
+) -> Result<(), ScopeError> {
+    let advertised = document
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|list| list.iter().any(|item| item.as_str() == Some(required)));
+    match advertised {
+        true => Ok(()),
+        false => Err(owner.refusal(ScopeErrorCode::Unsupported, RefusalCause::OwnerTooOld)),
+    }
 }
 
 fn owner_reply(status: u16, body: Vec<u8>) -> DesktopReferenceChatReply {

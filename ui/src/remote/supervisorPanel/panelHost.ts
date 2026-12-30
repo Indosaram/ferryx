@@ -15,17 +15,29 @@ export function pinPanelHost(unified: readonly UnifiedHostView[]): string | null
   return live.length === 1 ? live[0].machineId : null;
 }
 
-/** `referenceHostId` from `GET /api/v1/capabilities`, or null when the host does not publish one. */
-export async function readReferenceHostId(fetchLike: SupervisorFetch): Promise<string | null> {
+/** A decision card offers a reply field only for an owner that takes `customText`. */
+export const DECISION_REPLY_CAPABILITY = "supervisorDecisionReplyV1";
+
+/**
+ * What the pinned panel host's `GET /api/v1/capabilities` says: its `referenceHostId` (null when it
+ * publishes none) and whether it takes decision replies. An unreadable document says neither.
+ */
+export async function readPanelHost(
+  fetchLike: SupervisorFetch,
+): Promise<{ readonly referenceHostId: string | null; readonly decisionReply: boolean }> {
+  const none = { referenceHostId: null, decisionReply: false };
   try {
     const res = await fetchLike("/api/v1/capabilities");
-    if (res.status < 200 || res.status >= 300) return null;
+    if (res.status < 200 || res.status >= 300) return none;
     const parsed: unknown = JSON.parse(typeof res.body === "string" ? res.body : new TextDecoder().decode(res.body));
-    if (!parsed || typeof parsed !== "object") return null;
-    const value = (parsed as Record<string, unknown>).referenceHostId;
-    return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+    if (!parsed || typeof parsed !== "object") return none;
+    const { referenceHostId: value, capabilities } = parsed as Record<string, unknown>;
+    return {
+      referenceHostId: typeof value === "string" && value.trim() !== "" ? value.trim() : null,
+      decisionReply: Array.isArray(capabilities) && capabilities.includes(DECISION_REPLY_CAPABILITY),
+    };
   } catch {
-    return null;
+    return none;
   }
 }
 

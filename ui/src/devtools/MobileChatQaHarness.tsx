@@ -19,7 +19,6 @@ import type { DecisionShelfItem } from "../remote/chat/DockedDecisionShelf";
 import type { ReferenceFileReceipt } from "../remote/chat/referenceTypes";
 import {
   CHAT_ATTACHMENTS_NOT_QUEUEABLE,
-  CHAT_OUTBOX_FULL,
 } from "../lib/supervisorChatTypes";
 
 const STATE = (() => {
@@ -271,7 +270,6 @@ const PslUnificationQaState: React.FC = () => {
   const [stagedFiles, setStagedFiles] = useState<readonly ReferenceFileReceipt[]>(PSL_QA_STAGED_FILES);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [shelfActionResult, setShelfActionResult] = useState<string | null>(null);
-  const [outboxFull, setOutboxFull] = useState<boolean>(true);
   const [messages, setMessages] = useState<MobileChatMessageProps[]>(() => [
     {
       id: "psl-user-1",
@@ -345,26 +343,6 @@ const PslUnificationQaState: React.FC = () => {
       className="remote-app-root h-[100dvh] w-full bg-chat-screen flex flex-col overflow-hidden"
       data-testid="psl-unification-qa"
     >
-      {outboxFull ? (
-        <div
-          role="alert"
-          data-testid="outbox-full-banner"
-          className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-chat-border bg-chat-surface-raised px-3 py-2 text-xs text-chat-foreground"
-        >
-          <span className="min-w-0 flex-1">
-            {CHAT_OUTBOX_FULL}: Too many messages are waiting to be delivered. Discard one or wait for the supervisor to come back.
-          </span>
-          <button
-            type="button"
-            data-testid="outbox-full-dismiss"
-            onClick={() => setOutboxFull(false)}
-            className="shrink-0 rounded-md border border-chat-border px-2.5 py-1 text-xs font-medium text-chat-foreground hover:bg-chat-surface-hover"
-          >
-            Dismiss
-          </button>
-        </div>
-      ) : null}
-
       {shelfActionResult ? (
         <div
           role="status"

@@ -352,27 +352,35 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
             )
             .route(
                 "/api/v1/supervisor/chat/threads/{id}/stream",
-                get(supervisor_chat_api::http_resume_stream),
+                get(supervisor_chat_api::http_chat_turn_retired),
             )
             .route(
                 "/api/v1/supervisor/chat/threads/{id}/turns",
-                post(supervisor_chat_api::http_send_turn).layer(
+                post(supervisor_chat_api::http_chat_send_retired),
+            )
+            .route(
+                "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel",
+                post(supervisor_chat_api::http_chat_turn_retired),
+            )
+            .route(
+                "/api/v1/supervisor/chat/threads/{id}/continue",
+                post(supervisor_chat_api::http_continue_thread),
+            )
+            .route(
+                "/api/v1/supervisor/chat/outbox",
+                get(supervisor_chat_api::http_chat_outbox_retired),
+            )
+            .route(
+                "/api/v1/supervisor/chat/pane",
+                post(supervisor_chat_api::http_supervisor_pane).layer(
                     axum::extract::DefaultBodyLimit::max(
-                        ferryx_hub_proto::supervisor_chat::SEND_TURN_BODY_MAX,
+                        ferryx_hub_proto::supervisor_chat::SUPERVISOR_PANE_BODY_MAX,
                     ),
                 ),
             )
             .route(
-                "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel",
-                post(supervisor_chat_api::http_cancel_turn),
-            )
-            .route(
-                "/api/v1/supervisor/chat/outbox",
-                get(supervisor_chat_api::http_outbox_list),
-            )
-            .route(
                 "/api/v1/supervisor/chat/outbox/{requestId}",
-                delete(supervisor_chat_api::http_outbox_discard),
+                delete(supervisor_chat_api::http_chat_outbox_retired),
             )
             .route(
                 "/api/v1/supervisor/harnesses",

@@ -151,6 +151,7 @@ async fn desktop_gui_session_inventory_and_attach_validation() {
     service.session_metadata.write().insert(
         ssh_session_id.clone(),
         StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             continuity_not_saved: false,
@@ -171,6 +172,8 @@ async fn desktop_gui_session_inventory_and_attach_validation() {
                 startup: None,
                 requested_session_id: None,
             },
+            launch_profile: None,
+            pane_name: None,
         },
     );
     let inventory_after = service.machine_sessions_routed(epoch).await.unwrap();
@@ -236,6 +239,7 @@ async fn desktop_gui_session_managed_worktree_projection() {
     service.session_metadata.write().insert(
         session_id.clone(),
         StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             continuity_not_saved: false,
@@ -256,6 +260,8 @@ async fn desktop_gui_session_managed_worktree_projection() {
                 startup: None,
                 requested_session_id: None,
             },
+            launch_profile: None,
+            pane_name: None,
         },
     );
 
@@ -299,6 +305,7 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
     service.session_metadata.write().insert(
         jail_escape_id.clone(),
         StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             continuity_not_saved: false,
@@ -319,6 +326,8 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
                 startup: None,
                 requested_session_id: None,
             },
+            launch_profile: None,
+            pane_name: None,
         },
     );
     let target = RemoteTerminalTarget {
@@ -336,6 +345,7 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
     service.session_metadata.write().insert(
         missing_path_id.clone(),
         StoredSessionMeta {
+            created_at_unix_ms: None,
             lineage: None,
             spawned_agent: None,
             continuity_not_saved: false,
@@ -356,6 +366,8 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
                 startup: None,
                 requested_session_id: None,
             },
+            launch_profile: None,
+            pane_name: None,
         },
     );
     let target_missing = RemoteTerminalTarget {
@@ -376,6 +388,26 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
     eprintln!("[jail_test] clean root");
     remove_fixture(root, owner).await;
     eprintln!("[jail_test] complete");
+}
+
+/// The next machine event of `kind`. The stream also carries the agent observer's readings
+/// (`agentControlChanged`), which it publishes from the moment the pane's terminal exists, on its
+/// own task: the spawn path's `sessionStarted` was never ordered before them, and a fast shell
+/// (powershell on Windows) wins that race.
+async fn next_event_of(
+    events: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+    kind: &str,
+) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("machine event receive");
+            if event["type"] == kind {
+                return event;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{kind} timeout"))
 }
 
 async fn desktop_gui_session_lifecycle_machine_events() {
@@ -403,10 +435,7 @@ async fn desktop_gui_session_lifecycle_machine_events() {
 
     // 2. Receive sessionStarted event
     eprintln!("[events_test] wait sessionStarted");
-    let start_event = tokio::time::timeout(std::time::Duration::from_secs(5), events_rx.recv())
-        .await
-        .expect("sessionStarted timeout")
-        .expect("sessionStarted receive");
+    let start_event = next_event_of(&mut events_rx, "sessionStarted").await;
     assert_eq!(start_event["type"], "sessionStarted");
     assert_eq!(start_event["sessionId"], session_id);
     assert_eq!(start_event["workspaceId"], request.workspace_id);
@@ -420,18 +449,7 @@ async fn desktop_gui_session_lifecycle_machine_events() {
     eprintln!("[events_test] close session");
     service.terminal_service.close_session(&session_id).await.expect("close desktop session");
     eprintln!("[events_test] wait sessionExited");
-    // Agent observers publish `agentControlChanged` when they read the pane, in no fixed order
-    // with its exit. Any other event before `sessionExited` still fails.
-    let exit_event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let event = events_rx.recv().await.expect("sessionExited receive");
-            if event["type"] != "agentControlChanged" {
-                break event;
-            }
-        }
-    })
-    .await
-    .expect("sessionExited timeout");
+    let exit_event = next_event_of(&mut events_rx, "sessionExited").await;
     assert_eq!(exit_event["type"], "sessionExited");
     assert_eq!(exit_event["sessionId"], session_id);
     assert_eq!(exit_event["workspaceId"], request.workspace_id);

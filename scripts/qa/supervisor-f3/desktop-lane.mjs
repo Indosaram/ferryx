@@ -148,7 +148,7 @@ export async function runDesktopLane(lane, { host, run, shared, signal }) {
     const noReply = replyBlock(run.lanes);
     const core = typing && !noReply && Boolean(host.mhcBin);
     if (core) {
-      const engine = await helper.call('engine-stub', { profile: setup.profile, mhcBin: host.mhcBin, worktree: host.worktree });
+      const engine = await helper.call('engine-stub', { profile: setup.profile, mhcBin: host.mhcBin });
       lane.write('engine', 'engine-stub.json', engine);
       Object.assign(env, engine.env);
     }

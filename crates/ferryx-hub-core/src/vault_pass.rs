@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use async_trait::async_trait;
 
 /// The variable `ferryx-cli vault` reads the token from. The socket is not handed over: the CLI
-/// finds the daemon's own, and a value the prompt may mention would make fap refuse the call.
+/// finds the daemon's own.
 const TOKEN_ENV: &str = "KEYFERRYX_SESSION_TOKEN";
 /// The folder under the host's state directory naming the principal of each thread, never a token.
 const THREADS_DIR: &str = "vault-principals";

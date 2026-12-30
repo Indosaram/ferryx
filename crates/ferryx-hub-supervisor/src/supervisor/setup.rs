@@ -44,8 +44,6 @@ const CALL_OK: &str = "ok";
 pub struct CoreReading {
     /// A core is installed in the running hub generation.
     pub started: bool,
-    /// No harness can run on this computer at all.
-    pub unsupported: bool,
     pub status: CoreStatus,
 }
 
@@ -55,7 +53,6 @@ impl CoreReading {
         let installed = core_agent::installed();
         Self {
             started: installed.is_some(),
-            unsupported: installed.is_some_and(|core| core.host().unsupported().is_some()),
             status: core_agent::status().await,
         }
     }
@@ -65,8 +62,6 @@ impl CoreReading {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NextAction {
-    /// No core can run on this computer; the owner runs the hub on another one.
-    UnsupportedPlatform,
     WaitCore,
     SignIn,
     FixCore,
@@ -336,7 +331,6 @@ pub async fn setup_status(
         core_model.is_none() && refused.is_some() && refused == core.status.harness;
     let down = core.started && !core.status.available;
     let sign_in_required = down
-        && !core.unsupported
         && core.status.reason.as_deref().is_some_and(|reason| {
             matches!(
                 SupervisorFault::from_turn_error(reason),
@@ -406,9 +400,7 @@ pub async fn setup_status(
         ),
     };
     let adoptable = adoptable_lanes(pool).await?;
-    let next_action = if core.unsupported {
-        NextAction::UnsupportedPlatform
-    } else if !core.started {
+    let next_action = if !core.started {
         NextAction::WaitCore
     } else if sign_in_required {
         NextAction::SignIn

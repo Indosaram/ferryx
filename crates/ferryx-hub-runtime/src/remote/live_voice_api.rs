@@ -32,12 +32,13 @@ use ferryx_hub::live_voice::{
     LIVE_VOICE_MAX_PCM_FRAME_BYTES, LIVE_VOICE_MAX_TEXT_BYTES, LIVE_VOICE_OUT_SAMPLE_RATE_HZ,
 };
 use ferryx_hub::supervisor::panel_contract::PanelSnapshot;
-use ferryx_hub::supervisor_chat::ops::{ChatCaller, ChatOp};
-use ferryx_hub::supervisor_chat::{CreateThreadInput, SendTurnInput, ThreadListQuery};
 use serde_json::{json, Value};
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::watch;
 
 use crate::agent_control::AgentControlOp;
+use crate::daemon::protocol::SupervisorReadAction;
+use crate::hub_runtime::chat_seams::HolderChannel as _;
+use crate::hub_runtime::holder_forward::HolderCall;
 use crate::remote::reference_chat::files as reference_files;
 use crate::remote::reference_chat::types::ReferencePromptAnswer;
 use crate::remote::server::{agent_control_service, machine_error, machine_error_with_details};
@@ -58,7 +59,6 @@ const MAX_CONTEXT_TURNS: usize = 12;
 enum RegistryEntryState {
     Pending {
         config: LiveVoiceSessionConfig,
-        thread_id: Option<String>,
         created_at: Instant,
     },
     Active {
@@ -114,7 +114,6 @@ impl LiveVoiceRegistry {
         session_id: String,
         device_id: String,
         config: LiveVoiceSessionConfig,
-        thread_id: Option<String>,
     ) -> Result<(), &'static str> {
         let mut entries = self
             .entries
@@ -131,7 +130,6 @@ impl LiveVoiceRegistry {
                 device_id,
                 state: RegistryEntryState::Pending {
                     config,
-                    thread_id,
                     created_at: now,
                 },
             },
@@ -163,14 +161,7 @@ impl LiveVoiceRegistry {
         &self,
         session_id: &str,
         device_id: &str,
-    ) -> Result<
-        (
-            LiveVoiceSessionConfig,
-            Option<String>,
-            watch::Receiver<bool>,
-        ),
-        TakePendingError,
-    > {
+    ) -> Result<(LiveVoiceSessionConfig, watch::Receiver<bool>), TakePendingError> {
         let mut entries = self
             .entries
             .lock()
@@ -188,10 +179,7 @@ impl LiveVoiceRegistry {
         let removed = entries
             .remove(session_id)
             .ok_or(TakePendingError::NotFound)?;
-        let RegistryEntryState::Pending {
-            config, thread_id, ..
-        } = removed.state
-        else {
+        let RegistryEntryState::Pending { config, .. } = removed.state else {
             return Err(TakePendingError::AlreadyActive);
         };
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -202,7 +190,7 @@ impl LiveVoiceRegistry {
                 state: RegistryEntryState::Active { cancel_tx },
             },
         );
-        Ok((config, thread_id, cancel_rx))
+        Ok((config, cancel_rx))
     }
 
     fn stop(&self, session_id: &str, device_id: &str) -> Result<bool, StopSessionError> {
@@ -326,141 +314,127 @@ pub(crate) fn extract_pending_decisions(panel: &PanelSnapshot) -> Vec<LiveVoiceP
     sort_pending_decisions(&decisions)
 }
 
-/// Extracts recent [`LiveVoiceHistoryItem`] entries from a `ThreadDetail` JSON value.
-pub(crate) fn extract_history_from_thread_detail(detail: &Value) -> Vec<LiveVoiceHistoryItem> {
-    let Some(turns) = detail.get("turns").and_then(Value::as_array) else {
+/// The newest [`MAX_CONTEXT_TURNS`] messages of the app transcript, the conversation a live voice
+/// session continues. `page` is a transcript page read with a negative cursor.
+pub(crate) fn history_from_transcript(page: &Value) -> Vec<LiveVoiceHistoryItem> {
+    let Some(messages) = page.get("messages").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut items = Vec::new();
-    for turn in turns {
-        if turn
-            .get("failureNote")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let role = match turn.get("role").and_then(Value::as_str).unwrap_or_default() {
-            "user" => LiveVoiceCaptionRole::User,
-            "assistant" => LiveVoiceCaptionRole::Assistant,
-            _ => continue,
-        };
-        let content = turn
-            .get("content")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default();
-        if content.is_empty() {
-            continue;
-        }
-        items.push(LiveVoiceHistoryItem {
-            role,
-            text: content.to_owned(),
-        });
-    }
-    if items.len() > MAX_CONTEXT_TURNS {
-        items.split_off(items.len() - MAX_CONTEXT_TURNS)
-    } else {
-        items
-    }
+    let mut items: Vec<LiveVoiceHistoryItem> = messages
+        .iter()
+        .filter_map(|message| {
+            let role = match message.get("role").and_then(Value::as_str)? {
+                "owner" => LiveVoiceCaptionRole::User,
+                "supervisor" => LiveVoiceCaptionRole::Assistant,
+                _ => return None,
+            };
+            let text = message.get("text").and_then(Value::as_str)?.trim();
+            (!text.is_empty()).then(|| LiveVoiceHistoryItem {
+                role,
+                text: text.to_owned(),
+            })
+        })
+        .collect();
+    items.split_off(items.len().saturating_sub(MAX_CONTEXT_TURNS))
 }
 
-/// Picks an existing matching top-level thread id from a `ListThreads` JSON response.
-pub(crate) fn find_matching_voice_thread_id(
-    list_response: &Value,
-    requested_title: Option<&str>,
-) -> Option<String> {
-    let threads = list_response.get("threads").and_then(Value::as_array)?;
-    let preferred_title = requested_title.map(str::trim).filter(|t| !t.is_empty());
-
-    if let Some(target) = preferred_title {
-        if let Some(found) = threads.iter().find(|t| {
-            t.get("title")
-                .and_then(Value::as_str)
-                .is_some_and(|title| title.trim().eq_ignore_ascii_case(target))
-        }) {
-            if let Some(id) = found.get("threadId").and_then(Value::as_str) {
-                return Some(id.to_owned());
-            }
-        }
+/// What the owner said, as it is sent: the sessions he names lead the text.
+pub(crate) fn spoken_prompt(text: String, mentions: &[String]) -> String {
+    if mentions.is_empty() {
+        return text;
     }
-
-    for candidate in ["Car", "Live Voice"] {
-        if let Some(found) = threads.iter().find(|t| {
-            t.get("title")
-                .and_then(Value::as_str)
-                .is_some_and(|title| title.trim().eq_ignore_ascii_case(candidate))
-        }) {
-            if let Some(id) = found.get("threadId").and_then(Value::as_str) {
-                return Some(id.to_owned());
+    let prefix = mentions
+        .iter()
+        .map(|mention| {
+            let trimmed = mention.trim();
+            if trimmed.starts_with('@') {
+                trimmed.to_owned()
+            } else {
+                format!("@{trimmed}")
             }
-        }
-    }
-    None
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{prefix} {text}")
 }
 
-async fn resolve_gateway_thread_and_history(
+/// A request id of a spoken message, which the message route steers into a running turn.
+pub(crate) fn spoken_request_id() -> String {
+    format!(
+        "{}{}",
+        ferryx_hub::supervisor::transcript::SPOKEN_PREFIX,
+        uuid::Uuid::new_v4()
+    )
+}
+
+/// The text a voice model speaks for one converse answer.
+pub(crate) fn extract_spoken_reply(value: &Value) -> Result<String, String> {
+    if value.get("silent").and_then(Value::as_bool) == Some(true) {
+        return Ok(
+            "There is nothing separate to say about that; a request already running covers it."
+                .to_owned(),
+        );
+    }
+    value
+        .pointer("/reply/text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "The supervisor answered without a reply.".to_owned())
+}
+
+/// One spoken message through the holder of the supervisor: here, or forwarded from a standby.
+async fn gateway_converse(
     state: &Arc<RemoteGatewayState>,
     device_id: &str,
-    requested_thread_id: Option<&str>,
-    requested_title: Option<&str>,
-) -> (Option<String>, Vec<LiveVoiceHistoryItem>) {
-    let caller = || ChatCaller::Device(device_id.to_owned());
+    text: String,
+) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
+    let request_id = spoken_request_id();
+    let channel = crate::hub_runtime::chat_seams::LinkHolderChannel;
+    if channel.holder().is_some() {
+        return channel
+            .send(HolderCall::Converse {
+                text,
+                mentions: Vec::new(),
+                request_id,
+                question_id: None,
+            })
+            .await;
+    }
+    crate::hub_runtime::supervisor_converse(
+        state,
+        crate::hub_runtime::SupervisorCaller::Remote {
+            device_id: device_id.to_owned(),
+        },
+        ferryx_hub::supervisor::transcript::ConverseInput {
+            text,
+            mentions: Vec::new(),
+            request_id,
+            question_id: None,
+        },
+    )
+    .await
+}
 
-    let mut thread_id = requested_thread_id
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned);
-
-    if thread_id.is_none() {
-        let list_op = ChatOp::ListThreads {
-            query: ThreadListQuery {
-                top_level_only: true,
-                limit: Some(50),
-                ..Default::default()
-            },
-        };
-        if let Ok(list_val) =
-            crate::hub_runtime::chat_dispatch::handle(state, list_op, caller()).await
-        {
-            thread_id = find_matching_voice_thread_id(&list_val, requested_title);
-        }
-        if thread_id.is_none() {
-            let desired_title = requested_title
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .unwrap_or("Live Voice")
-                .to_owned();
-            let create_op = ChatOp::CreateThread {
-                input: CreateThreadInput {
-                    title: Some(desired_title),
-                    ..Default::default()
-                },
-            };
-            if let Ok(created) =
-                crate::hub_runtime::chat_dispatch::handle(state, create_op, caller()).await
-            {
-                thread_id = created
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-            }
+async fn gateway_voice_history(state: &Arc<RemoteGatewayState>) -> Vec<LiveVoiceHistoryItem> {
+    let channel = crate::hub_runtime::chat_seams::LinkHolderChannel;
+    let page = if channel.holder().is_some() {
+        channel
+            .send(HolderCall::Read(SupervisorReadAction::Transcript {
+                cursor: Some(-1),
+            }))
+            .await
+    } else {
+        crate::hub_runtime::supervisor_transcript(state, -1).await
+    };
+    match page {
+        Ok(page) => history_from_transcript(&page),
+        Err(failure) => {
+            tracing::warn!(code = %failure.code, "live voice starts without the earlier conversation");
+            Vec::new()
         }
     }
-
-    let history = if let Some(tid) = thread_id.as_deref() {
-        let detail_op = ChatOp::ThreadDetail {
-            thread_id: tid.to_owned(),
-        };
-        match crate::hub_runtime::chat_dispatch::handle(state, detail_op, caller()).await {
-            Ok(detail) => extract_history_from_thread_detail(&detail),
-            Err(_) => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-
-    (thread_id, history)
 }
 
 async fn load_gateway_pending_decisions(
@@ -470,105 +444,19 @@ async fn load_gateway_pending_decisions(
     extract_pending_decisions(&panel)
 }
 
-/// Formats a supervisor chat `SendTurn` response JSON into a concise text reply for voice models.
-pub(crate) fn extract_supervisor_turn_reply(value: &Value) -> Result<String, String> {
-    if let Some(status) = value.get("status").and_then(Value::as_str) {
-        match status {
-            "queued" => {
-                return Ok(
-                    "Your request has been queued for the supervisor and will run once connected."
-                        .to_owned(),
-                );
-            }
-            "running" => {
-                return Ok(
-                    "The supervisor accepted your request and is working on it now.".to_owned(),
-                );
-            }
-            "error" => {
-                let err = value
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("The supervisor turn failed.");
-                return Err(err.to_owned());
-            }
-            _ => {}
-        }
-    }
-    if let Some(reply) = value
-        .pointer("/assistantTurn/content")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(reply.to_owned());
-    }
-    if let Some(err) = value
-        .get("error")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Err(err.to_owned());
-    }
-    Ok("The supervisor finished processing your request.".to_owned())
-}
-
 struct GatewayToolExecutor {
     state: Arc<RemoteGatewayState>,
     device_id: String,
-    thread_id: AsyncMutex<Option<String>>,
 }
 
 #[async_trait]
 impl LiveVoiceToolExecutor for GatewayToolExecutor {
     async fn ask_supervisor(&self, text: String, mentions: Vec<String>) -> Result<String, String> {
-        let mut tid_guard = self.thread_id.lock().await;
-        if tid_guard.is_none() {
-            let (resolved_tid, _) =
-                resolve_gateway_thread_and_history(&self.state, &self.device_id, None, None).await;
-            *tid_guard = resolved_tid;
-        }
-        let thread_id = tid_guard.clone().ok_or_else(|| {
-            "Supervisor chat thread is unavailable; start the supervisor hub first.".to_owned()
-        })?;
-        drop(tid_guard);
-
-        let prompt = if mentions.is_empty() {
-            text
-        } else {
-            let prefix = mentions
-                .iter()
-                .map(|m| {
-                    let trimmed = m.trim();
-                    if trimmed.starts_with('@') {
-                        trimmed.to_owned()
-                    } else {
-                        format!("@{trimmed}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("{prefix} {text}")
-        };
-
-        let op = ChatOp::SendTurn {
-            thread_id,
-            input: SendTurnInput {
-                prompt,
-                request_id: Some(uuid::Uuid::new_v4().to_string()),
-                ..Default::default()
-            },
-        };
-        let value = crate::hub_runtime::chat_dispatch::handle(
-            &self.state,
-            op,
-            ChatCaller::Device(self.device_id.clone()),
-        )
-        .await
-        .map_err(|failure| format!("{}: {}", failure.code, failure.message))?;
-
-        extract_supervisor_turn_reply(&value)
+        let prompt = spoken_prompt(text, &mentions);
+        let value = gateway_converse(&self.state, &self.device_id, prompt)
+            .await
+            .map_err(|failure| format!("{}: {}", failure.code, failure.message))?;
+        extract_spoken_reply(&value)
     }
 
     async fn list_pending_decisions(&self) -> Result<Vec<LiveVoicePendingDecision>, String> {
@@ -722,13 +610,7 @@ pub(crate) async fn http_create_session(
         Err(error) => return config_error_response(error),
     };
 
-    let (thread_id, history) = resolve_gateway_thread_and_history(
-        &state,
-        &device.id,
-        request.thread_id.as_deref(),
-        request.thread_title.as_deref(),
-    )
-    .await;
+    let history = gateway_voice_history(&state).await;
 
     let pending_decisions = if request.include_pending_decisions {
         load_gateway_pending_decisions(&state).await
@@ -764,7 +646,7 @@ pub(crate) async fn http_create_session(
             voice: resolved.voice,
             sample_rate_in_hz: LIVE_VOICE_IN_SAMPLE_RATE_HZ,
             sample_rate_out_hz: LIVE_VOICE_OUT_SAMPLE_RATE_HZ,
-            thread_id,
+            thread_id: None,
             pending_decision_count,
             sdp_answer: Some(sdp_answer),
         });
@@ -781,12 +663,7 @@ pub(crate) async fn http_create_session(
         ws_url_override: None,
     };
 
-    if let Err(message) = registry().insert_pending(
-        session_id.clone(),
-        device.id,
-        session_config,
-        thread_id.clone(),
-    ) {
+    if let Err(message) = registry().insert_pending(session_id.clone(), device.id, session_config) {
         return machine_error_with_details(
             StatusCode::TOO_MANY_REQUESTS,
             "RATE_LIMITED",
@@ -803,7 +680,7 @@ pub(crate) async fn http_create_session(
         voice: resolved.voice,
         sample_rate_in_hz: LIVE_VOICE_IN_SAMPLE_RATE_HZ,
         sample_rate_out_hz: LIVE_VOICE_OUT_SAMPLE_RATE_HZ,
-        thread_id,
+        thread_id: None,
         pending_decision_count,
         sdp_answer: None,
     })
@@ -872,7 +749,7 @@ pub(crate) async fn ws_session(
         }
     };
 
-    let (config, thread_id, stop_rx) = match registry().claim_pending(&session_id, &device.id) {
+    let (config, stop_rx) = match registry().claim_pending(&session_id, &device.id) {
         Ok(claimed) => claimed,
         Err(TakePendingError::NotFound) => {
             return machine_error_with_details(
@@ -903,7 +780,6 @@ pub(crate) async fn ws_session(
     let executor: Arc<dyn LiveVoiceToolExecutor> = Arc::new(GatewayToolExecutor {
         state: Arc::clone(&state),
         device_id: device.id,
-        thread_id: AsyncMutex::new(thread_id),
     });
 
     let cleanup_id = session_id.clone();
@@ -1151,7 +1027,6 @@ mod tests {
                 format!("s-{idx}"),
                 "dev-1".into(),
                 dummy_config(&format!("s-{idx}")),
-                None,
             )
             .expect("slot available");
         }
@@ -1159,8 +1034,7 @@ mod tests {
             .insert_pending(
                 "s-overflow".into(),
                 "dev-1".into(),
-                dummy_config("s-overflow"),
-                None
+                dummy_config("s-overflow")
             )
             .is_err());
 
@@ -1175,7 +1049,7 @@ mod tests {
         ));
 
         // Owner claims once; second claim fails with AlreadyActive.
-        let (_, _, stop_rx) = reg.claim_pending("s-0", "dev-1").expect("owner claim");
+        let (_, stop_rx) = reg.claim_pending("s-0", "dev-1").expect("owner claim");
         assert!(!*stop_rx.borrow());
         assert!(matches!(
             reg.claim_pending("s-0", "dev-1"),
@@ -1189,39 +1063,39 @@ mod tests {
             .insert_pending(
                 "s-replacement".into(),
                 "dev-1".into(),
-                dummy_config("s-replacement"),
-                None
+                dummy_config("s-replacement")
             )
             .is_ok());
     }
 
     #[test]
-    fn thread_history_and_voice_thread_matching_work() {
-        let list = json!({
-            "threads": [
-                { "threadId": "t-1", "title": "General" },
-                { "threadId": "t-2", "title": "Car" }
-            ]
-        });
+    fn voice_history_is_the_newest_app_transcript_and_replies_are_spoken_as_stored() {
+        let messages: Vec<Value> = (0..MAX_CONTEXT_TURNS + 1)
+            .map(|index| json!({ "role": "owner", "text": format!("said {index}") }))
+            .chain([json!({ "role": "supervisor", "text": "All tests green." })])
+            .collect();
+        let history = history_from_transcript(&json!({ "messages": messages }));
+        assert_eq!(history.len(), MAX_CONTEXT_TURNS);
+        assert_eq!(history[0].role, LiveVoiceCaptionRole::User);
+        assert_eq!(history[0].text, "said 2");
         assert_eq!(
-            find_matching_voice_thread_id(&list, None).as_deref(),
-            Some("t-2")
-        );
-        assert_eq!(
-            find_matching_voice_thread_id(&list, Some("general")).as_deref(),
-            Some("t-1")
+            history[MAX_CONTEXT_TURNS - 1].role,
+            LiveVoiceCaptionRole::Assistant
         );
 
-        let detail = json!({
-            "turns": [
-                { "role": "user", "content": "status?", "failureNote": false },
-                { "role": "assistant", "content": "error note", "failureNote": true },
-                { "role": "assistant", "content": "All tests green.", "failureNote": false }
-            ]
-        });
-        let history = extract_history_from_thread_detail(&detail);
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].role, LiveVoiceCaptionRole::User);
-        assert_eq!(history[1].text, "All tests green.");
+        assert_eq!(
+            extract_spoken_reply(&json!({ "reply": { "text": "All tests green." } })),
+            Ok("All tests green.".to_owned())
+        );
+        assert!(
+            extract_spoken_reply(&json!({ "reply": null, "silent": true }))
+                .is_ok_and(|said| said.contains("already running"))
+        );
+        assert!(extract_spoken_reply(&json!({ "reply": null })).is_err());
+        assert_eq!(
+            spoken_prompt("status?".to_owned(), &["pro".to_owned(), "@air".to_owned()]),
+            "@pro @air status?"
+        );
+        assert!(spoken_request_id().starts_with("voice:"));
     }
 }

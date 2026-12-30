@@ -861,7 +861,10 @@ pub async fn serve(
                         if let Some(frame) = prompts.frame(&observation) {
                             if !matches!(tokio::time::timeout(std::time::Duration::from_secs(10), socket.send(Message::Text(frame.into()))).await, Ok(Ok(()))) { return; }
                         }
-                        if panel.moved(&observation) && work_tx.try_send(observation).is_err() {
+                        if services.sessions.shown_to_people(&observation.session_id)
+                            && panel.moved(&observation)
+                            && work_tx.try_send(observation).is_err()
+                        {
                             // The worker is saturated: say so instead of dropping the transition.
                             panel.clear();
                             if !push_text(&mut socket, panel_resync_frame("backlog", None, None)).await { return; }
@@ -883,6 +886,7 @@ pub async fn serve(
                         listed.keys().chain(pane_agents.keys()).collect();
                     for id in ids {
                         if listed.get(id) == pane_agents.get(id) { continue; }
+                        if !services.sessions.shown_to_people(id) { continue; }
                         let Some(observation) = state.agent_events.latest(id) else { continue };
                         if tombstones.admits(&observation) && work_tx.try_send(observation).is_err() {
                             panel.clear();
@@ -901,6 +905,9 @@ pub async fn serve(
                         // transition again.
                         panel.remove(&session_id);
                         tombstones.removed(&session_id, head);
+                        if !services.sessions.shown_to_people(&session_id) {
+                            continue;
+                        }
                         if !push_text(&mut socket, panel_session_removed_frame(&host_id, &session_id)).await { return; }
                     },
                     // Removals were lost: the subscriber reads the whole list again.
@@ -1091,6 +1098,7 @@ mod panel_frame_tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {
+                custom_option_index: None,
                 origin: ferryx_hub_proto::supervisor::panel_contract::PromptOrigin::Screen,
                 replace_key: None,
                 blocking: false,

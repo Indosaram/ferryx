@@ -2,7 +2,6 @@
 //! vouch for, and the ledger of who drove each turn. Lanes without a contract row are never
 //! touched here.
 pub mod assess;
-pub mod converge;
 pub mod evidence;
 /// Worker instruction framing shared by unified completion.
 pub mod loop_driver;

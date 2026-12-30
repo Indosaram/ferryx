@@ -27,3 +27,26 @@ pub struct ClickReply {
     pub card_line: Option<String>,
     pub ephemeral: Option<String>,
 }
+
+/// What an approval says where it is not answered: to a click or a typed answer from a shared
+/// channel, and as the pointer a shared channel gets instead of the card. Approvals are answered
+/// only in the Ferryx app or the owner's DM.
+pub const ANSWER_IN_APP_OR_DM: (&str, &str) = (
+    "승인은 공유 채널에서 받지 않습니다. Ferryx 앱이나 DM에서 답해 주세요.",
+    "Approvals are not answered in a shared channel. Please answer in the Ferryx app or your DM.",
+);
+
+/// [`ANSWER_IN_APP_OR_DM`] in the owner's language.
+pub fn answer_in_app_or_dm() -> String {
+    crate::locale::text(ANSWER_IN_APP_OR_DM.0, ANSWER_IN_APP_OR_DM.1)
+}
+
+/// Whether a Slack interaction payload came from a conversation other people read. Slack names
+/// direct messages `D...`; a click that names no channel (the App Home) is the clicker's own view.
+pub fn slack_click_shared(payload: &serde_json::Value) -> bool {
+    payload
+        .pointer("/channel/id")
+        .or_else(|| payload.pointer("/container/channel_id"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|channel| !channel.starts_with('D'))
+}

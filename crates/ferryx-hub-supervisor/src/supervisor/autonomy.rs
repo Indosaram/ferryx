@@ -40,6 +40,28 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// The option of a spend offer that declines it, recommended on the owner's card: one that
+/// starts with a refusal and does not itself offer to spend. `None` when no option reads so:
+/// the card then recommends nothing.
+pub(crate) fn decline_index(options: &[String]) -> Option<usize> {
+    const REFUSALS: [&str; 9] = [
+        "no", "cancel", "decline", "don't", "do not", "not now", "stop", "아니", "취소",
+    ];
+    options.iter().position(|option| {
+        let lowered = option.trim().to_lowercase();
+        let refuses = REFUSALS.iter().any(|refusal| {
+            lowered.strip_prefix(refusal).is_some_and(|rest| {
+                // A whole word: "no" is not "now" or "note".
+                rest.chars()
+                    .next()
+                    .is_none_or(|next| !next.is_alphanumeric())
+            })
+        });
+        let offers = crate::spend_guard::spend_offer(&serde_json::json!({ "title": option }));
+        refuses && offers.is_none()
+    })
+}
+
 /// Undo-handle kind of an autonomous answer: the undo restores the decision card.
 pub const RESTORE_DECISION: &str = "restoreDecision";
 
@@ -298,6 +320,23 @@ impl DecisionGate {
         screen: &str,
     ) -> Result<AnswerDecision> {
         let learned = self.decide_learned(session, prompt).await?;
+        // The supervisor's own pane is never answered by a rule, the judge or the supervisor
+        // itself: its prompts go to the owner, with what would have been picked as the advice.
+        if super::pane_session::is_supervisor_pane(&self.pool, &session.session_ref).await? {
+            let recommended_index = match &learned {
+                AnswerDecision::Answer { option_index, .. } => *option_index,
+                AnswerDecision::Escalate {
+                    recommended_index, ..
+                } => *recommended_index,
+            };
+            return Ok(AnswerDecision::Escalate {
+                recommended_index,
+                reason: crate::locale::text(
+                    "수퍼바이저 자신의 pane이 묻는 것이라 소유자만 답할 수 있습니다.",
+                    "The supervisor's own pane asks this, so only the owner answers it.",
+                ),
+            });
+        }
         let AnswerDecision::Escalate {
             recommended_index,
             reason,
@@ -782,6 +821,92 @@ impl Autonomy {
         self.answered.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A prompt offering to spend (credits, overage, a quota reset, another account, provider or
+    /// model) is never answered yes by a rule, a learned answer, the judge or yolo. In a pane the
+    /// hub opened (the supervisor's, a channel's, a person's, a worker's or a job's) it goes to the
+    /// owner as in his own pane and only that turn waits (D-3, M-2); with nobody as owner it is
+    /// declined and the turn goes on. Only when neither can be done (the owner not read, no
+    /// option that declines) is it recorded and refused and the session stopped, so it does not
+    /// wait on the offer. In the owner's own pane it is his decision: it is shown to him as one
+    /// and the pane is never stopped. True when the prompt was such an offer.
+    async fn held_spend(&self, session: &FleetSession, prompt: &PendingPrompt) -> bool {
+        let asked = serde_json::json!({
+            "request_kind": prompt.kind,
+            "title": prompt.question,
+            "options": prompt.options,
+        });
+        if crate::spend_guard::spend_offer(&asked).is_none() {
+            return false;
+        }
+        let hub = super::pane_session::is_hub_pane(self.pool(), &session.session_ref).await;
+        if !matches!(hub, Ok(true)) {
+            if let Err(error) = hub {
+                tracing::warn!(%error, session = %session.session_ref, "whether the hub opened a pane was not read; its spend offer goes to the owner");
+            }
+            self.escalate(
+                session,
+                prompt,
+                decline_index(&prompt.options),
+                crate::locale::text(
+                    "이 질문은 비용을 쓰자고 제안합니다(크레딧, 초과 사용, 다른 계정이나 모델). 수퍼바이저는 답하지 않으니 직접 결정해 주세요.",
+                    "This offers to spend (credits, overage, another account or model). The supervisor never answers it; it is yours to decide.",
+                ),
+            );
+            return true;
+        }
+        // D-3, M-2: in every pane the hub opened (the supervisor's, a channel's, a person's, a
+        // worker's or a job's) the offer is the owner's to decide, as in his own pane: his card,
+        // the decline recommended, and only that pane's turn waits on his answer. Nothing is
+        // recorded against the harness, so no other goal or job is held. With nobody as owner it
+        // is declined and the turn goes on.
+        match super::admission::installation_owner(self.pool()).await {
+            Ok(_) => {
+                self.escalate(
+                    session,
+                    prompt,
+                    decline_index(&prompt.options),
+                    crate::locale::text(
+                        "수퍼바이저의 작업이 비용을 쓰자고 제안합니다(크레딧, 초과 사용, 다른 계정이나 모델). 수퍼바이저와 멤버는 답하지 않으니 직접 결정해 주세요.",
+                        "The supervisor's work offers to spend (credits, overage, another account or model). Neither the supervisor nor a member answers it; it is yours to decide.",
+                    ),
+                );
+                return true;
+            }
+            Err(super::admission::AdmissionError::Unauthorized(_)) => {
+                if let Some(decline) = decline_index(&prompt.options) {
+                    self.answer(
+                        session,
+                        prompt,
+                        decline,
+                        "A spend offer with nobody as owner to decide it is declined.",
+                    )
+                    .await;
+                    return true;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, session = %session.session_ref, "the owner was not read; a spend offer in a hub pane is refused");
+            }
+        }
+        let request_id = format!("{}:{}", session.session_ref, prompt.prompt_id);
+        let offered =
+            crate::spend_guard::observe_question(self.pool(), &session.agent, &request_id, &asked)
+                .await;
+        let why = match offered {
+            Ok(Some(refusal)) => refusal.message().to_owned(),
+            Ok(None) => "a spend offer".to_owned(),
+            Err(error) => format!("a spend offer was not recorded: {error}"),
+        };
+        tracing::warn!(session = %session.session_ref, %why, "a spend offer was refused");
+        if let Some(tracked) = self.tracked().get_mut(&session.session_ref) {
+            tracked.settled = true;
+        }
+        if let Err(error) = self.control.stop(&session.session_ref).await {
+            tracing::warn!(%error, session = %session.session_ref, "a session asking to spend was not stopped");
+        }
+        true
+    }
+
     /// The session has no pending prompt any more (answered, in the terminal or elsewhere, or
     /// gone): its card disappears.
     pub fn clear(&self, session_ref: &SessionRef) {
@@ -839,6 +964,9 @@ impl Autonomy {
         };
         if replaced && self.escalations.remove(&session.session_ref).is_some() {
             self.publisher.decision(&session.session_ref, None);
+        }
+        if self.held_spend(session, &prompt).await {
+            return;
         }
         let paused = self.gate.session_paused(&session.session_ref).await;
         // While the supervisor is degraded, or the owner has paused it, every prompt goes to the
@@ -1001,14 +1129,14 @@ impl Autonomy {
         &self,
         session: &FleetSession,
         prompt: &PendingPrompt,
-        recommended_index: usize,
+        recommended_index: impl Into<Option<usize>>,
         reason: String,
     ) {
         let last = prompt.options.len().saturating_sub(1);
         let escalation = Escalation {
             session_ref: session.session_ref.clone(),
             prompt: prompt.clone(),
-            recommended_index: recommended_index.min(last),
+            recommended_index: recommended_index.into().map(|index| index.min(last)),
             reason,
             created_at_ms: now_ms(),
         };

@@ -8,6 +8,7 @@ import { cn } from "../../lib/cn";
 import type { HarnessView } from "../../lib/supervisorChatTypes";
 import { setupChecklist, type SetupChecklistRow, type SetupChecklistState, type SetupStatus } from "../../lib/supervisorSetupModel";
 
+import { tr } from "../../mail/app/i18n/language";
 export type SetupChecklistProps = {
   readonly status: SetupStatus;
   /** Shown at the end of the "Earlier jobs" row while jobs are waiting (the Adopt button). */
@@ -19,10 +20,10 @@ export type SetupChecklistProps = {
 };
 
 const STATE_LABELS: Record<SetupChecklistState, string> = {
-  done: "Done",
-  pending: "Not yet",
-  blocked: "Needs attention",
-  active: "In progress",
+  get done() { return tr("Done", "완료"); },
+  get pending() { return tr("Not yet", "미완료"); },
+  get blocked() { return tr("Needs attention", "확인 필요"); },
+  get active() { return tr("In progress", "진행 중"); },
 };
 
 function StateIcon({ state, touch }: { state: SetupChecklistState; touch: boolean }) {
@@ -43,16 +44,16 @@ type ChecklistRow = Omit<SetupChecklistRow, "id"> & { readonly id: SetupChecklis
 
 const HARNESS_ROW: ChecklistRow = {
   id: "harness",
-  label: "Agent CLI",
+  get label() { return tr("Agent CLI", "에이전트 CLI"); },
   state: "pending",
-  detail: "None registered; pick one and set its API key in this machine's shell",
+  get detail() { return tr("None registered; pick one and set its API key in this machine's shell", "등록된 항목이 없습니다. 하나를 고르고 이 컴퓨터의 셸에서 API 키를 설정하세요"); },
 };
 
 export function SetupChecklist({ status, earlierJobsAction, harnesses, touch = false, className }: SetupChecklistProps) {
   const noHarness = Array.isArray(harnesses) && !harnesses.some((harness) => harness.enabled);
   const rows: readonly ChecklistRow[] = noHarness ? [...setupChecklist(status), HARNESS_ROW] : setupChecklist(status);
   return (
-    <ul role="list" aria-label="Supervisor setup steps" data-testid="setup-checklist" className={cn("flex min-w-0 flex-col", className)}>
+    <ul role="list" aria-label={tr("Supervisor setup steps", "수퍼바이저 설정 단계")} data-testid="setup-checklist" className={cn("flex min-w-0 flex-col", className)}>
       {rows.map((row) => (
         <li
           key={row.id}

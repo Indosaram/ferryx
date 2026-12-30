@@ -583,6 +583,7 @@ impl LegacyPeer {
         let resp = self
             .send_request(&DaemonRequest::Close {
                 session_id: session_id.to_string(),
+                purpose: Default::default(),
                 // This daemon owns the layouts; a predecessor only ends its PTY.
                 remove_panes: false,
             })

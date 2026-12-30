@@ -127,6 +127,19 @@ describe("parseSessionsPayload", () => {
     expect(byId.get("s-root-done")).not.toHaveProperty("foreground");
   });
 
+  it("leaves out the supervisor's panes a host built before they left its listing still names", () => {
+    const payload = boundaryPayload();
+    Object.assign(payload.sessions[0]!, { rolePane: { role: "supervisor" } });
+    Object.assign(payload.sessions[3]!, { rolePane: { role: "janitor" } });
+    const result = parseSessionsPayload(MACHINE, payload);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const ids = result.inventory.entries.map((entry) => entry.sessionId);
+    expect(ids).not.toContain("s-1a-working");
+    expect(ids).not.toContain("s-docs-working");
+    expect(ids).toEqual(expect.arrayContaining(["s-1b-waiting", "s-root-done"]));
+  });
+
   it("reports an invalid payload instead of treating it as an empty machine", () => {
     expect(parseSessionsPayload(MACHINE, { sessions: "nope" })).toEqual({
       ok: false,

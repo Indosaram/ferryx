@@ -94,7 +94,7 @@ pub use ferryx_daemon_client::remote::reference_chat::input::REFERENCE_SUBMIT_DE
 pub const REFERENCE_PASTE_START: &str = "\u{1b}[200~";
 
 /// The bracketed-paste terminator (compose.ts PASTE_END).
-pub const REFERENCE_PASTE_END: &str = "\u{1b}[201~";
+pub const REFERENCE_PASTE_END: &str = ferryx_foundation::util::PASTE_END;
 
 /// Stop for a TUI that handles an interrupt key: Escape, as abortTurn sends it.
 pub const REFERENCE_ESCAPE_KEY: &[u8] = b"\x1b";
@@ -183,7 +183,7 @@ const REFERENCE_DROPPED_AFTER_WRITE_MESSAGE: &str =
     "the request was abandoned after its input may have reached the pane; its outcome is unknown";
 
 /// What the per-target blocked-prompt probe saw on the pane's screen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ReferencePromptProbe {
     /// The pane is holding this prompt (its id); a chat message must not be typed into it.
     Blocked(String),
@@ -192,6 +192,27 @@ pub enum ReferencePromptProbe {
     /// The screen could not be read well enough to tell (gap, truncation, empty screen, a failed
     /// read, or no registry id to detect with). Carries why.
     Unknown(String),
+    /// The typing gate refused the pane as it is now (no agent, a booting or stopped agent, a
+    /// busy pane for a send that waits for idle). Carries the typed refusal; nothing is typed.
+    Refused(ScopeError),
+}
+
+/// The refusal a probe reading makes, or `None` when the pane may be typed into.
+fn probe_refusal(seen: ReferencePromptProbe) -> Option<ReferenceInputOutcome> {
+    match seen {
+        ReferencePromptProbe::Clear => None,
+        ReferencePromptProbe::Blocked(prompt) => Some(ReferenceInputOutcome::not_typed(
+            ScopeErrorCode::ControlConflict,
+            false,
+            format!("{REFERENCE_BLOCKED_PROMPT_MESSAGE} ({prompt})"),
+        )),
+        ReferencePromptProbe::Unknown(why) => Some(ReferenceInputOutcome::not_typed(
+            ScopeErrorCode::ControlConflict,
+            true,
+            format!("{REFERENCE_SCREEN_UNKNOWN_MESSAGE} ({why})"),
+        )),
+        ReferencePromptProbe::Refused(error) => Some(ReferenceInputOutcome::NotTyped { error }),
+    }
 }
 
 /// Shape one composer message into the bytes a pane's own program expects.
@@ -217,7 +238,7 @@ pub fn shape_reference_submit(text: &str, bracketed_paste: bool) -> Result<Strin
     let body = reference_composer_body(text);
     // Chat text is typed, never pressed: a control byte in it (ESC, Ctrl-C, ...) would act as a key
     // whether or not the pane is in bracketed-paste mode, so both branches carry the safe body.
-    let body = reference_paste_safe_body(&body);
+    let body = ferryx_foundation::util::paste_safe(&body);
     let shaped = if bracketed_paste {
         format!("{REFERENCE_PASTE_START}{body}{REFERENCE_PASTE_END}")
     } else {
@@ -264,18 +285,6 @@ pub fn reference_composer_body(text: &str) -> String {
     let trimmed = text.trim_end_matches(['\r', '\n']);
     let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
     normalized.replace('\n', "\r")
-}
-
-/// A body that cannot leave the paste it is wrapped in.
-///
-/// Every paste terminator is removed, then every C0 control except CR, LF and TAB (ESC included),
-/// so the text can neither end the paste early nor press a control key inside it - the reason
-/// xterm-style terminals strip the terminator from paste data.
-fn reference_paste_safe_body(body: &str) -> String {
-    body.replace(REFERENCE_PASTE_END, "")
-        .chars()
-        .filter(|ch| !ch.is_ascii_control() || matches!(ch, '\r' | '\n' | '\t'))
-        .collect()
 }
 
 /// The keys that stop the pane's current turn for an observed capability.
@@ -492,6 +501,7 @@ pub struct ReferenceSessionWriter<'a> {
     backend: &'a dyn ferryx_terminal_runtime::remote_backend::RemoteSessionBackend,
     marks: &'a ferryx_agent_control::events::AgentEventBus,
     request_id: &'a str,
+    answer: bool,
 }
 
 impl<'a> ReferenceSessionWriter<'a> {
@@ -504,7 +514,15 @@ impl<'a> ReferenceSessionWriter<'a> {
             backend,
             marks,
             request_id,
+            answer: false,
         }
+    }
+
+    /// The writer of the keys that answer a prompt open in the pane: they continue the turn
+    /// that asked ([ferryx_agent_control::events::AgentEventBus::note_answer_input]).
+    pub fn answering(mut self) -> Self {
+        self.answer = true;
+        self
     }
 }
 
@@ -514,7 +532,11 @@ impl<'b> ReferenceInputWriter for ReferenceSessionWriter<'b> {
         session_id: &'a str,
         data: &'a [u8],
     ) -> BoxFuture<'a, Result<(), String>> {
-        self.marks.note_input(session_id, Some(self.request_id));
+        if self.answer {
+            self.marks.note_answer_input(session_id, self.request_id);
+        } else {
+            self.marks.note_input(session_id, Some(self.request_id));
+        }
         self.backend.write_input(session_id, data)
     }
 }
@@ -741,10 +763,6 @@ impl ReferenceInputQueue {
             .map_or(DraftDisposition::Empty, HumanDraft::disposition)
     }
 
-    pub fn clear_draft_override(&self, backend_session_id: &str) {
-        self.update_draft(backend_session_id, HumanDraft::clear);
-    }
-
     pub fn check_human_draft_before_write(
         &self,
         backend_session_id: &str,
@@ -964,6 +982,12 @@ impl ReferenceInputQueue {
             );
         }
 
+        // A caller who is no longer authorized learns nothing about the pane and types nothing:
+        // the authorization is checked before the pane is judged, and again before the first byte.
+        if let Err(error) = request.authorize.authorize().await {
+            return ReferenceInputOutcome::NotTyped { error };
+        }
+
         // A message the chat types into a pane whose program is holding a menu is refused; the
         // explicit terminal is how the user answers it. The screen is read here, under the step,
         // so what is checked is the pane as it is now, not as it was when the request arrived.
@@ -975,22 +999,8 @@ impl ReferenceInputQueue {
                     format!("{REFERENCE_BLOCKED_PROMPT_MESSAGE} ({prompt})"),
                 );
             }
-            match probe().await {
-                ReferencePromptProbe::Clear => {}
-                ReferencePromptProbe::Blocked(prompt) => {
-                    return ReferenceInputOutcome::not_typed(
-                        ScopeErrorCode::ControlConflict,
-                        false,
-                        format!("{REFERENCE_BLOCKED_PROMPT_MESSAGE} ({prompt})"),
-                    );
-                }
-                ReferencePromptProbe::Unknown(why) => {
-                    return ReferenceInputOutcome::not_typed(
-                        ScopeErrorCode::ControlConflict,
-                        true,
-                        format!("{REFERENCE_SCREEN_UNKNOWN_MESSAGE} ({why})"),
-                    );
-                }
+            if let Some(refused) = probe_refusal(probe().await) {
+                return refused;
             }
         }
 
@@ -1395,7 +1405,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conpty_history_requires_override_and_emits_only_held_edges() {
+    async fn conpty_history_requires_a_clearing_key_and_emits_only_held_edges() {
         let queue = Arc::new(ReferenceInputQueue::new());
         let edges = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&edges);
@@ -1427,7 +1437,7 @@ mod tests {
         );
         assert!(writer.writes().is_empty());
         queue.observe_human_input("sess-a", b"x\x7f");
-        queue.clear_draft_override("sess-a");
+        queue.observe_human_key_frame("sess-a", b"\x1b");
         assert_eq!(*edges.lock().expect("edges"), vec![true, false]);
         assert!(submit_ok(
             &queue,
@@ -1516,9 +1526,9 @@ mod tests {
         let clock = ManualClock::at(0);
         let target = target("sess-a");
         let payload = submit_payload("injected");
-        let calls = AtomicU64::new(0);
+        // A person types into the pane while the paste is out, before Enter is asked for.
         let authorize = || {
-            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            if !writer.writes().is_empty() {
                 queue.observe_human_input("sess-a", b"human");
             }
             Ok(())
@@ -2658,9 +2668,10 @@ mod tests {
         let clock = ManualClock::at(0);
         let target = target("sess-a");
         let payload = submit_payload("hello");
-        let calls = AtomicU64::new(0);
+        // Authorized until the paste is out: the caller is checked before the pane is judged and
+        // before the paste, and refused at the check before Enter.
         let authorize = || {
-            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            if writer.writes().is_empty() {
                 Ok(())
             } else {
                 Err(refusal())
@@ -2743,6 +2754,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_revoked_caller_is_refused_before_the_pane_is_judged() {
+        let queue = ReferenceInputQueue::new();
+        let writer = RecordingWriter::new();
+        let clock = ManualClock::at(0);
+        let target = target("sess-a");
+        let payload = submit_payload("hello");
+        let authorize = || Err(refusal());
+        let probed = AtomicBool::new(false);
+        // A pane the gate would refuse anyway: the refusal still names the caller, not the pane.
+        let probe = || {
+            probed.store(true, Ordering::SeqCst);
+            std::future::ready(ReferencePromptProbe::Blocked("the pane is a shell".into()))
+        };
+
+        let request = ReferenceSubmitRequest {
+            target: &target,
+            request_id: "r1",
+            payload: &payload,
+            bracketed_paste: &paste_on,
+            blocked_prompt: None,
+            arrived_at_ms: 0,
+            last_typed_at_ms: None,
+            pasted_images: &[],
+            authorize: &authorize,
+        };
+        let outcome = queue
+            .submit_with_probe(&request, &probe, writer.as_ref(), &clock)
+            .await;
+
+        assert_eq!(
+            outcome.wire_code().as_deref(),
+            Some("UNAUTHORIZED"),
+            "{outcome:?}"
+        );
+        assert!(!probed.load(Ordering::SeqCst), "the pane is not judged");
+        assert!(writer.writes().is_empty());
+    }
+
+    #[tokio::test]
     async fn async_authorizer_runs_before_write_and_before_enter() {
         let queue = ReferenceInputQueue::new();
         let writer = RecordingWriter::new();
@@ -2751,14 +2801,18 @@ mod tests {
         let payload = submit_payload("hello");
         let calls = Arc::new(AtomicU64::new(0));
         let calls_ref = Arc::clone(&calls);
+        let pane = Arc::clone(&writer);
+        // Authorized until the paste is out, then refused at the check before Enter.
         let authorize = AsyncReferenceAuthorizer(move || {
             let calls_ref = Arc::clone(&calls_ref);
+            let pasted = !pane.writes().is_empty();
             async move {
                 tokio::task::yield_now().await;
-                if calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Ok(())
-                } else {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                if pasted {
                     Err(refusal())
+                } else {
+                    Ok(())
                 }
             }
         });
@@ -2777,7 +2831,11 @@ mod tests {
         let outcome = queue.submit(&request, writer.as_ref(), &clock).await;
 
         assert!(outcome.is_outcome_unknown());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "before the pane is judged, before the paste and before Enter"
+        );
         assert_eq!(
             writer.writes(),
             vec![format!("{REFERENCE_PASTE_START}hello{REFERENCE_PASTE_END}").into_bytes()]

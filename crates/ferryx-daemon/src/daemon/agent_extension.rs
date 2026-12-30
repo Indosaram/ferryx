@@ -277,6 +277,27 @@ pub fn install_agent_state_extension_if_enabled(setting: &AgentIntegration) -> b
     )
 }
 
+/// Runs `install` (this build's integrations) once no pane runs an agent. A handover successor
+/// adopts running agents, which reload whatever changes in the folders they watch, and a message
+/// typed during that reload is lost; so it installs only when none would see the change, and new
+/// panes get this build's reporter from then on. `agent_runs` says whether one runs now;
+/// `changed` yields when that may have changed (a pane or its agent went), and its end gives up.
+pub async fn install_once_no_agent_runs(
+    agent_runs: impl Fn() -> bool,
+    mut changed: tokio::sync::mpsc::Receiver<()>,
+    install: impl FnOnce(),
+) {
+    loop {
+        if !agent_runs() {
+            install();
+            return;
+        }
+        if changed.recv().await.is_none() {
+            return;
+        }
+    }
+}
+
 /// What the daemon staged at boot for its panes' git guard and commit attribution. Each field
 /// is absent when that piece could not be staged; a pane then runs without it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -302,6 +323,7 @@ impl GitGuardStaging {
             real_git_path: self.real_git_path.clone(),
             git_hooks_dir: self.git_hooks_dir.clone(),
             attribution_bin: self.attribution_bin.clone(),
+            path_prefix: None,
         }
     }
 }
@@ -691,4 +713,55 @@ pub fn remove_payload_files(
         }
     }
     report
+}
+
+#[cfg(test)]
+mod install_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_successor_installs_only_once_the_last_agent_is_gone() {
+        let running = Arc::new(AtomicBool::new(true));
+        let installs = Arc::new(AtomicUsize::new(0));
+        let (changes, changed) = tokio::sync::mpsc::channel(4);
+        let waiter = {
+            let running = Arc::clone(&running);
+            let installs = Arc::clone(&installs);
+            tokio::spawn(super::install_once_no_agent_runs(
+                move || running.load(Ordering::SeqCst),
+                changed,
+                move || {
+                    installs.fetch_add(1, Ordering::SeqCst);
+                },
+            ))
+        };
+        // A change while an agent still runs installs nothing.
+        changes.send(()).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+        running.store(false, Ordering::SeqCst);
+        changes.send(()).await.unwrap();
+        waiter.await.unwrap();
+        assert_eq!(installs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn with_no_agent_running_it_installs_at_once_and_a_closed_feed_gives_up() {
+        let installs = AtomicUsize::new(0);
+        let (_changes, changed) = tokio::sync::mpsc::channel(1);
+        super::install_once_no_agent_runs(
+            || false,
+            changed,
+            || {
+                installs.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(installs.load(Ordering::SeqCst), 1);
+
+        let (changes, changed) = tokio::sync::mpsc::channel(1);
+        drop(changes);
+        super::install_once_no_agent_runs(|| true, changed, || unreachable!()).await;
+    }
 }

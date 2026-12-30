@@ -1,7 +1,3 @@
 {
-  "settings": { "core": { "harness": "omo-compatible" } },
-  "harnesses": {
-    "omp": { "usage": "session_total" },
-    "omo-compatible": { "usage": "session_total", "program": "mhc" }
-  }
+  "settings": { "core": { "harness": "omo-compatible" } }
 }

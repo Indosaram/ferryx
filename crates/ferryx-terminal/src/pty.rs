@@ -5,7 +5,7 @@ use crate::session::PtySessionExport;
 use crate::session::PtySessionSnapshot;
 use crate::{
     session::{ChildExitWatch, PtySessionConfig},
-    PtyError, PtySession, PtySessionState, TerminalSignal,
+    ClosePurpose, PtyError, PtySession, PtySessionState, TerminalSignal,
 };
 use parking_lot::{Mutex, RwLock};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize, PtySystem};
@@ -190,6 +190,325 @@ pub fn apply_vault_env(cmd: &mut CommandBuilder, vault_env: Option<&VaultSession
     };
     cmd.env("KEYFERRYX_SOCKET", &env.socket);
     cmd.env("KEYFERRYX_SESSION_TOKEN", &env.token);
+}
+
+/// The environment of a pane started with a launch profile: its own variables (for a profile's
+/// values, the `<NAME>_FILE` paths of their private files), and without vault access none of
+/// the broker variables the daemon's environment may carry. `Err` (a refusal to start the pane,
+/// with its reason) when a pane without vault access cannot be given its mark (see
+/// [`mark_vault_off`]); `reaper_record` is where a pane reaper records itself (Linux).
+pub fn apply_profile_env(
+    cmd: &mut CommandBuilder,
+    vault: bool,
+    env: &std::collections::BTreeMap<String, String>,
+    reaper_record: Option<&Path>,
+) -> Result<(), String> {
+    if !vault {
+        let inherited: Vec<std::ffi::OsString> = cmd
+            .iter_full_env_as_str()
+            .map(|(key, _)| std::ffi::OsString::from(key))
+            .chain(std::env::vars_os().map(|(key, _)| key))
+            .filter(|key| {
+                let upper = key.to_string_lossy().to_ascii_uppercase();
+                upper.starts_with("FERRYX_VAULT_") || upper.starts_with("KEYFERRYX_")
+            })
+            .collect();
+        for key in inherited {
+            cmd.env_remove(key);
+        }
+        mark_vault_off(cmd, reaper_record)?;
+    }
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    Ok(())
+}
+
+/// The variables of the daemon's own environment a pane that runs for someone other than the owner
+/// still gets: where programs and temporary files are, the locale, and on Windows the system's own
+/// folders. Everything else of the owner's stays out (his ssh agent, git and GitHub credentials,
+/// API keys, cloud and session bus access, display); what the pane needs beyond this the daemon
+/// and the hub set on it themselves. `XDG_RUNTIME_DIR` stays out on purpose: it is where the owner's
+/// ssh and gpg agents, keyring and session bus listen. Provider API keys stay out too: a pane's
+/// login comes from its private agent folder (`hub_runtime::agent_login`).
+const NEUTRAL_OWNER_ENV: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "SHELL",
+    "USER",
+    "LOGNAME",
+    "USERNAME",
+    // Reach this daemon's own socket (never the host's default daemon when isolated), so vault-off
+    // barring applies to the pane here.
+    "FERRYX_RUNTIME_DIR",
+    // The terminal the pane is: the daemon sets `TERM` itself only when its own is missing or
+    // `dumb`, so a kept one must survive, with where its description is found.
+    "TERM",
+    "TERMINFO",
+    "TERMINFO_DIRS",
+    // How this computer reaches the network: its proxy and the certificates it trusts. Without
+    // them an agent behind a proxy or a TLS-inspecting firewall cannot reach its provider.
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    // Windows: the system's folders and what every process expects to find.
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PROGRAMDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "COMPUTERNAME",
+    "USERDOMAIN",
+];
+
+/// Keeps a pane that runs for someone other than the owner (`HubPaneEnv::private_agent` or
+/// `isolated`) from inheriting the owner's credentials through the daemon's environment: of the
+/// variables the daemon itself was started with, only [`NEUTRAL_OWNER_ENV`] and `LC_*` are passed
+/// on. Variables the daemon or the hub set on `cmd` stay.
+pub fn keep_only_neutral_owner_env(cmd: &mut CommandBuilder) {
+    cmd.retain_base_env(|key| is_neutral_owner_env(&key.to_string_lossy()));
+}
+
+/// Whether the daemon's variable `key` is one [`keep_only_neutral_owner_env`] passes on (any
+/// case: proxies are often lowercase).
+fn is_neutral_owner_env(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    key.starts_with("LC_") || NEUTRAL_OWNER_ENV.contains(&key.as_str())
+}
+
+/// The name every vault-off pane's cgroup starts with (Linux). A process in such a cgroup, or below
+/// one, came from a vault-off pane: the pane child joined it before its program ran, and its
+/// descendants stay in it across `setsid`, a new terminal and reparenting.
+pub const VAULT_OFF_CGROUP_PREFIX: &str = "ferryx-vault-off-";
+
+/// Gives a vault-off pane a mark its descendants keep after they leave the pane, so the daemon can
+/// prove later that a process came from it: Windows already places every pane child in a job of
+/// its own (`daemon::supervisor_peer_win`); macOS runs it under the [`vault_off_seatbelt`] profile;
+/// Linux places it in a cgroup of its own below the daemon's, or, where the daemon may not create
+/// one (no cgroup v2, or a tree it may not write: WSL without systemd, containers, a daemon started
+/// in a root-owned login scope), runs it below a pane reaper that lives as long as any of its
+/// descendants (`pane_reaper`). The systemd user unit delegates its cgroup (`Delegate=yes`), so a
+/// resource drop-in cannot take the cgroup away. Refused only when neither can be had. Blocking
+/// (Linux creates a directory).
+fn mark_vault_off(cmd: &mut CommandBuilder, reaper_record: Option<&Path>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if !vault_off_seatbelt::available() {
+            return Err(VAULT_OFF_UNMARKABLE_REASON.to_string());
+        }
+        cmd.set_inherited_mark(Some(portable_pty::cmdbuilder::InheritedMark::Seatbelt(
+            vault_off_seatbelt::profile(),
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    cmd.set_inherited_mark(Some(
+        match vault_off_cgroup() {
+            Some(dir) => Some(portable_pty::cmdbuilder::InheritedMark::Cgroup(dir)),
+            None => reaper_record.and_then(|record| crate::pane_reaper::mark(record.to_path_buf())),
+        }
+        .ok_or_else(|| VAULT_OFF_UNMARKABLE_REASON.to_string())?,
+    ));
+    #[cfg(not(target_os = "linux"))]
+    let _ = reaper_record;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = cmd;
+    Ok(())
+}
+
+/// The refusal code of a pane without vault access that cannot be given its mark.
+pub const VAULT_OFF_UNMARKABLE: &str = "VAULT_OFF_UNMARKABLE";
+
+/// Why a pane without vault access is not started on a macOS system without the private seatbelt
+/// calls its mark needs (`libsandbox` to apply the profile, `sandbox_check` to read it back).
+#[cfg(target_os = "macos")]
+const VAULT_OFF_UNMARKABLE_REASON: &str = "a pane without vault access runs under a seatbelt profile that marks it, and this macOS has no usable seatbelt interface (libsandbox's sandbox_compile_string/sandbox_apply or sandbox_check is missing)";
+
+/// The macOS mark of a vault-off pane: a seatbelt profile that allows everything except looking
+/// up one Mach service name nobody registers ([`MARKER`]). Every process the pane starts inherits
+/// it, through `setsid`, a double fork, a new terminal and the end of the pane, and a sandboxed
+/// process may not take another profile (`sandbox_apply` answers `EPERM`), so it can neither shed
+/// the mark nor hide it. The daemon reads it with `sandbox_check`, from the name alone: no per-pane
+/// state, so a successor daemon after a handover reads it the same way, and a reused pid reads as
+/// the new process. A process denied [`MARKER`] but allowed [`CONTROL`] carries the mark; a process
+/// sandboxed otherwise (deny by default) is denied both and does not.
+///
+/// Not covered: a process the pane asks launchd (or another service of the user) to start runs
+/// outside the profile. A sandboxed process may not apply another profile, so nothing that sandboxes
+/// itself runs inside a vault-off pane: agents that sandbox their own commands with `sandbox-exec`
+/// (Codex, Claude Code's sandbox mode), Homebrew builds, SwiftPM manifest evaluation, and Chromium's
+/// renderer sandbox (Playwright or Puppeteer without `--no-sandbox`).
+#[cfg(target_os = "macos")]
+pub mod vault_off_seatbelt {
+    /// The Mach service name the profile denies.
+    pub const MARKER: &str = "dev.ferryx.vault-off-pane";
+    /// A name the profile allows, to tell the mark from a profile that denies every lookup.
+    pub const CONTROL: &str = "dev.ferryx.vault-off-pane.control";
+
+    type Check =
+        unsafe extern "C" fn(libc::pid_t, *const libc::c_char, libc::c_int, ...) -> libc::c_int;
+
+    const FILTER_GLOBAL_NAME: libc::c_int = 2;
+    const CHECK_NO_REPORT_FALLBACK: libc::c_int = 0x4000_0000;
+
+    fn check() -> Option<(Check, libc::c_int)> {
+        static CHECK: std::sync::OnceLock<Option<(Check, libc::c_int)>> =
+            std::sync::OnceLock::new();
+        *CHECK.get_or_init(|| {
+            // SAFETY: dlsym with NUL-terminated names in the default search scope; libSystem
+            // stays loaded, so the function and the constant stay valid.
+            unsafe {
+                let check = libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_check".as_ptr());
+                if check.is_null() {
+                    return None;
+                }
+                let no_report =
+                    libc::dlsym(libc::RTLD_DEFAULT, c"SANDBOX_CHECK_NO_REPORT".as_ptr());
+                let no_report = if no_report.is_null() {
+                    CHECK_NO_REPORT_FALLBACK
+                } else {
+                    *no_report.cast::<libc::c_int>()
+                };
+                Some((
+                    std::mem::transmute::<*mut libc::c_void, Check>(check),
+                    no_report,
+                ))
+            }
+        })
+    }
+
+    /// Whether this system can both give the mark and read it back.
+    pub fn available() -> bool {
+        check().is_some() && portable_pty::unix::seatbelt_available()
+    }
+
+    /// The profile a vault-off pane child runs under.
+    pub fn profile() -> String {
+        format!("(version 1)(allow default)(deny mach-lookup (global-name \"{MARKER}\"))")
+    }
+
+    /// Whether the process `pid` carries the mark. `None` when it cannot be told (no
+    /// `sandbox_check`, or the check failed); `pid` is not bound to a process here, so the caller
+    /// re-reads its start time afterwards. About a microsecond. Blocking.
+    pub fn carried_by(pid: u32) -> Option<bool> {
+        let (check, no_report) = check()?;
+        let pid = libc::pid_t::try_from(pid).ok()?;
+        let denied = |name: &str| {
+            let name = std::ffi::CString::new(name).ok()?;
+            // SAFETY: a query by pid with a NUL-terminated name that outlives the call; the
+            // variadic argument is the one string the global-name filter takes.
+            match unsafe {
+                check(
+                    pid,
+                    c"mach-lookup".as_ptr(),
+                    FILTER_GLOBAL_NAME | no_report,
+                    name.as_ptr(),
+                )
+            } {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            }
+        };
+        Some(denied(MARKER)? && !denied(CONTROL)?)
+    }
+}
+
+/// Why a pane without vault access is not started on a Linux host where the daemon cannot give it
+/// a cgroup of its own.
+#[cfg(target_os = "linux")]
+const VAULT_OFF_UNMARKABLE_REASON: &str = "a pane without vault access needs a cgroup of its own or a pane reaper, and this daemon can make neither (no writable cgroup below its own, and no seccomp filter to keep the pane from killing its reapers)";
+
+/// A new, empty cgroup v2 directory below this process's own one, which this process may move a
+/// child into, or `None` when it may not (no cgroup v2, a cgroup tree it may not write, as in many
+/// containers and under WSL).
+#[cfg(target_os = "linux")]
+fn vault_off_cgroup() -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let own = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("0::").map(str::to_owned))?;
+    let own = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
+    let writable = |path: &Path| {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            // SAFETY: a valid NUL-terminated path; access only reads it.
+            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
+    };
+    // Moving a process between cgroups takes write access to both and to their common ancestor,
+    // which is this one.
+    if !writable(&own.join("cgroup.procs")) {
+        return None;
+    }
+    let dir = own.join(format!(
+        "{VAULT_OFF_CGROUP_PREFIX}{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&dir).ok()?;
+    if writable(&dir.join("cgroup.procs")) {
+        Some(dir)
+    } else {
+        let _ = std::fs::remove_dir(&dir);
+        None
+    }
+}
+
+/// Removes the empty vault-off cgroups below this process's own cgroup: those of panes whose every
+/// process has exited, and of spawns that failed. A cgroup that still holds a process (a pane, or a
+/// process that left it) is busy and stays. Blocking.
+#[cfg(target_os = "linux")]
+pub fn remove_empty_vault_off_cgroups() {
+    let Some(own) = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
+        })
+    else {
+        return;
+    };
+    let own = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
+    let Ok(entries) = std::fs::read_dir(&own) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(VAULT_OFF_CGROUP_PREFIX)
+        {
+            // rmdir of a cgroup fails with EBUSY while it holds a process.
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
 }
 
 /// Strips the Windows verbatim prefix from a path handed to a child or shown as text.
@@ -424,6 +743,35 @@ impl ResolvedSpawnContext {
 
 #[cfg(test)]
 mod vault_env_tests {
+    /// The broker variables go whether or not the pane can be marked; the profile's own variables
+    /// are on the command of every pane that starts. A Linux host without a writable cgroup marks
+    /// the pane with a reaper, which needs a record path; the test used to pass none, so on such a
+    /// host (GitHub's Ubuntu runners) the pane was refused before its profile was applied and the
+    /// test read the profile of a pane that never starts. The product was right: a refused pane's
+    /// command is dropped, and a started reaper pane passes its whole environment on.
+    #[test]
+    fn a_profile_without_vault_leaves_no_broker_variable() {
+        let mut cmd = portable_pty::CommandBuilder::new("agent");
+        cmd.env("FERRYX_VAULT_JOIN_TOKEN", "inherited");
+        cmd.env("KEYFERRYX_SESSION_TOKEN", "inherited");
+        let dir = tempfile::tempdir().expect("a temp dir");
+
+        let started = super::apply_profile_env(
+            &mut cmd,
+            false,
+            &std::collections::BTreeMap::from([("MODE".into(), "worker".into())]),
+            Some(&dir.path().join("pane.reaper")),
+        );
+
+        assert!(cmd.get_env("FERRYX_VAULT_JOIN_TOKEN").is_none());
+        assert!(cmd.get_env("KEYFERRYX_SESSION_TOKEN").is_none());
+        match started {
+            Ok(()) => assert_eq!(cmd.get_env("MODE"), Some(std::ffi::OsStr::new("worker"))),
+            // Only a Linux kernel without seccomp filters and a writable cgroup refuses it.
+            Err(reason) => assert!(cfg!(target_os = "linux"), "refused: {reason}"),
+        }
+    }
+
     use super::*;
     use tokio::time::timeout;
 
@@ -463,6 +811,87 @@ mod vault_env_tests {
             .all(|(key, _)| key == "KEYFERRYX_SOCKET" || key == "KEYFERRYX_SESSION_TOKEN"));
     }
 
+    /// A pane child that cannot join the vault-off cgroup it was given is not started: it would run
+    /// unmarked (review round 4, M2). On 4f796d862 the child fell back to a subreaper that ended
+    /// with the pane and the spawn succeeded.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_vault_off_pane_that_cannot_join_its_cgroup_is_not_started() {
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("a pty");
+        let mut cmd = CommandBuilder::new("/bin/true");
+        let missing = tempfile::tempdir()
+            .expect("a temp dir")
+            .path()
+            .join("not-a-cgroup");
+        cmd.set_inherited_mark(Some(portable_pty::cmdbuilder::InheritedMark::Cgroup(
+            missing,
+        )));
+        let spawned = pair.slave.spawn_command(cmd);
+        assert!(spawned.is_err(), "the unmarked child must not run");
+    }
+
+    /// A pane for someone else keeps only neutral variables of the daemon's environment; what is
+    /// set on the pane (the hub's private HOME, set after the filter) stays.
+    #[test]
+    fn a_pane_for_someone_else_inherits_no_owner_variable() {
+        let mut cmd = CommandBuilder::new("shell");
+        let inherited: Vec<String> = cmd
+            .iter_full_env_as_str()
+            .map(|(key, _)| key.to_owned())
+            .collect();
+        cmd.env("FERRYX_GUARD_RUN", "guard-1");
+        keep_only_neutral_owner_env(&mut cmd);
+        let mut profile = std::collections::BTreeMap::new();
+        profile.insert("HOME".to_owned(), "/private/home".to_owned());
+        apply_profile_env(&mut cmd, true, &profile, None)
+            .expect("a pane with vault access has no mark");
+        for key in inherited
+            .iter()
+            .filter(|key| !is_neutral_owner_env(key) && *key != "HOME")
+        {
+            assert!(cmd.get_env(key).is_none(), "{key} reached the pane");
+        }
+        assert_eq!(cmd.get_env("HOME").unwrap(), "/private/home");
+        assert_eq!(cmd.get_env("FERRYX_GUARD_RUN").unwrap(), "guard-1");
+        if std::env::var_os("PATH").is_some() {
+            assert!(cmd.get_env("PATH").is_some(), "PATH is neutral");
+        }
+    }
+
+    /// What an agent needs to start and reach its provider passes on; the owner's agents, keys
+    /// and settings folders do not.
+    #[test]
+    fn the_terminal_proxy_and_certificates_pass_and_owner_access_does_not() {
+        for key in [
+            "TERM",
+            "FERRYX_RUNTIME_DIR",
+            "https_proxy",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "NODE_EXTRA_CA_CERTS",
+            "SystemRoot",
+            "ComSpec",
+            "PATHEXT",
+            "TEMP",
+        ] {
+            assert!(is_neutral_owner_env(key), "{key}");
+        }
+        for key in [
+            "XDG_RUNTIME_DIR",
+            "SSH_AUTH_SOCK",
+            "ANTHROPIC_API_KEY",
+            "GH_TOKEN",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "HOMEPATH",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            assert!(!is_neutral_owner_env(key), "{key}");
+        }
+    }
+
     #[test]
     fn inactive_broker_removes_every_keyferryx_variable() {
         let mut cmd = CommandBuilder::new("shell");
@@ -488,6 +917,9 @@ mod vault_env_tests {
     #[tokio::test]
     async fn natural_exit_revokes_the_minted_session_capability_once() {
         let manager = PtyManager::new();
+        // Subscribed before the spawn: the exit notice is what releases the pane's agent and
+        // removes its session, so the capability must be gone by the time it arrives.
+        let mut exits = manager.subscribe_exits();
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
         cmd.arg("exit 0");
@@ -513,13 +945,12 @@ mod vault_env_tests {
             "capability-on-exit".to_owned(),
         );
         while rx.recv().await.is_some() {}
-        timeout(Duration::from_secs(5), async {
-            while manager.vault_revocations().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("natural exit revokes the capability");
+        let exited = timeout(Duration::from_secs(5), exits.recv())
+            .await
+            .expect("the exit is announced")
+            .expect("exit notice");
+        assert_eq!(exited, session_id);
+        // Revoked before the exit was announced, and only once.
         assert_eq!(manager.vault_revocations(), vec![expected]);
     }
 
@@ -775,6 +1206,9 @@ impl Drop for LifecycleWatcherGuard {
 /// Daemon callback that retires `(principal, session, capability)` when a pane ends.
 pub type VaultRevoker = Arc<dyn Fn(String, String, String) + Send + Sync>;
 
+/// Exit notices a slow subscriber may fall behind before it has to look at every pane.
+const NATURAL_EXIT_BACKLOG: usize = 256;
+
 #[derive(Clone)]
 pub struct PtyManager {
     sessions: Arc<RwLock<HashMap<String, Arc<PtySession>>>>,
@@ -808,6 +1242,7 @@ pub struct PtyManager {
     lifecycle_watcher_exit_notify: Arc<tokio::sync::Notify>,
     /// Signalled on every registry removal; a concurrent close waits on it.
     removal_notify: Arc<tokio::sync::Notify>,
+    natural_exits: tokio::sync::broadcast::Sender<String>,
 }
 
 impl Default for PtyManager {
@@ -840,7 +1275,13 @@ impl PtyManager {
             #[cfg(test)]
             lifecycle_watcher_exit_notify: Arc::new(tokio::sync::Notify::new()),
             removal_notify: Arc::new(tokio::sync::Notify::new()),
+            natural_exits: tokio::sync::broadcast::channel(NATURAL_EXIT_BACKLOG).0,
         }
+    }
+
+    /// The ids of panes whose child exits on its own from here on. A closed pane is not listed.
+    pub fn subscribe_exits(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.natural_exits.subscribe()
     }
 
     pub fn with_output_hub(self, hub: Arc<TerminalOutputHub>) -> Self {
@@ -1740,6 +2181,8 @@ impl PtyManager {
         session.close_output();
         self.remove_from_registry(session_id);
         self.revoke_vault_capability(&session);
+        // No subscriber is the ordinary case for a process that queues nothing.
+        let _ = self.natural_exits.send(session_id.to_string());
     }
 
     async fn join_reader_bounded(session: &Arc<PtySession>) -> Result<(), PtyError> {
@@ -1908,6 +2351,15 @@ impl PtyManager {
     }
 
     pub async fn close_session(&self, session_id: &str) -> Result<(), PtyError> {
+        self.close_session_for(session_id, ClosePurpose::Pane).await
+    }
+
+    /// [`Self::close_session`] for `purpose`: a stop also ends the pane's process tree.
+    pub async fn close_session_for(
+        &self,
+        session_id: &str,
+        purpose: ClosePurpose,
+    ) -> Result<(), PtyError> {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         super::qa_liveness::ensure_local_owner_control();
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
@@ -1937,11 +2389,11 @@ impl PtyManager {
         }
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         let result = self
-            .close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(())))
+            .close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(())), purpose)
             .await;
         #[cfg(not(all(feature = "local-split-qa", feature = "native-terminal")))]
         let result = self
-            .close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(())))
+            .close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(())), purpose)
             .await;
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         if let Some(session) = session.as_ref() {
@@ -1957,11 +2409,29 @@ impl PtyManager {
         result
     }
 
+    #[cfg(any(unix, windows))]
+    async fn end_tree(tree: &[crate::foreground::tree::Member], grace: Duration) {
+        use crate::foreground::tree;
+        if tree::alive(tree).is_empty() {
+            return;
+        }
+        tree::end(tree, false);
+        let deadline = tokio::time::Instant::now() + grace;
+        while tokio::time::Instant::now() < deadline {
+            if tree::alive(tree).is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tree::end(tree, true);
+    }
+
     pub async fn close_authorized(
         &self,
         session_id: &str,
         grace: Duration,
         authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+        purpose: ClosePurpose,
     ) -> Result<(), PtyError> {
         authorize().map_err(PtyError::Other)?;
         let Some(session) = self.get_session(session_id) else {
@@ -2030,6 +2500,18 @@ impl PtyManager {
             }
         };
 
+        // A stop ends the pane's whole tree. Read before anything is signalled: once the pane's
+        // program exits, its children are re-parented and nothing links them to this pane any more.
+        #[cfg(any(unix, windows))]
+        let tree = match (purpose, exit_code, session.is_reaped(), session.pid()) {
+            (ClosePurpose::Stop, None, false, Some(pid)) => {
+                crate::foreground::tree::descendants(pid)
+            }
+            _ => Vec::new(),
+        };
+        #[cfg(not(any(unix, windows)))]
+        let _ = purpose;
+
         if exit_code.is_none() && !session.is_reaped() {
             if let Err(signal_error) = session.signal(TerminalSignal::Terminate) {
                 // TERM is a best-effort graceful phase. A process-group signal can become
@@ -2087,6 +2569,13 @@ impl PtyManager {
                 }
             }
         }
+
+        // On a stop, what the pane's program started outside its own process group and terminal
+        // session (a command an agent moved to the background, a helper that called setsid)
+        // outlives the signals above; end exactly that tree, asking first and forcing after a
+        // bounded wait.
+        #[cfg(any(unix, windows))]
+        Self::end_tree(&tree, grace).await;
 
         // The child has been reaped above (or was already gone). Giving up the master now lets the
         // console host flush what it still holds, and the reader delivers that tail and ends on the
@@ -4455,7 +4944,12 @@ mod tests {
         let authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync> = Arc::new(|| Ok(()));
         let started = tokio::time::Instant::now();
         let (first, second) = tokio::join!(
-            manager.close_authorized(&session_id, Duration::from_secs(6), authorize),
+            manager.close_authorized(
+                &session_id,
+                Duration::from_secs(6),
+                authorize,
+                ClosePurpose::Pane
+            ),
             manager.close_session(&session_id),
         );
         let elapsed = started.elapsed();
@@ -4531,7 +5025,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let (first, second) = tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
             tokio::join!(
-                manager.close_authorized(&session_id, grace, authorize),
+                manager.close_authorized(&session_id, grace, authorize, ClosePurpose::Pane),
                 manager.close_session(&session_id),
             )
         })
@@ -4644,7 +5138,7 @@ mod tests {
                 let started = tokio::time::Instant::now();
                 let (first, second) = tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
                     tokio::join!(
-                        manager.close_authorized(&session_id, grace, authorize),
+                        manager.close_authorized(&session_id, grace, authorize, ClosePurpose::Pane),
                         manager.close_session(&session_id),
                     )
                 })

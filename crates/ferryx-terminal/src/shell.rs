@@ -686,6 +686,7 @@ where
         Some(TerminalStartup::AgentResume {
             agent_type,
             provider_session,
+            ..
         }) => resolve_agent_resume_plan(agent_type, provider_session),
         Some(TerminalStartup::AgentContinue {
             agent_type,
@@ -726,6 +727,16 @@ pub fn resolve_startup_command(
     preference: Option<&str>,
     startup: Option<&TerminalStartup>,
 ) -> Result<CommandBuilder, AgentResumeError> {
+    resolve_startup_command_with_args(preference, startup, &[])
+}
+
+/// [`resolve_startup_command`] with host-built `extra_args` (a launch profile's flags) appended to
+/// the agent's own argv, before the return-shell wrapper.
+pub fn resolve_startup_command_with_args(
+    preference: Option<&str>,
+    startup: Option<&TerminalStartup>,
+    extra_args: &[String],
+) -> Result<CommandBuilder, AgentResumeError> {
     let mut plan = resolve_startup_command_pure(
         preference,
         startup,
@@ -733,6 +744,7 @@ pub fn resolve_startup_command(
         is_on_path,
         |var| std::env::var(var).ok(),
     )?;
+    plan.args.extend_from_slice(extra_args);
     if let Some(
         TerminalStartup::AgentResume { .. }
         | TerminalStartup::AgentContinue { .. }
@@ -1733,6 +1745,7 @@ mod agent_resume_tests {
                 id: "sess-claude-xyz".to_string(),
                 transcript_path: None,
             },
+            profile: None,
         };
 
         // Assert pure plan first
@@ -1846,6 +1859,7 @@ mod agent_resume_tests {
                 id: "sess-omo-abc".to_string(),
                 transcript_path: None,
             },
+            profile: None,
         };
         let cmd = resolve_startup_command(None, Some(&startup))
             .expect("resolve omo startup command builder");
@@ -1859,6 +1873,34 @@ mod agent_resume_tests {
                 .expect("shell startup fallback");
         assert_eq!(plan.program, "/bin/zsh");
         assert_eq!(plan.args, vec!["-l".to_string()]);
+    }
+
+    #[test]
+    fn profile_flags_follow_the_resume_argv() {
+        let startup = TerminalStartup::AgentResume {
+            agent_type: "claude".to_string(),
+            provider_session: AgentProviderSession {
+                launcher: None,
+                key: AgentProviderSessionKey::SessionId,
+                id: "0b6f7c1e-2222-4c4c-9d9d-000000000001".to_string(),
+                transcript_path: None,
+            },
+            profile: None,
+        };
+        let command = resolve_startup_command_with_args(
+            None,
+            Some(&startup),
+            &["--profile-flag".to_string()],
+        )
+        .expect("resume command");
+        let argv = command
+            .get_argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let resume = argv.find("--resume").expect("resume flag");
+        assert!(argv.find("--profile-flag").expect("profile flag") > resume);
     }
 
     #[test]
@@ -1881,6 +1923,7 @@ mod agent_resume_tests {
             command: "ferryx-fake-agent".to_string(),
             args: vec!["--model".to_string(), "it's x".to_string()],
             account_id: None,
+            profile: None,
         };
         let shell = if cfg!(windows) {
             "powershell.exe"
@@ -1922,7 +1965,8 @@ mod agent_resume_tests {
                 Some(&TerminalStartup::AgentLaunch {
                     command: " ".to_string(),
                     args: Vec::new(),
-                    account_id: None
+                    account_id: None,
+                    profile: None,
                 }),
                 TargetPlatform::CURRENT,
                 |_| true,

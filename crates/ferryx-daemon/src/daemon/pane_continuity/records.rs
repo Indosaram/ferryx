@@ -95,6 +95,7 @@ impl SpawnedPane<'_> {
                 TerminalStartup::AgentResume {
                     agent_type,
                     provider_session,
+                    ..
                 }
                 | TerminalStartup::AgentContinue {
                     agent_type,
@@ -149,7 +150,7 @@ impl SpawnedPane<'_> {
 
 /// Whether a supervisor hub started the pane for its own work: it says so when it asks for one on
 /// another machine, and its request ids do here.
-pub(super) fn is_background(record: &PaneRecord) -> bool {
+pub(crate) fn is_background(record: &PaneRecord) -> bool {
     record.tab == Some(PaneTab::Background) || record.client_request_id.starts_with("hub-")
 }
 
@@ -475,13 +476,19 @@ pub struct PaneRecorder {
     /// Lives as long as the tickets. Changed only under the store's writer or on ticket drop.
     transitions: Mutex<BTreeMap<String, Transition>>,
     changed: watch::Sender<u64>,
+    /// The role panes the hub resumes itself ([`Self::hub_resumes`]).
+    role_panes: crate::daemon::role_panes::RolePanes,
 }
 
 impl PaneRecorder {
-    pub fn new(store: Arc<PaneContinuityStore>) -> Self {
+    pub fn new(
+        store: Arc<PaneContinuityStore>,
+        role_panes: crate::daemon::role_panes::RolePanes,
+    ) -> Self {
         Self {
             bare_shells: Mutex::default(),
             store,
+            role_panes,
             unsaved: Mutex::new(BTreeMap::new()),
             ended_here: Mutex::new(Some(HashSet::new())),
             stopping: AtomicBool::new(false),
@@ -493,6 +500,18 @@ impl PaneRecorder {
             transitions: Mutex::new(BTreeMap::new()),
             changed: watch::channel(0).0,
         }
+    }
+
+    /// Whether the hub's resume owns pane `session_id` (a supervisor, channel or job pane). Such
+    /// a pane never gets a record, so no recovery path here plans, restores, parks or offers to
+    /// retry it, and its layout leaf waits for the hub's resume under the same id. Blocking.
+    pub fn hub_resumes(&self, session_id: &str) -> bool {
+        self.role_panes.holds(session_id)
+    }
+
+    /// [`Self::hub_resumes`] for every pane. Blocking.
+    pub(super) fn hub_resumed_ids(&self) -> HashSet<String> {
+        self.role_panes.session_ids()
     }
 
     /// Ticks after each completed transition.
@@ -547,6 +566,19 @@ impl PaneRecorder {
             .collect()
     }
 
+    /// Open hidden (`Background`) pane records and their recorded working directories, including
+    /// panes waiting for restore without a running process.
+    pub fn open_background_panes(&self) -> Vec<(String, std::path::PathBuf)> {
+        self.view()
+            .into_values()
+            .filter(|record| {
+                is_background(record)
+                    && !matches!(record.state, PaneState::Closed | PaneState::Exited)
+            })
+            .map(|record| (record.session_id, std::path::PathBuf::from(record.cwd)))
+            .collect()
+    }
+
     /// Whether a close already claimed the pane a restore would replace.
     pub fn restore_cancelled(&self, recovered_from: &str) -> bool {
         self.get(recovered_from)
@@ -583,8 +615,12 @@ impl PaneRecorder {
         self.stage(record);
     }
 
-    /// Holds a new record in memory; [`Self::flush_blocking`] or any later change writes it.
+    /// Holds a new record in memory; [`Self::flush_blocking`] or any later change writes it. A
+    /// pane the hub resumes gets none. Blocking.
     pub fn stage(&self, record: PaneRecord) {
+        if self.hub_resumes(&record.session_id) {
+            return;
+        }
         self.unsaved
             .lock()
             .insert(record.session_id.clone(), record);
@@ -1191,12 +1227,15 @@ impl PaneRecorder {
         .await;
     }
 
-    /// Whom a pane that another agent starts belongs to: one of a supervisor's worker is a worker
-    /// itself.
+    /// Whom a pane that another agent starts belongs to: one of a supervisor's role pane or
+    /// worker is hidden with it (`Background`), even though a role pane has no continuity record.
     pub fn opener_below(&self, parent: Option<&str>) -> SessionOpener {
-        let background = parent
-            .and_then(|parent| self.get(parent))
-            .is_some_and(|record| is_background(&record));
+        let background = parent.is_some_and(|parent| {
+            self.hub_resumes(parent)
+                || self
+                    .get(parent)
+                    .is_some_and(|record| is_background(&record))
+        });
         if background {
             SessionOpener::Supervisor
         } else {
@@ -1260,13 +1299,18 @@ impl PaneRecorder {
     }
 
     /// Records panes this daemon took over from its predecessor. An existing record keeps its
-    /// continuity mark, and a closed or exited one stays that way.
+    /// continuity mark, and a closed or exited one stays that way. A pane the hub resumes gets
+    /// none.
     pub async fn adopt(self: &Arc<Self>, panes: Vec<PaneRecord>) {
         if panes.is_empty() {
             return;
         }
+        let recorder = Arc::clone(self);
         self.record(move |file| {
             for pane in &panes {
+                if recorder.hub_resumes(&pane.session_id) {
+                    continue;
+                }
                 match file.records.get_mut(&pane.session_id) {
                     None => {
                         file.records.insert(pane.session_id.clone(), pane.clone());

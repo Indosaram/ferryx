@@ -12,6 +12,25 @@ fn render(exe: &str) -> String {
     render_unit(Path::new(exe), &[]).unwrap()
 }
 
+/// The successor of an isolated daemon runs in that daemon's HOME, not the account's (the QA
+/// successor that got the real HOME rebound the user's hub control socket).
+#[test]
+fn a_qa_named_unit_keeps_its_own_home_when_it_differs_from_the_accounts() {
+    let qa = vars(&[
+        ("FERRYX_DAEMON_SUPERVISOR_NAME", "ferryx-qa-r1"),
+        ("HOME", "/qa/home"),
+    ]);
+    let account = Path::new("/home/u");
+    let forwarded: HashMap<String, String> = forwarded_env_for(&qa, account).into_iter().collect();
+    assert_eq!(forwarded.get("HOME").map(String::as_str), Some("/qa/home"));
+    let same: HashMap<String, String> = forwarded_env_for(&qa, Path::new("/qa/home"))
+        .into_iter()
+        .collect();
+    assert!(!same.contains_key("HOME"), "{same:?}");
+    let plain = vars(&[("HOME", "/qa/home")]);
+    assert!(forwarded_env_for(&plain, account).is_empty());
+}
+
 fn service_lines(unit: &str) -> Vec<&str> {
     unit.lines().map(str::trim).collect()
 }
@@ -672,6 +691,9 @@ fn generation_unit_runs_the_staged_executable() {
     assert!(!unit.contains(".AppImage"), "{unit}");
     let lines = service_lines(&unit);
     assert!(lines.contains(&"KillMode=process"), "{unit}");
+    // The daemon owns its cgroup subtree, so a resource drop-in cannot make the vault-off pane
+    // cgroups impossible (review round 4, M2).
+    assert!(lines.contains(&"Delegate=yes"), "{unit}");
     assert!(lines.contains(&"Restart=on-failure"), "{unit}");
     assert!(lines.contains(&"WantedBy=default.target"), "{unit}");
     assert_eq!(unit_exec_start(&unit), Some(PathBuf::from(STAGED)));

@@ -1394,6 +1394,9 @@ fn insert_live_pane(service: &crate::daemon::session_service::DaemonSessionServi
                 startup: None,
                 requested_session_id: None,
             },
+            launch_profile: None,
+            pane_name: None,
+            created_at_unix_ms: None,
         },
     );
 }

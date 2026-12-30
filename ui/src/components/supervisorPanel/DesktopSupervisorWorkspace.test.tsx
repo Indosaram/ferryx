@@ -1,13 +1,12 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
-import { createFakeChatTransport } from "../../lib/supervisorChatFake";
+import { paneHolder } from "../../lib/supervisorPaneFake";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import type { SessionTriageApi } from "../../lib/supervisorPanel/usePanelAttention";
-import type { VoiceCallPort } from "../../lib/voiceCall";
 import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
 import { DesktopSupervisorWorkspace } from "./DesktopSupervisorWorkspace";
 import { PanelSurface } from "./PanelSurface";
@@ -472,48 +471,68 @@ describe("DesktopSupervisorWorkspace", () => {
 
 describe("DesktopSupervisorWorkspace chat", () => {
   async function chatFixture() {
-    const fake = createFakeChatTransport();
-    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan" } });
-    fake.calls.splice(0);
-    return { fake, chat: { client: createSupervisorChatClient(fake) } };
+    return { chat: { client: createSupervisorChatClient(paneHolder().transport) } };
   }
 
   it("mounts supervisor chat in the workspace and sends through its client", async () => {
-    const { fake, chat } = await chatFixture();
-    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} />);
+    const holder = paneHolder();
+    const actions = actionsMock();
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actions} nowMs={NOW} chat={{ client: createSupervisorChatClient(holder.transport) }} />);
 
     expect(screen.getByTestId("desktop-supervisor-workspace").dataset.layout).toBe("chat");
     const section = screen.getByTestId("supervisor-chat-surface");
     expect(section.dataset.variant).toBe("desktop");
-    fireEvent.click(await within(section).findByTestId("chat-thread-row"));
-    await within(section).findByTestId("chat-turns-empty");
-    fireEvent.change(within(section).getByTestId("chat-composer-input"), { target: { value: "status?" } });
-    fireEvent.click(within(section).getByTestId("chat-send"));
+    fireEvent.change(await within(section).findByTestId("chat-composer-textarea"), { target: { value: "status?" } });
+    fireEvent.click(within(section).getByTestId("send-button"));
 
-    expect(await within(section).findByText("echo: status?")).toBeInTheDocument();
-    expect(fake.calls.filter((op) => op.op === "sendTurn")).toHaveLength(1);
+    await waitFor(() => expect(holder.of("submit")).toHaveLength(1));
+    expect(holder.of("submit")[0]).toMatchObject({ session: "default", request: { params: { text: "status?" } } });
+    expect(actions.converse).not.toHaveBeenCalled();
   });
 
-  it("keeps chat and memory usable in a read-only view but blocks new threads with the reason", async () => {
-    const { fake, chat } = await chatFixture();
+  it("sends what Live voice hears to the pane session, not to the call's converse", async () => {
+    const holder = paneHolder();
+    const actions = actionsMock();
+    const voicePort = {
+      status: vi.fn(async () => ({
+        available: true, reason: null, sttModel: "whisper-1", ttsModel: "tts-1", sttSource: "key" as const,
+        speakAvailable: false, speakReason: null, ttsVoice: "alloy", sampleRate: 24_000, channels: 1,
+        maxUtteranceMs: 30_000, minSpeechMs: 400, silenceMs: 700,
+      })),
+      record: vi.fn(async () => "UklGRg=="),
+      stopRecording: vi.fn(),
+      transcribe: vi.fn(async () => "check build status"),
+      speak: vi.fn(async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 })),
+      play: vi.fn(async () => undefined),
+      stopPlayback: vi.fn(),
+    };
+    render(
+      <DesktopSupervisorWorkspace
+        snapshot={panelSnapshotFixture}
+        actions={actions}
+        nowMs={NOW}
+        chat={{ client: createSupervisorChatClient(holder.transport) }}
+        voicePort={voicePort}
+        visible
+      />,
+    );
+    fireEvent.click(await within(screen.getByTestId("supervisor-chat-surface")).findByTestId("voice-conversation-button"));
+    await waitFor(() => expect(holder.of("submit")[0]).toMatchObject({ session: "default", request: { params: { text: "check build status" } } }));
+    expect(actions.converse).not.toHaveBeenCalled();
+  });
+
+  it("keeps the decisions in a read-only view but answers none of them", async () => {
+    const { chat } = await chatFixture();
+    const allow = () => within(screen.getByTestId("decision-shelf")).getAllByRole("button", { name: /^Allow/ });
+    const view = render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} />);
+    await screen.findByTestId("decision-shelf");
+    for (const button of allow()) expect(button).toBeEnabled();
+    view.unmount();
+
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} readOnly />);
-
-    const section = screen.getByTestId("supervisor-chat-surface");
-    // The decisions sit in the chat feed as cards, shown but not answerable.
-    expect(within(section).getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
-    expect(await within(section).findByTestId("chat-new-thread")).toBeDisabled();
-    expect(within(section).getByTestId("chat-new-thread-reason")).toHaveTextContent("unreachable");
-
-    fireEvent.click(await within(section).findByTestId("chat-thread-row"));
-    await within(section).findByTestId("chat-turns-empty");
-    expect(within(section).getByTestId("chat-composer-input")).toBeEnabled();
-
-    fireEvent.click(within(section).getByTestId("chat-memory-button"));
-    await within(section).findByTestId("memory-empty");
-    fireEvent.change(within(section).getByTestId("memory-remember-input"), { target: { value: "Prefer short reviews" } });
-    fireEvent.click(within(section).getByTestId("memory-remember-submit"));
-    expect(await within(section).findByTestId("memory-row")).toHaveTextContent("Prefer short reviews");
-    expect(fake.calls.some((op) => op.op === "createThread")).toBe(false);
+    await screen.findByTestId("decision-shelf");
+    expect(allow().length).toBeGreaterThan(0);
+    for (const button of allow()) expect(button).toBeDisabled();
   });
 
   it("names the computers it does not supervise in the chat layout", async () => {
@@ -521,20 +540,6 @@ describe("DesktopSupervisorWorkspace chat", () => {
     const snapshot = { ...panelSnapshotFixture, unsupervisedHosts: ["Lab"] };
     render(<DesktopSupervisorWorkspace snapshot={snapshot} actions={actionsMock()} nowMs={NOW} chat={chat} />);
     expect(await screen.findByTestId("unsupervised-notice")).toHaveTextContent("Lab");
-  });
-
-  it("names the host's own reason for blocking new threads", async () => {
-    const { chat } = await chatFixture();
-    render(
-      <DesktopSupervisorWorkspace
-        snapshot={panelSnapshotFixture}
-        actions={actionsMock()}
-        nowMs={NOW}
-        chat={{ ...chat, holderUnavailableReason: "mac-studio is unreachable" }}
-      />,
-    );
-    expect(await screen.findByTestId("chat-new-thread-reason")).toHaveTextContent("mac-studio is unreachable");
-    expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
   });
 
   it("renders no chat without a chat client", () => {
@@ -548,7 +553,7 @@ describe("DesktopSupervisorWorkspace chat", () => {
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} />);
 
     const shelf = await screen.findByTestId("decision-shelf");
-    const feed = screen.getByTestId("chat-feed");
+    const feed = screen.getByTestId("chat-message-stream");
     expect(feed.contains(shelf)).toBe(false);
     expect(within(shelf).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
     expect(within(feed).queryByTestId("decision-card")).toBeNull();
@@ -561,64 +566,4 @@ describe("DesktopSupervisorWorkspace chat", () => {
     expect(detailsHeader.className).not.toMatch(/\bh-12\b/);
   });
 
-  it("routes Live voice through chat.client.sendTurn instead of actions.converse and scopes Cmd+F via visible", async () => {
-    const { fake, chat } = await chatFixture();
-    const actions = actionsMock();
-    const voicePort: VoiceCallPort = {
-      status: vi.fn(async () => ({
-        available: true,
-        reason: null,
-        sttModel: "whisper-1",
-        ttsModel: "tts-1",
-        sttSource: "key" as const,
-        speakAvailable: false,
-        speakReason: null,
-        ttsVoice: "alloy",
-        sampleRate: 24_000,
-        channels: 1,
-        maxUtteranceMs: 30_000,
-        minSpeechMs: 400,
-        silenceMs: 700,
-      })),
-      record: vi.fn(async () => "UklGRg=="),
-      stopRecording: vi.fn(),
-      transcribe: vi.fn(async () => "check build status"),
-      speak: vi.fn(async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 })),
-      play: vi.fn(async () => undefined),
-      stopPlayback: vi.fn(),
-    };
-    const { rerender } = render(
-      <DesktopSupervisorWorkspace
-        snapshot={panelSnapshotFixture}
-        actions={actions}
-        nowMs={NOW}
-        chat={chat}
-        voicePort={voicePort}
-        visible={false}
-      />,
-    );
-
-    await screen.findByTestId("chat-thread-row");
-    fireEvent.keyDown(window, { key: "f", metaKey: true });
-    expect(screen.queryByTestId("thread-find-bar")).toBeNull();
-
-    rerender(
-      <DesktopSupervisorWorkspace
-        snapshot={panelSnapshotFixture}
-        actions={actions}
-        nowMs={NOW}
-        chat={chat}
-        voicePort={voicePort}
-        visible={true}
-      />,
-    );
-
-    const voiceBtn = await screen.findByTestId("voice-conversation-button");
-    await act(async () => {
-      fireEvent.click(voiceBtn);
-    });
-    expect(await screen.findByText("echo: check build status")).toBeInTheDocument();
-    expect(fake.calls.filter((op) => op.op === "sendTurn")).toHaveLength(1);
-    expect(actions.converse).not.toHaveBeenCalled();
-  });
 });

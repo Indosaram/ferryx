@@ -4914,48 +4914,66 @@ pub fn restart_service(runtime: &tokio::runtime::Runtime) -> Result<ServiceRepor
     #[cfg(unix)]
     {
         use crate::daemon::client::{
-            await_handover_takeover, request_upgrade_via_control, stage_own_runtime,
-            HandoverResult, HANDOVER_RESULT_WINDOW,
+            await_handover_takeover, handover_retry_delay, request_upgrade_via_control,
+            stage_own_runtime, HandoverResult, HANDOVER_BUSY_RETRY_DELAYS, HANDOVER_RESULT_WINDOW,
         };
         let runtime_dir = crate::daemon::server::get_runtime_dir();
-        let outcome = runtime
-            .block_on(request_upgrade_via_control(&runtime_dir, stage_own_runtime))
-            .map_err(|error| {
-                UpCliError::other(
-                    "SERVICE_RESTART_FAILED",
+        // A commit the running daemon refuses HANDOVER_BUSY (a request it admitted is still in
+        // its state-changing phase) is asked again at the GUI's delays, so a restart lands at the
+        // next quiet moment instead of failing once on a busy supervisor (sps-fix3-queue).
+        let mut retries = 0;
+        loop {
+            let outcome = runtime
+                .block_on(request_upgrade_via_control(&runtime_dir, stage_own_runtime))
+                .map_err(|error| {
+                    UpCliError::other(
+                        "SERVICE_RESTART_FAILED",
+                        format!(
+                            "handover restart request failed ({error}); running daemon (pid {previous_pid}) left untouched"
+                        ),
+                    )
+                })?;
+            let (generation_key, requested_at_unix_ms) =
+                map_control_restart_outcome(outcome, previous_pid)?;
+            break match runtime.block_on(await_handover_takeover(
+                &runtime_dir,
+                &generation_key,
+                previous_pid,
+                requested_at_unix_ms,
+                HANDOVER_RESULT_WINDOW,
+            )) {
+                Ok(new_pid) => {
+                    let mut report = service_status_with_pid(runtime, Some(new_pid));
+                    report.reason = Some(format!(
+                        "rolling handover completed (pid {previous_pid} -> {new_pid}, generation {generation_key})"
+                    ));
+                    Ok(report)
+                }
+                Err(HandoverResult::Aborted(code))
+                    if handover_retry_delay(
+                        &HandoverResult::Aborted(code.clone()),
+                        retries,
+                        &HANDOVER_BUSY_RETRY_DELAYS,
+                    )
+                    .is_some() =>
+                {
+                    runtime.block_on(tokio::time::sleep(HANDOVER_BUSY_RETRY_DELAYS[retries]));
+                    retries += 1;
+                    continue;
+                }
+                Err(HandoverResult::Aborted(code)) => Err(UpCliError::other(
+                    SERVICE_RESTART_ABORTED,
                     format!(
-                        "handover restart request failed ({error}); running daemon (pid {previous_pid}) left untouched"
+                        "daemon handover aborted ({code}); previous daemon (pid {previous_pid}) kept serving"
                     ),
-                )
-            })?;
-        let (generation_key, requested_at_unix_ms) =
-            map_control_restart_outcome(outcome, previous_pid)?;
-        match runtime.block_on(await_handover_takeover(
-            &runtime_dir,
-            &generation_key,
-            previous_pid,
-            requested_at_unix_ms,
-            HANDOVER_RESULT_WINDOW,
-        )) {
-            Ok(new_pid) => {
-                let mut report = service_status_with_pid(runtime, Some(new_pid));
-                report.reason = Some(format!(
-                    "rolling handover completed (pid {previous_pid} -> {new_pid}, generation {generation_key})"
-                ));
-                Ok(report)
-            }
-            Err(HandoverResult::Aborted(code)) => Err(UpCliError::other(
-                SERVICE_RESTART_ABORTED,
-                format!(
-                    "daemon handover aborted ({code}); previous daemon (pid {previous_pid}) kept serving"
-                ),
-            )),
-            Err(HandoverResult::Unknown | HandoverResult::TookOver) => Err(UpCliError::other(
-                SERVICE_RESTART_TIMEOUT,
-                format!(
-                    "timed out waiting for handover successor (previous pid {previous_pid}, generation {generation_key})"
-                ),
-            )),
+                )),
+                Err(HandoverResult::Unknown | HandoverResult::TookOver) => Err(UpCliError::other(
+                    SERVICE_RESTART_TIMEOUT,
+                    format!(
+                        "timed out waiting for handover successor (previous pid {previous_pid}, generation {generation_key})"
+                    ),
+                )),
+            };
         }
     }
 }
@@ -5833,15 +5851,28 @@ async fn execute_session_cli(
 ) -> Result<String, SessionCliError> {
     match command {
         SessionCliCommand::List { json } => {
-            let sessions = client
-                .list_sessions()
+            // What a person reads is the daemon's summary listing, which leaves the supervisor's
+            // panes out (`shown_to_people`); a daemon too old to list summaries has none.
+            let sessions: Vec<String> = match client
+                .list_session_summaries()
                 .await
-                .map_err(session_error_from_ipc)?;
+                .map_err(session_error_from_ipc)?
+            {
+                Some(entries) => entries
+                    .sessions
+                    .into_iter()
+                    .map(|entry| entry.session_id)
+                    .collect(),
+                None => client
+                    .list_sessions()
+                    .await
+                    .map_err(session_error_from_ipc)?,
+            };
             if *json {
-                serde_json::to_string(&sessions).map_err(|e| SessionCliError::other(e.to_string()))
-            } else {
-                Ok(sessions.join("\n"))
+                return serde_json::to_string(&sessions)
+                    .map_err(|e| SessionCliError::other(e.to_string()));
             }
+            Ok(sessions.join("\n"))
         }
         SessionCliCommand::Send { id, text, json } => {
             let bytes = text.as_bytes().to_vec();

@@ -14,11 +14,19 @@ pub const MAX_TURN_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// Room a send-turn body needs: every image at its base64 size, plus the prompt and context.
 pub const SEND_TURN_BODY_MAX: usize =
     MAX_TURN_IMAGES * MAX_TURN_IMAGE_BYTES.div_ceil(3) * 4 + 4 * 1024 * 1024;
+/// Most files one message of a supervisor pane session names: as many as a turn's images.
+pub const MAX_PANE_FILES: usize = MAX_TURN_IMAGES;
+/// Largest one file of a pane session message may be, decoded.
+pub const MAX_PANE_FILE_BYTES: u64 = MAX_TURN_IMAGE_BYTES as u64;
+/// Most bytes the files of one pane session message take together.
+pub const MAX_PANE_MESSAGE_BYTES: u64 = MAX_PANE_FILES as u64 * MAX_PANE_FILE_BYTES;
+/// Room a `supervisorPane` body needs: one file at its base64 size, plus the envelope.
+pub const SUPERVISOR_PANE_BODY_MAX: usize = MAX_TURN_IMAGE_BYTES.div_ceil(3) * 4 + 1024 * 1024;
 
 pub const SUPERVISOR_STANDBY: &str = HOLDER_SUPERVISOR_STANDBY;
-pub const TURN_IN_PROGRESS: &str = "TURN_IN_PROGRESS";
-pub const CHAT_OUTBOX_FULL: &str = "CHAT_OUTBOX_FULL";
-pub const CHAT_ATTACHMENTS_NOT_QUEUEABLE: &str = "CHAT_ATTACHMENTS_NOT_QUEUEABLE";
+/// `sendTurn`, `cancelTurn`, `resumeStream`, `outboxList` and `outboxDiscard` from an app or computer older than the
+/// supervisor's pane sessions: chat goes through `supervisorPane` now, and no chat turn runs.
+pub const CHAT_TURN_RETIRED: &str = "CHAT_TURN_RETIRED";
 pub const UNLEASED_MACHINE_ID: &str = "local";
 pub const SUPERVISOR_CHAT_EVENT: &str = "supervisor_chat_event";
 pub const SUPERVISOR_CHAT_FRAME: &str = "supervisorChat";
@@ -173,18 +181,18 @@ pub enum ChatOp {
     ForgetMemory {
         memory_id: String,
     },
-    /// This daemon's queued and failed sends (the daemon answers; the hub refuses it).
+    /// An older app's queued sends; answered [`CHAT_TURN_RETIRED`], nothing is queued any more.
     OutboxList {},
-    /// Drops one queued or failed send from this daemon's outbox.
+    /// An older app dropping a queued send; answered [`CHAT_TURN_RETIRED`].
     OutboxDiscard {
         request_id: String,
     },
-    /// Cancels an in-flight turn on the holder.
+    /// An older app stopping a chat turn; answered [`CHAT_TURN_RETIRED`].
     CancelTurn {
         thread_id: String,
         request_id: String,
     },
-    /// Resumes a thread's live streaming frame buffer after `after_seq`.
+    /// An older app resuming a chat turn's stream; answered [`CHAT_TURN_RETIRED`].
     ResumeStream {
         thread_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,6 +207,35 @@ pub enum ChatOp {
     /// Removes an external MCP server by id.
     DeleteMcpServer {
         id: String,
+    },
+    /// The supervisor's pane sessions and where each stands.
+    SupervisorSessions {},
+    /// The newest messages of one pane session: origin and state of each.
+    SupervisorMessages {
+        session: String,
+    },
+    /// Opens another session of the owner's.
+    SupervisorOpenSession {
+        title: String,
+    },
+    /// The agent, model and effort a session runs from its next idle moment.
+    SupervisorChoose {
+        session: String,
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// One pane chat request (`{kind, requestId, params, ...}`) for a session, answered as
+    /// `{status, body}`.
+    SupervisorPane {
+        session: String,
+        request: serde_json::Value,
+    },
+    /// Opens an ordinary agent pane on the holder that continues an owner's History thread.
+    ContinueThread {
+        thread_id: String,
     },
 }
 
@@ -227,25 +264,42 @@ impl ChatOp {
             Self::ListMcpServers {} => "listMcpServers",
             Self::UpsertMcpServer { .. } => "upsertMcpServer",
             Self::DeleteMcpServer { .. } => "deleteMcpServer",
+            Self::SupervisorSessions {} => "supervisorSessions",
+            Self::SupervisorMessages { .. } => "supervisorMessages",
+            Self::SupervisorOpenSession { .. } => "supervisorOpenSession",
+            Self::SupervisorChoose { .. } => "supervisorChoose",
+            Self::SupervisorPane { .. } => "supervisorPane",
+            Self::ContinueThread { .. } => "continueThread",
         }
     }
 
     /// Whether the op changes state. A process inside a pane may read but never mutate.
     pub fn mutates(&self) -> bool {
-        matches!(
-            self,
-            Self::CreateThread { .. }
-                | Self::CreateChildThread { .. }
-                | Self::SendTurn { .. }
-                | Self::UpsertHarness { .. }
-                | Self::DeleteHarness { .. }
-                | Self::PutMemory { .. }
-                | Self::ForgetMemory { .. }
-                | Self::OutboxDiscard { .. }
-                | Self::CancelTurn { .. }
-                | Self::UpsertMcpServer { .. }
-                | Self::DeleteMcpServer { .. }
-        )
+        match self {
+            // Reading a pane chat (its history, prompt, payloads) changes nothing; every other
+            // pane chat request types, stops, answers or files into a session.
+            Self::SupervisorPane { request, .. } => !matches!(
+                request["kind"].as_str(),
+                Some("history" | "prompt" | "payload" | "image" | "workspaceFiles")
+            ),
+            _ => matches!(
+                self,
+                Self::CreateThread { .. }
+                    | Self::CreateChildThread { .. }
+                    | Self::SendTurn { .. }
+                    | Self::UpsertHarness { .. }
+                    | Self::DeleteHarness { .. }
+                    | Self::PutMemory { .. }
+                    | Self::ForgetMemory { .. }
+                    | Self::OutboxDiscard { .. }
+                    | Self::CancelTurn { .. }
+                    | Self::UpsertMcpServer { .. }
+                    | Self::DeleteMcpServer { .. }
+                    | Self::ContinueThread { .. }
+                    | Self::SupervisorOpenSession { .. }
+                    | Self::SupervisorChoose { .. }
+            ),
+        }
     }
 
     /// Memory ops: answered by the local memory store on every role, never forwarded.
@@ -256,9 +310,31 @@ impl ChatOp {
         )
     }
 
-    /// Outbox ops: answered by this daemon's outbox on every role, never by a hub.
+    /// Pane-session ops: answered by the holder's message route, not by the thread store.
+    pub fn is_supervisor_pane(&self) -> bool {
+        matches!(
+            self,
+            Self::SupervisorSessions {}
+                | Self::SupervisorMessages { .. }
+                | Self::SupervisorOpenSession { .. }
+                | Self::SupervisorChoose { .. }
+                | Self::SupervisorPane { .. }
+        )
+    }
+
+    /// The outbox ops of an older app, refused [`CHAT_TURN_RETIRED`] on every role.
     pub fn is_outbox(&self) -> bool {
         matches!(self, Self::OutboxList {} | Self::OutboxDiscard { .. })
+    }
+
+    /// An older app's chat turn, stream or outbox op: refused [`CHAT_TURN_RETIRED`] wherever a
+    /// device or a machine sends it (a webhook's `sendTurn` goes to the hub's own HTTP instead).
+    pub fn is_retired_chat_turn(&self) -> bool {
+        self.is_outbox()
+            || matches!(
+                self,
+                Self::SendTurn { .. } | Self::CancelTurn { .. } | Self::ResumeStream { .. }
+            )
     }
 
     /// The caller's `requestId` of a `sendTurn` or `cancelTurn`, when it named one.
@@ -289,4 +365,30 @@ pub enum ChatCaller {
 /// The `originMachineId` a paired device's send is recorded with.
 pub fn device_origin(device_id: &str) -> String {
     format!("device:{device_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A process inside a pane may read the supervisor but never open, reconfigure or type into
+    /// a session as the owner.
+    #[test]
+    fn session_ops_that_change_a_session_mutate() {
+        let pane = |kind: &str| ChatOp::SupervisorPane {
+            session: "s".into(),
+            request: serde_json::json!({ "kind": kind }),
+        };
+        assert!(ChatOp::SupervisorOpenSession { title: "t".into() }.mutates());
+        assert!(ChatOp::SupervisorChoose {
+            session: "s".into(),
+            agent: "claude".into(),
+            model: None,
+            effort: None,
+        }
+        .mutates());
+        assert!(pane("send").mutates());
+        assert!(!pane("history").mutates());
+        assert!(!ChatOp::SupervisorSessions {}.mutates());
+    }
 }

@@ -579,6 +579,7 @@ impl RecoveryScheduler {
         self.deps.escalations.open(Escalation {
             session_ref: inc.primary.clone(),
             prompt: PendingPrompt {
+                custom_option_index: None,
                 origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
                 replace_key: None,
                 blocking: false,
@@ -592,7 +593,7 @@ impl RecoveryScheduler {
                 // recovery card has no screen, so its id stands in and is never compared.
                 screen_revision: Some(format!("{CARD_PREFIX}{}", inc.key)),
             },
-            recommended_index: 0,
+            recommended_index: Some(0),
             reason,
             created_at_ms: now,
         });

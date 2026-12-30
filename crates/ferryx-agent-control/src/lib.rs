@@ -22,14 +22,16 @@ pub use ferryx_agent_control_proto::{
     AgentTier, AskHold, AskPayload, AskSecretRequest, ChildExitContext, ChildResultReport,
     ChildResultStatus, ClearUnknownDraftPayload, ExitWithoutReportReason, HostResourcesPayload,
     InboxAnswerPayload, InboxCancelPayload, Lineage, NextActionHint, ScheduledSendPayload,
-    SendMode, TeamMachineOp, TriagePayload, TriageState, WaitMode, AGENT_CONTROL_ACK_CAPABILITY,
-    AGENT_CONTROL_CAPABILITY, AGENT_CONTROL_CHILD_RESULT_CAPABILITY,
-    AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY, AGENT_CONTROL_EPISODE_ACK_CAPABILITY,
-    AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY, AGENT_CONTROL_RECEIPTS_CAPABILITY,
-    AGENT_CONTROL_REMOTE_CAPABILITY, AGENT_CONTROL_SPAWN_CAPABILITY,
+    SendMode, TeamMachineOp, TriagePayload, TriageState, TurnResult, TurnResultEvent,
+    TurnResultNotice, WaitMode, AGENT_CONTROL_ACK_CAPABILITY, AGENT_CONTROL_CAPABILITY,
+    AGENT_CONTROL_CHILD_RESULT_CAPABILITY, AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY,
+    AGENT_CONTROL_EPISODE_ACK_CAPABILITY, AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY,
+    AGENT_CONTROL_RECEIPTS_CAPABILITY, AGENT_CONTROL_REMOTE_CAPABILITY,
+    AGENT_CONTROL_SPAWN_CAPABILITY, AGENT_CONTROL_TURN_RESULT_CAPABILITY,
     AGENT_CONTROL_WAIT_MULTI_CAPABILITY, AGENT_NOT_INSTALLED_CODE, CAPABILITY_UNSUPPORTED_CODE,
     CONVERSATION_IDENTITY_UNKNOWN_CODE, CONVERSATION_MISMATCH_CODE, SPAWN_LIMIT_CODE,
-    SPAWN_MAX_CHILDREN, SPAWN_MAX_DEPTH,
+    SPAWN_MAX_CHILDREN, SPAWN_MAX_DEPTH, TURN_RESULT_AGENT_EXITED_CODE,
+    TURN_RESULT_PROVIDER_ERROR_CODE, TURN_RESULT_QUOTA_EXCEEDED_CODE,
 };
 
 pub mod delivery;
@@ -42,11 +44,15 @@ pub mod outcome;
 pub mod parent_watch;
 pub mod pending_input;
 pub mod policy;
+pub mod resume_hold;
 pub mod secret_seal;
 pub mod send_queue;
+pub mod turn_result;
 
 #[cfg(test)]
 mod inbox_tests;
+#[cfg(test)]
+mod send_queue_table_tests;
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_INVALID: i32 = 2;
@@ -486,8 +492,14 @@ pub fn parse_agents_command(args: &[String]) -> Result<ParsedAgentsCommand, Usag
                     ))
                 }
             };
+            let session_id = session_arg(&rest)?;
+            ferryx_foundation::scoped_contracts::refuse_own_prompt(
+                &session_id,
+                std::env::var("FERRYX_SESSION_ID").ok().as_deref(),
+            )
+            .map_err(UsageError)?;
             AgentControlOp::Answer {
-                session_id: session_arg(&rest)?,
+                session_id,
                 prompt_id,
                 screen_revision,
                 answer,
@@ -621,6 +633,7 @@ pub fn parse_agents_command(args: &[String]) -> Result<ParsedAgentsCommand, Usag
                 request_id: request_id
                     .clone()
                     .unwrap_or_else(|| format!("agent-spawn-{}", uuid::Uuid::new_v4())),
+                profile: None,
             }
         }
         _ => return Err(UsageError(AGENTS_USAGE.into())),
@@ -1421,6 +1434,7 @@ mod tests {
             args,
             request_id,
             workspace_id,
+            ..
         } = parsed.op
         else {
             panic!("not a spawn");

@@ -10,7 +10,7 @@ use super::adapter::{
     split_text, Abilities, Attachment, Capabilities, ChannelAdapter, ChannelHealth, Delivery,
     DeliveryError, HealthProbe, LengthUnit, ListenContext, Listener, Received, ScopeOwner, Secret,
 };
-use super::approval::{parse_omon_approval, ApprovalClick};
+use super::approval::ApprovalClick;
 use super::intake::{intake, keep, Incoming, Intake};
 use super::reply::PostedMessage;
 use super::router::Inbound;
@@ -441,21 +441,7 @@ fn interaction(data: &Value) -> Result<Option<ApprovalClick>> {
         .pointer("/data/custom_id")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !custom_id.starts_with("omon:approval:") && !custom_id.starts_with("ferryx:approval:") {
-        return Ok(None);
-    }
-    let session_id = data
-        .pointer("/ferryx/sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let revision = data
-        .pointer("/ferryx/screenRevision")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if let Some(click) = super::approval::parse_approval_value(custom_id) {
-        return Ok(Some(click));
-    }
-    Ok(parse_omon_approval(custom_id, session_id, revision))
+    Ok(super::approval::parse_approval_value(custom_id))
 }
 
 /// REST body for a channel message. The caller posts it with the bot token.
@@ -609,6 +595,46 @@ async fn messages_after(channel: String, after: String) -> Result<Vec<Value>> {
     }
 }
 
+/// The name of the channel `channel` (`GET /channels/{id}`); `None` without a bot token, when
+/// Discord refuses, or for a channel without a name.
+pub async fn channel_name(channel: &str) -> Option<String> {
+    #[cfg(feature = "hub-discord")]
+    {
+        let token = bot_token()?;
+        let url = format!("{}/channels/{channel}", api_base());
+        super::slack::refuse_live_endpoint(&url).ok()?;
+        let response = reqwest::Client::new()
+            .get(&url)
+            .header("Authorization", format!("Bot {token}"))
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .inspect_err(
+                |error| tracing::warn!(%error, channel, "the discord channel's name was not read"),
+            )
+            .ok()?;
+        if !response.status().is_success() {
+            tracing::warn!(
+                status = response.status().as_u16(),
+                channel,
+                "the discord channel's name was not read"
+            );
+            return None;
+        }
+        let body: Value = response.json().await.ok()?;
+        body.get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    }
+    #[cfg(not(feature = "hub-discord"))]
+    {
+        let _ = channel;
+        None
+    }
+}
+
 async fn apply_frame(
     pool: &sqlx::SqlitePool,
     frame: &Value,
@@ -633,10 +659,9 @@ async fn apply_frame(
                     Intake::Ignored | Intake::Turn { .. } => {}
                 }
             }
-            // The owner's message is the supervisor's: his DM,
-            // a bound channel or thread, a mention of the bot, or (with an answer and an
-            // obligation) a message a profile addresses to a lane pane. Everything else, and
-            // every other author, keeps the routing below.
+            // The owner's message is the supervisor's: his DM, a bound channel or thread, a
+            // mention of the bot, or (answered with where it went) a message a profile addresses
+            // to a lane pane. Everything else, and every other author, keeps the routing below.
             if !owner_id.trim().is_empty() && inbound.user_id == owner_id {
                 let message = super::discord_supervisor::OwnerMessage {
                     inbound,
@@ -650,13 +675,7 @@ async fn apply_frame(
                         .map(|received| received.attachments)
                         .unwrap_or_default(),
                 };
-                let handled = super::discord_supervisor::handle(
-                    pool,
-                    message,
-                    &super::owner_turn::Engine::Installed,
-                    true,
-                )
-                .await;
+                let handled = super::discord_supervisor::handle(pool, message).await;
                 if handled != super::discord_supervisor::Handled::Legacy {
                     keep_taken(pool, inbound).await;
                     return Ok(parsed);
@@ -672,9 +691,37 @@ async fn apply_frame(
             keep_taken(pool, inbound).await;
         }
         DiscordDispatch::Approval(click) => {
-            let op =
-                super::approval::answer_op(click, &format!("discord-approval-{}", click.prompt_id));
-            control.execute(None, op).await?;
+            let data = frame.get("d").unwrap_or(&Value::Null);
+            match approval_click_from(data, owner_id) {
+                ClickFrom::Stranger => {
+                    tracing::warn!(
+                        "ignoring a discord approval click from someone other than the owner"
+                    );
+                    return Ok(DiscordDispatch::Ignore);
+                }
+                // An approval is answered only in the app or the owner's DM: the channel is told
+                // so and the approval stays open.
+                ClickFrom::SharedChannel => {
+                    if let Some(channel) = crate::discord_surface::interaction_channel(data) {
+                        let session =
+                            SessionKey::new(PLATFORM, None::<String>, channel, None::<String>, "");
+                        super::intake::answer(
+                            pool,
+                            &session,
+                            &crate::chat::notice::answer_in_app_or_dm(),
+                        )
+                        .await;
+                    }
+                    return Ok(DiscordDispatch::Ignore);
+                }
+                ClickFrom::OwnerDm => {
+                    let op = super::approval::answer_op(
+                        click,
+                        &format!("discord-approval-{}", click.prompt_id),
+                    );
+                    control.execute(None, op).await?;
+                }
+            }
         }
         DiscordDispatch::Command { name, data } => {
             let owner = owner_id.trim();
@@ -702,6 +749,28 @@ async fn apply_frame(
         DiscordDispatch::Ignore => {}
     }
     Ok(parsed)
+}
+
+/// Who an approval click came from, and so what it may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickFrom {
+    OwnerDm,
+    SharedChannel,
+    Stranger,
+}
+
+/// The owner's click in his DM answers; his click in a guild channel is refused there; anyone
+/// else's click does nothing.
+fn approval_click_from(data: &Value, owner_id: &str) -> ClickFrom {
+    let owner = owner_id.trim();
+    let caller = crate::discord_surface::interaction_user(data);
+    if owner.is_empty() || caller.is_none_or(|id| id.to_string() != owner) {
+        ClickFrom::Stranger
+    } else if crate::discord_surface::interaction_guild(data).is_some() {
+        ClickFrom::SharedChannel
+    } else {
+        ClickFrom::OwnerDm
+    }
 }
 
 /// A parsed message in the neutral inbound form.
@@ -1995,7 +2064,7 @@ mod tests {
             "op": 0,
             "t": "INTERACTION_CREATE",
             "d": {
-                "data": {"custom_id": "omon:approval:prompt-9:once"},
+                "data": {"custom_id": "ferryx:approval:pane-1:prompt-9:rev-1:0:once"},
                 "ferryx": {"sessionId": "pane-1", "screenRevision": "rev-1"}
             }
         });
@@ -2007,6 +2076,52 @@ mod tests {
             }
             other => panic!("expected approval, got {other:?}"),
         }
+    }
+
+    /// An approval is answered only by the owner in his DM: his click in a guild channel is
+    /// refused there and a stranger's click does nothing.
+    #[tokio::test]
+    async fn an_approval_click_answers_only_for_the_owner_in_his_dm() {
+        let pool = crate::storage::memory().await.unwrap();
+        let control = crate::agent_control::RecordingControl::default();
+        let profiles = crate::chat::router::ProfileRouter::new(vec![]);
+        let click = |guild: Option<&str>, user: &str| {
+            let mut data = json!({
+                "type": 3,
+                "channel_id": "777",
+                "data": {"custom_id": "ferryx:approval:pane-1:prompt-9:rev-1:0:once"}
+            });
+            match guild {
+                Some(guild) => {
+                    data["guild_id"] = json!(guild);
+                    data["member"] = json!({"user": {"id": user}});
+                }
+                None => data["user"] = json!({"id": user}),
+            }
+            json!({"op": 0, "t": "INTERACTION_CREATE", "d": data})
+        };
+        for frame in [click(Some("555"), "42"), click(None, "43")] {
+            apply_frame(&pool, &frame, "meta", "42", &profiles, &control)
+                .await
+                .unwrap();
+        }
+        assert!(control.ops().is_empty(), "{:?}", control.ops());
+        let told: Vec<(String,)> = sqlx::query_as("SELECT session_key FROM chat_outbox")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(told.len(), 1, "only the owner's channel click is answered");
+        assert_eq!(
+            SessionKey::from_storage_key(&told[0].0).unwrap().channel_id,
+            "777"
+        );
+        apply_frame(&pool, &click(None, "42"), "meta", "42", &profiles, &control)
+            .await
+            .unwrap();
+        assert!(matches!(
+            control.ops().as_slice(),
+            [(_, crate::agent_control::AgentOp::Answer { .. })]
+        ));
     }
 
     #[tokio::test]

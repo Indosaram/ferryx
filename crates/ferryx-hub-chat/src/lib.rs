@@ -15,6 +15,7 @@ pub mod discord_voice;
 pub mod ports;
 pub mod report_adoption;
 pub mod report_mutation;
+#[cfg(feature = "hub-discord")]
 pub mod voice_session;
 
 /// The unit tests of this crate post through the real adapters, not the stand-ins.

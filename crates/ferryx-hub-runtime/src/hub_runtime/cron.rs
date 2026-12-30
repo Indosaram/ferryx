@@ -4,6 +4,8 @@
 //! machine may start claiming ([`claim_hold_for`]: once it knows its definitions are current)
 //! and which machine writes job definitions ([`definition_refusal_for`]). Slack
 //! Socket Mode, the supervisor and `:9119` stay with the generation, on the lease holder only.
+//! Agent jobs run in `job` panes of the scheduler's own launcher, on every lease role: a job
+//! assigned to this machine runs here whether or not it holds the lease ([`watch_job_panes`]).
 //! An owner-stopped hub (`hub_stopped=1`) runs no cron.
 use super::*;
 
@@ -491,7 +493,6 @@ fn lift_hold_if_fresh(created: Option<std::time::SystemTime>) {
 
 /// The control.sock answer to `cron_model`: the daemon writes the model override, so its lease
 /// role decides whether this machine may write job definitions.
-#[cfg(any(unix, test, feature = "test-support"))]
 pub async fn cron_model_reply(
     pool: &ferryx_hub::goals::SqlitePool,
     job: &str,
@@ -505,9 +506,10 @@ pub async fn cron_model_reply(
     }
 }
 
-/// Forgets the scheduler's pool when the hub parks.
+/// Forgets the scheduler's pool and its job launcher when the hub parks.
 pub fn forget_cron_pool() {
     slot_set(&CRON_POOL, None);
+    ferryx_hub::supervisor::pane_host::install_jobs(None);
 }
 
 /// The runs of this daemon's hub, one set per thread under `cfg(test)`.
@@ -551,7 +553,6 @@ fn claiming() -> &'static tokio::sync::Mutex<()> {
 pub async fn end_cron() {
     let _claiming = claiming().lock().await;
     CRON_TASKS.abort_all();
-    ferryx_hub::supervisor::core_agent::clear_for_jobs();
     cron_runs().end().await;
     if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
         if let Err(error) = ferryx_hub::schedule::settle_ended_runs(&hub.pool).await {
@@ -645,12 +646,13 @@ async fn settle_handed_over(
     }
 }
 
-/// Starts the scheduler and the cron sockets on `pool`, replacing the ones already running.
-pub fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
+/// Starts the scheduler and the cron sockets on `pool`, replacing the ones already running. The
+/// agent jobs run through a launcher of their own over `bridge`, on every lease role.
+pub fn start_cron(pool: ferryx_hub::goals::SqlitePool, bridge: &DaemonBridge) {
     CRON_TASKS.abort_all();
-    ferryx_hub::supervisor::core_agent::clear_for_jobs();
     cron_runs().open();
     slot_set(&CRON_POOL, Some(pool.clone()));
+    install_job_launcher(&pool, bridge);
     // Cron posts on every lease role, so also where no generation runs.
     ferryx_hub::chat::posts::install_pool(pool.clone());
     #[cfg(unix)]
@@ -665,32 +667,60 @@ pub fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
         ));
     }
     CRON_TASKS.track(&ferryx_foundation::task::spawn(
-        ferryx_hub::running_bot::carry(start_job_core(pool.clone())),
+        ferryx_hub::running_bot::carry(watch_job_panes(pool.clone())),
     ));
     CRON_TASKS.track(&ferryx_foundation::task::spawn(
         ferryx_hub::running_bot::carry(run_scheduler(pool)),
     ));
 }
 
-/// The pause between two tries of [`start_job_core`].
-const JOB_CORE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Starts the core this machine's agent jobs run on, on every lease role; until it is up those
-/// jobs stay due.
-async fn start_job_core(pool: ferryx_hub::goals::SqlitePool) {
+/// Installs the launcher of this computer's agent jobs: over the scheduler's bridge, which sends
+/// without the supervisor fence, and with the guard state of the hosted bot's home. A job assigned
+/// to this computer runs here whether or not it holds the supervisor lease, as it did on the core.
+fn install_job_launcher(pool: &ferryx_hub::goals::SqlitePool, bridge: &DaemonBridge) {
+    use ferryx_hub::supervisor::pane_host;
     let bot = hosted_bot_or_default();
     let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
-    while let Err(error) = ferryx_hub::supervisor::core_agent::start_for_jobs(
-        &pool,
-        &data_dir,
-        Some(Arc::new(super::orchestration::StoredAccounts)),
+    let launcher = pane_host::PaneLauncher::new(
+        Arc::new(bridge.for_jobs()),
+        pane_host::GuardContext {
+            pool: pool.clone(),
+            state_dir: data_dir.join("command-guard"),
+            search_path: std::env::var_os("PATH").unwrap_or_default(),
+        },
     )
-    .await
-    {
-        tracing::warn!(%error, "the core of scheduled agent jobs did not start; trying again");
-        tokio::time::sleep(JOB_CORE_RETRY).await;
+    .with_owner_memory(ferryx_hub::supervisor::memory_name_for(&bot));
+    pane_host::install_jobs(Some(Arc::new(launcher)));
+}
+
+/// How often [`watch_job_panes`] looks for a pane launcher that came or went.
+const JOB_PANES_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Agent jobs run through the job launcher [`start_cron`] installs, so they stay due while none is
+/// installed. Each time a launcher appears, the job panes earlier runs
+/// left are brought in line with it and the scheduler is woken for the jobs that waited.
+async fn watch_job_panes(pool: ferryx_hub::goals::SqlitePool) {
+    let mut seen: Option<Arc<ferryx_hub::supervisor::pane_host::PaneLauncher>> = None;
+    loop {
+        let now = ferryx_hub::supervisor::pane_host::job_launcher();
+        let fresh = match (&now, &seen) {
+            (Some(now), Some(seen)) => !Arc::ptr_eq(now, seen),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if fresh {
+            if let Some(launcher) = &now {
+                if let Err(error) =
+                    ferryx_hub::supervisor::restricted::reconcile_job_panes(&pool, launcher).await
+                {
+                    tracing::warn!(%error, "the job panes of earlier runs were not reconciled");
+                }
+            }
+            ferryx_hub::schedule::poke_scheduler();
+        }
+        seen = now;
+        tokio::time::sleep(JOB_PANES_CHECK).await;
     }
-    ferryx_hub::schedule::poke_scheduler();
 }
 
 /// Tells the owner why an agent job did not run. The hub generation sends these lines too; those

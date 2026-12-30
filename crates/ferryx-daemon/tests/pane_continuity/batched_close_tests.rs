@@ -1,5 +1,6 @@
 use ferryx_daemon::daemon::pane_continuity::records::{PaneRecorder, SpawnedPane};
 use ferryx_daemon::daemon::pane_continuity::store::{PaneContinuityStore, PaneState};
+use ferryx_daemon::daemon::role_panes::RolePanes;
 use std::sync::Arc;
 
 fn make_pane(
@@ -26,7 +27,10 @@ fn make_pane(
 async fn batched_closing_many_commits_twice_and_handles_partial_failure_and_concurrent_exit() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(PaneContinuityStore::load(dir.path()));
-    let recorder = Arc::new(PaneRecorder::new(Arc::clone(&store)));
+    let recorder = Arc::new(PaneRecorder::new(
+        Arc::clone(&store),
+        RolePanes::beside(&dir.path().join("pane-continuity.json")),
+    ));
 
     let total = 25usize;
     let mut ids = Vec::with_capacity(total);
@@ -120,7 +124,10 @@ async fn bench_10wh_pane_recorder_batched_closing_many() {
     // Batched path.
     let dir_batched = tempfile::tempdir().unwrap();
     let store_batched = Arc::new(PaneContinuityStore::load(dir_batched.path()));
-    let rec_batched = Arc::new(PaneRecorder::new(store_batched));
+    let rec_batched = Arc::new(PaneRecorder::new(
+        store_batched,
+        RolePanes::beside(&dir_batched.path().join("pane-continuity.json")),
+    ));
     let mut batch_items = Vec::with_capacity(panes);
     for i in 0..panes {
         let id = format!("bench-batch-{i:02}");
@@ -138,7 +145,10 @@ async fn bench_10wh_pane_recorder_batched_closing_many() {
     // Sequential baseline.
     let dir_seq = tempfile::tempdir().unwrap();
     let store_seq = Arc::new(PaneContinuityStore::load(dir_seq.path()));
-    let rec_seq = Arc::new(PaneRecorder::new(store_seq));
+    let rec_seq = Arc::new(PaneRecorder::new(
+        store_seq,
+        RolePanes::beside(&dir_seq.path().join("pane-continuity.json")),
+    ));
     let mut seq_ids = Vec::with_capacity(panes);
     for i in 0..panes {
         let id = format!("bench-seq-{i:02}");

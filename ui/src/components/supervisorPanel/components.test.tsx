@@ -63,6 +63,17 @@ describe('DecisionCard', () => {
     expect(onAnswer).toHaveBeenCalledWith(1);
   });
 
+  it('says it recommends nothing and answers nothing on Enter when no option is recommended', () => {
+    const onAnswer = vi.fn();
+    render(<DecisionCard {...cardProps({ onAnswer, recommendation: { index: null, reason: 'It offers to buy credits.' } })} />);
+    expect(screen.getByText(/No recommendation\./)).toBeInTheDocument();
+    const card = screen.getByRole('article', { name: 'Decision for Roblox build' });
+    card.focus();
+    fireEvent.keyDown(card, { key: 'Enter' });
+    expect(onAnswer).not.toHaveBeenCalled();
+    expect(card.querySelectorAll('[data-recommended="true"]')).toHaveLength(0);
+  });
+
   it('answers from the keyboard only while the card itself has focus', () => {
     const onAnswer = vi.fn();
     render(<DecisionCard {...cardProps({ onAnswer })} />);

@@ -5,7 +5,6 @@
 import { Pause, Play } from "lucide-react";
 import { useEffect, useMemo, type ReactNode } from "react";
 
-import { chatView, useServing } from "../../components/supervisorChat/composerKeep";
 import type { ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { ActionLog, LogLine } from "../../components/supervisorPanel/ActionLog";
 import { BlockerSummary } from "../../components/supervisorPanel/BlockerSummary";
@@ -31,6 +30,7 @@ import { PhoneChatPanel, type PhoneChatInputs } from "../supervisorChat/PhoneCha
 import { panelErrorText } from "./PhoneSupervisorHome";
 import type { PanelState } from "./usePhonePanel";
 
+import { tr } from "../../mail/app/i18n/language";
 export type WidePanelProps = {
   readonly state: PanelState;
   readonly now: number;
@@ -74,7 +74,6 @@ export function WidePanel({
     [state, now],
   );
   const moodBotId = chat?.botId ?? DEFAULT_BOT_ID;
-  useServing(chat?.serving?.botId ?? moodBotId, chatView("desktop", true), chat?.serving?.key ?? null);
   useEffect(() => {
     setSupervisorDecisions(moodBotId, view?.decisions.length ?? 0, view?.handling.length ?? 0);
   }, [moodBotId, view?.decisions.length, view?.handling.length]);
@@ -94,7 +93,7 @@ export function WidePanel({
       id: `decision:${decision.promptId}`,
       label: decision.sessionTitle
         ? `${decision.sessionTitle}${decision.hostLabel ? ` · ${decision.hostLabel}` : ""}`
-        : "Needs your answer",
+        : tr("Needs your answer", "답변 필요"),
       tone: decision.blocking ? "danger" : "warning",
       kind: decision.origin === "inboxAsk" || decision.origin === "inboxSecret" ? "question" : "approval",
       content: <LiveDecision decision={decision} actions={actions} showShortcuts />,

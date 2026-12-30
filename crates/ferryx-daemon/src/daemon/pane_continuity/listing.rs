@@ -283,6 +283,7 @@ impl DaemonSessionService {
                 TerminalStartup::AgentResume {
                     agent_type,
                     provider_session,
+                    ..
                 }
                 | TerminalStartup::AgentContinue {
                     agent_type,
