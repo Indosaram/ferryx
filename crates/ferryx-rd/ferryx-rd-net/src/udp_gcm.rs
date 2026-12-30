@@ -1,13 +1,141 @@
 //! AES-256-GCM protection for v3 UDP datagrams.
 
 use aes_gcm::{
-    aead::{Aead, AeadInPlace, KeyInit, Payload},
-    Aes256Gcm, Nonce,
+    aead::{AeadInPlace, KeyInit},
+    Aes256Gcm, Nonce, Tag,
 };
 use ferryx_rd_proto::{PacketHeader, WireCodec};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use thiserror::Error;
+
+/// Default target socket buffer size (4 MiB) for remote-desktop loopback UDP bridges.
+pub const LOOPBACK_UDP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Descending buffer-size candidates: `target_bytes`, then 1 MiB, then 512 KiB.
+fn udp_buffer_fallbacks(target_bytes: usize) -> [Option<usize>; 3] {
+    const FALLBACK_1_MIB: usize = 1024 * 1024;
+    const FALLBACK_512_KIB: usize = 512 * 1024;
+    let mut out = [None; 3];
+    let mut len = 0;
+    if target_bytes > 0 {
+        out[len] = Some(target_bytes);
+        len += 1;
+    }
+    for fallback in [FALLBACK_1_MIB, FALLBACK_512_KIB] {
+        if fallback < target_bytes && len < out.len() {
+            out[len] = Some(fallback);
+            len += 1;
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn set_udp_buffer_option(raw_fd: std::os::fd::RawFd, opt_name: libc::c_int, bytes: usize) -> bool {
+    let value = bytes.min(libc::c_int::MAX as usize) as libc::c_int;
+    // SAFETY: `value` is a valid initialized `c_int` and `raw_fd` is borrowed from a live socket.
+    unsafe {
+        libc::setsockopt(
+            raw_fd,
+            libc::SOL_SOCKET,
+            opt_name,
+            (&value as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) == 0
+    }
+}
+
+#[cfg(windows)]
+fn set_udp_buffer_option(raw_socket: usize, opt_name: i32, bytes: usize) -> bool {
+    use windows::Win32::Networking::WinSock::SOL_SOCKET;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(socket: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
+    }
+    let value = bytes.min(i32::MAX as usize) as i32;
+    // SAFETY: `value` is a valid initialized `i32` and `raw_socket` is borrowed from a live socket.
+    unsafe {
+        setsockopt(
+            raw_socket,
+            SOL_SOCKET as i32,
+            opt_name,
+            (&value as *const i32).cast::<u8>(),
+            std::mem::size_of::<i32>() as i32,
+        ) == 0
+    }
+}
+
+#[cfg(unix)]
+fn configure_udp_buffers_raw(
+    raw_fd: std::os::fd::RawFd,
+    target_bytes: usize,
+) -> (Option<usize>, Option<usize>) {
+    let candidates = udp_buffer_fallbacks(target_bytes);
+    let rcv = candidates
+        .into_iter()
+        .flatten()
+        .find(|&size| set_udp_buffer_option(raw_fd, libc::SO_RCVBUF, size));
+    let snd = candidates
+        .into_iter()
+        .flatten()
+        .find(|&size| set_udp_buffer_option(raw_fd, libc::SO_SNDBUF, size));
+    (rcv, snd)
+}
+
+#[cfg(windows)]
+fn configure_udp_buffers_raw(
+    raw_socket: usize,
+    target_bytes: usize,
+) -> (Option<usize>, Option<usize>) {
+    use windows::Win32::Networking::WinSock::{SO_RCVBUF, SO_SNDBUF};
+    let candidates = udp_buffer_fallbacks(target_bytes);
+    let rcv = candidates
+        .into_iter()
+        .flatten()
+        .find(|&size| set_udp_buffer_option(raw_socket, SO_RCVBUF as i32, size));
+    let snd = candidates
+        .into_iter()
+        .flatten()
+        .find(|&size| set_udp_buffer_option(raw_socket, SO_SNDBUF as i32, size));
+    (rcv, snd)
+}
+
+/// Best-effort `SO_RCVBUF`/`SO_SNDBUF` sizing for a Tokio UDP socket with graceful
+/// fallback to 1 MiB and 512 KiB. Returns `(applied_rcvbuf, applied_sndbuf)`.
+pub fn configure_udp_buffers(
+    socket: &tokio::net::UdpSocket,
+    target_bytes: usize,
+) -> (Option<usize>, Option<usize>) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        configure_udp_buffers_raw(socket.as_raw_fd(), target_bytes)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        configure_udp_buffers_raw(socket.as_raw_socket() as usize, target_bytes)
+    }
+}
+
+/// Best-effort `SO_RCVBUF`/`SO_SNDBUF` sizing for a blocking `std::net::UdpSocket`
+/// with graceful fallback to 1 MiB and 512 KiB. Returns `(applied_rcvbuf, applied_sndbuf)`.
+pub fn configure_std_udp_buffers(
+    socket: &std::net::UdpSocket,
+    target_bytes: usize,
+) -> (Option<usize>, Option<usize>) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        configure_udp_buffers_raw(socket.as_raw_fd(), target_bytes)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        configure_udp_buffers_raw(socket.as_raw_socket() as usize, target_bytes)
+    }
+}
 
 /// Best-effort DSCP request. Routers/WMM may ignore or rewrite this marking.
 /// Set MAHO_DISABLE_QOS to any value to retain the operating-system default.
@@ -366,6 +494,11 @@ impl Default for ReplayWindow {
 
 impl ReplayWindow {
     #[inline]
+    fn with_window_capacity() -> Self {
+        Self::default()
+    }
+
+    #[inline]
     fn can_accept(&self, counter: u64) -> bool {
         if !self.received_any || counter > self.highest_received {
             return true;
@@ -446,7 +579,7 @@ impl DatagramCipher {
             cipher: Aes256Gcm::new_from_slice(&key).expect("validated AES-256 key length"),
             nonce_prefix,
             send_counter: 0,
-            replay: ReplayWindow::default(),
+            replay: ReplayWindow::with_window_capacity(),
         })
     }
 
@@ -496,6 +629,22 @@ impl DatagramCipher {
 
     /// Opens `nonce || ciphertext || tag`, rejecting tampering and replay.
     pub fn open(&mut self, sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, DatagramError> {
+        let mut output = Vec::with_capacity(sealed.len().saturating_sub(NONCE_SIZE + TAG_SIZE));
+        self.open_into(sealed, aad, &mut output)?;
+        Ok(output)
+    }
+
+    /// Opens `nonce || ciphertext || tag` into a caller-owned scratch buffer,
+    /// rejecting tampering and replay. With sufficient buffer capacity this
+    /// allocates nothing. On any error `output` is cleared so unauthenticated
+    /// or stale bytes are never exposed.
+    pub fn open_into(
+        &mut self,
+        sealed: &[u8],
+        aad: &[u8],
+        output: &mut Vec<u8>,
+    ) -> Result<(), DatagramError> {
+        output.clear();
         if sealed.len() < NONCE_SIZE + TAG_SIZE {
             return Err(DatagramError::Truncated);
         }
@@ -512,18 +661,20 @@ impl DatagramCipher {
             return Err(DatagramError::Replay);
         }
 
-        let plaintext = self
-            .cipher
-            .decrypt(
-                Nonce::from_slice(&sealed[..NONCE_SIZE]),
-                Payload {
-                    msg: &sealed[NONCE_SIZE..],
-                    aad,
-                },
-            )
-            .map_err(|_| DatagramError::Authentication)?;
+        let tag_start = sealed.len() - TAG_SIZE;
+        output.extend_from_slice(&sealed[NONCE_SIZE..tag_start]);
+        let result = self.cipher.decrypt_in_place_detached(
+            Nonce::from_slice(&sealed[..NONCE_SIZE]),
+            aad,
+            output.as_mut_slice(),
+            Tag::from_slice(&sealed[tag_start..]),
+        );
+        if result.is_err() {
+            output.clear();
+            return Err(DatagramError::Authentication);
+        }
         self.replay.record(counter);
-        Ok(plaintext)
+        Ok(())
     }
 
     /// Seals a complete v3 datagram: plaintext header plus protected payload.
@@ -544,13 +695,31 @@ impl DatagramCipher {
         &mut self,
         datagram: &[u8],
     ) -> Result<(PacketHeader, Vec<u8>), DatagramError> {
+        let mut payload = Vec::with_capacity(
+            datagram
+                .len()
+                .saturating_sub(HEADER_SIZE + NONCE_SIZE + TAG_SIZE),
+        );
+        let header = self.open_datagram_into(datagram, &mut payload)?;
+        Ok((header, payload))
+    }
+
+    /// Opens a complete v3 datagram into a caller-owned scratch buffer and
+    /// returns its validated header. With sufficient buffer capacity this
+    /// allocates nothing. On any error `output` is cleared.
+    pub fn open_datagram_into(
+        &mut self,
+        datagram: &[u8],
+        output: &mut Vec<u8>,
+    ) -> Result<PacketHeader, DatagramError> {
+        output.clear();
         if datagram.len() < HEADER_SIZE + NONCE_SIZE + TAG_SIZE {
             return Err(DatagramError::Truncated);
         }
         let header_bytes = &datagram[..HEADER_SIZE];
         let header = PacketHeader::decode(header_bytes)?;
-        let payload = self.open(&datagram[HEADER_SIZE..], header_bytes)?;
-        Ok((header, payload))
+        self.open_into(&datagram[HEADER_SIZE..], header_bytes, output)?;
+        Ok(header)
     }
 }
 
@@ -564,6 +733,7 @@ pub(crate) fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], length: usize) -
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use aes_gcm::aead::{Aead, Payload};
     use ferryx_rd_proto::{PacketType, WireCodec};
 
     use super::*;
@@ -1190,5 +1360,142 @@ pub(crate) mod tests {
             assert_eq!(output, b"prefix");
             assert_eq!(sender.send_counter, u64::MAX);
         }
+    }
+
+    #[test]
+    fn udp_buffer_fallbacks_descend_gracefully_and_handle_edge_sizes() {
+        assert_eq!(
+            udp_buffer_fallbacks(LOOPBACK_UDP_BUFFER_BYTES),
+            [Some(4 * 1024 * 1024), Some(1024 * 1024), Some(512 * 1024)]
+        );
+        assert_eq!(
+            udp_buffer_fallbacks(1024 * 1024),
+            [Some(1024 * 1024), Some(512 * 1024), None]
+        );
+        assert_eq!(
+            udp_buffer_fallbacks(256 * 1024),
+            [Some(256 * 1024), None, None]
+        );
+        assert_eq!(udp_buffer_fallbacks(0), [None, None, None]);
+    }
+
+    #[tokio::test]
+    async fn configure_udp_buffers_succeeds_on_loopback_sockets() {
+        let tokio_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (rcv, snd) = configure_udp_buffers(&tokio_sock, LOOPBACK_UDP_BUFFER_BYTES);
+        assert!(
+            rcv.is_some() && snd.is_some(),
+            "expected at least one fallback size to succeed: rcv={rcv:?}, snd={snd:?}"
+        );
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (std_rcv, std_snd) = configure_std_udp_buffers(&std_sock, LOOPBACK_UDP_BUFFER_BYTES);
+        assert!(std_rcv.is_some() && std_snd.is_some());
+        // Zero target is a graceful no-op.
+        assert_eq!(configure_std_udp_buffers(&std_sock, 0), (None, None));
+    }
+
+    #[test]
+    fn open_datagram_into_reuses_buffer_with_zero_allocations() {
+        let (mut sender, mut receiver) = matching_pair();
+        let payload = [0x5a_u8; 1200];
+        let packets: Vec<Vec<u8>> = (1..=64_u32)
+            .map(|seq| {
+                let header = PacketHeader::new(PacketType::FrameChunk, seq, seq * 16, 0);
+                sender.seal_datagram(&header, &payload).unwrap()
+            })
+            .collect();
+        let mut scratch = Vec::with_capacity(2048);
+        let base_ptr = scratch.as_ptr();
+        let (_, allocs) = crate::test_alloc::allocations(|| {
+            for (idx, packet) in packets.iter().enumerate() {
+                let header = receiver.open_datagram_into(packet, &mut scratch).unwrap();
+                assert_eq!(header.sequence, (idx + 1) as u32);
+                assert_eq!(scratch.as_slice(), &payload);
+            }
+        });
+        assert_eq!(
+            allocs, 0,
+            "open_datagram_into must not allocate when scratch has capacity"
+        );
+        assert_eq!(scratch.as_ptr(), base_ptr);
+    }
+
+    #[test]
+    fn open_datagram_into_clears_scratch_on_tampered_and_replayed_packets() {
+        let (mut sender, mut receiver) = matching_pair();
+        let header = PacketHeader::new(PacketType::AudioFrame, 1, 10, 0);
+        let valid = sender.seal_datagram(&header, b"sensitive-audio").unwrap();
+        let mut scratch = Vec::with_capacity(256);
+
+        let opened = receiver.open_datagram_into(&valid, &mut scratch).unwrap();
+        assert_eq!(opened, header);
+        assert_eq!(scratch, b"sensitive-audio");
+
+        // Replay must fail and clear prior plaintext from scratch.
+        assert!(matches!(
+            receiver.open_datagram_into(&valid, &mut scratch),
+            Err(DatagramError::Replay)
+        ));
+        assert!(scratch.is_empty());
+
+        // Tampered packet must fail and never expose unauthenticated bytes.
+        let mut tampered = sender.seal_datagram(&header, b"secret-bytes").unwrap();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        scratch.extend_from_slice(b"stale-data");
+        assert!(matches!(
+            receiver.open_datagram_into(&tampered, &mut scratch),
+            Err(DatagramError::Authentication)
+        ));
+        assert!(scratch.is_empty());
+
+        // Truncated packet must fail and clear scratch.
+        scratch.extend_from_slice(b"stale-data");
+        assert!(matches!(
+            receiver.open_datagram_into(&[0_u8; 4], &mut scratch),
+            Err(DatagramError::Truncated)
+        ));
+        assert!(scratch.is_empty());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_open_datagram_into_vs_allocating() {
+        const PACKETS: usize = 20_000;
+        let payload = [0x3c_u8; 1200];
+        let (mut sender_a, mut receiver_a) = matching_pair();
+        let (mut sender_b, mut receiver_b) = matching_pair();
+        let datagrams_a: Vec<Vec<u8>> = (0..PACKETS)
+            .map(|i| {
+                let h = PacketHeader::new(PacketType::FrameChunk, i as u32, 0, 0);
+                sender_a.seal_datagram(&h, &payload).unwrap()
+            })
+            .collect();
+        let datagrams_b: Vec<Vec<u8>> = (0..PACKETS)
+            .map(|i| {
+                let h = PacketHeader::new(PacketType::FrameChunk, i as u32, 0, 0);
+                sender_b.seal_datagram(&h, &payload).unwrap()
+            })
+            .collect();
+
+        let t0 = std::time::Instant::now();
+        let mut bytes_alloc = 0usize;
+        for packet in &datagrams_a {
+            let (_, out) = receiver_a.open_datagram(packet).unwrap();
+            bytes_alloc += out.len();
+        }
+        let alloc_us = t0.elapsed().as_micros();
+
+        let mut scratch = Vec::with_capacity(2048);
+        let t1 = std::time::Instant::now();
+        let mut bytes_reuse = 0usize;
+        for packet in &datagrams_b {
+            receiver_b.open_datagram_into(packet, &mut scratch).unwrap();
+            bytes_reuse += scratch.len();
+        }
+        let reuse_us = t1.elapsed().as_micros();
+        assert_eq!(bytes_alloc, bytes_reuse);
+        println!(
+            "10WH_BENCH ferryx_rd_net::open_datagram_into packets={PACKETS} alloc_us={alloc_us} reuse_us={reuse_us}"
+        );
     }
 }

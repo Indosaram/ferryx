@@ -392,6 +392,7 @@ async fn open_local(
     let udp = UdpSocket::bind("127.0.0.1:0")
         .await
         .map_err(|error| error.to_string())?;
+    let _ = ferryx_rd_net::configure_udp_buffers(&udp, ferryx_rd_net::LOOPBACK_UDP_BUFFER_BYTES);
     udp.connect(config.local_udp)
         .await
         .map_err(|error| error.to_string())?;

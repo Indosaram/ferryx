@@ -2507,12 +2507,16 @@ impl MediaHandle for MacMediaHandle {
             .map_err(|_| SessionError::MediaStopped)?
             .clone();
         if let Some(encoder) = encoder {
-            let applied = encoder.update_bitrate_confirmed(bitrate, Duration::from_secs(2))?;
-            if applied != bitrate {
+            let clamped = crate::encode_vt::clamp_bitrate(bitrate);
+            if clamped != bitrate {
                 return Err(SessionError::Io(io::Error::other(format!(
-                    "requested bitrate {bitrate}, applied {applied}"
+                    "requested bitrate {bitrate}, applied {clamped}"
                 ))));
             }
+            // Dispatch asynchronously to the VideoToolbox worker so the host
+            // TCP control loop never stalls on encoder backpressure while holding
+            // `pipeline.lock()`.
+            encoder.update_bitrate(bitrate)?;
             return Ok(());
         }
         self.state

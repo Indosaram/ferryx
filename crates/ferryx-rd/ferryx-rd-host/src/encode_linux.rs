@@ -164,8 +164,68 @@ struct OpenEncoder {
     codec: VideoCodec,
     scaler: ScaleContext,
     software: frame::Video,
-    source: frame::Video,
     vaapi: Option<VaapiResources>,
+}
+
+/// Returns true when the active FFmpeg encoder honors live `AVCodecContext`
+/// rate-control updates on subsequent `avcodec_send_frame` calls without
+/// tearing down the hardware context or forcing an IDR spike.
+pub(crate) fn supports_live_bitrate_retarget(backend: EncoderBackend) -> bool {
+    matches!(backend, EncoderBackend::Nvenc)
+}
+
+fn apply_live_bitrate(
+    encoder: &mut ffmpeg::codec::encoder::video::Encoder,
+    bitrate: usize,
+) -> Result<(), EncodeError> {
+    let bit_rate = i64::try_from(bitrate).map_err(|_| EncodeError::InvalidConfig)?;
+    let rc_buffer_size = i32::try_from(bitrate).unwrap_or(i32::MAX);
+    // SAFETY: `encoder` owns a live `AVCodecContext`. NVENC inspects these
+    // fields on the next `avcodec_send_frame` and reconfigures its rate
+    // controller in place without destroying the CUDA/NVENC session.
+    unsafe {
+        let ptr = encoder.as_mut_ptr();
+        (*ptr).bit_rate = bit_rate;
+        (*ptr).rc_max_rate = bit_rate;
+        (*ptr).rc_buffer_size = rc_buffer_size;
+    }
+    Ok(())
+}
+
+/// Converts strided BGRA pixels directly into `dst` via `sws_scale` without
+/// staging through an intermediate BGRA `AVFrame`.
+fn scale_strided_bgra(
+    scaler: &mut ScaleContext,
+    bgra: &[u8],
+    stride: usize,
+    height: u32,
+    dst: &mut frame::Video,
+) -> Result<(), EncodeError> {
+    let src_stride_i32 = i32::try_from(stride).map_err(|_| EncodeError::InvalidFrame)?;
+    let src_height = i32::try_from(height).map_err(|_| EncodeError::InvalidFrame)?;
+    let src_slices: [*const u8; 4] = [bgra.as_ptr(), ptr::null(), ptr::null(), ptr::null()];
+    let src_strides: [std::ffi::c_int; 4] = [src_stride_i32, 0, 0, 0];
+    // SAFETY: Caller verified `stride >= width * 4` and `bgra.len() >= stride * height`,
+    // and made `dst` writable with matching dimensions/format for `scaler`.
+    let scaled = unsafe {
+        let dst_ptr = dst.as_mut_ptr();
+        ffmpeg::ffi::sws_scale(
+            scaler.as_mut_ptr(),
+            src_slices.as_ptr(),
+            src_strides.as_ptr(),
+            0,
+            src_height,
+            (*dst_ptr).data.as_ptr(),
+            (*dst_ptr).linesize.as_ptr(),
+        )
+    };
+    if scaled < 0 {
+        return Err(EncodeError::Ffmpeg(ffmpeg::Error::from(scaled)));
+    }
+    if scaled == 0 {
+        return Err(EncodeError::InvalidFrame);
+    }
+    Ok(())
 }
 
 pub struct LinuxVideoEncoder {
@@ -374,6 +434,13 @@ impl LinuxVideoEncoder {
             self.pending_bitrate = None;
             return Ok(Vec::new());
         }
+        if supports_live_bitrate_retarget(self.open.backend) {
+            apply_live_bitrate(&mut self.open.encoder, bitrate)?;
+            self.config = config;
+            self.pending_bitrate = None;
+            self.last_bitrate_pts = Some(self.next_pts);
+            return Ok(Vec::new());
+        }
         self.pending_bitrate = Some(bitrate);
         // Bound reopen frequency to one GOP and ignore small feedback noise.
         if self.last_bitrate_pts.is_some_and(|pts| {
@@ -468,16 +535,15 @@ impl LinuxVideoEncoder {
                 bgra, stride, width, height, dst_y, y_stride, dst_uv, uv_stride, parallel,
             );
         } else {
-            // For the OpenH264 software fallback (YUV420P)
-            let source = &mut self.open.source;
-            let source_stride = source.stride(0);
-            for row in 0..self.config.height as usize {
-                let input_start = row * stride;
-                let output_start = row * source_stride;
-                source.data_mut(0)[output_start..output_start + row_bytes]
-                    .copy_from_slice(&bgra[input_start..input_start + row_bytes]);
-            }
-            self.open.scaler.run(source, software)?;
+            // Software fallback (OpenH264 YUV420P / MJPEG YUVJ420P): pass the
+            // caller's strided BGRA buffer directly to sws_scale with zero copy.
+            scale_strided_bgra(
+                &mut self.open.scaler,
+                bgra,
+                stride,
+                self.config.height,
+                software,
+            )?;
         }
         software.set_pts(Some(pts));
         if self.force_keyframe {
@@ -1104,7 +1170,6 @@ fn open_nvenc_frames(
         codec: video_codec,
         scaler,
         software: allocate_software_frame(Pixel::NV12, config.width, config.height),
-        source: frame::Video::empty(),
         vaapi: None,
     })
 }
@@ -1188,7 +1253,6 @@ fn open_vaapi(config: EncoderConfig, video_codec: VideoCodec) -> Result<OpenEnco
         codec: video_codec,
         scaler,
         software: allocate_software_frame(Pixel::NV12, config.width, config.height),
-        source: frame::Video::empty(),
         vaapi: Some(VaapiResources { device, frames }),
     })
 }
@@ -1216,7 +1280,6 @@ fn open_openh264(config: EncoderConfig) -> Result<OpenEncoder, EncodeError> {
         codec: VideoCodec::H264,
         scaler,
         software: allocate_software_frame(Pixel::YUV420P, config.width, config.height),
-        source: allocate_software_frame(Pixel::BGRA, config.width, config.height),
         vaapi: None,
     })
 }
@@ -1246,7 +1309,6 @@ fn open_mjpeg(config: EncoderConfig) -> Result<OpenEncoder, EncodeError> {
         codec: VideoCodec::Mjpeg,
         scaler,
         software: allocate_software_frame(Pixel::YUVJ420P, config.width, config.height),
-        source: allocate_software_frame(Pixel::BGRA, config.width, config.height),
         vaapi: None,
     })
 }
@@ -1621,19 +1683,31 @@ mod tests {
         let old_context = unsafe { encoder.open.encoder.as_ptr() };
         encoder.config.keyframe_interval = 1;
         encoder.update_bitrate(200_000).unwrap();
-        assert_ne!(
-            unsafe { encoder.open.encoder.as_ptr() },
-            old_context,
-            "post-open setters do not reconfigure every backend"
-        );
-        assert_eq!(encoder.config.bitrate, 200_000);
-        let output = encoder.encode_bgra(&pixels, 128).unwrap();
-        assert_eq!(output[0].pts, 1);
-        assert!(output[0].is_key_frame);
-        assert!(parse_nal_units(&output[0].data)
-            .unwrap()
-            .iter()
-            .any(|n| n[0] & 31 == 5));
+        if supports_live_bitrate_retarget(encoder.backend()) {
+            assert_eq!(
+                unsafe { encoder.open.encoder.as_ptr() },
+                old_context,
+                "live-retarget backends must update bitrate without tearing down the context"
+            );
+            assert_eq!(encoder.config.bitrate, 200_000);
+            let output = encoder.encode_bgra(&pixels, 128).unwrap();
+            assert_eq!(output[0].pts, 1);
+            assert!(!output[0].is_key_frame);
+        } else {
+            assert_ne!(
+                unsafe { encoder.open.encoder.as_ptr() },
+                old_context,
+                "post-open setters do not reconfigure every backend"
+            );
+            assert_eq!(encoder.config.bitrate, 200_000);
+            let output = encoder.encode_bgra(&pixels, 128).unwrap();
+            assert_eq!(output[0].pts, 1);
+            assert!(output[0].is_key_frame);
+            assert!(parse_nal_units(&output[0].data)
+                .unwrap()
+                .iter()
+                .any(|n| n[0] & 31 == 5));
+        }
         assert!(encoder.update_bitrate(0).is_err());
         assert_eq!(encoder.config.bitrate, 200_000);
     }
@@ -1658,11 +1732,15 @@ mod tests {
         assert_eq!(encoder.config.bitrate, 200_000);
         let output = encoder.encode_bgra(&pixels, 128).unwrap();
         assert_eq!(output[0].pts, 1);
-        assert!(output[0].is_key_frame);
-        assert!(parse_nal_units(&output[0].data)
-            .unwrap()
-            .iter()
-            .any(|n| n[0] & 31 == 5));
+        if supports_live_bitrate_retarget(encoder.backend()) {
+            assert!(!output[0].is_key_frame);
+        } else {
+            assert!(output[0].is_key_frame);
+            assert!(parse_nal_units(&output[0].data)
+                .unwrap()
+                .iter()
+                .any(|n| n[0] & 31 == 5));
+        }
     }
 
     #[test]
@@ -1683,6 +1761,14 @@ mod tests {
         encoder.encode_bgra(&pixels, 128).unwrap();
         encoder.update_bitrate(200_000).unwrap();
         encoder.update_bitrate(300_000).unwrap();
+        if supports_live_bitrate_retarget(encoder.backend()) {
+            assert_eq!(encoder.config.bitrate, 300_000);
+            for pts in [1, 2, 3] {
+                let packets = encoder.encode_bgra(&pixels, 128).unwrap();
+                assert_eq!(packets[0].pts, pts);
+            }
+            return;
+        }
         assert_eq!(encoder.config.bitrate, 100_000);
         for pts in [1, 2] {
             let packets = encoder.encode_bgra(&pixels, 128).unwrap();
@@ -1757,6 +1843,118 @@ mod tests {
     }
 
     #[test]
+    fn strided_direct_sws_scale_matches_row_packed_output_and_rejects_bad_strides() {
+        ffmpeg::init().unwrap();
+        let (width, height) = (32_u32, 32_u32);
+        let packed_stride = width as usize * 4;
+        let padded_stride = packed_stride + 64;
+        let mut packed = vec![0_u8; packed_stride * height as usize];
+        let mut padded = vec![0xAA_u8; padded_stride * height as usize];
+        for row in 0..height as usize {
+            for col in 0..packed_stride {
+                let value = ((row * 17 + col * 13) % 251) as u8;
+                packed[row * packed_stride + col] = value;
+                padded[row * padded_stride + col] = value;
+            }
+        }
+
+        let mut scaler_direct = ScaleContext::get(
+            Pixel::BGRA,
+            width,
+            height,
+            Pixel::YUV420P,
+            width,
+            height,
+            ScaleFlags::FAST_BILINEAR,
+        )
+        .unwrap();
+        let mut dst_direct = frame::Video::new(Pixel::YUV420P, width, height);
+        scale_strided_bgra(
+            &mut scaler_direct,
+            &padded,
+            padded_stride,
+            height,
+            &mut dst_direct,
+        )
+        .unwrap();
+
+        let mut scaler_ref = ScaleContext::get(
+            Pixel::BGRA,
+            width,
+            height,
+            Pixel::YUV420P,
+            width,
+            height,
+            ScaleFlags::FAST_BILINEAR,
+        )
+        .unwrap();
+        let mut src_ref = frame::Video::new(Pixel::BGRA, width, height);
+        let ref_stride = src_ref.stride(0);
+        for row in 0..height as usize {
+            src_ref.data_mut(0)[row * ref_stride..row * ref_stride + packed_stride]
+                .copy_from_slice(&packed[row * packed_stride..(row + 1) * packed_stride]);
+        }
+        let mut dst_ref = frame::Video::new(Pixel::YUV420P, width, height);
+        scaler_ref.run(&src_ref, &mut dst_ref).unwrap();
+
+        for plane in 0..3 {
+            assert_eq!(dst_direct.data(plane), dst_ref.data(plane));
+        }
+
+        // Bad condition: undersized stride or truncated buffer must be rejected cleanly.
+        let config = EncoderConfig {
+            width,
+            height,
+            bitrate: 400_000,
+            fps: 30,
+            keyframe_interval: 0,
+            preferred_codec: VideoCodec::Mjpeg,
+        };
+        let mut encoder = LinuxVideoEncoder::new(config).expect("mjpeg encoder should open");
+        assert!(matches!(
+            encoder.encode_bgra(&padded, packed_stride - 4),
+            Err(EncodeError::InvalidFrame)
+        ));
+        assert!(matches!(
+            encoder.encode_bgra(
+                &padded[..padded_stride * (height as usize - 1)],
+                padded_stride
+            ),
+            Err(EncodeError::InvalidFrame)
+        ));
+        let packets = encoder.encode_bgra(&padded, padded_stride).unwrap();
+        assert!(packets[0].data.starts_with(&[0xFF, 0xD8, 0xFF]));
+    }
+
+    #[test]
+    fn live_bitrate_retarget_policy_and_in_place_context_update() {
+        ffmpeg::init().unwrap();
+        assert!(supports_live_bitrate_retarget(EncoderBackend::Nvenc));
+        assert!(!supports_live_bitrate_retarget(EncoderBackend::Vaapi));
+        assert!(!supports_live_bitrate_retarget(EncoderBackend::OpenH264));
+        assert!(!supports_live_bitrate_retarget(EncoderBackend::Mjpeg));
+
+        let config = EncoderConfig {
+            width: 32,
+            height: 32,
+            bitrate: 500_000,
+            fps: 30,
+            keyframe_interval: 0,
+            preferred_codec: VideoCodec::Mjpeg,
+        };
+        let mut encoder = LinuxVideoEncoder::new(config).expect("mjpeg encoder should open");
+        let ptr_before = unsafe { encoder.open.encoder.as_ptr() };
+        apply_live_bitrate(&mut encoder.open.encoder, 2_500_000).unwrap();
+        let ptr_after = unsafe { encoder.open.encoder.as_ptr() };
+        assert_eq!(ptr_before, ptr_after);
+        unsafe {
+            assert_eq!((*ptr_after).bit_rate, 2_500_000);
+            assert_eq!((*ptr_after).rc_max_rate, 2_500_000);
+            assert_eq!((*ptr_after).rc_buffer_size, 2_500_000);
+        }
+    }
+
+    #[test]
     fn single_pass_nv12_matches_two_pass_reference_byte_for_byte() {
         for (width, height, extra_stride, parallel) in [
             (16, 16, 0, false),
@@ -1798,6 +1996,52 @@ mod tests {
                 "UV mismatch for {width}x{height} parallel={parallel}"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_strided_direct_sws_scale() {
+        ffmpeg::init().unwrap();
+        let (width, height) = (1920_u32, 1080_u32);
+        let row_bytes = width as usize * 4;
+        let stride = row_bytes + 64;
+        let bgra = vec![0x5A_u8; stride * height as usize];
+        let mut scaler = ScaleContext::get(
+            Pixel::BGRA,
+            width,
+            height,
+            Pixel::YUV420P,
+            width,
+            height,
+            ScaleFlags::FAST_BILINEAR,
+        )
+        .unwrap();
+        let mut dst = frame::Video::new(Pixel::YUV420P, width, height);
+        let mut staging = frame::Video::new(Pixel::BGRA, width, height);
+        let staging_stride = staging.stride(0);
+
+        let iterations = 60_u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iterations {
+            for row in 0..height as usize {
+                let src_start = row * stride;
+                let dst_start = row * staging_stride;
+                staging.data_mut(0)[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&bgra[src_start..src_start + row_bytes]);
+            }
+            scaler.run(&staging, &mut dst).unwrap();
+        }
+        let staged_us = t0.elapsed().as_micros() as f64 / f64::from(iterations);
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iterations {
+            scale_strided_bgra(&mut scaler, &bgra, stride, height, &mut dst).unwrap();
+        }
+        let direct_us = t1.elapsed().as_micros() as f64 / f64::from(iterations);
+        eprintln!(
+            "10WH_BENCH linux_strided_sws_scale staged_us={staged_us:.1} direct_us={direct_us:.1} speedup={:.2}x",
+            staged_us / direct_us.max(0.1)
+        );
     }
 
     #[test]
