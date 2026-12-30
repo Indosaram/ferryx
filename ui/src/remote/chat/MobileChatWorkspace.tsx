@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ChevronLeft, GitBranch, GitPullRequest } from "lucide-react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { ChevronDown, ChevronLeft, GitBranch, GitPullRequest } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { handleExternalLinkClick, safeExternalUrl } from "../../lib/externalLinks";
 import {
@@ -18,6 +19,7 @@ import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { latestReferenceTokenUsage } from "./referenceWorkGroup";
 import type { VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
 import type { ComposerControlChange, ComposerControlNotice } from "./MobileChatComposer";
+import type { ComposerSettings } from "./composer/ComposerSettingPills";
 import type { ComposerHarnessChoices } from "./composer/composerTypes";
 import type { HeldMessage } from "./referenceQueue";
 import type { FollowUpMessage } from "./referenceFollowUp";
@@ -66,6 +68,33 @@ import {
   type TimelineViewportSnapshot,
 } from "./workspace/timelineScrollAnchoring";
 export { FOLLOW_THRESHOLD_PX } from "./workspace/timelineScrollAnchoring";
+
+/** Virtualize message rows once a thread exceeds this length and has a measured scroll viewport. */
+export const CHAT_VIRTUALIZE_THRESHOLD = 40;
+const CHAT_VIRTUAL_ESTIMATED_ROW_PX = 112;
+const CHAT_VIRTUAL_ROW_GAP_PX = 14;
+const CHAT_VIRTUAL_OVERSCAN = 8;
+
+function resolveMinimapIndexFromMessageIndex(
+  userMessageIndices: readonly number[],
+  targetMessageIndex: number,
+): number | null {
+  if (userMessageIndices.length === 0) return null;
+  let lo = 0;
+  let hi = userMessageIndices.length - 1;
+  let result: number | null = null;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const msgIdx = userMessageIndices[mid]!;
+    if (msgIdx <= targetMessageIndex) {
+      result = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return result;
+}
 
 /**
  * The chat lens over the original pane (plan task 12).
@@ -256,7 +285,7 @@ export interface MobileChatWorkspaceProps {
   readonly backTestId?: string;
   readonly backLabel?: string;
   readonly attachmentPreviewUrl?: (receipt: ReferenceFileReceipt) => string | null;
-  readonly composerLeftControls?: React.ReactNode;
+  readonly composerSettings?: ComposerSettings;
   readonly composerCardHeader?: React.ReactNode;
   readonly composerCardNotice?: React.ReactNode;
   readonly composerCardOverlay?: React.ReactNode;
@@ -606,7 +635,7 @@ const MobileChatWorkspaceBody: React.FC<
   backTestId = "thread-header-back",
   backLabel = "Back",
   attachmentPreviewUrl,
-  composerLeftControls,
+  composerSettings,
   composerCardHeader,
   composerCardNotice,
   composerCardOverlay,
@@ -675,12 +704,67 @@ const MobileChatWorkspaceBody: React.FC<
   const [liveTurnEnded, setLiveTurnEnded] = useState(false);
   // the viewport as it was before this commit, so an older page can be anchored
   const viewportRef = useRef<TimelineViewportSnapshot>(EMPTY_VIEWPORT);
-  // Where the stream is right now, for the minimap's current marker.
-  const [minimapViewport, setMinimapViewport] = useState({
-    scrollTop: 0,
-    viewportHeight: 0,
-    topById: new Map<string, number>(),
+  // Active minimap turn index; only updated when the active turn actually changes.
+  const [minimapCurrentIndex, setMinimapCurrentIndex] = useState<number | null>(null);
+  const minimapCurrentIndexRef = useRef<number | null>(null);
+  const updateMinimapCurrentIndex = useCallback((next: number | null) => {
+    if (next !== minimapCurrentIndexRef.current) {
+      minimapCurrentIndexRef.current = next;
+      setMinimapCurrentIndex(next);
+    }
+  }, []);
+
+  const messageIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < messages.length; i += 1) {
+      map.set(messages[i]!.id, i);
+    }
+    return map;
+  }, [messages]);
+  const minimapMessages = useMemo(
+    () => messages.filter((msg) => msg.customContent === undefined),
+    [messages],
+  );
+  const minimapItems = useMemo(() => deriveTimelineMinimapItems(minimapMessages), [minimapMessages]);
+  const minimapUserMessageIndices = useMemo(() => {
+    const indices: number[] = [];
+    for (const item of minimapItems) {
+      const idx = messageIndexById.get(item.id);
+      if (idx !== undefined) indices.push(idx);
+    }
+    return indices;
+  }, [minimapItems, messageIndexById]);
+
+  const [hasScrollViewport, setHasScrollViewport] = useState(true);
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const syncHeight = () => {
+      const height = el.clientHeight || el.getBoundingClientRect().height;
+      const next = height > 0;
+      setHasScrollViewport((prev) => (prev === next ? prev : next));
+    };
+    syncHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const shouldVirtualize = messages.length > CHAT_VIRTUALIZE_THRESHOLD && hasScrollViewport;
+  const rowVirtualizer = useVirtualizer({
+    count: shouldVirtualize ? messages.length : 0,
+    enabled: shouldVirtualize,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => CHAT_VIRTUAL_ESTIMATED_ROW_PX,
+    gap: CHAT_VIRTUAL_ROW_GAP_PX,
+    overscan: CHAT_VIRTUAL_OVERSCAN,
+    initialRect: { width: 800, height: 640 },
+    getItemKey: (index) => messages[index]?.id ?? index,
   });
+  const virtualItems = shouldVirtualize ? rowVirtualizer.getVirtualItems() : [];
+  const useVirtualizedList = shouldVirtualize && virtualItems.length > 0;
+
   // t3code's visit model: messages that arrived while the reader was scrolled away stay
   // unread, and one divider marks where they begin.
   const [visit, setVisit] = useState<ThreadVisitState>(EMPTY_VISIT);
@@ -689,14 +773,21 @@ const MobileChatWorkspaceBody: React.FC<
   }, [messages, isAtBottom]);
 
   // Only a press on the pill animates; following a stream jumps, and reduced motion never animates.
-  const scrollToBottom = useCallback((smooth = false) => {
-    if (messagesEndRef.current) {
-      messagesEndRef.current.scrollIntoView({
-        behavior: smooth && !prefersReducedMotion() ? "smooth" : "auto",
-        block: "end",
-      });
-    }
-  }, []);
+  const scrollToBottom = useCallback(
+    (smooth = false) => {
+      const behavior: ScrollBehavior = smooth && !prefersReducedMotion() ? "smooth" : "auto";
+      if (useVirtualizedList && messages.length > 0) {
+        rowVirtualizer.scrollToIndex(messages.length - 1, { align: "end", behavior: "auto" });
+      }
+      if (messagesEndRef.current) {
+        messagesEndRef.current.scrollIntoView({
+          behavior,
+          block: "end",
+        });
+      }
+    },
+    [useVirtualizedList, messages.length, rowVirtualizer],
+  );
 
   const minimapRafRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -718,18 +809,50 @@ const MobileChatWorkspaceBody: React.FC<
         minimapRafRef.current = null;
         const container = scrollContainerRef.current;
         if (!container || !minimapVisible()) return;
+        if (minimapItems.length === 0) {
+          updateMinimapCurrentIndex(null);
+          return;
+        }
+        if (shouldVirtualize) {
+          const vItems = rowVirtualizer.getVirtualItems();
+          if (vItems.length === 0) {
+            updateMinimapCurrentIndex(null);
+            return;
+          }
+          const midLine = container.scrollTop + container.clientHeight / 2;
+          let activeMsgIndex = vItems[0]!.index;
+          for (let i = 0; i < vItems.length; i += 1) {
+            const item = vItems[i]!;
+            if (item.start <= midLine) {
+              activeMsgIndex = item.index;
+            } else {
+              break;
+            }
+          }
+          updateMinimapCurrentIndex(
+            resolveMinimapIndexFromMessageIndex(minimapUserMessageIndices, activeMsgIndex),
+          );
+          return;
+        }
         const topById = new Map<string, number>();
         const containerRect = container.getBoundingClientRect();
         for (const node of Array.from(container.querySelectorAll<HTMLElement>("[data-message-id]"))) {
           const id = node.dataset.messageId;
           if (id) topById.set(id, node.getBoundingClientRect().top - containerRect.top + container.scrollTop);
         }
-        setMinimapViewport({ scrollTop: container.scrollTop, viewportHeight: container.clientHeight, topById });
+        updateMinimapCurrentIndex(
+          resolveTimelineMinimapCurrentIndex({
+            items: minimapItems,
+            topById,
+            scrollTop: container.scrollTop,
+            viewportHeight: container.clientHeight,
+          }),
+        );
       });
     }
     setIsAtBottom(atBottom);
     setShowScrollPill(!atBottom);
-  }, [messages]);
+  }, [messages, minimapItems, minimapUserMessageIndices, rowVirtualizer, shouldVirtualize, updateMinimapCurrentIndex]);
 
   useEffect(() => {
     const wasRunning = wasRunningRef.current;
@@ -833,11 +956,31 @@ const MobileChatWorkspaceBody: React.FC<
     });
   }, []);
 
-  const navigateToMessage = useCallback((messageId: string) => {
-    const el = scrollContainerRef.current;
-    const target = el?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(messageId)}"]`);
-    target?.scrollIntoView({ block: "start" });
-  }, []);
+  const navigateToMessage = useCallback(
+    (messageId: string) => {
+      if (shouldVirtualize) {
+        const index = messageIndexById.get(messageId);
+        if (index !== undefined) {
+          rowVirtualizer.scrollToIndex(index, { align: "start" });
+          return;
+        }
+      }
+      const el = scrollContainerRef.current;
+      const target = el?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(messageId)}"]`);
+      target?.scrollIntoView({ block: "start" });
+    },
+    [shouldVirtualize, messageIndexById, rowVirtualizer],
+  );
+
+  const threadFind = useThreadFind();
+  const activeFindMessageId = threadFind?.active?.messageId;
+  useEffect(() => {
+    if (!shouldVirtualize || !activeFindMessageId) return;
+    const index = messageIndexById.get(activeFindMessageId);
+    if (index !== undefined) {
+      rowVirtualizer.scrollToIndex(index, { align: "center" });
+    }
+  }, [shouldVirtualize, activeFindMessageId, messageIndexById, rowVirtualizer]);
 
   // A cited selection goes into the message box, not the clipboard: the reader is annotating
   // the prompt they are about to send.
@@ -897,11 +1040,6 @@ const MobileChatWorkspaceBody: React.FC<
       return kept.calls;
     };
   }, [toolCallVisibility]);
-  const minimapMessages = useMemo(
-    () => messages.filter((msg) => msg.customContent === undefined),
-    [messages],
-  );
-  const minimapItems = useMemo(() => deriveTimelineMinimapItems(minimapMessages), [minimapMessages]);
   const tokenUsage = useMemo(() => (desktop ? latestReferenceTokenUsage(messages) : null), [desktop, messages]);
   const resolvedHeaderSubtitle = headerSubtitle
     ? headerSubtitle
@@ -922,6 +1060,12 @@ const MobileChatWorkspaceBody: React.FC<
     }
     return -1;
   })();
+  // The turn is as old as the message that opened it, however late this view was opened.
+  const liveTurnStartedAt = (() => {
+    const opened = isRunning ? [...messages].reverse().find((message) => message.role === "user")?.timestamp : undefined;
+    const at = opened === undefined ? Number.NaN : new Date(opened).getTime();
+    return Number.isFinite(at) ? at : null;
+  })();
   const liveTurnState: ActivityState | undefined = isRunning
     ? activityState === "idle"
       ? undefined
@@ -931,16 +1075,18 @@ const MobileChatWorkspaceBody: React.FC<
       : undefined;
 
   // The header's branch and pull-request chips; the phone, whose top bar replaces the header, draws them in a row.
+  // The header already names the checkout, so a branch of the same name says nothing new.
+  const branchChip = headerBranch && headerBranch !== worktreeLabel?.trim() ? headerBranch : null;
   const checkoutChips = (
     <>
-    {headerBranch ? (
+    {branchChip ? (
       <span
         data-testid="chat-header-branch"
-        title={headerBranch}
+        title={branchChip}
         className="inline-flex h-6 max-w-[10rem] shrink-0 items-center gap-1 rounded-md border border-chat-border bg-chat-surface px-1.5 font-mono text-[11px] text-chat-foreground-secondary"
       >
         <GitBranch aria-hidden="true" className="size-3 shrink-0" />
-        <span className="truncate">{headerBranch}</span>
+        <span className="truncate">{branchChip}</span>
       </span>
     ) : null}
 
@@ -1089,7 +1235,8 @@ const MobileChatWorkspaceBody: React.FC<
 
         {/* In a narrow column the activity gives way first: the actions stay inside the header. */}
         <div className="flex min-w-0 items-center gap-1.5">
-          {activityState !== "idle" && (
+          {/* The conversation already says it at its end while a turn runs. */}
+          {activityState !== "idle" && !isRunning && (
             <div className="min-w-0 overflow-hidden">
               <ActivityIndicator state={activityState} label={activityLabel} />
             </div>
@@ -1116,7 +1263,7 @@ const MobileChatWorkspaceBody: React.FC<
       </header>
       )}
 
-      {!showHeader && !desktop && (headerBranch || headerPr) ? (
+      {!showHeader && !desktop && (branchChip || headerPr) ? (
         <div data-testid="chat-checkout-row" className="flex shrink-0 items-center gap-1.5 border-b border-chat-border px-3 py-1">
           {checkoutChips}
         </div>
@@ -1248,47 +1395,118 @@ const MobileChatWorkspaceBody: React.FC<
           </div>
         ) : (
           <>
-            {messages.map((msg, index) => (
-              <div key={msg.id} data-message-id={msg.id} data-timeline-row-kind="message" className="last:[&_article]:mb-0">
-                {visit.watermarkId === msg.id ? <ThreadVisitWatermark /> : null}
-                <MobileChatMessage
-                  id={msg.id}
-                  role={msg.role}
-                  content={msg.content}
-                  timestamp={msg.timestamp}
-                  lastActivityAt={msg.lastActivityAt}
-                  avatarUrl={msg.avatarUrl}
-                  senderName={msg.senderName}
-                  attachments={msg.attachments}
-                  toolCalls={visibleToolCalls(msg.toolCalls)}
-                  // The live turn is the last assistant row: it is the one whose end is announced.
-                  // A row that carries its own state keeps it.
-                  activityState={
-                    msg.activityState ??
-                    (index === lastAssistantIndex ? liveTurnState : undefined)
-                  }
-                  activityLabel={msg.activityLabel}
-                  isStreaming={msg.isStreaming}
-                  durationLabel={msg.durationLabel}
-                  durationStartedAt={msg.durationStartedAt}
-                  pending={msg.pending ?? msg.id.startsWith("pending-")}
-                  referenceParts={msg.referenceParts}
-                  referenceSource={msg.referenceSource}
-                  referenceMeta={msg.referenceMeta}
-                  referenceContext={referenceContext}
-                  isTurnFinalReply={msg.isTurnFinalReply ?? finalIds.has(msg.id)}
-                  customContent={msg.customContent}
-                  headerSlot={msg.headerSlot}
-                  footerSlot={msg.footerSlot}
-                  turnTestId={msg.turnTestId}
-                  turnStatus={msg.turnStatus}
-                  {...messageParity}
-                />
+            {useVirtualizedList ? (
+              <div
+                data-testid="chat-virtual-list"
+                style={{
+                  height: `${rowVirtualizer.getTotalSize()}px`,
+                  position: "relative",
+                  width: "100%",
+                }}
+              >
+                {virtualItems.map((virtualRow) => {
+                  const index = virtualRow.index;
+                  const msg = messages[index];
+                  if (!msg) return null;
+                  return (
+                    <div
+                      key={virtualRow.key}
+                      data-index={index}
+                      ref={rowVirtualizer.measureElement}
+                      data-message-id={msg.id}
+                      data-timeline-row-kind="message"
+                      className="last:[&_article]:mb-0"
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        transform: `translateY(${virtualRow.start}px)`,
+                      }}
+                    >
+                      {visit.watermarkId === msg.id ? <ThreadVisitWatermark /> : null}
+                      <MobileChatMessage
+                        id={msg.id}
+                        role={msg.role}
+                        content={msg.content}
+                        timestamp={msg.timestamp}
+                        lastActivityAt={msg.lastActivityAt}
+                        avatarUrl={msg.avatarUrl}
+                        senderName={msg.senderName}
+                        attachments={msg.attachments}
+                        toolCalls={visibleToolCalls(msg.toolCalls)}
+                        activityState={
+                          msg.activityState ??
+                          (index === lastAssistantIndex ? liveTurnState : undefined)
+                        }
+                        activityLabel={msg.activityLabel}
+                        activityStartedAt={index === lastAssistantIndex ? liveTurnStartedAt : null}
+                        agentType={agentType}
+                        isStreaming={msg.isStreaming}
+                        durationLabel={msg.durationLabel}
+                        durationStartedAt={msg.durationStartedAt}
+                        pending={msg.pending ?? msg.id.startsWith("pending-")}
+                        referenceParts={msg.referenceParts}
+                        referenceSource={msg.referenceSource}
+                        referenceMeta={msg.referenceMeta}
+                        referenceContext={referenceContext}
+                        isTurnFinalReply={msg.isTurnFinalReply ?? finalIds.has(msg.id)}
+                        customContent={msg.customContent}
+                        headerSlot={msg.headerSlot}
+                        footerSlot={msg.footerSlot}
+                        turnTestId={msg.turnTestId}
+                        turnStatus={msg.turnStatus}
+                        {...messageParity}
+                      />
+                    </div>
+                  );
+                })}
               </div>
-            ))}
+            ) : (
+              messages.map((msg, index) => (
+                <div key={msg.id} data-message-id={msg.id} data-timeline-row-kind="message" className="last:[&_article]:mb-0">
+                  {visit.watermarkId === msg.id ? <ThreadVisitWatermark /> : null}
+                  <MobileChatMessage
+                    id={msg.id}
+                    role={msg.role}
+                    content={msg.content}
+                    timestamp={msg.timestamp}
+                    lastActivityAt={msg.lastActivityAt}
+                    avatarUrl={msg.avatarUrl}
+                    senderName={msg.senderName}
+                    attachments={msg.attachments}
+                    toolCalls={visibleToolCalls(msg.toolCalls)}
+                    // The live turn is the last assistant row: it is the one whose end is announced.
+                    // A row that carries its own state keeps it.
+                    activityState={
+                      msg.activityState ??
+                      (index === lastAssistantIndex ? liveTurnState : undefined)
+                    }
+                    activityLabel={msg.activityLabel}
+                    activityStartedAt={index === lastAssistantIndex ? liveTurnStartedAt : null}
+                    agentType={agentType}
+                    isStreaming={msg.isStreaming}
+                    durationLabel={msg.durationLabel}
+                    durationStartedAt={msg.durationStartedAt}
+                    pending={msg.pending ?? msg.id.startsWith("pending-")}
+                    referenceParts={msg.referenceParts}
+                    referenceSource={msg.referenceSource}
+                    referenceMeta={msg.referenceMeta}
+                    referenceContext={referenceContext}
+                    isTurnFinalReply={msg.isTurnFinalReply ?? finalIds.has(msg.id)}
+                    customContent={msg.customContent}
+                    headerSlot={msg.headerSlot}
+                    footerSlot={msg.footerSlot}
+                    turnTestId={msg.turnTestId}
+                    turnStatus={msg.turnStatus}
+                    {...messageParity}
+                  />
+                </div>
+              ))
+            )}
             {unanswered && liveTurnState ? (
               <div data-testid="chat-unanswered-activity" className="py-2">
-                <ActivityIndicator state={liveTurnState} label={activityLabel} />
+                <ActivityIndicator state={liveTurnState} label={activityLabel} agentType={agentType} startedAt={liveTurnStartedAt} />
               </div>
             ) : null}
           </>
@@ -1301,21 +1519,16 @@ const MobileChatWorkspaceBody: React.FC<
 
       <TimelineMinimap
         messages={minimapMessages}
-        currentIndex={resolveTimelineMinimapCurrentIndex({
-          items: minimapItems,
-          topById: minimapViewport.topById,
-          scrollTop: minimapViewport.scrollTop,
-          viewportHeight: minimapViewport.viewportHeight,
-        })}
+        currentIndex={minimapCurrentIndex}
         onNavigate={navigateToMessage}
       />
 
       {/* With the keyboard up a phone leaves about 340px here: 60% holds the message box at its full
-          height there, buttons included. */}
-      <footer className="relative z-20 flex max-h-[60%] shrink-0 flex-col">
+          height there, buttons included. A waiting decision takes more, so its answers show too. */}
+      <footer className={cn("relative z-20 flex shrink-0 flex-col", decisionItems.length > 0 ? "max-h-[75%]" : "max-h-[60%]")}>
         <div className="relative flex min-h-0 flex-col">
           {showScrollPill && (
-            <div className="absolute -top-14 right-3 z-20">
+            <div className={cn("absolute z-20", desktop ? "-top-10 left-1/2 -translate-x-1/2" : "-top-14 right-3")}>
               <button
                 type="button"
                 data-testid="scroll-to-latest-pill"
@@ -1329,13 +1542,13 @@ const MobileChatWorkspaceBody: React.FC<
                   dc.scrollPill,
                 )}
               >
-                <ArrowDown aria-hidden="true" className="size-4" />
-                <span>Scroll to latest</span>
+                <ChevronDown aria-hidden="true" className="size-4" />
+                <span>Scroll to end</span>
               </button>
             </div>
           )}
           {/* Scrolls on its own when the keyboard and large text leave less room than the composer needs. */}
-          <div className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain", dc.footerGutter)}>
+          <div className={cn("flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain", dc.footerGutter)}>
           <ContinuationStrip
             offers={continuationOffers}
             modes={continuationOffers ? undefined : continuationModes}
@@ -1343,7 +1556,8 @@ const MobileChatWorkspaceBody: React.FC<
             onContinue={onContinueInNewPane}
           />
           {decisionItems.length > 0 ? (
-            <div data-testid="chat-decision-dock" className={dc.decisionDock}>
+            // The card gives up height and scrolls inside, so the message box under it stays whole.
+            <div data-testid="chat-decision-dock" className={cn("flex min-h-36 flex-col has-[[data-folded]]:min-h-0 has-[[data-folded]]:shrink-0", dc.decisionDock)}>
               <DockedDecisionShelf items={decisionItems} />
             </div>
           ) : null}
@@ -1390,7 +1604,7 @@ const MobileChatWorkspaceBody: React.FC<
             dictationSuspended={dictationSuspended}
             hostStt={hostStt}
             keyboardOpen={keyboardOpen}
-            leftControls={composerLeftControls}
+            settings={composerSettings}
             cardHeader={composerCardHeader}
             cardNotice={composerCardNotice}
             cardOverlay={composerCardOverlay}

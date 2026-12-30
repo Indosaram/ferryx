@@ -68,16 +68,29 @@ impl TurnSigns {
     fn read(
         state: &super::state::RemoteGatewayState,
         observation: &crate::agent_control::events::AgentObservation,
+        known_screen_working: Option<bool>,
     ) -> Self {
         use super::server::agent_control_service::agent_present;
 
         let session_id = &observation.session_id;
         // Only a working session is judged; another's screen is not worth reading.
-        let screen = match observation.state {
-            ferryx_agent_control_proto::AgentControlState::Working => state
-                .terminal_service
-                .output_hub()
-                .visible_screen_text(session_id),
+        // When `local_fleet_session` already observed this session and computed
+        // `screen_working`, reuse it instead of running `DetectionEngine::detect` twice.
+        let screen_working = match observation.state {
+            ferryx_agent_control_proto::AgentControlState::Working => {
+                known_screen_working.or_else(|| {
+                    state
+                        .terminal_service
+                        .output_hub()
+                        .visible_screen_text(session_id)
+                        .map(|screen| {
+                            crate::daemon::agent_observer::screen_shows_turn(
+                                &screen.text,
+                                &screen.title,
+                            )
+                        })
+                })
+            }
             _ => None,
         };
         Self {
@@ -88,9 +101,7 @@ impl TurnSigns {
                 Some(hub.visible_screen_text(session_id)?.text)
             }),
             output_at_ms: state.agent_observers.last_output(session_id),
-            screen_working: screen.map(|screen| {
-                crate::daemon::agent_observer::screen_shows_turn(&screen.text, &screen.title)
-            }),
+            screen_working,
         }
     }
 }
@@ -553,7 +564,11 @@ pub async fn serve(
                 } else {
                     (None, false)
                 };
-                let signs = TurnSigns::read(&state, &observation);
+                let signs = TurnSigns::read(
+                    &state,
+                    &observation,
+                    session.as_ref().and_then(|entry| entry.screen_working),
+                );
                 if out_tx
                     .send(PanelWork {
                         observation,
@@ -1301,5 +1316,28 @@ mod panel_frame_tests {
             !transitions.moved(&acked),
             "the same read reading is not news twice"
         );
+    }
+
+    #[test]
+    fn turn_signs_reuses_known_screen_working_for_working_and_keeps_none_otherwise() {
+        let state = super::super::state::RemoteGatewayState::new(
+            Arc::new(crate::terminal::TerminalService::default()),
+            crate::worktree::WorkspaceRegistry::new(),
+        );
+        let mut working = observation();
+        working.state = AgentControlState::Working;
+        // Session has no screen registered in the terminal hub, so without reusing
+        // `known_screen_working` this would return `None`.
+        let reused = TurnSigns::read(&state, &working, Some(true));
+        assert_eq!(reused.screen_working, Some(true));
+
+        let reused_false = TurnSigns::read(&state, &working, Some(false));
+        assert_eq!(reused_false.screen_working, Some(false));
+
+        // Non-Working observations must still yield `None` even when a known value is supplied.
+        let mut idle = observation();
+        idle.state = AgentControlState::Idle;
+        let idle_signs = TurnSigns::read(&state, &idle, Some(true));
+        assert_eq!(idle_signs.screen_working, None);
     }
 }

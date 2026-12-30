@@ -346,4 +346,25 @@ describe("isStrongUrlMatch", () => {
     ], nfc);
     expect(hits).toHaveLength(1);
   });
+
+  it("keeps exact scoring parity across ASCII fast-path, boundary delimiters, and Unicode NFC/NFD inputs", () => {
+    // Exact (100), prefix (80), word-boundary (60: /, ., -, _, space, tab), substring (40), subsequence (20).
+    expect(fuzzyMatchScore("github", "github")).toBe(100);
+    expect(fuzzyMatchScore("git", "github.com")).toBe(80);
+    expect(fuzzyMatchScore("ferryx", "https://github.com/ferryx/app")).toBe(60);
+    expect(fuzzyMatchScore("api", "docs.api.example.com")).toBe(60);
+    expect(fuzzyMatchScore("bar", "foo-bar-baz")).toBe(60);
+    expect(fuzzyMatchScore("bar", "foo_bar_baz")).toBe(60);
+    expect(fuzzyMatchScore("bar", "foo\tbar")).toBe(60);
+    expect(fuzzyMatchScore("hub", "github.com")).toBe(40);
+    expect(fuzzyMatchScore("ghb", "github")).toBe(20);
+    expect(fuzzyMatchScore("zzz", "github.com")).toBe(0);
+
+    // Unicode NFC vs NFD (Latin accented + Korean Hangul) must score identically.
+    const cafeNfc = "caf\u00e9";
+    const cafeNfd = "cafe\u0301";
+    expect(fuzzyMatchScore(cafeNfc, cafeNfd)).toBe(100);
+    expect(fuzzyMatchScore(cafeNfd, `${cafeNfc} latte`)).toBe(80);
+    expect(fuzzyMatchScore(cafeNfc, `best/${cafeNfd}`)).toBe(60);
+  });
 });

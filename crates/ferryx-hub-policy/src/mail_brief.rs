@@ -6,6 +6,7 @@
 //! no tools: the mail is untrusted text, so it must never reach an agent turn that can act.
 //! Any failure leaves the alert as it was; a brief never delays or blocks the alert itself.
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -87,10 +88,12 @@ async fn read_mail(email_id: &str) -> Option<String> {
 /// Mail text for the model: link targets and bare URLs removed (they carry no meaning and
 /// waste the budget), whitespace collapsed, home paths and token shapes scrubbed, capped.
 pub fn prompt_body(raw: &str) -> String {
-    let links = regex::Regex::new(r"\]\([^)\s]*\)").expect("static regex");
-    let urls = regex::Regex::new(r"https?://\S+").expect("static regex");
-    let text = links.replace_all(raw, "]");
-    let text = urls.replace_all(&text, "");
+    static LINKS_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\]\([^)\s]*\)").expect("static regex"));
+    static URLS_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"https?://\S+").expect("static regex"));
+    let text = LINKS_RE.replace_all(raw, "]");
+    let text = URLS_RE.replace_all(&text, "");
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -181,6 +184,31 @@ fn endpoint_from_home(spec: &str) -> Option<Endpoint> {
 }
 
 #[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
+fn is_loopback_url(url: &str) -> bool {
+    let host = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]")
+}
+
+#[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
+fn http_client(base_url: &str) -> &'static reqwest::Client {
+    if is_loopback_url(base_url) {
+        static LOOPBACK: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        LOOPBACK.get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+    } else {
+        static DEFAULT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        DEFAULT.get_or_init(reqwest::Client::new)
+    }
+}
+
+#[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
 async fn complete(endpoint: &Endpoint, body: &str) -> Option<String> {
     let tag = fence_tag();
     let request = serde_json::json!({
@@ -192,12 +220,10 @@ async fn complete(endpoint: &Endpoint, body: &str) -> Option<String> {
         "max_tokens": 400,
         "temperature": 0.2
     });
-    let client = reqwest::Client::builder()
-        .timeout(MODEL_TIMEOUT)
-        .build()
-        .ok()?;
+    let client = http_client(&endpoint.base_url);
     let response = client
         .post(format!("{}/chat/completions", endpoint.base_url))
+        .timeout(MODEL_TIMEOUT)
         .bearer_auth(&endpoint.api_key)
         .json(&request)
         .send()
@@ -303,5 +329,19 @@ mod tests {
         assert_eq!(endpoint_from_models(&models, "other/m"), None);
         assert_eq!(endpoint_from_models(&models, "missing/m"), None);
         assert_eq!(endpoint_from_models(&models, "no-slash"), None);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_prompt_body_lazylock_regex() {
+        let sample = "Hello\n\n[Review](https://example.com/pr/123?token=abc)\n────\nSee https://example.com/build/456 and sk-secret1234567890\n".repeat(10);
+        let start = std::time::Instant::now();
+        let mut total_len = 0usize;
+        for _ in 0..5_000 {
+            total_len += prompt_body(&sample).len();
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(total_len > 0);
+        println!("10WH_BENCH mail_brief_prompt_body iters=5000 total_ms={elapsed_ms:.2}");
     }
 }

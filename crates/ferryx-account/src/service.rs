@@ -939,10 +939,10 @@ fn require_user(state: &AccountState, headers: &HeaderMap) -> Result<UserRecord,
     let token = bearer(headers)
         .ok_or_else(|| ApiError::unauthorized("UNAUTHORIZED", "missing bearer token"))?;
     let now = now_secs();
-    state.read(|store| {
-        store
-            .user_for_session(&token, now)
-            .cloned()
+    let hash = token_hash(&token);
+    super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+        super::store::store_sqlite::codec::load_user_for_session_hash(conn, &hash, now)
+            .map_err(ApiError::internal)?
             .ok_or_else(|| ApiError::unauthorized("UNAUTHORIZED", "unknown or expired session"))
     })
 }
@@ -959,12 +959,9 @@ pub fn try_machine_for_owner(
     user_id: &str,
     machine_id: &str,
 ) -> Result<Option<MachineRecord>, ApiError> {
-    state.read(|store| {
-        Ok(store
-            .machines
-            .values()
-            .find(|m| m.machine_id == machine_id && m.owner_user_id == user_id)
-            .cloned())
+    super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+        super::store::store_sqlite::codec::load_machine_for_owner(conn, user_id, machine_id)
+            .map_err(ApiError::internal)
     })
 }
 
@@ -986,12 +983,9 @@ pub fn try_enrolled_machine_by_id(
     state: &AccountState,
     machine_id: &str,
 ) -> Result<Option<MachineRecord>, ApiError> {
-    state.read(|store| {
-        Ok(store
-            .machines
-            .values()
-            .find(|m| m.machine_id == machine_id)
-            .cloned())
+    super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+        super::store::store_sqlite::codec::load_machine_by_id(conn, machine_id)
+            .map_err(ApiError::internal)
     })
 }
 
@@ -2055,7 +2049,58 @@ pub(crate) fn authenticate_account_reader(
     method: &str,
     path: &str,
 ) -> Result<UserRecord, ApiError> {
-    state.read(|store| account_reader_in_store(store, headers, method, path))
+    let now = now_secs();
+    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        let Some(token) = bearer(headers) else {
+            return Err(ApiError::unauthorized(
+                "UNAUTHORIZED",
+                "unknown or expired session",
+            ));
+        };
+        let hash = token_hash(&token);
+        return super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+            super::store::store_sqlite::codec::load_user_for_session_hash(conn, &hash, now)
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::unauthorized("UNAUTHORIZED", "unknown or expired session"))
+        });
+    }
+    use crate::peer_record as pr;
+    let Some(id) = header_str(headers, pr::PEER_AUTH_MACHINE_HEADER) else {
+        return Err(ApiError::unauthorized(
+            "UNAUTHORIZED",
+            "missing bearer token",
+        ));
+    };
+    let refused = || {
+        ApiError::unauthorized(
+            "MACHINE_AUTH_REQUIRED",
+            "valid enrolled machine signature required",
+        )
+    };
+    let timestamp = header_str(headers, pr::PEER_AUTH_TS_HEADER)
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(refused)?;
+    let signature = header_str(headers, pr::PEER_AUTH_SIG_HEADER).ok_or_else(refused)?;
+    if timestamp.abs_diff(now) > PEER_RECORD_CLOCK_SKEW_SECS {
+        return Err(refused());
+    }
+    let nonce = format!("ferryx-account-machine-v1:{id}:{method}:{path}");
+    super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+        let machine = super::store::store_sqlite::codec::load_machine_by_id(conn, id)
+            .map_err(ApiError::internal)?
+            .ok_or_else(refused)?;
+        if !ferryx_remote_core::auth::verify_machine_signature(
+            &machine.public_key,
+            &nonce,
+            timestamp,
+            signature,
+        ) {
+            return Err(refused());
+        }
+        super::store::store_sqlite::codec::load_user_by_id(conn, &machine.owner_user_id)
+            .map_err(ApiError::internal)?
+            .ok_or_else(refused)
+    })
 }
 
 /// Owners whose machines `user_id` may list and revoke: themselves, plus every member of their
@@ -2474,10 +2519,19 @@ pub async fn get_peer_record(
 }
 
 pub fn owner_stopped_at(state: &AccountState, user_id: &str) -> Option<u64> {
-    state
-        .read(|store| Ok(owner_stopped_at_in_store(store, user_id)))
-        .ok()
-        .flatten()
+    super::store::store_sqlite::lease_read(&state.data_dir, |conn| {
+        let owner_key =
+            match super::store::store_sqlite::codec::load_primary_org_membership(conn, user_id)? {
+                Some((org_id, _)) => format!("org:{org_id}"),
+                None => user_id.to_string(),
+            };
+        Ok::<_, String>(
+            super::store::store_sqlite::codec::load_billing_state(conn, &owner_key)?
+                .and_then(|b| b.stopped_at),
+        )
+    })
+    .ok()
+    .flatten()
 }
 
 pub fn owner_stopped_at_in_store(store: &AccountStore, user_id: &str) -> Option<u64> {

@@ -245,12 +245,7 @@ async fn lookup_machine(
     let state = state.clone();
     let machine_id = machine_id.to_string();
     offload(move || {
-        let store = load_store(&state)?;
-        store
-            .machines
-            .values()
-            .find(|machine| machine.machine_id == machine_id)
-            .cloned()
+        crate::service::try_enrolled_machine_by_id(&state, &machine_id)?
             .ok_or_else(|| not_found("no such machine on this account service"))
     })
     .await
@@ -451,9 +446,14 @@ struct OwnerEvaluation {
     manage_url: Option<String>,
 }
 
-fn evaluate_owner(store: &AccountStore, scope: &OwnerScope, now: u64) -> OwnerEvaluation {
-    let records = owner_subscriptions(store, scope);
-    let base = pick_base_subscription(&records, now);
+fn evaluate_owner_from_parts(
+    scope: &OwnerScope,
+    records: &[&SubscriptionRecord],
+    machines_used: u32,
+    previous: Option<&BillingStateRecord>,
+    now: u64,
+) -> OwnerEvaluation {
+    let base = pick_base_subscription(records, now);
     let (plan, status, ends_at, seats, base_packs, manage_url) = match base {
         Some(record) => (
             parse_plan_key(&record.plan_key).unwrap_or(PlanKey::Free),
@@ -507,7 +507,6 @@ fn evaluate_owner(store: &AccountStore, scope: &OwnerScope, now: u64) -> OwnerEv
         status
     };
 
-    let previous = store.billing_states.get(&scope.owner_key);
     let prev_grace = previous.and_then(|record| record.grace_started_at);
     let prev_stopped = previous.and_then(|record| record.stopped_at);
 
@@ -517,7 +516,7 @@ fn evaluate_owner(store: &AccountStore, scope: &OwnerScope, now: u64) -> OwnerEv
         host_packs,
         status,
         ends_at,
-        machines_used: machines_used(store, scope),
+        machines_used,
         grace_started_at: prev_grace,
     };
     let entitlement = evaluate(&snapshot, now);
@@ -537,6 +536,120 @@ fn evaluate_owner(store: &AccountStore, scope: &OwnerScope, now: u64) -> OwnerEv
         stopped_at,
         manage_url,
     }
+}
+
+fn evaluate_owner(store: &AccountStore, scope: &OwnerScope, now: u64) -> OwnerEvaluation {
+    let records = owner_subscriptions(store, scope);
+    let previous = store.billing_states.get(&scope.owner_key);
+    evaluate_owner_from_parts(scope, &records, machines_used(store, scope), previous, now)
+}
+
+fn prev_entitlement_status(previous: Option<&BillingStateRecord>) -> EntitlementStatus {
+    previous
+        .map(|b| {
+            if b.stopped_at.is_some() {
+                EntitlementStatus::Stopped
+            } else if b.grace_started_at.is_some() {
+                EntitlementStatus::PastDue
+            } else {
+                EntitlementStatus::Ok
+            }
+        })
+        .unwrap_or(EntitlementStatus::Ok)
+}
+
+fn billing_state_needs_write(
+    previous: Option<&BillingStateRecord>,
+    evaluation: &OwnerEvaluation,
+) -> bool {
+    match previous {
+        Some(prev) => {
+            prev.grace_started_at != evaluation.grace_started_at
+                || prev.stopped_at != evaluation.stopped_at
+        }
+        None => evaluation.entitlement.status != EntitlementStatus::Ok,
+    }
+}
+
+fn owner_scope_on_connection(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+) -> Result<OwnerScope, String> {
+    use crate::store::store_sqlite::codec;
+    match codec::load_primary_org_membership(conn, user_id)? {
+        Some((org_id, role)) => {
+            let mut user_ids = codec::load_org_member_user_ids(conn, &org_id)?;
+            if user_ids.is_empty() {
+                user_ids.push(user_id.to_string());
+            }
+            Ok(OwnerScope {
+                owner_key: format!("org:{org_id}"),
+                org_id: Some(org_id),
+                owner_user_id: user_id.to_string(),
+                user_ids,
+                role: Some(role),
+            })
+        }
+        None => Ok(OwnerScope {
+            owner_key: user_id.to_string(),
+            org_id: None,
+            owner_user_id: user_id.to_string(),
+            user_ids: vec![user_id.to_string()],
+            role: None,
+        }),
+    }
+}
+
+fn evaluate_user_on_connection(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+    now: u64,
+) -> Result<(OwnerEvaluation, EntitlementStatus, bool), String> {
+    use crate::store::store_sqlite::codec;
+    let scope = owner_scope_on_connection(conn, user_id)?;
+    let subscriptions = match scope.org_id.as_deref() {
+        Some(org_id) => codec::load_subscriptions_for_org(conn, org_id)?,
+        None => codec::load_subscriptions_for_user(conn, &scope.owner_user_id)?,
+    };
+    let mut used: u32 = 0;
+    for uid in &scope.user_ids {
+        used = used.saturating_add(codec::count_machines_for_user(conn, uid)?);
+    }
+    let previous = codec::load_billing_state(conn, &scope.owner_key)?;
+    let prev_status = prev_entitlement_status(previous.as_ref());
+    let sub_refs: Vec<&SubscriptionRecord> = subscriptions.iter().collect();
+    let evaluation = evaluate_owner_from_parts(&scope, &sub_refs, used, previous.as_ref(), now);
+    let needs_write = billing_state_needs_write(previous.as_ref(), &evaluation);
+    Ok((evaluation, prev_status, needs_write))
+}
+
+fn evaluate_and_persist_with_prev(
+    state: &AccountState,
+    user_id: &str,
+    now: u64,
+) -> Result<(OwnerEvaluation, EntitlementStatus), ApiError> {
+    use crate::store::store_sqlite::{self, codec};
+    let (evaluation, prev_status, needs_write) =
+        store_sqlite::lease_read(&state.data_dir, |conn| {
+            evaluate_user_on_connection(conn, user_id, now).map_err(ApiError::internal)
+        })?;
+    if !needs_write || state.is_read_only() {
+        return Ok((evaluation, prev_status));
+    }
+    store_sqlite::lease_transaction(&state.data_dir, |tx| {
+        let (evaluation, prev_status, needs_write) =
+            evaluate_user_on_connection(tx, user_id, now).map_err(ApiError::internal)?;
+        if needs_write {
+            codec::upsert_billing_state(
+                tx,
+                &evaluation.scope.owner_key,
+                evaluation.grace_started_at,
+                evaluation.stopped_at,
+            )
+            .map_err(ApiError::internal)?;
+        }
+        Ok((evaluation, prev_status))
+    })
 }
 
 fn persist_owner_evaluation(store: &mut AccountStore, evaluation: &OwnerEvaluation) {
@@ -576,10 +689,7 @@ fn evaluate_and_persist(
     user_id: &str,
     now: u64,
 ) -> Result<OwnerEvaluation, ApiError> {
-    evaluate_in_store(state, |store| {
-        let scope = owner_scope_for_user(store, user_id);
-        evaluate_owner_and_persist(store, &scope, now)
-    })
+    Ok(evaluate_and_persist_with_prev(state, user_id, now)?.0)
 }
 
 /// Evaluates any number of owners on one load of the store and persists their grace transitions
@@ -597,6 +707,155 @@ pub fn evaluate_in_store<T>(
         return Ok(evaluate(&mut load_store(state)?));
     }
     state.mutate(|store| Ok(evaluate(store)))
+}
+
+/// Evaluates a batch of owners using targeted indexed SQL: one pooled read evaluates every
+/// distinct owner, and one targeted write transaction upserts ONLY the `billing_states` rows
+/// that actually changed (zero writes when all owners are steady or on a read-only standby).
+pub fn evaluate_owners_batch(
+    state: &AccountState,
+    owner_user_ids: &[String],
+    now: u64,
+) -> Result<std::collections::HashMap<String, (Entitlement, Option<u64>)>, ApiError> {
+    use crate::store::store_sqlite::{self, codec};
+    use std::collections::{HashMap, HashSet};
+
+    if owner_user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let (mut results, dirty_owners) = store_sqlite::lease_read(&state.data_dir, |conn| {
+        let mut results: HashMap<String, (Entitlement, Option<u64>)> =
+            HashMap::with_capacity(owner_user_ids.len());
+        let mut dirty_owners: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::with_capacity(owner_user_ids.len());
+        for user_id in owner_user_ids {
+            if !seen.insert(user_id.as_str()) {
+                continue;
+            }
+            let (evaluation, _prev_status, needs_write) =
+                evaluate_user_on_connection(conn, user_id, now).map_err(ApiError::internal)?;
+            if needs_write {
+                dirty_owners.push(user_id.clone());
+            }
+            results.insert(
+                user_id.clone(),
+                (evaluation.entitlement, evaluation.stopped_at),
+            );
+        }
+        Ok::<_, ApiError>((results, dirty_owners))
+    })?;
+
+    if !dirty_owners.is_empty() && !state.is_read_only() {
+        store_sqlite::lease_transaction(&state.data_dir, |tx| {
+            for user_id in &dirty_owners {
+                let (evaluation, _prev_status, needs_write) =
+                    evaluate_user_on_connection(tx, user_id, now).map_err(ApiError::internal)?;
+                if needs_write {
+                    codec::upsert_billing_state(
+                        tx,
+                        &evaluation.scope.owner_key,
+                        evaluation.grace_started_at,
+                        evaluation.stopped_at,
+                    )
+                    .map_err(ApiError::internal)?;
+                }
+                results.insert(
+                    user_id.clone(),
+                    (evaluation.entitlement, evaluation.stopped_at),
+                );
+            }
+            Ok::<_, ApiError>(())
+        })?;
+    }
+
+    Ok(results)
+}
+
+/// Resolves candidate `machine_id`s to their owners and evaluates each distinct owner via
+/// targeted indexed SQL, returning `(stopped_owners, stopped_machines)` and writing ONLY
+/// `billing_states` rows that actually transitioned (zero writes when steady or on a standby).
+pub fn evaluate_machines_for_suspension(
+    state: &AccountState,
+    candidates: &[String],
+    now: u64,
+) -> Result<
+    (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ),
+    ApiError,
+> {
+    use crate::store::store_sqlite::{self, codec};
+    use std::collections::{HashMap, HashSet};
+
+    if candidates.is_empty() {
+        return Ok((HashSet::new(), HashSet::new()));
+    }
+
+    let (owned, mut owner_stopped, dirty_owners) =
+        store_sqlite::lease_read(&state.data_dir, |conn| {
+            let mut owned: Vec<(String, String)> = Vec::new();
+            for machine_id in candidates {
+                if let Some(pair) =
+                    codec::load_machine_owner(conn, machine_id).map_err(ApiError::internal)?
+                {
+                    owned.push(pair);
+                }
+            }
+            let mut owner_stopped: HashMap<String, bool> = HashMap::new();
+            let mut dirty_owners: Vec<String> = Vec::new();
+            for (_, owner_user_id) in &owned {
+                if owner_stopped.contains_key(owner_user_id) {
+                    continue;
+                }
+                let (evaluation, _prev_status, needs_write) =
+                    evaluate_user_on_connection(conn, owner_user_id, now)
+                        .map_err(ApiError::internal)?;
+                if needs_write {
+                    dirty_owners.push(owner_user_id.clone());
+                }
+                owner_stopped.insert(
+                    owner_user_id.clone(),
+                    evaluation.entitlement.status == EntitlementStatus::Stopped,
+                );
+            }
+            Ok::<_, ApiError>((owned, owner_stopped, dirty_owners))
+        })?;
+
+    if !dirty_owners.is_empty() && !state.is_read_only() {
+        store_sqlite::lease_transaction(&state.data_dir, |tx| {
+            for owner_user_id in &dirty_owners {
+                let (evaluation, _prev_status, needs_write) =
+                    evaluate_user_on_connection(tx, owner_user_id, now)
+                        .map_err(ApiError::internal)?;
+                if needs_write {
+                    codec::upsert_billing_state(
+                        tx,
+                        &evaluation.scope.owner_key,
+                        evaluation.grace_started_at,
+                        evaluation.stopped_at,
+                    )
+                    .map_err(ApiError::internal)?;
+                }
+                owner_stopped.insert(
+                    owner_user_id.clone(),
+                    evaluation.entitlement.status == EntitlementStatus::Stopped,
+                );
+            }
+            Ok::<_, ApiError>(())
+        })?;
+    }
+
+    let mut stopped_owners = HashSet::new();
+    let mut stopped_machines = HashSet::new();
+    for (machine_id, owner_user_id) in owned {
+        if owner_stopped.get(&owner_user_id).copied().unwrap_or(false) {
+            stopped_owners.insert(owner_user_id);
+            stopped_machines.insert(machine_id);
+        }
+    }
+    Ok((stopped_owners, stopped_machines))
 }
 
 pub fn entitlement_for_user_in_store(
@@ -629,28 +888,9 @@ async fn evaluate_user(
         // No transition is persisted on a standby, so no transition notice is sent either.
         return offload(move || evaluate_and_persist(&state_clone, &user_id_owned, now)).await;
     }
-    let (evaluation, prev_status, owner_key) = offload(move || {
-        state_clone.mutate(|store| {
-            let scope = owner_scope_for_user(store, &user_id_owned);
-            let prev_status = store
-                .billing_states
-                .get(&scope.owner_key)
-                .map(|b| {
-                    if b.stopped_at.is_some() {
-                        EntitlementStatus::Stopped
-                    } else if b.grace_started_at.is_some() {
-                        EntitlementStatus::PastDue
-                    } else {
-                        EntitlementStatus::Ok
-                    }
-                })
-                .unwrap_or(EntitlementStatus::Ok);
-            let owner_key = scope.owner_key.clone();
-            let evaluation = evaluate_owner_and_persist(store, &scope, now);
-            Ok((evaluation, prev_status, owner_key))
-        })
-    })
-    .await?;
+    let (evaluation, prev_status) =
+        offload(move || evaluate_and_persist_with_prev(&state_clone, &user_id_owned, now)).await?;
+    let owner_key = evaluation.scope.owner_key.clone();
 
     if evaluation.entitlement.status != prev_status {
         if let Err(error) = crate::billing::notices::maybe_notify(

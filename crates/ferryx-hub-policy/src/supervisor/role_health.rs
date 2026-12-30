@@ -78,28 +78,58 @@ pub fn alert_wake() -> &'static tokio::sync::Notify {
 /// The health of `role` from its recorded calls.
 pub async fn role(pool: &SqlitePool, role: &str) -> Result<RoleHealth, sqlx::Error> {
     let ignored = IGNORED_OUTCOMES.join("','");
-    let (last_ok_at, last_call_at): (Option<String>, Option<String>) = sqlx::query_as(&format!(
-        "SELECT MAX(CASE WHEN outcome = 'ok' THEN created_at END), MAX(created_at)
-           FROM supervisor_model_calls WHERE role = ? AND outcome NOT IN ('{ignored}')"
+    let last_call_at: Option<String> = sqlx::query_scalar(&format!(
+        "SELECT created_at FROM supervisor_model_calls
+          WHERE role = ? AND outcome NOT IN ('{ignored}')
+          ORDER BY created_at DESC, id DESC LIMIT 1"
     ))
     .bind(role)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
-    let (failures, since): (i64, Option<String>) = sqlx::query_as(&format!(
-        "SELECT COUNT(*), MIN(created_at) FROM supervisor_model_calls
-          WHERE role = ? AND outcome <> 'ok' AND outcome NOT IN ('{ignored}')
-            AND (? IS NULL OR julianday(created_at) > julianday(?))"
-    ))
+    if last_call_at.is_none() {
+        return Ok(RoleHealth {
+            role: role.to_owned(),
+            state: "idle",
+            code: None,
+            consecutive_failures: 0,
+            last_error: None,
+            failing_since: None,
+            last_ok_at: None,
+            last_call_at: None,
+        });
+    }
+    let last_ok_at: Option<String> = sqlx::query_scalar(
+        "SELECT created_at FROM supervisor_model_calls
+          WHERE role = ? AND outcome = 'ok'
+          ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
     .bind(role)
-    .bind(&last_ok_at)
-    .bind(&last_ok_at)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
+    let (failures, since): (i64, Option<String>) = if let Some(last_ok) = &last_ok_at {
+        sqlx::query_as(&format!(
+            "SELECT COUNT(*), MIN(created_at) FROM supervisor_model_calls
+              WHERE role = ? AND created_at > ?
+                AND outcome <> 'ok' AND outcome NOT IN ('{ignored}')"
+        ))
+        .bind(role)
+        .bind(last_ok)
+        .fetch_one(pool)
+        .await?
+    } else {
+        sqlx::query_as(&format!(
+            "SELECT COUNT(*), MIN(created_at) FROM supervisor_model_calls
+              WHERE role = ? AND outcome <> 'ok' AND outcome NOT IN ('{ignored}')"
+        ))
+        .bind(role)
+        .fetch_one(pool)
+        .await?
+    };
     let last_error: Option<String> = if failures > 0 {
         sqlx::query_scalar(&format!(
             "SELECT outcome FROM supervisor_model_calls
               WHERE role = ? AND outcome <> 'ok' AND outcome NOT IN ('{ignored}')
-              ORDER BY julianday(created_at) DESC, id DESC LIMIT 1"
+              ORDER BY created_at DESC, id DESC LIMIT 1"
         ))
         .bind(role)
         .fetch_optional(pool)
@@ -107,9 +137,7 @@ pub async fn role(pool: &SqlitePool, role: &str) -> Result<RoleHealth, sqlx::Err
     } else {
         None
     };
-    let state = if last_call_at.is_none() {
-        "idle"
-    } else if failures >= FAILING_AFTER {
+    let state = if failures >= FAILING_AFTER {
         "failing"
     } else {
         "ok"
@@ -449,9 +477,8 @@ async fn failed_since(pool: &SqlitePool, role: &str, since_ms: i64) -> Result<bo
     let ignored = IGNORED_OUTCOMES.join("','");
     let outcomes: Vec<String> = sqlx::query_scalar(&format!(
         "SELECT outcome FROM supervisor_model_calls
-          WHERE role = ? AND outcome NOT IN ('{ignored}')
-            AND julianday(created_at) > julianday(?)
-          ORDER BY julianday(created_at), id"
+          WHERE role = ? AND created_at > ? AND outcome NOT IN ('{ignored}')
+          ORDER BY created_at ASC, id ASC"
     ))
     .bind(role)
     .bind(since.to_rfc3339())

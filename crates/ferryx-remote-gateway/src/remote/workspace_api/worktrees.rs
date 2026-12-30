@@ -77,14 +77,16 @@ pub fn commit_legacy_revision(
         .try_lock_until(deadline)
         .ok_or("TIMEOUT")?;
     let mut catalog = service.catalog()?;
-    catalog
-        .worktree_observations
-        .insert(workspace.into(), digest);
     catalog.revision.0 = catalog
         .revision
         .0
         .checked_add(1)
         .ok_or("CAPACITY_EXCEEDED")?;
+    let worktree_revision = catalog.next_worktree_revision_after_mutation(workspace)?;
+    catalog.worktree_observations.insert(
+        workspace.into(),
+        super::super::workspace_catalog::encode_worktree_observation(worktree_revision, &digest),
+    );
     let persisted = super::super::workspace_catalog::persist(&service.catalog_path, &catalog);
     #[cfg(any(test, feature = "test-support"))]
     if let Err(error) = &persisted {
@@ -913,9 +915,16 @@ pub async fn mutate_worktree(
                 context.check()?;
                 authorize(state, headers)?;
                 let manager = service.worktree_manager(&payload.workspace_id, false)?;
-                if delete {
-                    observed_revision(service, &payload.workspace_id, &manager, context)?;
-                }
+                let observed_worktree_revision = if delete {
+                    Some(observed_revision(
+                        service,
+                        &payload.workspace_id,
+                        &manager,
+                        context,
+                    )?)
+                } else {
+                    None
+                };
                 let path = manager
                     .worktree_path_for(&payload.workspace_id, &payload.worktree.slug)
                     .map_err(domain)?;
@@ -931,10 +940,9 @@ pub async fn mutate_worktree(
                 }
                 let mut side_effect_started = false;
                 let outcome = (|| {
-                    let catalog = service.catalog()?;
                     let event_row;
                     let outcome = if delete {
-                        if payload.expected_revision != Some(catalog.revision) {
+                        if payload.expected_revision != observed_worktree_revision {
                             return Err("STALE_REVISION".into());
                         }
                         let row = target(&payload.workspace_id, &payload.worktree, &manager)?;
@@ -1122,9 +1130,15 @@ pub async fn mutate_worktree(
                         .0
                         .checked_add(1)
                         .ok_or("CAPACITY_EXCEEDED")?;
-                    catalog
-                        .worktree_observations
-                        .insert(payload.workspace_id.clone(), observation);
+                    let worktree_revision =
+                        catalog.next_worktree_revision_after_mutation(&payload.workspace_id)?;
+                    catalog.worktree_observations.insert(
+                        payload.workspace_id.clone(),
+                        super::super::workspace_catalog::encode_worktree_observation(
+                            worktree_revision,
+                            &observation,
+                        ),
+                    );
                     let status = match outcome {
                         OperationOutcome::Error { .. } => 409,
                         OperationOutcome::NoContent => 204,

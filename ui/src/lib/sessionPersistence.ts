@@ -76,6 +76,8 @@ export function readScrollPosition(raw: unknown): BrowserScrollPosition | undefi
 
 export { isPrivateBrowserProfileId };
 
+const sessionPersistenceValueCache = new WeakMap<TerminalSession, string>();
+
 /**
  * Identity of everything about the live sessions that has to reach disk. Saves are scheduled off
  * this key, so anything missing from it can change in memory and never be persisted. The agent
@@ -83,36 +85,130 @@ export { isPrivateBrowserProfileId };
  * (`/new`) without touching its backend id or lifecycle.
  */
 export function sessionPersistenceKey(sessions: Record<string, TerminalSession>): string {
-  return Object.entries(sessions)
-    .map(
-      ([id, session]) =>
-        `${id}:${session.recoveryState?.phase === "startFailed" ? session.recoveryState.reason : ""}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${session.providerSession?.launcher ?? ""}:${session.providerSession?.transcriptPath ?? ""}:${session.ownerSessionId ?? ""}:${JSON.stringify(localSplitIntent(session) ?? null)}:${JSON.stringify(session.attachTuple ?? null)}`,
-    )
-    .join(",");
+  let result = "";
+  let first = true;
+  for (const id in sessions) {
+    if (!Object.prototype.hasOwnProperty.call(sessions, id)) continue;
+    const session = sessions[id];
+    let tail = sessionPersistenceValueCache.get(session);
+    if (tail === undefined) {
+      const intent = localSplitIntent(session);
+      const intentKey = intent === undefined ? "null" : JSON.stringify(intent);
+      const attachTuple = session.attachTuple;
+      const attachKey = attachTuple == null ? "null" : JSON.stringify(attachTuple);
+      tail = `${session.recoveryState?.phase === "startFailed" ? session.recoveryState.reason : ""}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${session.providerSession?.launcher ?? ""}:${session.providerSession?.transcriptPath ?? ""}:${session.ownerSessionId ?? ""}:${intentKey}:${attachKey}`;
+      sessionPersistenceValueCache.set(session, tail);
+    }
+    if (!first) result += ",";
+    first = false;
+    result += `${id}:${tail}`;
+  }
+  return result;
+}
+
+function fnv1aUpdate(hash: number, text: string): number {
+  let next = hash;
+  for (let index = 0; index < text.length; index += 1) {
+    next ^= text.charCodeAt(index);
+    next = Math.imul(next, 0x01000193);
+  }
+  return next;
+}
+
+function fnv1aToken(text: string): string {
+  return `${text.length}:${(fnv1aUpdate(0x811c9dc5, text) >>> 0).toString(16)}`;
+}
+
+const persistedJsonTokenCache = new WeakMap<object, string>();
+const persistedTerminalSessionsTokenCache = new WeakMap<object, string>();
+const persistedWorkspaceTokenCache = new WeakMap<PersistedWorkspace, string>();
+
+function cachedJsonToken(value: unknown): string {
+  if (value !== null && typeof value === "object") {
+    const cached = persistedJsonTokenCache.get(value);
+    if (cached !== undefined) return cached;
+    const token = fnv1aToken(JSON.stringify(value) ?? "undefined");
+    persistedJsonTokenCache.set(value, token);
+    return token;
+  }
+  return fnv1aToken(JSON.stringify(value) ?? "undefined");
+}
+
+function cachedTerminalSessionsToken(
+  terminalSessions: Record<string, PersistedTerminalSession> | undefined,
+): string {
+  if (!terminalSessions || typeof terminalSessions !== "object") return "0:811c9dc5";
+  const cached = persistedTerminalSessionsTokenCache.get(terminalSessions);
+  if (cached !== undefined) return cached;
+  let hash = 0x811c9dc5;
+  let totalLength = 0;
+  for (const [sessionId, terminal] of Object.entries(terminalSessions)) {
+    const serialized = terminal && typeof terminal === "object"
+      ? JSON.stringify({ ...terminal, createdAt: 0 })
+      : (JSON.stringify(terminal) ?? "undefined");
+    hash = fnv1aUpdate(hash, sessionId);
+    hash = fnv1aUpdate(hash, ":");
+    hash = fnv1aUpdate(hash, serialized);
+    hash = fnv1aUpdate(hash, ";");
+    totalLength += sessionId.length + serialized.length + 2;
+  }
+  const token = `${totalLength}:${(hash >>> 0).toString(16)}`;
+  persistedTerminalSessionsTokenCache.set(terminalSessions, token);
+  return token;
+}
+
+function cachedWorkspaceFingerprint(workspace: PersistedWorkspace): string {
+  if (!workspace || typeof workspace !== "object") {
+    return fnv1aToken(JSON.stringify(workspace) ?? "undefined");
+  }
+  const cached = persistedWorkspaceTokenCache.get(workspace);
+  if (cached !== undefined) return cached;
+  // Sub-object caches keep this O(1) even when `withPublished` wraps an unchanged workspace in a
+  // new shallow object solely to attach `sharedContent`.
+  const {
+    layout,
+    worktrees,
+    worktreeLayouts,
+    terminalSessions,
+    activityBySessionId,
+    ...rest
+  } = workspace;
+  const parts = [
+    cachedJsonToken(rest),
+    cachedJsonToken(worktrees),
+    cachedJsonToken(layout),
+    cachedJsonToken(worktreeLayouts),
+    cachedTerminalSessionsToken(terminalSessions),
+    cachedJsonToken(activityBySessionId),
+  ];
+  const token = fnv1aToken(parts.join("|"));
+  persistedWorkspaceTokenCache.set(workspace, token);
+  return token;
 }
 
 /**
  * Content fingerprint of a serialized session, used to skip a save whose document is identical to
  * the last one that reached disk. The save-time stamps (`timestamp`, per-session `createdAt`) are
  * rewritten on every serialization and carry no state, so they are left out; everything else is
- * hashed with FNV-1a over the JSON text, keyed with its length.
+ * hashed with FNV-1a using WeakMap-cached per-workspace and sub-object tokens so unchanged
+ * workspaces never get cloned or re-serialized on save.
  */
 export function persistedSessionFingerprint(session: PersistedWorkspaceSession): string {
-  const workspaces: Record<string, PersistedWorkspace> = {};
-  for (const [id, workspace] of Object.entries(session.workspaces ?? {})) {
-    const terminalSessions: Record<string, PersistedTerminalSession> = {};
-    for (const [sessionId, terminal] of Object.entries(workspace.terminalSessions ?? {})) {
-      terminalSessions[sessionId] = { ...terminal, createdAt: 0 };
-    }
-    workspaces[id] = { ...workspace, terminalSessions };
-  }
-  const serialized = JSON.stringify({ ...session, timestamp: 0, workspaces });
+  const { timestamp: _timestamp, workspaces, ...rest } = session;
   let hash = 0x811c9dc5;
-  for (let index = 0; index < serialized.length; index += 1) {
-    hash ^= serialized.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193);
+  let totalLength = 0;
+  const headerToken = fnv1aToken(JSON.stringify(rest) ?? "undefined");
+  hash = fnv1aUpdate(hash, headerToken);
+  totalLength += headerToken.length;
+  for (const [id, workspace] of Object.entries(workspaces ?? {})) {
+    const wsToken = cachedWorkspaceFingerprint(workspace);
+    hash = fnv1aUpdate(hash, "|");
+    hash = fnv1aUpdate(hash, id);
+    hash = fnv1aUpdate(hash, "=");
+    hash = fnv1aUpdate(hash, wsToken);
+    totalLength += id.length + wsToken.length + 2;
   }
-  return `${serialized.length}:${(hash >>> 0).toString(16)}`;
+  return `${totalLength}:${(hash >>> 0).toString(16)}`;
 }
 
 function realPublicationBackendId(id: string | null | undefined): string | undefined {
