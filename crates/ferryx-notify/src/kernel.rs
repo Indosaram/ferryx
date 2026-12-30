@@ -329,7 +329,7 @@ impl AttentionKernel {
 
     fn insert_item(&mut self, key: AttentionKey, item: AttentionItem) {
         let new_visible = Self::is_snapshot_visible(&item.status);
-        let prev = self.insert_item(key.clone(), item);
+        let prev = self.items.insert(key.clone(), item);
         let prev_visible = prev
             .as_ref()
             .is_some_and(|p| Self::is_snapshot_visible(&p.status));
