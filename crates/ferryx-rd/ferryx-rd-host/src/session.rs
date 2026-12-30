@@ -7699,8 +7699,26 @@ fn video_expired(frame: &VideoFrame, now: Instant) -> bool {
     !frame.is_key_frame && now >= frame.encode_completed_at + VIDEO_SEND_DEADLINE
 }
 
+enum PendingFrameData {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl PendingFrameData {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes.as_slice(),
+            Self::Shared(bytes) => bytes.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 struct PendingVideo {
-    data: Arc<Vec<u8>>,
+    data: PendingFrameData,
     is_key_frame: bool,
     capture_at: Instant,
     encode_started_at: Instant,
@@ -7947,13 +7965,18 @@ impl UdpSender {
         } else {
             VecDeque::new()
         };
-        let frame_data = Arc::new(frame.data);
-        self.recovery.retain_frame(
-            frame_id,
-            frame.encode_completed_at,
-            Arc::clone(&frame_data),
-            chunk_size,
-        );
+        let frame_data = if self.recovery.enabled {
+            let shared = Arc::new(frame.data);
+            self.recovery.retain_frame(
+                frame_id,
+                frame.encode_completed_at,
+                Arc::clone(&shared),
+                chunk_size,
+            );
+            PendingFrameData::Shared(shared)
+        } else {
+            PendingFrameData::Owned(frame.data)
+        };
         self.pending = Some(PendingVideo {
             data: frame_data,
             is_key_frame: frame.is_key_frame,
@@ -8003,8 +8026,9 @@ impl UdpSender {
         #[cfg(target_os = "macos")]
         self.send_mac_audio(socket, peer, cipher)?;
         for index in pending.index..end {
-            let bytes = &pending.data[index * pending.chunk_size
-                ..((index + 1) * pending.chunk_size).min(pending.data.len())];
+            let data = pending.data.as_slice();
+            let bytes = &data
+                [index * pending.chunk_size..((index + 1) * pending.chunk_size).min(data.len())];
             let mut payload = std::mem::take(&mut self.payload);
             payload.clear();
             payload.extend_from_slice(&pending.frame_id.to_le_bytes());
