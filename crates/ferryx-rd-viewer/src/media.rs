@@ -655,12 +655,15 @@ impl RdClipboardBridge {
         clipboard: impl PlatformClipboard,
         image_backend: impl PlatformClipboardImage,
     ) -> Self {
-        let initial_count = match clipboard.snapshot() {
-            Ok(snapshot) => snapshot.change_count,
-            Err(err) => {
-                tracing::debug!(%err, "remote desktop clipboard initially unavailable");
-                0
-            }
+        let initial_count = match clipboard.change_count() {
+            Some(count) => count,
+            None => match clipboard.snapshot() {
+                Ok(snapshot) => snapshot.change_count,
+                Err(err) => {
+                    tracing::debug!(%err, "remote desktop clipboard initially unavailable");
+                    0
+                }
+            },
         };
         let initial_image_count = image_backend.change_count().or(Some(initial_count));
         Self {
@@ -713,7 +716,9 @@ impl RdClipboardBridge {
             return Err("Invalid or oversized PNG clipboard image".to_owned());
         }
         let change_count = self.image_backend.write_png(png)?;
-        let count = change_count.or_else(|| self.clipboard.snapshot().ok().map(|s| s.change_count));
+        let count = change_count
+            .or_else(|| self.clipboard.change_count())
+            .or_else(|| self.clipboard.snapshot().ok().map(|s| s.change_count));
         if let Some(count) = count {
             self.synchronizer.record_remote_write("", count);
             self.last_image_change_count = Some(count);
@@ -760,6 +765,11 @@ impl RdClipboardBridge {
         if !allow_clipboard {
             return ClipboardDecision::Unchanged;
         }
+        if let Some(change_count) = self.clipboard.change_count() {
+            if let Some(decision) = self.synchronizer.check_change_count(change_count) {
+                return decision;
+            }
+        }
         let snapshot = match self.clipboard.snapshot() {
             Ok(snapshot) => snapshot,
             Err(err) => {
@@ -798,7 +808,7 @@ impl RdClipboardBridge {
         if snapshot
             .types
             .iter()
-            .any(|kind| ferryx_rd_app::CONCEALED_CLIPBOARD_TYPES.contains(&kind.as_str()))
+            .any(|kind| ferryx_rd_app::is_non_syncable_clipboard_type(kind))
         {
             return ClipboardDecision::Unchanged;
         }
@@ -896,8 +906,8 @@ pub fn ensure_png_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
 mod platform {
     use super::*;
     use objc2_app_kit::{
-        NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG,
-        NSPasteboardTypeString,
+        NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardContentsOptions,
+        NSPasteboardTypePNG, NSPasteboardTypeString,
     };
     use objc2_foundation::{NSData, NSDictionary, NSString};
 
@@ -915,16 +925,22 @@ mod platform {
         ImageClipboard
     }
 
-    fn pasteboard_is_concealed(pasteboard: &NSPasteboard) -> bool {
+    fn pasteboard_is_non_syncable(pasteboard: &NSPasteboard) -> bool {
         pasteboard.types().is_some_and(|types| {
             types.iter().any(|ty| {
                 let ty = ty.to_string();
-                ferryx_rd_app::CONCEALED_CLIPBOARD_TYPES.contains(&ty.as_str())
+                ferryx_rd_app::is_non_syncable_clipboard_type(&ty)
             })
         })
     }
 
     impl PlatformClipboard for Clipboard {
+        fn change_count(&self) -> Option<u64> {
+            objc2::rc::autoreleasepool(|_| {
+                Some(NSPasteboard::generalPasteboard().changeCount() as u64)
+            })
+        }
+
         fn snapshot(&self) -> Result<ClipboardSnapshot, ClipboardError> {
             objc2::rc::autoreleasepool(|_| {
                 let pasteboard = NSPasteboard::generalPasteboard();
@@ -933,6 +949,17 @@ mod platform {
                     .types()
                     .map(|types| types.iter().map(|ty| ty.to_string()).collect())
                     .unwrap_or_default();
+                if types
+                    .iter()
+                    .any(|ty| ferryx_rd_app::is_non_syncable_clipboard_type(ty))
+                {
+                    return Ok(ClipboardSnapshot {
+                        change_count,
+                        text: None,
+                        types,
+                        oversized: false,
+                    });
+                }
                 let raw_text = unsafe { pasteboard.stringForType(NSPasteboardTypeString) }
                     .map(|text| text.to_string());
                 let max_bytes = ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize;
@@ -953,8 +980,11 @@ mod platform {
             objc2::rc::autoreleasepool(|_| {
                 let pasteboard = NSPasteboard::generalPasteboard();
                 let text = NSString::from_str(text);
+                // Keep RD-synced writes local to this Mac so macOS Universal Clipboard
+                // does not re-broadcast them back to the peer.
+                pasteboard
+                    .prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
                 unsafe {
-                    pasteboard.clearContents();
                     if !pasteboard.setString_forType(&text, NSPasteboardTypeString) {
                         return Err(ClipboardError::Unavailable(
                             "AppKit rejected the string write".to_owned(),
@@ -976,7 +1006,7 @@ mod platform {
         fn read_png(&self) -> Option<Vec<u8>> {
             objc2::rc::autoreleasepool(|_| {
                 let pasteboard = NSPasteboard::generalPasteboard();
-                if pasteboard_is_concealed(&pasteboard) {
+                if pasteboard_is_non_syncable(&pasteboard) {
                     return None;
                 }
                 let max_bytes = ferryx_rd_proto::MAX_CLIPBOARD_IMAGE_BYTES as usize;
@@ -1035,7 +1065,8 @@ mod platform {
             objc2::rc::autoreleasepool(|_| {
                 let pasteboard = NSPasteboard::generalPasteboard();
                 let data = NSData::with_bytes(png);
-                pasteboard.clearContents();
+                pasteboard
+                    .prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
                 let ok = unsafe { pasteboard.setData_forType(Some(&data), NSPasteboardTypePNG) };
                 if ok {
                     Ok(Some(pasteboard.changeCount() as u64))
@@ -1170,6 +1201,10 @@ mod platform {
     }
 
     impl PlatformClipboard for Clipboard {
+        fn change_count(&self) -> Option<u64> {
+            Some(unsafe { GetClipboardSequenceNumber() } as u64)
+        }
+
         fn snapshot(&self) -> Result<ClipboardSnapshot, ClipboardError> {
             let _guard = OpenGuard::open_for_read()?;
             let change_count = unsafe { GetClipboardSequenceNumber() } as u64;
@@ -2678,5 +2713,103 @@ pub(crate) mod tests {
             bridge.poll_local_text_for_paste(true),
             ClipboardDecision::Unchanged
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingClipboard {
+        state: Arc<Mutex<(ClipboardSnapshot, usize)>>,
+    }
+
+    impl PlatformClipboard for CountingClipboard {
+        fn change_count(&self) -> Option<u64> {
+            Some(self.state.lock().unwrap().0.change_count)
+        }
+
+        fn snapshot(&self) -> Result<ClipboardSnapshot, ClipboardError> {
+            let mut state = self.state.lock().unwrap();
+            state.1 += 1;
+            Ok(state.0.clone())
+        }
+
+        fn set_text(&self, text: &str) -> Result<u64, ClipboardError> {
+            let mut state = self.state.lock().unwrap();
+            state.0.change_count += 1;
+            state.0.text = Some(text.to_owned());
+            state.0.types = vec!["public.utf8-plain-text".to_owned()];
+            Ok(state.0.change_count)
+        }
+    }
+
+    #[test]
+    fn idle_polls_and_echo_suppression_skip_snapshot_reads_when_change_count_is_available() {
+        let clipboard = CountingClipboard::default();
+        clipboard.set_text("from before connect").unwrap();
+        let mut bridge = RdClipboardBridge::with_clipboard(clipboard.clone());
+        assert_eq!(
+            clipboard.state.lock().unwrap().1,
+            0,
+            "bridge construction must not materialize clipboard contents"
+        );
+
+        assert_eq!(
+            bridge.poll_local_text_decision(true),
+            ClipboardDecision::Unchanged
+        );
+        assert_eq!(
+            bridge.poll_local_text_decision(true),
+            ClipboardDecision::Unchanged
+        );
+        assert_eq!(
+            clipboard.state.lock().unwrap().1,
+            0,
+            "unchanged polls must not read clipboard payload"
+        );
+
+        bridge.apply_remote_text("from remote", true);
+        assert_eq!(
+            bridge.poll_local_text_decision(true),
+            ClipboardDecision::SuppressEcho
+        );
+        assert_eq!(
+            bridge.poll_local_text_decision(true),
+            ClipboardDecision::Unchanged
+        );
+        assert_eq!(
+            clipboard.state.lock().unwrap().1,
+            0,
+            "echo-suppressed polls must not read clipboard payload"
+        );
+
+        // A Universal Clipboard promise bumps changeCount once, is marked Concealed,
+        // and subsequent polls never re-read it.
+        {
+            let mut state = clipboard.state.lock().unwrap();
+            state.0.change_count += 1;
+            state.0.text = None;
+            state.0.types = vec![ferryx_rd_app::UNIVERSAL_CLIPBOARD_TYPE.to_owned()];
+        }
+        assert_eq!(
+            bridge.poll_local_text_decision(true),
+            ClipboardDecision::Concealed
+        );
+        assert_eq!(clipboard.state.lock().unwrap().1, 1);
+        assert_eq!(
+            bridge.poll_local_text_decision(true),
+            ClipboardDecision::Unchanged
+        );
+        assert_eq!(clipboard.state.lock().unwrap().1, 1);
+
+        // A real local copy triggers one snapshot read and sends once.
+        clipboard.set_text("local copy").unwrap();
+        assert_eq!(
+            bridge.poll_local_text_decision(true),
+            ClipboardDecision::Send("local copy".to_owned())
+        );
+        assert_eq!(clipboard.state.lock().unwrap().1, 2);
+        assert_eq!(
+            bridge.poll_local_text_decision(true),
+            ClipboardDecision::Unchanged
+        );
+        assert_eq!(clipboard.state.lock().unwrap().1, 2);
     }
 }

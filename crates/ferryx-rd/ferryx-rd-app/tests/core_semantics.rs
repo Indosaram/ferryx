@@ -1,8 +1,10 @@
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ferryx_rd_app::{
-    normalize_pointer, AbrController, AudioFragmentReassembler, ClipboardDecision,
-    ClipboardSynchronizer, InputKey, InputKeyMap,
+    normalize_pointer, AbrController, AudioFragmentReassembler, ClipboardDecision, ClipboardError,
+    ClipboardMonitor, ClipboardSnapshot, ClipboardSynchronizer, InputKey, InputKeyMap,
+    PlatformClipboard, UNIVERSAL_CLIPBOARD_TYPE,
 };
 use ferryx_rd_proto::{AudioFragment, AudioFragmentHeader};
 
@@ -145,15 +147,74 @@ fn clipboard_suppresses_echo_duplicate_concealed_and_oversized_text() {
         ClipboardDecision::Concealed
     );
     assert_eq!(
-        clipboard.poll(remote_count + 4, &"x".repeat(4097), &[]),
+        clipboard.poll(
+            remote_count + 4,
+            "from universal clipboard",
+            &[UNIVERSAL_CLIPBOARD_TYPE]
+        ),
+        ClipboardDecision::Concealed
+    );
+    assert_eq!(
+        clipboard.poll(remote_count + 5, &"x".repeat(4097), &[]),
         ClipboardDecision::Oversized
     );
     assert_eq!(
-        clipboard.poll(remote_count + 5, "local text", &[]),
+        clipboard.poll(remote_count + 6, "local text", &[]),
         ClipboardDecision::Send("local text".to_owned())
     );
     assert_eq!(
-        clipboard.poll(remote_count + 5, "local text", &[]),
+        clipboard.poll(remote_count + 6, "local text", &[]),
         ClipboardDecision::Unchanged
     );
+}
+
+#[derive(Clone, Default)]
+struct SequenceAwareClipboard {
+    state: Arc<Mutex<(ClipboardSnapshot, usize)>>,
+}
+
+impl PlatformClipboard for SequenceAwareClipboard {
+    fn change_count(&self) -> Option<u64> {
+        Some(self.state.lock().unwrap().0.change_count)
+    }
+
+    fn snapshot(&self) -> Result<ClipboardSnapshot, ClipboardError> {
+        let mut state = self.state.lock().unwrap();
+        state.1 += 1;
+        Ok(state.0.clone())
+    }
+
+    fn set_text(&self, text: &str) -> Result<u64, ClipboardError> {
+        let mut state = self.state.lock().unwrap();
+        state.0.change_count += 1;
+        state.0.text = Some(text.to_owned());
+        state.0.types = vec!["public.utf8-plain-text".to_owned()];
+        Ok(state.0.change_count)
+    }
+}
+
+#[test]
+fn clipboard_monitor_avoids_snapshot_reads_when_change_count_is_unchanged() {
+    let clipboard = SequenceAwareClipboard::default();
+    clipboard.set_text("preexisting").unwrap();
+    let monitor = ClipboardMonitor::new(clipboard.clone()).unwrap();
+    assert_eq!(clipboard.state.lock().unwrap().1, 0);
+
+    assert_eq!(monitor.poll_once().unwrap(), ClipboardDecision::Unchanged);
+    assert_eq!(clipboard.state.lock().unwrap().1, 0);
+
+    monitor.apply_remote("synced").unwrap();
+    assert_eq!(
+        monitor.poll_once().unwrap(),
+        ClipboardDecision::SuppressEcho
+    );
+    assert_eq!(monitor.poll_once().unwrap(), ClipboardDecision::Unchanged);
+    assert_eq!(clipboard.state.lock().unwrap().1, 0);
+
+    clipboard.set_text("local edit").unwrap();
+    assert_eq!(
+        monitor.poll_once().unwrap(),
+        ClipboardDecision::Send("local edit".to_owned())
+    );
+    assert_eq!(clipboard.state.lock().unwrap().1, 1);
 }

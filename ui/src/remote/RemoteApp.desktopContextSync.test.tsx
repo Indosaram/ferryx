@@ -830,6 +830,26 @@ describe("always-follow desktop focus", () => {
     expect(accountSessionModule.getAccountPreferredSessionId(window.location.origin, MACHINE_ID, "ws-ferryx", "main")).toBe(SID_SECOND);
   });
 
+  it("keeps the chat someone is using when the desktop publishes a new focus", async () => {
+    armState(focusOn(SID_FIRST));
+    await mountAccountApp();
+    await pickSession(SID_SECOND);
+    fireEvent.click(screen.getByTestId("remote-view-mode-chat"));
+    fireEvent.pointerDown(document.body);
+
+    armState(focusOn(SID_DESKTOP));
+    const socket = await eventsSocket();
+    const reads = sessionsGetCount();
+    await act(async () => {
+      socket.onmessage?.({ data: focusChanged() });
+    });
+
+    await waitFor(() => expect(sessionsGetCount()).toBeGreaterThan(reads));
+    await act(async () => {});
+    expect(marked(sessionRow(SID_SECOND))).toBe(true);
+    expect(marked(sessionRow(SID_DESKTOP))).toBe(false);
+  });
+
   it("does not follow a desktop session the machine inventory cannot confirm", async () => {
     armState(focusOn(SID_FIRST));
     await mountAccountApp();
