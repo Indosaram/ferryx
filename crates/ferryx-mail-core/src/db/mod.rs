@@ -44,12 +44,26 @@ pub fn ensure_perf_schema(conn: &Connection) -> Result<(), AppError> {
         )
         .unwrap_or(false);
     if emails_exists {
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_emails_account_message_id \
-                 ON emails(account_id, message_id) WHERE message_id IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS idx_emails_account_in_reply_to \
+        let email_cols: std::collections::HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(emails)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            cols
+        };
+        if email_cols.contains("account_id") && email_cols.contains("message_id") {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_emails_account_message_id \
+                 ON emails(account_id, message_id) WHERE message_id IS NOT NULL;",
+            )?;
+        }
+        if email_cols.contains("account_id") && email_cols.contains("in_reply_to") {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_emails_account_in_reply_to \
                  ON emails(account_id, in_reply_to) WHERE in_reply_to IS NOT NULL;",
-        )?;
+            )?;
+        }
     }
 
     let folders_exists: bool = conn
