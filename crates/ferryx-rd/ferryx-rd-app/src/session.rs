@@ -5661,7 +5661,7 @@ mod input_clipboard_overhaul_tests {
             &cancelled,
             || {
                 thread::sleep(Duration::from_secs(2));
-                Err(io::ErrorKind::TimedOut.into())
+                Err::<(), io::Error>(io::ErrorKind::TimedOut.into())
             },
             || {
                 thread::sleep(Duration::from_millis(15));
@@ -5682,7 +5682,7 @@ mod input_clipboard_overhaul_tests {
             Duration::from_secs(2),
             Duration::from_secs(5),
             &cancelled,
-            || Err(io::ErrorKind::ConnectionRefused.into()),
+            || Err::<(), io::Error>(io::ErrorKind::ConnectionRefused.into()),
             || Some("relay-immediate"),
             || {},
         );
