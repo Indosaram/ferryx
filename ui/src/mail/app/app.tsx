@@ -2258,40 +2258,38 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
 
       {drawerOpen && <div className="mail-navigation-drawer"><MobileDrawer isOpen onClose={() => setDrawerOpen(false)}>{sidebarContent}</MobileDrawer></div>}
 
-      {composeOpen && (
-        <Suspense fallback={null}>
-          <ComposeModal
-            isOpen={composeOpen}
-            onClose={closeCompose}
-            accountId={composeAccountId || mail.selectedAccountId || ""}
-            accountEmail={mail.accounts.find((a) => a.id === (composeAccountId || mail.selectedAccountId))?.email}
-            accounts={mail.accounts}
-            sourceAccountId={composeAccountId || mail.selectedEmail?.email.account_id}
-            replyTo={composeReplyTo}
-            forwardFrom={composeForward}
-            forwardEmailUid={composeForwardUid}
-            forwardFolderId={composeForwardFolderId}
-            initialBody={composeDraftBody}
-            initialBodyHtml={composeDraftBodyHtml}
-            initialBodyIsComplete={composeBodyIsComplete}
-            initialRestored={composeRestored}
-            initialAttachments={composeAttachments}
-            initialTo={composeInitialTo}
-            initialDraftId={composeInitialDraftId ?? undefined}
-            initialSubject={composeInitialSubject}
-            initialCc={composeInitialCc}
-            initialBcc={composeInitialBcc}
-            initialReadReceipt={composeReadReceipt}
-            initialPgpEncrypt={composeSecurity.pgpEncrypt}
-            initialSmimeSign={composeSecurity.smimeSign}
-            initialSmimeEncrypt={composeSecurity.smimeEncrypt}
-            initialInReplyTo={composeInReplyTo}
-            initialReferences={composeReferences}
-            onSendRequested={handleSendRequested}
-            fullscreen={belowMd}
-          />
-        </Suspense>
-      )}
+      <Suspense fallback={null}>
+        <ComposeModal
+          isOpen={composeOpen}
+          onClose={closeCompose}
+          accountId={composeAccountId || mail.selectedAccountId || ""}
+          accountEmail={mail.accounts.find((a) => a.id === (composeAccountId || mail.selectedAccountId))?.email}
+          accounts={mail.accounts}
+          sourceAccountId={composeAccountId || mail.selectedEmail?.email.account_id}
+          replyTo={composeReplyTo}
+          forwardFrom={composeForward}
+          forwardEmailUid={composeForwardUid}
+          forwardFolderId={composeForwardFolderId}
+          initialBody={composeDraftBody}
+          initialBodyHtml={composeDraftBodyHtml}
+          initialBodyIsComplete={composeBodyIsComplete}
+          initialRestored={composeRestored}
+          initialAttachments={composeAttachments}
+          initialTo={composeInitialTo}
+          initialDraftId={composeInitialDraftId ?? undefined}
+          initialSubject={composeInitialSubject}
+          initialCc={composeInitialCc}
+          initialBcc={composeInitialBcc}
+          initialReadReceipt={composeReadReceipt}
+          initialPgpEncrypt={composeSecurity.pgpEncrypt}
+          initialSmimeSign={composeSecurity.smimeSign}
+          initialSmimeEncrypt={composeSecurity.smimeEncrypt}
+          initialInReplyTo={composeInReplyTo}
+          initialReferences={composeReferences}
+          onSendRequested={handleSendRequested}
+          fullscreen={belowMd}
+        />
+      </Suspense>
       <AddAccountModal
         isOpen={showAddAccount}
         onClose={() => setShowAddAccount(false)}
