@@ -482,11 +482,21 @@ pub extern "C" fn MahoMailImportMboxContent(
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
                 let mut seen_message_ids = load_existing_message_ids(&db, &account_id, &folder_id);
+                let mut next_import_uid: i64 = db
+                    .query_row(
+                        "SELECT COALESCE(MIN(uid), 0) FROM emails WHERE folder_id = ?1",
+                        [&folder_id],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    .min(0)
+                    .saturating_sub(1);
 
                 let process_message = |msg_bytes: &[u8],
                                        idx: u32,
                                        db: &rusqlite::Connection,
                                        seen_ids: &mut std::collections::HashSet<String>,
+                                       next_uid: &mut i64,
                                        tx_open: &mut bool,
                                        tx_count: &mut u32,
                                        errors: &mut Vec<String>,
@@ -497,12 +507,14 @@ pub extern "C" fn MahoMailImportMboxContent(
                         return;
                     }
                     match parse_eml_bytes(msg_bytes, &account_id, &folder_id) {
-                        Ok(email) => {
+                        Ok(mut email) => {
                             if !email.message_id.is_empty() && seen_ids.contains(&email.message_id)
                             {
                                 *skipped += 1;
                                 return;
                             }
+                            email.uid = *next_uid;
+                            *next_uid = next_uid.saturating_sub(1);
                             if !*tx_open {
                                 if db.execute_batch("BEGIN IMMEDIATE;").is_ok() {
                                     *tx_open = true;
@@ -568,31 +580,34 @@ pub extern "C" fn MahoMailImportMboxContent(
                     if let Some(rest) = line.strip_suffix(b"\n") {
                         line = rest.strip_suffix(b"\r").unwrap_or(rest);
                     }
-                    if line.starts_with(b"From ") && !current_message.is_empty() {
-                        process_message(
-                            &current_message,
-                            message_index,
-                            &db,
-                            &mut seen_message_ids,
-                            &mut tx_open,
-                            &mut tx_count,
-                            &mut errors,
-                            &mut imported,
-                            &mut skipped,
-                            &mut failed,
-                        );
-                        message_index += 1;
-                        if message_index % 10 == 0 {
-                            crate::ffi::emit_import_progress_event(
-                                &account_id,
-                                "progress",
+                    if line.starts_with(b"From ") {
+                        if !current_message.is_empty() {
+                            process_message(
+                                &current_message,
                                 message_index,
-                                message_index,
-                                imported,
-                                None,
+                                &db,
+                                &mut seen_message_ids,
+                                &mut next_import_uid,
+                                &mut tx_open,
+                                &mut tx_count,
+                                &mut errors,
+                                &mut imported,
+                                &mut skipped,
+                                &mut failed,
                             );
+                            message_index += 1;
+                            if message_index % 10 == 0 {
+                                crate::ffi::emit_import_progress_event(
+                                    &account_id,
+                                    "progress",
+                                    message_index,
+                                    message_index,
+                                    imported,
+                                    None,
+                                );
+                            }
+                            current_message.clear();
                         }
-                        current_message.clear();
                     } else {
                         let unescaped = if line.starts_with(b">From ") {
                             &line[1..]
@@ -610,6 +625,7 @@ pub extern "C" fn MahoMailImportMboxContent(
                         message_index,
                         &db,
                         &mut seen_message_ids,
+                        &mut next_import_uid,
                         &mut tx_open,
                         &mut tx_count,
                         &mut errors,
