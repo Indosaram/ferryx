@@ -547,8 +547,9 @@ impl EnginePollScheduler {
     fn record_snapshot(&mut self, browser_id: &str, state: &BrowserMediaState) {
         let entry = self.tabs.entry(browser_id.to_string()).or_default();
         let active = state.playing || state.has_media;
+        let was_active = entry.has_media_or_playing;
         entry.has_media_or_playing = active;
-        if active {
+        if active || was_active {
             entry.last_active_media_tick = Some(self.tick);
         }
     }
