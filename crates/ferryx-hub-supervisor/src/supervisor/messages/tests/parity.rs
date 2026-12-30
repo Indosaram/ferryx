@@ -229,7 +229,8 @@ impl crate::supervisor::obligations::ObligationNotifier for Lines {
     }
 
     async fn wait_for(&self, _duration: Duration) {
-        self.checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.parked.notify_one();
         self.go.acquire().await.unwrap().forget();
     }

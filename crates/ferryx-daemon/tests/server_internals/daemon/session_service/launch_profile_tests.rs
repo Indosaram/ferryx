@@ -803,8 +803,14 @@ fn people_listings_leave_out_every_hub_pane_and_only_those() {
             Some("helper"),
         ),
     );
-    assert!(!shown_to_people(&records, "helper"), "a worker's helper is hidden with it");
-    records.insert("opened".into(), spawned_meta(None, None, Some("claude"), None));
+    assert!(
+        !shown_to_people(&records, "helper"),
+        "a worker's helper is hidden with it"
+    );
+    records.insert(
+        "opened".into(),
+        spawned_meta(None, None, Some("claude"), None),
+    );
     assert!(shown_to_people(&records, "opened"));
     records.insert(
         "opened-child".into(),

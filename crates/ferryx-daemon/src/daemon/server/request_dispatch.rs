@@ -89,16 +89,18 @@ pub fn vault_barred_listing(
             epoch,
             sessions: sessions.into_iter().filter(|id| keep(id)).collect(),
         },
-        DaemonResponse::ListSessionSummariesOk { epoch, completeness, sessions } => {
-            DaemonResponse::ListSessionSummariesOk {
-                epoch,
-                completeness,
-                sessions: sessions
-                    .into_iter()
-                    .filter(|entry| keep(&entry.session_id))
-                    .collect(),
-            }
-        }
+        DaemonResponse::ListSessionSummariesOk {
+            epoch,
+            completeness,
+            sessions,
+        } => DaemonResponse::ListSessionSummariesOk {
+            epoch,
+            completeness,
+            sessions: sessions
+                .into_iter()
+                .filter(|entry| keep(&entry.session_id))
+                .collect(),
+        },
         DaemonResponse::DescribeLiveSessionsOk { epoch, sessions } => {
             DaemonResponse::DescribeLiveSessionsOk {
                 epoch,

@@ -2086,7 +2086,11 @@ async fn a_restart_leaves_a_lost_role_pane_to_the_hub_and_restores_the_shell_bes
         .records()
         .records
         .contains_key("role"));
-    assert!(successor.service.terminal_service.list_sessions().is_empty());
+    assert!(successor
+        .service
+        .terminal_service
+        .list_sessions()
+        .is_empty());
 }
 
 /// D-A: in the gap after a crash, neither a role pane waiting for the hub's resume nor a worker

@@ -63,7 +63,11 @@ pub async fn waiting_of(pool: &SqlitePool, source: &str) -> Result<Option<Waitin
     }
     if let Some(detail) = detail {
         let code = detail.split(':').next().unwrap_or_default().trim();
-        let code = if wait_words::is_reason(code) { code } else { "" };
+        let code = if wait_words::is_reason(code) {
+            code
+        } else {
+            ""
+        };
         return Ok(Some(Waiting::Held(code.to_owned())));
     }
     if state == MessageState::Handed {

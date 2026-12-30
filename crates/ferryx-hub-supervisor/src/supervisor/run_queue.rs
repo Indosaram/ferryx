@@ -1946,13 +1946,9 @@ impl RunQueue {
         }
         tx.commit().await?;
         if hold {
-            if let Err(error) = crate::spend_guard::tell_run_cut_off(
-                &self.pool,
-                goal_id,
-                run_id,
-                asked.as_deref(),
-            )
-            .await
+            if let Err(error) =
+                crate::spend_guard::tell_run_cut_off(&self.pool, goal_id, run_id, asked.as_deref())
+                    .await
             {
                 tracing::warn!(%error, run_id, "a run the update cut off was not told to the owner");
             }

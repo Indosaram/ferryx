@@ -695,9 +695,12 @@ pub async fn spawn_generation(
     // every tool off; conversations, delegated work, reviews and jobs run in panes. A hub that
     // cannot start it still runs, and the core watchdog tells the owner.
     let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
-    if let Err(error) =
-        ferryx_hub::supervisor::core_agent::start(&launch.hub.pool, &data_dir, Arc::clone(&supervisor))
-            .await
+    if let Err(error) = ferryx_hub::supervisor::core_agent::start(
+        &launch.hub.pool,
+        &data_dir,
+        Arc::clone(&supervisor),
+    )
+    .await
     {
         tracing::error!(%error, "the supervisor core did not start");
     }

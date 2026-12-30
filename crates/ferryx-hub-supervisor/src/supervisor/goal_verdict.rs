@@ -386,4 +386,3 @@ fn not_asked() -> WorkToolRejection {
         "give a goal verdict only in the turn Ferryx asked for it, for the goal and attempt it named",
     )
 }
-

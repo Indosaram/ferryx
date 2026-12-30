@@ -123,7 +123,9 @@ pub async fn execute(env: &SlashEnv<'_>, invocation: &SlashInvocation) -> Result
             return Ok(SlashReply::private(OWNER_ONLY));
         }
         if !invocation.is_dm() {
-            return Ok(SlashReply::private(crate::chat::notice::answer_in_app_or_dm()));
+            return Ok(SlashReply::private(
+                crate::chat::notice::answer_in_app_or_dm(),
+            ));
         }
     }
     let key = session_key(invocation, env.bot_user_id);

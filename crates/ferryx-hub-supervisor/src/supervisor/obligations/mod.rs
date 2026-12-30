@@ -523,7 +523,10 @@ async fn holding_text(pool: &SqlitePool, ob: &Obligation) -> String {
         tracing::warn!(%error, "the goal of an owner request was not read for its holding line");
         None
     });
-    if goal.as_ref().is_some_and(|goal| !goal.title.trim().is_empty()) {
+    if goal
+        .as_ref()
+        .is_some_and(|goal| !goal.title.trim().is_empty())
+    {
         return holding_line(language, &ob.turn_status, goal.as_ref());
     }
     let waiting = crate::supervisor::messages::waiting_of(pool, &ob.source_message_id)

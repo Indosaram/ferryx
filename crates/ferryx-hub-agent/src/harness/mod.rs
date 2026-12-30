@@ -212,9 +212,9 @@ async fn pane_agents() -> Result<Vec<HarnessInfo>> {
     let launcher = pane_host::installed()
         .or_else(pane_host::job_launcher)
         .ok_or_else(|| HubError::Agent {
-        code: core_agent::CORE_STOPPED,
-        message: "no pane host runs in this hub".to_owned(),
-    })?;
+            code: core_agent::CORE_STOPPED,
+            message: "no pane host runs in this hub".to_owned(),
+        })?;
     launcher
         .host()
         .agents()

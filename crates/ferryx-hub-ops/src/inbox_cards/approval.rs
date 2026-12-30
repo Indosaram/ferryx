@@ -222,7 +222,10 @@ pub async fn handle_click(
         }));
     }
     if crate::chat::notice::slack_click_shared(payload) {
-        tracing::info!(user, "refused an inbox approval click from a shared channel");
+        tracing::info!(
+            user,
+            "refused an inbox approval click from a shared channel"
+        );
         return Ok(Some(ClickReply {
             card_line: None,
             ephemeral: Some(crate::chat::notice::answer_in_app_or_dm()),

@@ -403,8 +403,7 @@ impl AgentCore {
         };
         if let Some(total) = usage.as_ref().and_then(|usage| usage.total) {
             let run_id = uuid::Uuid::new_v4().to_string();
-            if let Err(error) =
-                super::usage_limits::record_usage(&self.pool, &run_id, total).await
+            if let Err(error) = super::usage_limits::record_usage(&self.pool, &run_id, total).await
             {
                 tracing::warn!(%error, "the judgment's usage was not recorded");
             }
@@ -447,7 +446,6 @@ fn stopped(reason: impl std::fmt::Display) -> HubError {
         message: format!("the supervisor core cannot run: {reason}"),
     }
 }
-
 
 #[async_trait]
 impl SupervisorCore for AgentCore {
@@ -654,7 +652,11 @@ async fn write_default(pool: &SqlitePool) -> Result<()> {
 }
 
 /// Starts one hub generation's core in `data_dir`, where its judgments run.
-pub async fn start(pool: &SqlitePool, data_dir: &Path, runtime: Arc<SupervisorRuntime>) -> Result<()> {
+pub async fn start(
+    pool: &SqlitePool,
+    data_dir: &Path,
+    runtime: Arc<SupervisorRuntime>,
+) -> Result<()> {
     write_default(pool).await?;
     tokio::fs::create_dir_all(data_dir).await?;
     let runner = Arc::new(InstalledHarnesses::new(pool.clone()));
@@ -753,7 +755,9 @@ mod tests {
             .expect_err("no tools-off mode, no judgment");
         assert_eq!(error.code(), Some(ONE_SHOT_UNAVAILABLE));
         assert!(recorded(&core).await.is_empty());
-        let notices = crate::spend_guard::waiting_notices(&core.pool).await.unwrap();
+        let notices = crate::spend_guard::waiting_notices(&core.pool)
+            .await
+            .unwrap();
         assert!(
             notices.iter().any(|(key, _)| key.starts_with("held-check")),
             "{notices:?}"
@@ -777,7 +781,8 @@ mod tests {
     async fn a_failed_judgment_keeps_the_reason_the_owner_reads() {
         let (core, runner, _data) = agent(only("claude")).await;
         runner.fail_runs();
-        let judged = crate::usage::with_role("convergence", core.decide("p", Duration::from_secs(5)));
+        let judged =
+            crate::usage::with_role("convergence", core.decide("p", Duration::from_secs(5)));
         assert!(judged.await.is_err());
         let calls = recorded(&core).await;
         assert_eq!(calls.len(), 1);
@@ -926,7 +931,6 @@ mod tests {
             "{status:?}"
         );
     }
-
 
     #[tokio::test]
     async fn a_check_is_missed_only_when_no_core_answered() {

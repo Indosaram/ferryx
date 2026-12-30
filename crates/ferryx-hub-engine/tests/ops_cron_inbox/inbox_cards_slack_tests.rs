@@ -288,7 +288,13 @@ async fn the_posted_card_button_approves_its_proposal_through_the_slack_frame() 
 async fn a_lead_in_a_shared_channel_gets_a_pointer_without_buttons() {
     let (base, calls) = ferryx_hub_engine::chat::slack_web::mock::serve("UBOT").await;
     let pool = ferryx_hub_engine::storage::memory().await.unwrap();
-    seed_bot_decision(&pool, "item-shared", "bob@example.com", "prepare summary note").await;
+    seed_bot_decision(
+        &pool,
+        "item-shared",
+        "bob@example.com",
+        "prepare summary note",
+    )
+    .await;
     let lead = ferryx_hub_engine::chat::session::SessionKey::new(
         "slack",
         None::<String>,

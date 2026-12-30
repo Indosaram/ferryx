@@ -281,7 +281,9 @@ fn read_mhc(stdout: &str) -> std::result::Result<Answer, String> {
     if matches!(message["stopReason"].as_str(), Some("error" | "aborted")) {
         return Err(format!(
             "mhc failed: {}",
-            message["errorMessage"].as_str().unwrap_or("no reason given")
+            message["errorMessage"]
+                .as_str()
+                .unwrap_or("no reason given")
         ));
     }
     let text = match &message["content"] {
@@ -302,7 +304,10 @@ fn read_claude(stdout: &str) -> std::result::Result<Answer, String> {
     let result: Value = serde_json::from_str(stdout.trim())
         .map_err(|error| format!("claude gave no result object: {error}"))?;
     let usage = &result["usage"];
-    let (input, output) = (tokens(usage, "input_tokens"), tokens(usage, "output_tokens"));
+    let (input, output) = (
+        tokens(usage, "input_tokens"),
+        tokens(usage, "output_tokens"),
+    );
     let (cache_read, cache_write) = (
         tokens(usage, "cache_read_input_tokens"),
         tokens(usage, "cache_creation_input_tokens"),
@@ -319,7 +324,10 @@ fn read_claude(stdout: &str) -> std::result::Result<Answer, String> {
         total,
     };
     let text = result["result"].as_str().unwrap_or_default().to_owned();
-    if result["is_error"] == true || result["subtype"].as_str().is_some_and(|kind| kind != "success")
+    if result["is_error"] == true
+        || result["subtype"]
+            .as_str()
+            .is_some_and(|kind| kind != "success")
     {
         return Err(format!("claude failed: {text}"));
     }
@@ -359,14 +367,22 @@ mod tests {
     #[test]
     fn every_tool_is_off_on_the_command_line() {
         let mhc = ToolsOff::Mhc.args(Some("p/m"));
-        for flag in ["--no-tools", "--no-mcp", "--no-extensions", "--no-skills", "--print"] {
+        for flag in [
+            "--no-tools",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-skills",
+            "--print",
+        ] {
             assert!(mhc.iter().any(|arg| arg == flag), "{flag} in {mhc:?}");
         }
         assert_eq!(mhc.last().map(String::as_str), Some("-"));
         assert!(mhc.windows(2).any(|pair| pair == ["--model", "p/m"]));
         let claude = ToolsOff::Claude.args(None);
         assert!(claude.windows(2).any(|pair| pair == ["--tools", ""]));
-        assert!(claude.windows(2).any(|pair| pair == ["--permission-prompts", "none"]));
+        assert!(claude
+            .windows(2)
+            .any(|pair| pair == ["--permission-prompts", "none"]));
         assert!(claude.iter().any(|arg| arg == "--strict-mcp-config"));
         assert!(claude.iter().any(|arg| arg == "--safe-mode"));
         assert!(!claude.iter().any(|arg| arg == "--mcp-config"));
@@ -392,9 +408,15 @@ mod tests {
         let claude = r#"{"type":"result","subtype":"success","is_error":false,"result":"wake","usage":{"input_tokens":7,"output_tokens":1,"cache_read_input_tokens":2}}"#;
         let answer = ToolsOff::Claude.read(claude).unwrap();
         assert_eq!(answer.text, "wake");
-        assert_eq!((answer.usage.input, answer.usage.total), (Some(7), Some(10)));
+        assert_eq!(
+            (answer.usage.input, answer.usage.total),
+            (Some(7), Some(10))
+        );
         let refused = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Credit balance is too low"}"#;
-        assert!(ToolsOff::Claude.read(refused).unwrap_err().contains("Credit"));
+        assert!(ToolsOff::Claude
+            .read(refused)
+            .unwrap_err()
+            .contains("Credit"));
     }
 
     #[tokio::test]

@@ -865,11 +865,8 @@ async fn admission_and_correction_record_distinct_turns_without_recounting_lesso
     let dispatch = dispatcher(&pool, control.clone(), PANE);
     dispatch.drain().await;
     let _repo = use_clean_repo(&pool, &lane, "NOT READY").await;
-    let scheduler = completion_scheduler(
-        &pool,
-        ScriptedSupervisor::new(&[REWORK]),
-        control.clone(),
-    );
+    let scheduler =
+        completion_scheduler(&pool, ScriptedSupervisor::new(&[REWORK]), control.clone());
     settle(&pool, PANE, 1_000).await;
     timeout(DEADLINE, scheduler.tick(epoch()))
         .await
@@ -964,11 +961,8 @@ async fn a_correction_ranks_lessons_by_its_instruction_before_newer_unrelated_le
     }
 
     settle(&pool, PANE, 1_000).await;
-    let scheduler = completion_scheduler(
-        &pool,
-        ScriptedSupervisor::new(&[REWORK]),
-        control.clone(),
-    );
+    let scheduler =
+        completion_scheduler(&pool, ScriptedSupervisor::new(&[REWORK]), control.clone());
     timeout(DEADLINE, scheduler.tick(epoch()))
         .await
         .unwrap()
@@ -2215,11 +2209,8 @@ async fn revision_of(pool: &SqlitePool, goal: &str) -> i64 {
 #[tokio::test]
 async fn a_released_missing_verdict_is_asked_afresh() {
     let (pool, goal, control, _repo) = verifying_goal().await;
-    let supervisor = ScriptedSupervisor::new(&[
-        Turn::Ends("cancelled"),
-        Turn::Ends("cancelled"),
-        Turn::Runs,
-    ]);
+    let supervisor =
+        ScriptedSupervisor::new(&[Turn::Ends("cancelled"), Turn::Ends("cancelled"), Turn::Runs]);
     for _ in 0..3 {
         grade(&pool, &goal, &supervisor, &control).await;
     }
@@ -2287,16 +2278,23 @@ async fn a_verdict_is_asked_once_with_worker_output_fenced_as_data() {
     assert_eq!(asks.len(), 1);
     let attempt = attempt_of(&pool, &goal).await;
     let revision = revision_of(&pool, &goal).await;
-    assert_eq!(asks[0].0, goal_verdict::ask_id(&goal, revision, &attempt, false));
+    assert_eq!(
+        asks[0].0,
+        goal_verdict::ask_id(&goal, revision, &attempt, false)
+    );
     let text = &asks[0].1;
     assert!(text.contains(&format!("goalId \"{goal}\"")), "{text}");
     assert!(text.contains(&format!("attempt \"{attempt}\"")), "{text}");
     let report_fence = "```untrusted\norigin: worker report\n";
     let fenced = &text[text.find(report_fence).expect("the report is fenced")..];
-    let fenced = &fenced[..fenced[report_fence.len()..].find("\n```").unwrap() + report_fence.len()];
+    let fenced =
+        &fenced[..fenced[report_fence.len()..].find("\n```").unwrap() + report_fence.len()];
     assert!(fenced.contains(injected), "{text}");
     assert_eq!(text.matches(injected).count(), 1, "{text}");
-    assert!(text.contains("```untrusted\norigin: ferryx evidence\n"), "{text}");
+    assert!(
+        text.contains("```untrusted\norigin: ferryx evidence\n"),
+        "{text}"
+    );
 
     assert_eq!(
         grade(&pool, &goal, &supervisor, &control).await,
@@ -2330,13 +2328,23 @@ async fn a_missing_verdict_is_asked_once_more_then_goes_to_the_owner() {
     assert_eq!(asks.len(), 2, "asked once more");
     let attempt = attempt_of(&pool, &goal).await;
     let revision = revision_of(&pool, &goal).await;
-    assert_eq!(asks[1].0, goal_verdict::ask_id(&goal, revision, &attempt, true));
-    assert!(asks[1].1.contains("the owner stopped the turn"), "{}", asks[1].1);
+    assert_eq!(
+        asks[1].0,
+        goal_verdict::ask_id(&goal, revision, &attempt, true)
+    );
+    assert!(
+        asks[1].1.contains("the owner stopped the turn"),
+        "{}",
+        asks[1].1
+    );
     assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
 
     assert!(matches!(
         grade(&pool, &goal, &supervisor, &control).await,
-        Verification::Held { state: RunState::AwaitingOwner, .. }
+        Verification::Held {
+            state: RunState::AwaitingOwner,
+            ..
+        }
     ));
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::AwaitingOwner, "{detail}");
@@ -2382,7 +2390,9 @@ async fn a_verdict_from_another_turn_attempt_or_time_is_refused() {
         }
     };
 
-    let refused = give("lane-events:1".into(), attempt.clone()).await.unwrap_err();
+    let refused = give("lane-events:1".into(), attempt.clone())
+        .await
+        .unwrap_err();
     assert_eq!(refused.code, goal_verdict::VERDICT_NOT_ASKED);
     let older = "an-older-attempt".to_owned();
     let refused = give(goal_verdict::ask_id(&goal, revision, &older, false), older)

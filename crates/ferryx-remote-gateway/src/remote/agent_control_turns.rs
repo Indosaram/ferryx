@@ -457,9 +457,9 @@ pub(crate) async fn rederive_busy(
         return Rederived::Held;
     }
     let transcript = match (registry, pane_conversation(state, session_id)) {
-        (Some(registry), Some(conversation)) => Some(
-            read_transcript(state, session_id, registry, &conversation, None, true).await,
-        ),
+        (Some(registry), Some(conversation)) => {
+            Some(read_transcript(state, session_id, registry, &conversation, None, true).await)
+        }
         _ => None,
     }
     .filter(|transcript| transcript.unreadable.is_none() && transcript.page.is_some());
