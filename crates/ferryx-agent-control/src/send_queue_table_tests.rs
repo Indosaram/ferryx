@@ -457,8 +457,6 @@ enum Want {
     Held(&'static [QueueReason]),
     /// Not typed; the row failed with this code.
     Failed(&'static str),
-    /// Typed exactly once, or not typed and failed with a reason the sender sees.
-    TypedOrFailed,
     /// Not typed: by the bound the row waits naming a reason, and by the turn deadline it fails.
     HeldThenFailed,
 }
@@ -807,13 +805,6 @@ fn verdict(rig: &Rig, want: Want) -> Option<String> {
             SendStatus::Failed { .. } if typed == 0 => {}
             other => problems.push(format!(
                 "not failed by the deadline: typed {typed}x, row {other:?}"
-            )),
-        },
-        Want::TypedOrFailed => match &status {
-            SendStatus::Sent { .. } if typed == 1 => {}
-            SendStatus::Failed { .. } if typed == 0 => {}
-            other => problems.push(format!(
-                "survived the bound neither typed nor failed: typed {typed}x, row {other:?}"
             )),
         },
         Want::Failed(code) => match &status {
