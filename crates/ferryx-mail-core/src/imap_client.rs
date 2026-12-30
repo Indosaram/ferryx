@@ -2546,11 +2546,11 @@ mod tests {
                 // First bounded window is empty (sparse mailbox).
                 Some(format!("* SEARCH\r\n{tag} OK complete\r\n"))
             } else if upper == "SEARCH UID 90000:97999" {
-                // Expanded window finds a message at sequence 50.
-                Some(format!("* SEARCH 50\r\n{tag} OK complete\r\n"))
-            } else if upper.starts_with("FETCH 50 ") {
+                // Expanded window finds a message at sequence 1.
+                Some(format!("* SEARCH 1\r\n{tag} OK complete\r\n"))
+            } else if upper.starts_with("FETCH 1:1 ") {
                 Some(format!(
-                    "* 50 FETCH (UID 91234 FLAGS (\\Seen) ENVELOPE (\"Fri, 04 Sep 2026 23:30:00 -0700\" \"Sparse Mail\" ((NIL NIL \"sender\" \"example.invalid\")) NIL NIL NIL NIL NIL NIL \"<91234@example.invalid>\") RFC822.SIZE 128)\r\n{tag} OK complete\r\n"
+                    "* 1 FETCH (UID 91234 FLAGS (\\Seen) ENVELOPE (\"Fri, 04 Sep 2026 23:30:00 -0700\" \"Sparse Mail\" ((NIL NIL \"sender\" \"example.invalid\")) NIL NIL NIL NIL NIL NIL \"<91234@example.invalid>\") RFC822.SIZE 128)\r\n{tag} OK complete\r\n"
                 ))
             } else if upper == "LOGOUT" {
                 Some(format!("* BYE done\r\n{tag} OK complete\r\n"))
