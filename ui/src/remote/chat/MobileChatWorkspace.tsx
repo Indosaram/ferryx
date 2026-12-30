@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ChevronLeft, GitBranch, GitPullRequest } from "lucide-react";
+import { ChevronDown, ChevronLeft, GitBranch, GitPullRequest } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { handleExternalLinkClick, safeExternalUrl } from "../../lib/externalLinks";
 import {
@@ -1089,7 +1089,8 @@ const MobileChatWorkspaceBody: React.FC<
 
         {/* In a narrow column the activity gives way first: the actions stay inside the header. */}
         <div className="flex min-w-0 items-center gap-1.5">
-          {activityState !== "idle" && (
+          {/* The conversation already says it at its end while a turn runs. */}
+          {activityState !== "idle" && !isRunning && (
             <div className="min-w-0 overflow-hidden">
               <ActivityIndicator state={activityState} label={activityLabel} />
             </div>
@@ -1268,6 +1269,7 @@ const MobileChatWorkspaceBody: React.FC<
                     (index === lastAssistantIndex ? liveTurnState : undefined)
                   }
                   activityLabel={msg.activityLabel}
+                  agentType={agentType}
                   isStreaming={msg.isStreaming}
                   durationLabel={msg.durationLabel}
                   durationStartedAt={msg.durationStartedAt}
@@ -1288,7 +1290,7 @@ const MobileChatWorkspaceBody: React.FC<
             ))}
             {unanswered && liveTurnState ? (
               <div data-testid="chat-unanswered-activity" className="py-2">
-                <ActivityIndicator state={liveTurnState} label={activityLabel} />
+                <ActivityIndicator state={liveTurnState} label={activityLabel} agentType={agentType} />
               </div>
             ) : null}
           </>
@@ -1315,7 +1317,7 @@ const MobileChatWorkspaceBody: React.FC<
       <footer className="relative z-20 flex max-h-[60%] shrink-0 flex-col">
         <div className="relative flex min-h-0 flex-col">
           {showScrollPill && (
-            <div className="absolute -top-14 right-3 z-20">
+            <div className={cn("absolute z-20", desktop ? "-top-10 left-1/2 -translate-x-1/2" : "-top-14 right-3")}>
               <button
                 type="button"
                 data-testid="scroll-to-latest-pill"
@@ -1329,8 +1331,8 @@ const MobileChatWorkspaceBody: React.FC<
                   dc.scrollPill,
                 )}
               >
-                <ArrowDown aria-hidden="true" className="size-4" />
-                <span>Scroll to latest</span>
+                <ChevronDown aria-hidden="true" className="size-4" />
+                <span>Scroll to end</span>
               </button>
             </div>
           )}

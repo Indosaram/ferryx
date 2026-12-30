@@ -62,6 +62,8 @@ export interface MobileChatMessageProps {
   activityState?: ActivityState;
   /** Optional label for the live activity indicator (e.g. active tool name). */
   activityLabel?: string;
+  /** The agent whose logo marks the live activity. */
+  agentType?: string | null;
   /** True while this assistant turn is receiving live streaming deltas. */
   isStreaming?: boolean;
   durationLabel?: string;
@@ -175,6 +177,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   toolCalls = [],
   activityState,
   activityLabel,
+  agentType,
   isStreaming = false,
   durationLabel: settledDurationLabel,
   durationStartedAt,
@@ -311,7 +314,9 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     handleContextMenuKeyDown(event, openMessageMenu);
   };
 
-  const metaRow = <MessageActionsBar copyText={copyText} formattedTime={formattedTime} />;
+  const metaRow = (
+    <MessageActionsBar copyText={copyText} formattedTime={formattedTime} received={isUser && !isRuntime && !pending} />
+  );
 
   const turnLabel = [
     isRuntime ? "Runtime message" : isUser ? "You" : role === "system" ? "System" : "Assistant",
@@ -612,7 +617,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
           ) : hasProse ? (
             <div
               data-testid="assistant-message-body"
-              className={cn("w-full text-chat-foreground break-words select-text", dc.prose)}
+              className={cn("w-full text-chat-foreground break-words select-text", dc.prose, role === "assistant" && dc.assistantBubble)}
             >
               {findActive ? (
                 // While find is open the prose is drawn as highlighted text: the match
@@ -646,7 +651,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
 
           {activityState && activityState !== "idle" && (
             <div className="mt-2">
-              <ActivityIndicator state={activityState} label={activityLabel} />
+              <ActivityIndicator state={activityState} label={activityLabel} agentType={agentType} />
             </div>
           )}
 
