@@ -1680,6 +1680,11 @@ fn insert_envelopes_with_arrivals_inner(
     } else {
         folder.last_synced_uid
     };
+    let enabled_rules = if reset_required || envelopes.is_empty() {
+        Vec::new()
+    } else {
+        crate::ffi::organize_api::load_enabled_rules(conn, account_id)?
+    };
     for env in envelopes {
         if env.uid > max_uid {
             max_uid = env.uid;
@@ -1706,6 +1711,8 @@ fn insert_envelopes_with_arrivals_inner(
         let email_id = Uuid::new_v4().to_string();
         let smart_category =
             crate::ffi::organize_api::heuristic_classify(&env.from_address, &env.subject);
+        let to_addresses_json =
+            serde_json::to_string(&env.to_addresses).unwrap_or_else(|_| "[]".to_string());
         let inserted_rows = conn.execute(
             "INSERT OR IGNORE INTO emails
              (id, account_id, folder_id, uid, message_id, in_reply_to, subject,
@@ -1727,7 +1734,7 @@ fn insert_envelopes_with_arrivals_inner(
                 env.subject,
                 env.from_address,
                 env.from_name,
-                serde_json::to_string(&env.to_addresses).unwrap_or_else(|_| "[]".to_string()),
+                &to_addresses_json,
                 serde_json::to_string(&env.cc_addresses).unwrap_or_else(|_| "[]".to_string()),
                 normalize_envelope_date(&env.date),
                 env.subject.chars().take(100).collect::<String>(),
@@ -1790,8 +1797,19 @@ fn insert_envelopes_with_arrivals_inner(
             // Explicit user mail rules always evaluate before Gatekeeper screening.
             // They act on arriving mail, not on the history a first listing brings.
             let rule_trashed = !(is_history || reset_required)
-                && crate::ffi::organize_api::evaluate_rules_for_email_in_tx(
-                    conn, account_id, &email_id,
+                && !enabled_rules.is_empty()
+                && crate::ffi::organize_api::evaluate_loaded_rules_for_email_in_tx(
+                    conn,
+                    account_id,
+                    &email_id,
+                    &enabled_rules,
+                    Some(&crate::ffi::organize_api::EmailForRules {
+                        from_address: env.from_address.clone(),
+                        to_addresses: to_addresses_json,
+                        subject: env.subject.clone(),
+                        body_text: None,
+                        has_attachments: env.has_attachments,
+                    }),
                 )?;
             // A delete rule's mail is never announced, including a copy that
             // another device already moved to Trash.
