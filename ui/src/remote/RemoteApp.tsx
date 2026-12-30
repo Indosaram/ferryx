@@ -8269,14 +8269,20 @@ export const RemoteHostConnection: React.FC<{
     const sessionId = chatSessionIdRef.current;
     const bearer = chatTokenRef.current;
     const registryId = chatAgentTypeRef.current;
-    if (!target || !sessionId || !bearer || !registryId) return;
+    if (!target || !sessionId || !bearer || !registryId) {
+      setChatControlNotice({ status: "rejected", message: "Not changed: this chat is still connecting. Try again." });
+      return;
+    }
     const holdKey = `${referenceTargetKey(target)}\u0000${change.controlId}`;
     // Only the unconfirmed value is held: choosing another one is a new decision.
     if (change.apply === "command" && controlUnknownRef.current.get(holdKey) === change.valueId) {
       setChatControlNotice({ status: "unknown", message: "Unverified. This control was not applied again." });
       return;
     }
-    if (change.apply === "command" && controlFlightRef.current !== null) return;
+    if (change.apply === "command" && controlFlightRef.current !== null) {
+      setChatControlNotice({ status: "rejected", message: "Not changed: the previous change is still being applied. Try again." });
+      return;
+    }
     if (change.apply === "command") controlFlightRef.current = referenceTargetKey(target);
     const requestId = newChatRequestId();
     void applyReferenceControl({
