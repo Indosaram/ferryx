@@ -1144,10 +1144,12 @@ pub fn load_enabled_rules(
              FROM mail_rules WHERE account_id = ?1 AND is_enabled = 1 ORDER BY priority ASC",
         )
         .map_err(ferryx_mail_core::error::AppError::Database)?;
-    stmt.query_map(params![account_id], map_rule)
+    let rules = stmt
+        .query_map(params![account_id], map_rule)
         .map_err(ferryx_mail_core::error::AppError::Database)?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(ferryx_mail_core::error::AppError::Database)
+        .map_err(ferryx_mail_core::error::AppError::Database);
+    rules
 }
 
 pub fn evaluate_loaded_rules_for_email_in_tx(
