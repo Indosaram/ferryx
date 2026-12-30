@@ -449,7 +449,7 @@ class Probe {
   }
 
   async launch(project, flags, label = this.id) {
-    const args = [...(this.spec.modelArgs ?? []), ...this.spec.base(project.cwd), ...flags];
+    const args = [...(this.spec.modelArgs ?? []), ...this.spec.base(project.cwd), ...(this.spec.trustFolder?.() ?? []), ...flags];
     log(`$ ${this.spec.bin} ${args.join(" ")}`);
     const pane = await this.ferryx.spawn(label, project.cwd, this.binPath, args);
     await this.ferryx.ready(pane);
