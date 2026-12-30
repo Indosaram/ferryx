@@ -8,7 +8,7 @@ use std::time::Duration;
 use ferryx_mail_core::folder_normalize::{
     classify_folder, folder_type_to_string, is_visible_folder,
 };
-use ferryx_mail_core::imap_client::ImapEnvelope;
+use ferryx_mail_core::imap_client::{FolderStatus, ImapEnvelope};
 use ferryx_mail_core::mailbox::{
     store, ListRange, ListRequest, MailboxBackend, MessageList, MessageRef,
 };
@@ -59,6 +59,10 @@ struct FolderFetchResult {
     flag_snapshot: Option<reconciliation::Snapshot>,
     /// Set for backends that list by cursor rather than by UID.
     cursor: Option<CursorUpdate>,
+    /// Latest IMAP STATUS snapshot (when the server supports CONDSTORE/HIGHESTMODSEQ).
+    folder_status: Option<FolderStatus>,
+    /// True when STATUS matched the last synced snapshot and full fetch was skipped.
+    unchanged: bool,
 }
 
 struct CursorUpdate {
@@ -118,6 +122,8 @@ fn fetch_by_cursor(
             to: list.sync_state,
             removed: list.removed,
         }),
+        folder_status: None,
+        unchanged: false,
     })
 }
 
@@ -162,6 +168,13 @@ const FOLDER_MISSING_LISTS_BEFORE_DELETE: u32 = 3;
 /// purpose: a restart starts counting again, which only delays a deletion.
 static FOLDER_LIST_MISSES: std::sync::LazyLock<
     std::sync::Mutex<HashMap<(String, String, String), u32>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Last successfully synced IMAP STATUS `(UIDVALIDITY, UIDNEXT, MESSAGES, HIGHESTMODSEQ)`
+/// per `(database, account_id, folder_id)`. In memory only so no DB migration is required;
+/// on restart the first pass refreshes normally and repopulates the cache.
+static FOLDER_STATUS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(String, String, String), FolderStatus>>,
 > = std::sync::LazyLock::new(Default::default);
 
 pub fn start_sync_worker(ctx: Arc<AppCtx>, account_id: String) -> WorkerHandle {
@@ -294,11 +307,18 @@ async fn idle_loop(
     stop: Arc<AtomicBool>,
     token: CancellationToken,
 ) {
+    let persistent_client: Arc<std::sync::Mutex<Option<Box<dyn MailboxBackend>>>> =
+        Arc::new(std::sync::Mutex::new(None));
     loop {
         if stop.load(Ordering::SeqCst) {
-            return;
+            break;
         }
-        let idle = idle_wait_once(Arc::clone(&ctx), &account_id).await;
+        let idle = idle_wait_once_with_client(
+            Arc::clone(&ctx),
+            &account_id,
+            Arc::clone(&persistent_client),
+        )
+        .await;
         match idle {
             Ok(true) => {
                 let _ = sync_account_once(Arc::clone(&ctx), &account_id).await;
@@ -312,10 +332,20 @@ async fn idle_loop(
             }
         }
         tokio::select! {
-            _ = token.cancelled() => return,
+            _ = token.cancelled() => break,
             () = tokio::time::sleep(Duration::from_secs(5)) => {}
         }
     }
+    let _ = tokio::task::spawn_blocking(move || {
+        let held = persistent_client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(client) = held {
+            safe_logout(client);
+        }
+    })
+    .await;
 }
 
 /// Keeps the time the account's alert status shows. A failed write only leaves the older time.
@@ -1089,6 +1119,7 @@ where
         let conn = history_pool
             .get()
             .map_err(|error| MailFfiError::Pool(error.to_string()))?;
+        let db_key = conn.path().unwrap_or_default().to_string();
         let oldest_uid: Option<u32> = conn.query_row(
             "SELECT MIN(uid) FROM emails WHERE account_id=?1 AND folder_id=?2 AND uid>0",
             params![resolved.account.id, fetched_folder.id],
@@ -1102,6 +1133,42 @@ where
             let fetched = fetch_by_cursor(client.as_mut(), fetched_folder, cursor);
             safe_logout(client);
             return fetched;
+        }
+        let status_key = (
+            db_key,
+            resolved.account.id.clone(),
+            fetched_folder.id.clone(),
+        );
+        let status_probe = client.folder_status(&fetched_folder.path)?;
+        if let Some(status) = status_probe {
+            // Only short-circuit when the server reports CONDSTORE HIGHESTMODSEQ so
+            // remote flag changes are never missed, the folder is already bootstrapped,
+            // and no older history backfill remains pending.
+            if status.highest_modseq.is_some()
+                && fetched_folder.uid_validity != 0
+                && status.uid_validity == fetched_folder.uid_validity
+                && oldest_uid.is_none_or(|uid| uid <= 1)
+            {
+                let cached = FOLDER_STATUS_CACHE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&status_key)
+                    .copied();
+                if cached == Some(status) {
+                    safe_logout(client);
+                    return Ok(FolderFetchResult {
+                        folder: fetched_folder,
+                        envelopes: Vec::new(),
+                        server_uid_validity: status.uid_validity,
+                        reconciliation: Vec::new(),
+                        reconciliation_exists: status.messages,
+                        flag_snapshot: None,
+                        cursor: None,
+                        folder_status: Some(status),
+                        unchanged: true,
+                    });
+                }
+            }
         }
         let initial_since_uid = if fetched_folder.uid_validity == 0 {
             0
@@ -1161,6 +1228,12 @@ where
             } else {
                 None
             };
+        let verified_status = status_probe.filter(|status| {
+            status.highest_modseq.is_some()
+                && status.uid_validity == server_uid_validity
+                && status.messages == reconciliation_exists
+                && envelopes.iter().all(|env| env.uid < status.uid_next)
+        });
         safe_logout(client);
         Ok(FolderFetchResult {
             folder: fetched_folder,
@@ -1170,6 +1243,8 @@ where
             reconciliation_exists,
             flag_snapshot: flag_snapshot.transpose()?,
             cursor: None,
+            folder_status: verified_status,
+            unchanged: false,
         })
     })
     .await?;
@@ -1193,12 +1268,17 @@ async fn store_folder(
         _permit,
     } = fetched;
     let result_folder = fetched.folder.clone();
+    if fetched.unchanged {
+        return Ok((result_folder, 0, Vec::new()));
+    }
+    let folder_status = fetched.folder_status;
     let (inserted, arrivals) = spawn_blocking_result("message batch write", move || {
         let mut conn = ctx
             .pool
             .get()
             .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        sync_envelopes_with_cursor(
+        let db_key = conn.path().unwrap_or_default().to_string();
+        let outcome = sync_envelopes_with_cursor(
             &mut conn,
             &account_id,
             &fetched.folder,
@@ -1211,7 +1291,16 @@ async fn store_folder(
             fetched.flag_snapshot.as_ref(),
             Some(fetched.reconciliation_exists),
             fetched.cursor.as_ref(),
-        )
+        )?;
+        if fetched.cursor.is_none() {
+            if let Some(status) = folder_status {
+                FOLDER_STATUS_CACHE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert((db_key, account_id, fetched.folder.id.clone()), status);
+            }
+        }
+        Ok(outcome)
     })
     .await?;
     if inserted > 0 {
@@ -1838,7 +1927,23 @@ fn existing_uids(
     Ok(result)
 }
 
-async fn idle_wait_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<bool> {
+/// Selects the single folder to pin IMAP IDLE on: always INBOX when present so
+/// incoming mail is never starved behind 120s sequential IDLE holds on other folders.
+fn select_idle_inbox_target(folders: &[FolderSyncTarget]) -> Option<FolderSyncTarget> {
+    folders
+        .iter()
+        .find(|f| {
+            f.folder_type.eq_ignore_ascii_case("inbox") || f.path.eq_ignore_ascii_case("INBOX")
+        })
+        .or_else(|| folders.first())
+        .cloned()
+}
+
+async fn idle_wait_once_with_client(
+    ctx: Arc<AppCtx>,
+    account_id: &str,
+    persistent_client: Arc<std::sync::Mutex<Option<Box<dyn MailboxBackend>>>>,
+) -> Result<bool> {
     let account_id = account_id.to_string();
     tokio::task::spawn_blocking(move || {
         // The database is one connection behind a mutex, and an IDLE wait blocks
@@ -1846,19 +1951,41 @@ async fn idle_wait_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<bool> {
         let mut resolved =
             resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, &account_id)?;
         if !resolved.account.protocol.capabilities().watch {
+            let held = persistent_client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(client) = held {
+                safe_logout(client);
+            }
             return Ok(false);
         }
         let folders = ctx.with_db(|conn| sync_targets(conn, &account_id))?;
-        for folder in folders {
-            let mut client =
-                connect_mailbox_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?;
-            let changed = client.wait_for_changes(&folder.path, IDLE_TIMEOUT)?;
-            safe_logout(client);
-            if changed {
-                return Ok(true);
+        let Some(inbox) = select_idle_inbox_target(&folders) else {
+            return Ok(false);
+        };
+        let mut client = match persistent_client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            Some(existing) => existing,
+            None => {
+                connect_mailbox_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?
+            }
+        };
+        match client.wait_for_changes(&inbox.path, IDLE_TIMEOUT) {
+            Ok(changed) => {
+                *persistent_client
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(client);
+                Ok(changed)
+            }
+            Err(err) => {
+                safe_logout(client);
+                Err(err.into())
             }
         }
-        Ok(false)
     })
     .await
     .map_err(|e| MailFfiError::Internal(format!("idle join error: {e}")))?
