@@ -836,7 +836,7 @@ impl Copier<'_> {
             self.fallback_files,
             self.budget,
         );
-        let mut created = Vec::new();
+        let mut created: Vec<(PathBuf, bool)> = Vec::new();
         let source: PathBuf = self.primary.join(rel.iter().collect::<PathBuf>());
         let result = prepare_dest_parents(dest, &rel[..rel.len() - 1], &mut created)
             .map_err(NodeError::from)
@@ -876,7 +876,7 @@ impl Copier<'_> {
         &mut self,
         source: &Path,
         target: &Path,
-        created: &mut Vec<PathBuf>,
+        created: &mut Vec<(PathBuf, bool)>,
     ) -> Result<(), NodeError> {
         if self
             .options
@@ -898,8 +898,28 @@ impl Copier<'_> {
                 Ok(existing) if existing.is_dir() => {}
                 Ok(_) => return Err(not_a_directory(target).into()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if platform::SUPPORTS_DIR_CLONE && self.options.allow_cow {
+                        if let Some((regular_files, symlinks)) =
+                            self.inspect_dir_for_atomic_clone(source)?
+                        {
+                            match platform::clone_dir(source, target) {
+                                Ok(()) => {
+                                    created.push((target.to_path_buf(), true));
+                                    let total = regular_files + symlinks;
+                                    self.budget -= total;
+                                    self.report.copied_entries += total;
+                                    self.cow_files += regular_files;
+                                    return Ok(());
+                                }
+                                Err(error)
+                                    if platform::is_cow_unsupported(&error)
+                                        || error.kind() == io::ErrorKind::AlreadyExists => {}
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                    }
                     fs::create_dir(target)?;
-                    created.push(target.to_path_buf());
+                    created.push((target.to_path_buf(), false));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -930,7 +950,7 @@ impl Copier<'_> {
             return Ok(());
         }
         let method = copy_file(source, target, self.options.allow_cow)?;
-        created.push(target.to_path_buf());
+        created.push((target.to_path_buf(), false));
         self.report.copied_entries += 1;
         if method == HydrationMethod::CopyFallback {
             self.fallback_files += 1;
@@ -940,11 +960,73 @@ impl Copier<'_> {
         Ok(())
     }
 
+    /// Pre-validates a directory tree using `readdir` (`d_type`, zero per-file `lstat` on APFS)
+    /// to confirm it is eligible for a single atomic `clonefile(2)` syscall.
+    ///
+    /// Returns `Ok(Some((regular_files, symlinks)))` when every descendant is safe (no `.git`,
+    /// no escaping symlinks, no special files) and fits within `self.budget`. Returns `Ok(None)`
+    /// to fall back to the per-entry recursive copy path when any filter or cap applies.
+    fn inspect_dir_for_atomic_clone(
+        &self,
+        source: &Path,
+    ) -> Result<Option<(usize, usize)>, NodeError> {
+        let mut stack = vec![source.to_path_buf()];
+        let mut regular_files = 0usize;
+        let mut symlinks = 0usize;
+        let mut visited = 0usize;
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                visited += 1;
+                if visited & 0xff == 0
+                    && self
+                        .options
+                        .cancel
+                        .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+                {
+                    return Err(NodeError::Cancelled);
+                }
+                let entry = entry?;
+                let name = entry.file_name();
+                if name.eq_ignore_ascii_case(".git") {
+                    return Ok(None);
+                }
+                let file_type = entry.file_type()?;
+                if file_type.is_dir() {
+                    stack.push(entry.path());
+                } else if file_type.is_file() {
+                    regular_files += 1;
+                    if regular_files + symlinks > self.budget {
+                        return Ok(None);
+                    }
+                } else if file_type.is_symlink() {
+                    let entry_path = entry.path();
+                    let link_target = fs::read_link(&entry_path)?;
+                    let link_rel = entry_path.strip_prefix(self.primary).unwrap_or(&entry_path);
+                    let canonical = fs::canonicalize(&entry_path).ok();
+                    let escapes = !symlink_target_contained(link_rel, &link_target)
+                        || canonical
+                            .as_ref()
+                            .is_some_and(|resolved| !resolved.starts_with(self.primary));
+                    if escapes {
+                        return Ok(None);
+                    }
+                    symlinks += 1;
+                    if regular_files + symlinks > self.budget {
+                        return Ok(None);
+                    }
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some((regular_files, symlinks)))
+    }
+
     fn copy_symlink(
         &mut self,
         source: &Path,
         target: &Path,
-        created: &mut Vec<PathBuf>,
+        created: &mut Vec<(PathBuf, bool)>,
     ) -> Result<(), NodeError> {
         let link_target = fs::read_link(source)?;
         let link_rel = source.strip_prefix(self.primary).unwrap_or(source);
@@ -974,7 +1056,7 @@ impl Copier<'_> {
         }
         let points_to_dir = canonical.as_ref().is_some_and(|resolved| resolved.is_dir());
         create_symlink(&link_target, target, points_to_dir)?;
-        created.push(target.to_path_buf());
+        created.push((target.to_path_buf(), false));
         self.report.copied_entries += 1;
         Ok(())
     }
@@ -1014,7 +1096,7 @@ fn not_a_directory(path: &Path) -> io::Error {
 fn prepare_dest_parents(
     dest: &Path,
     rel_parent: &[String],
-    created: &mut Vec<PathBuf>,
+    created: &mut Vec<(PathBuf, bool)>,
 ) -> io::Result<PathBuf> {
     let mut current = dest.to_path_buf();
     for segment in rel_parent {
@@ -1024,7 +1106,7 @@ fn prepare_dest_parents(
             Ok(_) => return Err(not_a_directory(&current)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 fs::create_dir(&current)?;
-                created.push(current.clone());
+                created.push((current.clone(), false));
             }
             Err(error) => return Err(error),
         }
@@ -1032,8 +1114,12 @@ fn prepare_dest_parents(
     Ok(current)
 }
 
-fn remove_created(created: &[PathBuf]) {
-    for path in created.iter().rev() {
+fn remove_created(created: &[(PathBuf, bool)]) {
+    for (path, is_cloned_dir) in created.iter().rev() {
+        if *is_cloned_dir {
+            let _ = fs::remove_dir_all(path);
+            continue;
+        }
         let is_dir = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
         let _ = if is_dir {
             fs::remove_dir(path)
@@ -1596,6 +1682,89 @@ mod tests {
                 .any(|issue| issue.path == "wild-escape.env" && issue.reason.contains("symlink")),
             "expected warning for wildcard symlink escape in rejected issues: {:?}",
             summary.report.rejected
+        );
+    }
+
+    #[test]
+    fn dir_clone_preserves_git_exclusion_and_allow_cow_fallback() {
+        let fx = fixture("clean_dir\nwith_git\n");
+        write(&fx.primary.join("clean_dir/a/one.js"), "1\n");
+        write(&fx.primary.join("clean_dir/b/two.js"), "2\n");
+        write(&fx.primary.join("with_git/keep.js"), "keep\n");
+        write(&fx.primary.join("with_git/nested/.git/HEAD"), "ref: main\n");
+
+        let report = hydrate_worktree(&fx.primary, &fx.dest).unwrap();
+        assert_eq!(
+            fs::read_to_string(fx.dest.join("clean_dir/a/one.js")).unwrap(),
+            "1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.dest.join("clean_dir/b/two.js")).unwrap(),
+            "2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.dest.join("with_git/keep.js")).unwrap(),
+            "keep\n"
+        );
+        assert!(
+            !fx.dest.join("with_git/nested/.git").exists(),
+            "nested .git inside a hydrated directory must still be excluded"
+        );
+        assert_eq!(report.copied_entries, 3);
+        assert!(report.failed.is_empty());
+
+        // `allow_cow: false` must bypass directory clonefile and report CopyFallback.
+        let dest_fallback = fx.base.join("dest-fallback");
+        fs::create_dir_all(&dest_fallback).unwrap();
+        let fallback_report = hydrate_worktree_with(
+            &fx.primary,
+            &dest_fallback,
+            &HydrateOptions {
+                allow_cow: false,
+                ..HydrateOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback_report.method, Some(HydrationMethod::CopyFallback));
+        assert_eq!(fallback_report.copied_entries, 3);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_hydrate_node_modules() {
+        let fx = fixture("node_modules\n");
+        for pkg in 0..40 {
+            for file in 0..50 {
+                write(
+                    &fx.primary
+                        .join(format!("node_modules/pkg-{pkg:03}/file-{file:03}.js")),
+                    "export const x = 42;\n",
+                );
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let cow_report = hydrate_worktree(&fx.primary, &fx.dest).unwrap();
+        let cow_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let dest_copy = fx.base.join("dest-copy");
+        fs::create_dir_all(&dest_copy).unwrap();
+        let t1 = std::time::Instant::now();
+        let copy_report = hydrate_worktree_with(
+            &fx.primary,
+            &dest_copy,
+            &HydrateOptions {
+                allow_cow: false,
+                ..HydrateOptions::default()
+            },
+        )
+        .unwrap();
+        let copy_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(cow_report.copied_entries, 2000);
+        assert_eq!(copy_report.copied_entries, 2000);
+        println!(
+            "10WH_BENCH hydrate_files=2000 cow_ms={cow_ms:.2} copy_ms={copy_ms:.2} speedup={:.2}x",
+            copy_ms / cow_ms.max(0.001)
         );
     }
 }

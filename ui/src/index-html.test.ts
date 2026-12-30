@@ -4,13 +4,23 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 describe("ferryx browser document identity", () => {
-  it("uses the ferryx title and ferryx favicon", () => {
+  it("uses the ferryx title and ferryx favicon with small icons listed first", () => {
     const html = readFileSync(resolve(process.cwd(), "index.html"), "utf8");
 
     expect(html).toContain("<title>Ferryx</title>");
     expect(html).toContain('href="/src/assets/ferryx-icon.png"');
     expect(html).not.toContain("ferryx-icon.svg");
     expect(html).not.toContain("crab-Orca");
+
+    // Small 32x32 favicon must precede the 1024x1024 icon so browsers never fetch the
+    // ~800 KB full-resolution PNG as the tab favicon on cold mobile/web load.
+    const smallIconIdx = html.indexOf('href="/favicon-32x32.png"');
+    const fullIconIdx = html.indexOf('href="/src/assets/ferryx-icon.png"');
+    expect(smallIconIdx).toBeGreaterThan(-1);
+    expect(fullIconIdx).toBeGreaterThan(smallIconIdx);
+    const firstIconLink = html.match(/<link\s+rel="icon"\s[^>]*>/);
+    expect(firstIconLink?.[0]).toContain('href="/favicon-32x32.png"');
+    expect(statSync(resolve(process.cwd(), "public/favicon-32x32.png")).size).toBeLessThan(4096);
   });
 
   it("keeps the boot splash mark on a shipped asset", () => {

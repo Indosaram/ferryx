@@ -856,4 +856,179 @@ mod matrix {
             );
         }
     }
+
+    #[test]
+    fn network_log_eviction_and_redirect_reuse_keep_index_consistent() {
+        let mut log = NetworkLog::default();
+        let initial_gen = log.generation;
+        for i in 0..NETWORK_CAPACITY + 25 {
+            let id = format!("r{i}");
+            log.record(
+                None,
+                "Network.requestWillBeSent",
+                &json!({
+                    "requestId": id,
+                    "request": { "url": format!("https://a.test/{i}"), "method": "GET", "headers": {} },
+                    "type": "XHR",
+                    "timestamp": i as f64
+                }),
+            );
+        }
+        assert_eq!(log.records.len(), NETWORK_CAPACITY);
+        assert_eq!(log.dropped, 25);
+        assert!(log.generation > initial_gen);
+        // Evicted record is gone from O(1) index.
+        assert!(log.find(None, "r0").is_none());
+        assert!(log.find(None, "r24").is_none());
+        // Live record is found and updated in O(1).
+        let live_id = format!("r{}", NETWORK_CAPACITY + 24);
+        log.record(
+            None,
+            "Network.responseReceived",
+            &json!({
+                "requestId": live_id,
+                "response": { "status": 200, "mimeType": "application/json", "headers": {} }
+            }),
+        );
+        assert_eq!(log.find(None, &live_id).and_then(|r| r.status), Some(200));
+        // Redirect reuses id; updating modifies the latest hop.
+        log.record(
+            None,
+            "Network.requestWillBeSent",
+            &json!({
+                "requestId": live_id,
+                "redirectResponse": { "status": 302, "headers": {} },
+                "request": { "url": "https://a.test/final", "method": "GET", "headers": {} }
+            }),
+        );
+        assert_eq!(
+            log.find(None, &live_id).map(|r| r.url.as_str()),
+            Some("https://a.test/final")
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_frames_parallel_preserves_deterministic_frame_order() {
+        let cdp = FakeCdp::start_in_sessions("frames-parallel-order", |session, method, params| {
+            match (session, method) {
+                (None, "Target.setAutoAttach") => Reply::Events(
+                    (1..=4)
+                        .map(|i| {
+                            attached(
+                                &format!("S{i}"),
+                                &format!("F{i}"),
+                                &format!("https://f{i}.test/"),
+                            )
+                        })
+                        .collect(),
+                    Box::new(Reply::Ok(json!({}))),
+                ),
+                (Some(_), "Target.setAutoAttach") => Reply::Ok(json!({})),
+                (None, "Page.getFrameTree") => Reply::Ok(json!({ "frameTree": {
+                    "frame": { "id": "MAIN", "url": "https://a.test/", "securityOrigin": MAIN_ORIGIN },
+                    "childFrames": []
+                }})),
+                (Some(s), "Page.getFrameTree") => {
+                    let id = s.replacen('S', "F", 1);
+                    let num = &s[1..];
+                    Reply::Ok(json!({ "frameTree": {
+                        "frame": {
+                            "id": id,
+                            "parentId": "MAIN",
+                            "url": format!("https://f{num}.test/"),
+                            "securityOrigin": format!("https://f{num}.test")
+                        }
+                    }}))
+                }
+                (Some(_), "Page.createIsolatedWorld") => {
+                    Reply::Ok(json!({ "executionContextId": 9 }))
+                }
+                (Some(s), "Runtime.evaluate") => {
+                    let num = &s[1..];
+                    evaluated(json!({
+                        "ok": true,
+                        "url": format!("https://f{num}.test/"),
+                        "title": format!("Frame {num}"),
+                        "doc": "d",
+                        "elements": [{
+                            "reference": "d.1",
+                            "role": "button",
+                            "name": format!("Btn {num}"),
+                            "tagName": "button"
+                        }],
+                        "frames": []
+                    }))
+                }
+                _ => Reply::Ok(json!({})),
+            }
+        });
+        let observed = observe_frames(&cdp.tab, 100, None)
+            .await
+            .expect("parallel frames observed");
+        let origins: Vec<&str> = observed
+            .frames
+            .iter()
+            .filter_map(|f| f.origin.as_deref())
+            .collect();
+        assert_eq!(
+            origins,
+            vec![
+                "https://f1.test",
+                "https://f2.test",
+                "https://f3.test",
+                "https://f4.test"
+            ]
+        );
+        let refs: Vec<&str> = observed
+            .elements
+            .iter()
+            .map(|e| e.reference.as_str())
+            .collect();
+        assert_eq!(refs, vec!["f1:d.1", "f2:d.1", "f3:d.1", "f4:d.1"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_network_list_limit_slice() {
+        let cdp = FakeCdp::start_in_sessions("bench-net-slice", |_, method, _| match method {
+            "Network.enable" => Reply::Ok(json!({})),
+            _ => Reply::Ok(json!({})),
+        });
+        let _ = network_list(&cdp.tab, Some(1), false).await;
+        for i in 0..NETWORK_CAPACITY {
+            on_devtools_event(
+                &cdp.tab,
+                None,
+                "Network.requestWillBeSent",
+                &json!({
+                    "requestId": format!("req-{i}"),
+                    "request": {
+                        "url": format!("https://app.example.test/api/v1/items/{i}"),
+                        "method": "GET",
+                        "headers": {
+                            "Accept": "application/json",
+                            "X-Trace": "0123456789",
+                            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)"
+                        }
+                    },
+                    "type": "XHR",
+                    "timestamp": i as f64
+                }),
+            );
+        }
+        let start = Instant::now();
+        let polls = 20usize;
+        for _ in 0..polls {
+            let listing = network_list(&cdp.tab, Some(32), false)
+                .await
+                .expect("network list");
+            assert_eq!(listing.entries.len(), 32);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "10WH_BENCH network_list_limit32 polls={polls} elapsed_ms={:.3} per_poll_ms={:.3}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0 / polls as f64
+        );
+    }
 }

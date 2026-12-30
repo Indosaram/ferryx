@@ -6,16 +6,114 @@ use std::{
 };
 
 use ferryx_rd_proto::{
-    decode_relay_frame, encode_relay_frame, relay_token, PacketHeader, PacketType, RelayControl,
-    WireCodec, RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP,
+    decode_relay_frame_ref, encode_relay_frame, relay_token, PacketHeader, PacketType,
+    RelayControl, WireCodec, RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::mpsc,
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+
+type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+const WRITE_BATCH: usize = 64;
+const CONTROL_QUEUE_DEPTH: usize = 64;
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_client_writer(
+    mut sink: SplitSink<RelaySocket, Message>,
+    mut control_rx: mpsc::Receiver<Message>,
+    mut tcp_uplink_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut udp_uplink_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut mic_rx: mpsc::UnboundedReceiver<(Instant, Vec<u8>)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let nil = [0_u8; 16];
+        let mut mic_uplink = MicUplinkQueue::default();
+        loop {
+            let first = tokio::select! {
+                biased;
+                msg = control_rx.recv() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                payload = tcp_uplink_rx.recv() => match payload {
+                    Some(payload) => match encode_relay_frame(&nil, RELAY_CHANNEL_TCP, &payload) {
+                        Ok(frame) => Message::Binary(frame.into()),
+                        Err(_) => break,
+                    },
+                    None => break,
+                },
+                payload = udp_uplink_rx.recv() => match payload {
+                    Some(payload) => match encode_relay_frame(&nil, RELAY_CHANNEL_UDP, &payload) {
+                        Ok(frame) => Message::Binary(frame.into()),
+                        Err(_) => break,
+                    },
+                    None => break,
+                },
+                mic = mic_rx.recv() => match mic {
+                    Some((queued_at, datagram)) => {
+                        mic_uplink.push(queued_at, datagram);
+                        while let Ok((ts, frame)) = mic_rx.try_recv() {
+                            mic_uplink.push(ts, frame);
+                        }
+                        let Some(payload) = mic_uplink.pop_fresh(Instant::now()) else {
+                            continue;
+                        };
+                        match encode_relay_frame(&nil, RELAY_CHANNEL_UDP, &payload) {
+                            Ok(frame) => Message::Binary(frame.into()),
+                            Err(_) => break,
+                        }
+                    }
+                    None => break,
+                },
+            };
+            if sink.feed(first).await.is_err() {
+                break;
+            }
+            for _ in 1..WRITE_BATCH {
+                while let Ok((ts, frame)) = mic_rx.try_recv() {
+                    mic_uplink.push(ts, frame);
+                }
+                let next = if let Ok(msg) = control_rx.try_recv() {
+                    msg
+                } else if let Ok(payload) = tcp_uplink_rx.try_recv() {
+                    match encode_relay_frame(&nil, RELAY_CHANNEL_TCP, &payload) {
+                        Ok(frame) => Message::Binary(frame.into()),
+                        Err(_) => return,
+                    }
+                } else if let Ok(payload) = udp_uplink_rx.try_recv() {
+                    match encode_relay_frame(&nil, RELAY_CHANNEL_UDP, &payload) {
+                        Ok(frame) => Message::Binary(frame.into()),
+                        Err(_) => return,
+                    }
+                } else if let Some(payload) = mic_uplink.pop_fresh(Instant::now()) {
+                    match encode_relay_frame(&nil, RELAY_CHANNEL_UDP, &payload) {
+                        Ok(frame) => Message::Binary(frame.into()),
+                        Err(_) => return,
+                    }
+                } else {
+                    break;
+                };
+                if sink.feed(next).await.is_err() {
+                    return;
+                }
+            }
+            if sink.flush().await.is_err() {
+                break;
+            }
+        }
+    })
+}
 
 /// Reads the relay auth secret from RELAY_AUTH_SECRET or ~/.maho-relay-secret
 /// (the home directory is HOME, or USERPROFILE on Windows where HOME is unset).
@@ -86,38 +184,46 @@ pub async fn start_client_bridge(
         .await
         .map_err(|error| error.to_string())?;
     wait_connected(&mut socket).await?;
-    let (tcp_uplink, mut tcp_uplink_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (udp_uplink, mut udp_uplink_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let mut mic_uplink = MicUplinkQueue::default();
+    let (control_tx, control_rx) = mpsc::channel::<Message>(CONTROL_QUEUE_DEPTH);
+    let (tcp_uplink, tcp_uplink_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (udp_uplink, udp_uplink_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (mic_tx, mic_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
     let mut udp_peer: Option<SocketAddr> = None;
+    let (sink, mut stream) = socket.split();
+    let mut writer = AbortOnDrop(spawn_client_writer(
+        sink,
+        control_rx,
+        tcp_uplink_rx,
+        udp_uplink_rx,
+        mic_rx,
+    ));
     tokio::spawn(async move {
         let accepted = tokio::time::timeout(Duration::from_secs(10), tcp_listener.accept()).await;
-        let Ok(Ok((stream, _))) = accepted else {
+        let Ok(Ok((stream_tcp, _))) = accepted else {
             return;
         };
-        let (mut read_half, mut write_half) = stream.into_split();
+        let (mut read_half, mut write_half) = stream_tcp.into_split();
         let mut tcp_buf = vec![0_u8; 16 * 1024];
         let mut udp_buf = vec![0_u8; 64 * 1024];
-        let nil = [0_u8; 16];
         loop {
             tokio::select! {
-                incoming = socket.next() => {
+                incoming = stream.next() => {
                     match incoming {
                         Some(Ok(Message::Binary(bytes))) => {
-                            let Ok(frame) = decode_relay_frame(bytes.as_ref()) else { continue };
+                            let Ok(frame) = decode_relay_frame_ref(bytes.as_ref()) else { continue };
                             if frame.channel == RELAY_CHANNEL_TCP {
-                                if write_half.write_all(&frame.payload).await.is_err() {
+                                if write_half.write_all(frame.payload).await.is_err() {
                                     break;
                                 }
                             } else if frame.channel == RELAY_CHANNEL_UDP {
                                 let Some(peer) = udp_peer else { continue };
-                                if udp.send_to(&frame.payload, peer).await.is_err() {
+                                if udp.send_to(frame.payload, peer).await.is_err() {
                                     break;
                                 }
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
-                            if socket.send(Message::Pong(payload)).await.is_err() {
+                            if control_tx.try_send(Message::Pong(payload)).is_err() {
                                 break;
                             }
                         }
@@ -125,27 +231,7 @@ pub async fn start_client_bridge(
                         _ => break,
                     }
                 }
-                payload = tcp_uplink_rx.recv() => {
-                    let Some(payload) = payload else { break };
-                    let Ok(frame) = encode_relay_frame(&nil, RELAY_CHANNEL_TCP, &payload) else { break };
-                    if socket.send(Message::Binary(frame.into())).await.is_err() {
-                        break;
-                    }
-                }
-                payload = udp_uplink_rx.recv() => {
-                    let Some(payload) = payload else { break };
-                    let Ok(frame) = encode_relay_frame(&nil, RELAY_CHANNEL_UDP, &payload) else { break };
-                    if socket.send(Message::Binary(frame.into())).await.is_err() {
-                        break;
-                    }
-                }
-                _ = std::future::ready(()), if !mic_uplink.is_empty() => {
-                    let Some(payload) = mic_uplink.pop_fresh(Instant::now()) else { continue };
-                    let Ok(frame) = encode_relay_frame(&nil, RELAY_CHANNEL_UDP, &payload) else { break };
-                    if socket.send(Message::Binary(frame.into())).await.is_err() {
-                        break;
-                    }
-                }
+                _ = &mut writer.0 => break,
                 read = read_half.read(&mut tcp_buf) => {
                     match read {
                         Ok(0) | Err(_) => break,
@@ -163,7 +249,9 @@ pub async fn start_client_bridge(
                             udp_peer = Some(peer);
                             let datagram = udp_buf[..size].to_vec();
                             if is_mic_frame(&datagram) {
-                                mic_uplink.push(Instant::now(), datagram);
+                                if mic_tx.send((Instant::now(), datagram)).is_err() {
+                                    break;
+                                }
                             } else if udp_uplink.send(datagram).is_err() {
                                 break;
                             }
@@ -207,6 +295,7 @@ impl MicUplinkQueue {
         self.frames.push_back((now, datagram));
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
@@ -326,6 +415,79 @@ mod tests {
         assert_eq!(
             delivered,
             (5..MIC_QUEUE_FRAMES as u8 + 5).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn split_client_bridge_forwards_both_directions_under_uplink_burst() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let Message::Text(_) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected connect control");
+            };
+            ws.send(Message::Text(
+                serde_json::to_string(&RelayControl::Connected)
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            // Send downlink TCP frame immediately.
+            let down = encode_relay_frame(&[1_u8; 16], RELAY_CHANNEL_TCP, b"downlink-ok").unwrap();
+            ws.send(Message::Binary(down.into())).await.unwrap();
+            // Receive burst of uplink frames from client.
+            let mut received = 0_usize;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Binary(bytes) = msg {
+                    let frame = decode_relay_frame_ref(bytes.as_ref()).unwrap();
+                    assert_eq!(frame.session_id, [0_u8; 16]);
+                    assert_eq!(frame.channel, RELAY_CHANNEL_TCP);
+                    received += frame.payload.len();
+                    if received >= 16 * 1024 {
+                        break;
+                    }
+                }
+            }
+            received
+        });
+
+        let bridge = start_client_bridge(&format!("ws://{addr}"), "host-1", b"secret")
+            .await
+            .unwrap();
+        let mut local_tcp = TcpStream::connect(bridge.local_tcp).await.unwrap();
+        let mut got = [0_u8; 11];
+        tokio::time::timeout(Duration::from_secs(2), local_tcp.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"downlink-ok");
+
+        let burst = vec![0x5a_u8; 16 * 1024];
+        local_tcp.write_all(&burst).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), relay_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, burst.len());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_client_relay_zero_copy_decode() {
+        let payload = vec![0x22_u8; 1200];
+        let encoded = encode_relay_frame(&[7_u8; 16], RELAY_CHANNEL_UDP, &payload).unwrap();
+        let started = Instant::now();
+        let mut checksum = 0_usize;
+        for _ in 0..200_000 {
+            let frame = decode_relay_frame_ref(&encoded).unwrap();
+            checksum = checksum.wrapping_add(frame.payload.len() + usize::from(frame.channel));
+        }
+        println!(
+            "10WH_BENCH ferryx-rd-app decode_ref_200k_1200B={:.3}ms checksum={checksum}",
+            started.elapsed().as_secs_f64() * 1000.0
         );
     }
 }

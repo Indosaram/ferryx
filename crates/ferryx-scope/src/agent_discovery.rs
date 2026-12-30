@@ -1275,21 +1275,20 @@ fn is_valid_opencode_session_id(id: &str) -> bool {
 }
 
 fn opencode_session_id_from_sqlite(db_path: &Path, cwd: &str) -> Option<String> {
-    let escaped_cwd = cwd.replace('\'', "''");
-    let query = format!(
-        "SELECT id FROM session WHERE directory = '{}' ORDER BY time_updated DESC LIMIT 1;",
-        escaped_cwd
-    );
-    let sqlite3 = resolve_tool("sqlite3")?;
-    let stdout = probe_stdout(
-        "sqlite3",
-        ferryx_foundation::util::no_window_command(sqlite3)
-            .arg(db_path)
-            .arg(&query),
-    )?;
-
-    let stdout = String::from_utf8(stdout).ok()?;
-    let id = stdout.trim().lines().next()?.trim();
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+    let id: String = conn
+        .query_row(
+            "SELECT id FROM session WHERE directory = ?1 ORDER BY time_updated DESC LIMIT 1;",
+            [cwd],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let id = id.trim();
     if is_valid_opencode_session_id(id) {
         Some(id.to_string())
     } else {
@@ -2847,5 +2846,72 @@ mod tests {
         assert!(!is_valid_opencode_session_id("ses_"));
         assert!(!is_valid_opencode_session_id("ses_has space"));
         assert!(!is_valid_opencode_session_id("ses_has;semi"));
+    }
+
+    #[test]
+    fn opencode_session_id_from_sqlite_reads_in_process_and_handles_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE session(id TEXT, directory TEXT, time_updated INTEGER);")
+            .unwrap();
+        let tricky_cwd = "/tmp/o'brien/project";
+        conn.execute(
+            "INSERT INTO session VALUES('ses_older123456', ?1, 100)",
+            [tricky_cwd],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session VALUES('ses_newer654321', ?1, 200)",
+            [tricky_cwd],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session VALUES('invalid_latest', ?1, 300)",
+            [tricky_cwd],
+        )
+        .unwrap();
+        // Latest row has an invalid session id, so `LIMIT 1` returns it and validation rejects it.
+        assert_eq!(opencode_session_id_from_sqlite(&db_path, tricky_cwd), None);
+        conn.execute("DELETE FROM session WHERE id = 'invalid_latest'", [])
+            .unwrap();
+        assert_eq!(
+            opencode_session_id_from_sqlite(&db_path, tricky_cwd),
+            Some("ses_newer654321".to_string())
+        );
+        assert_eq!(
+            opencode_session_id_from_sqlite(&db_path, "/tmp/missing"),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_opencode_discovery_sqlite_50_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT, directory TEXT, time_updated INTEGER);
+             CREATE INDEX idx_session_dir_updated ON session(directory, time_updated DESC);",
+        )
+        .unwrap();
+        for i in 0..1_000i64 {
+            conn.execute(
+                "INSERT INTO session VALUES(?1, ?2, ?3)",
+                rusqlite::params![format!("ses_bench{i:06}"), format!("/tmp/proj_{i}"), i],
+            )
+            .unwrap();
+        }
+        let start = std::time::Instant::now();
+        for i in 0..50i64 {
+            let found = opencode_session_id_from_sqlite(&db_path, &format!("/tmp/proj_{i}"));
+            assert!(found.is_some());
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH opencode_discovery_sqlite_50_probes total_ms={elapsed_ms:.3} per_probe_ms={:.4}",
+            elapsed_ms / 50.0
+        );
     }
 }

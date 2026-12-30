@@ -9,7 +9,7 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
-use crate::storage::now_rfc3339;
+use crate::storage::{now_rfc3339, WriteTx};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceItem {
@@ -43,12 +43,21 @@ pub async fn commit_with_rules(
     items: &[SourceItem],
     rules: &crate::inbox_prefilter::PrefilterRules,
 ) -> Result<u64> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let report_rules = if items.iter().any(|item| item.source == "mail") {
+        crate::report_rules::active_rules(pool).await?
+    } else {
+        Vec::new()
+    };
     let mut copied = 0u64;
     let mut drops = Vec::new();
+    let mut tx = pool.begin_write().await?;
     for item in items {
         if let Some(rule) = rules.drop_reason(item) {
             if rule == "kakao_owner_author" {
-                close_answered_thread(pool, item).await?;
+                close_answered_thread(&mut *tx, item).await?;
             }
             if rule != "empty" {
                 drops.push((item.source, rule));
@@ -60,7 +69,7 @@ pub async fn commit_with_rules(
             let existing: Option<(String, String)> =
                 sqlx::query_as("SELECT snippet, received_at FROM inbox_items WHERE id = ?")
                     .bind(&id)
-                    .fetch_optional(pool)
+                    .fetch_optional(&mut *tx)
                     .await?;
             if let Some((snippet, received_at)) = existing {
                 let newer = DateTime::parse_from_rfc3339(&received_at)
@@ -77,17 +86,17 @@ pub async fn commit_with_rules(
                     .bind(&item.link)
                     .bind(now_rfc3339())
                     .bind(&id)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await?;
                     sqlx::query(
                         "DELETE FROM inbox_decisions WHERE item_id = ? AND status IN ('open', 'done', 'dismissed')",
                     )
                     .bind(&id)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await?;
                     // A known notification is filed again here, so the judge is not called on the
                     // follow-up. Escalated mail (review, failure) stays pending for triage.
-                    file_direct_mail(pool, &id, item, rules).await?;
+                    file_direct_mail(&mut *tx, &id, item, rules, &report_rules).await?;
                     tracing::info!(item = %id, "mail thread has a follow-up; re-triaging it");
                     copied += 1;
                 }
@@ -109,13 +118,14 @@ pub async fn commit_with_rules(
         .bind(&item.source_ref)
         .bind(now_rfc3339())
         .bind(&item.room_type)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() > 0 {
-            file_direct_mail(pool, &id, item, rules).await?;
+            file_direct_mail(&mut *tx, &id, item, rules, &report_rules).await?;
             copied += 1;
         }
     }
+    tx.commit().await?;
     if !drops.is_empty() {
         tracing::info!(
             dropped = drops.len(),
@@ -129,7 +139,7 @@ pub async fn commit_with_rules(
 
 /// The owner answered in a Kakao room: every open owner item of that room up to his message is
 /// done. His own message is still not stored.
-async fn close_answered_thread(pool: &SqlitePool, item: &SourceItem) -> Result<()> {
+async fn close_answered_thread(conn: &mut sqlx::SqliteConnection, item: &SourceItem) -> Result<()> {
     let Some(thread_ref) = item.thread_ref.as_deref() else {
         return Ok(());
     };
@@ -141,7 +151,7 @@ async fn close_answered_thread(pool: &SqlitePool, item: &SourceItem) -> Result<(
     )
     .bind(thread_ref)
     .bind(item.received_at.to_rfc3339())
-    .execute(pool)
+    .execute(conn)
     .await?
     .rows_affected();
     if closed > 0 {
@@ -154,18 +164,18 @@ async fn close_answered_thread(pool: &SqlitePool, item: &SourceItem) -> Result<(
 /// billing notice is `owner`, with no judge call. Review requests, failures, and anything else
 /// stay undecided for triage, and so does mail an owner mute rule covers: triage applies it.
 async fn file_direct_mail(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     id: &str,
     item: &SourceItem,
     rules: &crate::inbox_prefilter::PrefilterRules,
+    report_rules: &[crate::report_rules::Rule],
 ) -> Result<()> {
     if item.source != "mail" {
         return Ok(());
     }
-    let report_rules = crate::report_rules::active_rules(pool).await?;
     let subject = item.title.as_deref().unwrap_or(item.snippet.as_str());
     let rule = crate::report_rules::find_match(
-        &report_rules,
+        report_rules,
         item.source,
         item.author.as_deref(),
         Some(subject),
@@ -174,7 +184,7 @@ async fn file_direct_mail(
     if rule.is_some_and(|rule| rule.effect == crate::report_rules::Effect::Mute) {
         return Ok(());
     }
-    let Some(class) = rules.direct_class(item, &report_rules) else {
+    let Some(class) = rules.direct_class(item, report_rules) else {
         return Ok(());
     };
     let reason = if class == "owner" {
@@ -190,7 +200,7 @@ async fn file_direct_mail(
     .bind(class)
     .bind(reason)
     .bind(now_rfc3339())
-    .execute(pool)
+    .execute(conn)
     .await?;
     Ok(())
 }
@@ -892,5 +902,57 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(waiting, 0, "escalated mail stays pending for the judge");
+    }
+
+    #[tokio::test]
+    async fn commit_with_rules_batches_mixed_items_and_empty_slice_cleanly() {
+        let pool = crate::storage::memory().await.unwrap();
+        let rules = crate::inbox_prefilter::PrefilterRules::default();
+        assert_eq!(commit_with_rules(&pool, &[], &rules).await.unwrap(), 0);
+
+        let mut items = Vec::new();
+        for i in 0..120 {
+            let mut item = source_item(
+                "mail",
+                &format!("batch-{i}"),
+                "your repository had activity",
+            );
+            item.author = Some("notifications@github.com".into());
+            item.title = Some(format!("activity #{i}"));
+            items.push(item);
+        }
+        assert_eq!(commit_with_rules(&pool, &items, &rules).await.unwrap(), 120);
+        // Re-committing identical items in a single transaction is idempotent.
+        assert_eq!(commit_with_rules(&pool, &items, &rules).await.unwrap(), 0);
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbox_items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 120);
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_inbox_commit_single_tx() {
+        let pool = crate::storage::memory().await.unwrap();
+        let rules = crate::inbox_prefilter::PrefilterRules::default();
+        let items: Vec<SourceItem> = (0..1_000)
+            .map(|i| {
+                let mut item = source_item(
+                    "mail",
+                    &format!("bench-{i}"),
+                    "your repository had activity",
+                );
+                item.author = Some("notifications@github.com".into());
+                item.title = Some(format!("bench #{i}"));
+                item
+            })
+            .collect();
+
+        let start = std::time::Instant::now();
+        let copied = commit_with_rules(&pool, &items, &rules).await.unwrap();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(copied, 1_000);
+        println!("10WH_BENCH inbox_commit_with_rules items=1000 total_ms={elapsed_ms:.2}");
     }
 }

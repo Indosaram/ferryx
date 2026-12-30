@@ -2059,6 +2059,45 @@ describe("persistedSessionFingerprint", () => {
     const relabelled = serializeWorkspaceState("default", "/workspace/main", state);
     expect(persistedSessionFingerprint(relabelled)).not.toBe(persistedSessionFingerprint(first));
   });
+
+  it("stays stable across shallow withPublished wrappers and detects sharedContent or top-level changes", () => {
+    const first = serializeWorkspaceState("default", "/workspace/main", workspaceState());
+    const wrappedOnce = {
+      ...first,
+      timestamp: first.timestamp + 5_000,
+      workspaces: {
+        default: {
+          ...first.workspaces.default,
+          sharedContent: { ".": { revision: 2, ids: ["pane-1"] } },
+        },
+      },
+    };
+    const wrappedTwice = {
+      ...wrappedOnce,
+      timestamp: wrappedOnce.timestamp + 5_000,
+      workspaces: {
+        default: {
+          ...first.workspaces.default,
+          sharedContent: { ".": { revision: 2, ids: ["pane-1"] } },
+        },
+      },
+    };
+    expect(persistedSessionFingerprint(wrappedTwice)).toBe(persistedSessionFingerprint(wrappedOnce));
+
+    const revisedShared = {
+      ...wrappedOnce,
+      workspaces: {
+        default: {
+          ...first.workspaces.default,
+          sharedContent: { ".": { revision: 3, ids: ["pane-1"] } },
+        },
+      },
+    };
+    expect(persistedSessionFingerprint(revisedShared)).not.toBe(persistedSessionFingerprint(wrappedOnce));
+
+    const changedActive = { ...wrappedOnce, activeWorkspaceId: "other" };
+    expect(persistedSessionFingerprint(changedActive)).not.toBe(persistedSessionFingerprint(wrappedOnce));
+  });
 });
 
 describe("sessionPersistenceKey", () => {

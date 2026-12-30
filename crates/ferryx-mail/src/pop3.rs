@@ -101,6 +101,36 @@ impl<S: Pop3Server> Pop3Mailbox<S> {
         })
     }
 
+    fn store_batch(&self, folder: &str, items: &[(String, Vec<u8>, bool)]) -> Result<(), AppError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let on_server = folder == POP3_INBOX;
+        let mut conn = self.pool.get().map_err(database)?;
+        let tx = conn.transaction().map_err(database)?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO pop3_messages (account_id, uidl, folder, raw, complete, on_server)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(database)?;
+            for (uidl, raw, complete) in items {
+                stmt.execute(params![
+                    self.account_id,
+                    uidl,
+                    folder,
+                    raw,
+                    complete,
+                    on_server
+                ])
+                .map_err(database)?;
+            }
+        }
+        tx.commit().map_err(database)?;
+        Ok(())
+    }
+
     /// The message, or only its headers (`false`) when it is too large to keep; a large
     /// one stays on the server. An over-limit response ends the session, so it is reopened.
     fn retrieve(&mut self, uidl: &str) -> Result<Option<(Vec<u8>, bool)>, AppError> {
@@ -118,16 +148,19 @@ impl<S: Pop3Server> Pop3Mailbox<S> {
         }
     }
 
-    /// Retrieves every message not yet stored, one at a time, each stored before the next
-    /// is asked for. Returns why it stopped early; a later pass resumes there. A message
-    /// the server refuses is passed over so it cannot block the ones behind it.
+    /// Retrieves every message not yet stored, batching SQLite commits every 200 rows (and
+    /// flushing before returning on error or deadline). Returns why it stopped early; a later
+    /// pass resumes there. A message the server refuses is passed over so it cannot block the
+    /// ones behind it.
     fn download(&mut self) -> Result<Option<AppError>, AppError> {
+        const STORE_BATCH_SIZE: usize = 200;
         self.server.connect()?;
         let mut known: HashSet<String> = self.with_db(|conn| {
             conn.prepare("SELECT uidl FROM pop3_messages WHERE account_id = ?1")?
                 .query_map([&self.account_id], |row| row.get(0))?
                 .collect()
         })?;
+        let mut pending: Vec<(String, Vec<u8>, bool)> = Vec::new();
         for uidl in self.server.unique_ids() {
             if !known.insert(uidl.clone()) {
                 continue;
@@ -136,10 +169,17 @@ impl<S: Pop3Server> Pop3Mailbox<S> {
                 .deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
             {
+                self.store_batch(POP3_INBOX, &pending)?;
                 return Ok(Some(AppError::Network("POP3 deadline reached".into())));
             }
             match self.retrieve(&uidl) {
-                Ok(Some((raw, complete))) => self.store(&uidl, POP3_INBOX, &raw, complete)?,
+                Ok(Some((raw, complete))) => {
+                    pending.push((uidl, raw, complete));
+                    if pending.len() >= STORE_BATCH_SIZE {
+                        self.store_batch(POP3_INBOX, &pending)?;
+                        pending.clear();
+                    }
+                }
                 Ok(None) => {}
                 // A refusal that left the session usable.
                 Err(error @ AppError::Network(_))
@@ -147,9 +187,13 @@ impl<S: Pop3Server> Pop3Mailbox<S> {
                 {
                     log::warn!("POP3 message could not be retrieved: {error}");
                 }
-                Err(error) => return Ok(Some(error)),
+                Err(error) => {
+                    self.store_batch(POP3_INBOX, &pending)?;
+                    return Ok(Some(error));
+                }
             }
         }
+        self.store_batch(POP3_INBOX, &pending)?;
         Ok(None)
     }
 
@@ -184,15 +228,21 @@ impl<S: Pop3Server> Pop3Mailbox<S> {
             log::warn!("POP3 delete after download did not complete: {error}");
             return Ok(());
         }
-        self.with_db(|conn| {
-            for uidl in &due {
-                conn.execute(
+        let mut conn = self.pool.get().map_err(database)?;
+        let tx = conn.transaction().map_err(database)?;
+        {
+            let mut stmt = tx
+                .prepare(
                     "UPDATE pop3_messages SET on_server = 0 WHERE account_id = ?1 AND uidl = ?2",
-                    params![self.account_id, uidl],
-                )?;
+                )
+                .map_err(database)?;
+            for uidl in &due {
+                stmt.execute(params![self.account_id, uidl])
+                    .map_err(database)?;
             }
-            Ok(())
-        })
+        }
+        tx.commit().map_err(database)?;
+        Ok(())
     }
 
     /// Stored messages of `folder` that have no committed local row yet.

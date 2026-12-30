@@ -191,23 +191,30 @@ export function isDemandLive(session: FleetSession | undefined, nowMs: number): 
   return session !== undefined && !isSessionLeaseStale(session, nowMs) && !isPairedSessionStale(session);
 }
 
+/** The daemon's judgment for a single panel session, or undefined when unjudged. */
+export function sessionAttentionOf(session: FleetSession): SessionAttention | undefined {
+  if (!session.attention) return undefined;
+  const { episodeId, completedAtMs, lastSeenAtMs, outcome } = session;
+  const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
+  return {
+    group: session.attention.group,
+    axes: session.attention.axes,
+    episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome,
+    ...(session.health?.type === "failed" ? { failed: true } : {}),
+    ...(isPairedSessionStale(session) ? { stale: true } : {}),
+    read: session.attention.axes?.read === "read",
+    ...(isLocalHostId(session.hostId) ? {} : { pairedClock: true }),
+    ...(session.pendingPrompt ? { kind: session.pendingPrompt.kind === "question" ? "question" : "permission" } as const : {}),
+  };
+}
+
 /** The judged sessions of a panel snapshot, keyed by backend session id. */
 export function attentionBySessionIdOf(sessions: readonly FleetSession[]): AttentionBySessionId {
   const result: Record<string, SessionAttention> = {};
   for (const session of sessions) {
-    if (session.attention) {
-      const { episodeId, completedAtMs, lastSeenAtMs, outcome } = session;
-      const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
-      result[backendSessionIdOf(session.sessionRef)] = {
-        group: session.attention.group,
-        axes: session.attention.axes,
-        episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome,
-        ...(session.health?.type === "failed" ? { failed: true } : {}),
-        ...(isPairedSessionStale(session) ? { stale: true } : {}),
-        read: session.attention.axes?.read === "read",
-        ...(isLocalHostId(session.hostId) ? {} : { pairedClock: true }),
-        ...(session.pendingPrompt ? { kind: session.pendingPrompt.kind === "question" ? "question" : "permission" } as const : {}),
-      };
+    const entry = sessionAttentionOf(session);
+    if (entry) {
+      result[backendSessionIdOf(session.sessionRef)] = entry;
     }
   }
   return result;

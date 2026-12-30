@@ -169,3 +169,30 @@ fn a_duplicate_is_replaced_only_when_it_is_this_callback() {
     );
     assert_eq!(log.lock().unwrap()[2].1, "/subscriptions/left");
 }
+
+#[test]
+fn providers_reuses_pooled_client_and_enforces_expired_deadline() {
+    let (api, _log) = provider(vec![
+        (200, json!({ "historyId": "1", "expiration": "900000" })),
+        (200, json!({})),
+    ]);
+    assert_eq!(api.gmail_watch("t", "projects/p/topics/t"), Ok(900));
+    let first_ptr = api.client().expect("client initialized") as *const Client;
+    assert_eq!(api.gmail_stop("t"), Ok(()));
+    let second_ptr = api.client().expect("client reused") as *const Client;
+    assert_eq!(first_ptr, second_ptr);
+
+    let expired = Providers::new(
+        Endpoints::default(),
+        Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        ),
+    );
+    assert_eq!(
+        expired.gmail_stop("t"),
+        Err(WatchError::Unreachable("no time left".into()))
+    );
+    assert!(expired.client.get().is_none());
+}

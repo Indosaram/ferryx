@@ -133,6 +133,36 @@ fn read_file(path: &Path) -> Result<OutboxFile, String> {
     }
 }
 
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let _lock = crate::remote::auth::lock_private_json(path)?;
+    let temp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write as _;
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&temp, path)?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
 impl Outbox {
     /// An outbox stored at `path`.
     pub fn at(path: PathBuf) -> Self {
@@ -165,6 +195,16 @@ impl Outbox {
         .await
         .map_err(|error| storage_failure(error.message))?;
         Ok(file.records)
+    }
+
+    async fn store_bytes(&self, bytes: Vec<u8>) -> Result<(), RequestFailure> {
+        let path = self.path.clone();
+        ferryx_foundation::blocking::run_blocking(move || {
+            write_private_bytes(&path, &bytes)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        })
+        .await
+        .map_err(|error| storage_failure(error.message))
     }
 
     async fn store(&self, records: Vec<Record>) -> Result<(), RequestFailure> {
@@ -216,19 +256,18 @@ impl Outbox {
                 "the chat outbox holds {MAX_ENTRIES} sends already"
             )));
         }
-        let size = serde_json::to_vec_pretty(&OutboxFile {
+        let counts = Counts::of(&records);
+        let bytes = serde_json::to_vec_pretty(&OutboxFile {
             version: FILE_VERSION,
-            records: records.clone(),
+            records,
         })
-        .map_err(storage_failure)?
-        .len();
-        if size > MAX_BYTES {
+        .map_err(storage_failure)?;
+        if bytes.len() > MAX_BYTES {
             return Err(full(format!(
                 "the chat outbox would grow past {MAX_BYTES} bytes"
             )));
         }
-        let counts = Counts::of(&records);
-        self.store(records).await?;
+        self.store_bytes(bytes).await?;
         Ok(Enqueued::Added(counts))
     }
 

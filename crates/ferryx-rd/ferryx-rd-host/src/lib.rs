@@ -5,6 +5,7 @@ pub mod audio_opus;
 mod audio_stall;
 #[cfg(target_os = "windows")]
 pub mod audio_windows;
+pub(crate) mod buffer_pool;
 #[cfg(target_os = "linux")]
 pub mod capture_linux;
 #[cfg(target_os = "linux")]

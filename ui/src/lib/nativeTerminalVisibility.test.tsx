@@ -1128,4 +1128,85 @@ describe("useNativeSurfaceUnobstructed (browser-only rect occluders)", () => {
     expect(rightHook.result.current).toBe(true);
     expect(terminalHook.result.current).toEqual({ visible: true, interactive: true });
   });
+
+  it("coalesces rect-occluder style animations into rAF with zero document.querySelectorAll scans while keeping modal occlusion immediate", async () => {
+    const leftPane = document.createElement("div");
+    const rightPane = document.createElement("div");
+    leftPane.getBoundingClientRect = () => rect(0, 0, 300, 400);
+    rightPane.getBoundingClientRect = () => rect(400, 0, 300, 400);
+    document.body.append(leftPane, rightPane);
+
+    let drawerLeft = 310;
+    const drawer = document.createElement("div");
+    drawer.setAttribute("data-native-browser-occlusion", "rect");
+    drawer.getBoundingClientRect = () => rect(drawerLeft, 0, 80, 400);
+    document.body.appendChild(drawer);
+
+    const leftRef = { current: leftPane };
+    const rightRef = { current: rightPane };
+    const leftHook = renderHook(() => useNativeSurfaceUnobstructed(leftRef));
+    const rightHook = renderHook(() => useNativeSurfaceUnobstructed(rightRef));
+    const terminalHook = renderHook(() => useNativeTerminalVisibilityState());
+
+    expect(leftHook.result.current).toBe(true);
+    expect(rightHook.result.current).toBe(true);
+
+    // Queue rAF callbacks manually so we can observe coalescing and immediate modal behavior.
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    const qsaSpy = vi.spyOn(document, "querySelectorAll");
+    qsaSpy.mockClear();
+
+    // 1) Unrelated DOM churn must not trigger document.querySelectorAll.
+    await act(async () => {
+      for (let i = 0; i < 20; i += 1) {
+        const div = document.createElement("div");
+        div.className = "unrelated-chat-line";
+        div.textContent = `line-${i}`;
+        document.body.appendChild(div);
+      }
+    });
+    expect(qsaSpy).not.toHaveBeenCalled();
+
+    // 2) Rapid rect-occluder style frames coalesce without re-running document.querySelectorAll.
+    await act(async () => {
+      drawerLeft = 260;
+      drawer.setAttribute("style", "transform: translateX(260px)");
+      drawerLeft = 250;
+      drawer.setAttribute("style", "transform: translateX(250px)");
+      drawerLeft = 240;
+      drawer.setAttribute("style", "transform: translateX(240px)");
+    });
+    expect(qsaSpy).not.toHaveBeenCalled();
+    // Flush any queued trailing rAF.
+    await act(async () => {
+      while (rafQueue.length > 0) {
+        const cb = rafQueue.shift();
+        cb?.(performance.now());
+      }
+    });
+    expect(qsaSpy).not.toHaveBeenCalled();
+    expect(leftHook.result.current).toBe(false);
+    expect(rightHook.result.current).toBe(true);
+
+    // 3) Opening a modal dialog must mask native surfaces IMMEDIATELY without waiting for rAF.
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    await act(async () => {
+      document.body.appendChild(dialog);
+    });
+    expect(rightHook.result.current).toBe(false);
+    expect(terminalHook.result.current.interactive).toBe(false);
+
+    // Cleanup spies and nodes.
+    dialog.remove();
+    drawer.remove();
+    leftPane.remove();
+    rightPane.remove();
+    rafSpy.mockRestore();
+    qsaSpy.mockRestore();
+  });
 });

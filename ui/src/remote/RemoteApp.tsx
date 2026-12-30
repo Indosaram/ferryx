@@ -10991,11 +10991,9 @@ export const RemoteHostConnection: React.FC<{
                     aria-label={`Model and reasoning (${[activeHarness.label, runningModelName].filter(Boolean).join(", ")})`}
                     title={`${activeHarness.label} · ${runningModelName ?? effortLabel}`}
                     onClick={openModelSheet}
-                    className="inline-flex h-11 min-w-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="inline-flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
-                    <HarnessIcon id={activeHarness.id} className="size-4 shrink-0" />
-                    {runningModelName ? <span className="max-w-44 truncate">{runningModelName}</span> : null}
-                    <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
+                    <HarnessIcon id={activeHarness.id} className="size-5 shrink-0" />
                   </button>
                 ) : undefined;
                 return (

@@ -269,33 +269,30 @@ fn query_screened_senders(
     account_id: Option<&str>,
     status: Option<&str>,
 ) -> Result<Vec<ScreenedSender>> {
+    // Unary `+ss.sender_email` strips TEXT column affinity so SQLite seeks directly
+    // into the expression index `idx_emails_account_from_norm_date(account_id, LOWER(TRIM(from_address)), date DESC)`.
+    // `MATERIALIZED` guarantees the two correlated subqueries execute once per screened sender
+    // and the outer `LEFT JOIN` resolves `latest_subject` and `latest_date` via PK lookup.
     let mut sql = String::from(
-        "SELECT ss.account_id,
-                ss.sender_email,
-                ss.sender_name,
-                ss.status,
-                ss.first_email_id,
-                ss.first_seen_at,
-                ss.decided_at,
-                (SELECT COUNT(*) FROM emails e
-                 INNER JOIN folders f ON f.id = e.folder_id
-                 WHERE e.account_id = ss.account_id
-                   AND LOWER(TRIM(e.from_address)) = ss.sender_email
-                   AND LOWER(f.folder_type) = 'inbox') AS email_count,
-                (SELECT e.subject FROM emails e
-                 WHERE e.account_id = ss.account_id
-                   AND LOWER(TRIM(e.from_address)) = ss.sender_email
-                 ORDER BY e.date DESC, e.rowid DESC LIMIT 1) AS latest_subject,
-                (SELECT e.date FROM emails e
-                 WHERE e.account_id = ss.account_id
-                   AND LOWER(TRIM(e.from_address)) = ss.sender_email
-                 ORDER BY e.date DESC, e.rowid DESC LIMIT 1) AS latest_date,
-                (SELECT e.id FROM emails e
-                 WHERE e.account_id = ss.account_id
-                   AND LOWER(TRIM(e.from_address)) = ss.sender_email
-                 ORDER BY e.date DESC, e.rowid DESC LIMIT 1) AS latest_email_id
-         FROM sender_screening ss
-         WHERE 1 = 1",
+        "WITH screened AS MATERIALIZED (
+             SELECT ss.account_id,
+                    ss.sender_email,
+                    ss.sender_name,
+                    ss.status,
+                    ss.first_email_id,
+                    ss.first_seen_at,
+                    ss.decided_at,
+                    (SELECT COUNT(*) FROM emails e
+                     INNER JOIN folders f ON f.id = e.folder_id
+                     WHERE e.account_id = ss.account_id
+                       AND LOWER(TRIM(e.from_address)) = +ss.sender_email
+                       AND LOWER(f.folder_type) = 'inbox') AS email_count,
+                    (SELECT e.id FROM emails e
+                     WHERE e.account_id = ss.account_id
+                       AND LOWER(TRIM(e.from_address)) = +ss.sender_email
+                     ORDER BY e.date DESC, e.rowid DESC LIMIT 1) AS latest_email_id
+             FROM sender_screening ss
+             WHERE 1 = 1",
     );
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(aid) = account_id.filter(|s| !s.trim().is_empty()) {
@@ -306,7 +303,23 @@ fn query_screened_senders(
         values.push(rusqlite::types::Value::Text(st.to_string()));
         sql.push_str(&format!(" AND ss.status = ?{}", values.len()));
     }
-    sql.push_str(" ORDER BY COALESCE(latest_date, ss.first_seen_at) DESC, ss.sender_email ASC");
+    sql.push_str(
+        " )
+         SELECT l.account_id,
+                l.sender_email,
+                l.sender_name,
+                l.status,
+                l.first_email_id,
+                l.first_seen_at,
+                l.decided_at,
+                l.email_count,
+                e.subject AS latest_subject,
+                e.date AS latest_date,
+                l.latest_email_id
+         FROM screened l
+         LEFT JOIN emails e ON e.id = l.latest_email_id
+         ORDER BY COALESCE(e.date, l.first_seen_at) DESC, l.sender_email ASC",
+    );
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
@@ -691,5 +704,130 @@ mod tests {
         let inbox =
             ferryx_mail_core::services::email::list_emails(&conn, "acc1", "fold1", 50, 0).unwrap();
         assert!(inbox.iter().any(|e| e.id == "e-pend"));
+    }
+
+    #[test]
+    fn query_screened_senders_matches_legacy_parity_and_uses_expression_index() {
+        let ctx = test_ctx_with_seeded_data();
+        let conn = ctx.pool.get().unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders (id, account_id, name, path, folder_type)
+                 VALUES ('arch1', 'acc1', 'Archive', 'Archive', 'archive');
+             INSERT INTO emails (id, account_id, folder_id, uid, subject, from_address, date) VALUES
+                 ('gk-1', 'acc1', 'fold1', 201, 'Old pitch', '  Alpha@Test.IO ', '2026-08-01T10:00:00Z'),
+                 ('gk-2', 'acc1', 'fold1', 202, 'Tie first', 'alpha@test.io', '2026-08-02T10:00:00Z'),
+                 ('gk-3', 'acc1', 'arch1', 203, 'Tie second in archive', 'ALPHA@TEST.IO', '2026-08-02T10:00:00Z'),
+                 ('gk-4', 'acc1', 'fold1', 204, 'Beta latest', 'beta@test.io', '2026-08-03T10:00:00Z');
+             INSERT INTO sender_screening (account_id, sender_email, sender_name, status, first_seen_at) VALUES
+                 ('acc1', 'alpha@test.io', 'Alpha', 'pending', '2026-08-01T00:00:00Z'),
+                 ('acc1', 'beta@test.io', 'Beta', 'pending', '2026-08-01T00:00:00Z'),
+                 ('acc1', 'ghost@test.io', 'Ghost', 'pending', '2026-08-04T00:00:00Z');",
+        )
+        .unwrap();
+
+        let rows = query_screened_senders(&conn, Some("acc1"), Some("pending")).unwrap();
+        assert_eq!(rows.len(), 3);
+        // ghost (2026-08-04 first_seen_at) > beta (2026-08-03) > alpha (2026-08-02)
+        assert_eq!(rows[0].sender_email, "ghost@test.io");
+        assert_eq!(rows[0].email_count, 0);
+        assert_eq!(rows[0].latest_email_id, None);
+        assert_eq!(rows[0].latest_subject, None);
+
+        assert_eq!(rows[1].sender_email, "beta@test.io");
+        assert_eq!(rows[1].email_count, 1);
+        assert_eq!(rows[1].latest_email_id.as_deref(), Some("gk-4"));
+        assert_eq!(rows[1].latest_subject.as_deref(), Some("Beta latest"));
+
+        assert_eq!(rows[2].sender_email, "alpha@test.io");
+        // Only the 2 inbox emails count toward email_count, while latest_email_id breaks the
+        // same-second tie by rowid DESC (selecting gk-3 in archive).
+        assert_eq!(rows[2].email_count, 2);
+        assert_eq!(rows[2].latest_email_id.as_deref(), Some("gk-3"));
+        assert_eq!(
+            rows[2].latest_subject.as_deref(),
+            Some("Tie second in archive")
+        );
+
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 WITH screened AS MATERIALIZED (
+                     SELECT ss.account_id, ss.sender_email, ss.first_seen_at,
+                            (SELECT COUNT(*) FROM emails e
+                             INNER JOIN folders f ON f.id = e.folder_id
+                             WHERE e.account_id = ss.account_id
+                               AND LOWER(TRIM(e.from_address)) = +ss.sender_email
+                               AND LOWER(f.folder_type) = 'inbox') AS email_count,
+                            (SELECT e.id FROM emails e
+                             WHERE e.account_id = ss.account_id
+                               AND LOWER(TRIM(e.from_address)) = +ss.sender_email
+                             ORDER BY e.date DESC, e.rowid DESC LIMIT 1) AS latest_email_id
+                     FROM sender_screening ss
+                     WHERE ss.account_id = 'acc1' AND ss.status = 'pending'
+                 )
+                 SELECT l.sender_email, e.subject
+                 FROM screened l
+                 LEFT JOIN emails e ON e.id = l.latest_email_id
+                 ORDER BY COALESCE(e.date, l.first_seen_at) DESC, l.sender_email ASC",
+            )
+            .unwrap();
+        let plan = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains("idx_emails_account_from_norm_date"),
+            "expected idx_emails_account_from_norm_date in plan:\n{plan}"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_query_screened_senders_100k() {
+        let ctx = test_ctx_with_seeded_data();
+        let conn = ctx.pool.get().unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut ins_email = tx
+                .prepare(
+                    "INSERT INTO emails (id, account_id, folder_id, uid, subject, from_address, date)
+                     VALUES (?1, 'acc1', 'fold1', ?2, 'Pitch', ?3, ?4)",
+                )
+                .unwrap();
+            for i in 10..=100_009_i64 {
+                let day = (i % 28) + 1;
+                let sec = i % 60;
+                ins_email
+                    .execute(params![
+                        format!("gk-bench-{i}"),
+                        i,
+                        format!("sender-{}@corp.com", i % 2000),
+                        format!("2025-01-{day:02}T12:00:{sec:02}Z"),
+                    ])
+                    .unwrap();
+            }
+            let mut ins_screen = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO sender_screening (account_id, sender_email, status)
+                     VALUES ('acc1', ?1, 'pending')",
+                )
+                .unwrap();
+            for s in 0..20 {
+                ins_screen
+                    .execute(params![format!("sender-{s}@corp.com")])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let t0 = std::time::Instant::now();
+        let rows = query_screened_senders(&conn, Some("acc1"), Some("pending")).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(rows.len(), 20);
+        eprintln!(
+            "10WH_BENCH gatekeeper_query_screened_senders_100k: pending_20={elapsed_ms:.2}ms"
+        );
     }
 }

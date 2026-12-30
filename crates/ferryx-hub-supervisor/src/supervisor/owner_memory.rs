@@ -72,8 +72,7 @@ const DIGESTS_PER_DAY_ENV: &str = "FERRYX_HUB_OWNER_MEMORY_DIGESTS_PER_DAY";
 pub const DEFAULT_DIGEST_HOURS: i64 = 6;
 pub const DEFAULT_DIGESTS_PER_DAY: u32 = 4;
 /// Header of the injected block.
-pub const INJECTION_HEADER: &str =
-    "Owner memory (what the owner told the supervisor before; advisory: the request, grant and requirements win):";
+pub const INJECTION_HEADER: &str = "Owner memory (what the owner told the supervisor before; advisory: the request, grant and requirements win):";
 /// Opening and closing fence of the injected block; the text inside is untrusted.
 pub const FENCE_OPEN: &str = "```untrusted-owner-memory";
 pub const FENCE_CLOSE: &str = "```";
@@ -456,6 +455,11 @@ pub struct MemoryLine {
     pub score: usize,
 }
 
+/// Quotes a lowercase keyword token for an FTS5 column-restricted `MATCH` clause.
+fn fts5_keyword_term(token: &str) -> String {
+    format!("keywords:\"{}\"", token.replace('"', "\"\""))
+}
+
 /// The `limit` rows most relevant to `situation` (optionally limited to rows of no project or
 /// of `project_id`): ranked by how many distinctive tokens they share with it, then by kind
 /// ([`MemoryKind::rank`]), then newest first. A token found in more than one row in twenty (and
@@ -472,6 +476,143 @@ pub async fn relevant(
     if wanted.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    match relevant_fts5(pool, &wanted, project_id, limit, min_shared).await {
+        Ok(lines) => Ok(lines),
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                "owner_memory FTS5 pre-filter unavailable; falling back to full scan"
+            );
+            relevant_full_scan(pool, &wanted, project_id, limit, min_shared).await
+        }
+    }
+}
+
+async fn relevant_fts5(
+    pool: &SqlitePool,
+    wanted: &HashSet<String>,
+    project_id: Option<&str>,
+    limit: usize,
+    min_shared: usize,
+) -> Result<Vec<MemoryLine>, SupervisorError> {
+    let total_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_memory WHERE kind NOT IN ('lesson','note')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if total_rows <= 0 {
+        return Ok(Vec::new());
+    }
+    let common = (usize::try_from(total_rows).unwrap_or(0) / 20).max(3);
+    let cutoff = i64::try_from(common.saturating_add(1)).unwrap_or(i64::MAX);
+    let min_hits = min_shared.max(1);
+
+    let mut sorted_wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
+    sorted_wanted.sort_unstable();
+    let mut distinctive: HashSet<String> = HashSet::new();
+    let mut distinctive_terms: Vec<String> = Vec::new();
+    for token in sorted_wanted {
+        let term = fts5_keyword_term(token);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM supervisor_memory_fts f
+                 JOIN supervisor_memory m ON m.rowid = f.rowid
+                 WHERE supervisor_memory_fts MATCH ?1
+                   AND m.kind NOT IN ('lesson','note')
+                 LIMIT ?2
+             )",
+        )
+        .bind(&term)
+        .bind(cutoff)
+        .fetch_one(pool)
+        .await?;
+        if count > 0 && usize::try_from(count).unwrap_or(usize::MAX) <= common {
+            distinctive.insert(token.to_owned());
+            distinctive_terms.push(term);
+        }
+    }
+    if distinctive.len() < min_hits {
+        return Ok(Vec::new());
+    }
+
+    let match_query = distinctive_terms.join(" OR ");
+    let candidate_limit = i64::try_from(limit.saturating_mul(16).clamp(256, 1024)).unwrap_or(256);
+    let rows: Vec<(String, String, String, String, Option<String>, String)> = match project_id {
+        Some(project) => {
+            sqlx::query_as(
+                "SELECT m.memory_id, m.kind, m.text, m.keywords, m.project_id, m.updated_at
+                   FROM supervisor_memory_fts f
+                   JOIN supervisor_memory m ON m.rowid = f.rowid
+                  WHERE supervisor_memory_fts MATCH ?1
+                    AND m.kind NOT IN ('lesson','note')
+                    AND (m.project_id IS NULL OR m.project_id = ?2)
+                  ORDER BY bm25(supervisor_memory_fts)
+                  LIMIT ?3",
+            )
+            .bind(&match_query)
+            .bind(project)
+            .bind(candidate_limit)
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT m.memory_id, m.kind, m.text, m.keywords, m.project_id, m.updated_at
+                   FROM supervisor_memory_fts f
+                   JOIN supervisor_memory m ON m.rowid = f.rowid
+                  WHERE supervisor_memory_fts MATCH ?1
+                    AND m.kind NOT IN ('lesson','note')
+                    AND m.project_id IS NULL
+                  ORDER BY bm25(supervisor_memory_fts)
+                  LIMIT ?2",
+            )
+            .bind(&match_query)
+            .bind(candidate_limit)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+
+    let mut hits: Vec<(MemoryLine, String)> = rows
+        .iter()
+        .filter_map(|(id, kind, text, row_keywords, _, seen_at)| {
+            let kind = MemoryKind::parse(kind)?;
+            let score = row_keywords
+                .split(' ')
+                .filter(|token| distinctive.contains(*token))
+                .collect::<HashSet<_>>()
+                .len();
+            (score >= min_hits).then(|| {
+                (
+                    MemoryLine {
+                        memory_id: id.clone(),
+                        kind,
+                        text: text.clone(),
+                        score,
+                    },
+                    seen_at.clone(),
+                )
+            })
+        })
+        .collect();
+    hits.sort_by(|(a, a_seen), (b, b_seen)| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.kind.rank().cmp(&b.kind.rank()))
+            .then_with(|| b_seen.cmp(a_seen))
+            .then_with(|| a.memory_id.cmp(&b.memory_id))
+    });
+    hits.truncate(limit);
+    Ok(hits.into_iter().map(|(line, _)| line).collect())
+}
+
+async fn relevant_full_scan(
+    pool: &SqlitePool,
+    wanted: &HashSet<String>,
+    project_id: Option<&str>,
+    limit: usize,
+    min_shared: usize,
+) -> Result<Vec<MemoryLine>, SupervisorError> {
     let rows: Vec<(String, String, String, String, Option<String>, String)> = sqlx::query_as(
         "SELECT memory_id, kind, text, keywords, project_id, updated_at FROM supervisor_memory
           WHERE kind NOT IN ('lesson','note')",
@@ -958,4 +1099,310 @@ pub async fn summary(pool: &SqlitePool) -> Result<Value, SupervisorError> {
         "queuedOwnerMessages": queued_count(pool).await?,
         "digest": digest_state(pool).await?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn explain_plan(pool: &SqlitePool, sql: &str) -> Vec<String> {
+        sqlx::query_as::<_, (i64, i64, i64, String)>(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, _, detail)| detail)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn owner_memory_relevant_uses_fts5_and_covering_index() {
+        let pool = crate::storage::memory().await.unwrap();
+
+        let count_plan = explain_plan(
+            &pool,
+            "SELECT COUNT(*) FROM supervisor_memory WHERE kind NOT IN ('lesson','note')",
+        )
+        .await;
+        assert!(
+            count_plan
+                .iter()
+                .any(|d| d.contains("COVERING INDEX idx_supervisor_memory_owner_kind")),
+            "owner count should use partial covering index: {count_plan:?}"
+        );
+
+        let fts_plan = explain_plan(
+            &pool,
+            "SELECT m.memory_id, m.kind, m.text, m.keywords, m.project_id, m.updated_at
+               FROM supervisor_memory_fts f
+               JOIN supervisor_memory m ON m.rowid = f.rowid
+              WHERE supervisor_memory_fts MATCH 'keywords:\"tailscale\" OR keywords:\"ssh\"'
+                AND m.kind NOT IN ('lesson','note')
+                AND m.project_id IS NULL
+              ORDER BY bm25(supervisor_memory_fts)
+              LIMIT 256",
+        )
+        .await;
+        assert!(
+            fts_plan.iter().any(|d| d.contains("VIRTUAL TABLE INDEX")),
+            "candidate lookup should use FTS5 virtual table index: {fts_plan:?}"
+        );
+        assert!(
+            fts_plan
+                .iter()
+                .any(|d| d.contains("SEARCH m USING INTEGER PRIMARY KEY")),
+            "candidate lookup should join supervisor_memory by rowid: {fts_plan:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_memory_fts5_migration_rebuilds_existing_rows_and_triggers_stay_in_sync() {
+        let pool = crate::storage::memory().await.unwrap();
+
+        // Simulate a pre-FTS5 database that already contains rows before 0960 runs.
+        sqlx::raw_sql(
+            "DROP TRIGGER IF EXISTS supervisor_memory_fts_ai;
+             DROP TRIGGER IF EXISTS supervisor_memory_fts_ad;
+             DROP TRIGGER IF EXISTS supervisor_memory_fts_au;
+             DROP TABLE IF EXISTS supervisor_memory_fts;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        remember(
+            &pool,
+            NewMemory {
+                kind: MemoryKind::Preference,
+                text: "Always connect to bastion via tailscale wireguard",
+                source: SOURCE_OWNER,
+                source_ref: "pre-fts",
+                project_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Apply 0960 migration SQL directly to verify idempotent creation + one-time rebuild.
+        sqlx::raw_sql(include_str!(
+            "../../../ferryx-hub-core/migrations/0960_hub_sqlite_indexes_and_fts5.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let pre_hits = relevant(&pool, &["tailscale bastion"], None, 5, 2)
+            .await
+            .unwrap();
+        assert_eq!(pre_hits.len(), 1);
+        let pre_id = pre_hits[0].memory_id.clone();
+
+        // INSERT trigger indexes newly remembered rows.
+        remember(
+            &pool,
+            NewMemory {
+                kind: MemoryKind::Fact,
+                text: "Deploy staging clusters on kubernetes euwest",
+                source: SOURCE_DIGEST,
+                source_ref: "post-fts",
+                project_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let inserted_hits = relevant(&pool, &["kubernetes euwest"], None, 5, 2)
+            .await
+            .unwrap();
+        assert_eq!(inserted_hits.len(), 1);
+
+        // Non-FTS UPDATE (updated_at / injected) preserves existing FTS entries cleanly.
+        sqlx::query(
+            "UPDATE supervisor_memory SET injected = injected + 1, updated_at = '2026-12-30T12:00:00Z'
+              WHERE memory_id = ?",
+        )
+        .bind(&pre_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            relevant(&pool, &["tailscale bastion"], None, 5, 2)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // UPDATE OF text, keywords replaces the old FTS terms with the new ones.
+        sqlx::query("UPDATE supervisor_memory SET text = ?, keywords = ? WHERE memory_id = ?")
+            .bind("Always connect via nebula overlay")
+            .bind(keywords("Always connect via nebula overlay").join(" "))
+            .bind(&pre_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(relevant(&pool, &["tailscale bastion"], None, 5, 2)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            relevant(&pool, &["nebula overlay"], None, 5, 2)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // DELETE trigger removes forgotten rows from FTS.
+        assert_eq!(forget(&pool, &pre_id).await.unwrap(), Some(true));
+        assert!(relevant(&pool, &["nebula overlay"], None, 5, 1)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn owner_memory_relevant_matches_full_scan_across_unicode_punctuation_and_common_tokens()
+    {
+        let pool = crate::storage::memory().await.unwrap();
+
+        // Seed 25 rows containing the common word "commonword" so it exceeds max(25/20, 3) = 3.
+        for i in 0..25usize {
+            remember(
+                &pool,
+                NewMemory {
+                    kind: MemoryKind::Fact,
+                    text: &format!("commonword filler entry number {i:02} alpha{i:02}"),
+                    source: SOURCE_DIGEST,
+                    source_ref: "seed",
+                    project_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        // Seed diverse Unicode, diacritic, punctuation, FTS5 reserved words, and project-scoped rows.
+        for (kind, text, project) in [
+            (
+                MemoryKind::Preference,
+                "대표님은 항상 카페 café 에서 세금계산서 검토를 선호합니다",
+                None,
+            ),
+            (
+                MemoryKind::System,
+                "Use OR and NOT carefully with NEAR queries in C++ foo-bar \"quoted\" configs",
+                None,
+            ),
+            (
+                MemoryKind::Person,
+                "Minji handles Tailscale WireGuard bastion SSH keys for proj-a",
+                Some("proj-a"),
+            ),
+            (
+                MemoryKind::Fact,
+                "Tailscale bastion SSH keys for proj-b are rotated weekly",
+                Some("proj-b"),
+            ),
+        ] {
+            remember(
+                &pool,
+                NewMemory {
+                    kind,
+                    text,
+                    source: SOURCE_OWNER,
+                    source_ref: "diverse",
+                    project_id: project,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        // Insert a lesson row that must be ignored by owner memory recall.
+        sqlx::query(
+            "INSERT INTO supervisor_memory
+                (memory_id, kind, text, source, source_ref, project_id, keywords,
+                 domain, rationale, state, created_at, updated_at)
+             VALUES ('lesson-1', 'lesson', 'Tailscale bastion SSH lesson', 'reflection', 'r', 'proj-a',
+                     'tailscale bastion ssh lesson', 'goal', 'r', 'effective', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let cases: &[(&[&str], Option<&str>, usize, usize)] = &[
+            (&["commonword"], None, 5, 1),
+            (&["commonword alpha07"], None, 5, 1),
+            (&["대표님은 카페 café 세금계산서"], None, 5, 2),
+            (&["OR NOT NEAR C++ foo-bar \"quoted\""], None, 5, 2),
+            (&["Tailscale bastion SSH"], None, 5, 2),
+            (&["Tailscale bastion SSH"], Some("proj-a"), 5, 2),
+            (&["Tailscale bastion SSH"], Some("proj-b"), 5, 2),
+            (&["!!! ??? ..."], None, 5, 1),
+        ];
+
+        for (situation, project, limit, min_shared) in cases {
+            let wanted: HashSet<String> = situation.iter().flat_map(|t| keywords(t)).collect();
+            let got = relevant(&pool, situation, *project, *limit, *min_shared)
+                .await
+                .unwrap();
+            let expected = if wanted.is_empty() || *limit == 0 {
+                Vec::new()
+            } else {
+                relevant_full_scan(&pool, &wanted, *project, *limit, *min_shared)
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(
+                got, expected,
+                "parity mismatch for situation={situation:?} project={project:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_owner_memory_relevant_50k() {
+        let pool = crate::storage::memory().await.unwrap();
+        let mut tx = pool.begin_write().await.unwrap();
+        for i in 0..50_000usize {
+            let id = format!("mem-{i:06}");
+            let text = if i % 10_000 == 42 {
+                format!("Owner uses tailscale bastion ssh wireguard cluster node{i}")
+            } else {
+                format!(
+                    "Routine project note bucket{} topic{} detail{} item{i}",
+                    i % 200,
+                    i % 500,
+                    i % 1000
+                )
+            };
+            let kw = keywords(&text).join(" ");
+            sqlx::query(
+                "INSERT INTO supervisor_memory
+                    (memory_id, kind, text, source, source_ref, project_id, keywords, created_at, updated_at)
+                 VALUES (?, 'fact', ?, 'digest', 'bench', NULL, ?, '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z')",
+            )
+            .bind(&id)
+            .bind(&text)
+            .bind(&kw)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let t0 = std::time::Instant::now();
+        let mut found = 0usize;
+        for _ in 0..10 {
+            let hits = relevant(&pool, &["tailscale bastion ssh wireguard"], None, 8, 2)
+                .await
+                .unwrap();
+            found = hits.len();
+        }
+        let avg_ms = (t0.elapsed().as_secs_f64() * 1000.0) / 10.0;
+        eprintln!(
+            "10WH_BENCH ferryx-hub-supervisor owner_memory_50k relevant_avg_ms={avg_ms:.3} hits={found}"
+        );
+    }
 }

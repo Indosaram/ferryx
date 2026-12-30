@@ -466,6 +466,7 @@ export function RemoteDesktopPane({
   const suppressControlsClickRef = useRef(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null);
   const imeProxyRef = useRef<HTMLTextAreaElement | null>(null);
   const imeComposingRef = useRef(false);
   const imeClearRafRef = useRef<number | null>(null);
@@ -1583,11 +1584,42 @@ export function RemoteDesktopPane({
     setAudioVolume(volume);
   }, []);
 
+  useEffect(() => {
+    canvasRectRef.current = null;
+    const invalidate = () => {
+      canvasRectRef.current = null;
+    };
+    const canvas = canvasRef.current;
+    const container = containerRef.current;
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(invalidate);
+      if (canvas) observer.observe(canvas);
+      if (container) observer.observe(container);
+    }
+    window.addEventListener("resize", invalidate);
+    window.addEventListener("scroll", invalidate, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", invalidate);
+      window.removeEventListener("scroll", invalidate, true);
+      canvasRectRef.current = null;
+    };
+  }, [fitMode]);
+
   const sendPointerPosition = useCallback((clientX: number, clientY: number): boolean => {
     const canvas = canvasRef.current;
     const size = frameSizeRef.current;
     if (!canvas || !size) return false;
-    const point = mapClientPointToFrame(clientX, clientY, canvas.getBoundingClientRect(), size.width, size.height, fitMode);
+    let rect = canvasRectRef.current;
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      const measured = canvas.getBoundingClientRect();
+      rect = { left: measured.left, top: measured.top, width: measured.width, height: measured.height };
+      if (rect.width > 0 && rect.height > 0) {
+        canvasRectRef.current = rect;
+      }
+    }
+    const point = mapClientPointToFrame(clientX, clientY, rect, size.width, size.height, fitMode);
     if (!point) return false;
     lastPointerClientRef.current = { x: clientX, y: clientY };
     send({ kind: "mouseMove", x: point.x, y: point.y });
