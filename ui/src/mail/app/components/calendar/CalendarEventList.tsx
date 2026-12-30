@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import { Calendar, MapPin, Plus, RefreshCw } from "lucide-react";
 import { Button } from "../ui/Button";
@@ -23,29 +24,52 @@ interface CalendarEventListProps {
 
 type DateGroup = "today" | "upcoming" | "past";
 
-function getDateGroup(event: CalendarEvent): DateGroup {
-  const now = new Date();
-  const start = event.all_day ? parseAllDayDate(event.dtstart) : new Date(event.dtstart);
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const todayEnd = new Date(todayStart.getTime() + 86400000);
+const VIRTUALIZE_THRESHOLD = 50;
+const eventDayFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const eventTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
 
-  if (start >= todayStart && start < todayEnd) return "today";
-  if (start >= todayEnd) return "upcoming";
+function getEventDayFormatter(locale: string): Intl.DateTimeFormat {
+  let formatter = eventDayFormatterCache.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, { weekday: "short", month: "short", day: "numeric" });
+    eventDayFormatterCache.set(locale, formatter);
+  }
+  return formatter;
+}
+
+function getEventTimeFormatter(locale: string): Intl.DateTimeFormat {
+  let formatter = eventTimeFormatterCache.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" });
+    eventTimeFormatterCache.set(locale, formatter);
+  }
+  return formatter;
+}
+
+function getDateGroup(event: CalendarEvent, todayStartMs: number, todayEndMs: number): DateGroup {
+  const startMs = event.all_day ? parseAllDayDate(event.dtstart).getTime() : Date.parse(event.dtstart);
+  if (startMs >= todayStartMs && startMs < todayEndMs) return "today";
+  if (startMs >= todayEndMs) return "upcoming";
   return "past";
 }
 
-function formatEventTime(event: CalendarEvent, group: DateGroup, allDayLabel: string): string {
+export function formatEventTime(event: CalendarEvent, group: DateGroup, allDayLabel: string): string {
   const locale = mailIntlLocale();
   const start = event.all_day ? parseAllDayDate(event.dtstart) : new Date(event.dtstart);
   // Today's rows sit under "Today"; every other row needs its date to be readable.
-  const day = group === "today" ? "" : start.toLocaleDateString(locale, { weekday: "short", month: "short", day: "numeric" });
+  const day = group === "today" ? "" : getEventDayFormatter(locale).format(start);
   if (event.all_day) return day ? `${day} · ${allDayLabel}` : allDayLabel;
-  const time = start.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+  const timeFmt = getEventTimeFormatter(locale);
+  const time = timeFmt.format(start);
   const range = event.dtend
-    ? `${time} – ${new Date(event.dtend).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })}`
+    ? `${time} – ${timeFmt.format(new Date(event.dtend))}`
     : time;
   return day ? `${day} · ${range}` : range;
 }
+
+type FlatCalendarRow =
+  | { type: "header"; group: DateGroup; key: string }
+  | { type: "event"; group: DateGroup; event: CalendarEvent; key: string };
 
 function rsvpVariant(status: string | null): "default" | "secondary" | "destructive" | "success" {
   switch (status) {
@@ -102,8 +126,14 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
     try {
       setLoading(true);
       const result = await api.listCalendarEvents(effectiveAccountId);
-      result.sort((a, b) => new Date(a.dtstart).getTime() - new Date(b.dtstart).getTime());
-      setEvents(result);
+      const sorted = result
+        .map((event, index) => {
+          const ts = Date.parse(event.dtstart);
+          return { event, ts: Number.isNaN(ts) ? 0 : ts, index };
+        })
+        .sort((a, b) => (a.ts - b.ts) || (a.index - b.index))
+        .map((entry) => entry.event);
+      setEvents(sorted);
       setLoadError(null);
     } catch (err) {
       setLoadError(mailErrorMessage(err, t("common.error")));
@@ -193,6 +223,44 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
     </div>
   ) : null;
 
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  const { grouped, flatRows } = useMemo(() => {
+    const groups: Record<DateGroup, CalendarEvent[]> = { today: [], upcoming: [], past: [] };
+    const now = new Date();
+    const todayStartMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const todayEndMs = todayStartMs + 86400000;
+    for (const event of events) {
+      groups[getDateGroup(event, todayStartMs, todayEndMs)].push(event);
+    }
+    const order: DateGroup[] = ["today", "upcoming", "past"];
+    const rows: FlatCalendarRow[] = [];
+    for (const group of order) {
+      const items = groups[group];
+      if (items.length === 0) continue;
+      rows.push({ type: "header", group, key: `header-${group}` });
+      for (const event of items) {
+        rows.push({ type: "event", group, event, key: event.id });
+      }
+    }
+    return { grouped: groups, flatRows: rows };
+  }, [events]);
+
+  const shouldVirtualize = !loading && events.length > VIRTUALIZE_THRESHOLD;
+  const rowVirtualizer = useVirtualizer({
+    count: shouldVirtualize ? flatRows.length : 0,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: (index) => (flatRows[index]?.type === "header" ? 32 : 64),
+    overscan: 6,
+    initialRect: { width: 400, height: 600 },
+    observeElementRect: (instance, cb) =>
+      observeElementRect(instance, (rect) => {
+        if (rect.height > 0 || rect.width > 0) {
+          cb(rect);
+        }
+      }),
+  });
+
   if (loading) {
     return (
       <div className="flex h-full flex-col">
@@ -237,64 +305,101 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
     );
   }
 
-  const grouped: Record<DateGroup, CalendarEvent[]> = { today: [], upcoming: [], past: [] };
-  for (const event of events) {
-    grouped[getDateGroup(event)].push(event);
-  }
-
+  const allDayLabel = t("calendar.allDay");
   const groupOrder: DateGroup[] = ["today", "upcoming", "past"];
+
+  const renderEventButton = (event: CalendarEvent, group: DateGroup) => (
+    <button
+      key={event.id}
+      type="button"
+      onClick={() => onSelectEvent(event)}
+      className="flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+    >
+      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10">
+        <Calendar size={16} className="text-primary" />
+      </div>
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-medium text-foreground">{event.summary}</p>
+        <p className="text-xs text-muted-foreground">
+          {formatEventTime(event, group, allDayLabel)}
+        </p>
+      </div>
+      <div className="flex min-w-0 shrink-0 items-center gap-2">
+        {event.location && (
+          <div className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+            <MapPin size={12} className="shrink-0" aria-hidden="true" />
+            <span className="max-w-[8rem] truncate" title={event.location}>{event.location}</span>
+          </div>
+        )}
+        {event.rsvp_status && (
+          <Badge variant={rsvpVariant(event.rsvp_status)}>
+            {t(`calendar.rsvp.${event.rsvp_status}`)}
+          </Badge>
+        )}
+      </div>
+    </button>
+  );
 
   return (
     <div className="flex h-full flex-col">
       {renderHeader(true)}
       {reauthBanner}
-      <div className="flex-1 overflow-y-auto">
-        {groupOrder.map((group) => {
-          const items = grouped[group];
-          if (items.length === 0) return null;
-          return (
-            <div key={group}>
-              <div className="sticky top-0 z-10 bg-background px-4 py-2">
-                <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  {t(`calendar.group.${group}`)}
-                </span>
+      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
+        {shouldVirtualize ? (
+          <div
+            style={{
+              height: `${rowVirtualizer.getTotalSize()}px`,
+              width: "100%",
+              position: "relative",
+            }}
+          >
+            {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+              const row = flatRows[virtualRow.index];
+              if (!row) return null;
+              return (
+                <div
+                  key={row.key}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${virtualRow.start}px)`,
+                  }}
+                >
+                  {row.type === "header" ? (
+                    <div className="bg-background px-4 py-2">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        {t(`calendar.group.${row.group}`)}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="px-2">
+                      {renderEventButton(row.event, row.group)}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          groupOrder.map((group) => {
+            const items = grouped[group];
+            if (items.length === 0) return null;
+            return (
+              <div key={group}>
+                <div className="sticky top-0 z-10 bg-background px-4 py-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    {t(`calendar.group.${group}`)}
+                  </span>
+                </div>
+                <div className="flex flex-col gap-0.5 px-2">
+                  {items.map((event) => renderEventButton(event, group))}
+                </div>
               </div>
-              <div className="flex flex-col gap-0.5 px-2">
-                {items.map((event) => (
-                  <button
-                    key={event.id}
-                    type="button"
-                    onClick={() => onSelectEvent(event)}
-                    className="flex items-center gap-3 rounded-lg px-3 py-3 text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                  >
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10">
-                      <Calendar size={16} className="text-primary" />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium text-foreground">{event.summary}</p>
-                      <p className="text-xs text-muted-foreground">
-                        {formatEventTime(event, group, t("calendar.allDay"))}
-                      </p>
-                    </div>
-                    <div className="flex min-w-0 shrink-0 items-center gap-2">
-                      {event.location && (
-                        <div className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
-                          <MapPin size={12} className="shrink-0" aria-hidden="true" />
-                          <span className="max-w-[8rem] truncate" title={event.location}>{event.location}</span>
-                        </div>
-                      )}
-                      {event.rsvp_status && (
-                        <Badge variant={rsvpVariant(event.rsvp_status)}>
-                          {t(`calendar.rsvp.${event.rsvp_status}`)}
-                        </Badge>
-                      )}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-          );
-        })}
+            );
+          })
+        )}
       </div>
     </div>
   );

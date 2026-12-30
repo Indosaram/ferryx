@@ -473,20 +473,30 @@ export function EmailContent({
     return () => { cancelled = true; };
   }, [emailDetail?.email?.id, emailDetail?.email?.account_id, emailDetail?.email?.message_id]);
 
+  const currentEmailId = emailDetail?.email?.id;
+  const currentAccountId = emailDetail?.email?.account_id;
+
   useEffect(() => {
-    if (!emailDetail?.email?.id) return;
+    if (!currentEmailId) return;
     let cancelled = false;
 
-    api.listEmailLabels(emailDetail.email.id).then((labels) => {
+    api.listEmailLabels(currentEmailId).then((labels) => {
       if (!cancelled) setEmailLabels(labels);
     }).catch(() => undefined);
 
-    api.listLabels(emailDetail.email.account_id).then((labels) => {
+    return () => { cancelled = true; };
+  }, [currentEmailId]);
+
+  useEffect(() => {
+    if (!currentAccountId) return;
+    let cancelled = false;
+
+    api.listLabels(currentAccountId).then((labels) => {
       if (!cancelled) setAllLabels(labels);
     }).catch(() => undefined);
 
     return () => { cancelled = true; };
-  }, [emailDetail?.email?.id, emailDetail?.email?.account_id]);
+  }, [currentAccountId]);
 
   useEffect(() => {
     return () => cleanupTranslator();

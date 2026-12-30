@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import { Check, ChevronDown, ChevronRight, ShieldCheck, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import * as api from "../../api";
@@ -14,6 +15,8 @@ export interface GatekeeperBannerProps {
   onPreviewEmail?: (emailId: string) => void;
 }
 
+const VIRTUALIZE_THRESHOLD = 50;
+
 export function GatekeeperBanner({
   accountId,
   onDecision,
@@ -24,6 +27,22 @@ export function GatekeeperBanner({
   const [pending, setPending] = useState<ScreenedSender[]>([]);
   const [expanded, setExpanded] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+
+  const shouldVirtualize = expanded && pending.length > VIRTUALIZE_THRESHOLD;
+  const rowVirtualizer = useVirtualizer({
+    count: shouldVirtualize ? pending.length : 0,
+    getScrollElement: () => listRef.current,
+    estimateSize: () => 56,
+    overscan: 5,
+    initialRect: { width: 400, height: 240 },
+    observeElementRect: (instance, cb) =>
+      observeElementRect(instance, (rect) => {
+        if (rect.height > 0 || rect.width > 0) {
+          cb(rect);
+        }
+      }),
+  });
 
   const loadPending = useCallback(async () => {
     try {
@@ -138,76 +157,171 @@ export function GatekeeperBanner({
       </button>
 
       {expanded && (
-        <ul className="max-h-60 divide-y divide-border overflow-y-auto border-t border-border">
-          {pending.map((sender) => {
-            const key = `${sender.account_id}:${sender.sender_email}`;
-            const busy = busyKey === key;
-            const previewId = sender.latest_email_id || sender.first_email_id;
-            return (
-              <li
-                key={key}
-                className="flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-surface-hover/60"
-              >
-                <Avatar
-                  name={sender.sender_name ?? sender.sender_email}
-                  email={sender.sender_email}
-                  size="sm"
-                  className="shrink-0"
-                />
-                <button
-                  type="button"
-                  disabled={!previewId || !onPreviewEmail}
-                  onClick={() => previewId && onPreviewEmail?.(previewId)}
-                  className={cn(
-                    "min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded",
-                    previewId && onPreviewEmail ? "cursor-pointer" : "cursor-default",
-                  )}
+        <ul
+          ref={listRef}
+          className={cn(
+            "max-h-60 overflow-y-auto border-t border-border",
+            !shouldVirtualize && "divide-y divide-border",
+          )}
+        >
+          {shouldVirtualize ? (
+            <div
+              style={{
+                height: `${rowVirtualizer.getTotalSize()}px`,
+                width: "100%",
+                position: "relative",
+              }}
+            >
+              {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                const sender = pending[virtualRow.index];
+                if (!sender) return null;
+                const key = `${sender.account_id}:${sender.sender_email}`;
+                const busy = busyKey === key;
+                const previewId = sender.latest_email_id || sender.first_email_id;
+                return (
+                  <li
+                    key={key}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                    className="flex items-center gap-2.5 border-b border-border px-3 py-2 text-xs hover:bg-surface-hover/60"
+                  >
+                    <Avatar
+                      name={sender.sender_name ?? sender.sender_email}
+                      email={sender.sender_email}
+                      size="sm"
+                      className="shrink-0"
+                    />
+                    <button
+                      type="button"
+                      disabled={!previewId || !onPreviewEmail}
+                      onClick={() => previewId && onPreviewEmail?.(previewId)}
+                      className={cn(
+                        "min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded",
+                        previewId && onPreviewEmail ? "cursor-pointer" : "cursor-default",
+                      )}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-medium text-foreground">
+                          {sender.sender_name || sender.sender_email}
+                        </span>
+                        {sender.email_count > 1 && (
+                          <span className="shrink-0 rounded bg-secondary px-1 text-[10px] tabular-nums text-muted-foreground">
+                            {sender.email_count}
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-[11px] text-muted-foreground">
+                        {sender.latest_subject || sender.sender_email}
+                      </div>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleApprove(sender)}
+                        aria-label={t("gatekeeper.approveSender", {
+                          sender: sender.sender_email,
+                          defaultValue: "Approve {{sender}}",
+                        })}
+                        className="mail-pressable inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+                      >
+                        <Check className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                        <span>{t("gatekeeper.approve", "Accept")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleBlock(sender)}
+                        aria-label={t("gatekeeper.blockSender", {
+                          sender: sender.sender_email,
+                          defaultValue: "Block {{sender}}",
+                        })}
+                        className="mail-pressable inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t("gatekeeper.block", "Block")}</span>
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </div>
+          ) : (
+            pending.map((sender) => {
+              const key = `${sender.account_id}:${sender.sender_email}`;
+              const busy = busyKey === key;
+              const previewId = sender.latest_email_id || sender.first_email_id;
+              return (
+                <li
+                  key={key}
+                  className="flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-surface-hover/60"
                 >
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate font-medium text-foreground">
-                      {sender.sender_name || sender.sender_email}
-                    </span>
-                    {sender.email_count > 1 && (
-                      <span className="shrink-0 rounded bg-secondary px-1 text-[10px] tabular-nums text-muted-foreground">
-                        {sender.email_count}
-                      </span>
+                  <Avatar
+                    name={sender.sender_name ?? sender.sender_email}
+                    email={sender.sender_email}
+                    size="sm"
+                    className="shrink-0"
+                  />
+                  <button
+                    type="button"
+                    disabled={!previewId || !onPreviewEmail}
+                    onClick={() => previewId && onPreviewEmail?.(previewId)}
+                    className={cn(
+                      "min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded",
+                      previewId && onPreviewEmail ? "cursor-pointer" : "cursor-default",
                     )}
-                  </div>
-                  <div className="truncate text-[11px] text-muted-foreground">
-                    {sender.latest_subject || sender.sender_email}
-                  </div>
-                </button>
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleApprove(sender)}
-                    aria-label={t("gatekeeper.approveSender", {
-                      sender: sender.sender_email,
-                      defaultValue: "Approve {{sender}}",
-                    })}
-                    className="mail-pressable inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
                   >
-                    <Check className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-                    <span>{t("gatekeeper.approve", "Accept")}</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate font-medium text-foreground">
+                        {sender.sender_name || sender.sender_email}
+                      </span>
+                      {sender.email_count > 1 && (
+                        <span className="shrink-0 rounded bg-secondary px-1 text-[10px] tabular-nums text-muted-foreground">
+                          {sender.email_count}
+                        </span>
+                      )}
+                    </div>
+                    <div className="truncate text-[11px] text-muted-foreground">
+                      {sender.latest_subject || sender.sender_email}
+                    </div>
                   </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleBlock(sender)}
-                    aria-label={t("gatekeeper.blockSender", {
-                      sender: sender.sender_email,
-                      defaultValue: "Block {{sender}}",
-                    })}
-                    className="mail-pressable inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
-                  >
-                    <X className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{t("gatekeeper.block", "Block")}</span>
-                  </button>
-                </div>
-              </li>
-            );
-          })}
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleApprove(sender)}
+                      aria-label={t("gatekeeper.approveSender", {
+                        sender: sender.sender_email,
+                        defaultValue: "Approve {{sender}}",
+                      })}
+                      className="mail-pressable inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+                    >
+                      <Check className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                      <span>{t("gatekeeper.approve", "Accept")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleBlock(sender)}
+                      aria-label={t("gatekeeper.blockSender", {
+                        sender: sender.sender_email,
+                        defaultValue: "Block {{sender}}",
+                      })}
+                      className="mail-pressable inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t("gatekeeper.block", "Block")}</span>
+                    </button>
+                  </div>
+                </li>
+              );
+            })
+          )}
         </ul>
       )}
     </section>

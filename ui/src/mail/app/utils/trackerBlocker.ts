@@ -81,15 +81,21 @@ function extractDomain(url: string): string | null {
   }
 }
 
+const KNOWN_TRACKER_DOMAIN_SET = new Set<string>(KNOWN_TRACKER_DOMAINS);
+
 /**
- * Check if a domain matches any known tracker domain
+ * Check if a domain matches any known tracker domain using O(labels) Set suffix lookup.
  */
-function isKnownTrackerDomain(domain: string): boolean {
+export function isKnownTrackerDomain(domain: string): boolean {
   const lowerDomain = domain.toLowerCase();
-  return KNOWN_TRACKER_DOMAINS.some(trackerDomain =>
-    lowerDomain === trackerDomain ||
-    lowerDomain.endsWith('.' + trackerDomain)
-  );
+  if (KNOWN_TRACKER_DOMAIN_SET.has(lowerDomain)) return true;
+  let dot = lowerDomain.indexOf('.');
+  while (dot !== -1) {
+    const suffix = lowerDomain.slice(dot + 1);
+    if (KNOWN_TRACKER_DOMAIN_SET.has(suffix)) return true;
+    dot = lowerDomain.indexOf('.', dot + 1);
+  }
+  return false;
 }
 
 /**

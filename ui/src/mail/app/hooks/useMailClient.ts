@@ -71,6 +71,20 @@ export function unreadDeltas(
   return deltas;
 }
 
+/**
+ * Sorts emails by `date` descending using a single `Date.parse` pre-pass
+ * (Schwartzian transform) instead of allocating `new Date(...)` per comparator call.
+ */
+export function sortEmailsByDateDesc(emails: readonly EmailSummary[]): EmailSummary[] {
+  if (emails.length <= 1) return [...emails];
+  const keyed = emails.map((email, index) => {
+    const ts = Date.parse(email.date);
+    return { email, ts: Number.isNaN(ts) ? 0 : ts, index };
+  });
+  keyed.sort((a, b) => (b.ts - a.ts) || (a.index - b.index));
+  return keyed.map((item) => item.email);
+}
+
 export function applyUnreadDeltas(accountFolders: AccountFolders[], deltas: ReadonlyMap<string, number>): AccountFolders[] {
   if (deltas.size === 0) return accountFolders;
   return accountFolders.map((entry) => {
@@ -110,12 +124,15 @@ export function useMailClient(onError?: (message: string) => void) {
 
   const selectingRef = useRef<string | null>(null);
   const loadedSelectionRef = useRef<MailboxSelection>(null);
+  const accountFoldersRef = useRef(accountFolders);
+  accountFoldersRef.current = accountFolders;
+  const [folderRefreshVersion, setFolderRefreshVersion] = useState(0);
   const listGenerationRef = useRef(0);
   const folderLoadGenerationRef = useRef(0);
   useEffect(() => {
     ++listGenerationRef.current;
     return () => { ++listGenerationRef.current; };
-  }, [selection, accounts, accountFolders]);
+  }, [selection, accounts, folderRefreshVersion]);
   const emailsRef = useRef(emails);
   emailsRef.current = emails;
   const markReadTimerRef = useRef<any>(null);
@@ -187,6 +204,7 @@ export function useMailClient(onError?: (message: string) => void) {
       if (result.length === 0) {
         revalidateFoldersRef.current = false;
         setSelection(null);
+        accountFoldersRef.current = [];
         setAccountFolders([]);
         setEmails([]);
         setSelectedEmail(null);
@@ -209,23 +227,25 @@ export function useMailClient(onError?: (message: string) => void) {
     const generation = ++folderLoadGenerationRef.current;
     try {
       setError(null);
-      const results: AccountFolders[] = [];
-
-      for (const account of accounts) {
-        try {
-          const listResult = await api.listFolders(account.id);
-          const folders = Array.isArray(listResult) ? listResult : [];
-          results.push({ account, folders });
-        } catch (err) {
-          if (generation === folderLoadGenerationRef.current) {
-            reportError(i18next.t("app.errors.loadFoldersFor", { email: account.email }), err);
+      const results: AccountFolders[] = await Promise.all(
+        accounts.map(async (account): Promise<AccountFolders> => {
+          try {
+            const listResult = await api.listFolders(account.id);
+            const folders = Array.isArray(listResult) ? listResult : [];
+            return { account, folders };
+          } catch (err) {
+            if (generation === folderLoadGenerationRef.current) {
+              reportError(i18next.t("app.errors.loadFoldersFor", { email: account.email }), err);
+            }
+            return { account, folders: [] };
           }
-          results.push({ account, folders: [] });
-        }
-      }
+        }),
+      );
 
       if (generation !== folderLoadGenerationRef.current) return;
+      accountFoldersRef.current = results;
       setAccountFolders(results);
+      setFolderRefreshVersion((v) => v + 1);
 
       // Auto-select aggregate Inbox if nothing selected
       setSelection((prev) => {
@@ -265,7 +285,9 @@ export function useMailClient(onError?: (message: string) => void) {
         }
       }));
 
+      accountFoldersRef.current = results;
       setAccountFolders(results);
+      setFolderRefreshVersion((v) => v + 1);
 
       setSelection((prev) => {
         if (prev) return prev;
@@ -289,7 +311,7 @@ export function useMailClient(onError?: (message: string) => void) {
     ): Promise<{ results: AggregateAccountResult[]; hasMore: boolean }> => {
       const targets: { accountId: string; folderId: string }[] = [];
 
-      for (const af of accountFolders) {
+      for (const af of accountFoldersRef.current) {
         const folder = af.folders.find((f) => f.folder_type === folderType);
         if (folder) {
           targets.push({ accountId: af.account.id, folderId: folder.id });
@@ -339,7 +361,7 @@ export function useMailClient(onError?: (message: string) => void) {
 
       return { results: accountResults, hasMore: hasMoreResults };
     },
-    [accountFolders, reportError],
+    [reportError],
   );
 
   // Reset aggregate offsets when selection changes or accountFolders change materially
@@ -390,12 +412,7 @@ export function useMailClient(onError?: (message: string) => void) {
           if (cancelled) return;
 
           // Merge and sort all emails by date descending
-          const allEmails = results.flatMap((r) => r.emails);
-          allEmails.sort((a, b) => {
-            const ta = new Date(b.date).getTime() || 0;
-            const tb = new Date(a.date).getTime() || 0;
-            return ta - tb;
-          });
+          const allEmails = sortEmailsByDateDesc(results.flatMap((r) => r.emails));
 
           // Initialize offsets based on actual emails returned per account
           const initialOffsets: AggregateOffsets = {};
@@ -430,7 +447,7 @@ export function useMailClient(onError?: (message: string) => void) {
     return () => {
       cancelled = true;
     };
-  }, [selection, loadAggregateEmails, reportError]);
+  }, [selection, folderRefreshVersion, loadAggregateEmails, reportError]);
 
   const loadMoreEmails = useCallback(async () => {
     if (!selection || loading) return;
@@ -456,13 +473,7 @@ export function useMailClient(onError?: (message: string) => void) {
           const newEmails = results.flatMap((r) =>
             r.emails.filter((e) => !existingIds.has(e.id)),
           );
-          const merged = [...prev, ...newEmails];
-          merged.sort((a, b) => {
-            const ta = new Date(b.date).getTime() || 0;
-            const tb = new Date(a.date).getTime() || 0;
-            return ta - tb;
-          });
-          return merged;
+          return sortEmailsByDateDesc([...prev, ...newEmails]);
         });
 
         // Advance offsets for each account based on actual emails returned
@@ -489,11 +500,7 @@ export function useMailClient(onError?: (message: string) => void) {
         setEmails((prev) => {
           const existingIds = new Set(prev.map((e) => e.id));
           const fresh = result.filter((e) => !existingIds.has(e.id));
-          return [...prev, ...fresh].sort((a, b) => {
-            const ta = new Date(b.date).getTime() || 0;
-            const tb = new Date(a.date).getTime() || 0;
-            return ta - tb;
-          });
+          return sortEmailsByDateDesc([...prev, ...fresh]);
         });
         setHasMore(result.length === 50);
       }
@@ -585,7 +592,7 @@ export function useMailClient(onError?: (message: string) => void) {
       if (selection.type === "aggregate") {
         // For aggregate, sync all matching folders and reload
         const targets: { accountId: string; folderId: string }[] = [];
-        for (const af of accountFolders) {
+        for (const af of accountFoldersRef.current) {
           const folder = af.folders.find((f) => f.folder_type === selection.folderType);
           if (folder) {
             targets.push({ accountId: af.account.id, folderId: folder.id });
@@ -620,13 +627,7 @@ export function useMailClient(onError?: (message: string) => void) {
           }
         }
 
-        allEmails.sort((a, b) => {
-          const ta = new Date(b.date).getTime() || 0;
-          const tb = new Date(a.date).getTime() || 0;
-          return ta - tb;
-        });
-
-        setEmails(allEmails);
+        setEmails(sortEmailsByDateDesc(allEmails));
         setAggregateOffsets(syncedOffsets);
       } else {
         const result = await api.syncFolder(selection.accountId, selection.folderId);
@@ -638,7 +639,7 @@ export function useMailClient(onError?: (message: string) => void) {
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [selection, accountFolders, reportError]);
+  }, [selection, reportError]);
 
   const deleteEmailMutation = useOptimisticMutation<string, void>({
     mutate: async (emailId) => {
@@ -787,7 +788,7 @@ export function useMailClient(onError?: (message: string) => void) {
   // Backward compatibility: changeAccount clears to aggregate Inbox for that account's context
   const changeAccount = useCallback(
     (accountId: string) => {
-      const af = accountFolders.find((a) => a.account.id === accountId);
+      const af = accountFoldersRef.current.find((a) => a.account.id === accountId);
       const inbox = af?.folders.find((f) => f.folder_type === "Inbox");
       if (inbox) {
         setSelection({ type: "child", accountId, folderId: inbox.id });
@@ -796,14 +797,14 @@ export function useMailClient(onError?: (message: string) => void) {
       }
       setSelectedEmail(null);
     },
-    [accountFolders],
+    [],
   );
 
   // Backward compatibility: changeFolder tries to find in current context
   const changeFolder = useCallback(
     (folderId: string) => {
       // Find which account has this folder
-      for (const af of accountFolders) {
+      for (const af of accountFoldersRef.current) {
         const folder = af.folders.find((f) => f.id === folderId);
         if (folder) {
           setSelection({ type: "child", accountId: af.account.id, folderId });
@@ -812,7 +813,7 @@ export function useMailClient(onError?: (message: string) => void) {
         }
       }
     },
-    [accountFolders],
+    [],
   );
 
   // Initial load
