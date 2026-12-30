@@ -153,8 +153,12 @@ async fn a_failed_resume_starts_a_seeded_conversation() {
         last.resume.is_none(),
         "the fallback starts a new conversation"
     );
-    let seed = last.prompt.as_deref().expect("and seeds it");
+    // It knows what the session knew from its instructions; nothing is typed as a turn.
+    assert!(last.prompt.is_none(), "{:?}", last.prompt);
+    let file = last.instructions_file.as_ref().expect("its instructions");
+    let seed = std::fs::read_to_string(file).expect("and seeds them");
     assert!(seed.contains("look at the build"), "{seed}");
+    assert!(seed.contains("[supervisor] it is green"), "{seed}");
 }
 
 #[tokio::test]
