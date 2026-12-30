@@ -248,6 +248,18 @@ impl VaultStore {
         }
     }
 
+    /// Batch version of [`Self::classify`]: fetches broker metadata (or indexes legacy items) once
+    /// for the entire slice instead of once per login.
+    pub fn classify_many(&self, logins: &[NewLogin<'_>]) -> Result<Vec<SaveKind>, VaultError> {
+        if logins.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.backend {
+            VaultBackend::Unified(store) => store.classify_many(logins),
+            VaultBackend::Legacy(store) => store.lock().classify_many(logins),
+        }
+    }
+
     /// Saves a login, replacing the password of the same username on the same origin.
     pub fn save(
         &self,
@@ -315,16 +327,7 @@ impl VaultStore {
         }
         match &self.backend {
             VaultBackend::Unified(store) => store.import(logins),
-            VaultBackend::Legacy(store) => {
-                let mut store = store.lock();
-                for login in logins {
-                    store.save(login.origin.as_str(), login.username, login.password)?;
-                }
-                Ok(ImportCounts {
-                    imported: logins.len(),
-                    skipped_duplicates: 0,
-                })
-            }
+            VaultBackend::Legacy(store) => store.lock().save_new_batch(logins),
         }
     }
 }

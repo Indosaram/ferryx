@@ -498,3 +498,243 @@ fn history_deletes_and_clears_leave_sync_markers() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn bookmark_import_handles_nested_folders_duplicates_and_invalid_urls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = store_in(&dir);
+    let existing = store.create_folder("Work", BAR_ROOT).unwrap();
+    store
+        .add_bookmark("Existing", "https://existing.example/", &existing.id)
+        .unwrap();
+
+    let entries = vec![
+        ImportedBookmark {
+            title: "Existing dup".into(),
+            url: "https://existing.example/".into(),
+            folder_path: vec!["  Work  ".into()],
+        },
+        ImportedBookmark {
+            title: "Same url in child".into(),
+            url: "https://existing.example/".into(),
+            folder_path: vec!["Work".into(), "Docs".into()],
+        },
+        ImportedBookmark {
+            title: "Intra-batch dup".into(),
+            url: "https://existing.example/".into(),
+            folder_path: vec!["Work".into(), "Docs".into()],
+        },
+        ImportedBookmark {
+            title: "Invalid js".into(),
+            url: "javascript:alert(1)".into(),
+            folder_path: vec!["Work".into()],
+        },
+        ImportedBookmark {
+            title: "   ".into(),
+            url: "https://untitled.example/".into(),
+            folder_path: vec!["".into(), "  ".into()],
+        },
+    ];
+    let added = store.import(BAR_ROOT, &entries).unwrap();
+    assert_eq!(added, 2);
+    assert_eq!(
+        store.tree().folders.len(),
+        2,
+        "Work reused, Docs created once"
+    );
+    let untitled = store
+        .tree()
+        .bookmarks
+        .iter()
+        .find(|b| b.url == "https://untitled.example/")
+        .expect("untitled bookmark added");
+    assert_eq!(untitled.title, "https://untitled.example/");
+    assert_eq!(untitled.parent_id, BAR_ROOT);
+    assert_eq!(untitled.position, 1, "Work folder occupies bar position 0");
+}
+
+#[test]
+fn bookmark_renumber_large_folder_preserves_order_and_stamps_only_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = store_in(&dir);
+    let entries: Vec<ImportedBookmark> = (0..500)
+        .map(|i| ImportedBookmark {
+            title: format!("Site {i}"),
+            url: format!("https://site-{i}.example/"),
+            folder_path: Vec::new(),
+        })
+        .collect();
+    assert_eq!(store.import(BAR_ROOT, &entries).unwrap(), 500);
+
+    let last_id = store.children(BAR_ROOT).last().unwrap().0.clone();
+    store.move_item(&last_id, BAR_ROOT, Some(0)).unwrap();
+    let ordered = store.children(BAR_ROOT);
+    assert_eq!(ordered.len(), 500);
+    assert_eq!(ordered[0].0, last_id);
+    for (idx, (id, _)) in ordered.iter().enumerate() {
+        let mark = store.tree().bookmarks.iter().find(|b| &b.id == id).unwrap();
+        assert_eq!(mark.position, idx as u32);
+    }
+}
+
+#[test]
+fn history_indexes_and_batched_import_handle_duplicates_and_invalid_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = HistoryStore::default_path(dir.path());
+    let mut store = HistoryStore::open(&path).unwrap();
+
+    // Verify additive indexes exist on disk.
+    let inspect = rusqlite::Connection::open(&path).unwrap();
+    let mut indexes: Vec<String> = inspect
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('tombstones_by_guid', 'tombstones_by_deleted', 'visits_by_url_time')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    indexes.sort();
+    assert_eq!(
+        indexes,
+        vec![
+            "tombstones_by_deleted",
+            "tombstones_by_guid",
+            "visits_by_url_time",
+        ]
+    );
+
+    let batch = vec![
+        ImportedVisit {
+            url: "https://a.example/".into(),
+            title: Some("A".into()),
+            visited_at: 1_000,
+            visit_count: 1,
+        },
+        ImportedVisit {
+            url: "https://a.example/".into(),
+            title: Some("A dup".into()),
+            visited_at: 1_000,
+            visit_count: 1,
+        },
+        ImportedVisit {
+            url: "about:blank".into(),
+            title: None,
+            visited_at: 2_000,
+            visit_count: 1,
+        },
+        ImportedVisit {
+            url: "https://b.example/".into(),
+            title: Some("Bad ts".into()),
+            visited_at: 0,
+            visit_count: 1,
+        },
+        ImportedVisit {
+            url: "https://b.example/".into(),
+            title: Some("B".into()),
+            visited_at: 3_000,
+            visit_count: 2,
+        },
+    ];
+    assert_eq!(store.import_new(&batch).unwrap(), (2, 1));
+    assert_eq!(store.import_new(&batch).unwrap(), (0, 3));
+    assert_eq!(store.import(&batch).unwrap(), 3);
+
+    store.delete_url("https://b.example/").unwrap();
+    let live = store
+        .sync_get(&history_guid("https://a.example/"))
+        .unwrap()
+        .expect("live entry");
+    assert_eq!(live.url, "https://a.example/");
+    assert!(!live.visits.is_empty());
+    let dead = store
+        .sync_get(&history_guid("https://b.example/"))
+        .unwrap()
+        .expect("tombstone entry");
+    assert!(dead.deleted_at.is_some());
+    assert_eq!(store.sync_export(0, 100).unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_bookmark_import_and_renumber() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = store_in(&dir);
+    let n = 5_000usize;
+    let entries: Vec<ImportedBookmark> = (0..n)
+        .map(|i| ImportedBookmark {
+            title: format!("Bookmark {i}"),
+            url: format!("https://bench-{i}.example/page"),
+            folder_path: vec![format!("Group {}", i % 20), format!("Sub {}", i % 5)],
+        })
+        .collect();
+
+    let start = std::time::Instant::now();
+    let added = store.import(BAR_ROOT, &entries).unwrap();
+    let import_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(added, n);
+    println!("10WH_BENCH bookmark_import n={n} elapsed_ms={import_ms:.3}");
+
+    // Populate a flat folder with 5,000 items to stress `renumber`.
+    let flat_entries: Vec<ImportedBookmark> = (0..n)
+        .map(|i| ImportedBookmark {
+            title: format!("Flat {i}"),
+            url: format!("https://flat-{i}.example/"),
+            folder_path: Vec::new(),
+        })
+        .collect();
+    store.import(OTHER_ROOT, &flat_entries).unwrap();
+    let last_id = store.children(OTHER_ROOT).last().unwrap().0.clone();
+
+    let start = std::time::Instant::now();
+    store.move_item(&last_id, OTHER_ROOT, Some(0)).unwrap();
+    let renumber_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    println!("10WH_BENCH bookmark_renumber n={n} elapsed_ms={renumber_ms:.3}");
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_history_import_and_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = HistoryStore::default_path(dir.path());
+    let mut store = HistoryStore::open(&path).unwrap();
+    let n = 5_000usize;
+    let visits: Vec<ImportedVisit> = (0..n)
+        .map(|i| ImportedVisit {
+            url: format!("https://history-{i}.example/item"),
+            title: Some(format!("Page {i}")),
+            visited_at: 1_700_000_000_000 + i as i64 * 1_000,
+            visit_count: 1,
+        })
+        .collect();
+
+    let start = std::time::Instant::now();
+    let (inserted, duplicates) = store.import_new(&visits).unwrap();
+    let import_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!((inserted, duplicates), (n, 0));
+    println!("10WH_BENCH history_import_new n={n} elapsed_ms={import_ms:.3}");
+
+    for i in 0..500 {
+        store
+            .delete_url(&format!("https://history-{i}.example/item"))
+            .unwrap();
+    }
+    let guids: Vec<String> = (0..500)
+        .map(|i| history_guid(&format!("https://history-{i}.example/item")))
+        .collect();
+
+    let start = std::time::Instant::now();
+    let mut found = 0usize;
+    for guid in &guids {
+        if store.sync_get(guid).unwrap().is_some() {
+            found += 1;
+        }
+    }
+    let sync_get_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(found, 500);
+    println!("10WH_BENCH history_sync_get n=500 elapsed_ms={sync_get_ms:.3}");
+
+    let start = std::time::Instant::now();
+    let exported = store.sync_export(0, n).unwrap();
+    let sync_export_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(exported.len(), n);
+    println!("10WH_BENCH history_sync_export n={n} elapsed_ms={sync_export_ms:.3}");
+}

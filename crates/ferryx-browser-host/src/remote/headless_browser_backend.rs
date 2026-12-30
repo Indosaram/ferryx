@@ -2282,7 +2282,7 @@ pub mod cef {
         cef_engine::headless_osr::frame(tab).map(|frame| HeadlessFrame {
             width: frame.width,
             height: frame.height,
-            bgra: frame.bgra,
+            bgra: Arc::unwrap_or_clone(frame.bgra),
         })
     }
 

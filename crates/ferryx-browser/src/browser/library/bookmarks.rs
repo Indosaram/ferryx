@@ -12,6 +12,7 @@
 //! Import lane contract: [`BookmarkStore::import`] takes plain [`ImportedBookmark`] values (title,
 //! url, folder path) and creates the folders by name under the chosen root.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -299,16 +300,28 @@ impl BookmarkStore {
     /// actually changes are stamped, so a move syncs as the few records it touched.
     fn renumber(&mut self, parent_id: &str, order: &[String]) {
         let now = now_ms();
+        let mut folder_idx: HashMap<String, usize> =
+            HashMap::with_capacity(self.tree.folders.len());
+        for (i, folder) in self.tree.folders.iter().enumerate() {
+            folder_idx.entry(folder.id.clone()).or_insert(i);
+        }
+        let mut bookmark_idx: HashMap<String, usize> =
+            HashMap::with_capacity(self.tree.bookmarks.len());
+        for (i, mark) in self.tree.bookmarks.iter().enumerate() {
+            bookmark_idx.entry(mark.id.clone()).or_insert(i);
+        }
         for (index, id) in order.iter().enumerate() {
             let position = u32::try_from(index).unwrap_or(u32::MAX);
-            if let Some(folder) = self.tree.folders.iter_mut().find(|f| &f.id == id) {
+            if let Some(&idx) = folder_idx.get(id) {
+                let folder = &mut self.tree.folders[idx];
                 if folder.parent_id != parent_id || folder.position != position {
                     folder.parent_id = parent_id.to_string();
                     folder.position = position;
                     folder.updated_at = now;
                     folder.device_id.clear();
                 }
-            } else if let Some(mark) = self.tree.bookmarks.iter_mut().find(|b| &b.id == id) {
+            } else if let Some(&idx) = bookmark_idx.get(id) {
+                let mark = &mut self.tree.bookmarks[idx];
                 if mark.parent_id != parent_id || mark.position != position {
                     mark.parent_id = parent_id.to_string();
                     mark.position = position;
@@ -558,6 +571,35 @@ impl BookmarkStore {
                 "unknown bookmark root: {root}"
             )));
         }
+        let mut folder_by_parent_name: HashMap<(String, String), String> =
+            HashMap::with_capacity(self.tree.folders.len());
+        for folder in &self.tree.folders {
+            folder_by_parent_name
+                .entry((folder.parent_id.clone(), folder.name.clone()))
+                .or_insert_with(|| folder.id.clone());
+        }
+        let mut existing_urls: HashSet<(String, String)> =
+            HashSet::with_capacity(self.tree.bookmarks.len() + entries.len());
+        for mark in &self.tree.bookmarks {
+            existing_urls.insert((mark.parent_id.clone(), mark.url.clone()));
+        }
+        let mut next_pos: HashMap<String, u32> = HashMap::new();
+        for folder in &self.tree.folders {
+            let next = folder.position.saturating_add(1);
+            let slot = next_pos.entry(folder.parent_id.clone()).or_insert(0);
+            if next > *slot {
+                *slot = next;
+            }
+        }
+        for mark in &self.tree.bookmarks {
+            let next = mark.position.saturating_add(1);
+            let slot = next_pos.entry(mark.parent_id.clone()).or_insert(0);
+            if next > *slot {
+                *slot = next;
+            }
+        }
+
+        let now = now_ms();
         let mut added = 0;
         for entry in entries {
             let mut parent = root.to_string();
@@ -567,29 +609,52 @@ impl BookmarkStore {
                 .map(|name| name.trim())
                 .filter(|name| !name.is_empty())
             {
-                let existing = self
-                    .tree
-                    .folders
-                    .iter()
-                    .find(|f| f.parent_id == parent && f.name == name)
-                    .map(|f| f.id.clone());
-                parent = match existing {
-                    Some(id) => id,
-                    None => self.create_folder(name, &parent)?.id,
+                let key = (parent.clone(), name.to_string());
+                parent = match folder_by_parent_name.get(&key) {
+                    Some(id) => id.clone(),
+                    None => {
+                        let pos_slot = next_pos.entry(parent.clone()).or_insert(0);
+                        let position = *pos_slot;
+                        *pos_slot = position.saturating_add(1);
+                        let id = uuid::Uuid::new_v4().to_string();
+                        self.tree.folders.push(BookmarkFolder {
+                            id: id.clone(),
+                            name: name.to_string(),
+                            parent_id: parent,
+                            position,
+                            created_at: now,
+                            updated_at: now,
+                            device_id: String::new(),
+                        });
+                        folder_by_parent_name.insert(key, id.clone());
+                        id
+                    }
                 };
             }
             let Ok(url) = validate_url(&entry.url) else {
                 continue;
             };
-            if self
-                .tree
-                .bookmarks
-                .iter()
-                .any(|b| b.parent_id == parent && b.url == url)
-            {
+            if !existing_urls.insert((parent.clone(), url.clone())) {
                 continue;
             }
-            self.add_bookmark(&entry.title, &url, &parent)?;
+            let pos_slot = next_pos.entry(parent.clone()).or_insert(0);
+            let position = *pos_slot;
+            *pos_slot = position.saturating_add(1);
+            let title = entry.title.trim();
+            self.tree.bookmarks.push(Bookmark {
+                id: uuid::Uuid::new_v4().to_string(),
+                title: if title.is_empty() {
+                    url.clone()
+                } else {
+                    title.to_string()
+                },
+                url,
+                parent_id: parent,
+                position,
+                created_at: now,
+                updated_at: now,
+                device_id: String::new(),
+            });
             added += 1;
         }
         Ok(added)

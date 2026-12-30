@@ -17,7 +17,7 @@ use ferryx_browser_engine_protocol::Rect;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs::File;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// The latest page of a headless tab: 32-bit BGRA, `width * 4` bytes per row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub struct Frame {
     pub height: u32,
     /// Counts the frames read into this copy, from 1; a new buffer (resize) does not reset it.
     pub sequence: u64,
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<Vec<u8>>,
 }
 
 struct Surface {
@@ -34,9 +34,12 @@ struct Surface {
     layout: BufferLayout,
     file: File,
     frame: Frame,
+    /// Reusable buffer for `read_at` of damaged rows so steady-state frames avoid multi-MiB
+    /// allocations.
+    scratch: Vec<u8>,
 }
 
-static SURFACES: LazyLock<Mutex<HashMap<String, Surface>>> =
+static SURFACES: LazyLock<Mutex<HashMap<String, Arc<Mutex<Surface>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The layout an `OsrBuffer` announces, refused unless every frame fits: sides within
@@ -93,25 +96,30 @@ pub fn set_buffer(
             "frame buffer is shorter than its layout",
         ));
     }
-    let mut surfaces = SURFACES.lock();
-    let sequence = surfaces
-        .get(tab)
-        .map_or(0, |surface| surface.frame.sequence);
-    let frame = Frame {
-        width: layout.width,
-        height: layout.height,
-        sequence,
-        bgra: vec![0; layout.width as usize * layout.height as usize * 4],
+    let bgra = Arc::new(vec![0; layout.width as usize * layout.height as usize * 4]);
+    let old = {
+        let mut surfaces = SURFACES.lock();
+        let sequence = surfaces
+            .get(tab)
+            .map_or(0, |surface| surface.lock().frame.sequence);
+        let frame = Frame {
+            width: layout.width,
+            height: layout.height,
+            sequence,
+            bgra,
+        };
+        surfaces.insert(
+            tab.to_string(),
+            Arc::new(Mutex::new(Surface {
+                generation,
+                layout,
+                file,
+                frame,
+                scratch: Vec::new(),
+            })),
+        )
     };
-    surfaces.insert(
-        tab.to_string(),
-        Surface {
-            generation,
-            layout,
-            file,
-            frame,
-        },
-    );
+    drop(old);
     Ok(())
 }
 
@@ -119,13 +127,18 @@ pub fn set_buffer(
 /// False when the tab has no such buffer or the read failed; either way the caller hands the
 /// slot back.
 pub fn present(tab: &str, generation: u32, slot: u32, damage: &[Rect]) -> bool {
-    let mut surfaces = SURFACES.lock();
-    let Some(surface) = surfaces
-        .get_mut(tab)
-        .filter(|surface| surface.generation == generation)
-    else {
+    let surface = {
+        let surfaces = SURFACES.lock();
+        let entry = surfaces.get(tab).cloned();
+        entry
+    };
+    let Some(surface) = surface else {
         return false;
     };
+    let mut surface = surface.lock();
+    if surface.generation != generation {
+        return false;
+    }
     match surface.read(slot, damage) {
         Ok(()) => true,
         Err(error) => {
@@ -143,18 +156,24 @@ impl Surface {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no such slot"))?;
         let rects = normalize(damage, layout.width, layout.height);
         if let Some(band) = bounding_box(&rects) {
-            // One read of the damaged rows, then each rectangle's part of them into the copy.
+            // One read of the damaged rows into the reusable scratch buffer, then each rectangle's
+            // part of them into the copy.
             let stride = layout.stride as usize;
-            let mut rows = vec![0u8; band.height as usize * stride];
+            let need = band.height as usize * stride;
+            if self.scratch.len() < need {
+                self.scratch.resize(need, 0);
+            }
+            let rows = &mut self.scratch[..need];
             read_at(
                 &self.file,
-                &mut rows,
+                rows,
                 (slot_offset + band.y as usize * stride) as u64,
             )?;
+            let target = Arc::make_mut(&mut self.frame.bgra);
             copy_rects(
-                &mut self.frame.bgra,
+                target.as_mut_slice(),
                 layout.width as usize * 4,
-                &rows,
+                rows,
                 stride,
                 band.y,
                 &rects,
@@ -210,16 +229,24 @@ fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<
 
 /// The latest page of `tab`, once a frame was read.
 pub fn frame(tab: &str) -> Option<Frame> {
-    SURFACES
-        .lock()
-        .get(tab)
-        .filter(|surface| surface.frame.sequence > 0)
-        .map(|surface| surface.frame.clone())
+    let surface = {
+        let surfaces = SURFACES.lock();
+        let entry = surfaces.get(tab).cloned();
+        entry
+    }?;
+    let surface = surface.lock();
+    let frame = (surface.frame.sequence > 0).then(|| surface.frame.clone());
+    frame
 }
 
 /// The tab closed: its buffer goes.
 pub fn forget(tab: &str) {
-    SURFACES.lock().remove(tab);
+    let removed = {
+        let mut surfaces = SURFACES.lock();
+        let entry = surfaces.remove(tab);
+        entry
+    };
+    drop(removed);
 }
 
 #[cfg(test)]
@@ -362,5 +389,148 @@ mod tests {
         assert_eq!(&target[0..8], &[0; 8]);
         assert_eq!(&target[8..16], &rows[0..8]);
         assert_eq!(&target[16..24], &rows[12..20]);
+    }
+
+    #[test]
+    fn frame_shares_arc_and_present_preserves_held_snapshots_via_cow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = BufferLayout::new(4, 3, 2).expect("layout");
+        let path = buffer_file(dir.path(), layout);
+        let tab = "headless-osr-arc-cow";
+        set_buffer(
+            tab,
+            1,
+            layout.width,
+            layout.height,
+            layout.stride,
+            layout.slots,
+            path.to_str().expect("utf-8"),
+        )
+        .expect("set_buffer");
+
+        assert!(present(tab, 1, 1, &[layout.full_rect()]));
+        let snap1 = frame(tab).expect("snap1");
+        let snap2 = frame(tab).expect("snap2");
+        assert!(
+            Arc::ptr_eq(&snap1.bgra, &snap2.bgra),
+            "repeated frame() calls must be O(1) Arc clones"
+        );
+        assert!(snap1.bgra.iter().all(|b| *b == 2));
+
+        // Presenting while a caller holds snap1 must copy-on-write without mutating snap1.
+        assert!(present(tab, 1, 0, &[layout.full_rect()]));
+        let snap3 = frame(tab).expect("snap3");
+        assert!(snap1.bgra.iter().all(|b| *b == 2));
+        assert!(snap3.bgra.iter().all(|b| *b == 1));
+        assert!(!Arc::ptr_eq(&snap1.bgra, &snap3.bgra));
+
+        // Resize preserves sequence number.
+        let layout2 = BufferLayout::new(2, 2, 1).expect("layout2");
+        let path2 = buffer_file(dir.path(), layout2);
+        set_buffer(
+            tab,
+            2,
+            layout2.width,
+            layout2.height,
+            layout2.stride,
+            layout2.slots,
+            path2.to_str().expect("utf-8"),
+        )
+        .expect("resize");
+        assert!(present(tab, 2, 0, &[layout2.full_rect()]));
+        let resized = frame(tab).expect("resized");
+        assert_eq!((resized.width, resized.height, resized.sequence), (2, 2, 3));
+
+        forget(tab);
+        assert_eq!(frame(tab), None);
+    }
+
+    #[test]
+    fn independent_tabs_present_concurrently_without_interfering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = BufferLayout::new(16, 16, 2).expect("layout");
+        let tab_a = "headless-osr-concurrent-a";
+        let tab_b = "headless-osr-concurrent-b";
+        let path_a = dir.path().join("buf-a");
+        let path_b = dir.path().join("buf-b");
+        std::fs::write(&path_a, vec![0x11u8; layout.total_len()]).expect("write a");
+        std::fs::write(&path_b, vec![0x22u8; layout.total_len()]).expect("write b");
+
+        set_buffer(
+            tab_a,
+            1,
+            layout.width,
+            layout.height,
+            layout.stride,
+            layout.slots,
+            path_a.to_str().expect("utf-8"),
+        )
+        .expect("set_buffer a");
+        set_buffer(
+            tab_b,
+            1,
+            layout.width,
+            layout.height,
+            layout.stride,
+            layout.slots,
+            path_b.to_str().expect("utf-8"),
+        )
+        .expect("set_buffer b");
+
+        std::thread::scope(|s| {
+            let full = layout.full_rect();
+            s.spawn(move || {
+                for _ in 0..20 {
+                    assert!(present(tab_a, 1, 0, &[full]));
+                    let f = frame(tab_a).expect("frame a");
+                    assert!(f.bgra.iter().all(|b| *b == 0x11));
+                }
+            });
+            s.spawn(move || {
+                for _ in 0..20 {
+                    assert!(present(tab_b, 1, 1, &[full]));
+                    let f = frame(tab_b).expect("frame b");
+                    assert!(f.bgra.iter().all(|b| *b == 0x22));
+                }
+            });
+        });
+
+        assert_eq!(frame(tab_a).expect("a").sequence, 20);
+        assert_eq!(frame(tab_b).expect("b").sequence, 20);
+        forget(tab_a);
+        forget(tab_b);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_headless_osr_10pct_dirty_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = BufferLayout::new(1920, 1080, 2).expect("layout");
+        let path = buffer_file(dir.path(), layout);
+        let tab = "headless-osr-bench-10pct";
+        set_buffer(
+            tab,
+            1,
+            layout.width,
+            layout.height,
+            layout.stride,
+            layout.slots,
+            path.to_str().expect("utf-8"),
+        )
+        .expect("set_buffer");
+
+        let dirty = [r(0, 0, 1920, 108)];
+        let frames = 60usize;
+        let start = std::time::Instant::now();
+        for i in 0..frames {
+            assert!(present(tab, 1, (i % 2) as u32, &dirty));
+            let f = frame(tab).expect("frame");
+            assert_eq!(f.sequence, (i + 1) as u64);
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        forget(tab);
+        println!(
+            "10WH_BENCH headless_osr_present_10pct frames={frames} elapsed_ms={elapsed_ms:.3}"
+        );
     }
 }

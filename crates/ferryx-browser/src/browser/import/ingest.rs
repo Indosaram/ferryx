@@ -299,9 +299,18 @@ fn ingest_passwords(text: &str, vault: &dyn PasswordVault) -> TypeIngest {
     }
     let (mut stored, mut duplicates, mut conflicts, mut skipped) = (0, 0, 0, 0);
     let saved = vault.with_vault(&mut |store: &VaultStore| {
+        let candidates: Vec<NewLogin<'_>> = logins
+            .iter()
+            .map(|login| NewLogin {
+                origin: &login.origin,
+                username: &login.username,
+                password: &login.password,
+            })
+            .collect();
+        let kinds = store.classify_many(&candidates)?;
         let mut new_logins = Vec::new();
-        for login in &logins {
-            match store.classify(&login.origin, &login.username, &login.password)? {
+        for (login, kind) in candidates.into_iter().zip(kinds) {
+            match kind {
                 SaveKind::New => {}
                 SaveKind::Unchanged => {
                     duplicates += 1;
@@ -313,15 +322,11 @@ fn ingest_passwords(text: &str, vault: &dyn PasswordVault) -> TypeIngest {
                     continue;
                 }
             }
-            if crate::browser::vault::store::validate(&login.username, &login.password).is_err() {
+            if crate::browser::vault::store::validate(login.username, login.password).is_err() {
                 skipped += 1;
                 continue;
             }
-            new_logins.push(NewLogin {
-                origin: &login.origin,
-                username: &login.username,
-                password: &login.password,
-            });
+            new_logins.push(login);
         }
         // One write for the whole batch: the broker asks for presence once, not per login.
         let counts = store.save_new_logins(&new_logins)?;
