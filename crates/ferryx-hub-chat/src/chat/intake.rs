@@ -74,6 +74,7 @@ pub async fn intake(
             &message.chat,
             notice,
             text,
+            message.private,
         )
         .await
         {

@@ -1027,6 +1027,18 @@ async fn resolve_approval(
     Json(body): Json<Value>,
 ) -> Response {
     let allow = body.get("decision").and_then(Value::as_str) != Some("deny");
+    let origin: sqlx::Result<Option<String>> =
+        sqlx::query_scalar("SELECT origin FROM action_proposals WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await;
+    match origin.as_ref().map(Option::as_deref) {
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+        Ok(Some("inbox")) => return resolve_inbox_approval(&state.pool, id, allow).await,
+        Ok(_) => {}
+    }
     match crate::ledger::resolve(
         &state.pool,
         id,
@@ -1036,6 +1048,25 @@ async fn resolve_approval(
     .await
     {
         Ok(()) => Json(json!({"id": id, "state": if allow { "approved" } else { "declined" }}))
+            .into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+    }
+}
+
+/// An inbox proposal is answered the way its card's buttons answer it, so an approval is handed
+/// to its lead from here too; its card may sit in a shared channel that never had the buttons.
+async fn resolve_inbox_approval(pool: &SqlitePool, id: i64, allow: bool) -> Response {
+    use crate::inbox_cards::approval::{resolve, Choice, Resolution};
+    let choice = if allow { Choice::Once } else { Choice::Deny };
+    match resolve(pool, id, choice, "app").await {
+        Ok(Resolution::Approved { .. }) => {
+            Json(json!({"id": id, "state": "approved"})).into_response()
+        }
+        Ok(Resolution::Declined) => Json(json!({"id": id, "state": "declined"})).into_response(),
+        Ok(other) => (
+            StatusCode::CONFLICT,
+            Json(json!({"id": id, "resolution": format!("{other:?}")})),
+        )
             .into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     }
@@ -1385,6 +1416,67 @@ mod tests {
         let (enabled, next): (i64, String) = sqlx::query_as("SELECT enabled, next_run_at FROM scheduled_jobs WHERE id = 'omon-playstore-daily-publish'")
             .fetch_one(&pool).await.unwrap();
         assert_eq!((enabled, next.as_str()), (0, "2099-01-01T00:00:00Z"));
+    }
+
+    /// An inbox proposal answered in the app is handed to its lead exactly as its card's button
+    /// would, so one whose card went to a shared channel without buttons is still fully answered.
+    #[tokio::test]
+    async fn the_app_approval_of_an_inbox_proposal_hands_it_to_its_lead() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = now_rfc3339();
+        sqlx::query(
+            "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, link, received_at, raw_hash, collected_at)
+             VALUES('item-1', 'mail', 'item-1', 'bob@example.com', 'notes', 'body', 'https://example.com/item', ?, 'item-1', ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inbox_decisions(item_id, class, reason, proposed_action, status, decided_at)
+             VALUES('item-1', 'bot', 'bot_can_handle', 'prepare summary note', 'proposed', ?)",
+        )
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let payload =
+            json!({"item_id": "item-1", "action": {"kind": "draft"}, "lead": "lead-session"});
+        let id = sqlx::query(
+            "INSERT INTO action_proposals(origin, session_key, signature, effect, target, summary, payload_json, tainted, state, created_at)
+             VALUES('inbox', 'C1', 'draft:inbox_draft:bob@example.com', 'draft', 'bob@example.com', 'prepare summary note', ?, 0, 'pending', ?)",
+        )
+        .bind(payload.to_string())
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let app = router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            std::env::temp_dir(),
+        );
+        let resolved = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("http://127.0.0.1/api/approvals/{id}/resolve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"decision":"approve"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.status(), StatusCode::OK);
+        let handed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lane_events WHERE kind = 'action_loop' AND lead_session_key = 'lead-session'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(handed, 1);
     }
 
     #[tokio::test]

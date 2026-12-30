@@ -515,8 +515,6 @@ fn bare_answer(words: &str) -> bool {
         )
 }
 
-/// How many rights a requester has: a turn of more rights never starts in a pane that last ran a
-/// turn of fewer without a restart.
 /// The `owner_wait` marker of a turn whose approval card was sent to the owner, and of one whose
 /// card he no longer needs to answer.
 const OWNER_CARD: &str = "owner:";
@@ -546,10 +544,15 @@ fn held_by_question(
     owner: Option<&str>,
     kind: SessionKind,
 ) -> String {
+    if owner_decides(prompt) && kind != SessionKind::Owner {
+        return owner_elsewhere();
+    }
+    // In a shared channel the owner's turn is everybody's: its question is answered by anyone.
     let owners = owner_decides(prompt)
-        || leader
-            .requester(owner)
-            .is_some_and(|requester| rank(&requester, owner) == 3);
+        || (kind != SessionKind::Channel
+            && leader
+                .requester(owner)
+                .is_some_and(|requester| rank(&requester, owner) == 3));
     if owners {
         crate::locale::text(
             "이 대화에 질문이 열려 있고, 소유자만 답할 수 있습니다. 이 메시지는 그 다음에 처리합니다.",
@@ -581,19 +584,37 @@ fn owner_card_tag(session: &str, prompt: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Whether `row` may speak into the running turn of `leader` (steer it or answer its question):
-/// the same rights as the turn, never a webhook. Fewer rights must not speak into the turn; more
-/// rights would be cut to the turn's.
-fn speaks_into(row: &Row, leader: &Row, owner: Option<&str>) -> bool {
+/// What an owner-only decision (a payment, an irreversible approval, a setting) asked outside the
+/// owner's own conversation tells whoever tries it there: where the owner makes it.
+fn owner_elsewhere() -> String {
+    crate::locale::text(
+        "이 결정은 소유자가 Ferryx 앱이나 소유자의 DM에서만 할 수 있습니다. 여기서 쓴 말은 답으로 쓰지 않습니다.",
+        "Only the owner decides this, in the Ferryx app or his direct message; nothing written here answers it.",
+    )
+}
+
+/// Whether `row` may speak into the running turn of `leader` in a session of `kind` (steer it or
+/// answer its question), never as a webhook. In a shared channel every person may: the turn's
+/// rights are the channel's, whoever spoke. Elsewhere only with the same rights as the turn: fewer
+/// rights must not speak into it, and more would be cut to the turn's.
+fn speaks_into(row: &Row, leader: &Row, owner: Option<&str>, kind: SessionKind) -> bool {
     if matches!(row.sender(), Sender::Webhook(_)) {
         return false;
     }
     match (row.requester(owner), leader.requester(owner)) {
+        (Some(Requester::Person(_)), Some(Requester::Person(_)))
+            if kind == SessionKind::Channel =>
+        {
+            true
+        }
         (Some(speaker), Some(running)) => rank(&speaker, owner) == rank(&running, owner),
         _ => false,
     }
 }
 
+/// How many rights a requester has where they follow the speaker (3 is the owner): a turn of more
+/// rights never starts in a pane whose process ran a turn of fewer
+/// ([`Messages::needs_fresh_process`]).
 fn rank(requester: &Requester, owner: Option<&str>) -> u8 {
     match requester {
         Requester::Person(principal) if Some(principal.as_str()) == owner => 3,
@@ -1379,10 +1400,10 @@ impl Messages {
             return Ok(());
         }
         let owner = self.owner().await?;
-        if !speaks_into(row, &leader, owner.as_deref()) {
+        let session = self.sessions.load(&row.session).await?;
+        if !speaks_into(row, &leader, owner.as_deref(), session.kind) {
             return Ok(());
         }
-        let session = self.sessions.load(&row.session).await?;
         let Some(pane) = session.pane.clone() else {
             return Ok(());
         };
@@ -1454,13 +1475,16 @@ impl Messages {
             self.tell_sender(row, &origin, &held).await?;
             return Ok(PromptReply::Unanswered);
         }
-        // An approval is the owner's alone. Any other answer follows the rule steering uses: only
-        // someone with the turn's rights speaks into it, never a webhook. The sender is told.
+        // An approval is the owner's alone, and only in his own conversation: in a shared channel
+        // nobody gives it, the owner included; his card reaches the app and his DM. Any other
+        // answer follows the rule steering uses ([`speaks_into`]). The sender is told.
         let allowed = if owner_decides(&prompt) {
-            row.requester(owner.as_deref())
-                .is_some_and(|requester| rank(&requester, owner.as_deref()) == 3)
+            session.kind == SessionKind::Owner
+                && row
+                    .requester(owner.as_deref())
+                    .is_some_and(|requester| rank(&requester, owner.as_deref()) == 3)
         } else {
-            speaks_into(row, &leader, owner.as_deref())
+            speaks_into(row, &leader, owner.as_deref(), session.kind)
         };
         let Some(answer) = super::pane_prompt::answer_of(&prompt, words) else {
             let told = if allowed {
@@ -1476,10 +1500,7 @@ impl Messages {
         };
         if !allowed {
             let refused = if owner_decides(&prompt) {
-                crate::locale::text(
-                    "이 질문은 소유자만 승인할 수 있습니다. 이 메시지는 답으로 쓰지 않았습니다.",
-                    "Only the owner can approve this; your message was not taken as the answer.",
-                )
+                owner_elsewhere()
             } else {
                 crate::locale::text(
                     "이 작업은 다른 권한으로 실행 중이라 그 질문에 답할 수 없습니다. 이 메시지는 답으로 쓰지 않았습니다.",
@@ -1550,8 +1571,8 @@ impl Messages {
             )
         } else if owner.is_some() {
             crate::locale::text(
-                "소유자의 확인을 기다리고 있습니다. 소유자가 답하면 이어서 진행합니다.",
-                "This is waiting for the owner. It goes on once the owner answers.",
+                "소유자의 확인을 기다리고 있습니다. 소유자가 Ferryx 앱이나 자신의 DM에서 답하면 이어서 진행합니다.",
+                "This is waiting for the owner, who answers in the Ferryx app or his direct message. It goes on once he does.",
             )
         } else {
             crate::locale::text(
@@ -2132,8 +2153,9 @@ impl Messages {
             .await
     }
 
-    /// Stops the running turn of `session`. Only the owner and the turn's requester may. Returns
-    /// the request id of the turn it stopped, `None` when none runs.
+    /// Stops the running turn of `session`. The owner and the turn's requester may, and in a shared
+    /// channel everybody who talks there, as its turns have the channel's rights whoever spoke.
+    /// Returns the request id of the turn it stopped, `None` when none runs.
     ///
     /// What the user gets: Stop ends the turn and every program running in this conversation's
     /// own hub pane, including a command the turn left in the background and a dev server an
@@ -2143,6 +2165,19 @@ impl Messages {
         let lock = self.step_lock(session);
         let _held = lock.lock().await;
         self.stop_locked(session, by, false).await
+    }
+
+    /// Whether `principal` talks in `session`: a message of theirs, as a person, is stored there.
+    async fn talks_in(&self, session: &str, principal: &str) -> Result<bool, MessageError> {
+        let talks: i64 = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM supervisor_messages
+                WHERE session = ? AND sender_kind IN ('owner', 'person') AND sender = ?)",
+        )
+        .bind(session)
+        .bind(principal)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(talks != 0)
     }
 
     /// [`Self::stop`] under the session's step lock, held by the caller. Stop means the turn
@@ -2174,20 +2209,22 @@ impl Messages {
         let Some(leader) = self.leader(session).await? else {
             return Ok(None);
         };
+        let row = self.sessions.load(session).await?;
         let allowed = match by {
             SenderIn::Person(principal) => {
                 owner.as_deref() == Some(principal.as_str())
                     || (leader.sender_kind != "internal" && leader.sender == *principal)
+                    || (row.kind == SessionKind::Channel
+                        && self.talks_in(session, principal).await?)
             }
             SenderIn::Webhook(_) | SenderIn::Internal { .. } => false,
         };
         if !allowed {
             return Err(MessageError::new(
                 STOP_NOT_ALLOWED,
-                "only the owner and the person whose turn runs may stop it",
+                "only the owner, the person whose turn runs and the people of its channel may stop it",
             ));
         }
-        let row = self.sessions.load(session).await?;
         let mut outcome = TurnOutcome::Stopped;
         if let Some(pane) = &row.pane {
             let host = self.sessions.launcher().host();
@@ -2569,32 +2606,56 @@ impl Messages {
         .await?)
     }
 
-    /// The requester of the session's previous turn, if any.
-    /// The rank of the newest turn of `session`'s pane ([`rank`]): a turn that answered hub events
-    /// or quoted words had no owner authority, whoever it ran for, so it ranks 0, below every
-    /// person's.
-    async fn last_rank(
+    /// Whether `next` must not share its pane's process with the turn that process ran last.
+    /// Never in a shared channel: everybody there, the owner included, has the channel's rights,
+    /// so whoever speaks next has no more than whoever spoke before. Elsewhere a turn of more
+    /// rights ([`rank`]) than that one gets a fresh process; a turn that answered hub events or
+    /// quoted words had no owner authority, whoever it ran for, so it ranks 0, below every
+    /// person's, and whether it left a process behind cannot be known (its agent's own shell is
+    /// not watched). Only while the pane that ran that turn still runs: once it was replaced, for
+    /// this message or for any other reason, nothing of that turn is left, so a restart is never
+    /// demanded twice.
+    async fn needs_fresh_process(
         &self,
-        session: &str,
+        next: &Row,
+        requester: &Requester,
         owner: Option<&str>,
-    ) -> Result<Option<u8>, MessageError> {
-        let last: Option<(String, String, bool)> = sqlx::query_as(
-            "SELECT requester_kind, requester, hub_event FROM supervisor_pane_turns
+    ) -> Result<bool, MessageError> {
+        let session = self.sessions.load(&next.session).await?;
+        if session.kind == SessionKind::Channel {
+            return Ok(false);
+        }
+        let Some(pane) = session.pane else {
+            return Ok(false);
+        };
+        let last: Option<(String, String, bool, Option<String>)> = sqlx::query_as(
+            "SELECT requester_kind, requester, hub_event, pane FROM supervisor_pane_turns
               WHERE session = ? ORDER BY opened_at DESC, rowid DESC LIMIT 1",
         )
-        .bind(session)
+        .bind(&next.session)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(last.map(|(kind, principal, hub_event)| {
-            if hub_event {
-                return 0;
-            }
-            let requester = match kind.as_str() {
+        let Some((kind, principal, hub_event, ran_in)) = last else {
+            return Ok(false);
+        };
+        if ran_in.as_deref() != Some(pane.as_str()) {
+            return Ok(false);
+        }
+        let own = if matches!(next.sender(), Sender::Internal(_)) || next.quoted {
+            0
+        } else {
+            rank(requester, owner)
+        };
+        let last = if hub_event {
+            0
+        } else {
+            let ran_for = match kind.as_str() {
                 "webhook" => Requester::Webhook(principal),
                 _ => Requester::Person(principal),
             };
-            rank(&requester, owner)
-        }))
+            rank(&ran_for, owner)
+        };
+        Ok(own > last)
     }
 
     /// Hands `next` (and the internal messages of its goal) to its session's pane.
@@ -2604,18 +2665,9 @@ impl Messages {
             // An internal message of the owner's own work waits while no owner is set.
             return Ok(());
         };
-        // A turn of more rights than the pane's last never shares that turn's processes. Whether a
-        // hub-event turn left none cannot be known for certain (its agent's own shell is not
-        // watched), so the owner's next turn always gets a fresh process after one.
-        let own = if matches!(next.sender(), Sender::Internal(_)) || next.quoted {
-            0
-        } else {
-            rank(&requester, owner.as_deref())
-        };
-        let fresh_process = match self.last_rank(&next.session, owner.as_deref()).await? {
-            Some(last) => own > last,
-            None => false,
-        };
+        let fresh_process = self
+            .needs_fresh_process(next, &requester, owner.as_deref())
+            .await?;
         match self.admit(next).await? {
             Admission::Start => {}
             Admission::Taken => return Ok(()),
@@ -2945,12 +2997,11 @@ impl Messages {
             // A webhook session has no tools, so its message opens no turn.
             return self.mark_typed(leader, None).await;
         }
-        // An internal event in a shared channel never carries the owner's rights: other people
-        // write that session's history.
-        let internal = matches!(leader.sender(), Sender::Internal(_));
-        let member_only = kind == SessionKind::Channel && internal;
+        // A turn of a shared channel has the channel's rights, whoever spoke, the owner included:
+        // other people write that session's history.
+        let member_only = kind == SessionKind::Channel;
         // Words someone else wrote are no order either (decision 5).
-        let hub_event = internal || leader.quoted;
+        let hub_event = matches!(leader.sender(), Sender::Internal(_)) || leader.quoted;
         // Work ordered from a messenger chat reports back to that chat and thread (R-2).
         let binding_id = match &origin.reply {
             Reply::Messenger { session } => bind_origin(&self.pool, origin.surface, session).await,

@@ -55,14 +55,14 @@ async fn a_failed_card_post_keeps_its_buttons_for_retry() {
             "chat.postMessage",
             vec![
                 json!({"ok":false,"error":"service_unavailable"}),
-                json!({"ok":true,"channel":"C1","ts":"100.2"}),
+                json!({"ok":true,"channel":"D1","ts":"100.2"}),
             ],
         )],
     )
     .await;
     ferryx_hub_engine::chat::slack::with_test_api(base, "xoxb-test".into(), async {
         assert_eq!(
-            post_slack(&pool, "C1", &report, &ask, false).await.unwrap(),
+            post_slack(&pool, "D1", &report, &ask, false).await.unwrap(),
             ferryx_hub_engine::report_gate::Decision::Sent
         );
         assert_eq!(
@@ -123,7 +123,7 @@ fn lead_key() -> String {
     ferryx_hub_engine::chat::session::SessionKey::new(
         "slack",
         None::<String>,
-        "C1",
+        "D1",
         None::<String>,
         "UOWNER",
     )
@@ -226,7 +226,7 @@ async fn the_posted_card_button_approves_its_proposal_through_the_slack_frame() 
         let value = elements[0]["value"].as_str().unwrap().to_owned();
         let frame = |user: &str| {
             json!({"envelope_id": "e1", "type": "interactive", "payload": {
-            "type": "block_actions", "user": {"id": user}, "channel": {"id": "C1"},
+            "type": "block_actions", "user": {"id": user}, "channel": {"id": "D1"},
             "container": {"message_ts": "1700000000.000000"},
             "message": {"ts": "1700000000.000000", "blocks": blocks},
             "actions": [{"action_id": value, "value": value}]}})
@@ -281,6 +281,49 @@ async fn the_posted_card_button_approves_its_proposal_through_the_slack_frame() 
     );
 }
 
+/// The buttons go only to the owner's DM: a lead in a shared channel gets a pointer to the app
+/// or the DM, and the proposal stays open there.
+#[cfg(feature = "hub-slack")]
+#[tokio::test]
+async fn a_lead_in_a_shared_channel_gets_a_pointer_without_buttons() {
+    let (base, calls) = ferryx_hub_engine::chat::slack_web::mock::serve("UBOT").await;
+    let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+    seed_bot_decision(&pool, "item-shared", "bob@example.com", "prepare summary note").await;
+    let lead = ferryx_hub_engine::chat::session::SessionKey::new(
+        "slack",
+        None::<String>,
+        "C1",
+        None::<String>,
+        "UOWNER",
+    )
+    .storage_key();
+    ferryx_hub_engine::chat::slack::with_test_api(base, "xoxb-test".into(), async {
+        assert_eq!(
+            present_ready(&pool, &Action::Draft, &lead).await.unwrap(),
+            1
+        );
+    })
+    .await;
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM action_proposals WHERE origin = 'inbox'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "pending", "the proposal stays open for the app");
+    let calls = calls.lock().unwrap();
+    let posts: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| method == "chat.postMessage")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].1["channel"], "C1");
+    assert!(
+        !posts[0].1.to_string().contains("omon:inbox:"),
+        "no approval button in a shared channel: {}",
+        posts[0].1
+    );
+}
+
 #[cfg(feature = "hub-slack")]
 #[tokio::test]
 async fn a_draft_posts_one_slack_approval_card() {
@@ -310,9 +353,9 @@ async fn a_draft_posts_one_slack_approval_card() {
         let ask = record.lock().unwrap()[0].clone();
         let report = card_report(&card("item-slack", "bob@example.com",
             "prepare summary note", Action::Draft), &ask);
-        assert_eq!(post_slack(&pool, "C1", &report, &ask, false).await.unwrap(),
+        assert_eq!(post_slack(&pool, "D1", &report, &ask, false).await.unwrap(),
             ferryx_hub_engine::report_gate::Decision::Sent);
-        assert_eq!(post_slack(&pool, "C1", &report, &ask, false).await.unwrap(),
+        assert_eq!(post_slack(&pool, "D1", &report, &ask, false).await.unwrap(),
             ferryx_hub_engine::report_gate::Decision::Duplicate);
         let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE delivered_at IS NOT NULL AND posted_ts IS NOT NULL AND blocks_json IS NOT NULL")
             .fetch_one(&pool).await.unwrap();

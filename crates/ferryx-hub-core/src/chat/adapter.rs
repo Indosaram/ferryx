@@ -382,6 +382,13 @@ pub trait ChannelAdapter: Send + Sync {
         false
     }
 
+    /// Whether `chat` is proven to be read by more than one person (a channel or a group), so an
+    /// approval card is never posted there. Unknown is `false`.
+    fn is_shared(&self, chat: &str) -> bool {
+        let _ = chat;
+        false
+    }
+
     /// Whether [`Self::resume`] can run now; until then a stored request waits without using up an
     /// attempt.
     fn can_resume(&self) -> bool {

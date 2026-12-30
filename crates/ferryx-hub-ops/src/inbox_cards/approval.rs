@@ -2,10 +2,12 @@
 //! `action_proposals` row id (`omon:inbox:{id}:{choice}`), so a click is resolved from the
 //! database alone: no in-memory waiter, so a click after a hub restart still works.
 //!
-//! Only the owner may answer. The pending -> approved/declined move is one compare-and-swap in
-//! a write transaction, so a replayed or double click answers at most once. An approval hands
-//! the item to the lead through the action loop's own path (one `action_loop` lane event and a
-//! `proposal:{id}` outcome row, retried by the action loop like any handed-off item).
+//! Only the owner may answer, and only in his DM or the Ferryx app: a click on a card in a shared
+//! channel changes nothing and says where to answer. The pending -> approved/declined move is
+//! one compare-and-swap in a write transaction, so a replayed or double click answers at most
+//! once. An approval hands the item to the lead through the action loop's own path (one
+//! `action_loop` lane event and a `proposal:{id}` outcome row, retried by the action loop like
+//! any handed-off item).
 //! "Always" records an exact allow precedent and is refused for an effect that must be asked
 //! every time (a tainted outward send).
 pub use crate::chat::notice::ClickReply;
@@ -194,7 +196,8 @@ fn clicked(payload: &Value) -> Vec<&str> {
 }
 
 /// A Slack `block_actions` payload. `None` when it carries no inbox approval button (the
-/// click belongs to another handler). A click from anyone but `owner_id` changes nothing.
+/// click belongs to another handler). A click from anyone but `owner_id`, or from a shared
+/// channel, changes nothing.
 pub async fn handle_click(
     pool: &SqlitePool,
     payload: &Value,
@@ -218,13 +221,20 @@ pub async fn handle_click(
             ephemeral: Some(say(NOT_AUTHORIZED)),
         }));
     }
+    if crate::chat::notice::slack_click_shared(payload) {
+        tracing::info!(user, "refused an inbox approval click from a shared channel");
+        return Ok(Some(ClickReply {
+            card_line: None,
+            ephemeral: Some(crate::chat::notice::answer_in_app_or_dm()),
+        }));
+    }
     let Some((id, choice)) = values.iter().find_map(|value| parse_value(value)) else {
         return Ok(Some(ClickReply {
             card_line: None,
             ephemeral: Some(say(MALFORMED)),
         }));
     };
-    let resolution = resolve(pool, id, choice, user).await?;
+    let resolution = resolve(pool, id, choice, &format!("slack:{user}")).await?;
     tracing::info!(
         proposal = id,
         choice = choice.as_str(),
@@ -339,7 +349,8 @@ struct ProposalRow {
     payload_json: String,
 }
 
-/// The owner's answer to inbox proposal `id`, applied in one write transaction.
+/// The owner's answer to inbox proposal `id`, applied in one write transaction. `user` names
+/// where it came from (`slack:<user id>`, or `app`) and is kept with the answer.
 pub async fn resolve(pool: &SqlitePool, id: i64, choice: Choice, user: &str) -> Result<Resolution> {
     resolve_at(pool, id, choice, user, Utc::now()).await
 }
@@ -423,7 +434,7 @@ async fn settle_proposal(
         tx.commit().await?;
         return Ok(Resolution::Expired);
     }
-    let owner_words = format!("slack:{user}:{}", choice.as_str());
+    let owner_words = format!("{user}:{}", choice.as_str());
     if choice == Choice::Deny {
         sqlx::query(
             "UPDATE action_proposals SET state = 'declined', owner_words = ?, decided_at = ?

@@ -215,6 +215,11 @@ impl ChannelAdapter for SlackChannel {
         chat.starts_with('D')
     }
 
+    /// Slack names channels `C...` and private channels and group DMs `G...`.
+    fn is_shared(&self, chat: &str) -> bool {
+        chat.starts_with('C') || chat.starts_with('G')
+    }
+
     fn attaches_tables(&self) -> bool {
         true
     }
