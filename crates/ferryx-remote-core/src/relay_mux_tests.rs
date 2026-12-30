@@ -2,6 +2,7 @@ use super::*;
 use crate::resume_pipe::{mint_resume_id, ResumeConfig};
 use crate::session_transport::{serve_gateway, serve_secure_gateway};
 use crate::test_support::encrypted_pair;
+use ferryx_attach_core::crypto::write_frame;
 use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
