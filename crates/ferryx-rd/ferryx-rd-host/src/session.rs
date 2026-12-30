@@ -10279,7 +10279,7 @@ mod tests {
         // A recovery IDR can still fail at the socket. Losing that IDR must
         // not latch recovery permanently: another request follows the limiter.
         sender.pending = Some(PendingVideo {
-            data: Arc::new(vec![1]),
+            data: PendingFrameData::Owned(vec![1]),
             is_key_frame: true,
             capture_at: old,
             encode_started_at: old,
