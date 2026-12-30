@@ -402,8 +402,9 @@ impl RenderSnapshot {
 mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
 
-    use super::{CellSnapshot, CellText};
+    use super::{CellSnapshot, CellText, CellWide, CursorSnapshot, RenderSnapshot};
 
     fn hash_value<T: Hash + ?Sized>(value: &T) -> u64 {
         let mut hasher = DefaultHasher::new();
