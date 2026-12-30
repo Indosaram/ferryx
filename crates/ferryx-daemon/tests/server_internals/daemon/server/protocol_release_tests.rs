@@ -560,6 +560,28 @@ async fn listed_agent(server: &DaemonServer, id: &str) -> (Option<bool>, Option<
     )
 }
 
+/// A pane handed over by the previous daemon arrives after the observers were installed: its state
+/// must be read all the same, or every client keeps the state it last heard for that pane.
+#[tokio::test]
+async fn a_handed_over_pane_has_its_state_read_by_this_daemon() {
+    let directory = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let server = Arc::new(DaemonServer::new());
+    let id = pane_at_its_prompt(&server, directory.path()).await;
+    assert!(server.remote_state.agent_events.latest(&id).is_none());
+    let mut readings = server.remote_state.agent_events.subscribe();
+
+    server.follow_adopted_panes();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while readings.recv().await.unwrap().session_id != id {}
+    })
+    .await
+    .expect("the handed-over pane is read");
+
+    server.terminal_service.close_session(&id).await.unwrap();
+}
+
 /// An agent whose conversation the previous daemon handed over left before this daemon listed its
 /// pane: the first listing releases it, and it stays released whatever is started there then.
 #[tokio::test]

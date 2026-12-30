@@ -107,6 +107,16 @@ pub async fn described_conversations(
 }
 
 impl DaemonServer {
+    /// Every pane running at startup is one an earlier daemon started (handed over or adopted).
+    /// Its agent may have been idle for long, and no new report of that idle comes. It came after
+    /// the observers were installed, so nothing reads its state until it is watched here.
+    pub fn follow_adopted_panes(&self) {
+        for session_id in self.terminal_service.list_sessions() {
+            self.remote_state.agent_events.note_adopted(&session_id);
+            self.session_service.watch_agent_session(&session_id);
+        }
+    }
+
     /// Takes over the conversations an older predecessor showed ([`described_conversations`]) for
     /// the sessions this daemon now owns, after those its commit record named. Taken only while
     /// the agent runs without that id in its launch arguments: then the predecessor learned it

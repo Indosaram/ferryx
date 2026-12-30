@@ -1611,11 +1611,7 @@ impl DaemonServer {
         if handover_from.is_some() {
             self.import_input_ack_snapshots().await;
         }
-        // Every pane running now is one an earlier daemon started (handed over or adopted): its
-        // agent may have been idle for long, and no new report of that idle comes.
-        for session_id in self.terminal_service.list_sessions() {
-            self.remote_state.agent_events.note_adopted(&session_id);
-        }
+        self.follow_adopted_panes();
         // Until the role panes an earlier run left are known, every pane counts as one the hub
         // may resume: no queued send fails as if its pane were gone.
         ferryx_agent_control::resume_hold::holds().begin_loading();
