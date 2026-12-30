@@ -317,7 +317,7 @@ pub fn diff(
                 next_iter.next();
             }
             match next_iter.peek() {
-                Some((nid, nrow)) if *nid == *pid && *nrow == prow => {
+                Some((nid, nrow)) if *nid == *pid && *nrow == *prow => {
                     next_iter.next();
                 }
                 _ => return Err(DiffError::ScrollbackRewritten),
