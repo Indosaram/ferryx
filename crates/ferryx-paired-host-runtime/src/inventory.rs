@@ -13,6 +13,33 @@ use std::{
 use tokio::sync::watch;
 
 const FILE_NAME: &str = "paired-hosts.v1.json";
+/// Further saved SSH hosts of each row, beside its `ssh_host_id`. A file of its own: older builds
+/// reject unknown fields in the inventory and in [`HostView`], and ignore this one.
+const SSH_ALIASES_FILE: &str = "paired-host-ssh-aliases.v1.json";
+
+/// Paired host id to the further SSH host ids that reach its machine.
+pub type SshAliases = BTreeMap<String, std::collections::BTreeSet<String>>;
+
+/// Whether the saved SSH host `ssh_host_id` reaches the machine of `host`.
+pub fn reaches_by_ssh(host: &HostView, aliases: &SshAliases, ssh_host_id: &str) -> bool {
+    host.ssh_host_id.as_deref() == Some(ssh_host_id)
+        || aliases
+            .get(&host.host_id)
+            .is_some_and(|ids| ids.contains(ssh_host_id))
+}
+
+/// For a process that lists hosts through the daemon and reads the aliases beside its inventory.
+pub fn ssh_aliases_in(private_data_dir: &Path) -> Result<SshAliases> {
+    read_ssh_aliases(&private_data_dir.join(SSH_ALIASES_FILE))
+}
+
+fn read_ssh_aliases(path: &Path) -> Result<SshAliases> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| InventoryError::Unavailable),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SshAliases::new()),
+        Err(_) => Err(InventoryError::Unavailable),
+    }
+}
 
 /// Shown on a saved loopback `http` host when the insecure-relay opt-in is off.
 pub const INSECURE_LOOPBACK_RELAY: &str =
@@ -541,6 +568,43 @@ impl Inventory {
         self.online.insert(id.to_owned(), online);
         Ok(())
     }
+    /// Read from disk each time: another Ferryx process may have linked a host.
+    pub fn ssh_aliases(&self) -> Result<SshAliases> {
+        read_ssh_aliases(&self.directory().join(SSH_ALIASES_FILE))
+    }
+    /// Links a further saved SSH host to a row whose `ssh_host_id` names another one. As for
+    /// that field, only a caller that proved the host reaches this machine may call it.
+    pub fn link_ssh_alias(
+        &mut self,
+        id: &str,
+        generation: Epoch,
+        ssh_host_id: String,
+    ) -> Result<()> {
+        self.validate_generation(id, generation)?;
+        self.update_ssh_aliases(|aliases| {
+            // It reaches this machine now, so no longer the one it was an alias of.
+            for (host_id, ids) in aliases.iter_mut() {
+                if host_id != id {
+                    ids.remove(&ssh_host_id);
+                }
+            }
+            aliases
+                .entry(id.to_owned())
+                .or_default()
+                .insert(ssh_host_id)
+        })
+    }
+    fn update_ssh_aliases(&self, change: impl FnOnce(&mut SshAliases) -> bool) -> Result<()> {
+        let path = self.directory().join(SSH_ALIASES_FILE);
+        let lock = ferryx_remote_core::auth::lock_private_json(&path)
+            .map_err(|_| InventoryError::Unavailable)?;
+        let mut aliases = read_ssh_aliases(&path)?;
+        if !change(&mut aliases) {
+            return Ok(());
+        }
+        ferryx_remote_core::auth::write_private_json_locked(&path, &aliases, &lock)
+            .map_err(|_| InventoryError::Unavailable)
+    }
     /// Links or unlinks a saved SSH host for this machine. Nothing infers an SSH target from a
     /// hostname: the link is set by an explicit caller action or adopted from an SSH forward whose
     /// attach handshake proved it reaches this machine. A link is a routing hint, not authority,
@@ -557,6 +621,9 @@ impl Inventory {
             .hosts
             .get_mut(id)
             .ok_or(InventoryError::StaleGeneration)?;
+        if ssh_host_id.is_none() {
+            self.update_ssh_aliases(|aliases| aliases.remove(id).is_some())?;
+        }
         row.ssh_host_id = ssh_host_id;
         self.write_disk(candidate)
     }
@@ -786,16 +853,25 @@ impl Inventory {
         // Re-pairing an existing row through account reconcile passes `ssh_host_id: None`;
         // keep any previously linked/adopted SSH host id unless explicitly unlinked via
         // `set_ssh_host_id(..., None)` or forgotten.
-        row.ssh_host_id = ssh_host_id.or_else(|| {
-            self.disk
-                .hosts
-                .get(&id)
-                .and_then(|existing| existing.ssh_host_id.clone())
-        });
+        let linked = self
+            .disk
+            .hosts
+            .get(&id)
+            .and_then(|existing| existing.ssh_host_id.clone());
+        // A second saved host that pairs takes the field; the first one stays linked.
+        let displaced = linked
+            .clone()
+            .filter(|first| ssh_host_id.as_ref().is_some_and(|new| new != first));
+        row.ssh_host_id = ssh_host_id.or(linked);
         let mut candidate = self.disk.clone();
         candidate.generations.insert(id.clone(), row.generation);
         candidate.hosts.insert(id.clone(), row);
         self.commit(candidate, &id)?;
+        if let Some(first) = displaced {
+            self.update_ssh_aliases(|aliases| {
+                aliases.entry(id.clone()).or_default().insert(first)
+            })?;
+        }
         self.list()
             .into_iter()
             .find(|row| row.host_id == id)
@@ -809,6 +885,7 @@ impl Inventory {
     pub fn forget(&mut self, id: &str, generation: Epoch) -> Result<()> {
         self.validate_generation(id, generation)?;
         let mut candidate = self.disk.clone();
+        self.update_ssh_aliases(|aliases| aliases.remove(id).is_some())?;
         candidate.hosts.remove(id);
         candidate
             .generations

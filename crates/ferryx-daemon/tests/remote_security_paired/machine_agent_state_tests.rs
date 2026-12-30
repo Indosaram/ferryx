@@ -4224,6 +4224,56 @@ fn add_ssh_project(store: &Path, host_id: &str, repo_root: &Path) -> String {
     workspace_id
 }
 
+/// One machine saved as two SSH hosts: the projects of both keep reading its documents, in
+/// either order, though the paired row stores one of the two.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_layout_answers_both_ssh_hosts_of_one_machine() {
+    const LAN: &str = "ssh-one-machine-lan";
+    const VPN: &str = "ssh-one-machine-vpn";
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        register_workspace(&fixture.host_state, &workspace).await?;
+        let (desktop, _) = ssh_desktop(&fixture, &root.path().join("desktop"), &workspace);
+        let sessions = desktop.session_service();
+        let store = sessions.ssh_store_path_for_test();
+        let mut saved: crate::ipc::ssh::SshHostStore =
+            serde_json::from_slice(&std::fs::read(&store)?)?;
+        for id in [LAN, VPN] {
+            let mut entry = saved.hosts[0].clone();
+            entry.id = id.into();
+            saved.hosts.push(entry);
+        }
+        std::fs::write(&store, serde_json::to_vec(&saved)?)?;
+        let first = add_ssh_project(&store, LAN, &workspace);
+        let second = add_ssh_project(&store, VPN, &workspace);
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, LAN.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        fixture
+            .paired_service
+            .link_ssh_alias(host.host_id.clone(), host.generation, VPN.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("alias: {}", error.code))?;
+
+        for project in [&first, &second, &first, &second] {
+            anyhow::ensure!(
+                sessions.read_layout(project, None).await.is_some(),
+                "{project} lost its machine"
+            );
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// Desktops not linked to their SSH machine yet, each with an old document of its own at the
 /// machine's revision: no read, poll or write is answered from it. After the link an edit based on
 /// it is refused once and then applied onto the machine's document.

@@ -3,9 +3,10 @@ use crate::{
     daemon::client::DaemonClient,
     paired_host::{
         inventory::{HostView, MigrationReceipt},
-        service::{InventoryChangeEvent, MigrationRequest, RedeemGrantRequest, Result},
+        service::{InventoryChangeEvent, MigrationRequest, RedeemGrantRequest, Result, ServiceError},
     },
 };
+use ferryx_foundation::ipc_error::IpcError;
 use std::sync::Arc;
 #[cfg(feature = "desktop")]
 use tauri::{Emitter, State};
@@ -201,8 +202,34 @@ pub async fn paired_host_operation(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub async fn paired_host_list(daemon: State<'_, Arc<DaemonClient>>) -> Result<Vec<HostView>> {
-    daemon.paired_host_list().await
+pub async fn paired_host_list(daemon: State<'_, Arc<DaemonClient>>) -> Result<Vec<ListedHost>> {
+    let hosts = daemon.paired_host_list().await?;
+    // The daemon keeps these beside its inventory, in the directory both processes share.
+    let aliases = crate::ipc::run_blocking(|| {
+        let directory =
+            crate::remote::auth::canonical_identity_dir().map_err(IpcError::internal)?;
+        crate::paired_host::inventory::ssh_aliases_in(&directory)
+            .map_err(|error| IpcError::internal(format!("{error:?}")))
+    })
+    .await
+    .map_err(|error| ServiceError::new(error.code.to_string(), error.message))?;
+    Ok(hosts
+        .into_iter()
+        .map(|view| ListedHost {
+            ssh_alias_host_ids: aliases.get(&view.host_id).cloned().unwrap_or_default(),
+            view,
+        })
+        .collect())
+}
+
+/// A host row as the renderer reads it: the daemon's view and its further SSH hosts.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedHost {
+    #[serde(flatten)]
+    view: HostView,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    ssh_alias_host_ids: std::collections::BTreeSet<String>,
 }
 
 /// Mirrors `PairedHostReachabilityList` in ui/src/lib/pairedHostReachability.ts.

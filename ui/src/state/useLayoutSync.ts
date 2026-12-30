@@ -40,6 +40,8 @@ import {
   type SharedLeaf,
   type SharedTab,
   type UnshownSharedTab,
+  notePublished,
+  publishedFor,
 } from "./layoutSync";
 import { remoteHostStore } from "./remoteHostStore";
 import { createStandaloneFollow } from "./standaloneFollow";
@@ -839,6 +841,8 @@ export function useLayoutSync({
     const shared = ({ layout, sessions }: WorkspaceState) => readShared(layout, sessions);
     const loop = createLayoutSyncLoop({
       resume,
+      published: publishedFor(workspaceId, wireKey ?? ""),
+      onDocument: (doc) => notePublished(workspaceId, wireKey ?? "", doc),
       start: isEdited
         ? start.parked.reduce((tabs, [before, after]) => withoutLost(tabs, shared(before), shared(after)), shared(start.first))
         : undefined,

@@ -19,6 +19,9 @@ import type {
 } from "./attachTunnel";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { referenceDrafts } from "./chat/referenceDraft";
+import { referenceQueues } from "./chat/referenceQueue";
+import { referenceFollowUps } from "./chat/referenceFollowUp";
+import { referenceChatRoute } from "./chat/referenceTypes";
 
 const MACHINE_ID = "mach-parity-1";
 const OTHER_MACHINE_ID = "mach-other-9";
@@ -30,7 +33,7 @@ let desktopScopedProjects: Array<{ workspaceId: string; availability: string }> 
 /** Worktrees of ws-ferryx the desktop publishes besides main (a second row to open). */
 let extraSidebarSlugs: string[] = [];
 /** Extra tunnel answers by exact path, for what only a host that restores panes serves. */
-const hostAnswers = new Map<string, () => TunnelResponse>();
+const hostAnswers = new Map<string, () => TunnelResponse | Promise<TunnelResponse>>();
 
 type SessionRow = {
   workspaceId: string;
@@ -988,6 +991,81 @@ describe("RemoteApp machine inventory selection", () => {
     expect(referenceDrafts.read(target(restored)).text).toBe("half-written");
     expect(referenceDrafts.read(target(SID_SECOND)).text).toBe("");
     expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
+  const parityPane = (backendSessionId: string) => ({
+    target: { hostId: "local", ownerId: "owner-parity", epoch: EPOCH, backendSessionId },
+  });
+  const restoredRows = (restored: string) => [
+    session(SID_FIRST, "alpha-shell"),
+    session(restored, "beta-agent", { continuity: { state: "restored", owned: true, recoveredFrom: SID_SECOND } }),
+  ];
+
+  it("moves the draft once the computer's identity arrives after the pane was already followed", async () => {
+    const identity = deferred<TunnelResponse>();
+    hostAnswers.set("/api/v1/capabilities", () => identity.promise);
+    referenceDrafts.set(parityPane(SID_SECOND), "typed before the crash");
+    const harness = await mountAccountHarness([session(SID_FIRST, "alpha-shell"), session(SID_SECOND, "beta-agent")]);
+    await openContextPicker();
+    const row = await waitFor(() => {
+      const found = sessionRow(SID_SECOND_ROW);
+      if (!found) throw new Error("second-session row not rendered");
+      return found;
+    });
+    act(() => { fireEvent.click(row); });
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
+    const rows = restoredRows("s-4d-delta");
+    harness.setSessions(rows);
+    act(() => {
+      harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) });
+    });
+    await waitFor(() => {
+      expect(harness.terminalPaths().some((path) => path.startsWith("/api/v1/terminal/s-4d-delta"))).toBe(true);
+    });
+    expect(referenceDrafts.read(parityPane(SID_SECOND)).text).toBe("typed before the crash");
+
+    await act(async () => {
+      identity.resolve(respond({ daemonEpoch: EPOCH, referenceHostId: "local", referenceOwnerId: "owner-parity",
+        machineId: MACHINE_ID, capabilities: ["paneContinuityV1"] }));
+    });
+
+    await waitFor(() => expect(referenceDrafts.read(parityPane("s-4d-delta")).text).toBe("typed before the crash"));
+    expect(referenceDrafts.read(parityPane(SID_SECOND)).text).toBe("");
+  });
+
+  it("takes held and queued messages to the replacement pane and settles the one being sent there", async () => {
+    const submit = deferred<TunnelResponse>();
+    const submitPath = referenceChatRoute(SID_SECOND, "submit");
+    hostAnswers.set(submitPath, () => submit.promise);
+    referenceQueues.add(parityPane(SID_SECOND), "first held");
+    referenceQueues.add(parityPane(SID_SECOND), "second held");
+    referenceFollowUps.admit(parityPane(SID_SECOND), "queued later", { requireExplicitIdle: true });
+    const harness = await attachSecondSession();
+    openRemoteChatView();
+    fireEvent.click(await screen.findByTestId("chat-composer-held-toggle"));
+    act(() => { fireEvent.click(screen.getAllByTestId(/^held-message-send-/)[0]!); });
+    await waitFor(() => expect(harness.postPaths()).toContain(submitPath));
+
+    const rows = restoredRows("s-5e-epsilon");
+    harness.setSessions(rows);
+    act(() => {
+      harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) });
+    });
+    await waitFor(() => expect(referenceQueues.read(parityPane("s-5e-epsilon")).map((held) => held.text))
+      .toEqual(["first held", "second held"]));
+    expect(referenceQueues.read(parityPane(SID_SECOND))).toEqual([]);
+    expect(referenceFollowUps.read(parityPane("s-5e-epsilon")).map(({ text, phase }) => ({ text, phase })))
+      .toEqual([{ text: "queued later", phase: "queued" }]);
+    expect(referenceFollowUps.read(parityPane(SID_SECOND))).toEqual([]);
+
+    await act(async () => {
+      submit.resolve(respond({ ok: true, data: { receipt: { requestId: "r1", target: {}, stage: "accepted" } } }));
+    });
+
+    await waitFor(() => expect(referenceQueues.read(parityPane("s-5e-epsilon")).map((held) => held.text))
+      .toEqual(["second held"]));
+    expect(harness.postPaths().filter((path) => path.endsWith("/submit"))).toEqual([submitPath]);
   });
 
   it("moves an unsent terminal line to the session that replaced its pane", async () => {

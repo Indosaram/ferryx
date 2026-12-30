@@ -101,6 +101,24 @@ export class ReferenceFollowUpStore {
     this.notify();
   }
 
+  /**
+   * The pane moved to the session that replaced its own: its rows go with it, older first, each
+   * in its phase and under the new pane's fence. A row not yet delivered waits there until the
+   * restored agent says it is idle.
+   */
+  move(from: ReferenceTargetRef, to: ReferenceTargetRef): void {
+    this.refresh(from);
+    const rows = this.read(from);
+    if (!rows.length) return;
+    this.refresh(to);
+    const { ownerId, epoch } = to.target;
+    this.write(referenceDraftKey(to), [
+      ...rows.map((row) => ({ ...row, ownerId, epoch, requireExplicitIdle: true })),
+      ...this.read(to),
+    ]);
+    this.write(referenceDraftKey(from), []);
+  }
+
   /** Explicit admission. One new row; nothing is posted. */
   admit(target: ReferenceTargetRef, text: string, options?: AdmitFollowUpOptions): FollowUpMessage {
     const key = referenceDraftKey(target);

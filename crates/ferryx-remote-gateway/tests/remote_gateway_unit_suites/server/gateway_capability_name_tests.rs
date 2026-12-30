@@ -226,6 +226,7 @@ fn worktree_retirement_and_agent_reset_are_advertised_only_for_machine_control()
         "worktreeRetireV1",
         "agentStateResetV1",
         "sshWorktreeDeleteV1",
+        "sshWorktreeDeletePanesV1",
     ] {
         assert!(gateway_capability_names(true, true, true, false, false, false).contains(&cap));
         assert!(!gateway_capability_names(true, true, false, true, true, true).contains(&cap));

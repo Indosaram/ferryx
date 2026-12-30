@@ -18,6 +18,8 @@ export interface HostView {
   authStatus: "paired" | "needsMachineGrant" | "revoked" | "unknown";
   online: boolean;
   sshHostId?: string | null;
+  /** Further saved SSH hosts of the same machine; only the host list carries them. */
+  sshAliasHostIds?: string[];
   publishedOrigins?: { kind: string; origin: string; observedAt: number }[];
 }
 export interface MigrationReceipt { hostId: string; generation: string }
@@ -236,6 +238,7 @@ function endpoint(view: HostView): HostEndpoint {
     name: view.displayLabel, displayName: view.displayLabel, address: view.relayOrigin, transport: "relay",
     generation: view.generation, grantScope: view.grantScope, authStatus: view.authStatus, online: view.online,
     ...(typeof view.sshHostId === "string" && view.sshHostId ? { sshHostId: view.sshHostId } : {}),
+    ...(view.sshAliasHostIds?.length ? { sshAliasHostIds: view.sshAliasHostIds } : {}),
     ...(Array.isArray(view.publishedOrigins) && view.publishedOrigins.length > 0 ? { publishedOrigins: view.publishedOrigins } : {}),
   };
 }

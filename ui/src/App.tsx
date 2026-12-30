@@ -358,7 +358,7 @@ import { describeLadderRow, listShortcutTargets, type ShortcutTarget } from "./s
 import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { useUnsavedPanes } from "./state/useUnsavedPanes";
-import { publishPersistedLayouts } from "./state/layoutSync";
+import { publishPersistedLayouts, withPublished } from "./state/layoutSync";
 import { listPairedProjectWorktrees, readyPairedHost } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
@@ -2748,13 +2748,13 @@ function WorkspaceApp({
             throw error;
           });
         }
-        const session = serializeWorkspaceState(
+        const session = withPublished(serializeWorkspaceState(
           workspaceId,
           repoRoot,
           currentState,
           existing,
           projectsRef.current.find((project) => project.workspaceId === workspaceId),
-        );
+        ));
         if (current && !current()) throw new Error("Recovery admission cancelled");
         cachedLoadedSessionRef.current = session;
         const fingerprint = persistedSessionFingerprint(session);

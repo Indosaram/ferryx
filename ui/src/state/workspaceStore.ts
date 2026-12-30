@@ -5654,8 +5654,9 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       for (const session of Object.values(state.sessions)) {
         if (action.backendSessionId && session.backendSessionId === action.backendSessionId) closed.add(session.id);
       }
-      let next = state;
-      for (const layout of [state.layout, ...Object.values(state.worktreeLayouts ?? {})]) {
+      const base = withoutActiveWorktreeCopy(state);
+      let next = base;
+      for (const layout of [base.layout, ...Object.values(base.worktreeLayouts ?? {})]) {
         for (const tab of layout.tabs) {
           const tabLayout = layout.layoutsByTabId[tab.id];
           const all = tabLayout ? collectLeafIds(tabLayout.root) : [];
@@ -5689,8 +5690,8 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       // Only browser leaves showing this session go. A terminal pane in the same tab keeps its
       // session (no PTY is closed here), and a tab left with no pane at all is closed outright,
       // pinned or not: a pinned tab with no session would only be a blank pane.
-      let next = state;
-      const layouts = [state.layout, ...Object.values(state.worktreeLayouts ?? {})];
+      let next = withoutActiveWorktreeCopy(state);
+      const layouts = [next.layout, ...Object.values(next.worktreeLayouts ?? {})];
       for (const layout of layouts) {
         for (const tab of layout.tabs) {
           const leafIds = browserLeafIdsForTab(layout, tab.id, action.browserId);
@@ -7352,6 +7353,21 @@ export { canonicalWorktreeKey };
 function findWorktreeLayoutEntry(layouts: Record<string, LayoutState>, path: string): [string, LayoutState] | undefined {
   const key = canonicalWorktreeKey(path);
   return Object.entries(layouts).find(([storedPath]) => canonicalWorktreeKey(storedPath) === key);
+}
+
+/**
+ * Drops the parked copy of the worktree on screen. Layout sync writes one, local edits do not
+ * refresh it, and leaving the worktree parks the live layout again: closing panes by what the copy
+ * shows would close a tab whose other panes are alive on screen.
+ */
+function withoutActiveWorktreeCopy(state: WorkspaceState): WorkspaceState {
+  const copy = state.activeWorktreePath
+    ? findWorktreeLayoutEntry(state.worktreeLayouts ?? {}, state.activeWorktreePath)
+    : undefined;
+  if (!copy) return state;
+  const worktreeLayouts = { ...state.worktreeLayouts };
+  delete worktreeLayouts[copy[0]];
+  return { ...state, worktreeLayouts };
 }
 
 function sessionWorktreePath(session: TerminalSession | undefined): string {

@@ -43,6 +43,7 @@ export interface HostEndpoint extends HomeRelayFields {
   attachPublicKey?: string;
   enrollmentEpoch?: string;
   sshHostId?: string | null;
+  sshAliasHostIds?: string[];
   publishedOrigins?: { kind: string; origin: string; observedAt: number }[];
   /** Explicit per-host transport mode; absent means the runtime default (see `getHostTransportPreference`). */
   transportPreference?: TransportPreference;
@@ -185,6 +186,7 @@ export function createRemoteHostStore(
       generation: host.generation, grantScope: host.grantScope,
       authStatus: host.generation ? host.authStatus : "unknown", online: host.online,
       ...(host.sshHostId ? { sshHostId: host.sshHostId } : {}),
+      ...(host.sshAliasHostIds?.length ? { sshAliasHostIds: host.sshAliasHostIds } : {}),
       ...(host.publishedOrigins?.length ? { publishedOrigins: host.publishedOrigins } : {}),
     };
   }
@@ -242,7 +244,7 @@ export function createRemoteHostStore(
         address: input.relayOrigin ?? legacy?.address ?? "", transport: legacy?.transport ?? "relay",
         machineId: input.machineId, relayOrigin: input.relayOrigin, online: legacy?.online ?? false,
         authStatus: legacy?.authStatus ?? "unknown", generation: legacy?.generation, grantScope: legacy?.grantScope,
-        sshHostId: legacy?.sshHostId, publishedOrigins: legacy?.publishedOrigins });
+        sshHostId: legacy?.sshHostId, sshAliasHostIds: legacy?.sshAliasHostIds, publishedOrigins: legacy?.publishedOrigins });
     }
     const host = normalizeHost(input, storage);
     const existing = prev.hosts[host.hostId];

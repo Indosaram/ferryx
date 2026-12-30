@@ -11,6 +11,7 @@ import {
   type PaneContent,
   type PaneContinuity,
   type PersistedTab,
+  type PersistedWorkspaceSession,
   type TabPaneLayout,
   type TerminalSession,
   type TerminalTab,
@@ -1264,6 +1265,57 @@ export async function publishPersistedLayouts(
 
 const PUBLISH_LAYOUT_CONCURRENCY = 4;
 
+/**
+ * The content other than terminals that the last shared document a window held named: standalone
+ * tab ids and pane keys. A terminal is judged by its session; for these, only this record tells a
+ * later start that one the document now lacks was closed elsewhere rather than never published.
+ */
+export type PublishedContent = { revision: number; ids: string[] };
+
+/** By workspace, then by worktree key. Saved with each workspace as `sharedContent`. */
+const publishedContent = new Map<string, Map<string, PublishedContent>>();
+
+export function publishedFor(workspaceId: string, worktreeKey: string): PublishedContent | undefined {
+  return publishedContent.get(workspaceId)?.get(worktreeKey);
+}
+
+export function notePublished(workspaceId: string, worktreeKey: string, doc: SharedLayout): void {
+  // An owner without a document has closed nothing.
+  if (doc.revision === 0) return;
+  const ids = doc.tabs.flatMap((tab) => {
+    if (tab.paneTree) return paneLeaves(tab.paneTree).filter((leaf) => leaf.paneKind).map((leaf) => paneKey(tab.id, leaf.leafId));
+    return tab.kind === "terminal" ? [] : [tab.id];
+  });
+  const records = publishedContent.get(workspaceId) ?? new Map<string, PublishedContent>();
+  publishedContent.set(workspaceId, records.set(worktreeKey, { revision: doc.revision, ids }));
+}
+
+/** Takes in the records of a saved session; one noted since this window started is newer. */
+export function recallPublished(saved: PersistedWorkspaceSession): void {
+  for (const [workspaceId, workspace] of Object.entries(saved.workspaces ?? {})) {
+    const stored: unknown = (workspace as { sharedContent?: unknown }).sharedContent;
+    if (!stored || typeof stored !== "object") continue;
+    const records = publishedContent.get(workspaceId) ?? new Map<string, PublishedContent>();
+    for (const [worktreeKey, value] of Object.entries(stored)) {
+      const { revision, ids } = (value ?? {}) as Partial<PublishedContent>;
+      if (records.has(worktreeKey) || !Number.isSafeInteger(revision) || !Array.isArray(ids)) continue;
+      records.set(worktreeKey, { revision: revision as number, ids: ids.filter((id) => typeof id === "string") });
+    }
+    publishedContent.set(workspaceId, records);
+  }
+}
+
+/** `session` with the records of its workspaces, to be saved. */
+export function withPublished(session: PersistedWorkspaceSession): PersistedWorkspaceSession {
+  return {
+    ...session,
+    workspaces: Object.fromEntries(Object.entries(session.workspaces).map(([workspaceId, workspace]) => {
+      const records = publishedContent.get(workspaceId);
+      return [workspaceId, records?.size ? { ...workspace, sharedContent: Object.fromEntries(records) } : workspace];
+    })),
+  };
+}
+
 export type LayoutSyncLoopOptions = {
   transport: LayoutSyncTransport;
   /** Host-local workspaces publish first; see `canSeed` for a paired client. */
@@ -1296,6 +1348,10 @@ export type LayoutSyncLoopOptions = {
   resume?: LayoutSyncMemory;
   /** The layout as it was before anyone could edit it here; without it, what `readLocal` answers first. */
   start?: SharedTab[];
+  /** What the saved session says the last shared document held (see `PublishedContent`). */
+  published?: PublishedContent;
+  /** Told every document this loop records. */
+  onDocument?: (doc: SharedLayout) => void;
 };
 
 type SentLayout = { revision: number; tabs: string; mine: SharedTab[] };
@@ -1818,9 +1874,10 @@ function editBaseline(theirs: SharedTab[], merged: SharedTab[], shown: SharedTab
  * What the edits of a window that has seen no document yet are measured against: the layout it
  * started with, as far as `theirs` still says the same. A pane that shows another session there was
  * is `contested`, as is one that started without a session. What `theirs` lacks is left out of
- * `base`: the layout may be old, so that is no sign that another window closed it.
+ * `base`: the layout may be old, so that is no sign that another window closed it. The exception is
+ * `closed`, the tabs and panes a document held before and `theirs` may lack for that reason.
  */
-function startBaseline(start: SharedTab[], theirs: SharedTab[]): Pick<LayoutMergeInput, "contested"> & { base: SharedTab[]; seen: SharedTab[] } {
+function startBaseline(start: SharedTab[], theirs: SharedTab[], closed: ReadonlySet<string>): Pick<LayoutMergeInput, "contested"> & { base: SharedTab[]; seen: SharedTab[] } {
   const theirTabs = new Set(tabIdsOf(theirs));
   const theirLeaves = leavesByKey(theirs);
   const cut = (tabs: SharedTab[], map: (leaf: SharedLeaf, their: SharedLeaf | undefined) => SharedLeaf | null) =>
@@ -1837,8 +1894,17 @@ function startBaseline(start: SharedTab[], theirs: SharedTab[]): Pick<LayoutMerg
       return their !== undefined && isReplaced(leaf, their);
     })),
     // The same session can carry another description, which is no other pane.
-    base: cut(start.filter((tab) => theirTabs.has(tab.id)), (leaf, their) =>
-      (!their || isReplaced(leaf, their) ? null : isSame(leaf, their) && !leaf.paneKind ? their : leaf)),
+    base: start.filter((tab) => theirTabs.has(tab.id) || closed.has(tab.id)
+      || paneLeaves(tab.paneTree).some((leaf) => closed.has(paneKey(tab.id, leaf.leafId))))
+      .map((tab) => ({
+        ...tab,
+        paneTree: mapPane(tab.paneTree, (leaf) => {
+          const key = paneKey(tab.id, leaf.leafId);
+          const their = theirLeaves.get(key);
+          if (!their) return closed.has(key) ? leaf : null;
+          return isReplaced(leaf, their) ? null : isSame(leaf, their) && !leaf.paneKind ? their : leaf;
+        }),
+      })),
     seen: cut(start, (leaf, their) => (their && isReplaced(leaf, their) ? null : leaf)),
   };
 }
@@ -1907,6 +1973,8 @@ export function createLayoutSyncLoop({
   debounceMs = 300,
   resume,
   start: startedWith,
+  published,
+  onDocument,
 }: LayoutSyncLoopOptions): LayoutSyncLoop {
   // The document last read from or accepted by the owner; `null` until it answered once.
   let known: SharedLayout | null = null;
@@ -1975,6 +2043,7 @@ export function createLayoutSyncLoop({
 
   function record(doc: SharedLayout) {
     known = doc;
+    onDocument?.(doc);
     remembered(doc.tabs);
     unanswered = [];
     if (doc.revision > 0) incompleteSince = null;
@@ -2028,19 +2097,22 @@ export function createLayoutSyncLoop({
    * This window's edits since `base` on top of `theirs`. With `check`, a pane only this window has is
    * published only once the owner lists it: another window may have closed it in a document this one
    * never saw. With `later` such a pane stays in the view and the owner is asked by the next
-   * publish instead. With `fromStart` this window has seen no document yet, so its edits are those
-   * since it started, and `base` is not used. With `seed`, the panes of the worktree that no window placed are added. With
+   * publish instead. With `fromStart`, the revision of `theirs`, this window has seen no document
+   * yet, so its edits are those since it started, and `base` is not used. With `seed`, the panes of the worktree that no window placed are added. With
    * `place` the owner is asked for panes that wait for a tab even when no other question is open.
    */
   async function rebase(
     theirs: SharedTab[], base: SharedTab[] | null,
-    { check, seed, place = false, later = false, fromStart = false }:
-      { check: boolean; seed: boolean; place?: boolean; later?: boolean; fromStart?: boolean },
+    { check, seed, place = false, later = false, fromStart }:
+      { check: boolean; seed: boolean; place?: boolean; later?: boolean; fromStart?: number },
   ): Promise<Rebased | null> {
     const before = localDocument();
     if (before === null) return null;
-    const isStart = fromStart && seen !== null;
-    const since = fromStart && seen ? startBaseline(seen, theirs) : { base, seen };
+    const isStart = fromStart !== undefined && seen !== null;
+    // An owner at a lower revision than the saved one lost documents: what it lacks was not closed.
+    const since = fromStart !== undefined && seen
+      ? startBaseline(seen, theirs, new Set(published && fromStart >= published.revision ? published.ids : []))
+      : { base, seen };
     const questioned = new Set<string>();
     // As doubted when asked: the answer still judges these panes after the document was sent.
     const doubts = doubted;
@@ -2271,7 +2343,7 @@ export function createLayoutSyncLoop({
         return;
       }
       // Another writer got there first: re-apply this window's changes onto its document.
-      const onto = await rebase(layout.tabs, baseTabs, { check: true, seed: first, place, fromStart: baseRevision === 0 });
+      const onto = await rebase(layout.tabs, baseTabs, { check: true, seed: first, place, fromStart: baseRevision === 0 ? layout.revision : undefined });
       if (stopped) return;
       if (place && !onto?.owner?.complete) placeLater(PLACEMENT_RETRY_MS);
       if (!onto) {
@@ -2415,7 +2487,7 @@ export function createLayoutSyncLoop({
     // A lower revision comes from an owner that lost documents. What it lacks was not closed.
     const base = known && doc.revision < known.revision ? [] : known?.tabs ?? null;
     const seed = isPaired && known?.revision === 0 && ownerSessions !== undefined && canSeed?.() === true;
-    const rebased = await rebase(doc.tabs, base, { check: true, seed, later: !isPaired, fromStart: (known?.revision ?? 0) === 0 });
+    const rebased = await rebase(doc.tabs, base, { check: true, seed, later: !isPaired, fromStart: (known?.revision ?? 0) === 0 ? doc.revision : undefined });
     if (stopped || !rebased) return false;
     record(doc);
     const ahead = await show(doc, rebased.merged, rebased.mine, { check: true });

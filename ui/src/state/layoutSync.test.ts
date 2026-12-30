@@ -12,6 +12,7 @@ import {
   type TerminalTab,
   type Worktree,
   type WorkspaceTab,
+  type PersistedWorkspaceSession,
 } from "../lib/types";
 import { createLayoutState, layoutReducer } from "./layout";
 import {
@@ -23,7 +24,11 @@ import {
   sharedUrl,
   isValidSharedFileRelPath,
   isValidSharedWorktreeKey,
+  notePublished,
+  publishedFor,
   publishPersistedLayouts,
+  recallPublished,
+  withPublished,
   sharedFileRelPath,
   toRevision,
   toSharedLayout,
@@ -1119,6 +1124,7 @@ function windowOn(
     applyRemote: (doc) => { shown.tabs = doc.tabs; },
     onError: options.onError,
     start: options.start,
+    published: options.published,
   });
   return { loop, shown, edit: (tabs: SharedTab[]) => { shown.tabs = tabs; loop.localChanged(); } };
 }
@@ -1986,6 +1992,34 @@ describe("a window that starts with panes against an existing document", () => {
     one.loop.stop();
   });
 
+  const webTab: SharedTab = {
+    id: "web", kind: "browser", label: "web", pinned: false, paneTree: null, content: { paneKind: "browser", url: "https://a.test/" },
+  };
+  const filePane: SharedPane = { type: "leaf", leafId: "file", backendSessionId: "", paneKind: "file", fileRelPath: "a.ts" };
+  const saved = [paneTab("b", split(pane("b"), filePane)), webTab];
+
+  it.each([["an SSH", false], ["a paired", true]])("keeps a tab and a pane closed elsewhere closed in %s project", async (_kind, isPaired) => {
+    const owner = ownerMock({ ...emptyDoc(5), tabs: [paneTab("b")] });
+    const one = windowOn(owner, saved, undefined, { isPaired, published: { revision: 4, ids: ["web", "tab-b\u0000file"] } });
+    void one.loop.start();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(one.shown.tabs).toEqual([paneTab("b")]);
+    expect(owner.stored()).toEqual({ ...emptyDoc(5), tabs: [paneTab("b")] });
+    one.loop.stop();
+  });
+
+  it.each([
+    ["no document ever held", { revision: 4, ids: [] }],
+    ["only a later document than this one held", { revision: 9, ids: ["web", "tab-b\u0000file"] }],
+  ])("publishes a saved tab and pane that %s", async (_why, published) => {
+    const owner = ownerMock({ ...emptyDoc(5), tabs: [paneTab("b")] });
+    const one = windowOn(owner, saved, undefined, { isPaired: false, published });
+    void one.loop.start();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(owner.stored().tabs).toEqual(saved);
+    one.loop.stop();
+  });
+
   const start = [paneTab("a"), paneTab("b"), paneTab("c")];
   const shownIn = (tabId: string, sessionId: string): SharedTab =>
     paneTab(tabId, { type: "leaf", leafId: `leaf-${tabId}`, backendSessionId: sessionId });
@@ -2062,6 +2096,36 @@ describe("a window that starts with panes against an existing document", () => {
       expect(owner.stored().tabs).toEqual(edited);
       one.loop.stop();
     });
+  });
+});
+
+describe("the published content saved with a session", () => {
+  const sessionOf = (workspaces: Record<string, object>) =>
+    ({ version: 3, timestamp: 0, activeWorkspaceId: "", workspaces }) as unknown as PersistedWorkspaceSession;
+  const doc: SharedLayout = {
+    ...emptyDoc(7),
+    tabs: [
+      paneTab("t", split(pane("t"), { type: "leaf", leafId: "file", backendSessionId: "", paneKind: "file", fileRelPath: "a.ts" })),
+      { id: "web", kind: "browser", label: "web", pinned: false, paneTree: null, content: { paneKind: "browser", url: "https://a.test/" } },
+    ],
+  };
+  const record = { revision: 7, ids: ["tab-t\u0000file", "web"] };
+
+  it("is written with its workspace and read back after a restart", () => {
+    notePublished("published-noted", "main", doc);
+    const written = JSON.parse(JSON.stringify(withPublished(sessionOf({ "published-noted": {} })))) as PersistedWorkspaceSession;
+    expect(written.workspaces["published-noted"]).toEqual({ sharedContent: { main: record } });
+
+    recallPublished(sessionOf({ "published-read": written.workspaces["published-noted"] }));
+    expect(publishedFor("published-read", "main")).toEqual(record);
+  });
+
+  it("leaves a session saved without it, or with a broken one, as it was", () => {
+    const old = sessionOf({ "published-old": {}, "published-broken": { sharedContent: { main: { revision: "7" } } } });
+    recallPublished(old);
+    expect(publishedFor("published-old", "main")).toBeUndefined();
+    expect(publishedFor("published-broken", "main")).toBeUndefined();
+    expect(withPublished(old)).toEqual(old);
   });
 });
 

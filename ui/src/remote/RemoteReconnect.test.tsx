@@ -224,6 +224,48 @@ it("gives a direct connection the ended-pane Retry and follows the pane that rep
   expect(referenceDrafts.read(draft("s-old")).text).toBe("");
 });
 
+it("puts a draft that moves after the desktop was followed into the box, keeping what was typed since", async () => {
+  localStorage.setItem(`ferryx_remote_token_local:${window.location.origin}`, "paired");
+  vi.stubGlobal("WebSocket", EventSocket);
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const row = (sessionId: string) => ({
+    target: { machineId: "direct-host", sessionId, daemonEpoch: "7" }, workspaceId: "ws-direct", sessionId, running: true,
+  });
+  let selected = "s-late-old";
+  let listed = Promise.resolve([row("s-late-old")]);
+  vi.stubGlobal("fetch", ticketed(vi.fn(async (input: RequestInfo | URL) => {
+    const path = new URL(String(input instanceof Request ? input.url : input), window.location.origin).pathname;
+    if (path === "/api/v1/capabilities") return json({ daemonEpoch: "7", referenceHostId: "local",
+      referenceOwnerId: "owner-late-list", machineId: "direct-host", capabilities: ["paneContinuityV1"] });
+    if (path === "/api/v1/sessions") return json({ sessions: await listed, completeness: "complete", revision: "1" });
+    if (path === "/api/v1/sessions/s-late-old") return json({ error: { details: { replacementSessionId: "s-late-new" } } }, 404);
+    if (path === "/api/v1/workspace/state") return json({
+      activeContext: { workspaceId: "ws-direct", sessionId: selected, terminalTabs: [] }, projects: [], sessions: [],
+    });
+    return json({}, 404);
+  }) as unknown as typeof fetch));
+  referenceDrafts.set({ target: { hostId: "local", ownerId: "owner-late-list", epoch: "7", backendSessionId: "s-late-old" } },
+    "half-written");
+  render(<RemoteApp />);
+  await waitFor(() => expect(screen.getByTestId("chat-composer-textarea")).toHaveProperty("value", "half-written"));
+
+  // The state read answers first; the session list is still on its way.
+  let release!: () => void;
+  listed = new Promise((resolve) => { release = () => resolve([row("s-late-new")]); });
+  selected = "s-late-new";
+  const events = EventSocket.instances[EventSocket.instances.length - 1]!;
+  await act(async () => {
+    events.onmessage?.({ data: JSON.stringify({ type: "inventoryInvalidated", sequence: "2", payload: {} }) } as MessageEvent);
+  });
+  await waitFor(() => expect(screen.getByTestId("chat-composer-textarea")).toHaveProperty("value", ""));
+  fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "typed meanwhile" } });
+
+  await act(async () => { release(); });
+
+  await waitFor(() => expect(screen.getByTestId("chat-composer-textarea"))
+    .toHaveProperty("value", "half-written\n\ntyped meanwhile"));
+});
+
 it.each([
   ["rejects", () => Promise.reject(new TypeError("listing refused"))],
   ["never answers", () => new Promise<Response>(() => {})],

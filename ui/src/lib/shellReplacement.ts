@@ -27,7 +27,7 @@ export type ShellReplacementDependencies = {
   closeHeld?: typeof closeHeldTerminal;
   createRequestId?: () => string;
   /** Attaches to the terminal the pane should show instead of a new shell; null when there is none. */
-  adopt?: (pane: TerminalSession, claim: (backendSessionId: string) => boolean) => Promise<SpawnTerminalResult | null>;
+  adopt?: (pane: TerminalSession, claim: (terminal: string) => boolean) => Promise<SpawnTerminalResult | null>;
 };
 
 /** Closes the shell of a replacement that did not take over, unless it was adopted meanwhile. */

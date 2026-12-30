@@ -113,14 +113,31 @@ export class ReferenceDraftStore {
     this.setKey(referenceDraftKey(target), value);
   }
 
-  /** The pane moved to the session that replaced its own: unsent text goes with it. */
+  /**
+   * The pane moved to the session that replaced its own: unsent text goes with it, and so does a
+   * send still in flight or held as outcome-unknown, which must stay just as blocked there.
+   */
   move(from: ReferenceTargetRef, to: ReferenceTargetRef): void {
-    const { text } = this.read(from);
-    if (!text) return;
-    // Both were typed for this pane: the older text first.
-    const newer = this.read(to).text;
-    this.set(to, newer ? `${text}\n\n${newer}` : text);
-    this.set(from, "");
+    const { text, sending } = this.read(from);
+    if (text) {
+      // Both were typed for this pane: the older text first.
+      const newer = this.read(to).text;
+      this.set(to, newer ? `${text}\n\n${newer}` : text);
+      this.set(from, "");
+    }
+    const fromKey = referenceDraftKey(from);
+    const toKey = referenceDraftKey(to);
+    for (const records of [this.pending, this.overlapped, this.delivery] as Map<string, unknown>[]) {
+      if (!records.has(fromKey)) continue;
+      records.set(toKey, records.get(fromKey));
+      records.delete(fromKey);
+    }
+    if (this.unknownHeld.delete(fromKey)) this.unknownHeld.add(toKey);
+    if (sending) {
+      this.drafts.set(toKey, { ...this.readKey(toKey), sending: true });
+      this.drafts.set(fromKey, { ...this.readKey(fromKey), sending: false });
+    }
+    this.notify();
   }
 
   /**

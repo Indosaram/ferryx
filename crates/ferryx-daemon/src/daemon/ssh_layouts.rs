@@ -24,6 +24,7 @@ use crate::daemon::protocol::{PaneContinuity, PaneContinuityState};
 use crate::paired_host::client::{
     ClientError, MachineClient, Operation, OperationRequest, OperationResult,
 };
+use crate::paired_host::inventory::{reaches_by_ssh, HostView};
 use crate::paired_host::service::PairedHostService;
 use crate::remote::machine_protocol as m;
 use ferryx_foundation::ipc_error::IpcError;
@@ -132,7 +133,7 @@ impl SshDocuments {
 /// The daemon that owns the documents of one `ssh:` workspace.
 struct Target {
     service: PairedHostService,
-    view: crate::paired_host::inventory::HostView,
+    view: HostView,
     repo_root: String,
 }
 
@@ -458,9 +459,16 @@ impl DaemonSessionService {
                 };
             }
         };
+        let aliases = match service.ssh_aliases().await {
+            Ok(aliases) => aliases,
+            Err(error) => {
+                tracing::debug!(code = %error.code, "Could not read the linked SSH hosts");
+                return Forwarded::Unreachable;
+            }
+        };
         let linked = hosts
             .into_iter()
-            .find(|host| host.ssh_host_id.as_deref() == Some(project.host_id.as_str()));
+            .find(|host| reaches_by_ssh(host, &aliases, &project.host_id));
         {
             let mut documents = self.ssh_documents.lock();
             let unlinked = &mut documents.probing.unlinked;

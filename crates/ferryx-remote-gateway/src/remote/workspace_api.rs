@@ -1614,10 +1614,23 @@ async fn ssh_project_owners(
         return Default::default();
     };
     let by_ssh_host: std::collections::HashMap<String, String> = match hosts.list().await {
-        Ok(views) => views
-            .into_iter()
-            .filter_map(|view| Some((view.ssh_host_id?, view.machine_id)))
-            .collect(),
+        Ok(views) => {
+            let aliases = hosts.ssh_aliases().await.unwrap_or_else(|error| {
+                tracing::debug!(?error, "sidebar SSH owners: linked SSH hosts unreadable");
+                Default::default()
+            });
+            views
+                .into_iter()
+                .flat_map(|view| {
+                    let further = aliases.get(&view.host_id).cloned().unwrap_or_default();
+                    let machine = view.machine_id;
+                    view.ssh_host_id
+                        .into_iter()
+                        .chain(further)
+                        .map(move |ssh| (ssh, machine.clone()))
+                })
+                .collect()
+        }
         Err(error) => {
             tracing::debug!(?error, "sidebar SSH owners: paired hosts unreadable");
             return Default::default();

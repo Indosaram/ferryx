@@ -5289,8 +5289,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         base_revision: u64,
         tabs: Vec<crate::remote::machine_protocol::SharedTab>,
     ) -> Result<crate::remote::machine_protocol::LayoutPutOutcome, IpcError> {
+        // One shot: an SSH project's write is answered only after its machine was asked.
         match self
-            .send_request(DaemonRequest::LayoutPut {
+            .send_request_one_shot(DaemonRequest::LayoutPut {
                 workspace_id: workspace_id.to_owned(),
                 worktree_key: worktree_key.map(str::to_owned),
                 base_revision,
@@ -5350,8 +5351,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         worktree_order: Option<Vec<String>>,
         read: Vec<crate::remote::machine_protocol::PaneMarkRead>,
     ) -> Result<crate::remote::machine_protocol::WorkspaceViewPutOutcome, IpcError> {
+        // One shot, as a layout write.
         match self
-            .send_request(DaemonRequest::WorkspaceViewPut {
+            .send_request_one_shot(DaemonRequest::WorkspaceViewPut {
                 workspace_id: workspace_id.to_owned(),
                 base_revision,
                 worktree_order,
@@ -6411,7 +6413,8 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         &self,
         session_id: &str,
     ) -> Result<DaemonResponse, IpcError> {
-        self.send_request(DaemonRequest::RemoteSessionDetails {
+        // One shot: a lost SSH pane's status is answered by asking its machine.
+        self.send_request_one_shot(DaemonRequest::RemoteSessionDetails {
             session_id: session_id.into(),
         })
         .await
@@ -8707,6 +8710,70 @@ mod daemon_restart_tolerance_tests {
                 assert_eq!(result["sessions"], json!(["s-restarted"]));
             }
             other => panic!("expected AgentControlOk, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_that_waits_on_another_machine_leaves_the_shared_connection_free() {
+        type Pending = fn(Arc<DaemonClient<ConnectOnlyLifecycle>>) -> tokio::task::JoinHandle<()>;
+        let waiting: [Pending; 3] = [
+            |client| {
+                tokio::spawn(async move {
+                    let _ = client.layout_put("ssh:host", None, 0, Vec::new()).await;
+                })
+            },
+            |client| {
+                tokio::spawn(async move {
+                    let _ = client
+                        .workspace_view_put("ssh:host", 0, None, Vec::new())
+                        .await;
+                })
+            },
+            |client| {
+                tokio::spawn(async move {
+                    let _ = client.remote_session_status("paired:pane").await;
+                })
+            },
+        ];
+        for start in waiting {
+            let root = tempfile::tempdir().unwrap();
+            let socket = root.path().join("daemon.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let client = Arc::new(DaemonClient::<ConnectOnlyLifecycle>::existing_only_at(
+                socket,
+                Duration::ZERO,
+            ));
+
+            let pending = start(Arc::clone(&client));
+            let (mut held_lines, _held_writer) =
+                tokio::time::timeout(Duration::from_secs(5), accept_handshake_unix(&listener))
+                    .await
+                    .expect("the waiting request must connect");
+            tokio::time::timeout(Duration::from_secs(5), held_lines.next_line())
+                .await
+                .expect("the waiting request must arrive")
+                .unwrap()
+                .expect("waiting request EOF");
+
+            let server = async {
+                let (mut lines, mut writer) = accept_handshake_unix(&listener).await;
+                let request: DaemonRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(request, DaemonRequest::Ping));
+                let pong = serde_json::to_string(&DaemonResponse::Pong).unwrap();
+                writer
+                    .write_all(format!("{pong}\n").as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let (_, reply) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(server, client.send_request(DaemonRequest::Ping))
+            })
+            .await
+            .expect("another request must not wait for the unanswered one");
+            assert!(matches!(reply, Ok(DaemonResponse::Pong)));
+            pending.abort();
         }
     }
 

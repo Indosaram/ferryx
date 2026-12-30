@@ -16,6 +16,7 @@ import { defaultTauriTransport } from "../lib/terminalTransport/tauriTransport";
 import { isTerminalTab, type PersistedWorkspaceSession } from "../lib/types";
 import { switchDebug } from "../lib/switchDebug";
 import { getHmrWorkspaceState } from "./hmrWorkspaceState";
+import { recallPublished } from "./layoutSync";
 import { getWorkspaceSnapshot, setSavedSessionUnread, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import type { WorkspaceState } from "./workspaceStore";
 
@@ -202,6 +203,7 @@ export const OWNER_ANSWER_TIMEOUT_MS = 10_000;
 
 /** One workspace of a saved session, read against what the daemon runs now. */
 export async function readSavedWorkspace(workspaceId: string, saved: PersistedWorkspaceSession): Promise<WorkspaceState | null> {
+  recallPublished(saved);
   const [live, hostBootMs] = await Promise.all([
     withTimeout(defaultListLiveBackendSessionIds(), OWNER_ANSWER_TIMEOUT_MS, "daemon session list").catch((error: unknown) => {
       console.warn("Read a saved workspace without the daemon's sessions:", error);
@@ -230,6 +232,7 @@ export async function preloadWorkspaceSnapshots(
     }
     return;
   }
+  recallPublished(persistedSession);
   const [liveBackendIds, hostBootMs] = await Promise.all([
     Promise.resolve().then(() => listLiveBackendSessionIdsFn()).catch((error: unknown) => {
       // Inventory failure is uncertainty, not loss of the persisted identity. Loading
@@ -392,6 +395,7 @@ export function useWorkspaceRestore({
           });
           return;
         }
+        recallPublished(session);
 
         const [liveBackendIds, hostBootMs] = await Promise.all([
           Promise.resolve().then(() => listLiveBackendSessionIdsFn()).catch((error: unknown) => {

@@ -149,6 +149,16 @@ export class ReferenceQueueStore {
     );
   }
 
+  /** The pane moved to the session that replaced its own: its held rows go with it, older first. */
+  move(from: ReferenceTargetRef, to: ReferenceTargetRef): void {
+    this.refresh(from);
+    const rows = this.read(from);
+    if (!rows.length) return;
+    this.refresh(to);
+    this.write(referenceDraftKey(to), [...rows, ...this.read(to)]);
+    this.write(referenceDraftKey(from), []);
+  }
+
   private readKey(key: string): HeldMessage[] {
     const cached = this.queues.get(key);
     if (cached) return cached;

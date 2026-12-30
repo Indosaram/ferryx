@@ -111,6 +111,8 @@ export type RemoteWorktreeDeleteSheetProps = {
   readonly target: WorktreeDeleteTarget | null;
   readonly send: WorktreeSend;
   readonly retireCapable?: boolean;
+  /** The computer accepts the SSH delete's named panes and ends them. */
+  readonly sshPanesCapable?: boolean;
   readonly onClose: () => void;
   /** The worktree is gone; `note` names what was left behind by a partial removal. */
   readonly onDeleted: (
@@ -140,6 +142,7 @@ export function RemoteWorktreeDeleteSheet({
   target,
   send,
   retireCapable = false,
+  sshPanesCapable = false,
   onClose,
   onDeleted,
   onListStale,
@@ -208,7 +211,8 @@ export function RemoteWorktreeDeleteSheet({
           wsId: target.wsId,
           slug: target.slug,
           destructive: archiveConfirm,
-          sessionIds: ready?.liveSessionIds ?? [],
+          // Old computers refuse unknown fields.
+          ...(sshPanesCapable ? { sessionIds: ready?.liveSessionIds ?? [] } : {}),
         } : {
           requestId: crypto.randomUUID(),
           workspaceId: target.workspaceId,

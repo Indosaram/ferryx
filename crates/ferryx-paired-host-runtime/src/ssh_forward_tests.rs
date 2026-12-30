@@ -647,6 +647,52 @@ async fn existing_paired_row_is_proven_with_its_lease_and_reused() {
     assert_eq!(view.ssh_host_id.as_deref(), Some("ssh-lease"));
 }
 
+/// One machine saved as two SSH hosts: linking either leaves the other linked, and the SSH host
+/// the row already stores, still saved, is not replaced.
+#[tokio::test]
+async fn two_saved_ssh_hosts_stay_linked_to_one_machine() {
+    let root = tempfile::tempdir().unwrap();
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    seed_paired_row(&service, "machine-twice", "seed-token").await;
+    let lan = sample_host("ssh-twice-lan", "twice-lan", "lan.twice.invalid", None);
+    let vpn = sample_host("ssh-twice-vpn", "twice-vpn", "vpn.twice.invalid", None);
+    STATE.lock().unwrap_or_else(|p| p.into_inner()).cached_hosts = Some(HostsCache {
+        modified: std::fs::metadata(ferryx_foundation::runtime_paths::daemon_ssh_store_path())
+            .and_then(|metadata| metadata.modified())
+            .ok(),
+        hosts: vec![lan.clone(), vpn.clone()],
+    });
+    let machine = FakeMachine::new("machine-twice", KEY_A);
+    machine
+        .accepted_tokens
+        .lock()
+        .unwrap()
+        .push("seed-token".into());
+
+    for host in [&lan, &vpn, &lan] {
+        link_through(
+            &service,
+            host,
+            &identity("machine-twice", KEY_A),
+            &machine,
+            grant_line("machine-twice", KEY_A, 43821),
+            &SshSide::default(),
+        )
+        .await
+        .expect("the stored lease proves the machine");
+        assert_eq!(
+            service.list().await.unwrap()[0].ssh_host_id.as_deref(),
+            Some("ssh-twice-lan")
+        );
+    }
+
+    let row = &service.list().await.unwrap()[0];
+    let aliases = service.ssh_aliases().await.unwrap();
+    for id in [&lan.id, &vpn.id] {
+        assert!(crate::inventory::reaches_by_ssh(row, &aliases, id));
+    }
+}
+
 #[tokio::test]
 async fn rejected_lease_falls_back_to_a_grant_on_the_same_row() {
     let root = tempfile::tempdir().unwrap();

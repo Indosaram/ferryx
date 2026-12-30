@@ -490,8 +490,12 @@ where
         transport::BridgeKind,
         &'static str,
     ) = if let Some(ssh_host_id) = host_id.strip_prefix(transport::SSH_HOST_PREFIX) {
+        let aliases = service
+            .ssh_aliases()
+            .await
+            .map_err(|error| rd_error(RD_CONNECT_FAILED, error.message))?;
         if let Some(paired) = paired_hosts.into_iter().find(|candidate| {
-            candidate.ssh_host_id.as_deref() == Some(ssh_host_id)
+            ferryx_paired_host_runtime::inventory::reaches_by_ssh(candidate, &aliases, ssh_host_id)
                 && candidate.grant_scope == GrantScope::Machine
                 && candidate.auth_status == AuthStatus::Paired
         }) {

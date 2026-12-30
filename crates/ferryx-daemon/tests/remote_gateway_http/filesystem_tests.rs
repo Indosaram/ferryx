@@ -652,6 +652,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "worktreeRetireV1",
             "agentStateResetV1",
             "sshWorktreeDeleteV1",
+            "sshWorktreeDeletePanesV1",
             "pairedPasteUploadV1",
             "pairedPasteUploadV2",
             "pairedFileReadV1",

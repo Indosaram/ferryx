@@ -1,3 +1,4 @@
+import { reachesBySsh } from "./sshReach";
 import { invoke } from "@tauri-apps/api/core";
 import { forEachSharedLeaf, ownerLayoutSessions, withUnplacedSessions, wireWorktreeKey, type SharedLayout } from "../state/layoutSync";
 import { remoteHostStore } from "../state/remoteHostStore";
@@ -6,7 +7,7 @@ import { findListedProject, listedProjects } from "./effectiveProjects";
 import { createPairedDaemonProjectAdapter, PairedOperationError, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
 import { nativePairedHostCommands, pairedHostInventory } from "./pairedHostInventory";
 import { paneContinuityNotice, paneContinuitySupport, paneRetryRefusal } from "./paneContinuity";
-import { isPendingSshSessionId } from "./remoteProject";
+import { isPairedProxySessionId, isPendingSshSessionId } from "./remoteProject";
 import { switchDebug } from "./switchDebug";
 import { describeTerminal, layoutGetCurrent, pairedTerminalReattach, toIpcError, type SpawnTerminalResult } from "./tauri";
 import type { PaneContinuity, RegisteredProject, TerminalSession, Worktree } from "./types";
@@ -50,10 +51,13 @@ export async function closeUnusedSession(backendSessionId: string, options: Unus
   await options.close(backendSessionId).catch(() => undefined);
 }
 
+function shownInPanes(sessions: Readonly<Record<string, TerminalSession>>): (string | null)[] {
+  return [sessions, ...listWorkspaceSnapshots().map(([, state]) => state.sessions)]
+    .flatMap((candidates) => Object.values(candidates).map((session) => session.backendSessionId));
+}
+
 function isShownInPane(backendSessionId: string, sessions: Readonly<Record<string, TerminalSession>>): boolean {
-  const shows = (candidates: Readonly<Record<string, TerminalSession>>) =>
-    Object.values(candidates).some((session) => session.backendSessionId === backendSessionId);
-  return shows(sessions) || listWorkspaceSnapshots().some(([, state]) => shows(state.sessions));
+  return shownInPanes(sessions).includes(backendSessionId);
 }
 
 /** Whether the document other devices share for this place names the session. */
@@ -195,7 +199,7 @@ function refuseUnlessOlderDaemon(error: unknown): void {
 
 /** The Ferryx on an SSH machine; null when the machine has none. Ask for its current layout first: that links it. */
 async function linkedOwner(sshHostId: string): Promise<PairedDaemonProjectAdapter | null> {
-  const linked = (await nativePairedHostCommands.list()).find((host) => host.sshHostId === sshHostId);
+  const linked = (await nativePairedHostCommands.list()).find((host) => reachesBySsh(host, sshHostId));
   if (!linked) return null;
   const { hostId, generation } = linked;
   if (remoteHostStore.getState().hosts[hostId]?.generation !== generation) await pairedHostInventory.refresh();
@@ -228,8 +232,8 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
   /** Where the pane is in the layout. */
   at?: { tabId: string; leafId: string };
   getSessions: () => Readonly<Record<string, TerminalSession>>;
-  /** Reserves the terminal for the caller; false when another caller has it. */
-  claim: (backendSessionId: string) => boolean;
+  /** Reserves the terminal, named by its machine and owner id, for the caller; false when another has it. */
+  claim: (terminal: string) => boolean;
 }, asked: { sessionId: string; refusal: unknown } | null = null): Promise<SpawnTerminalResult | null> {
   const project = findListedProject(pane.workspaceId);
   if (project?.target?.kind !== "ssh") return null;
@@ -250,17 +254,26 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
       Promise.all([worktreeKey, undefined].map((key) => layoutGetCurrent(pane.workspaceId, key))),
       lastId === null ? null : ownerSessionIdOf(lastId),
     ]);
-    return { owner, listed, documents, lastOwnerId };
+    // Rows carry the owner's ids, so the proxies named here are translated to those. Asking for a
+    // row's own proxy would install one, which can take control of a terminal no pane here shows.
+    const named = new Set([
+      ...documents.flatMap((document) => (document ? namedSessions(document) : [])),
+      ...shownInPanes(options.getSessions()),
+      ...Object.values(options.getSessions()).map((session) => session.lastBackendSessionId),
+    ]);
+    const proxyOwners = new Map(await Promise.all([...named].filter(isPairedProxySessionId)
+      .map(async (id) => [id!, await ownerSessionIdOf(id!)] as const)));
+    return { owner, listed, documents, lastOwnerId, proxyOwners };
   };
   let isStarting = false;
   let held: { owner: PairedDaemonProjectAdapter; sessionId: string; continuity: PaneContinuity | null | undefined } | null = null;
   try {
     const answer = await withTimeout(ask(), WORKTREE_PANES_TIMEOUT_MS, "Terminal list read");
     if (!answer) return null;
-    const { owner, listed: { sessions, completeness }, documents, lastOwnerId } = answer;
+    const { owner, listed: { sessions, completeness }, documents, lastOwnerId, proxyOwners } = answer;
     const leafHere = documents.flatMap((document) => document?.tabs ?? [])
       .find((tab) => tab.paneTree && tab.id === options.at?.tabId)?.paneTree ?? null;
-    const candidates: { sessionId: string | null; index: number; isLast: boolean; isHere: boolean; isFree: boolean; isYoung: boolean }[] = [];
+    const candidates: { running: boolean; index: number; isLast: boolean; isHere: boolean; isFree: boolean; isYoung: boolean }[] = [];
     const rows = ownerLayoutSessions(sessions, worktreeKey, project.repoRoot, worktreePath, options.worktreePaths);
     for (const [index, row] of rows.entries()) {
       const { target, continuity } = sessions[index];
@@ -276,15 +289,15 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
         || (lastId !== null && (isPending(lastId) || (lastOwnerId !== null && ownerIds.includes(lastOwnerId))));
       // A stopped one is this pane's own or nobody's here; the document may know it under a newer id.
       if (!wasShownHere && (row.running ? !row.inWorktree || row.background : !showsAt(isPending))) continue;
-      const sessionId = !row.running ? null : await pairedTerminalReattach({ ...owner.context, target });
-      if (sessionId !== null && isShownInPane(sessionId, options.getSessions())) continue;
-      const isThis = (id: string) => id === sessionId || isPending(id);
+      const isProxy = (id: string) => row.running && proxyOwners.get(id) === row.sessionId;
+      if (shownInPanes(options.getSessions()).some((id) => id !== null && isProxy(id))) continue;
+      const isThis = (id: string) => isProxy(id) || isPending(id);
       const isNamed = documents.some((document) => document !== null && namesSession(document, isThis));
       // That pane attaches to it on its own Retry.
       const isLastOfAnother = Object.values(options.getSessions()).some((session) =>
         session.id !== pane.id && !session.backendSessionId && Boolean(session.lastBackendSessionId && isThis(session.lastBackendSessionId)));
       candidates.push({
-        sessionId, index, isLast: wasShownHere || (lastId !== null && isThis(lastId)), isHere: showsAt(isThis),
+        running: row.running, index, isLast: wasShownHere, isHere: showsAt(isThis),
         // One that waits for no tab was named by some desktop, or its owner cannot tell.
         isFree: Boolean(continuity?.awaitsTabIn) && !isNamed && !isLastOfAnother,
         isYoung: !continuity?.unclaimed,
@@ -294,8 +307,8 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
     if (!own && completeness !== "complete") throw new Error("The machine could not list all its terminals");
     const free = candidates.filter(({ isFree }) => isFree);
     const taken = (own ? [own] : free.filter(({ isYoung }) => !isYoung))
-      .find(({ sessionId }) => sessionId !== null && options.claim(sessionId));
-    if (taken?.sessionId) {
+      .find(({ running, index }) => running && options.claim(`${hostId}:${sessions[index].target.sessionId}`));
+    if (taken) {
       const { target, cwd, cols, rows: lines } = sessions[taken.index];
       const sessionId = await pairedTerminalReattach({ ...owner.context, target }, pane.workspaceId);
       const incarnation = (await describeTerminal(sessionId))?.incarnation ?? null;
@@ -305,10 +318,10 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
         session: { sessionId, cwd: cwd.startsWith("/") ? cwd : null, cols, rows: lines, running: true, incarnation },
       };
     }
-    if (own && own.sessionId === null && sessions[own.index].continuity?.state !== "restoring") {
+    if (own && !own.running && sessions[own.index].continuity?.state !== "restoring") {
       held = { owner, sessionId: rows[own.index].sessionId, continuity: sessions[own.index].continuity };
     }
-    isStarting = own ? own.sessionId === null : free.some(({ isYoung }) => isYoung);
+    isStarting = own ? !own.running : free.some(({ isYoung }) => isYoung);
   } catch (error) {
     refuseUnlessOlderDaemon(error);
     return null;
@@ -347,10 +360,14 @@ export async function closeHeldTerminal(
   if (await withTimeout(isHeld(), WORKTREE_PANES_TIMEOUT_MS, "Terminal list read")) await close(lastId);
 }
 
-function namesSession(document: SharedLayout, isSession: (backendSessionId: string) => boolean): boolean {
-  let named = false;
+function namedSessions(document: SharedLayout): string[] {
+  const named: string[] = [];
   for (const tab of document.tabs) {
-    if (tab.paneTree) forEachSharedLeaf(tab.paneTree, (leaf) => { named ||= isSession(leaf.backendSessionId); });
+    if (tab.paneTree) forEachSharedLeaf(tab.paneTree, (leaf) => { named.push(leaf.backendSessionId); });
   }
   return named;
+}
+
+function namesSession(document: SharedLayout, isSession: (backendSessionId: string) => boolean): boolean {
+  return namedSessions(document).some(isSession);
 }

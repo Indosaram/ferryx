@@ -1,3 +1,4 @@
+import { reachesBySsh } from "../../lib/sshReach";
 import {
   useCallback,
   useEffect,
@@ -159,7 +160,7 @@ function sshPseudoHost(ssh: SshHost): HostEndpoint {
 export function nestedSshAliasesForRemoteDesktop(host: HostEndpoint, sshHosts: readonly SshHost[]): HostEndpoint[] {
   const groups = groupMachines([host], sshHosts, { nowMs: Date.now() });
   const aliases = groups.find((group) => group.key === host.hostId)?.sshAliases ?? [];
-  return aliases.filter((alias) => alias.id !== host.sshHostId).map(sshPseudoHost);
+  return aliases.filter((alias) => !reachesBySsh(host, alias.id)).map(sshPseudoHost);
 }
 
 /**

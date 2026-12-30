@@ -3367,27 +3367,61 @@ export const RemoteHostConnection: React.FC<{
       : undefined;
   }, []);
   const terminalLineDrafts = useMemo(() => new TerminalLineDrafts(hostId), [hostId]);
-  /** Moves what this phone holds for a pane to the session that replaced it. */
-  const moveToReplacement = useCallback((heldSid: string, replacement: RemoteSessionInventory["entries"][number]) => {
-    terminalLineDrafts.move(heldSid, replacement.sessionId);
+  /** Moves that wait for the computer to say which host id its chat storage is kept under. */
+  const pendingPaneMovesRef = useRef<{ from: string; to: string; epoch: string }[]>([]);
+  /** Replaced session id to its successor, for what settles after the pane's storage has moved. */
+  const movedPanesRef = useRef(new Map<string, string>());
+  const paneHome = useCallback((target: ReferenceTargetRef): ReferenceTargetRef => {
+    let backendSessionId = target.target.backendSessionId;
+    for (let next = movedPanesRef.current.get(backendSessionId); next !== undefined;
+      next = movedPanesRef.current.get(backendSessionId)) backendSessionId = next;
+    return backendSessionId === target.target.backendSessionId
+      ? target
+      : { ...target, target: { ...target.target, backendSessionId } };
+  }, []);
+  /** Moves the pane's draft, held rows and queued rows, once the computer's identity is known. */
+  const moveChatRows = useCallback(() => {
     const gateway = chatGatewayRef.current;
-    if (gateway?.referenceOwnerId) {
-      const draftOf = (backendSessionId: string) => ({
+    const ownerId = gateway?.referenceOwnerId;
+    if (!gateway || !ownerId) return;
+    for (const { from, to, epoch } of pendingPaneMovesRef.current.splice(0)) {
+      const paneOf = (backendSessionId: string) => ({
         target: {
           hostId: gateway.referenceHostId ?? REFERENCE_CHAT_DEFAULT_HOST_ID,
-          ownerId: gateway.referenceOwnerId!,
-          epoch: replacement.daemonEpoch ?? "",
+          ownerId,
+          epoch: gateway.daemonEpoch || epoch,
           backendSessionId,
         },
       });
-      referenceDrafts.move(draftOf(heldSid), draftOf(replacement.sessionId));
+      // Muted: a queued row must not be delivered halfway through the move.
+      followUpMuteRef.current += 1;
+      referenceDrafts.move(paneOf(from), paneOf(to));
+      referenceQueues.move(paneOf(from), paneOf(to));
+      referenceFollowUps.move(paneOf(from), paneOf(to));
+      followUpMuteRef.current -= 1;
+      movedPanesRef.current.set(from, to);
+      const shown = chatTargetRef.current?.target.backendSessionId;
+      if (shown === from || shown === to) {
+        setChatDraftText(referenceDrafts.read(paneOf(to)).text);
+        setChatHeld([...referenceQueues.read(paneOf(to))]);
+        setChatQueued([...referenceFollowUps.read(paneOf(to))]);
+      }
     }
+  }, []);
+  /** Moves what this phone holds for a pane to the session that replaced it. */
+  const moveToReplacement = useCallback((heldSid: string, replacement: RemoteSessionInventory["entries"][number]) => {
+    terminalLineDrafts.move(heldSid, replacement.sessionId);
+    pendingPaneMovesRef.current.push(
+      { from: heldSid, to: replacement.sessionId, epoch: replacement.daemonEpoch ?? "" });
+    moveChatRows();
     setOptimisticSessionId((optimistic) => (optimistic === heldSid ? replacement.sessionId : optimistic));
     setHeldPick((pick) => (pick?.sessionId === heldSid ? { ...pick, sessionId: replacement.sessionId } : pick));
     // A refused Retry stays with its pane under the new id.
     setPaneRetry((retry) => (retry?.sessionId === heldSid ? { ...retry, sessionId: replacement.sessionId } : retry));
     if (paneRetryInFlightRef.current === heldSid) paneRetryInFlightRef.current = replacement.sessionId;
-  }, [terminalLineDrafts]);
+  }, [moveChatRows, terminalLineDrafts]);
+  // Declared before the chat lane's own effect, so a lane opening now reads the moved rows.
+  useEffect(() => moveChatRows(), [chatGateway, moveChatRows]);
 
   directConnectionRef.current = activeTunnelConnection ? null : `${transportBaseUrl}\n${token}`;
   // Learned after the first load; becoming true loads again, with the session rows.
@@ -6550,7 +6584,8 @@ export const RemoteHostConnection: React.FC<{
       // with it, as removing the chip does, so returning to the pane never sends a dead mention.
       // A file the host did not confirm releasing is still staged there, and keeps its mention.
       void releaseStagedChatFiles(previous, released, chatLaneRouteRef.current).then((confirmed) => {
-        const draft = referenceDrafts.read(previous).text;
+        const home = paneHome(previous);
+        const draft = referenceDrafts.read(home).text;
         let stripped = draft;
         for (const file of released) {
           if (!confirmed.has(file.receipt.attachmentId)) continue;
@@ -6558,8 +6593,8 @@ export const RemoteHostConnection: React.FC<{
           if (path !== null) stripped = stripped.split(referenceMentionFor(path)).join("");
         }
         if (stripped === draft) return;
-        referenceDrafts.set(previous, stripped);
-        if (chatTargetIsCurrent(previous)) setChatDraftText(stripped);
+        referenceDrafts.set(home, stripped);
+        if (chatTargetIsCurrent(home)) setChatDraftText(stripped);
       });
     }
     chatStagedFilesRef.current = [];
@@ -6573,7 +6608,7 @@ export const RemoteHostConnection: React.FC<{
     setChatHeld([]);
     // A held row's send stays in flight across a pane switch, and its id is unique to the row: the
     // set is kept, so returning to the pane before it settles cannot send the same row twice.
-  }, [chatTargetIsCurrent, clearChatTranscript, releaseStagedChatFiles]);
+  }, [chatTargetIsCurrent, clearChatTranscript, paneHome, releaseStagedChatFiles]);
 
   /* The draft and the held rows belong to the TARGET, not to this component instance: switching
      panes reads that target's own rows back, and never carries them across. */
@@ -7215,7 +7250,11 @@ export const RemoteHostConnection: React.FC<{
         undefined,
         chatTransportRef.current,
       );
-      const stillCurrent = chatTargetIsCurrent(target);
+      // The pane may have been replaced while the request was out: what it holds is there now.
+      const home = paneHome(target);
+      const stillCurrent = home === target
+        ? chatTargetIsCurrent(target)
+        : chatTargetRef.current?.target.backendSessionId === home.target.backendSessionId;
       const unsent: ReferenceFileReceipt[] = [];
       for (const [key] of submitted) {
         const entry = chatSubmittedFilesRef.current.get(key);
@@ -7227,15 +7266,15 @@ export const RemoteHostConnection: React.FC<{
           unsent.push(entry.file);
         }
       }
-      if (!stillCurrent) void releaseStagedChatFiles(target, unsent, route).then((confirmed) => {
-        let draft = referenceDrafts.read(target).text;
+      if (!stillCurrent || home !== target) void releaseStagedChatFiles(target, unsent, route).then((confirmed) => {
+        let draft = referenceDrafts.read(home).text;
         for (const file of unsent) {
           if (!confirmed.has(file.receipt.attachmentId)) continue;
           const path = referenceMentionPathOf(file.mentionText);
           if (path !== null) draft = draft.split(referenceMentionFor(path)).join("");
         }
-        referenceDrafts.set(target, draft);
-        if (chatTargetIsCurrent(target)) setChatDraftText(draft);
+        referenceDrafts.set(home, draft);
+        if (chatTargetIsCurrent(home)) setChatDraftText(draft);
       });
       else if (unsent.length > 0) {
         const known = new Set(chatStagedFilesRef.current.map((file) => file.receipt.attachmentId));
@@ -7274,22 +7313,22 @@ export const RemoteHostConnection: React.FC<{
         }
         if (heldId === undefined) {
           if (followUp !== undefined) {
-            referenceFollowUps.complete(target, followUp.id);
-            referenceDrafts.end(target);
-            if (stillCurrent) setChatQueued([...referenceFollowUps.read(target)]);
+            referenceFollowUps.complete(home, followUp.id);
+            referenceDrafts.end(home);
+            if (stillCurrent) setChatQueued([...referenceFollowUps.read(home)]);
           } else {
           // the acknowledgement settles the SENT PREFIX only: an edit made while it was in
           // flight survives, and so does everything typed after it. Text that never was in the
           // box has no prefix there to clear.
-          if (fromBox) referenceDrafts.settle(target, text);
-          referenceDrafts.end(target, text);
-          if (stillCurrent) setChatDraftText(referenceDrafts.read(target).text);
+          if (fromBox) referenceDrafts.settle(home, text);
+          referenceDrafts.end(home, text);
+          if (stillCurrent) setChatDraftText(referenceDrafts.read(home).text);
           }
         } else {
-          referenceQueues.remove(target, heldId);
+          referenceQueues.remove(home, heldId);
           endHeldSend();
           if (!stillCurrent) return true;
-          setChatHeld([...referenceQueues.read(target)]);
+          setChatHeld([...referenceQueues.read(home)]);
         }
         if (stillCurrent) setChatComposerNotice(null);
         return true;
@@ -7298,21 +7337,21 @@ export const RemoteHostConnection: React.FC<{
       /** The box was cleared when the text left it, and a row's text was never in it: whatever the
           target's draft holds now is the person's own, also when it begins with the same words. */
       const restoreUnsentDraft = (): void =>
-        referenceDrafts.set(target, (current) => (current.length === 0 ? text : `${text}\n${current}`));
+        referenceDrafts.set(home, (current) => (current.length === 0 ? text : `${text}\n${current}`));
       // Unknown stays held on the durable draft: do not end it, or a later begin would mint a
       // new operation. A settled rejection ends so an explicit retry can. A queued follow-up
       // holds its own row instead, so a later idle observation cannot post it again.
-      if (unknown && heldId === undefined && followUp === undefined) referenceDrafts.holdUnknown(target);
+      if (unknown && heldId === undefined && followUp === undefined) referenceDrafts.holdUnknown(home);
       if (followUp !== undefined) {
-        if (unknown) referenceFollowUps.holdUnknown(target, followUp.id);
-        else referenceFollowUps.complete(target, followUp.id);
-        referenceDrafts.end(target);
+        if (unknown) referenceFollowUps.holdUnknown(home, followUp.id);
+        else referenceFollowUps.complete(home, followUp.id);
+        referenceDrafts.end(home);
         // The row is gone, so its own pane's draft takes the text back, also when another pane is on screen.
         if (!unknown) restoreUnsentDraft();
         if (stillCurrent) {
-          setChatQueued([...referenceFollowUps.read(target)]);
+          setChatQueued([...referenceFollowUps.read(home)]);
           setChatMessages((prev) => prev.filter((message) => message.id !== pending.id));
-          if (!unknown) setChatDraftText(referenceDrafts.read(target).text);
+          if (!unknown) setChatDraftText(referenceDrafts.read(home).text);
           const refusal = unknown
             ? "A queued message may have reached the session, but your computer didn't confirm it. It will not be sent again on its own."
             : outcome.code === "FORBIDDEN"
@@ -7329,7 +7368,7 @@ export const RemoteHostConnection: React.FC<{
         endHeldSend();
         if (heldId === undefined) {
           restoreUnsentDraft();
-          if (!unknown) referenceDrafts.end(target, text);
+          if (!unknown) referenceDrafts.end(home, text);
         }
         return false;
       }
@@ -7348,8 +7387,8 @@ export const RemoteHostConnection: React.FC<{
       setChatMessages((prev) => prev.filter((message) => message.id !== pending.id));
       if (heldId === undefined) {
         restoreUnsentDraft();
-        if (!unknown) referenceDrafts.end(target, text);
-        setChatDraftText(referenceDrafts.read(target).text);
+        if (!unknown) referenceDrafts.end(home, text);
+        setChatDraftText(referenceDrafts.read(home).text);
       } else {
         // Unknown too: the row waits for the person to send it again or remove it.
         endHeldSend();
@@ -7360,7 +7399,7 @@ export const RemoteHostConnection: React.FC<{
       );
       return false;
     },
-    [chatTargetIsCurrent, releaseStagedChatFiles],
+    [chatTargetIsCurrent, paneHome, releaseStagedChatFiles],
   );
 
   /**
@@ -7684,10 +7723,11 @@ export const RemoteHostConnection: React.FC<{
       onAction: () => {
         if (chatHeldUndoTimerRef.current !== null) clearTimeout(chatHeldUndoTimerRef.current);
         chatHeldUndoTimerRef.current = null;
-        referenceQueues.add(target, removed.text);
+        const home = paneHome(target);
+        referenceQueues.add(home, removed.text);
         setChatComposerNoticeAction(null);
-        if (chatTargetIsCurrent(target)) {
-          setChatHeld([...referenceQueues.read(target)]);
+        if (chatTargetIsCurrent(home)) {
+          setChatHeld([...referenceQueues.read(home)]);
           setChatComposerNotice(null);
         }
       },
@@ -7697,7 +7737,7 @@ export const RemoteHostConnection: React.FC<{
       setChatComposerNoticeAction(null);
       setChatComposerNotice((notice) => (notice === CHAT_HELD_REMOVED_NOTICE ? null : notice));
     }, CHAT_HELD_UNDO_MS);
-  }, [chatTargetIsCurrent]);
+  }, [chatTargetIsCurrent, paneHome]);
 
   /** The composer's own send: a prompt turns the text into an answer, or holds it. `fromBox` is
       false for a queued row's text and for speech, which the message box never held. */
@@ -7742,11 +7782,12 @@ export const RemoteHostConnection: React.FC<{
           // the typed answer comes back in front of anything typed since.
           // The draft is the target's own: a pane left meanwhile gets it back in its store.
           if (target === null) return;
-          const current = referenceDrafts.read(target).text;
+          const home = paneHome(target);
+          const current = referenceDrafts.read(home).text;
           if (current.startsWith(text)) return;
           const restored = current.length === 0 ? text : `${text}\n${current}`;
-          referenceDrafts.set(target, restored);
-          if (chatTargetIsCurrent(target)) setChatDraftText(restored);
+          referenceDrafts.set(home, restored);
+          if (chatTargetIsCurrent(home)) setChatDraftText(restored);
         });
         return true;
       }
@@ -7775,7 +7816,7 @@ export const RemoteHostConnection: React.FC<{
       void sendChatMessage(text, undefined, undefined, fromBox);
       return true;
     },
-    [answerChatPrompt, chatPrompt, chatScreenRevision, chatTargetIsCurrent, holdChatMessage, sendChatMessage],
+    [answerChatPrompt, chatPrompt, chatScreenRevision, chatTargetIsCurrent, holdChatMessage, paneHome, sendChatMessage],
   );
   sendChatMessageRef.current = sendChatMessage;
 
@@ -8190,8 +8231,9 @@ export const RemoteHostConnection: React.FC<{
   const handleChatDraftChange = useCallback((text: string) => {
     const target = chatTargetRef.current;
     setChatDraftText(text);
-    if (target !== null) referenceDrafts.set(target, text);
-  }, []);
+    // The box can still show a pane whose draft has already moved to its replacement.
+    if (target !== null) referenceDrafts.set(paneHome(target), text);
+  }, [paneHome]);
 
   const applyChatControl = useCallback((change: ComposerControlChange) => {
     const target = chatTargetRef.current;
@@ -11545,6 +11587,7 @@ export const RemoteHostConnection: React.FC<{
         target={deleteWorktreeTarget}
         send={worktreeRequest}
         retireCapable={worktreeParity.capabilitiesOf(deleteWorktreeTarget?.machineId ?? null).includes("worktreeRetireV1")}
+        sshPanesCapable={worktreeParity.capabilitiesOf(deleteWorktreeTarget?.machineId ?? null).includes("sshWorktreeDeletePanesV1")}
         onClose={() => setDeleteWorktreeTarget(null)}
         onDeleted={onWorktreeDeleted}
         onListStale={() => setSidebarRefreshKey((key) => key + 1)}

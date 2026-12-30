@@ -786,6 +786,18 @@ impl PairedHostService {
         self.run(move |store| store.publish_origins(&host_id, generation, origins))
             .await
     }
+    pub async fn ssh_aliases(&self) -> Result<crate::inventory::SshAliases> {
+        self.run(|store| store.ssh_aliases()).await
+    }
+    pub async fn link_ssh_alias(
+        &self,
+        host_id: String,
+        generation: Epoch,
+        ssh_host_id: String,
+    ) -> Result<()> {
+        self.run(move |store| store.link_ssh_alias(&host_id, generation, ssh_host_id))
+            .await
+    }
     /// Stores `ssh_host_id` as this generation's SSH route after an SSH forward to it won a
     /// handshake bound to the host's `machine_id`, so the saved SSH host and the paired machine
     /// stay one machine across restarts. Publishes an `update` when the link changed.

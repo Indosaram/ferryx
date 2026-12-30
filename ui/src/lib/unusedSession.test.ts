@@ -184,12 +184,12 @@ describe("closeUnusedSession", () => {
     describe("reached over SSH", () => {
       const sshWorkspace = "ssh:project";
       const listed = { capabilities: ["terminalCreateV1"], sessions: [{ id: "elsewhere", cwd: "/other" }, here] };
-      function connect(answer: Parameters<typeof serve>[0], linked = true) {
+      function connect(answer: Parameters<typeof serve>[0], linked: boolean | "second" = true) {
         serve(answer);
         const operate = ipc.invoke.getMockImplementation()!;
         ipc.invoke.mockImplementation(async (command: string, args: { sessionId: string; descriptor: { target: { sessionId: string } } }) => {
           if (command === "cmd_paired_session_owner") return args.sessionId.replace("daemon-session:", "");
-          if (command === "paired_host_list") return linked ? [{ hostId, generation: "7", sshHostId: "server" }] : [];
+          if (command === "paired_host_list") return linked ? [{ hostId, generation: "7", ...(linked === "second" ? { sshHostId: "first", sshAliasHostIds: ["server"] } : { sshHostId: "server" }) }] : [];
           if (command === "cmd_paired_terminal_reattach") return `daemon-session:${args.descriptor.target.sessionId}`;
           if (command === "paired_host_operation") return operate(command, args);
           throw { code: "NOT_FOUND", message: command };
@@ -331,6 +331,26 @@ describe("closeUnusedSession", () => {
         connect({ ...listed, sessions });
         await closeHeldTerminal({ id: "asking", workspaceId: sshWorkspace, worktree: null, lastBackendSessionId: proxy("own") }, () => panes, close);
         expect(close.mock.calls).toEqual(isClosed ? [[proxy("own")]] : []);
+      });
+
+      it("installs a proxy for the chosen terminal only, and for none when no row qualifies", async () => {
+        const reattached = () => ipc.invoke.mock.calls.filter(([command]) => command === "cmd_paired_terminal_reattach")
+          .map(([, args]) => [args.descriptor.target.sessionId, args.workspaceId]);
+        const inUse = { id: "shown", cwd: "/repo", continuity: awaited };
+        const young = { id: "young", cwd: "/repo", continuity: awaited };
+        connect({ ...listed, sessions: [inUse, young, lost, { ...lost, id: "also-lost" }] });
+        await expect(adopt(otherPane({ backendSessionId: proxy("shown") }))).resolves.toMatchObject({ sessionId: proxy("here") });
+        expect(reattached()).toEqual([["here", sshWorkspace]]);
+
+        ipc.invoke.mockClear();
+        connect({ ...listed, sessions: [inUse, young] });
+        await expect(adopt(otherPane({ backendSessionId: proxy("shown") }))).rejects.toMatchObject({ code: "TERMINAL_STILL_STARTING" });
+        expect(reattached()).toEqual([]);
+      });
+
+      it("reattaches the running terminal for the second saved SSH host of a machine", async () => {
+        connect({ ...listed, sessions: [lost] }, "second");
+        await expect(adopt()).resolves.toMatchObject({ sessionId: "daemon-session:here" });
       });
 
       it("describes the terminal it attaches to", async () => {

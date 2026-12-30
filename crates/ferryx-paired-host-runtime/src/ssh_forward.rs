@@ -225,9 +225,16 @@ pub async fn verified_link_to_adopt(machine_id: &str, stored: Option<&str>) -> O
     let verified = verified_ssh_host_id(machine_id)?;
     match stored {
         Some(stored) if stored == verified => None,
-        Some(stored) if load_hosts_snapshot().await.iter().any(|h| h.id == stored) => None,
+        Some(stored) if is_saved_ssh_host(stored).await => None,
         _ => Some(verified),
     }
+}
+
+async fn is_saved_ssh_host(ssh_host_id: &str) -> bool {
+    load_hosts_snapshot()
+        .await
+        .iter()
+        .any(|host| host.id == ssh_host_id)
 }
 
 pub fn verified_machine_id(ssh_host_id: &str) -> Option<String> {
@@ -1110,10 +1117,23 @@ where
         );
         return None;
     }
-    service
-        .adopt_verified_ssh_link(view.host_id.clone(), view.generation, host.id.clone())
-        .await
-        .ok()?;
+    // The row stores one SSH route. A second saved host for this machine is linked beside it
+    // without replacing it.
+    let keeps_stored_link = match view.ssh_host_id.as_deref() {
+        Some(stored) if stored != host.id => is_saved_ssh_host(stored).await,
+        _ => false,
+    };
+    if keeps_stored_link {
+        service
+            .link_ssh_alias(view.host_id.clone(), view.generation, host.id.clone())
+            .await
+            .ok()?;
+    } else {
+        service
+            .adopt_verified_ssh_link(view.host_id.clone(), view.generation, host.id.clone())
+            .await
+            .ok()?;
+    }
     record_verified_link(&host.id, &identity.machine_id);
     record_linked_gateway_port(&identity.machine_id, identity.gateway_port);
     view.ssh_host_id = Some(host.id.clone());

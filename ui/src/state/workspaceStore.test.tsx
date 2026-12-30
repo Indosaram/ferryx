@@ -1324,6 +1324,36 @@ describe("session title activity", () => {
     expect(result.current.state.sessions["session-1"]).toBeUndefined();
   });
 
+  it("keeps the other pane of a split when the active worktree still has an older parked copy", async () => {
+    const { services } = createServices();
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree, featureWorktree], services }));
+    const state = restoredSplitState();
+    state.worktreeLayouts = {
+      [worktree.path]: {
+        tabs: state.layout.tabs,
+        activeTabId: "tab-primary",
+        layoutsByTabId: {
+          "tab-primary": {
+            root: { type: "leaf", leafId: "leaf-1" },
+            activeLeafId: "leaf-1",
+            expandedLeafId: null,
+            sessionIdsByLeafId: { "leaf-1": "session-1" },
+          },
+        },
+      },
+    };
+    act(() => result.current.restoreWorkspace(state));
+
+    await act(async () => {
+      await result.current.closePane("tab-primary", "leaf-1");
+    });
+
+    expect(result.current.state.layout.tabs.map((tab) => tab.id)).toEqual(["tab-primary"]);
+    expect(result.current.state.layout.layoutsByTabId["tab-primary"]?.sessionIdsByLeafId).toEqual({ "leaf-2": "session-2" });
+    expect(result.current.state.sessions["session-2"]).toBeDefined();
+    expect(result.current.state.worktreeLayouts?.[worktree.path]).toBeUndefined();
+  });
+
   function twoViewState(second: { pinned?: boolean } = {}): WorkspaceState {
     const first: TerminalTab = { id: "tab-first", label: "first", sessionId: "session-1" };
     const view: TerminalTab = { id: "tab-view", label: "view", sessionId: "session-1", ...second };

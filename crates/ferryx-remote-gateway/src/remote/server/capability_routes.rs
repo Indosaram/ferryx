@@ -96,6 +96,7 @@ pub fn gateway_capability_names(
             "worktreeRetireV1",
             "agentStateResetV1",
             "sshWorktreeDeleteV1",
+            "sshWorktreeDeletePanesV1",
             "pairedPasteUploadV1",
             "pairedPasteUploadV2",
             crate::paired_host::file_read::PAIRED_FILE_READ_CAPABILITY,

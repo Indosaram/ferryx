@@ -124,6 +124,36 @@ describe("TerminalPane native routing contract", () => {
     expect(onReconnect).not.toHaveBeenCalled();
   });
 
+  it("puts the restore notice and Retry inside the single status bar, where Enter runs Retry only", async () => {
+    retryPaneRestore.mockClear();
+    let settle!: () => void;
+    retryPaneRestore.mockImplementationOnce(() => new Promise<undefined>((resolve) => { settle = () => resolve(undefined); }));
+    const onReconnect = vi.fn(async () => undefined);
+    const onOpenNewShell = vi.fn(async () => undefined);
+    render(<TerminalPane active={true} onReconnect={onReconnect} onOpenNewShell={onOpenNewShell}
+      session={createExitedSession({ agentType: undefined, providerSession: undefined, lastBackendSessionId: "lost-backend",
+        continuity: { state: "failed", owned: true, reason: "spawnFailed" } })} />);
+
+    const bar = screen.getByTestId("terminal-pane-overlay");
+    const retry = screen.getByRole("button", { name: "Retry" });
+    expect(bar).toContainElement(screen.getByTestId("pane-restore-failed"));
+    expect(bar).toContainElement(retry);
+    expect(Array.from(screen.getByTestId("terminal-pane-surface").children)
+      .filter((child) => child.matches(".top-0, [data-pane-status-edge='top']"))).toEqual([bar]);
+    expect(bar.querySelector("button")).toBe(retry);
+
+    const pressEnter = () => fireEvent.keyDown(screen.getByTestId("native-terminal-pane"), { key: "Enter" });
+    pressEnter();
+    expect(retryPaneRestore.mock.calls).toEqual([["lost-backend"]]);
+    expect(retry).toBeDisabled();
+    pressEnter();
+    pressEnter();
+    expect(retryPaneRestore).toHaveBeenCalledTimes(1);
+    expect(onOpenNewShell).not.toHaveBeenCalled();
+    expect(onReconnect).not.toHaveBeenCalled();
+    await act(async () => settle());
+  });
+
   it("automatically resumes a local conversation after confirmed process loss", () => {
     const session = createExitedSession({ recoveryState: { phase: "exited", reason: "absent" } });
     const onReconnect = vi.fn(async () => undefined);

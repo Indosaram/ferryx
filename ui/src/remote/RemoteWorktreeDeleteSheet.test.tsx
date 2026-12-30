@@ -108,7 +108,7 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
     const onDeleted = vi.fn();
     const target = { ...TARGET, workspaceId: "ssh:abc", wsId: "ssh-abc" };
 
-    render(<RemoteWorktreeDeleteSheet target={target} send={send} onClose={vi.fn()} onDeleted={onDeleted} />);
+    render(<RemoteWorktreeDeleteSheet target={target} send={send} sshPanesCapable onClose={vi.fn()} onDeleted={onDeleted} />);
 
     const confirm = await screen.findByTestId("delete-worktree-confirm");
     await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
@@ -120,6 +120,29 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
     const removal = calls.find((call) => call.method === "DELETE");
     expect(removal?.path).toBe("/api/v1/workspace/ssh-worktrees");
     expect(JSON.parse(removal?.body ?? "null")).toEqual({ workspaceId: "ssh:abc", wsId: "ssh-abc", slug: "feat-x", destructive: true, sessionIds: ["pane-1", "pane-2"] });
+  });
+
+  it("sends an older computer only the SSH delete fields it accepts", async () => {
+    const bodies: string[] = [];
+    // What v2026.1229.1 answers: it names no terminals and ends none.
+    const send = vi.fn(async (_machineId: string | null, _path: string, init: { method: "GET" | "DELETE"; body?: string }) => {
+      if (init.body) bodies.push(init.body);
+      return init.method === "GET"
+        ? { status: 200, body: JSON.stringify({ dirtyCount: 0, liveSessionIds: [], branchDeletion: { merged: true } }) }
+        : { status: 204, body: "" };
+    });
+    const onDeleted = vi.fn();
+    render(<RemoteWorktreeDeleteSheet target={{ ...TARGET, workspaceId: "ssh:abc", wsId: "ssh-abc" }} send={send} onClose={vi.fn()} onDeleted={onDeleted} />);
+
+    const confirm = await screen.findByTestId("delete-worktree-confirm");
+    await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByTestId("delete-worktree-live")).toBeNull();
+    fireEvent.click(confirm);
+
+    await waitFor(() => expect(onDeleted).toHaveBeenCalledTimes(1));
+    expect(bodies.map((body) => JSON.parse(body) as unknown)).toEqual([
+      { workspaceId: "ssh:abc", wsId: "ssh-abc", slug: "feat-x", destructive: false },
+    ]);
   });
 
   it("names the terminals a delete ends and a lock held elsewhere", async () => {

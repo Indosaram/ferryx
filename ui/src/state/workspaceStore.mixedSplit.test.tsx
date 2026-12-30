@@ -276,6 +276,32 @@ describe("mixed split tabs: a browser session the host ended", () => {
     expect(next.layout.layoutsByTabId["tab-browser"].root).toEqual({ type: "leaf", leafId: "leaf-dag" });
   });
 
+  it("keeps the terminal pane when an older parked copy of the active worktree shows the tab with the browser alone", () => {
+    const base = mixedBrowserTabState();
+    const tabLayout = base.layout.layoutsByTabId["tab-browser"];
+    const stale = normalizeLayout({
+      ...base.layout,
+      layoutsByTabId: {
+        "tab-browser": {
+          ...tabLayout,
+          root: { type: "leaf", leafId: "leaf-browser" },
+          activeLeafId: "leaf-browser",
+          sessionIdsByLeafId: { "leaf-browser": "" },
+          contentsByLeafId: { "leaf-browser": tabLayout.contentsByLeafId!["leaf-browser"] },
+        },
+      },
+    });
+
+    const next = workspaceReducer(
+      { ...base, worktreeLayouts: { [worktree.path]: stale } },
+      { type: "BROWSER_SESSION_GONE", browserId: "browser-1" },
+    );
+
+    expect(next.layout.tabs.map((tab) => tab.id)).toEqual(["tab-browser"]);
+    expect(next.layout.layoutsByTabId["tab-browser"].root).toEqual({ type: "leaf", leafId: "leaf-terminal" });
+    expect(next.worktreeLayouts?.[worktree.path]).toBeUndefined();
+  });
+
   it("closes a pinned browser tab and one parked in another worktree's layout", () => {
     const pinned: BrowserTab = { kind: "browser", id: "tab-pinned", label: "Pinned", browserId: "browser-1", url: "https://example.com", pinned: true };
     const parked: BrowserTab = { kind: "browser", id: "tab-parked", label: "Parked", browserId: "browser-1", url: "https://example.com" };

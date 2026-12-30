@@ -115,8 +115,8 @@ export function resolveSshHostToPairedHost(
   if (pairedHosts.length === 0 || hosts.length === 0) return map;
 
   for (const paired of pairedHosts) {
-    if (paired.sshHostId) {
-      map.set(paired.sshHostId, paired.hostId);
+    for (const sshHostId of [paired.sshHostId, ...(paired.sshAliasHostIds ?? [])]) {
+      if (sshHostId) map.set(sshHostId, paired.hostId);
     }
     const originIps = new Set(
       (paired.publishedOrigins ?? [])

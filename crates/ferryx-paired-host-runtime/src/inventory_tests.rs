@@ -1176,3 +1176,38 @@ fn repairing_existing_host_preserves_ssh_host_link_until_unlinked_or_forgotten()
     assert_eq!(fresh.ssh_host_id, None);
     root.close().unwrap();
 }
+
+/// An inventory written before SSH aliases loads with none, and linking one leaves that file as an
+/// older build reads it.
+#[test]
+fn ssh_aliases_are_kept_outside_the_inventory_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Inventory::open(root.path()).unwrap();
+    let row = store
+        .pair(&Pairing {
+            relay_origin: "https://relay.example".into(),
+            machine_id: "machine-alias".into(),
+            display_label: "box".into(),
+            grant_scope: GrantScope::Machine,
+            device_token: "token".into(),
+        })
+        .unwrap();
+    store
+        .set_ssh_host_id(&row.host_id, row.generation, Some("ssh-lan".into()))
+        .unwrap();
+    let file = root.path().join("paired-hosts.v1.json");
+    let before = std::fs::read(&file).unwrap();
+    let mut store = Inventory::open(root.path()).unwrap();
+    assert!(store.ssh_aliases().unwrap().is_empty());
+
+    store
+        .link_ssh_alias(&row.host_id, row.generation, "ssh-vpn".into())
+        .unwrap();
+
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    let reopened = Inventory::open(root.path()).unwrap();
+    let aliases = reopened.ssh_aliases().unwrap();
+    for id in ["ssh-lan", "ssh-vpn"] {
+        assert!(reaches_by_ssh(&reopened.list()[0], &aliases, id));
+    }
+}

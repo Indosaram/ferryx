@@ -721,6 +721,28 @@ export function TerminalPane({
     };
   }, [statusBarShown, splitStatusShown, isExited, isSuspended, setupNoteShown, statusBarHasAction]);
 
+  const continuityNotice = paneContinuityNotice(session);
+  const paneEnded = session.lifecycle === "exited" && isPaneEnded(session.continuity);
+  const unsavedNotice = session.lifecycle !== "exited" && isPaneUnsaved(session.continuity) && !isPaneRestoring(session);
+  const canRetryRestore = paneEnded && canRetryPane(session.continuity);
+  const retryablePaneId = canRetryRestore &&
+    (!isRemoteWorkspaceId(session.workspaceId) || isPendingSshSessionId(localPaneSessionId(session))) &&
+    !isPairedWorkspaceId(session.workspaceId)
+    ? localPaneSessionId(session)
+    : null;
+  const retryPane = retryablePaneId
+    ? () => retryLocalPaneRestore(retryablePaneId)
+    : canRetryRestore && isPairedWorkspaceId(session.workspaceId) ? pairedPaneRetry(session) : null;
+
+  // One top bar: while the status bar is on screen, a restore notice and its Retry are part of it.
+  const restoreNoticeInBar = paneEnded && isExited && !statusBarHidden;
+  const restoreInBar = restoreNoticeInBar && retryPane !== null;
+  const enterHint = isPending || isTransientOutage || !statusBarHasAction || holder ? null : (
+    <kbd ref={enterHintRef} aria-hidden="true" className="hidden shrink-0 rounded border border-border px-1 font-mono text-[10px] text-muted-foreground sm:inline">
+      Enter
+    </kbd>
+  );
+
   const hasOnReconnect = Boolean(onReconnect);
   const hasOnOpenNewShell = Boolean(onOpenNewShell);
   const hasContinuationModes = Boolean(continuationModes && continuationModes.length > 0);
@@ -758,6 +780,7 @@ export function TerminalPane({
     hasOnOpenNewShell,
     hasContinuationModes,
     continuationHeld,
+    restoreInBar,
   ]);
 
   if (isRemoteWorkspaceId(session.workspaceId) && !session.backendSessionId && (session.reconnectLifecycle === "spawning" || session.lifecycle === "working")) {
@@ -771,19 +794,6 @@ export function TerminalPane({
       </div>
     );
   }
-
-  const continuityNotice = paneContinuityNotice(session);
-  const paneEnded = session.lifecycle === "exited" && isPaneEnded(session.continuity);
-  const unsavedNotice = session.lifecycle !== "exited" && isPaneUnsaved(session.continuity) && !isPaneRestoring(session);
-  const canRetryRestore = paneEnded && canRetryPane(session.continuity);
-  const retryablePaneId = canRetryRestore &&
-    (!isRemoteWorkspaceId(session.workspaceId) || isPendingSshSessionId(localPaneSessionId(session))) &&
-    !isPairedWorkspaceId(session.workspaceId)
-    ? localPaneSessionId(session)
-    : null;
-  const retryPane = retryablePaneId
-    ? () => retryLocalPaneRestore(retryablePaneId)
-    : canRetryRestore && isPairedWorkspaceId(session.workspaceId) ? pairedPaneRetry(session) : null;
 
   // If the native paired proxy session has not been established or expired,
   // do not mount local path/PTY tooling or offer SSH/agent respawn.
@@ -842,8 +852,10 @@ export function TerminalPane({
         if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
         const bar = statusBarRef.current;
         if (!bar || bar.contains(event.target as Node)) return;
-        const primary = bar.querySelector<HTMLButtonElement>("button:not(:disabled)");
-        if (!primary) return;
+        // A pane that can still be restored offers Enter to Retry only: while that runs, no other button
+        // may replace the pane.
+        const primary = bar.querySelector<HTMLButtonElement>(restoreInBar ? "[data-pane-restore] button" : "button:not(:disabled)");
+        if (!primary || primary.disabled) return;
         event.preventDefault();
         event.stopPropagation();
         primary.click();
@@ -860,7 +872,7 @@ export function TerminalPane({
           agentWorking={activity?.isAgent === true && activity.state === "working"}
         />
       ) : null}
-      {paneEnded ? (
+      {paneEnded && !restoreNoticeInBar ? (
         <div role="status" data-testid="pane-restore-failed" className="absolute inset-x-0 top-0 z-20 flex items-center gap-2 border-b border-border bg-card px-3 py-1.5 text-[12px] text-muted-foreground">
           <span className="min-w-0 flex-1">{continuityNotice}</span>
           {retryPane ? <PaneRetryButton key={session.id} retry={retryPane} /> : null}
@@ -1035,6 +1047,14 @@ export function TerminalPane({
           )}
         >
           <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+            {restoreNoticeInBar ? (
+              // First in the bar, so that Retry is what Enter runs.
+              <div role="status" data-testid="pane-restore-failed" data-pane-restore="" className="flex min-w-0 basis-full flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
+                <span className="min-w-0 flex-1">{continuityNotice}</span>
+                {retryPane ? <PaneRetryButton key={session.id} retry={retryPane} /> : null}
+                {restoreInBar ? enterHint : null}
+              </div>
+            ) : null}
             {isAgentSession ? (
               <div className="flex size-6 shrink-0 items-center justify-center rounded-md bg-muted/60">
                 {logo ? (
@@ -1609,11 +1629,7 @@ export function TerminalPane({
                 The current session may still be running. Press Replace session again to start a new shell here and close the old one.
               </p>
             ) : null}
-            {isPending || isTransientOutage || !statusBarHasAction || holder ? null : (
-              <kbd ref={enterHintRef} aria-hidden="true" className="hidden shrink-0 rounded border border-border px-1 font-mono text-[10px] text-muted-foreground sm:inline">
-                Enter
-              </kbd>
-            )}
+            {restoreInBar ? null : enterHint}
             {holder ? null : (
               <ContinueInNewPaneButtons
                 modes={continuationModes}
