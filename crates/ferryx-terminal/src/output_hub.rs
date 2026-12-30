@@ -1130,6 +1130,18 @@ impl Drop for ResizeFenceGuard {
     }
 }
 
+/// Cached unlimited-history parser for deep-scrolled `grid_frame` requests beyond the primary
+/// mirror's `grid_history_rows()`. Keyed on buffer start/gap/initial-size and advanced
+/// incrementally on live chunks instead of replaying from byte 0 on every chunk.
+struct DeepScrollMirrorCache {
+    initial_size: (u16, u16),
+    retained_start: Option<u64>,
+    gap_floor: u64,
+    end_sequence: Option<u64>,
+    last_resize_seq: Option<u64>,
+    mirror: super::screen_mirror::ScreenMirror,
+}
+
 pub struct SessionHub {
     exit_status: ExitStatusSlot,
     machine_senders: Vec<machine_output::MachineSender>,
@@ -1160,6 +1172,10 @@ pub struct SessionHub {
     /// Headless parser fed with every published chunk. `None` only when the parser could not be
     /// created, in which case full attaches fall back to retained replay.
     pub screen: Option<parking_lot::Mutex<super::screen_mirror::ScreenMirror>>,
+    /// Cached unlimited-history parser for deep-scrolled `grid_frame` requests.
+    deep_scroll_cache: Arc<parking_lot::Mutex<Option<DeepScrollMirrorCache>>>,
+    #[cfg(test)]
+    deep_scroll_rebuilds: Arc<std::sync::atomic::AtomicU64>,
     /// True when this daemon owns the PTY (local, keeper, adopted, or SSH bridge) and therefore
     /// answers VT queries through `screen` whenever `native_query_owners == 0`.
     pub daemon_query_replies_enabled: bool,
@@ -2162,6 +2178,9 @@ impl TerminalOutputHub {
             published_bytes: 0,
             log_offset: None,
             screen: super::screen_mirror::ScreenMirror::new(80, 24).map(parking_lot::Mutex::new),
+            deep_scroll_cache: Arc::new(parking_lot::Mutex::new(None)),
+            #[cfg(test)]
+            deep_scroll_rebuilds: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             daemon_query_replies_enabled: false,
             remote_host_answers_vt_queries: false,
             native_query_owners: 0,
@@ -2488,54 +2507,252 @@ impl TerminalOutputHub {
             .get(session_id)
             .cloned()
             .ok_or_else(|| "Session not found".to_string())?;
-        let (frame, history) = {
-            let hub = session_hub.read();
-            let mut screen = hub
-                .screen
-                .as_ref()
-                .ok_or_else(|| "Screen mirror unavailable".to_string())?
-                .lock();
-            let back = subscriber.scrollback();
-            if back <= screen.grid_history_rows().map_err(|e| e.to_string())? {
-                (
-                    Some(screen.grid_frame(back).map_err(|e| e.to_string())?),
-                    None,
-                )
+        let back = subscriber.scrollback();
+
+        fn feed_ranges(
+            mirror: &mut super::screen_mirror::ScreenMirror,
+            bytes: &[u8],
+            ranges: &[HistoryRange],
+        ) {
+            if ranges.is_empty() {
+                mirror.feed_replay(bytes);
             } else {
-                drop(screen);
-                let (cols, rows) = hub.initial_size.unwrap_or((80, 24));
-                let ledger: Vec<_> = hub.resize_ledger.iter().cloned().collect();
-                let (bytes, ranges, start, _, _) = hub.buffer.snapshot_after_ranges(None, &ledger);
-                (None, Some((cols, rows, bytes, ranges, start)))
+                for range in ranges {
+                    if let (Some(cols), Some(rows)) = (range.cols, range.rows) {
+                        mirror.resize(cols, rows);
+                    }
+                    mirror.feed_replay(&bytes[range.start..range.end]);
+                }
             }
-        };
-        if let Some(frame) = frame {
+        }
+
+        enum DeepScrollPlan {
+            Primary(super::screen_mirror::MirrorFrame),
+            CacheHit {
+                cache: Arc<parking_lot::Mutex<Option<DeepScrollMirrorCache>>>,
+            },
+            Incremental {
+                cache: Arc<parking_lot::Mutex<Option<DeepScrollMirrorCache>>>,
+                #[cfg(test)]
+                rebuilds: Arc<std::sync::atomic::AtomicU64>,
+                initial_size: (u16, u16),
+                retained_start: Option<u64>,
+                gap_floor: u64,
+                after_seq: Option<u64>,
+                end_seq: Option<u64>,
+                last_resize_seq: Option<u64>,
+                bytes: Vec<u8>,
+                ranges: Vec<HistoryRange>,
+                start: Option<u64>,
+                gap: Option<ReplayGap>,
+            },
+            FullRebuild {
+                cache: Arc<parking_lot::Mutex<Option<DeepScrollMirrorCache>>>,
+                #[cfg(test)]
+                rebuilds: Arc<std::sync::atomic::AtomicU64>,
+                initial_size: (u16, u16),
+                retained_start: Option<u64>,
+                gap_floor: u64,
+                end_seq: Option<u64>,
+                last_resize_seq: Option<u64>,
+                bytes: Vec<u8>,
+                ranges: Vec<HistoryRange>,
+                start: Option<u64>,
+            },
+        }
+
+        loop {
+            let plan = {
+                let hub = session_hub.read();
+                let mut screen = hub
+                    .screen
+                    .as_ref()
+                    .ok_or_else(|| "Screen mirror unavailable".to_string())?
+                    .lock();
+                if back <= screen.grid_history_rows().map_err(|e| e.to_string())? {
+                    DeepScrollPlan::Primary(screen.grid_frame(back).map_err(|e| e.to_string())?)
+                } else {
+                    drop(screen);
+                    let initial_size = hub.initial_size.unwrap_or((80, 24));
+                    let retained_start = hub.buffer.retained_start_sequence();
+                    let gap_floor = hub.buffer.gap_floor;
+                    let end_seq = hub.buffer.end_sequence();
+                    let last_resize_seq = hub.resize_ledger.back().map(|r| r.sequence);
+                    let cache = Arc::clone(&hub.deep_scroll_cache);
+
+                    let cache_action = {
+                        let guard = cache.lock();
+                        match guard.as_ref() {
+                            Some(cached)
+                                if cached.initial_size == initial_size
+                                    && cached.retained_start == retained_start
+                                    && cached.gap_floor == gap_floor =>
+                            {
+                                if cached.end_sequence == end_seq
+                                    && cached.last_resize_seq == last_resize_seq
+                                {
+                                    Some(None)
+                                } else if cached.end_sequence.is_some() {
+                                    Some(Some(cached.end_sequence))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    };
+
+                    match cache_action {
+                        Some(None) => DeepScrollPlan::CacheHit { cache },
+                        Some(Some(after_seq)) => {
+                            let ledger: Vec<_> = hub.resize_ledger.iter().cloned().collect();
+                            let (bytes, ranges, start, _, gap) =
+                                hub.buffer.snapshot_after_ranges(after_seq, &ledger);
+                            DeepScrollPlan::Incremental {
+                                cache,
+                                #[cfg(test)]
+                                rebuilds: Arc::clone(&hub.deep_scroll_rebuilds),
+                                initial_size,
+                                retained_start,
+                                gap_floor,
+                                after_seq,
+                                end_seq,
+                                last_resize_seq,
+                                bytes,
+                                ranges,
+                                start,
+                                gap,
+                            }
+                        }
+                        None => {
+                            let ledger: Vec<_> = hub.resize_ledger.iter().cloned().collect();
+                            let (bytes, ranges, start, _, _) =
+                                hub.buffer.snapshot_after_ranges(None, &ledger);
+                            DeepScrollPlan::FullRebuild {
+                                cache,
+                                #[cfg(test)]
+                                rebuilds: Arc::clone(&hub.deep_scroll_rebuilds),
+                                initial_size,
+                                retained_start,
+                                gap_floor,
+                                end_seq,
+                                last_resize_seq,
+                                bytes,
+                                ranges,
+                                start,
+                            }
+                        }
+                    }
+                }
+            };
+
+            let frame = match plan {
+                DeepScrollPlan::Primary(frame) => frame,
+                DeepScrollPlan::CacheHit { cache } => {
+                    let mut guard = cache.lock();
+                    let Some(cached) = guard.as_mut() else {
+                        continue;
+                    };
+                    cached.mirror.grid_frame(back).map_err(|e| e.to_string())?
+                }
+                DeepScrollPlan::Incremental {
+                    cache,
+                    #[cfg(test)]
+                    rebuilds,
+                    initial_size,
+                    retained_start,
+                    gap_floor,
+                    after_seq,
+                    end_seq,
+                    last_resize_seq,
+                    mut bytes,
+                    ranges,
+                    start,
+                    gap,
+                } => {
+                    let effective_after = if gap.is_some() { None } else { after_seq };
+                    let cleaned_ranges =
+                        clean_replay_history(&mut bytes, start, ranges, effective_after);
+                    let mut guard = cache.lock();
+                    let can_append = gap.is_none()
+                        && guard.as_ref().is_some_and(|cached| {
+                            cached.initial_size == initial_size
+                                && cached.retained_start == retained_start
+                                && cached.gap_floor == gap_floor
+                                && cached.end_sequence == after_seq
+                        });
+                    if can_append {
+                        let cached = guard.as_mut().unwrap();
+                        feed_ranges(&mut cached.mirror, &bytes, &cleaned_ranges);
+                        cached.end_sequence = end_seq;
+                        cached.last_resize_seq = last_resize_seq;
+                        cached.mirror.grid_frame(back).map_err(|e| e.to_string())?
+                    } else if gap.is_some() {
+                        // `snapshot_after_ranges` already returned the full retained history.
+                        let (cols, rows) = initial_size;
+                        let mut transient = super::screen_mirror::ScreenMirror::new(cols, rows)
+                            .ok_or_else(|| "Grid history parser unavailable".to_string())?;
+                        transient
+                            .set_grid_history_unlimited()
+                            .map_err(|e| e.to_string())?;
+                        feed_ranges(&mut transient, &bytes, &cleaned_ranges);
+                        #[cfg(test)]
+                        rebuilds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let frame = transient.grid_frame(back).map_err(|e| e.to_string())?;
+                        *guard = Some(DeepScrollMirrorCache {
+                            initial_size,
+                            retained_start,
+                            gap_floor,
+                            end_sequence: end_seq,
+                            last_resize_seq,
+                            mirror: transient,
+                        });
+                        frame
+                    } else {
+                        // Concurrent caller updated the cache while we were computing a delta;
+                        // retry to observe the updated cache state cleanly.
+                        continue;
+                    }
+                }
+                DeepScrollPlan::FullRebuild {
+                    cache,
+                    #[cfg(test)]
+                    rebuilds,
+                    initial_size,
+                    retained_start,
+                    gap_floor,
+                    end_seq,
+                    last_resize_seq,
+                    mut bytes,
+                    ranges,
+                    start,
+                } => {
+                    // The same cleaned full replay a fresh attach hands a per-viewer parser, so
+                    // rows beyond the mirror's depth match what that viewer would have scrolled to.
+                    let cleaned_ranges = clean_replay_history(&mut bytes, start, ranges, None);
+                    let (cols, rows) = initial_size;
+                    let mut transient = super::screen_mirror::ScreenMirror::new(cols, rows)
+                        .ok_or_else(|| "Grid history parser unavailable".to_string())?;
+                    transient
+                        .set_grid_history_unlimited()
+                        .map_err(|e| e.to_string())?;
+                    feed_ranges(&mut transient, &bytes, &cleaned_ranges);
+                    #[cfg(test)]
+                    rebuilds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let frame = transient.grid_frame(back).map_err(|e| e.to_string())?;
+                    *cache.lock() = Some(DeepScrollMirrorCache {
+                        initial_size,
+                        retained_start,
+                        gap_floor,
+                        end_sequence: end_seq,
+                        last_resize_seq,
+                        mirror: transient,
+                    });
+                    frame
+                }
+            };
             return Ok(subscriber.frame(frame));
         }
-        // The same cleaned full replay a fresh attach hands a per-viewer parser, so rows beyond
-        // the mirror's depth match what that viewer would have scrolled to.
-        let (cols, rows, mut history, ranges, start) =
-            history.ok_or_else(|| "Grid history unavailable".to_string())?;
-        let ranges = clean_replay_history(&mut history, start, ranges, None);
-        let mut transient = super::screen_mirror::ScreenMirror::new(cols, rows)
-            .ok_or_else(|| "Grid history parser unavailable".to_string())?;
-        transient
-            .set_grid_history_unlimited()
-            .map_err(|e| e.to_string())?;
-        if ranges.is_empty() {
-            transient.feed_replay(&history);
-        } else {
-            for range in ranges {
-                if let (Some(cols), Some(rows)) = (range.cols, range.rows) {
-                    transient.resize(cols, rows);
-                }
-                transient.feed_replay(&history[range.start..range.end]);
-            }
-        }
-        let frame = transient
-            .grid_frame(subscriber.scrollback())
-            .map_err(|e| e.to_string())?;
-        Ok(subscriber.frame(frame))
     }
 
     /// The session's bracketed paste mode, for a viewer whose rows are held in history.
@@ -3072,6 +3289,9 @@ impl TerminalOutputHub {
             published_bytes: 0,
             log_offset: None,
             screen: screen.map(parking_lot::Mutex::new),
+            deep_scroll_cache: Arc::new(parking_lot::Mutex::new(None)),
+            #[cfg(test)]
+            deep_scroll_rebuilds: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             daemon_query_replies_enabled: false,
             remote_host_answers_vt_queries: false,
             native_query_owners: 0,
@@ -6600,5 +6820,203 @@ mod tests {
         assert_eq!(attachment.snapshot.history, history);
         assert_eq!(mapped[0].start, 0);
         assert_eq!(mapped[0].end, history.len());
+    }
+
+    struct TestGridSink {
+        back: usize,
+    }
+
+    impl GridFrameSink for TestGridSink {
+        type Frame = super::screen_mirror::MirrorFrame;
+
+        fn scrollback(&self) -> usize {
+            self.back
+        }
+
+        fn frame(&mut self, frame: super::screen_mirror::MirrorFrame) -> Self::Frame {
+            frame
+        }
+    }
+
+    #[test]
+    fn deep_scroll_grid_frame_caches_and_advances_incrementally_with_full_parity() {
+        let hub = TerminalOutputHub::default();
+        let _rx = hub.register_session("deep-scroll");
+        // Cap primary mirror scrollback to a tiny byte budget so deep scrollback exercises
+        // the unlimited-history fallback path reliably.
+        {
+            let session_hub = hub.sessions.read().get("deep-scroll").cloned().unwrap();
+            let guard = session_hub.read();
+            guard
+                .screen
+                .as_ref()
+                .unwrap()
+                .lock()
+                .set_scrollback_limit_bytes(4_096);
+        }
+
+        for i in 0..400usize {
+            hub.publish(
+                "deep-scroll",
+                format!("HIST-LINE-{i:04}: payload-data-for-scrollback-parity\r\n").into_bytes(),
+            );
+        }
+
+        let primary_rows = {
+            let session_hub = hub.sessions.read().get("deep-scroll").cloned().unwrap();
+            let guard = session_hub.read();
+            guard
+                .screen
+                .as_ref()
+                .unwrap()
+                .lock()
+                .grid_history_rows()
+                .unwrap()
+        };
+        let deep_back = primary_rows + 50;
+        let mut sink = TestGridSink { back: deep_back };
+
+        // First deep-scroll call performs 1 full rebuild.
+        let frame1 = hub.grid_frame("deep-scroll", &mut sink).unwrap();
+        let rebuilds_after_first = {
+            let session_hub = hub.sessions.read().get("deep-scroll").cloned().unwrap();
+            session_hub
+                .read()
+                .deep_scroll_rebuilds
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(rebuilds_after_first, 1);
+
+        // Repeated call with no new output -> pure cache hit (0 rebuilds).
+        let frame1_hit = hub.grid_frame("deep-scroll", &mut sink).unwrap();
+        assert_eq!(frame1.lines, frame1_hit.lines);
+
+        // Live PTY chunks arrive while scrolled back -> incremental append (still 1 rebuild total!).
+        for i in 0..25usize {
+            hub.publish(
+                "deep-scroll",
+                format!("LIVE-CHUNK-{i:02}: streaming output while scrolled back\r\n").into_bytes(),
+            );
+            let _ = hub.grid_frame("deep-scroll", &mut sink).unwrap();
+        }
+        let rebuilds_after_live = {
+            let session_hub = hub.sessions.read().get("deep-scroll").cloned().unwrap();
+            session_hub
+                .read()
+                .deep_scroll_rebuilds
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(
+            rebuilds_after_live, 1,
+            "live PTY chunks must advance cached deep-scroll mirror incrementally without full rebuilds"
+        );
+
+        // Verify bit-for-bit parity against a fresh uncached full replay.
+        let cached_frame = hub.grid_frame("deep-scroll", &mut sink).unwrap();
+        {
+            let session_hub = hub.sessions.read().get("deep-scroll").cloned().unwrap();
+            *session_hub.read().deep_scroll_cache.lock() = None;
+        }
+        let fresh_frame = hub.grid_frame("deep-scroll", &mut sink).unwrap();
+        assert_eq!(cached_frame.cols, fresh_frame.cols);
+        assert_eq!(cached_frame.rows, fresh_frame.rows);
+        assert_eq!(cached_frame.wrapped, fresh_frame.wrapped);
+        assert_eq!(cached_frame.lines, fresh_frame.lines);
+
+        // Bad condition: replay gap invalidates cache and triggers a clean rebuild.
+        hub.publish_gap("deep-scroll");
+        hub.publish("deep-scroll", b"POST-GAP-LINE\r\n".to_vec());
+        let _ = hub.grid_frame("deep-scroll", &mut sink).unwrap();
+        let rebuilds_after_gap = {
+            let session_hub = hub.sessions.read().get("deep-scroll").cloned().unwrap();
+            session_hub
+                .read()
+                .deep_scroll_rebuilds
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert!(
+            rebuilds_after_gap >= 3,
+            "replay gap must invalidate deep-scroll cache and rebuild cleanly"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_deep_scroll_grid_frame_cache() {
+        let hub = TerminalOutputHub::default();
+        let _rx = hub.register_session("bench-deep-scroll");
+        {
+            let session_hub = hub
+                .sessions
+                .read()
+                .get("bench-deep-scroll")
+                .cloned()
+                .unwrap();
+            let guard = session_hub.read();
+            guard
+                .screen
+                .as_ref()
+                .unwrap()
+                .lock()
+                .set_scrollback_limit_bytes(4_096);
+        }
+
+        // Seed ~1 MiB of scrollback history.
+        let line = "X".repeat(78) + "\r\n";
+        for _ in 0..12_000usize {
+            hub.publish("bench-deep-scroll", line.as_bytes().to_vec());
+        }
+
+        let primary_rows = {
+            let session_hub = hub
+                .sessions
+                .read()
+                .get("bench-deep-scroll")
+                .cloned()
+                .unwrap();
+            let guard = session_hub.read();
+            guard
+                .screen
+                .as_ref()
+                .unwrap()
+                .lock()
+                .grid_history_rows()
+                .unwrap()
+        };
+        let mut sink = TestGridSink {
+            back: primary_rows + 100,
+        };
+        // Prime cache.
+        let _ = hub.grid_frame("bench-deep-scroll", &mut sink).unwrap();
+
+        let chunks = 50usize;
+        let t0 = std::time::Instant::now();
+        for i in 0..chunks {
+            hub.publish(
+                "bench-deep-scroll",
+                format!("live-line-{i:04}\r\n").into_bytes(),
+            );
+            let _ = hub.grid_frame("bench-deep-scroll", &mut sink).unwrap();
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let rebuilds = {
+            let session_hub = hub
+                .sessions
+                .read()
+                .get("bench-deep-scroll")
+                .cloned()
+                .unwrap();
+            session_hub
+                .read()
+                .deep_scroll_rebuilds
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        println!(
+            "10WH_BENCH terminal_deep_scroll_grid_frame chunks={} rebuilds={} elapsed_ms={:.3} per_chunk_ms={:.4}",
+            chunks,
+            rebuilds,
+            elapsed_ms,
+            elapsed_ms / chunks as f64
+        );
     }
 }

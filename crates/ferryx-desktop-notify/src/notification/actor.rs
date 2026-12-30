@@ -111,6 +111,10 @@ const PAIRED_OWNER_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long after a lookup the daemon did not answer the next one starts.
 const PAIRED_OWNER_RETRY: Duration = Duration::from_secs(30);
 
+/// Trailing coalescing window for writing `notification-diagnostics.json` on event bursts.
+/// Explicit `GetDiagnostics` calls and actor shutdown flush immediately without waiting.
+const DIAGNOSTICS_WRITE_DEBOUNCE: Duration = Duration::from_secs(2);
+
 /// The session a paired pane's proxy id (`daemon-session:<hash>`) stands for, as the machine that
 /// runs it names it. The UI and the paired host's own reports use this id, never the proxy's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -966,24 +970,23 @@ async fn run_actor_loop<R, W, P>(
         });
     }
 
-    // Coalescing diagnostics snapshot writer.
+    // Coalescing diagnostics snapshot writer with trailing debounce on event bursts
+    // and immediate flush on explicit GetDiagnostics or actor shutdown.
     let diag_pending = Arc::new(Mutex::new(None::<NotificationDiagnostics>));
     let diag_notify = Arc::new(Notify::new());
+    let diag_flush = Arc::new(Notify::new());
     if let Some(path) = diagnostics_path {
         let pending = Arc::clone(&diag_pending);
         let notify = Arc::clone(&diag_notify);
+        let flush = Arc::clone(&diag_flush);
         let cancel = shutdown.clone();
         tauri::async_runtime::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    _ = notify.notified() => {}
-                }
-                loop {
-                    let next = pending.lock().take();
-                    let Some(diag) = next else { break };
-                    let p = path.clone();
+            let persist_latest = |pending: &Arc<Mutex<Option<NotificationDiagnostics>>>,
+                                  path: &PathBuf| {
+                let next = pending.lock().take();
+                let p = path.clone();
+                async move {
+                    let Some(diag) = next else { return };
                     let _ = run_blocking(move || {
                         if let Err(err) = settings_store::save_diagnostics_to_path(&p, &diag) {
                             tracing::debug!(%err, "failed to persist notification diagnostics");
@@ -991,9 +994,39 @@ async fn run_actor_loop<R, W, P>(
                         Ok(())
                     })
                     .await;
-                    if cancel.is_cancelled() {
-                        return;
+                }
+            };
+            loop {
+                let mut immediate = false;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        persist_latest(&pending, &path).await;
+                        break;
                     }
+                    _ = flush.notified() => {
+                        immediate = true;
+                    }
+                    _ = notify.notified() => {}
+                }
+                if pending.lock().is_none() {
+                    continue;
+                }
+                if !immediate {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            persist_latest(&pending, &path).await;
+                            break;
+                        }
+                        _ = flush.notified() => {}
+                        _ = tokio::time::sleep(DIAGNOSTICS_WRITE_DEBOUNCE) => {}
+                    }
+                }
+                persist_latest(&pending, &path).await;
+                if cancel.is_cancelled() {
+                    persist_latest(&pending, &path).await;
+                    break;
                 }
             }
         });
@@ -1164,7 +1197,7 @@ async fn run_actor_loop<R, W, P>(
                             cached_perm_summary.clone(),
                         );
                         let diag_pending = Arc::clone(&diag_pending);
-                        let diag_notify = Arc::clone(&diag_notify);
+                        let diag_flush = Arc::clone(&diag_flush);
                         let weak_tx = self_weak_tx.clone();
                         tauri::async_runtime::spawn(async move {
                             let status = run_blocking(|| Ok(query_fresh_permission_status()))
@@ -1176,7 +1209,7 @@ async fn run_actor_loop<R, W, P>(
                                 let _ = tx.send(ActorCmd::PermissionSummaryRefreshed(summary));
                             }
                             *diag_pending.lock() = Some(diag.clone());
-                            diag_notify.notify_one();
+                            diag_flush.notify_one();
                             let _ = reply.send(diag);
                         });
                     }
@@ -4504,5 +4537,38 @@ mod tests {
             drop(actor);
             server_task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn actor_get_diagnostics_flushes_immediately_during_burst() {
+        let (_app, actor, dir) = test_actor();
+        for i in 0..20 {
+            actor
+                .submit_mail_alert(
+                    "acct-burst".into(),
+                    format!("msg-{i}"),
+                    format!("ep-{i}"),
+                    false,
+                    format!("Subject {i}"),
+                    "Body".into(),
+                    None,
+                )
+                .await;
+        }
+        let diag = actor.get_diagnostics().await;
+        assert!(diag.revision >= 20);
+        let diagnostics_file = dir.path().join("notification-diagnostics.json");
+        tokio::time::timeout(Duration::from_millis(1_000), async {
+            while !diagnostics_file.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(
+            "GetDiagnostics must flush diagnostics file immediately without waiting for debounce",
+        );
+        let raw = std::fs::read_to_string(&diagnostics_file).unwrap();
+        let persisted: NotificationDiagnostics = serde_json::from_str(&raw).unwrap();
+        assert!(persisted.revision >= 20);
     }
 }
