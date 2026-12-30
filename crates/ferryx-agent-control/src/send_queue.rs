@@ -613,11 +613,20 @@ impl SendQueueStore {
                 let declined =
                     held.mode == SendMode::Now && matches!(held.status, SendStatus::Failed { .. });
                 if !declined {
+                    let same_conversation = match (
+                        held.expected_conversation_id.as_deref(),
+                        row.expected_conversation_id.as_deref(),
+                    ) {
+                        (Some(a), Some(b)) => a == b,
+                        // A send queued before the pane reported its conversation (or replayed
+                        // without one) is still the same send once the conversation is known.
+                        _ => true,
+                    };
                     let same = held.session_id == row.session_id
                         && held.text == row.text
                         && held.mode == row.mode
                         && held.submitted_by_device_id == row.submitted_by_device_id
-                        && held.expected_conversation_id == row.expected_conversation_id;
+                        && same_conversation;
                     return Ok(same.then_some(held));
                 }
             }
@@ -2696,6 +2705,37 @@ mod tests {
             "another sender's replay never takes over the row"
         );
         assert_eq!(queue.rows().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_replay_after_conversation_is_learned_returns_the_existing_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = SendQueueStore::new(Arc::new(
+            CompanionStateStore::open(dir.path().join("state.json")).unwrap(),
+        ));
+        let first = queue
+            .enqueue(&send("r-learn", SendMode::AfterTurn), None, 0, 10)
+            .unwrap();
+        let mut with_conv = send("r-learn", SendMode::AfterTurn);
+        with_conv.expected_conversation_id = Some("conv-1".into());
+        let replayed = queue.enqueue(&with_conv, None, 0, 11).unwrap();
+        assert_eq!(replayed.created_at_ms, first.created_at_ms);
+
+        let mut bound = send("r-bound", SendMode::AfterTurn);
+        bound.expected_conversation_id = Some("conv-1".into());
+        queue.enqueue(&bound, None, 0, 12).unwrap();
+        assert!(
+            queue
+                .enqueue(&send("r-bound", SendMode::AfterTurn), None, 0, 13)
+                .is_ok(),
+            "replay without conversation matches the bound row"
+        );
+        let mut other_conv = send("r-bound", SendMode::AfterTurn);
+        other_conv.expected_conversation_id = Some("conv-2".into());
+        assert!(matches!(
+            queue.enqueue(&other_conv, None, 0, 14),
+            Err(SendQueueError::RequestConflict)
+        ));
     }
 
     #[test]

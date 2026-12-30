@@ -2022,6 +2022,12 @@ impl Messages {
                 self.progress(request_id).await
             }
             Handover::Queued { reason } => self.note(request_id, &reason).await,
+            Handover::Refused { code, message } if code == "REQUEST_CONFLICT" => {
+                // The daemon already holds a send under this request id; resetting to `accepted`
+                // would regenerate the context block and conflict forever.
+                self.settle_alone(request_id, &format!("{code}: {message}"))
+                    .await
+            }
             Handover::Refused { code, message } => {
                 // Nothing was typed: it waits as a message of its own.
                 sqlx::query(
@@ -2967,6 +2973,26 @@ impl Messages {
                 Ok(())
             }
             Handover::Queued { reason } => self.note(&leader.request_id, &reason).await,
+            Handover::Refused { code, message } if code == "REQUEST_CONFLICT" => {
+                // The daemon already holds a send under this request id; resetting to `accepted`
+                // would regenerate the context block and conflict forever.
+                tracing::warn!(
+                    session = %live.session,
+                    request_id = %leader.request_id,
+                    code,
+                    message,
+                    "a supervisor message conflicted with an existing daemon send; settling as unknown"
+                );
+                self.settle(
+                    leader,
+                    TurnOutcome::Unknown {
+                        reason: Some(format!("{code}: {message}")),
+                    },
+                    TurnEnd::Unknown,
+                    None,
+                )
+                .await
+            }
             Handover::Refused { code, message } => {
                 let mut tx = self.pool.begin().await?;
                 sqlx::query(

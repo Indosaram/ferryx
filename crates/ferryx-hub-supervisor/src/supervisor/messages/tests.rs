@@ -276,6 +276,27 @@ async fn a_refused_handover_keeps_its_place_ahead_of_later_messages() {
 }
 
 #[tokio::test]
+async fn a_request_conflict_handover_settles_uncertain_without_blocking_later_messages() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "first")).await.unwrap();
+    route.submit(owner_says("o2", "second")).await.unwrap();
+    rig.host.state().answers.push_back(Handover::Refused {
+        code: "REQUEST_CONFLICT".to_owned(),
+        message: "the request id already names another message".to_owned(),
+    });
+
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Uncertain);
+    assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
+    assert_eq!(
+        handed_ids(&rig.host),
+        vec!["o1".to_owned(), "o2".to_owned()],
+        "the conflicted message is never retried and does not block later ones"
+    );
+}
+
+#[tokio::test]
 async fn stop_ends_only_its_sessions_turn_and_only_for_its_sender_or_the_owner() {
     let rig = rig(true).await;
     let route = route_of(&rig);
