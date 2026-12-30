@@ -21,11 +21,7 @@ import { AddProjectDialog, AddWorktreeDialog, RemoveProjectDialog, type Worktree
 import { ExternalWorktreeImportDialog } from "./components/ExternalWorktreeImportDialog";
 import { useExternalWorktreePrompt } from "./state/useExternalWorktreePrompt";
 import { Sidebar, type SidebarShortcutViewState } from "./components/Sidebar";
-const SupervisorBotHost = lazy(() =>
-  import("./components/supervisorBots/SupervisorBotHost").then((m) => ({
-    default: m.SupervisorBotHost,
-  })),
-);
+import { SupervisorBotHost } from "./components/supervisorBots/SupervisorBotHost";
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
 const LocalChatPane = lazy(() =>
@@ -36,11 +32,8 @@ import { RemoteBrowserPickerDialog } from "./components/RemoteBrowserPickerDialo
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
+import { RemoteHostConnection } from "./remote/RemoteApp";
 import { RemoteBrowserSharingIndicator } from "./components/RemoteBrowserSharingIndicator";
-
-const RemoteHostConnection = lazy(() =>
-  import("./remote/RemoteApp").then((m) => ({ default: m.RemoteHostConnection })),
-);
 import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remoteHostStore";
 import { pairedHostInventory } from "./lib/pairedHostInventory";
 import { WorktreeDeleteDialog } from "./components/WorktreeDeleteDialog";
@@ -8794,16 +8787,14 @@ function WorkspaceApp({
         isMac={isMacPlatform}
       />
       {activityMode === "supervisor" ? (
-        <Suspense fallback={null}>
-          <SupervisorBotHost
-            layout="workspace"
-            visible={true}
-            onFocusSession={handleFocusSupervisorSession}
-            workspaceId={activeProject.workspaceId}
-            registeredWorkspaceId={registeredProjectId}
-            trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
-          />
-        </Suspense>
+        <SupervisorBotHost
+          layout="workspace"
+          visible={true}
+          onFocusSession={handleFocusSupervisorSession}
+          workspaceId={activeProject.workspaceId}
+          registeredWorkspaceId={registeredProjectId}
+          trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
+        />
       ) : null}
       {isSidebarOpen && worktreeDrawerMode ? (
         <ActivitySidebar
@@ -8919,14 +8910,12 @@ function WorkspaceApp({
         {!activeRemoteHost ? <DesktopSupervisorSetupBanner projects={setupProjects} className="mx-3 mt-2" /> : null}
         {activeRemoteHost ? (
           <div className="flex-1 flex flex-col min-h-0 bg-background overflow-hidden">
-            <Suspense fallback={null}>
-              <RemoteHostConnection
-                key={activeRemoteHost.hostId}
-                hostId={activeRemoteHost.hostId}
-                relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
-                readUrlHints={false}
-              />
-            </Suspense>
+            <RemoteHostConnection
+              key={activeRemoteHost.hostId}
+              hostId={activeRemoteHost.hostId}
+              relayUrl={activeRemoteHost.relayOrigin || activeRemoteHost.address}
+              readUrlHints={false}
+            />
           </div>
         ) : projects.length === 0 ? (
           <GettingStartedChecklist

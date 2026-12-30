@@ -12,7 +12,7 @@ import {
   resetAttentionStoreForTests,
   setAttentionSnapshotForTests,
 } from "../lib/attentionStore";
-import type { ActivityState } from "../lib/activity";
+import type { TerminalActivity } from "../lib/activity";
 
 function makeWorkspaceFixture(wsId: string, repoRoot: string, wtCount: number, tabsPerWt: number, sessionOffset: number) {
   const worktrees = Array.from({ length: wtCount }, (_, w) => ({
@@ -22,7 +22,7 @@ function makeWorkspaceFixture(wsId: string, repoRoot: string, wtCount: number, t
   }));
   const sessions: Record<string, any> = {};
   const tabs: any[] = [];
-  const activityBySessionId: Record<string, ActivityState> = {};
+  const activityBySessionId: Record<string, TerminalActivity> = {};
 
   for (let w = 0; w < wtCount; w++) {
     for (let t = 0; t < tabsPerWt; t++) {
@@ -44,7 +44,7 @@ function makeWorkspaceFixture(wsId: string, repoRoot: string, wtCount: number, t
         needsAttention: idx % 3 === 2,
         unread: idx % 5 === 0,
         updatedAt: 1_000 + idx,
-      } as unknown as ActivityState;
+      } as unknown as TerminalActivity;
     }
   }
 
@@ -176,7 +176,7 @@ describe("workspaceStore activity & attention indexing parity at scale", () => {
       needsAttention: true,
       unread: true,
       updatedAt: 123456,
-    } as unknown as ActivityState;
+    } as unknown as TerminalActivity;
     setWorkspaceSnapshot(projects[1]!.workspaceId, updatedParked as any);
     source.setInputs({
       workspaceId: projects[0]!.workspaceId,
