@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use ferryx_browser_engine_protocol::{FEATURE_CDP_EVENTS, FEATURE_CDP_SESSIONS};
+use futures_util::stream::{self, StreamExt};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -43,6 +44,8 @@ const MAX_SESSIONS: usize = 32;
 const MAX_FRAMES: usize = 64;
 /// Most frames up the owner chain an offset adds.
 const MAX_FRAME_DEPTH: usize = 16;
+/// Maximum concurrent in-flight CDP requests when fanning out across OOPIF sessions/frames.
+const FRAME_CDP_CONCURRENCY: usize = 16;
 
 async fn call_in(
     tab: &str,
@@ -277,61 +280,83 @@ fn collect_tree(
 }
 
 /// Every frame of the page: the tab's own frame tree, then each child session's (walked as
-/// they attach). The main frame comes first.
+/// they attach in bounded parallel BFS frontiers). The main frame comes first.
 async fn frame_inventory(tab: &str) -> Result<Vec<FrameInfo>, BrowserError> {
     TABS.lock().entry(tab.to_string()).or_default();
     ensure_auto_attach(tab, None).await?;
     let mut frames: Vec<FrameInfo> = Vec::new();
-    let mut queue: Vec<Option<String>> = vec![None];
-    let mut index = 0;
-    while index < queue.len() && index < MAX_SESSIONS {
-        let session = queue[index].clone();
-        index += 1;
-        let owner = session
-            .as_ref()
-            .and_then(|session| {
-                TABS.lock()
-                    .get(tab)?
-                    .sessions
-                    .get(session)
-                    .map(|child| child.parent.clone())
+    let mut seen: HashSet<Option<String>> = HashSet::from([None]);
+    let mut frontier: Vec<Option<String>> = vec![None];
+    let mut walked = 0usize;
+    while !frontier.is_empty() && walked < MAX_SESSIONS {
+        let take = frontier.len().min(MAX_SESSIONS - walked);
+        let batch: Vec<Option<String>> = frontier.drain(..take).collect();
+        walked += batch.len();
+        let mut results: Vec<(
+            usize,
+            Option<String>,
+            Option<String>,
+            Result<Value, BrowserError>,
+        )> = stream::iter(batch.into_iter().enumerate())
+            .map(|(idx, session)| async move {
+                let owner = session
+                    .as_ref()
+                    .and_then(|session| {
+                        TABS.lock()
+                            .get(tab)?
+                            .sessions
+                            .get(session)
+                            .map(|child| child.parent.clone())
+                    })
+                    .flatten();
+                if session.is_some() {
+                    // A child session that cannot be walked (it detached meanwhile) is skipped.
+                    if let Err(error) = ensure_auto_attach(tab, session.as_deref()).await {
+                        return (idx, session, owner, Err(error));
+                    }
+                }
+                let tree = call_in(tab, session.as_deref(), "Page.getFrameTree", json!({})).await;
+                (idx, session, owner, tree)
             })
-            .flatten();
-        if session.is_some() {
-            // A child session that cannot be walked (it detached meanwhile) is skipped.
-            if ensure_auto_attach(tab, session.as_deref()).await.is_err() {
-                continue;
+            .buffer_unordered(FRAME_CDP_CONCURRENCY)
+            .collect()
+            .await;
+        results.sort_by_key(|(idx, _, _, _)| *idx);
+        let mut next_frontier: Vec<Option<String>> = Vec::new();
+        for (_, session, owner, tree) in results {
+            let tree = match tree {
+                Ok(tree) => tree,
+                Err(error) if session.is_none() => return Err(error),
+                Err(_) => continue,
+            };
+            collect_tree(
+                &tree["frameTree"],
+                session.as_deref(),
+                owner.as_deref(),
+                true,
+                &mut frames,
+            );
+            let mut children: Vec<String> = TABS
+                .lock()
+                .get(tab)
+                .map(|state| {
+                    state
+                        .sessions
+                        .iter()
+                        .filter(|(_, child)| child.parent == session)
+                        .map(|(id, _)| id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            children.sort();
+            for child in children {
+                let key = Some(child);
+                if seen.insert(key.clone()) {
+                    next_frontier.push(key);
+                }
             }
         }
-        let tree = match call_in(tab, session.as_deref(), "Page.getFrameTree", json!({})).await {
-            Ok(tree) => tree,
-            Err(error) if session.is_none() => return Err(error),
-            Err(_) => continue,
-        };
-        collect_tree(
-            &tree["frameTree"],
-            session.as_deref(),
-            owner.as_deref(),
-            true,
-            &mut frames,
-        );
-        let children: Vec<String> = TABS
-            .lock()
-            .get(tab)
-            .map(|state| {
-                state
-                    .sessions
-                    .iter()
-                    .filter(|(_, child)| child.parent == session)
-                    .map(|(id, _)| id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for child in children {
-            if !queue.contains(&Some(child.clone())) {
-                queue.push(Some(child));
-            }
-        }
+        frontier = next_frontier;
     }
     // A frame listed by its parent's process and by its own session is kept once, as the root
     // of its own session (where scripts can run in it), with the parent the other listing named.
@@ -392,7 +417,9 @@ pub struct FrameObservation {
 }
 
 /// Enters each frame of another origin than its parent and observes it in its own isolated
-/// world. `max` bounds the elements added; `text` runs the text-mode observe with that budget.
+/// world (fanning out frame evaluations with bounded concurrency while assembling results in
+/// deterministic inventory order). `max` bounds the elements added; `text` runs the text-mode
+/// observe with that budget.
 pub async fn observe_frames(
     tab: &str,
     max: u32,
@@ -404,8 +431,17 @@ pub async fn observe_frames(
         .map(|frame| (frame.id.as_str(), frame.origin.as_str()))
         .collect();
     let main_id = inventory.first().map(|frame| frame.id.clone());
-    let mut out = FrameObservation::default();
-    let mut remaining = max;
+    let script = match text {
+        Some(chars) => observe::observe_text_script(true, Some(chars)),
+        None => observe::observe_script(true),
+    };
+    struct PendingFrame {
+        key: String,
+        entry: BrowserAutomationFrame,
+        needs_eval: bool,
+    }
+    let mut pending: Vec<PendingFrame> = Vec::new();
+    let mut eval_tasks: Vec<(usize, String, FrameRoute)> = Vec::new();
     for frame in &inventory {
         if Some(&frame.id) == main_id.as_ref() {
             continue;
@@ -447,33 +483,74 @@ pub async fn observe_frames(
         };
         if !frame_origin_granted(&grant_url(&frame.origin, &frame.url), GrantScope::Read) {
             entry.reason = Some(AutomationLimit::FrameGrantRequired);
-            out.frames.push(entry);
+            pending.push(PendingFrame {
+                key,
+                entry,
+                needs_eval: false,
+            });
+            continue;
+        }
+        if max == 0 {
+            pending.push(PendingFrame {
+                key,
+                entry,
+                needs_eval: true,
+            });
+            continue;
+        }
+        let route = route_by_id(tab, &frame.id)?;
+        let idx = pending.len();
+        pending.push(PendingFrame {
+            key,
+            entry,
+            needs_eval: true,
+        });
+        eval_tasks.push((idx, frame.id.clone(), route));
+    }
+    let eval_results = stream::iter(eval_tasks.into_iter())
+        .map(|(idx, frame_id, route)| {
+            let script = script.clone();
+            async move {
+                let res = eval_in_frame(tab, &route, &script)
+                    .await
+                    .and_then(|raw| observe::parse_observation(&raw));
+                (idx, frame_id, res)
+            }
+        })
+        .buffer_unordered(FRAME_CDP_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    let mut results_by_idx: HashMap<usize, _> = eval_results
+        .into_iter()
+        .map(|(idx, frame_id, res)| (idx, (frame_id, res)))
+        .collect();
+    let mut out = FrameObservation::default();
+    let mut remaining = max;
+    for (idx, mut item) in pending.into_iter().enumerate() {
+        if !item.needs_eval {
+            out.frames.push(item.entry);
             continue;
         }
         if remaining == 0 {
             out.truncated = true;
-            out.frames.push(entry);
+            out.frames.push(item.entry);
             continue;
         }
-        let script = match text {
-            Some(chars) => observe::observe_text_script(true, Some(chars)),
-            None => observe::observe_script(true),
+        let Some((frame_id, result)) = results_by_idx.remove(&idx) else {
+            out.frames.push(item.entry);
+            continue;
         };
-        let route = route_by_id(tab, &frame.id)?;
-        let observation = match eval_in_frame(tab, &route, &script)
-            .await
-            .and_then(|raw| observe::parse_observation(&raw))
-        {
+        let observation = match result {
             Ok(observation) => observation,
             Err(error) => {
-                tracing::debug!(%tab, frame = %frame.id, %error, "a cross-origin frame could not be observed");
-                entry.reason = Some(AutomationLimit::FrameUnsupported);
-                out.frames.push(entry);
+                tracing::debug!(%tab, frame = %frame_id, %error, "a cross-origin frame could not be observed");
+                item.entry.reason = Some(AutomationLimit::FrameUnsupported);
+                out.frames.push(item.entry);
                 continue;
             }
         };
-        entry.entered = true;
-        entry.frame = Some(key.clone());
+        item.entry.entered = true;
+        item.entry.frame = Some(item.key.clone());
         out.truncated |= observation.truncated;
         for mut element in observation.elements {
             if remaining == 0 {
@@ -481,16 +558,17 @@ pub async fn observe_frames(
                 break;
             }
             remaining -= 1;
-            element.reference = observe::frame_ref(&key, &element.reference);
+            element.reference = observe::frame_ref(&item.key, &element.reference);
             out.elements.push(element);
         }
         if text.is_some() && !observation.text.is_empty() {
             out.text.push(format!(
-                "[frame {key}]\n{}\n[/frame]",
-                prefix_text_refs(&observation.text, &key)
+                "[frame {}]\n{}\n[/frame]",
+                item.key,
+                prefix_text_refs(&observation.text, &item.key)
             ));
         }
-        out.frames.push(entry);
+        out.frames.push(item.entry);
         // Same-origin frames inside it that its observe entered.
         out.frames.extend(
             observation
@@ -808,7 +886,11 @@ struct RequestRecord {
 struct NetworkLog {
     enabled: HashSet<Option<String>>,
     records: VecDeque<RequestRecord>,
+    /// Maps `(session, request_id)` to sequence number (`base_seq + ring_index`) for O(1) lookup.
+    index: HashMap<(Option<String>, String), u64>,
+    base_seq: u64,
     dropped: u64,
+    generation: u64,
 }
 
 fn headers(value: &Value) -> Map<String, Value> {
@@ -817,10 +899,15 @@ fn headers(value: &Value) -> Map<String, Value> {
 
 impl NetworkLog {
     fn find(&mut self, session: Option<&str>, id: &str) -> Option<&mut RequestRecord> {
-        self.records
-            .iter_mut()
-            .rev()
-            .find(|record| record.id == id && record.session.as_deref() == session)
+        let key = (session.map(str::to_string), id.to_string());
+        let seq = *self.index.get(&key)?;
+        let idx = usize::try_from(seq.checked_sub(self.base_seq)?).ok()?;
+        let record = self.records.get_mut(idx)?;
+        if record.id == id && record.session.as_deref() == session {
+            Some(record)
+        } else {
+            None
+        }
     }
 
     fn record(&mut self, session: Option<&str>, method: &str, params: &Value) {
@@ -842,11 +929,22 @@ impl NetworkLog {
                 }
                 let request = &params["request"];
                 if self.records.len() >= NETWORK_CAPACITY {
-                    self.records.pop_front();
+                    if let Some(evicted) = self.records.pop_front() {
+                        let evicted_seq = self.base_seq;
+                        let evicted_key = (evicted.session, evicted.id);
+                        if self.index.get(&evicted_key) == Some(&evicted_seq) {
+                            self.index.remove(&evicted_key);
+                        }
+                        self.base_seq = self.base_seq.wrapping_add(1);
+                    }
                     self.dropped += 1;
                 }
+                let seq = self.base_seq.wrapping_add(self.records.len() as u64);
+                let session_owned = session.map(str::to_string);
+                self.index
+                    .insert((session_owned.clone(), id.to_string()), seq);
                 self.records.push_back(RequestRecord {
-                    session: session.map(str::to_string),
+                    session: session_owned,
                     id: id.to_string(),
                     url: request
                         .get("url")
@@ -870,6 +968,7 @@ impl NetworkLog {
                     request_headers: headers(&request["headers"]),
                     ..RequestRecord::default()
                 });
+                self.generation = self.generation.wrapping_add(1);
             }
             "Network.responseReceived" => {
                 if let Some(record) = self.find(session, id) {
@@ -886,6 +985,7 @@ impl NetworkLog {
                     if let Some(kind) = params.get("type").and_then(Value::as_str) {
                         record.resource_type = Some(kind.to_string());
                     }
+                    self.generation = self.generation.wrapping_add(1);
                 }
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
@@ -916,11 +1016,21 @@ impl NetworkLog {
                             error.to_string()
                         });
                     }
+                    self.generation = self.generation.wrapping_add(1);
                 }
             }
             _ => {}
         }
     }
+}
+
+/// Returns a monotonic counter incremented on every network ring mutation for `tab`.
+/// Callers polling `network_list` can skip redundant ring clones and redaction when unchanged.
+pub fn network_generation(tab: &str) -> u64 {
+    TABS.lock()
+        .get(tab)
+        .map(|state| state.network.generation)
+        .unwrap_or(0)
 }
 
 /// One request as `network list` reports it: URL and headers redacted (credentials, cookies and
@@ -966,8 +1076,9 @@ pub struct NetworkListing {
     pub started_now: bool,
 }
 
-/// Starts recording in the tab and every child session not yet recording. Returns whether the
-/// tab's own session started now.
+/// Starts recording in the tab and every child session not yet recording (fanning out child
+/// `Network.enable` calls with bounded concurrency). Returns whether the tab's own session
+/// started now.
 async fn ensure_network(tab: &str) -> Result<bool, BrowserError> {
     require(tab, FEATURE_CDP_EVENTS)?;
     TABS.lock().entry(tab.to_string()).or_default();
@@ -978,26 +1089,46 @@ async fn ensure_network(tab: &str) -> Result<bool, BrowserError> {
             sessions.extend(state.sessions.keys().cloned().map(Some));
         }
     }
+    let to_enable: Vec<Option<String>> = {
+        let tabs = TABS.lock();
+        let state = tabs.get(tab);
+        sessions
+            .into_iter()
+            .filter(|session| !state.is_some_and(|state| state.network.enabled.contains(session)))
+            .collect()
+    };
+    if to_enable.is_empty() {
+        return Ok(false);
+    }
+    let results: Vec<(Option<String>, Result<Value, BrowserError>)> =
+        stream::iter(to_enable.into_iter())
+            .map(|session| async move {
+                let res = call_in(tab, session.as_deref(), "Network.enable", json!({})).await;
+                (session, res)
+            })
+            .buffer_unordered(FRAME_CDP_CONCURRENCY)
+            .collect()
+            .await;
     let mut started_now = false;
-    for session in sessions {
-        let enabled = TABS
-            .lock()
-            .get(tab)
-            .is_some_and(|state| state.network.enabled.contains(&session));
-        if enabled {
-            continue;
-        }
-        match call_in(tab, session.as_deref(), "Network.enable", json!({})).await {
+    let mut main_err: Option<BrowserError> = None;
+    let mut tabs = TABS.lock();
+    let mut state = tabs.get_mut(tab);
+    for (session, result) in results {
+        match result {
             Ok(_) => {
                 started_now |= session.is_none();
-                if let Some(state) = TABS.lock().get_mut(tab) {
+                if let Some(state) = state.as_mut() {
                     state.network.enabled.insert(session);
                 }
             }
-            Err(error) if session.is_none() => return Err(error),
+            Err(error) if session.is_none() => main_err = Some(error),
             // A child session that went away meanwhile.
             Err(_) => {}
         }
+    }
+    drop(tabs);
+    if let Some(error) = main_err {
+        return Err(error);
     }
     Ok(started_now)
 }
@@ -1014,6 +1145,9 @@ fn session_grant_url(state: &TabState, session: &str) -> Option<String> {
 
 /// The most recent requests (`limit`, at most [`NETWORK_CAPACITY`]), oldest first. Recording
 /// starts with the first call on a tab; `clear` empties the log after reading it.
+///
+/// Slices to at most `limit` raw records while holding `TABS` and runs all secret redaction
+/// outside the global mutex so other tabs' CDP event ingestion is never blocked.
 pub async fn network_list(
     tab: &str,
     limit: Option<usize>,
@@ -1023,48 +1157,59 @@ pub async fn network_list(
     let limit = limit
         .unwrap_or(DEFAULT_NETWORK_LIST)
         .clamp(1, NETWORK_CAPACITY);
-    let mut tabs = TABS.lock();
-    let state = tabs
-        .get_mut(tab)
-        .ok_or_else(|| BrowserError::NotFound(tab.to_string()))?;
-    let mut withheld = 0;
-    let mut granted: HashMap<String, bool> = HashMap::new();
-    let mut entries = Vec::new();
-    for record in state.network.records.iter() {
-        if let Some(session) = record.session.as_deref() {
-            let allowed = *granted.entry(session.to_string()).or_insert_with(|| {
-                session_grant_url(state, session)
-                    .is_some_and(|url| frame_origin_granted(&url, GrantScope::Read))
-            });
-            if !allowed {
-                withheld += 1;
-                continue;
+    let (raw_newest_first, dropped, withheld) = {
+        let mut tabs = TABS.lock();
+        let state = tabs
+            .get_mut(tab)
+            .ok_or_else(|| BrowserError::NotFound(tab.to_string()))?;
+        let mut withheld = 0usize;
+        let mut granted: HashMap<String, bool> = HashMap::new();
+        let mut selected: Vec<RequestRecord> = Vec::with_capacity(limit);
+        for record in state.network.records.iter().rev() {
+            if let Some(session) = record.session.as_deref() {
+                let allowed = *granted.entry(session.to_string()).or_insert_with(|| {
+                    session_grant_url(state, session)
+                        .is_some_and(|url| frame_origin_granted(&url, GrantScope::Read))
+                });
+                if !allowed {
+                    withheld += 1;
+                    continue;
+                }
+            }
+            if selected.len() < limit {
+                selected.push(record.clone());
             }
         }
-        entries.push(NetworkEntry {
-            id: record.id.clone(),
+        let dropped = state.network.dropped;
+        if clear {
+            state.network.records.clear();
+            state.network.index.clear();
+            state.network.base_seq = 0;
+            state.network.dropped = 0;
+            state.network.generation = state.network.generation.wrapping_add(1);
+        }
+        (selected, dropped, withheld)
+    };
+    let entries: Vec<NetworkEntry> = raw_newest_first
+        .into_iter()
+        .rev()
+        .map(|record| NetworkEntry {
+            id: record.id,
             url: redact::redact_url(&record.url),
-            method: record.method.clone(),
-            resource_type: record.resource_type.clone(),
+            method: record.method,
+            resource_type: record.resource_type,
             status: record.status,
-            mime_type: record.mime_type.clone(),
+            mime_type: record.mime_type,
             started_ms: record.wall_ms,
             duration_ms: record.duration_ms,
             size: record.encoded_bytes,
-            failed: record.failed.clone(),
+            failed: record.failed,
             finished: record.finished,
             from_frame: record.session.is_some(),
             request_headers: redact::redact_headers(&record.request_headers),
             response_headers: redact::redact_headers(&record.response_headers),
-        });
-    }
-    let skip = entries.len().saturating_sub(limit);
-    let entries = entries.split_off(skip);
-    let dropped = state.network.dropped;
-    if clear {
-        state.network.records.clear();
-        state.network.dropped = 0;
-    }
+        })
+        .collect();
     Ok(NetworkListing {
         entries,
         dropped,

@@ -20,6 +20,7 @@ import {
   NativeTerminalPane,
   dragDropPositionToLogical,
   resetNativeTerminalPaneForTest,
+  setNativeTerminalWheelCoalescingForTest,
   snapBoundsToDevicePixels,
 } from "./NativeTerminalPane";
 import {
@@ -789,6 +790,117 @@ describe("NativeTerminalPane bounded wheel normalization", () => {
     await act(async () => { fireEvent.wheel(view.getByTestId("native-terminal-pane"), { deltaY: 60 }); });
     expect(scrollCalls()).toEqual([]);
     expect(nativeTerminalEventMocks.onNativeTerminalScrollbar).not.toHaveBeenCalled();
+  });
+
+  it("coalesces trusted high-frequency wheel bursts into one rAF IPC with exact total rows (10WH_BENCH)", async () => {
+    setNativeTerminalWheelCoalescingForTest(true);
+    const view = await mountWheelPane();
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const rectSpy = vi.spyOn(view.getByTestId("native-terminal-viewport"), "getBoundingClientRect").mockReturnValue({
+      left: 10, top: 20, right: 810, bottom: 500, width: 800, height: 480,
+      x: 10, y: 20, toJSON: () => ({}),
+    });
+    const pane = view.getByTestId("native-terminal-pane");
+
+    const frames = 6;
+    const eventsPerFrame = 17; // ~1000Hz mouse at 60Hz display
+    const totalEvents = frames * eventsPerFrame;
+    const t0 = performance.now();
+    await act(async () => {
+      for (let f = 0; f < frames; f += 1) {
+        for (let i = 0; i < eventsPerFrame; i += 1) {
+          fireEvent.wheel(pane, { deltaY: 20, clientX: 50, clientY: 80 });
+        }
+        expect(scrollCalls()).toHaveLength(f);
+        const pending = rafCallbacks.splice(0);
+        expect(pending.length).toBeGreaterThanOrEqual(1);
+        for (const cb of pending) {
+          cb(performance.now());
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    });
+    const elapsedMs = performance.now() - t0;
+
+    const calls = scrollCalls();
+    expect(calls).toHaveLength(frames);
+    const totalRows = calls.reduce((acc, call) => acc + call.behavior.rows, 0);
+    expect(totalRows).toBe(totalEvents);
+    expect(rectSpy.mock.calls.length).toBeLessThanOrEqual(frames);
+    console.log(
+      `10WH_BENCH win6_native_wheel_coalescing events=${totalEvents} ipc_calls=${calls.length} reflows=${rectSpy.mock.calls.length} reduction=${(totalEvents / calls.length).toFixed(1)}x total_rows=${totalRows} elapsed_ms=${elapsedMs.toFixed(2)}`,
+    );
+    rafSpy.mockRestore();
+    cafSpy.mockRestore();
+  });
+
+  it("flushes pending trusted wheel burst immediately when modifier keys change mid-frame", async () => {
+    setNativeTerminalWheelCoalescingForTest(true);
+    const view = await mountWheelPane();
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const pane = view.getByTestId("native-terminal-pane");
+
+    await act(async () => {
+      fireEvent.wheel(pane, { deltaY: 20, shiftKey: false });
+      fireEvent.wheel(pane, { deltaY: 20, shiftKey: false });
+      expect(scrollCalls()).toHaveLength(0);
+      // Modifier changes mid-frame -> previous burst flushes immediately with shift=false
+      fireEvent.wheel(pane, { deltaY: 40, shiftKey: true });
+      expect(scrollCalls()).toHaveLength(1);
+      expect(scrollCalls()[0]).toMatchObject({ behavior: { type: "delta", rows: 2 }, wheel: { modifiers: { shift: false } } });
+      // Flush the remaining shift=true burst on rAF
+      const cb = rafCallbacks.pop();
+      expect(cb).toBeDefined();
+      cb!(performance.now());
+    });
+
+    expect(scrollCalls()).toHaveLength(2);
+    expect(scrollCalls()[1]).toMatchObject({ behavior: { type: "delta", rows: 2 }, wheel: { modifiers: { shift: true } } });
+    rafSpy.mockRestore();
+    cafSpy.mockRestore();
+  });
+
+  it("cancels pending trusted wheel burst on session transition so stale scroll never leaks", async () => {
+    setNativeTerminalWheelCoalescingForTest(true);
+    const session = { ...createSession("wheel-pane", "wheel-backend"), workspaceId: "ssh:wheel", remoteGeneration: 1 };
+    const view = await mountWheelPane(session);
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      const id = nextRafId++;
+      rafCallbacks.set(id, cb);
+      return id;
+    });
+    const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      rafCallbacks.delete(id);
+    });
+    const pane = view.getByTestId("native-terminal-pane");
+
+    await act(async () => {
+      fireEvent.wheel(pane, { deltaY: 60 });
+    });
+    expect(rafCallbacks.size).toBe(1);
+    expect(scrollCalls()).toHaveLength(0);
+
+    // Switch session before rAF fires -> pending wheel rAF is cancelled and discarded
+    const nextSession = { ...session, id: "next-pane", backendSessionId: "next-backend" };
+    await act(async () => {
+      view.rerender(<NativeTerminalVisibilityProvider visible><NativeTerminalPane session={nextSession} /></NativeTerminalVisibilityProvider>);
+    });
+    expect(rafCallbacks.size).toBe(0);
+    expect(scrollCalls()).toHaveLength(0);
+    rafSpy.mockRestore();
+    cafSpy.mockRestore();
   });
 });
 

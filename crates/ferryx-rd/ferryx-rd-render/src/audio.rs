@@ -63,23 +63,42 @@ pub struct AudioQueue {
     inner: Arc<Ring>,
 }
 
+/// Aligns a field to a 64-byte cache line boundary to prevent false sharing
+/// between producer and real-time consumer atomics.
+#[repr(align(64))]
+#[derive(Debug)]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Stack batch size (in stereo wire frames) for real-time ring draining.
+const RENDER_BATCH_FRAMES: usize = 256;
+
 #[derive(Debug)]
 struct Ring {
     slots: Box<[AtomicU32]>,
     /// Sample index announced before slot writes begin (seqlock sequence).
-    reserve: AtomicU64,
+    /// Padded onto its own cache line away from consumer-owned `read`.
+    reserve: CachePadded<AtomicU64>,
     /// Sample index published after slot writes complete.
     write: AtomicU64,
-    /// Next sample the consumer will read.
-    read: AtomicU64,
     /// Samples below this index are logically discarded (overflow or clear).
     discard: AtomicU64,
-    gain: AtomicU32,
-    muted: AtomicBool,
-    underrun_samples: AtomicU64,
     dropped_samples: AtomicU64,
     /// Serialises producers only; the consumer never touches it.
     producer: Mutex<()>,
+    /// Next sample the consumer will read (separate 64-byte cache line).
+    read: CachePadded<AtomicU64>,
+    underrun_samples: AtomicU64,
+    /// Control atomics (rarely written; isolated from hot producer/consumer lines).
+    gain: CachePadded<AtomicU32>,
+    muted: AtomicBool,
     /// Far-end tap handed to whichever renderer plays this queue.
     #[cfg(feature = "voice-processing")]
     tap: TapSlot,
@@ -90,15 +109,15 @@ impl Default for AudioQueue {
         Self {
             inner: Arc::new(Ring {
                 slots: (0..RING_SLOTS).map(|_| AtomicU32::new(0)).collect(),
-                reserve: AtomicU64::new(0),
+                reserve: CachePadded(AtomicU64::new(0)),
                 write: AtomicU64::new(0),
-                read: AtomicU64::new(0),
                 discard: AtomicU64::new(0),
-                gain: AtomicU32::new(1.0f32.to_bits()),
-                muted: AtomicBool::new(false),
-                underrun_samples: AtomicU64::new(0),
                 dropped_samples: AtomicU64::new(0),
                 producer: Mutex::new(()),
+                read: CachePadded(AtomicU64::new(0)),
+                underrun_samples: AtomicU64::new(0),
+                gain: CachePadded(AtomicU32::new(1.0f32.to_bits())),
+                muted: AtomicBool::new(false),
                 #[cfg(feature = "voice-processing")]
                 tap: TapSlot::default(),
             }),
@@ -126,6 +145,7 @@ impl Ring {
 
     /// Pop one wire frame, applying volume/mute. Wait-free for the consumer
     /// except for a retry when the producer recycled the slot being read.
+    #[allow(dead_code)]
     fn pop_frame(&self) -> Option<[f32; 2]> {
         loop {
             let write = self.write.load(Ordering::Acquire);
@@ -147,6 +167,45 @@ impl Ring {
             self.read.store(read + 2, Ordering::Release);
             let gain = self.gain();
             return Some([f32::from_bits(left) * gain, f32::from_bits(right) * gain]);
+        }
+    }
+
+    /// Pop up to `out.len()` wire frames in one batched Acquire/Release
+    /// transaction, applying volume/mute once per batch. Wait-free for the
+    /// consumer except for a retry when the producer recycled any slot in the
+    /// batch mid-read.
+    fn pop_frames(&self, out: &mut [[f32; 2]]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        loop {
+            let write = self.write.load(Ordering::Acquire);
+            let read = self
+                .read
+                .load(Ordering::Relaxed)
+                .max(self.discard.load(Ordering::Acquire));
+            let avail_frames = (write.saturating_sub(read) / 2) as usize;
+            if avail_frames == 0 {
+                return 0;
+            }
+            let count = avail_frames.min(out.len());
+            let gain = self.gain();
+            for (i, dst) in out[..count].iter_mut().enumerate() {
+                let idx = read + (i as u64) * 2;
+                let left = self.slots[(idx & RING_MASK) as usize].load(Ordering::Relaxed);
+                let right = self.slots[((idx + 1) & RING_MASK) as usize].load(Ordering::Relaxed);
+                *dst = [f32::from_bits(left) * gain, f32::from_bits(right) * gain];
+            }
+            fence(Ordering::Acquire);
+            if self.reserve.load(Ordering::Relaxed).saturating_sub(read) > RING_SLOTS as u64 {
+                // At least one slot in `[read, read + count * 2)` may have been
+                // recycled mid-read; `discard` has moved past `read`, so the
+                // retry makes progress.
+                continue;
+            }
+            self.read
+                .store(read + (count as u64) * 2, Ordering::Release);
+            return count;
         }
     }
 
@@ -199,11 +258,17 @@ impl AudioQueue {
         // validated (invalid input never changes the queue), but once staging
         // is full each new sample overwrites the oldest slot in place; a single
         // rotation afterwards restores newest-wins order.
-        let mut pending: Vec<f32> = Vec::new();
+        let mut input = samples.into_iter();
+        let (lower, upper) = input.size_hint();
+        let initial_cap = if lower > 0 {
+            lower.min(AUDIO_QUEUE_CAPACITY)
+        } else {
+            upper.unwrap_or(0).min(AUDIO_QUEUE_CAPACITY)
+        };
+        let mut pending: Vec<f32> = Vec::with_capacity(initial_cap);
         let mut ring = 0usize;
         let mut overflowed = false;
         let mut staged_dropped = 0u64;
-        let mut input = samples.into_iter();
         while let Some(left) = input.next() {
             let right = input.next().ok_or(AudioError::MisalignedSamples)?;
             if !left.is_finite() || !right.is_finite() {
@@ -277,17 +342,27 @@ impl AudioQueue {
         if output.len() % AUDIO_CHANNELS as usize != 0 {
             return Err(AudioError::MisalignedSamples);
         }
-        let mut consumed = 0;
-        for frame in output.chunks_exact_mut(AUDIO_CHANNELS as usize) {
-            if let Some([left, right]) = self.inner.pop_frame() {
-                frame[0] = left;
-                frame[1] = right;
-                consumed += 2;
-            } else {
-                frame.fill(0.0);
+        let mut consumed = 0usize;
+        let mut batch = [[0.0f32; 2]; RENDER_BATCH_FRAMES];
+        let mut offset = 0usize;
+        let total_frames = output.len() / AUDIO_CHANNELS as usize;
+        while offset < total_frames {
+            let want = (total_frames - offset).min(batch.len());
+            let popped = self.inner.pop_frames(&mut batch[..want]);
+            for (i, &[left, right]) in batch[..popped].iter().enumerate() {
+                let base = (offset + i) * AUDIO_CHANNELS as usize;
+                output[base] = left;
+                output[base + 1] = right;
+            }
+            consumed += popped * AUDIO_CHANNELS as usize;
+            offset += popped;
+            if popped < want {
+                let remaining_samples = (total_frames - offset) * AUDIO_CHANNELS as usize;
+                output[offset * AUDIO_CHANNELS as usize..].fill(0.0);
                 self.inner
                     .underrun_samples
-                    .fetch_add(AUDIO_CHANNELS as u64, Ordering::Relaxed);
+                    .fetch_add(remaining_samples as u64, Ordering::Relaxed);
+                break;
             }
         }
         Ok(consumed)
@@ -587,13 +662,7 @@ impl AudioRenderer {
         };
     }
 
-    fn fetch(&mut self, consumed: &mut usize) -> Option<[f32; 2]> {
-        let frame = self.queue.inner.pop_frame()?;
-        *consumed += AUDIO_CHANNELS as usize;
-        Some(frame)
-    }
-
-    fn write_frame(&self, frame: [f32; 2], out: &mut [f32]) {
+    fn write_frame(frame: [f32; 2], out: &mut [f32]) {
         match out.len() {
             1 => out[0] = (frame[0] + frame[1]) * 0.5,
             _ => {
@@ -614,29 +683,23 @@ impl AudioRenderer {
         let mut consumed = 0usize;
         let mut underrun_frames = 0usize;
         let mut frames = output.chunks_exact_mut(self.channels);
-        for out in &mut frames {
-            if !self.have_current {
-                match self.fetch(&mut consumed) {
-                    Some(frame) => {
-                        self.current = frame;
-                        self.have_current = true;
-                    }
-                    None => {
-                        out.fill(0.0);
-                        underrun_frames += 1;
-                        self.primed = false;
-                        continue;
-                    }
-                }
-            }
-            let frame = if self.phase == 0.0 {
-                self.current
+        let batch_want = |rem_after: usize, phase: f64, have_next: bool| -> usize {
+            if phase == 0.0 && step == 1.0 && !have_next {
+                rem_after + 1
             } else {
-                if !self.have_next {
-                    match self.fetch(&mut consumed) {
+                1 + (((rem_after as f64) * step).floor() as usize).saturating_sub(2)
+            }
+        };
+        {
+            let mut batch = RingBatch::new(&self.queue.inner);
+            while let Some(out) = frames.next() {
+                let rem_after = frames.len();
+                if !self.have_current {
+                    let want = batch_want(rem_after, self.phase, self.have_next);
+                    match batch.next_frame(want, &mut consumed) {
                         Some(frame) => {
-                            self.next = frame;
-                            self.have_next = true;
+                            self.current = frame;
+                            self.have_current = true;
                         }
                         None => {
                             out.fill(0.0);
@@ -646,27 +709,50 @@ impl AudioRenderer {
                         }
                     }
                 }
-                let t = self.phase as f32;
-                [
-                    self.current[0] + (self.next[0] - self.current[0]) * t,
-                    self.current[1] + (self.next[1] - self.current[1]) * t,
-                ]
-            };
-            self.write_frame(frame, out);
-            self.phase += step;
-            while self.phase >= 1.0 {
-                self.phase -= 1.0;
-                if self.have_next {
-                    self.current = self.next;
-                    self.have_next = false;
-                } else if let Some(frame) = self.fetch(&mut consumed) {
-                    self.current = frame;
+                let frame = if self.phase == 0.0 {
+                    self.current
                 } else {
-                    self.have_current = false;
-                    self.phase = 0.0;
-                    break;
+                    if !self.have_next {
+                        let want = batch_want(rem_after, self.phase, false);
+                        match batch.next_frame(want, &mut consumed) {
+                            Some(frame) => {
+                                self.next = frame;
+                                self.have_next = true;
+                            }
+                            None => {
+                                out.fill(0.0);
+                                underrun_frames += 1;
+                                self.primed = false;
+                                continue;
+                            }
+                        }
+                    }
+                    let t = self.phase as f32;
+                    [
+                        self.current[0] + (self.next[0] - self.current[0]) * t,
+                        self.current[1] + (self.next[1] - self.current[1]) * t,
+                    ]
+                };
+                Self::write_frame(frame, out);
+                self.phase += step;
+                while self.phase >= 1.0 {
+                    self.phase -= 1.0;
+                    if self.have_next {
+                        self.current = self.next;
+                        self.have_next = false;
+                    } else {
+                        let want = batch_want(rem_after, self.phase, false);
+                        if let Some(frame) = batch.next_frame(want, &mut consumed) {
+                            self.current = frame;
+                        } else {
+                            self.have_current = false;
+                            self.phase = 0.0;
+                            break;
+                        }
+                    }
                 }
             }
+            debug_assert_eq!(batch.pos, batch.len);
         }
         frames.into_remainder().fill(0.0);
         #[cfg(feature = "voice-processing")]
@@ -678,6 +764,41 @@ impl AudioRenderer {
             underrun_samples,
             drift_ppm: (self.adjustment * 1e6).round() as i32,
         }
+    }
+}
+
+/// Stack-allocated batch cursor over [`Ring::pop_frames`] for real-time audio callbacks.
+struct RingBatch<'a> {
+    ring: &'a Ring,
+    buf: [[f32; 2]; RENDER_BATCH_FRAMES],
+    pos: usize,
+    len: usize,
+}
+
+impl<'a> RingBatch<'a> {
+    fn new(ring: &'a Ring) -> Self {
+        Self {
+            ring,
+            buf: [[0.0; 2]; RENDER_BATCH_FRAMES],
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn next_frame(&mut self, want: usize, consumed: &mut usize) -> Option<[f32; 2]> {
+        if self.pos == self.len {
+            let req = want.clamp(1, RENDER_BATCH_FRAMES);
+            self.len = self.ring.pop_frames(&mut self.buf[..req]);
+            self.pos = 0;
+            if self.len == 0 {
+                return None;
+            }
+        }
+        let frame = self.buf[self.pos];
+        self.pos += 1;
+        *consumed += AUDIO_CHANNELS as usize;
+        Some(frame)
     }
 }
 
@@ -2928,6 +3049,157 @@ mod tests {
             TapRead::StreamChanged {
                 sample_rate: 48_000
             }
+        );
+    }
+
+    #[test]
+    fn ring_cache_line_padding_separates_producer_and_consumer_atomics() {
+        let queue = AudioQueue::default();
+        let reserve_addr = (&*queue.inner.reserve as *const AtomicU64) as usize;
+        let read_addr = (&*queue.inner.read as *const AtomicU64) as usize;
+        let gain_addr = (&*queue.inner.gain as *const AtomicU32) as usize;
+        assert_eq!(reserve_addr % 64, 0);
+        assert_eq!(read_addr % 64, 0);
+        assert_eq!(gain_addr % 64, 0);
+        assert!(read_addr.abs_diff(reserve_addr) >= 64);
+        assert!(gain_addr.abs_diff(read_addr) >= 64);
+    }
+
+    #[test]
+    fn pop_frames_matches_pop_frame_across_wraparound_and_partial_drain() {
+        let queue_batched = AudioQueue::default();
+        let queue_single = AudioQueue::default();
+        queue_batched.set_volume(0.5).unwrap();
+        queue_single.set_volume(0.5).unwrap();
+
+        // Push & drain enough frames to wrap past RING_SLOTS multiple times.
+        for round in 0..40u32 {
+            let mut packet = Vec::with_capacity(960);
+            for i in 0..480u32 {
+                let v = ((round * 480 + i) as f32) * 1e-4;
+                packet.push(v);
+                packet.push(-v);
+            }
+            queue_batched.push_samples(packet.iter().copied()).unwrap();
+            queue_single.push_samples(packet.iter().copied()).unwrap();
+
+            let mut out_batch = [[0.0f32; 2]; 256];
+            let mut drained = Vec::with_capacity(480);
+            loop {
+                let n = queue_batched.inner.pop_frames(&mut out_batch);
+                if n == 0 {
+                    break;
+                }
+                drained.extend_from_slice(&out_batch[..n]);
+            }
+            assert_eq!(drained.len(), 480);
+            for expected in drained {
+                assert_eq!(queue_single.inner.pop_frame(), Some(expected));
+            }
+            assert_eq!(queue_single.inner.pop_frame(), None);
+        }
+        // Empty slice returns 0 cleanly.
+        assert_eq!(queue_batched.inner.pop_frames(&mut []), 0);
+    }
+
+    #[test]
+    fn push_samples_overflow_and_non_finite_rejection_remain_atomic() {
+        let queue = AudioQueue::default();
+        // Oversized valid iterator (> AUDIO_QUEUE_CAPACITY) keeps newest tail and counts drops.
+        let oversized: Vec<f32> = (0..(AUDIO_QUEUE_CAPACITY + 200))
+            .map(|i| (i as f32) * 0.0001)
+            .collect();
+        queue.push_samples(oversized.iter().copied()).unwrap();
+        assert_eq!(queue.queued_samples().unwrap(), AUDIO_QUEUE_CAPACITY);
+        assert_eq!(queue.dropped_samples(), 200);
+
+        // Non-finite sample late in an oversized stream must reject without mutating queue.
+        let mut poisoned = oversized;
+        let last = poisoned.len() - 1;
+        poisoned[last] = f32::NAN;
+        assert!(matches!(
+            queue.push_samples(poisoned),
+            Err(AudioError::NonFinitePcm)
+        ));
+        assert_eq!(queue.queued_samples().unwrap(), AUDIO_QUEUE_CAPACITY);
+        assert_eq!(queue.dropped_samples(), 200);
+
+        // Odd sample count must reject without mutating queue.
+        assert!(matches!(
+            queue.push_samples([0.1, 0.2, 0.3]),
+            Err(AudioError::MisalignedSamples)
+        ));
+        assert_eq!(queue.queued_samples().unwrap(), AUDIO_QUEUE_CAPACITY);
+    }
+
+    #[test]
+    fn pop_frames_concurrent_producer_overflow_stays_finite_and_in_bounds() {
+        let queue = AudioQueue::default();
+        let producer_q = queue.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_p = Arc::clone(&done);
+        let producer = std::thread::spawn(move || {
+            let packet = vec![0.25f32; 960];
+            for _ in 0..2_000 {
+                producer_q.push_samples(packet.iter().copied()).unwrap();
+            }
+            done_p.store(true, Ordering::Release);
+        });
+
+        let mut batch = [[0.0f32; 2]; 256];
+        let mut popped_total = 0usize;
+        while !done.load(Ordering::Acquire) || queue.queued_samples().unwrap() > 0 {
+            let n = queue.inner.pop_frames(&mut batch);
+            for &[l, r] in &batch[..n] {
+                assert!(l.is_finite() && r.is_finite());
+                assert!((l - 0.25).abs() < 1e-6 && (r - 0.25).abs() < 1e-6);
+            }
+            popped_total += n;
+            if n == 0 {
+                std::thread::yield_now();
+            }
+        }
+        producer.join().unwrap();
+        assert!(popped_total > 0);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_audio_queue_push_and_batched_pop() {
+        const PACKETS: usize = 20_000;
+        let queue = AudioQueue::default();
+        let packet: Vec<f32> = (0..960).map(|i| ((i as f32) * 0.02).sin() * 0.5).collect();
+
+        // Benchmark pre-sized push_samples + batched pop_frames (256-frame callbacks).
+        let mut batch = [[0.0f32; 2]; RENDER_BATCH_FRAMES];
+        let mut total_frames = 0usize;
+        let t_batched = std::time::Instant::now();
+        for _ in 0..PACKETS {
+            queue.push_samples(packet.iter().copied()).unwrap();
+            loop {
+                let n = queue.inner.pop_frames(&mut batch);
+                if n == 0 {
+                    break;
+                }
+                total_frames += n;
+            }
+        }
+        let batched_ms = t_batched.elapsed().as_secs_f64() * 1000.0;
+
+        // Compare against per-frame pop_frame baseline over identical packet stream.
+        let mut single_frames = 0usize;
+        let t_single = std::time::Instant::now();
+        for _ in 0..PACKETS {
+            queue.push_samples(packet.iter().copied()).unwrap();
+            while queue.inner.pop_frame().is_some() {
+                single_frames += 1;
+            }
+        }
+        let single_ms = t_single.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(total_frames, single_frames);
+        println!(
+            "10WH_BENCH ferryx-rd-render audio_queue_batched_pop packets={PACKETS} frames={total_frames} batched_ms={batched_ms:.2} single_ms={single_ms:.2}"
         );
     }
 }

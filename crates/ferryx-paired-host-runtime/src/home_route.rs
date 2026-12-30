@@ -200,6 +200,40 @@ pub(crate) fn forget(directory: &Path, host_id: &str) {
     }
 }
 
+/// Drops the routes of multiple forgotten hosts in one lock/load/write pass. Blocking.
+pub(crate) fn forget_many(directory: &Path, host_ids: &[String]) {
+    if host_ids.is_empty() {
+        return;
+    }
+    let path = directory.join(FILE_NAME);
+    {
+        let mut routes = ROUTES.lock();
+        for host_id in host_ids {
+            routes.remove(host_id);
+        }
+    }
+    let removed = (|| -> std::io::Result<()> {
+        let lock = lock_private_json(&path)?;
+        let mut disk = load(&path)?;
+        let mut changed = false;
+        for host_id in host_ids {
+            if disk.routes.remove(host_id).is_some() {
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        write_private_json_locked(&path, &disk, &lock)
+    })();
+    if let Err(error) = removed {
+        tracing::warn!(
+            count = host_ids.len(),
+            "home routes of forgotten hosts not removed: {error}"
+        );
+    }
+}
+
 /// Applies what the canonical relay said about `host_id`: a higher epoch replaces the saved route,
 /// a lower one is older news unless a node named the saved route, and an answer without a usable
 /// home clears it.

@@ -1,10 +1,10 @@
 use std::{collections::HashMap, convert::Infallible, net::SocketAddr, time::Duration};
 
 use ferryx_rd_proto::{
-    decode_relay_frame, encode_relay_frame, relay_host_id_ok, relay_register_token, relay_token,
-    RelayControl, RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP, RELAY_HEARTBEAT_SECS,
+    decode_relay_frame_ref, encode_relay_frame, relay_host_id_ok, relay_register_token,
+    relay_token, RelayControl, RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP, RELAY_HEARTBEAT_SECS,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{
@@ -158,14 +158,21 @@ async fn serve_registration(
     // media is dropped when full (ordinary datagram loss), TCP frames wait.
     // Replies produced by this loop go straight to the socket, never through
     // the channel this loop drains.
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(OUTBOUND_CAPACITY);
+    let (outbound_tx, outbound_rx) = mpsc::channel::<Message>(OUTBOUND_CAPACITY);
+    let (reply_tx, reply_rx) = mpsc::channel::<Message>(CONTROL_REPLY_CAPACITY);
     // Forwarding tasks report here when their session ends.
     let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<SessionEnd>();
-    let mut sessions: HashMap<String, SessionLink> = HashMap::new();
+    let mut sessions: HashMap<Uuid, SessionLink> = HashMap::new();
+    let (sink, mut stream) = socket.split();
+    let mut writer = AbortOnDrop(spawn_relay_writer(sink, reply_rx, outbound_rx));
     let mut last_received = tokio::time::Instant::now();
+    let idle_period = IDLE_CHECK_INTERVAL.min((read_deadline / 2).max(Duration::from_millis(10)));
+    let mut idle_check = tokio::time::interval(idle_period);
+    idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    idle_check.tick().await;
     loop {
         tokio::select! {
-            incoming = socket.next() => {
+            incoming = stream.next() => {
                 last_received = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
@@ -173,7 +180,10 @@ async fn serve_registration(
                             .await
                         {
                             Ok(Some(reply)) => {
-                                socket.send(reply).await.map_err(|error| error.to_string())?;
+                                reply_tx
+                                    .send(reply)
+                                    .await
+                                    .map_err(|_| "relay writer closed".to_owned())?;
                             }
                             Ok(None) => {}
                             Err(error) => tracing::warn!(%error, "relay control failed"),
@@ -185,10 +195,10 @@ async fn serve_registration(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        socket
+                        reply_tx
                             .send(Message::Pong(payload))
                             .await
-                            .map_err(|error| error.to_string())?;
+                            .map_err(|_| "relay writer closed".to_owned())?;
                     }
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None => return Err("relay socket closed".to_owned()),
@@ -196,47 +206,87 @@ async fn serve_registration(
                     Some(Ok(_)) => {}
                 }
             }
-            outgoing = outbound_rx.recv() => {
-                match outgoing {
-                    Some(message) => {
-                        // Feed the whole queued burst, then flush once.
-                        socket.feed(message).await.map_err(|error| error.to_string())?;
-                        let mut fed = 1;
-                        while fed < OUTBOUND_CAPACITY {
-                            let Ok(next) = outbound_rx.try_recv() else {
-                                break;
-                            };
-                            socket.feed(next).await.map_err(|error| error.to_string())?;
-                            fed += 1;
-                        }
-                        socket.flush().await.map_err(|error| error.to_string())?;
-                    }
-                    None => return Err("relay writer closed".to_owned()),
-                }
-            }
             closed = closed_rx.recv() => {
                 // This loop holds `closed_tx`, so the channel itself never ends here.
                 // A session the relay already closed is gone from the map: no echo.
                 if let Some(end) = closed {
                     if sessions.remove(&end.session_id).is_some() {
+                        let session_id = end.session_id.to_string();
                         tracing::debug!(
-                            session_id = %end.session_id,
+                            %session_id,
                             reason = end.reason,
                             "relay session ended"
                         );
-                        let message = session_closed(&end.session_id, end.reason)?;
-                        socket.send(message).await.map_err(|error| error.to_string())?;
+                        let message = session_closed(&session_id, end.reason)?;
+                        reply_tx
+                            .send(message)
+                            .await
+                            .map_err(|_| "relay writer closed".to_owned())?;
                     }
                 }
             }
-            _ = tokio::time::sleep_until(last_received + read_deadline) => {
-                return Err(format!(
-                    "relay sent nothing for {} ms",
-                    read_deadline.as_millis()
-                ));
+            writer_result = &mut writer.0 => {
+                return match writer_result {
+                    Ok(Err(error)) => Err(error),
+                    Ok(Ok(())) => Err("relay writer closed".to_owned()),
+                    Err(error) => Err(error.to_string()),
+                };
+            }
+            _ = idle_check.tick() => {
+                if last_received.elapsed() >= read_deadline {
+                    return Err(format!(
+                        "relay sent nothing for {} ms",
+                        read_deadline.as_millis()
+                    ));
+                }
             }
         }
     }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_relay_writer(
+    mut sink: SplitSink<RelaySocket, Message>,
+    mut reply_rx: mpsc::Receiver<Message>,
+    mut outbound_rx: mpsc::Receiver<Message>,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    tokio::spawn(async move {
+        loop {
+            let first = tokio::select! {
+                biased;
+                message = reply_rx.recv() => match message {
+                    Some(message) => message,
+                    None => break,
+                },
+                message = outbound_rx.recv() => match message {
+                    Some(message) => message,
+                    None => break,
+                },
+            };
+            sink.feed(first).await.map_err(|error| error.to_string())?;
+            let mut fed = 1;
+            while fed < OUTBOUND_CAPACITY {
+                let next = match reply_rx.try_recv() {
+                    Ok(message) => message,
+                    Err(_) => match outbound_rx.try_recv() {
+                        Ok(message) => message,
+                        Err(_) => break,
+                    },
+                };
+                sink.feed(next).await.map_err(|error| error.to_string())?;
+                fed += 1;
+            }
+            sink.flush().await.map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })
 }
 
 enum Downlink {
@@ -249,11 +299,13 @@ struct SessionLink {
 }
 
 struct SessionEnd {
-    session_id: String,
+    session_id: Uuid,
     reason: &'static str,
 }
 
 const OUTBOUND_CAPACITY: usize = 256;
+const CONTROL_REPLY_CAPACITY: usize = 64;
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -353,7 +405,7 @@ async fn handle_text(
     text: &str,
     outbound: &mpsc::Sender<Message>,
     closed: &mpsc::UnboundedSender<SessionEnd>,
-    sessions: &mut HashMap<String, SessionLink>,
+    sessions: &mut HashMap<Uuid, SessionLink>,
 ) -> Result<Option<Message>, String> {
     let control: RelayControl = serde_json::from_str(text).map_err(|error| error.to_string())?;
     match control {
@@ -367,7 +419,7 @@ async fn handle_text(
                 }
             };
             let (downlink, downlink_rx) = mpsc::unbounded_channel();
-            sessions.insert(session_id.clone(), SessionLink { downlink });
+            sessions.insert(session, SessionLink { downlink });
             let accept = serde_json::to_string(&RelayControl::Accept {
                 session_id: session_id.clone(),
             })
@@ -378,13 +430,19 @@ async fn handle_text(
                 let reason =
                     forward_session(session, read_half, write_half, udp, downlink_rx, uplink).await;
                 // Fails only when the registration loop is already gone with its map.
-                let _ = closed.send(SessionEnd { session_id, reason });
+                let _ = closed.send(SessionEnd {
+                    session_id: session,
+                    reason,
+                });
             });
             Ok(Some(Message::Text(accept.into())))
         }
         RelayControl::SessionClosed { session_id, reason } => {
+            let Ok(session) = Uuid::parse_str(&session_id) else {
+                return Ok(None);
+            };
             // Dropping the link ends that session's forwarding task.
-            if sessions.remove(&session_id).is_some() {
+            if sessions.remove(&session).is_some() {
                 tracing::debug!(%session_id, %reason, "relay closed session");
             }
             Ok(None)
@@ -462,18 +520,15 @@ async fn forward_session(
     }
 }
 
-async fn write_downlink(
-    bytes: &[u8],
-    sessions: &HashMap<String, SessionLink>,
-) -> Result<(), String> {
-    let frame = decode_relay_frame(bytes).map_err(|error| error.to_string())?;
-    let id = Uuid::from_slice(&frame.session_id).map_err(|error| error.to_string())?;
-    let Some(link) = sessions.get(&id.to_string()) else {
+async fn write_downlink(bytes: &[u8], sessions: &HashMap<Uuid, SessionLink>) -> Result<(), String> {
+    let frame = decode_relay_frame_ref(bytes).map_err(|error| error.to_string())?;
+    let id = Uuid::from_bytes(frame.session_id);
+    let Some(link) = sessions.get(&id) else {
         return Ok(());
     };
     let message = match frame.channel {
-        RELAY_CHANNEL_TCP => Downlink::Tcp(frame.payload),
-        RELAY_CHANNEL_UDP => Downlink::Udp(frame.payload),
+        RELAY_CHANNEL_TCP => Downlink::Tcp(frame.payload.to_vec()),
+        RELAY_CHANNEL_UDP => Downlink::Udp(frame.payload.to_vec()),
         _ => return Err("bad channel".to_owned()),
     };
     link.downlink
@@ -788,5 +843,53 @@ mod tests {
             .expect("udp timeout")
             .expect("udp recv");
         assert_eq!(&got_udp[..size], udp_payload);
+    }
+
+    #[tokio::test]
+    async fn write_downlink_dispatches_by_uuid_key_and_ignores_unknown_session() {
+        let session = Uuid::new_v4();
+        let unknown = Uuid::new_v4();
+        let (downlink, mut downlink_rx) = mpsc::unbounded_channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(session, SessionLink { downlink });
+
+        let tcp_frame = encode_relay_frame(session.as_bytes(), RELAY_CHANNEL_TCP, b"abc").unwrap();
+        let udp_frame = encode_relay_frame(session.as_bytes(), RELAY_CHANNEL_UDP, b"xyz").unwrap();
+        let missing_frame =
+            encode_relay_frame(unknown.as_bytes(), RELAY_CHANNEL_UDP, b"drop").unwrap();
+
+        write_downlink(&tcp_frame, &sessions).await.unwrap();
+        write_downlink(&udp_frame, &sessions).await.unwrap();
+        write_downlink(&missing_frame, &sessions).await.unwrap();
+
+        match downlink_rx.try_recv().unwrap() {
+            Downlink::Tcp(bytes) => assert_eq!(bytes, b"abc"),
+            Downlink::Udp(_) => panic!("expected tcp downlink"),
+        }
+        match downlink_rx.try_recv().unwrap() {
+            Downlink::Udp(bytes) => assert_eq!(bytes, b"xyz"),
+            Downlink::Tcp(_) => panic!("expected udp downlink"),
+        }
+        assert!(downlink_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_host_relay_downlink_dispatch() {
+        let session = Uuid::new_v4();
+        let (downlink, mut downlink_rx) = mpsc::unbounded_channel();
+        let mut sessions = HashMap::new();
+        sessions.insert(session, SessionLink { downlink });
+        let payload = vec![0x11_u8; 1200];
+        let frame = encode_relay_frame(session.as_bytes(), RELAY_CHANNEL_UDP, &payload).unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..50_000 {
+            write_downlink(&frame, &sessions).await.unwrap();
+            let _ = downlink_rx.try_recv();
+        }
+        println!(
+            "10WH_BENCH ferryx-rd-host downlink_50k_1200B={:.3}ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }

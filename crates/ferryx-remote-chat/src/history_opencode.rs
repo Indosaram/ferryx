@@ -11,9 +11,11 @@
 //! `time_created, id`; `part` by `message_id, id`, the store's `part_message_id_id_idx`) — and
 //! pages that projection like any other stream.
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::history_parse::{
     reference_bounded_tool_input, reference_native_model, reference_timestamp,
@@ -102,21 +104,104 @@ pub fn opencode_projection(
     messages: &[(String, i64, String)],
     parts: &[(String, String)],
 ) -> String {
-    let mut projection = String::new();
+    if messages.is_empty() {
+        return String::new();
+    }
+    let mut parts_by_message: HashMap<&str, Vec<&str>> = HashMap::with_capacity(messages.len());
+    for (message_id, data) in parts {
+        parts_by_message
+            .entry(message_id.as_str())
+            .or_default()
+            .push(data.as_str());
+    }
+    let estimated_bytes: usize = messages
+        .iter()
+        .map(|(id, _, data)| id.len() + data.len() + 64)
+        .sum::<usize>()
+        + parts.iter().map(|(_, data)| data.len() + 1).sum::<usize>();
+    let mut projection = String::with_capacity(estimated_bytes);
     for (id, time_created, data) in messages {
-        let Ok(info) = serde_json::from_str::<Value>(data) else {
+        let line_start = projection.len();
+        projection.push_str("{\"id\":");
+        if let Ok(escaped_id) = serde_json::to_string(id) {
+            projection.push_str(&escaped_id);
+        } else {
+            projection.truncate(line_start);
             continue;
-        };
-        let own: Vec<Value> = parts
-            .iter()
-            .filter(|(message_id, _)| message_id == id)
-            .filter_map(|(_, data)| serde_json::from_str::<Value>(data).ok())
-            .collect();
-        let line = json!({ "id": id, "time_created": time_created, "info": info, "parts": own });
-        projection.push_str(&line.to_string());
-        projection.push('\n');
+        }
+        let _ = write!(projection, ",\"time_created\":{time_created},\"info\":");
+        if !push_valid_compact_json(&mut projection, data) {
+            projection.truncate(line_start);
+            continue;
+        }
+        projection.push_str(",\"parts\":[");
+        if let Some(message_parts) = parts_by_message.get(id.as_str()) {
+            let mut wrote_any = false;
+            for part_data in message_parts {
+                let part_start = projection.len();
+                if wrote_any {
+                    projection.push(',');
+                }
+                if push_valid_compact_json(&mut projection, part_data) {
+                    wrote_any = true;
+                } else {
+                    projection.truncate(part_start);
+                }
+            }
+        }
+        projection.push_str("]}\n");
     }
     projection
+}
+
+/// Returns true when `raw` has no unquoted ASCII whitespace (already compact, single-line JSON
+/// syntax candidate). Still validated by `serde_json` before splicing.
+fn is_compact_single_line_json(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b' ' | b'\t' | b'\n' | b'\r' => return false,
+                _ => {}
+            }
+        }
+    }
+    !in_string
+}
+
+/// Validates `raw` as JSON and appends its compact single-line representation to `out`.
+/// Fast-paths already-compact JSON with zero-allocation `IgnoredAny` validation.
+fn push_valid_compact_json(out: &mut String, raw: &str) -> bool {
+    if is_compact_single_line_json(raw) {
+        if serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok() {
+            out.push_str(raw);
+            return true;
+        }
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    if let Ok(compact) = serde_json::to_string(&value) {
+        out.push_str(&compact);
+        true
+    } else {
+        false
+    }
 }
 
 /// A page boundary: a user message that carries a text part.
@@ -435,5 +520,128 @@ mod tests {
         let turns =
             parse_reference_opencode_history(ReferenceNativeHistoryKind::Opencode, prose).unwrap();
         assert!(turns[0].meta.is_none());
+    }
+
+    fn reference_opencode_projection(
+        messages: &[(String, i64, String)],
+        parts: &[(String, String)],
+    ) -> String {
+        let mut projection = String::new();
+        for (id, time_created, data) in messages {
+            let Ok(info) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            let own: Vec<Value> = parts
+                .iter()
+                .filter(|(message_id, _)| message_id == id)
+                .filter_map(|(_, data)| serde_json::from_str::<Value>(data).ok())
+                .collect();
+            let line = serde_json::json!({
+                "id": id,
+                "time_created": time_created,
+                "info": info,
+                "parts": own
+            });
+            projection.push_str(&line.to_string());
+            projection.push('\n');
+        }
+        projection
+    }
+
+    #[test]
+    fn opencode_projection_matches_reference_across_edge_cases() {
+        let (fixture_messages, fixture_parts) = rows();
+        assert_eq!(
+            opencode_projection(&fixture_messages, &fixture_parts),
+            reference_opencode_projection(&fixture_messages, &fixture_parts),
+            "fixture projection must be byte-for-byte identical"
+        );
+
+        // Empty inputs.
+        assert_eq!(opencode_projection(&[], &[]), "");
+        assert_eq!(
+            opencode_projection(&[], &[("m1".into(), r#"{"type":"text"}"#.into())]),
+            ""
+        );
+
+        // Edge cases: invalid JSON message, empty parts, leading/middle/trailing invalid parts,
+        // pretty-printed/multiline JSON, out-of-order messages & parts, escaped IDs, orphan parts.
+        let messages = vec![
+            ("msg_no_parts".into(), 10, r#"{"role":"user"}"#.into()),
+            ("msg_corrupt".into(), 20, "{not valid json".into()),
+            (
+                "msg_\"quoted\"\\slash".into(),
+                30,
+                "{\n  \"role\": \"assistant\",\n  \"text\": \"hello world\"\n}".into(),
+            ),
+            (
+                "msg_mixed_parts".into(),
+                -5,
+                r#"{"role":"assistant","note":"with \"quotes\" and spaces"}"#.into(),
+            ),
+            ("msg_all_bad_parts".into(), 40, r#"{"role":"user"}"#.into()),
+        ];
+        let parts = vec![
+            (
+                "orphan_msg".into(),
+                r#"{"type":"text","text":"ignored"}"#.into(),
+            ),
+            ("msg_mixed_parts".into(), "not json at all".into()),
+            (
+                "msg_mixed_parts".into(),
+                r#"{"type":"text","text":"first valid"}"#.into(),
+            ),
+            ("msg_mixed_parts".into(), "{truncated".into()),
+            (
+                "msg_\"quoted\"\\slash".into(),
+                "{\n  \"type\": \"text\",\n  \"text\": \"pretty\"\n}".into(),
+            ),
+            (
+                "msg_mixed_parts".into(),
+                r#"{"type":"text","text":"second valid"}"#.into(),
+            ),
+            ("msg_mixed_parts".into(), "".into()),
+            ("msg_all_bad_parts".into(), "{bad1".into()),
+            ("msg_all_bad_parts".into(), "bad 2".into()),
+        ];
+
+        let actual = opencode_projection(&messages, &parts);
+        let expected = reference_opencode_projection(&messages, &parts);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.lines().count(), 4);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_opencode_projection() {
+        let msg_count = 5_000usize;
+        let parts_per_msg = 4usize;
+        let mut messages = Vec::with_capacity(msg_count);
+        let mut parts = Vec::with_capacity(msg_count * parts_per_msg);
+        for i in 0..msg_count {
+            let id = format!("msg_{i:06}");
+            messages.push((
+                id.clone(),
+                1_700_000_000_000i64 + i as i64,
+                format!(r#"{{"role":"assistant","modelID":"m","seq":{i}}}"#),
+            ));
+            for p in 0..parts_per_msg {
+                parts.push((
+                    id.clone(),
+                    format!(r#"{{"type":"text","text":"chunk {i}-{p} payload"}}"#),
+                ));
+            }
+        }
+        let start = std::time::Instant::now();
+        let out = opencode_projection(&messages, &parts);
+        let elapsed = start.elapsed();
+        assert_eq!(out.lines().count(), msg_count);
+        println!(
+            "10WH_BENCH opencode_projection msgs={} parts={} bytes={} elapsed_ms={:.3}",
+            msg_count,
+            parts.len(),
+            out.len(),
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 }

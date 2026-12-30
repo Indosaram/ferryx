@@ -18,6 +18,7 @@
 //!
 //! Pure: it reads the bytes the resolver handed over and never resolves a session itself.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -362,15 +363,32 @@ fn user_request(content: &str) -> String {
 }
 
 /// The body of agy's `<SYSTEM_MESSAGE>` envelope (the last opening tag: the preamble names the tag
-/// once in prose before the envelope opens).
+/// once in prose before the envelope opens), without the delivery header of each message in it.
 fn system_message(content: &str) -> String {
-    match content.rsplit_once("<SYSTEM_MESSAGE>\n") {
+    let body = match content.rsplit_once("<SYSTEM_MESSAGE>\n") {
         Some((_, rest)) => rest
             .split_once("\n</SYSTEM_MESSAGE>")
-            .map_or(rest, |(body, _)| body)
-            .to_string(),
-        None => content.trim().to_string(),
-    }
+            .map_or(rest, |(body, _)| body),
+        None => content.trim(),
+    };
+    body.lines()
+        .map(|line| {
+            line.strip_prefix("[Message] timestamp=")
+                .and_then(|header| header.split_once(" content="))
+                .map_or(Cow::Borrowed(line), |(_, text)| task_notice(text))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Names a finished task as agy names a running one ("Background command is still running"),
+/// without its internal id.
+fn task_notice(text: &str) -> Cow<'_, str> {
+    text.strip_prefix("Task id \"")
+        .and_then(|rest| rest.split_once("\" "))
+        .map_or(Cow::Borrowed(text), |(_, outcome)| {
+            Cow::Owned(format!("Background command {outcome}"))
+        })
 }
 
 #[cfg(test)]
@@ -451,13 +469,30 @@ mod tests {
         let ReferencePart::Notice { text, source, .. } = &turns[0].parts[0] else {
             panic!("a system message is a notice: {:?}", turns[0].parts);
         };
-        assert!(text.starts_with("[Message] timestamp="), "{text}");
+        assert!(text.starts_with("Generate an image and save it"), "{text}");
         assert!(!text.contains("not actually sent by the user"), "{text}");
         assert_eq!(source.as_deref(), Some("SYSTEM_MESSAGE"));
         assert!(matches!(
             turns[1].parts.last(),
             Some(ReferencePart::Text { text, .. }) if text.starts_with("Icon generation complete.")
         ));
+    }
+
+    #[test]
+    fn antigravity_task_notices_do_not_show_the_task_id() {
+        let header = "[Message] timestamp=2026-12-30T02:38:11Z sender=c1/task-52 priority=MESSAGE_PRIORITY_HIGH content=";
+        for (sent, shown) in [
+            (
+                "Task id \"c1/task-52\" finished with result:\nDuration: 24s",
+                "Background command finished with result:\nDuration: 24s",
+            ),
+            (
+                "Background command is still running after 480s: ls",
+                "Background command is still running after 480s: ls",
+            ),
+        ] {
+            assert_eq!(system_message(&format!("{header}{sent}")), shown);
+        }
     }
 
     #[test]

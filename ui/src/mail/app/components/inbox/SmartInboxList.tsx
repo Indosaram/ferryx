@@ -1,4 +1,13 @@
-import { useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type ReactNode } from "react";
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FocusEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import {
   Bell,
   CheckCheck,
@@ -20,6 +29,7 @@ interface SmartSectionGroup {
   label: string;
   icon: typeof Pin;
   emails: EmailSummary[];
+  unreadCount: number;
   defaultExpanded: boolean;
 }
 
@@ -28,6 +38,35 @@ export interface SmartInboxListProps {
   pinnedIds?: Set<string>;
   renderRow: (email: EmailSummary, index: number) => ReactNode;
   onArchiveSection?: (sectionKey: SmartSectionKey, emailIds: string[]) => void;
+  scrollElementRef?: RefObject<HTMLDivElement | null>;
+  estimateRowHeight?: number;
+}
+
+/** Collect up to `limit` emails with distinct `from_address` values in O(k) time (early exit). */
+export function collectUniqueSenders(
+  emails: readonly EmailSummary[],
+  limit = 3,
+): EmailSummary[] {
+  if (limit <= 0 || emails.length === 0) return [];
+  const seen = new Set<string>();
+  const out: EmailSummary[] = [];
+  for (let i = 0; i < emails.length; i++) {
+    const email = emails[i];
+    if (!seen.has(email.from_address)) {
+      seen.add(email.from_address);
+      out.push(email);
+      if (out.length === limit) break;
+    }
+  }
+  return out;
+}
+
+function countUnread(emails: readonly EmailSummary[]): number {
+  let count = 0;
+  for (let i = 0; i < emails.length; i++) {
+    if (!emails[i].is_read) count++;
+  }
+  return count;
 }
 
 export function groupSmartInboxEmails(
@@ -56,11 +95,31 @@ export function groupSmartInboxEmails(
   return groups;
 }
 
+type SmartInboxVirtualItem =
+  | {
+      kind: "header";
+      key: string;
+      section: SmartSectionGroup;
+      isOpen: boolean;
+      uniqueSenders: EmailSummary[];
+    }
+  | {
+      kind: "email";
+      key: string;
+      sectionKey: SmartSectionKey;
+      email: EmailSummary;
+      flatIndex: number;
+    };
+
+const SECTION_HEADER_ESTIMATE_PX = 36;
+
 export function SmartInboxList({
   emails,
   pinnedIds,
   renderRow,
   onArchiveSection,
+  scrollElementRef,
+  estimateRowHeight = 82,
 }: SmartInboxListProps) {
   const { t } = useTranslation();
   const [collapsed, setCollapsed] = useState<Partial<Record<SmartSectionKey, boolean>>>({
@@ -76,6 +135,7 @@ export function SmartInboxList({
         label: t("smartInbox.pinned", "Pinned"),
         icon: Pin,
         emails: grouped.pinned,
+        unreadCount: countUnread(grouped.pinned),
         defaultExpanded: true,
       },
       {
@@ -83,6 +143,7 @@ export function SmartInboxList({
         label: t("smartInbox.priority", "Priority"),
         icon: User,
         emails: grouped.personal,
+        unreadCount: countUnread(grouped.personal),
         defaultExpanded: true,
       },
       {
@@ -90,6 +151,7 @@ export function SmartInboxList({
         label: t("smartInbox.notifications", "Notifications"),
         icon: Bell,
         emails: grouped.notification,
+        unreadCount: countUnread(grouped.notification),
         defaultExpanded: true,
       },
       {
@@ -97,6 +159,7 @@ export function SmartInboxList({
         label: t("smartInbox.newsletters", "Newsletters"),
         icon: Newspaper,
         emails: grouped.newsletter,
+        unreadCount: countUnread(grouped.newsletter),
         defaultExpanded: false,
       },
       {
@@ -104,11 +167,40 @@ export function SmartInboxList({
         label: t("smartInbox.promotions", "Promotions"),
         icon: Tag,
         emails: grouped.promotion,
+        unreadCount: countUnread(grouped.promotion),
         defaultExpanded: false,
       },
     ];
     return ordered.filter((section) => section.emails.length > 0);
   }, [emails, pinnedIds, t]);
+
+  const flatItems = useMemo<SmartInboxVirtualItem[]>(() => {
+    const items: SmartInboxVirtualItem[] = [];
+    let flatIndex = 0;
+    for (const section of sections) {
+      const isCollapsed = collapsed[section.key] ?? !section.defaultExpanded;
+      const isOpen = !isCollapsed;
+      items.push({
+        kind: "header",
+        key: `section:${section.key}`,
+        section,
+        isOpen,
+        uniqueSenders: isOpen ? [] : collectUniqueSenders(section.emails, 3),
+      });
+      if (isOpen) {
+        for (const email of section.emails) {
+          items.push({
+            kind: "email",
+            key: `${section.key}:${email.id}`,
+            sectionKey: section.key,
+            email,
+            flatIndex: flatIndex++,
+          });
+        }
+      }
+    }
+    return items;
+  }, [sections, collapsed]);
 
   // Pinning moves a mail to another section, which mounts a new row for it: when the old row held
   // focus, hand it to the new row, or to the section's header while that section is collapsed.
@@ -119,6 +211,46 @@ export function SmartInboxList({
   const trackFocusedRow = (event: FocusEvent<HTMLDivElement>) => {
     focusedRowRef.current = event.target.closest<HTMLElement>("[data-email-row-id]");
   };
+
+  const virtualizer = useVirtualizer({
+    count: flatItems.length,
+    getScrollElement: () => scrollElementRef?.current ?? listRef.current?.parentElement ?? null,
+    estimateSize: (index) =>
+      flatItems[index]?.kind === "header" ? SECTION_HEADER_ESTIMATE_PX : estimateRowHeight,
+    initialRect: { width: 0, height: 600 },
+    overscan: 3,
+    getItemKey: (index) => flatItems[index]?.key ?? index,
+    measureElement: (element, entry, instance) =>
+      element.getClientRects().length > 0
+        ? measureElement(element, entry, instance)
+        : instance.options.estimateSize(Number((element as HTMLElement).dataset.index ?? 0)),
+  });
+  const rawVirtualItems = virtualizer.getVirtualItems();
+  // In jsdom or hidden panes where the scroll container has 0px measured height,
+  // virtualizer returns 0 items; fall back to rendering an initial window so focus/a11y/tests work.
+  const virtualItems =
+    rawVirtualItems.length > 0 || flatItems.length === 0
+      ? rawVirtualItems
+      : (() => {
+          const fallbackCount = Math.min(flatItems.length, 30);
+          const fallback = [];
+          let start = 0;
+          for (let i = 0; i < fallbackCount; i++) {
+            const size =
+              flatItems[i]?.kind === "header" ? SECTION_HEADER_ESTIMATE_PX : estimateRowHeight;
+            fallback.push({
+              index: i,
+              start,
+              end: start + size,
+              size,
+              lane: 0,
+              key: flatItems[i]?.key ?? i,
+            });
+            start += size;
+          }
+          return fallback;
+        })();
+
   useLayoutEffect(() => {
     const focusedRow = focusedRowRef.current;
     if (!focusedRow || focusedRow.isConnected) return;
@@ -139,98 +271,122 @@ export function SmartInboxList({
     setCollapsed((prev) => ({ ...prev, [key]: currentOpen }));
   };
 
-  let flatIndex = 0;
-
   return (
     <div
       ref={listRef}
       data-testid="smart-inbox-list"
-      className="divide-y divide-border"
       onFocus={trackFocusedRow}
       onBlur={() => { focusedRowRef.current = null; }}
       onPointerDownCapture={() => { usedPointerRef.current = true; }}
       onKeyDownCapture={() => { usedPointerRef.current = false; }}
+      style={{
+        height: virtualizer.getTotalSize(),
+        width: "100%",
+        position: "relative",
+        willChange: "transform",
+      }}
     >
-      {sections.map((section) => {
-        const isCollapsed = collapsed[section.key] ?? !section.defaultExpanded;
-        const isOpen = !isCollapsed;
-        const Icon = section.icon;
-        const unreadInSection = section.emails.filter((e) => !e.is_read).length;
-        const uniqueSenders = section.emails
-          .filter(
-            (e, idx, arr) =>
-              arr.findIndex((other) => other.from_address === e.from_address) === idx,
-          )
-          .slice(0, 3);
+      {virtualItems.map((virtualRow) => {
+        const item = flatItems[virtualRow.index];
+        if (!item) return null;
 
-        return (
-          <section key={section.key} data-smart-section={section.key}>
-            <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-border/60 bg-background/95 px-3 py-1.5 backdrop-blur-sm">
-              <button
-                type="button"
-                onClick={() => toggleSection(section.key, isOpen)}
-                aria-expanded={isOpen}
-                className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
-              >
-                {isOpen ? (
-                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                )}
-                <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <span className="truncate">{section.label}</span>
-                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-secondary px-1.5 text-[11px] font-medium tabular-nums text-foreground">
-                  {section.emails.length}
-                </span>
-                {unreadInSection > 0 && (
-                  <span className="text-[11px] tabular-nums text-muted-foreground">
-                    · {unreadInSection} {t("smartInbox.unread", "unread")}
-                  </span>
-                )}
-                {!isOpen && uniqueSenders.length > 0 && (
-                  <span className="ml-auto flex -space-x-1.5 pr-1">
-                    {uniqueSenders.map((sender) => (
-                      <Avatar
-                        key={sender.id}
-                        name={sender.from_name ?? sender.from_address}
-                        email={sender.from_address}
-                        size="sm"
-                        className="h-5 w-5 text-[10px] ring-1 ring-background"
-                      />
-                    ))}
-                  </span>
-                )}
-              </button>
-              {onArchiveSection && section.key !== "pinned" && (
+        if (item.kind === "header") {
+          const { section, isOpen, uniqueSenders } = item;
+          const Icon = section.icon;
+          const unreadInSection = section.unreadCount;
+
+          return (
+            <div
+              key={item.key}
+              data-index={virtualRow.index}
+              data-smart-section={section.key}
+              ref={virtualizer.measureElement}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: "100%",
+                transform: `translateY(${virtualRow.start}px)`,
+              }}
+            >
+              <div className="flex items-center gap-2 border-b border-border/60 bg-background/95 px-3 py-1.5 backdrop-blur-sm">
                 <button
                   type="button"
-                  onClick={() =>
-                    onArchiveSection(
-                      section.key,
-                      section.emails.map((e) => e.id),
-                    )
-                  }
-                  title={t("smartInbox.archiveAll", "Archive all in section")}
-                  aria-label={t("smartInbox.archiveSectionLabel", {
-                    section: section.label,
-                    defaultValue: "Archive all {{section}}",
-                  })}
-                  className="mail-pressable inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() => toggleSection(section.key, isOpen)}
+                  aria-expanded={isOpen}
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
                 >
-                  <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{t("smartInbox.done", "Done")}</span>
+                  {isOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  )}
+                  <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span className="truncate">{section.label}</span>
+                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-secondary px-1.5 text-[11px] font-medium tabular-nums text-foreground">
+                    {section.emails.length}
+                  </span>
+                  {unreadInSection > 0 && (
+                    <span className="text-[11px] tabular-nums text-muted-foreground">
+                      · {unreadInSection} {t("smartInbox.unread", "unread")}
+                    </span>
+                  )}
+                  {!isOpen && uniqueSenders.length > 0 && (
+                    <span className="ml-auto flex -space-x-1.5 pr-1">
+                      {uniqueSenders.map((sender) => (
+                        <Avatar
+                          key={sender.id}
+                          name={sender.from_name ?? sender.from_address}
+                          email={sender.from_address}
+                          size="sm"
+                          className="h-5 w-5 text-[10px] ring-1 ring-background"
+                        />
+                      ))}
+                    </span>
+                  )}
                 </button>
-              )}
-            </div>
-            {isOpen && (
-              <div className="divide-y divide-border/50">
-                {section.emails.map((email) => {
-                  const idx = flatIndex++;
-                  return <div key={email.id}>{renderRow(email, idx)}</div>;
-                })}
+                {onArchiveSection && section.key !== "pinned" && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onArchiveSection(
+                        section.key,
+                        section.emails.map((e) => e.id),
+                      )
+                    }
+                    title={t("smartInbox.archiveAll", "Archive all in section")}
+                    aria-label={t("smartInbox.archiveSectionLabel", {
+                      section: section.label,
+                      defaultValue: "Archive all {{section}}",
+                    })}
+                    className="mail-pressable inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t("smartInbox.done", "Done")}</span>
+                  </button>
+                )}
               </div>
-            )}
-          </section>
+            </div>
+          );
+        }
+
+        return (
+          <div
+            key={item.key}
+            data-index={virtualRow.index}
+            data-smart-section={item.sectionKey}
+            ref={virtualizer.measureElement}
+            className="border-b border-border/50"
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              width: "100%",
+              transform: `translateY(${virtualRow.start}px)`,
+            }}
+          >
+            {renderRow(item.email, item.flatIndex)}
+          </div>
         );
       })}
     </div>

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -331,12 +332,7 @@ async fn enroll_machine_named_impl(
     let attach = ferryx_foundation::attach_identity::load_or_generate_attach_identity(dir)
         .map_err(|error| EnrollError::local("ATTACH_IDENTITY_UNAVAILABLE", error))?;
 
-    let client_builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
-    #[cfg(any(test, feature = "test-support"))]
-    let client_builder = client_builder.no_proxy();
-    let client = client_builder
-        .build()
-        .map_err(|error| EnrollError::local("ACCOUNT_CLIENT_FAILED", error.to_string()))?;
+    let client = account_http_client()?;
 
     let challenge_url = format!("{origin}/api/account/v1/machines/enroll/challenge");
     let challenge_response = client
@@ -463,10 +459,7 @@ pub async fn request_machine_grant(
         attach_public_key: attach.public_key.clone(),
         requester_machine: None,
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|error| EnrollError::local("ACCOUNT_CLIENT_FAILED", error.to_string()))?;
+    let client = account_http_client()?;
     let response = client
         .post(&url)
         .bearer_auth(session_bearer)
@@ -502,10 +495,7 @@ pub async fn request_device_auth(
     email: &str,
 ) -> Result<DeviceAuthClientResponse, Box<EnrollError>> {
     let origin = account_origin.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| EnrollError::local("ACCOUNT_CLIENT_FAILED", e.to_string()))?;
+    let client = account_http_client()?;
     let url = format!("{origin}/api/account/v1/device/request");
     let resp = client
         .post(&url)
@@ -539,10 +529,7 @@ pub async fn poll_device_auth(
     device_code: &str,
 ) -> Result<Option<DeviceAuthApproval>, Box<EnrollError>> {
     let origin = account_origin.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| EnrollError::local("ACCOUNT_CLIENT_FAILED", e.to_string()))?;
+    let client = account_http_client()?;
     let url = format!("{origin}/api/account/v1/device/poll");
     let resp = client
         .post(&url)
@@ -641,10 +628,7 @@ async fn owner_has_machine(
     session: &str,
     machine_record_id: &str,
 ) -> Result<bool, Box<EnrollError>> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|error| EnrollError::local("ACCOUNT_CLIENT_FAILED", error.to_string()))?;
+    let client = account_http_client()?;
     let response = client
         .get(format!("{origin}/api/account/v1/machines"))
         .bearer_auth(session)
@@ -673,12 +657,18 @@ fn requested_display_name(display_name: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+static SHARED_ACCOUNT_HTTP: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    let builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+    #[cfg(any(test, feature = "test-support"))]
+    let builder = builder.no_proxy();
+    builder.build().map_err(|error| error.to_string())
+});
+
 fn account_http_client() -> Result<reqwest::Client, Box<EnrollError>> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|error| EnrollError::local("ACCOUNT_CLIENT_FAILED", error.to_string()))
-        .map_err(Box::new)
+    match SHARED_ACCOUNT_HTTP.as_ref() {
+        Ok(client) => Ok(client.clone()),
+        Err(error) => Err(EnrollError::local("ACCOUNT_CLIENT_FAILED", error.clone()).into()),
+    }
 }
 
 /// Error code the account service answers a machine-request poll with when the client polls
@@ -1205,6 +1195,121 @@ mod tests {
         )
         .expect("parse json");
         assert_eq!(raw["deviceKeyOmitted"], serde_json::json!(true), "{raw}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_account_http_client_handles_repeated_polls_and_remote_errors() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_route = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/api/account/v1/device/poll",
+            post(move || {
+                let hits = Arc::clone(&hits_for_route);
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    match n {
+                        0..=3 => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "status": "pending" })),
+                        ),
+                        4 => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "code": "TRANSIENT_FAILURE",
+                                "message": "temporary upstream error"
+                            })),
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "status": "approved",
+                                "enrollmentCode": "code-ok",
+                                "sessionToken": "sess-1"
+                            })),
+                        ),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let origin = format!("http://{addr}");
+        for _ in 0..4 {
+            assert_eq!(
+                poll_device_auth(&origin, "dev-1").await.expect("pending"),
+                None
+            );
+        }
+        let err = poll_device_auth(&origin, "dev-1")
+            .await
+            .expect_err("500 error");
+        assert_eq!(err.code, "TRANSIENT_FAILURE");
+        assert_eq!(err.status, 500);
+
+        let approved = poll_device_auth(&origin, "dev-1")
+            .await
+            .expect("approved")
+            .expect("approval");
+        assert_eq!(approved.enrollment_code, "code-ok");
+        assert_eq!(approved.session_token.as_deref(), Some("sess-1"));
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_enroll_client_poll_reuse() {
+        use axum::{routing::post, Json, Router};
+
+        let app = Router::new().route(
+            "/api/account/v1/device/poll",
+            post(|| async { Json(serde_json::json!({ "status": "pending" })) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let origin = format!("http://{addr}");
+        // Warm up the LazyLock client and first keep-alive connection.
+        assert_eq!(
+            poll_device_auth(&origin, "dev-bench").await.expect("warm"),
+            None
+        );
+
+        let calls = 40usize;
+        let start = std::time::Instant::now();
+        for _ in 0..calls {
+            assert_eq!(
+                poll_device_auth(&origin, "dev-bench").await.expect("poll"),
+                None
+            );
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "10WH_BENCH enroll_client_poll calls={} elapsed_ms={:.3} per_call_us={:.1}",
+            calls,
+            elapsed.as_secs_f64() * 1000.0,
+            (elapsed.as_secs_f64() * 1_000_000.0) / calls as f64
+        );
 
         server.abort();
     }

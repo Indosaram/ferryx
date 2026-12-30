@@ -717,18 +717,19 @@ pub(crate) fn run_x11(
             let bpp = ximg.bits_per_pixel;
             let src_stride = ximg.bytes_per_line as usize;
             let row_bytes = width as usize * 4;
-            let mut bgra = vec![0u8; row_bytes * height as usize];
+            let total_bytes = row_bytes * height as usize;
+            let mut bgra = crate::buffer_pool::bgra_buffer_pool().checkout(total_bytes);
             if bpp == 32 && !ximg.data.is_null() {
                 let src = std::slice::from_raw_parts(
                     ximg.data as *const u8,
                     src_stride * height as usize,
                 );
-                for y in 0..height as usize {
-                    let s = &src[y * src_stride..y * src_stride + row_bytes];
-                    let d = &mut bgra[y * row_bytes..y * row_bytes + row_bytes];
-                    d.copy_from_slice(s);
-                    for px in d.chunks_exact_mut(4) {
-                        px[3] = 0xFF;
+                if src_stride == row_bytes {
+                    bgra.extend_from_slice(&src[..total_bytes]);
+                } else {
+                    for y in 0..height as usize {
+                        let s = &src[y * src_stride..y * src_stride + row_bytes];
+                        bgra.extend_from_slice(s);
                     }
                 }
             } else if bpp == 24 && !ximg.data.is_null() {
@@ -738,14 +739,12 @@ pub(crate) fn run_x11(
                 );
                 for y in 0..height as usize {
                     let s = &src[y * src_stride..y * src_stride + width as usize * 3];
-                    let d = &mut bgra[y * row_bytes..y * row_bytes + row_bytes];
-                    for (sx, dx) in s.chunks_exact(3).zip(d.chunks_exact_mut(4)) {
-                        dx[0] = sx[0];
-                        dx[1] = sx[1];
-                        dx[2] = sx[2];
-                        dx[3] = 0xFF;
+                    for sx in s.chunks_exact(3) {
+                        bgra.extend_from_slice(&[sx[0], sx[1], sx[2], 0xFF]);
                     }
                 }
+            } else {
+                bgra.resize(total_bytes, 0);
             }
             if let Some(destroy) = ximg.f.destroy_image {
                 let _xlib = xlib_lock();

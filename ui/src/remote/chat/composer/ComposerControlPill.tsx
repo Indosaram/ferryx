@@ -1,7 +1,7 @@
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import React, { useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown } from "lucide-react";
+import { Check } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import { MobileSheet } from "../MobileSheet";
@@ -9,9 +9,11 @@ import { MobileSheet } from "../MobileSheet";
 export interface ComposerPillOption {
   readonly value: string;
   readonly label: string;
+  /** Said under the label in the menu. */
+  readonly description?: string;
+  /** Leads the menu row, and stands for the label in the trigger. */
+  readonly icon?: React.ReactNode;
 }
-
-export type ComposerPillTone = "danger" | "warning" | null;
 
 export interface ComposerPillSection {
   readonly testId: string;
@@ -20,10 +22,10 @@ export interface ComposerPillSection {
   readonly options: readonly ComposerPillOption[];
   readonly onSelect: (value: string) => void;
   readonly inTrigger?: boolean;
-  readonly muted?: boolean;
-  readonly tone?: ComposerPillTone;
   /** Drawn in place of the option list. */
   readonly content?: (close: () => void) => React.ReactNode;
+  /** Its content needs no more than a menu's width. */
+  readonly narrow?: boolean;
 }
 
 export interface ComposerControlPillProps {
@@ -31,15 +33,20 @@ export interface ComposerControlPillProps {
   readonly label: string;
   readonly sections: readonly ComposerPillSection[];
   readonly icon?: React.ReactNode;
+  /** The icon stands for the values too, which are then only said aloud. */
+  readonly iconOnly?: boolean;
+  /** Said in the trigger while nothing is chosen; the label when absent. */
+  readonly placeholder?: string;
   readonly badge?: boolean;
+  /** Said aloud after the label when the trigger shows no value. */
+  readonly valueText?: string;
+  readonly disabled?: boolean;
+  /** Given with `onOpenChange`, the owner opens and closes the menu. */
+  readonly open?: boolean;
+  readonly onOpenChange?: (open: boolean) => void;
   readonly align?: "start" | "end";
   readonly children?: React.ReactNode;
 }
-
-const TONE_CLASS: Record<Exclude<ComposerPillTone, null>, string> = {
-  danger: "text-chat-danger",
-  warning: "text-status-warning",
-};
 
 /**
  * One composer setting group as a pill. It stands in for the native selects the composer used to
@@ -55,26 +62,37 @@ export function ComposerControlPill({
   sections,
   icon,
   badge = false,
+  iconOnly = false,
+  placeholder,
+  valueText,
+  disabled = false,
   align = "start",
+  open: controlledOpen,
+  onOpenChange,
   children,
 }: ComposerControlPillProps) {
   const density = useChatDensity();
   const desktop = density === "desktop";
   const dc = chatDensityClasses(density);
-  const [open, setOpen] = useState(false);
+  const [ownOpen, setOwnOpen] = useState(false);
+  const open = controlledOpen ?? ownOpen;
+  const setOpen = onOpenChange ?? setOwnOpen;
   const [sheetHost, setSheetHost] = useState<Element | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const shown = sections.filter((section) => section.inTrigger !== false && section.value !== null);
-  const summary = shown
-    .map((section) => section.options.find((option) => option.value === section.value)?.label ?? section.value)
-    .join(" · ");
+  const summary =
+    valueText ??
+    shown
+      .map((section) => section.options.find((option) => option.value === section.value)?.label ?? section.value)
+      .join(" · ");
 
   const focusPanel = () => {
     const panel = panelRef.current;
     const target =
       panel?.querySelector<HTMLElement>('[data-model-row][aria-pressed="true"], [role="option"][aria-selected="true"]') ??
       panel?.querySelector<HTMLElement>("input") ??
+      panel?.querySelector<HTMLElement>('[role="slider"]') ??
       panel?.querySelector<HTMLElement>('[role="option"], button');
     target?.focus();
   };
@@ -121,12 +139,20 @@ export function ComposerControlPill({
                   setOpen(false);
                 }}
                 className={cn(
-                  "flex items-center justify-between gap-3 rounded-lg px-2.5 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:bg-chat-surface-hover focus-visible:outline-none",
+                  "flex items-center justify-between gap-3 rounded-xl px-2.5 text-left text-chat-foreground aria-selected:bg-chat-foreground/10 transition-colors hover:bg-chat-surface-hover focus-visible:bg-chat-surface-hover focus-visible:outline-none",
                   dc.optionRow,
                 )}
               >
-                <span className="truncate">{option.label}</span>
-                {selected && <Check aria-hidden="true" className="size-3.5 shrink-0 text-chat-primary" />}
+                {option.icon}
+                {option.description ? (
+                  <span className="min-w-0 flex-1 py-2">
+                    <span className="block font-medium">{option.label}</span>
+                    <span className="block text-xs text-chat-foreground-secondary">{option.description}</span>
+                  </span>
+                ) : (
+                  <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                )}
+                {selected && <Check aria-hidden="true" className="size-4 shrink-0" />}
               </button>
             );
           })}
@@ -151,36 +177,35 @@ export function ComposerControlPill({
       aria-expanded={open}
       aria-label={summary ? `${label}: ${summary}` : label}
       title={label}
+      disabled={disabled}
       onClick={(event) => {
         if (desktop) return;
         setSheetHost(event.currentTarget.closest(".remote-app-root"));
-        setOpen((prev) => !prev);
+        setOpen(!open);
       }}
       className={cn(
-        "relative flex min-w-0 items-center gap-1 whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+        "relative flex min-w-0 items-center gap-1 whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
         dc.pill,
         open && "bg-chat-surface-hover text-chat-foreground",
       )}
     >
       {icon}
-      {shown.map((section, index) => (
+      {shown.map((section, index) => {
+        const chosen = section.options.find((option) => option.value === section.value);
+        return (
         <React.Fragment key={section.testId}>
           {index > 0 && <span aria-hidden="true" className="text-chat-foreground-tertiary">·</span>}
           <span
             data-testid={section.testId}
             data-value={section.value ?? ""}
-            className={cn(
-              "min-w-0 truncate",
-              section.muted && "text-chat-foreground-secondary",
-              section.tone ? TONE_CLASS[section.tone] : null,
-            )}
+            className={iconOnly ? "sr-only" : cn("min-w-0 truncate", !chosen?.icon && "text-chat-foreground")}
           >
-            {section.options.find((option) => option.value === section.value)?.label ?? section.value}
+            {chosen?.icon ?? chosen?.label ?? section.value}
           </span>
         </React.Fragment>
-      ))}
-      {shown.length === 0 && icon === undefined && <span className="text-chat-foreground-secondary">{label}</span>}
-      <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-chat-foreground-tertiary" />
+        );
+      })}
+      {shown.length === 0 && icon === undefined && <span className="text-chat-foreground-secondary">{placeholder ?? label}</span>}
       {badge && (
         <span
           data-testid={`${testId}-badge`}
@@ -220,10 +245,10 @@ export function ComposerControlPill({
           data-slot="popover-popup"
           data-native-terminal-yield="off"
           className={cn(
-            "z-50 flex max-h-[min(30rem,var(--radix-popover-content-available-height))] flex-col overflow-y-auto rounded-xl border border-chat-border bg-chat-surface-raised p-1 shadow-lg scrollbar-sleek focus:outline-none",
-            sections.some((section) => section.content)
-              ? "w-[min(24rem,var(--radix-popover-content-available-width))]"
-              : "min-w-48",
+            "z-50 flex max-h-[min(30rem,var(--radix-popover-content-available-height))] flex-col overflow-y-auto rounded-2xl border border-chat-border bg-chat-surface-raised p-1 shadow-lg scrollbar-sleek focus:outline-none",
+            sections.some((section) => section.content && !section.narrow)
+              ? "w-[min(27rem,var(--radix-popover-content-available-width))]"
+              : "min-w-48 max-w-[min(24rem,var(--radix-popover-content-available-width))]",
           )}
         >
           {body}
