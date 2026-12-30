@@ -5,12 +5,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use rusqlite::{params, Connection, OptionalExtension};
 use tokio::time::Instant;
 
 use super::control::node_silence_limit;
 use crate::relay_server::RelayState;
 use ferryx_account::relay_routes::{
-    assign_machine, failover_node_in, list_nodes, list_routes, NodeDrain, NodeState, RouteError,
+    assign_machine, failover_node_in, list_nodes, NodeDrain, NodeState, RouteError,
 };
 use ferryx_account::store::store_sqlite::{is_read_only, lease_read, lease_transaction};
 use ferryx_foundation::util::now_secs;
@@ -32,6 +33,52 @@ const LATE_CHECK: Duration = Duration::from_secs(15);
 const FIRST_CONTACT_LIMIT: Duration = Duration::from_secs(150);
 /// How long a draining node's next machine waits for the previous one to leave.
 const DRAIN_STEP_LIMIT: Duration = Duration::from_secs(30);
+
+fn has_routes_for_node(conn: &Connection, node_id: &str) -> Result<bool, RouteError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM machine_routes WHERE node_id = ?1)")
+        .map_err(|error| {
+            RouteError::Store(format!("Failed to prepare has_routes_for_node: {error}"))
+        })?;
+    let exists: i64 = stmt
+        .query_row(params![node_id], |row| row.get(0))
+        .map_err(|error| {
+            RouteError::Store(format!("Failed to query has_routes_for_node: {error}"))
+        })?;
+    Ok(exists != 0)
+}
+
+fn count_routes_for_node(conn: &Connection, node_id: &str) -> Result<usize, RouteError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT COUNT(*) FROM machine_routes WHERE node_id = ?1")
+        .map_err(|error| {
+            RouteError::Store(format!("Failed to prepare count_routes_for_node: {error}"))
+        })?;
+    let count: i64 = stmt
+        .query_row(params![node_id], |row| row.get(0))
+        .map_err(|error| {
+            RouteError::Store(format!("Failed to query count_routes_for_node: {error}"))
+        })?;
+    Ok(count.max(0) as usize)
+}
+
+fn first_route_for_node(conn: &Connection, node_id: &str) -> Result<Option<String>, RouteError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT machine_id FROM machine_routes \
+             WHERE node_id = ?1 \
+             ORDER BY route_epoch ASC, machine_id ASC \
+             LIMIT 1",
+        )
+        .map_err(|error| {
+            RouteError::Store(format!("Failed to prepare first_route_for_node: {error}"))
+        })?;
+    stmt.query_row(params![node_id], |row| row.get(0))
+        .optional()
+        .map_err(|error| {
+            RouteError::Store(format!("Failed to query first_route_for_node: {error}"))
+        })
+}
 
 /// Watches the nodes of the account store in `data_dir` for as long as this process serves it.
 pub fn spawn_node_recovery(relay: RelayState, data_dir: PathBuf) -> tokio::task::JoinHandle<()> {
@@ -115,35 +162,34 @@ impl Recovery {
                 if is_read_only(dir) {
                     return Ok(None);
                 }
-                lease_read(dir, |conn| {
-                    Ok(Some((list_nodes(conn)?, list_routes(conn)?)))
-                })
+                lease_read(dir, |conn| Ok(Some(list_nodes(conn)?)))
             })
             .await?;
-        let Some((nodes, routes)) = read else {
+        let Some(nodes) = read else {
             self.reachable_since.clear();
             self.drains.clear();
             return Ok(());
         };
-        let mut machines: HashMap<String, Vec<String>> = HashMap::new();
-        for route in routes {
-            machines
-                .entry(route.node_id)
-                .or_default()
-                .push(route.machine_id);
-        }
         for node in nodes {
             let node_id = node.node_id;
-            let machines = machines.remove(&node_id).unwrap_or_default();
             let step = if node.revoked || self.is_silent(&node_id, now) {
                 self.drains.remove(&node_id);
-                if node.state != NodeState::Down || !machines.is_empty() {
+                let needs_failover = if node.state != NodeState::Down {
+                    true
+                } else {
+                    let check_id = node_id.clone();
+                    self.store(move |dir| {
+                        lease_read(dir, |conn| has_routes_for_node(conn, &check_id))
+                    })
+                    .await?
+                };
+                if needs_failover {
                     self.fail_over(&node_id).await
                 } else {
                     Ok(())
                 }
             } else if let Some(order) = node.drain {
-                self.drain(&node_id, order, machines, now).await
+                self.drain(&node_id, order, now).await
             } else {
                 self.drains.remove(&node_id);
                 Ok(())
@@ -183,27 +229,36 @@ impl Recovery {
         &mut self,
         node_id: &str,
         order: NodeDrain,
-        machines: Vec<String>,
         now: Instant,
     ) -> Result<(), RouteError> {
-        let begin = || Drain {
-            order: order.clone(),
-            moving: None,
-            reported: false,
+        let should_report = {
+            let begin = || Drain {
+                order: order.clone(),
+                moving: None,
+                reported: false,
+            };
+            let drain = self.drains.entry(node_id.to_string()).or_insert_with(begin);
+            if drain.order != order {
+                *drain = begin();
+            }
+            if !drain.reported && order.is_overdue(now_secs()) {
+                drain.reported = true;
+                true
+            } else {
+                false
+            }
         };
-        let drain = self.drains.entry(node_id.to_string()).or_insert_with(begin);
-        if drain.order != order {
-            *drain = begin();
-        }
-        let relay = &self.relay;
-        let nodes = relay.nodes();
-        if !drain.reported && order.is_overdue(now_secs()) {
-            drain.reported = true;
+        if should_report {
+            let nodes = self.relay.nodes();
             let held = nodes.held_by(node_id);
-            if !machines.is_empty() || !held.is_empty() {
+            let count_id = node_id.to_string();
+            let not_moved = self
+                .store(move |dir| lease_read(dir, |conn| count_routes_for_node(conn, &count_id)))
+                .await?;
+            if not_moved > 0 || !held.is_empty() {
                 tracing::warn!(
                     %node_id,
-                    not_moved = machines.len(),
+                    not_moved,
                     still_held = ?held,
                     sessions = nodes.loads().get(node_id).and_then(|load| load.sessions),
                     "relay node is still draining"
@@ -211,14 +266,27 @@ impl Recovery {
             }
         }
         // The machine's old channel can outlast the move, for the sessions that are open on it.
-        let still_leaving = drain.moving.as_ref().is_some_and(|last| {
-            now - last.at < DRAIN_STEP_LIMIT
-                && !relay.reported_home(&last.machine_id, last.route_epoch)
-                && nodes
-                    .admitted(&last.machine_id)
-                    .is_some_and(|(holder, _)| holder == node_id)
-        });
-        let Some(next) = machines.into_iter().next().filter(|_| !still_leaving) else {
+        let still_leaving = self
+            .drains
+            .get(node_id)
+            .and_then(|drain| drain.moving.as_ref())
+            .is_some_and(|last| {
+                now - last.at < DRAIN_STEP_LIMIT
+                    && !self.relay.reported_home(&last.machine_id, last.route_epoch)
+                    && self
+                        .relay
+                        .nodes()
+                        .admitted(&last.machine_id)
+                        .is_some_and(|(holder, _)| holder == node_id)
+            });
+        if still_leaving {
+            return Ok(());
+        }
+        let lookup_id = node_id.to_string();
+        let Some(next) = self
+            .store(move |dir| lease_read(dir, |conn| first_route_for_node(conn, &lookup_id)))
+            .await?
+        else {
             return Ok(());
         };
         let target = order.target_node_id;
