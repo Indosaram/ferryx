@@ -383,6 +383,7 @@ mod tests {
         .await
         .unwrap();
         let slack_outbox_us = t0.elapsed().as_micros();
+        drop(conn);
 
         let t1 = std::time::Instant::now();
         let found: i64 = sqlx::query_scalar(
