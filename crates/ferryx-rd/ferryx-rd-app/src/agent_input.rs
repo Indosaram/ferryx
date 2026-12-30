@@ -180,7 +180,16 @@ pub enum ScreenshotFormat {
     Jpeg,
 }
 
-pub fn nv12_to_rgb(width: u32, height: u32, nv12_buf: &[u8]) -> Option<Vec<u8>> {
+#[inline(always)]
+fn yuv_bt709_to_rgb(y: i32, u: i32, v: i32) -> [u8; 3] {
+    let y_scaled = y << 10;
+    let r = ((y_scaled + 1613 * v + 512) >> 10).clamp(0, 255) as u8;
+    let g = ((y_scaled - 192 * u - 479 * v + 512) >> 10).clamp(0, 255) as u8;
+    let b = ((y_scaled + 1900 * u + 512) >> 10).clamp(0, 255) as u8;
+    [r, g, b]
+}
+
+fn validate_nv12_tight(width: u32, height: u32, nv12_buf: &[u8]) -> Option<(usize, usize)> {
     let w = width as usize;
     let h = height as usize;
     // The tightly packed NV12 contract assumes even dimensions: odd width has
@@ -195,30 +204,98 @@ pub fn nv12_to_rgb(width: u32, height: u32, nv12_buf: &[u8]) -> Option<Vec<u8>> 
     if nv12_buf.len() < expected_len {
         return None;
     }
+    Some((w, h))
+}
 
-    let mut rgb = Vec::with_capacity(luma.checked_mul(3)?);
+/// Crops and/or downscales directly in NV12 coordinate space, converting only
+/// the `out_w * out_h` output pixels via 10-bit fixed-point BT.709 math.
+#[allow(clippy::too_many_arguments)]
+fn nv12_crop_scale_to_rgb(
+    width: u32,
+    height: u32,
+    nv12_buf: &[u8],
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Option<Vec<u8>> {
+    let (w, h) = validate_nv12_tight(width, height, nv12_buf)?;
+    if crop_w == 0
+        || crop_h == 0
+        || out_w == 0
+        || out_h == 0
+        || crop_x.checked_add(crop_w)? > width
+        || crop_y.checked_add(crop_h)? > height
+    {
+        return None;
+    }
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    let cx = crop_x as usize;
+    let cy = crop_y as usize;
+    let cw = crop_w as usize;
+    let ch = crop_h as usize;
+    let out_len = ow.checked_mul(oh)?.checked_mul(3)?;
+    let mut rgb = vec![0u8; out_len];
     let uv_plane_start = w * h;
 
-    for y in 0..h {
-        let y_row_start = y * w;
-        let uv_row_start = uv_plane_start + (y / 2) * w;
-        for x in 0..w {
-            let y_val = nv12_buf[y_row_start + x] as f32;
-            let uv_offset = uv_row_start + (x / 2) * 2;
-            let u_val = nv12_buf[uv_offset] as f32 - 128.0;
-            let v_val = nv12_buf[uv_offset + 1] as f32 - 128.0;
-
-            let r = (y_val + 1.5748 * v_val).clamp(0.0, 255.0) as u8;
-            let g = (y_val - 0.1873 * u_val - 0.4681 * v_val).clamp(0.0, 255.0) as u8;
-            let b = (y_val + 1.8556 * u_val).clamp(0.0, 255.0) as u8;
-
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
+    if ow == cw && oh == ch {
+        for dy in 0..oh {
+            let sy = cy + dy;
+            let y_row = &nv12_buf[sy * w..sy * w + w];
+            let uv_row = &nv12_buf[uv_plane_start + (sy >> 1) * w..];
+            let dst_row = &mut rgb[dy * ow * 3..(dy + 1) * ow * 3];
+            for dx in 0..ow {
+                let sx = cx + dx;
+                let uv_offset = (sx >> 1) << 1;
+                let px = yuv_bt709_to_rgb(
+                    i32::from(y_row[sx]),
+                    i32::from(uv_row[uv_offset]) - 128,
+                    i32::from(uv_row[uv_offset + 1]) - 128,
+                );
+                let dst = dx * 3;
+                dst_row[dst] = px[0];
+                dst_row[dst + 1] = px[1];
+                dst_row[dst + 2] = px[2];
+            }
+        }
+    } else {
+        let mut x_lut = Vec::with_capacity(ow);
+        for dx in 0..ow {
+            let sx = cx
+                + (((2 * dx + 1) as u64 * cw as u64) / (2 * ow as u64)).min((cw - 1) as u64)
+                    as usize;
+            x_lut.push(sx);
+        }
+        for dy in 0..oh {
+            let sy = cy
+                + (((2 * dy + 1) as u64 * ch as u64) / (2 * oh as u64)).min((ch - 1) as u64)
+                    as usize;
+            let y_row = &nv12_buf[sy * w..sy * w + w];
+            let uv_row = &nv12_buf[uv_plane_start + (sy >> 1) * w..];
+            let dst_row = &mut rgb[dy * ow * 3..(dy + 1) * ow * 3];
+            for (dx, &sx) in x_lut.iter().enumerate() {
+                let uv_offset = (sx >> 1) << 1;
+                let px = yuv_bt709_to_rgb(
+                    i32::from(y_row[sx]),
+                    i32::from(uv_row[uv_offset]) - 128,
+                    i32::from(uv_row[uv_offset + 1]) - 128,
+                );
+                let dst = dx * 3;
+                dst_row[dst] = px[0];
+                dst_row[dst + 1] = px[1];
+                dst_row[dst + 2] = px[2];
+            }
         }
     }
 
     Some(rgb)
+}
+
+pub fn nv12_to_rgb(width: u32, height: u32, nv12_buf: &[u8]) -> Option<Vec<u8>> {
+    nv12_crop_scale_to_rgb(width, height, nv12_buf, 0, 0, width, height, width, height)
 }
 
 pub fn encode_nv12_screenshot(
@@ -251,34 +328,55 @@ pub fn encode_nv12_screenshot(
     Ok(base64::prelude::BASE64_STANDARD.encode(&output))
 }
 
-fn composite_cursor_rgba(img: &mut image::RgbImage, overlay: &CursorOverlay) {
+#[allow(clippy::too_many_arguments)]
+fn composite_cursor_rgba(
+    img: &mut image::RgbImage,
+    overlay: &CursorOverlay,
+    src_width: u32,
+    src_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) {
     if !overlay.cursor.visible || overlay.cursor.x < 0.0 || overlay.cursor.y < 0.0 {
         return;
     }
     let img_w = img.width() as i32;
     let img_h = img.height() as i32;
-    if img_w <= 0 || img_h <= 0 {
+    if img_w <= 0 || img_h <= 0 || src_width == 0 || src_height == 0 || crop_w == 0 || crop_h == 0 {
         return;
     }
-    let cx = (overlay.cursor.x.clamp(0.0, 1.0) * (img_w - 1) as f32).round() as i32;
-    let cy = (overlay.cursor.y.clamp(0.0, 1.0) * (img_h - 1) as f32).round() as i32;
+    let src_cx = overlay.cursor.x.clamp(0.0, 1.0) * (src_width - 1) as f32;
+    let src_cy = overlay.cursor.y.clamp(0.0, 1.0) * (src_height - 1) as f32;
+    let scale_x = img_w as f32 / crop_w as f32;
+    let scale_y = img_h as f32 / crop_h as f32;
+    let cx = ((src_cx - crop_x as f32) * scale_x).round() as i32;
+    let cy = ((src_cy - crop_y as f32) * scale_y).round() as i32;
 
     if let Some(shape) = overlay.shape.as_ref() {
-        let start_x = cx - i32::from(shape.hotspot_x);
-        let start_y = cy - i32::from(shape.hotspot_y);
+        let start_x = cx - (f32::from(shape.hotspot_x) * scale_x).round() as i32;
+        let start_y = cy - (f32::from(shape.hotspot_y) * scale_y).round() as i32;
         let sw = i32::from(shape.width);
         let sh = i32::from(shape.height);
-        for sy in 0..sh {
-            let dy = start_y + sy;
+        if sw <= 0 || sh <= 0 {
+            return;
+        }
+        let dst_w = ((sw as f32 * scale_x).round() as i32).max(1);
+        let dst_h = ((sh as f32 * scale_y).round() as i32).max(1);
+        for oy in 0..dst_h {
+            let dy = start_y + oy;
             if dy < 0 || dy >= img_h {
                 continue;
             }
-            for sx in 0..sw {
-                let dx = start_x + sx;
+            let sy = ((oy as i64 * sh as i64) / dst_h as i64).min((sh - 1) as i64) as usize;
+            for ox in 0..dst_w {
+                let dx = start_x + ox;
                 if dx < 0 || dx >= img_w {
                     continue;
                 }
-                let idx = ((sy as usize) * (sw as usize) + (sx as usize)) * 4;
+                let sx = ((ox as i64 * sw as i64) / dst_w as i64).min((sw - 1) as i64) as usize;
+                let idx = (sy * (sw as usize) + sx) * 4;
                 if idx + 3 >= shape.rgba.len() {
                     continue;
                 }
@@ -368,42 +466,53 @@ pub fn encode_nv12_screenshot_with_options(
     options: ScreenshotOptions,
     cursor_overlay: Option<&CursorOverlay>,
 ) -> Result<EncodedScreenshot, String> {
-    let rgb = nv12_to_rgb(width, height, nv12_buf)
-        .ok_or_else(|| "invalid nv12 buffer size or zero dimensions".to_string())?;
-    let mut img = image::RgbImage::from_raw(width, height, rgb)
+    if validate_nv12_tight(width, height, nv12_buf).is_none() {
+        return Err("invalid nv12 buffer size or zero dimensions".to_string());
+    }
+
+    let crop_applied = if let Some(crop) = options.crop {
+        Some(resolve_crop_rect(crop, width, height)?)
+    } else {
+        None
+    };
+    let (crop_x, crop_y, crop_w, crop_h) = match &crop_applied {
+        Some(applied) => (applied.x, applied.y, applied.width, applied.height),
+        None => (0, 0, width, height),
+    };
+
+    let (out_w, out_h) = if let Some(max_edge) = options.max_edge.filter(|edge| *edge > 0) {
+        let clamped_edge = max_edge.min(MAX_SCREENSHOT_EDGE);
+        let longest = crop_w.max(crop_h);
+        if longest > clamped_edge {
+            let scale = clamped_edge as f64 / longest as f64;
+            (
+                ((crop_w as f64 * scale).round() as u32).max(1),
+                ((crop_h as f64 * scale).round() as u32).max(1),
+            )
+        } else {
+            (crop_w, crop_h)
+        }
+    } else {
+        (crop_w, crop_h)
+    };
+
+    // Convert only the cropped/downsampled output pixels directly from NV12
+    // planes rather than allocating and converting a full 4K RGB8 buffer first.
+    let rgb = nv12_crop_scale_to_rgb(
+        width, height, nv12_buf, crop_x, crop_y, crop_w, crop_h, out_w, out_h,
+    )
+    .ok_or_else(|| "invalid nv12 buffer size or zero dimensions".to_string())?;
+    let mut img = image::RgbImage::from_raw(out_w, out_h, rgb)
         .ok_or_else(|| "failed to construct RGB image buffer".to_string())?;
 
     if options.include_cursor {
         if let Some(overlay) = cursor_overlay {
-            composite_cursor_rgba(&mut img, overlay);
+            composite_cursor_rgba(
+                &mut img, overlay, width, height, crop_x, crop_y, crop_w, crop_h,
+            );
         }
     }
 
-    let crop_applied = if let Some(crop) = options.crop {
-        let applied = resolve_crop_rect(crop, width, height)?;
-        img = image::imageops::crop_imm(&img, applied.x, applied.y, applied.width, applied.height)
-            .to_image();
-        Some(applied)
-    } else {
-        None
-    };
-
-    if let Some(max_edge) = options.max_edge.filter(|edge| *edge > 0) {
-        let clamped_edge = max_edge.min(MAX_SCREENSHOT_EDGE);
-        let cur_w = img.width();
-        let cur_h = img.height();
-        let longest = cur_w.max(cur_h);
-        if longest > clamped_edge {
-            let scale = clamped_edge as f64 / longest as f64;
-            let new_w = ((cur_w as f64 * scale).round() as u32).max(1);
-            let new_h = ((cur_h as f64 * scale).round() as u32).max(1);
-            img =
-                image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle);
-        }
-    }
-
-    let out_w = img.width();
-    let out_h = img.height();
     let mut output = Vec::new();
     let mut cursor = Cursor::new(&mut output);
     let mime_type = match options.format {
@@ -2293,5 +2402,123 @@ mod tests {
         assert!(hotkey_with_shift.iter().all(|ev| {
             ev.modifiers.contains(Modifiers::SHIFT) && ev.modifiers.contains(Modifiers::CONTROL)
         }));
+    }
+
+    #[test]
+    fn nv12_crop_and_scale_matches_bt709_accuracy_with_odd_crop_and_bad_inputs() {
+        let w = 64u32;
+        let h = 48u32;
+        let y_len = (w * h) as usize;
+        let mut nv12 = vec![0u8; y_len + y_len / 2];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                nv12[y * w as usize + x] = ((x * 3 + y * 5) % 256) as u8;
+            }
+        }
+        for y in 0..(h as usize / 2) {
+            for x in (0..w as usize).step_by(2) {
+                let off = y_len + y * w as usize + x;
+                nv12[off] = (64 + (x % 128)) as u8;
+                nv12[off + 1] = (192 - (y % 128)) as u8;
+            }
+        }
+
+        // Odd crop origin (1, 3) and odd crop dimensions (17x15) must match full-frame
+        // BT.709 f32 reference within 1 LSB.
+        let cropped = nv12_crop_scale_to_rgb(w, h, &nv12, 1, 3, 17, 15, 17, 15).unwrap();
+        assert_eq!(cropped.len(), 17 * 15 * 3);
+        for dy in 0..15usize {
+            let sy = 3 + dy;
+            for dx in 0..17usize {
+                let sx = 1 + dx;
+                let y_val = nv12[sy * w as usize + sx] as f32;
+                let uv_off = y_len + (sy / 2) * w as usize + (sx / 2) * 2;
+                let u_val = nv12[uv_off] as f32 - 128.0;
+                let v_val = nv12[uv_off + 1] as f32 - 128.0;
+                let ref_r = (y_val + 1.5748 * v_val).clamp(0.0, 255.0) as i32;
+                let ref_g = (y_val - 0.1873 * u_val - 0.4681 * v_val).clamp(0.0, 255.0) as i32;
+                let ref_b = (y_val + 1.8556 * u_val).clamp(0.0, 255.0) as i32;
+                let dst = (dy * 17 + dx) * 3;
+                assert!((i32::from(cropped[dst]) - ref_r).abs() <= 1);
+                assert!((i32::from(cropped[dst + 1]) - ref_g).abs() <= 1);
+                assert!((i32::from(cropped[dst + 2]) - ref_b).abs() <= 1);
+            }
+        }
+
+        // Bad-condition inputs must fail cleanly without panicking.
+        assert!(nv12_crop_scale_to_rgb(63, 48, &nv12, 0, 0, 16, 16, 16, 16).is_none());
+        assert!(nv12_crop_scale_to_rgb(64, 47, &nv12, 0, 0, 16, 16, 16, 16).is_none());
+        assert!(nv12_crop_scale_to_rgb(64, 48, &nv12[..y_len], 0, 0, 16, 16, 16, 16).is_none());
+        assert!(nv12_crop_scale_to_rgb(64, 48, &nv12, 50, 0, 20, 16, 20, 16).is_none());
+        assert!(nv12_crop_scale_to_rgb(64, 48, &nv12, 0, 0, 0, 16, 16, 16).is_none());
+        assert!(nv12_crop_scale_to_rgb(64, 48, &nv12, 0, 0, 16, 16, 0, 16).is_none());
+
+        // Zero-dimension cursor shape must not panic during overlay compositing.
+        let zero_shape_overlay = CursorOverlay {
+            cursor: CursorSnapshot {
+                x: 0.5,
+                y: 0.5,
+                visible: true,
+                cursor_type: 1,
+                shape_id: 1,
+            },
+            shape: Some(ferryx_rd_proto::CursorShape {
+                shape_id: 1,
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba: Vec::new(),
+            }),
+        };
+        let encoded = encode_nv12_screenshot_with_options(
+            w,
+            h,
+            &nv12,
+            ScreenshotOptions {
+                format: ScreenshotFormat::Jpeg,
+                quality: Some(75),
+                max_edge: Some(32),
+                crop: Some(CropRect {
+                    x: 1.0,
+                    y: 3.0,
+                    width: 31.0,
+                    height: 23.0,
+                    normalized: false,
+                }),
+                include_cursor: true,
+            },
+            Some(&zero_shape_overlay),
+        )
+        .unwrap();
+        assert_eq!((encoded.width, encoded.height), (31, 23));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_agent_screenshot_crop_and_resize_4k() {
+        use std::hint::black_box;
+        let w = 3840u32;
+        let h = 2160u32;
+        let nv12 = vec![128u8; (w as usize) * (h as usize) * 3 / 2];
+
+        let iters = 20u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let rgb = nv12_crop_scale_to_rgb(w, h, &nv12, 100, 100, 256, 256, 256, 256).unwrap();
+            black_box(rgb);
+        }
+        let crop_ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let rgb = nv12_crop_scale_to_rgb(w, h, &nv12, 0, 0, w, h, 1280, 720).unwrap();
+            black_box(rgb);
+        }
+        let resize_ms = t1.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
+
+        println!(
+            "10WH_BENCH agent_screenshot_4k_crop256_ms={crop_ms:.3} agent_screenshot_4k_resize1280_ms={resize_ms:.3}"
+        );
     }
 }

@@ -466,6 +466,10 @@ export function RemoteDesktopPane({
   const suppressControlsClickRef = useRef(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasRectRef = useRef<DOMRect | null>(null);
+  const viewportRectRef = useRef<DOMRect | null>(null);
+  const pendingEdgePanRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const edgePanRafRef = useRef<number | null>(null);
   const imeProxyRef = useRef<HTMLTextAreaElement | null>(null);
   const imeComposingRef = useRef(false);
   const imeClearRafRef = useRef<number | null>(null);
@@ -1583,16 +1587,77 @@ export function RemoteDesktopPane({
     setAudioVolume(volume);
   }, []);
 
-  const sendPointerPosition = useCallback((clientX: number, clientY: number): boolean => {
+  const invalidatePointerRects = useCallback(() => {
+    canvasRectRef.current = null;
+    viewportRectRef.current = null;
+  }, []);
+
+  const getCanvasRect = useCallback((): DOMRect | null => {
     const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const cached = canvasRectRef.current;
+    if (cached && cached.width > 0 && cached.height > 0) return cached;
+    const measured = canvas.getBoundingClientRect();
+    if (measured.width > 0 && measured.height > 0) {
+      canvasRectRef.current = measured;
+    }
+    return measured;
+  }, []);
+
+  const getViewportRect = useCallback((): DOMRect | null => {
+    const viewport = containerRef.current;
+    if (!viewport) return null;
+    const cached = viewportRectRef.current;
+    if (cached && cached.width > 0 && cached.height > 0) return cached;
+    const measured = viewport.getBoundingClientRect();
+    if (measured.width > 0 && measured.height > 0) {
+      viewportRectRef.current = measured;
+    }
+    return measured;
+  }, []);
+
+  // Invalidate cached pointer/viewport layout rects whenever geometry can shift
+  // so 1000 Hz pointermove/wheel events never trigger per-event getBoundingClientRect().
+  useEffect(() => {
+    invalidatePointerRects();
+    const container = containerRef.current;
+    const canvas = canvasRef.current;
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(invalidatePointerRects);
+      if (container) observer.observe(container);
+      if (canvas) observer.observe(canvas);
+    }
+    const onContainerScroll = () => {
+      canvasRectRef.current = null;
+    };
+    window.addEventListener("resize", invalidatePointerRects, { passive: true });
+    window.addEventListener("scroll", invalidatePointerRects, { passive: true, capture: true });
+    container?.addEventListener("scroll", onContainerScroll, { passive: true });
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", invalidatePointerRects);
+      window.removeEventListener("scroll", invalidatePointerRects, true);
+      container?.removeEventListener("scroll", onContainerScroll);
+      if (edgePanRafRef.current !== null) {
+        cancelAnimationFrame(edgePanRafRef.current);
+        edgePanRafRef.current = null;
+      }
+      pendingEdgePanRef.current.dx = 0;
+      pendingEdgePanRef.current.dy = 0;
+    };
+  }, [invalidatePointerRects, fitMode, isFullscreen, frameSize?.width, frameSize?.height, visible]);
+
+  const sendPointerPosition = useCallback((clientX: number, clientY: number): boolean => {
     const size = frameSizeRef.current;
-    if (!canvas || !size) return false;
-    const point = mapClientPointToFrame(clientX, clientY, canvas.getBoundingClientRect(), size.width, size.height, fitMode);
+    const rect = getCanvasRect();
+    if (!rect || !size) return false;
+    const point = mapClientPointToFrame(clientX, clientY, rect, size.width, size.height, fitMode);
     if (!point) return false;
     lastPointerClientRef.current = { x: clientX, y: clientY };
     send({ kind: "mouseMove", x: point.x, y: point.y });
     return true;
-  }, [fitMode, send]);
+  }, [fitMode, getCanvasRect, send]);
 
   // React registers wheel listeners as passive, so preventDefault needs a native listener.
   useEffect(() => {
@@ -1606,14 +1671,14 @@ export function RemoteDesktopPane({
           sendPointerPosition(event.clientX, event.clientY);
         }
       }
-      const page = canvas.clientHeight || 800;
+      const page = getCanvasRect()?.height || canvas.clientHeight || 800;
       const { dx, dy, discrete } = classifyWheelEvent(event, page, scrollSensitivity, isMac);
       if (dx === 0 && dy === 0) return;
       send({ kind: "wheel", dx, dy, discrete });
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
-  }, [inputEnabled, isMac, pointerLocked, scrollSensitivity, send, sendPointerPosition]);
+  }, [getCanvasRect, inputEnabled, isMac, pointerLocked, scrollSensitivity, send, sendPointerPosition]);
 
   const measureControls = useCallback(() => {
     const root = rootRef.current;
@@ -1822,12 +1887,32 @@ export function RemoteDesktopPane({
       return;
     }
     if (fitMode === "actual" && containerRef.current) {
-      const viewport = containerRef.current;
-      const rect = viewport.getBoundingClientRect();
-      const edge = 40;
-      const pan = (position: number, size: number) => position < edge ? position - edge : position > size - edge ? position - size + edge : 0;
-      viewport.scrollLeft += pan(event.clientX - rect.left, rect.width);
-      viewport.scrollTop += pan(event.clientY - rect.top, rect.height);
+      const rect = getViewportRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const edge = 40;
+        const pan = (position: number, size: number) =>
+          position < edge ? position - edge : position > size - edge ? position - size + edge : 0;
+        const panX = pan(event.clientX - rect.left, rect.width);
+        const panY = pan(event.clientY - rect.top, rect.height);
+        if (panX !== 0 || panY !== 0) {
+          pendingEdgePanRef.current.dx += panX;
+          pendingEdgePanRef.current.dy += panY;
+          if (edgePanRafRef.current === null) {
+            edgePanRafRef.current = requestAnimationFrame(() => {
+              edgePanRafRef.current = null;
+              const { dx, dy } = pendingEdgePanRef.current;
+              pendingEdgePanRef.current.dx = 0;
+              pendingEdgePanRef.current.dy = 0;
+              const viewport = containerRef.current;
+              if (viewport && (dx !== 0 || dy !== 0)) {
+                viewport.scrollLeft += dx;
+                viewport.scrollTop += dy;
+                canvasRectRef.current = null;
+              }
+            });
+          }
+        }
+      }
     }
     sendPointerPosition(event.clientX, event.clientY);
   };

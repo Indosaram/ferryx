@@ -1654,6 +1654,7 @@ fn decode_loop(context: DecodeContext) {
     let mut announced_ready = false;
     let mut native_backend = false;
     let mut last_jpeg: Option<Instant> = None;
+    let mut jpeg_encoder = ferryx_rd_app::Nv12JpegEncoder::default();
 
     while let Some((queue, (frame, received))) = shared.frame_queue.next_frame() {
         if signals.reset_decoder.swap(false, Ordering::SeqCst)
@@ -1768,7 +1769,7 @@ fn decode_loop(context: DecodeContext) {
             if last_jpeg.is_some_and(|at| at.elapsed() < jpeg_interval) {
                 return Presented::Skipped;
             }
-            match ferryx_rd_app::nv12_frame_to_jpeg(
+            match jpeg_encoder.encode(
                 &picture.frame,
                 shared.jpeg_quality.load(Ordering::Relaxed).clamp(30, 95) as u8,
             ) {
@@ -1777,7 +1778,7 @@ fn decode_loop(context: DecodeContext) {
                         picture.frame.width,
                         picture.frame.height,
                         u64::from(frame.header.frame_id),
-                        &jpeg,
+                        jpeg,
                     );
                     if frames.send(Response::new(message)).is_err() {
                         return Presented::ChannelClosed;
@@ -2317,5 +2318,58 @@ mod tests {
             format_host_capture_error("encoder timeout"),
             "Host screen capture failed: encoder timeout"
         );
+    }
+
+    #[test]
+    fn viewer_canvas_jpeg_encoder_reuses_scratch_for_wire_messages() {
+        let mut encoder = ferryx_rd_app::Nv12JpegEncoder::default();
+        let make_frame = |luma: u8| ferryx_rd_decode::Nv12Frame {
+            width: 32,
+            height: 24,
+            y_stride: 32,
+            uv_stride: 32,
+            y_plane: vec![luma; 32 * 24],
+            uv_plane: vec![128; 32 * 12],
+            timestamp_ms: 0,
+        };
+        let jpeg1 = encoder.encode(&make_frame(80), 75).unwrap();
+        let msg1 = wire::encode_video_message(32, 24, 1, jpeg1);
+        let cap = encoder.rgb_capacity();
+        assert!(msg1.len() > 20);
+
+        let jpeg2 = encoder.encode(&make_frame(160), 75).unwrap();
+        let msg2 = wire::encode_video_message(32, 24, 2, jpeg2);
+        assert_eq!(encoder.rgb_capacity(), cap);
+        assert_ne!(msg1, msg2);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_viewer_canvas_jpeg_encode_1080p_reuse() {
+        use std::hint::black_box;
+
+        let frame = ferryx_rd_decode::Nv12Frame {
+            width: 1920,
+            height: 1080,
+            y_stride: 1920,
+            uv_stride: 1920,
+            y_plane: vec![128; 1920 * 1080],
+            uv_plane: vec![128; 1920 * 540],
+            timestamp_ms: 0,
+        };
+        let mut encoder = ferryx_rd_app::Nv12JpegEncoder::default();
+        let _ = encoder.encode(&frame, 70).unwrap();
+        let cap = encoder.rgb_capacity();
+
+        let iters = 10u32;
+        let t0 = Instant::now();
+        for i in 0..iters {
+            let jpeg = encoder.encode(black_box(&frame), 70).unwrap();
+            let msg = wire::encode_video_message(frame.width, frame.height, u64::from(i), jpeg);
+            black_box(msg);
+        }
+        assert_eq!(encoder.rgb_capacity(), cap);
+        let avg_ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
+        println!("10WH_BENCH viewer_canvas_jpeg_1080p_reuse_ms={avg_ms:.3} cap_bytes={cap}");
     }
 }

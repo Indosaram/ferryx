@@ -3217,6 +3217,8 @@ impl MediaSource for WindowsMediaSource {
                 // Share the immutable NV12 allocation with the keepalive cache.
                 // Repeats retain the real original capture instant.
                 let mut last_frame: Option<WindowsRawFrame> = None;
+                let mut persistent_nv12: Option<(u32, u32, Arc<Vec<u8>>)> = None;
+                let mut dirty_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
                 let mut capture_id = 0_u64;
                 let mut consecutive_failures = 0_u32;
                 let mut last_emit = Instant::now();
@@ -3247,11 +3249,31 @@ impl MediaSource for WindowsMediaSource {
                                 });
                             }
                             let captured_at = Instant::now();
-                            let nv12 = match bgra_to_nv12(
+                            // Drop keepalive Arc before Arc::make_mut so the
+                            // persistent NV12 buffer is mutated in place with
+                            // zero allocation whenever the encoder is caught up.
+                            last_frame = None;
+                            dirty_rects.clear();
+                            dirty_rects
+                                .reserve(frame.dirty_regions.len() + frame.move_regions.len());
+                            for rect in &frame.dirty_regions {
+                                dirty_rects.push((rect.x, rect.y, rect.width, rect.height));
+                            }
+                            for mv in &frame.move_regions {
+                                dirty_rects.push((
+                                    mv.destination.x,
+                                    mv.destination.y,
+                                    mv.destination.width,
+                                    mv.destination.height,
+                                ));
+                            }
+                            let nv12 = match bgra_to_nv12_into(
                                 frame.width,
                                 frame.height,
                                 &frame.bgra,
                                 frame.stride as usize,
+                                &dirty_rects,
+                                &mut persistent_nv12,
                             ) {
                                 Ok(nv12) => nv12,
                                 Err(error) => {
@@ -3266,7 +3288,7 @@ impl MediaSource for WindowsMediaSource {
                             capture_id += 1;
                             let published_at = Instant::now();
                             let raw = WindowsRawFrame {
-                                nv12: Arc::new(nv12),
+                                nv12,
                                 captured_at,
                                 published_at,
                                 capture_id,
@@ -3794,49 +3816,117 @@ impl MediaHandle for LinuxMediaHandle {
     }
 }
 
-/// BT.601 limited-range BGRA8 -> NV12 conversion for tightly packed input.
-#[cfg(target_os = "windows")]
-fn bgra_to_nv12(
+/// Converts a 2x2-aligned sub-rectangle `[x0..x1, y0..y1]` from BGRA8 to NV12
+/// using BT.601 limited-range luma and true 2x2 averaged chroma.
+#[cfg(any(target_os = "windows", test))]
+#[allow(clippy::too_many_arguments)]
+fn bgra_to_nv12_rect(
+    w: usize,
+    bgra: &[u8],
+    stride: usize,
+    y_plane: &mut [u8],
+    uv_plane: &mut [u8],
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) {
+    for row in (y0..y1).step_by(2) {
+        let src0 = &bgra[row * stride..row * stride + w * 4];
+        let src1 = &bgra[(row + 1) * stride..(row + 1) * stride + w * 4];
+        let (y_row0, y_row1) = y_plane[row * w..(row + 2) * w].split_at_mut(w);
+        let uv_row = &mut uv_plane[(row / 2) * w..(row / 2 + 1) * w];
+        for col in (x0..x1).step_by(2) {
+            let c0 = col * 4;
+            let (b00, g00, r00) = (src0[c0] as u32, src0[c0 + 1] as u32, src0[c0 + 2] as u32);
+            let (b01, g01, r01) = (
+                src0[c0 + 4] as u32,
+                src0[c0 + 5] as u32,
+                src0[c0 + 6] as u32,
+            );
+            let (b10, g10, r10) = (src1[c0] as u32, src1[c0 + 1] as u32, src1[c0 + 2] as u32);
+            let (b11, g11, r11) = (
+                src1[c0 + 4] as u32,
+                src1[c0 + 5] as u32,
+                src1[c0 + 6] as u32,
+            );
+            y_row0[col] = ((77 * r00 + 150 * g00 + 29 * b00) >> 8) as u8;
+            y_row0[col + 1] = ((77 * r01 + 150 * g01 + 29 * b01) >> 8) as u8;
+            y_row1[col] = ((77 * r10 + 150 * g10 + 29 * b10) >> 8) as u8;
+            y_row1[col + 1] = ((77 * r11 + 150 * g11 + 29 * b11) >> 8) as u8;
+            let r_avg = ((r00 + r01 + r10 + r11 + 2) >> 2) as i32;
+            let g_avg = ((g00 + g01 + g10 + g11 + 2) >> 2) as i32;
+            let b_avg = ((b00 + b01 + b10 + b11 + 2) >> 2) as i32;
+            uv_row[col] = (128 + ((-43 * r_avg - 85 * g_avg + 128 * b_avg) >> 8)) as u8;
+            uv_row[col + 1] = (128 + ((128 * r_avg - 107 * g_avg - 21 * b_avg) >> 8)) as u8;
+        }
+    }
+}
+
+/// BT.601 limited-range BGRA8 -> NV12 conversion into a persistent `Arc<Vec<u8>>`
+/// buffer. When `persistent` already holds a buffer of matching dimensions and
+/// `dirty_rects` is non-empty, only the 2x2-aligned dirty rectangles are updated
+/// in place (or on a copy-on-write clone if an encoder still holds the previous
+/// `Arc`); otherwise the full frame is converted.
+#[cfg(any(target_os = "windows", test))]
+fn bgra_to_nv12_into(
     width: u32,
     height: u32,
     bgra: &[u8],
     stride: usize,
-) -> Result<Vec<u8>, &'static str> {
+    dirty_rects: &[(u32, u32, u32, u32)],
+    persistent: &mut Option<(u32, u32, Arc<Vec<u8>>)>,
+) -> Result<Arc<Vec<u8>>, &'static str> {
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
         return Err("display dimensions must be non-zero and even");
     }
-    if bgra.len() < stride * h || stride < w * 4 {
+    let row_bytes = w.checked_mul(4).ok_or("display dimensions overflow")?;
+    let min_bgra = stride.checked_mul(h).ok_or("bgra buffer size overflow")?;
+    if bgra.len() < min_bgra || stride < row_bytes {
         return Err("bgra buffer smaller than stride * height");
     }
-    let y_plane = w * h;
-    let mut nv12 = vec![128u8; y_plane + y_plane / 2];
-    let (y_plane, uv_plane) = nv12.split_at_mut(y_plane);
-    for row in 0..h {
-        let src = &bgra[row * stride..row * stride + w * 4];
-        let y_row = &mut y_plane[row * w..(row + 1) * w];
-        for col in (0..w).step_by(2) {
-            let (b0, g0, r0) = (
-                src[col * 4] as u32,
-                src[col * 4 + 1] as u32,
-                src[col * 4 + 2] as u32,
-            );
-            let (b1, g1, r1) = (
-                src[col * 4 + 4] as u32,
-                src[col * 4 + 5] as u32,
-                src[col * 4 + 6] as u32,
-            );
-            y_row[col] = ((77 * r0 + 150 * g0 + 29 * b0) >> 8) as u8;
-            y_row[col + 1] = ((77 * r1 + 150 * g1 + 29 * b1) >> 8) as u8;
-            let (b_avg, g_avg, r_avg) = ((b0 + b1) / 2, (g0 + g1) / 2, (r0 + r1) / 2);
-            let uv_index = (row / 2) * w + col;
-            uv_plane[uv_index] =
-                (128 + ((-43 * r_avg as i32 - 85 * g_avg as i32 + 128 * b_avg as i32) >> 8)) as u8;
-            uv_plane[uv_index + 1] =
-                (128 + ((128 * r_avg as i32 - 107 * g_avg as i32 - 21 * b_avg as i32) >> 8)) as u8;
-        }
+    let y_len = w.checked_mul(h).ok_or("display dimensions overflow")?;
+    let total_len = y_len
+        .checked_add(y_len / 2)
+        .ok_or("display dimensions overflow")?;
+
+    let reuse_prev = persistent
+        .as_ref()
+        .is_some_and(|(pw, ph, buf)| *pw == width && *ph == height && buf.len() == total_len);
+    if !reuse_prev {
+        *persistent = Some((width, height, Arc::new(vec![128u8; total_len])));
     }
-    Ok(nv12)
+    let (_, _, arc_buf) = persistent.as_mut().expect("initialized above");
+    let nv12 = Arc::make_mut(arc_buf);
+    let (y_plane, uv_plane) = nv12.split_at_mut(y_len);
+
+    if reuse_prev && !dirty_rects.is_empty() {
+        for &(rx, ry, rw, rh) in dirty_rects {
+            if rw == 0 || rh == 0 {
+                continue;
+            }
+            let x0 = (rx as usize).min(w) & !1;
+            let y0 = (ry as usize).min(h) & !1;
+            let x1 = ((rx as usize).saturating_add(rw as usize))
+                .min(w)
+                .saturating_add(1)
+                .min(w)
+                & !1;
+            let y1 = ((ry as usize).saturating_add(rh as usize))
+                .min(h)
+                .saturating_add(1)
+                .min(h)
+                & !1;
+            if x0 < x1 && y0 < y1 {
+                bgra_to_nv12_rect(w, bgra, stride, y_plane, uv_plane, x0, y0, x1, y1);
+            }
+        }
+    } else {
+        bgra_to_nv12_rect(w, bgra, stride, y_plane, uv_plane, 0, 0, w, h);
+    }
+
+    Ok(Arc::clone(arc_buf))
 }
 
 /// Requested pipeline configuration passed to the restart factory. Only the
@@ -14816,5 +14906,131 @@ mod tests {
             }
             _ => panic!("expected coalesced discrete wheel event"),
         }
+    }
+
+    #[test]
+    fn bgra_to_nv12_into_reuses_buffer_applies_dirty_rects_and_averages_2x2_chroma() {
+        let (w, h) = (16u32, 16u32);
+        let stride = (w * 4) as usize;
+        // Frame 1: solid blue (B=255, G=0, R=0, A=255).
+        let mut bgra = vec![0u8; stride * h as usize];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = 255;
+            px[3] = 255;
+        }
+        let mut persistent = None;
+        let frame1 = bgra_to_nv12_into(w, h, &bgra, stride, &[(0, 0, 4, 4)], &mut persistent)
+            .expect("cold frame converts full buffer");
+        let ptr1 = frame1.as_ptr();
+        // Verify full frame was converted even though dirty_rects was small on cold start.
+        let y_blue = ((29u32 * 255) >> 8) as u8;
+        assert!(frame1[..(w * h) as usize].iter().all(|&y| y == y_blue));
+
+        // Frame 2: paint red (B=0, G=0, R=255) in an odd-aligned 3x3 patch (3, 3, 3, 3)
+        // while keeping frame1 alive to verify copy-on-write isolation.
+        for y in 3..6usize {
+            for x in 3..6usize {
+                let off = y * stride + x * 4;
+                bgra[off] = 0;
+                bgra[off + 1] = 0;
+                bgra[off + 2] = 255;
+            }
+        }
+        let frame2 = bgra_to_nv12_into(w, h, &bgra, stride, &[(3, 3, 3, 3)], &mut persistent)
+            .expect("dirty rect update with live Arc clones cleanly");
+        assert_ne!(frame2.as_ptr(), ptr1);
+        // Frame 1 must remain completely untouched.
+        assert!(frame1[..(w * h) as usize].iter().all(|&y| y == y_blue));
+        let y_red = ((77u32 * 255) >> 8) as u8;
+        assert_eq!(frame2[3 * w as usize + 3], y_red);
+        assert_eq!(frame2[0], y_blue);
+
+        // Drop encoder references so Arc strong_count == 1 -> in-place zero-alloc reuse!
+        drop(frame1);
+        let ptr2 = frame2.as_ptr();
+        drop(frame2);
+        let frame3 = bgra_to_nv12_into(w, h, &bgra, stride, &[(2, 2, 4, 4)], &mut persistent)
+            .expect("in-place reuse");
+        assert_eq!(frame3.as_ptr(), ptr2);
+
+        // Verify 2x2 vertical chroma averaging: even row pure red, odd row pure blue.
+        let mut split_bgra = vec![0u8; 2 * 4 * 2];
+        // Row 0: red
+        for x in 0..2 {
+            split_bgra[x * 4 + 2] = 255;
+            split_bgra[x * 4 + 3] = 255;
+        }
+        // Row 1: blue
+        for x in 0..2 {
+            split_bgra[8 + x * 4] = 255;
+            split_bgra[8 + x * 4 + 3] = 255;
+        }
+        let mut small_persistent = None;
+        let split_nv12 = bgra_to_nv12_into(2, 2, &split_bgra, 8, &[], &mut small_persistent)
+            .expect("2x2 split chroma");
+        // Average of R=255 and B=255 across 2x2 -> r_avg=128, g_avg=0, b_avg=128.
+        let expected_u = (128 + ((-43 * 128 + 128 * 128) >> 8)) as u8;
+        let expected_v = (128 + ((128 * 128 - 21 * 128) >> 8)) as u8;
+        assert_eq!(split_nv12[4], expected_u);
+        assert_eq!(split_nv12[5], expected_v);
+
+        // Bad-condition inputs: odd dims, short buffer, out-of-bounds/zero dirty rects, resize.
+        assert!(bgra_to_nv12_into(15, 16, &bgra, stride, &[], &mut persistent).is_err());
+        assert!(bgra_to_nv12_into(16, 15, &bgra, stride, &[], &mut persistent).is_err());
+        assert!(bgra_to_nv12_into(16, 16, &bgra[..16], stride, &[], &mut persistent).is_err());
+        // Out-of-bounds and zero dirty rects must clamp cleanly without panicking.
+        assert!(bgra_to_nv12_into(
+            w,
+            h,
+            &bgra,
+            stride,
+            &[(0, 0, 0, 0), (100, 100, 50, 50), (14, 14, 20, 20)],
+            &mut persistent
+        )
+        .is_ok());
+        // Resolution change reallocates cleanly.
+        let resized = bgra_to_nv12_into(
+            8,
+            8,
+            &vec![0u8; 8 * 8 * 4],
+            32,
+            &[(0, 0, 2, 2)],
+            &mut persistent,
+        )
+        .expect("resize reallocates");
+        assert_eq!(resized.len(), 8 * 8 * 3 / 2);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_bgra_to_nv12_4k_dirty_vs_full() {
+        use std::hint::black_box;
+        let (w, h) = (3840u32, 2160u32);
+        let stride = (w * 4) as usize;
+        let bgra = vec![128u8; stride * h as usize];
+        let mut persistent = None;
+        // Warm up persistent buffer.
+        let _ = bgra_to_nv12_into(w, h, &bgra, stride, &[], &mut persistent).unwrap();
+
+        let iters = 15u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let nv12 =
+                bgra_to_nv12_into(w, h, black_box(&bgra), stride, &[], &mut persistent).unwrap();
+            black_box(nv12);
+        }
+        let full_ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
+
+        let dirty = [(200u32, 200u32, 960u32, 432u32)]; // ~5% of 4K
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let nv12 =
+                bgra_to_nv12_into(w, h, black_box(&bgra), stride, &dirty, &mut persistent).unwrap();
+            black_box(nv12);
+        }
+        let dirty_ms = t1.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
+        println!(
+            "10WH_BENCH bgra_to_nv12_4k_full_ms={full_ms:.3} bgra_to_nv12_4k_dirty5pct_ms={dirty_ms:.3}"
+        );
     }
 }
