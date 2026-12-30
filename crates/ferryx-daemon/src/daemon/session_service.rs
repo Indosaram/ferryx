@@ -3495,19 +3495,22 @@ impl DaemonSessionService {
 
     /// The first prompt of the conversation `agent` holds in this pane, read from the same store
     /// the reference-chat history route resolves. A conversation's first prompt never changes, so
-    /// a found title is kept per provider session and the store is read once.
+    /// a found title is kept per provider session and the store is read once. Negative (`None`)
+    /// misses are cached for [`AGENT_THREAD_TITLE_MISS_TTL`] so untitled sessions do not re-scan
+    /// the filesystem on every `label_inventory_sessions()` tick while still picking up a newly
+    /// written first prompt within seconds.
     fn agent_thread_title(
         &self,
         session: &crate::remote::machine_protocol::Session,
         agent: &str,
     ) -> Option<String> {
-        static TITLES: std::sync::OnceLock<Mutex<HashMap<(String, String), String>>> =
-            std::sync::OnceLock::new();
+        static TITLES: std::sync::OnceLock<AgentThreadTitleCache> = std::sync::OnceLock::new();
         let provider = self.thread_title_provider(session)?;
         let key = (agent.to_owned(), provider.id.clone());
-        let titles = TITLES.get_or_init(Default::default);
-        if let Some(title) = titles.lock().get(&key) {
-            return Some(title.clone());
+        let titles = TITLES.get_or_init(AgentThreadTitleCache::default);
+        let now = Instant::now();
+        if let Some(cached) = titles.get_at(&key, now) {
+            return cached;
         }
         use crate::remote::reference_chat::{history, ReferenceTargetRef};
         let target = ReferenceTargetRef::with_provider_session(
@@ -3525,9 +3528,9 @@ impl DaemonSessionService {
             identity = identity.with_provider_transcript_path(path);
         }
         let home = ferryx_foundation::runtime_paths::home_dir()?;
-        let title = history::reference_history_first_prompt(&home, &identity)?;
-        titles.lock().insert(key, title.clone());
-        Some(title)
+        let title = history::reference_history_first_prompt(&home, &identity);
+        titles.insert_at(key, title.clone(), now);
+        title
     }
 
     /// Durable store of paired-host sessions, keyed by `descriptor.backendSessionId`.
@@ -9074,4 +9077,98 @@ pub fn sweep_stale_remote_requests(dir: &Path, ttl: std::time::Duration, now: Sy
         }
     }
     removed
+}
+
+/// How long a negative (`None`) thread-title lookup is cached before re-probing the store.
+pub const AGENT_THREAD_TITLE_MISS_TTL: Duration = Duration::from_secs(15);
+
+/// Maximum number of `(agent, provider_session_id)` entries retained in [`AgentThreadTitleCache`].
+pub const AGENT_THREAD_TITLE_CACHE_CAPACITY: usize = 2048;
+
+#[derive(Clone, Debug)]
+enum CachedThreadTitle {
+    Found(String),
+    Missing { cached_at: Instant },
+}
+
+struct AgentThreadTitleCacheEntry {
+    value: CachedThreadTitle,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct AgentThreadTitleCacheInner {
+    entries: HashMap<(String, String), AgentThreadTitleCacheEntry>,
+    clock: u64,
+}
+
+/// Bounded LRU cache for resolved conversation thread titles, including short-TTL negative misses.
+#[derive(Default)]
+pub struct AgentThreadTitleCache {
+    inner: Mutex<AgentThreadTitleCacheInner>,
+}
+
+impl AgentThreadTitleCache {
+    /// Returns `Some(Some(title))` on a cached positive hit, `Some(None)` on an unexpired negative
+    /// miss, or `None` when the caller should probe the store.
+    pub fn get_at(&self, key: &(String, String), now: Instant) -> Option<Option<String>> {
+        let mut inner = self.inner.lock();
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        let entry = inner.entries.get_mut(key)?;
+        match &entry.value {
+            CachedThreadTitle::Found(title) => {
+                entry.last_used = tick;
+                Some(Some(title.clone()))
+            }
+            CachedThreadTitle::Missing { cached_at } => {
+                if now.saturating_duration_since(*cached_at) < AGENT_THREAD_TITLE_MISS_TTL {
+                    entry.last_used = tick;
+                    Some(None)
+                } else {
+                    inner.entries.remove(key);
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn insert_at(&self, key: (String, String), title: Option<String>, now: Instant) {
+        let mut inner = self.inner.lock();
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        if !inner.entries.contains_key(&key)
+            && inner.entries.len() >= AGENT_THREAD_TITLE_CACHE_CAPACITY
+        {
+            if let Some(lru_key) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                inner.entries.remove(&lru_key);
+            }
+        }
+        let value = match title {
+            Some(found) => CachedThreadTitle::Found(found),
+            None => CachedThreadTitle::Missing { cached_at: now },
+        };
+        inner.entries.insert(
+            key,
+            AgentThreadTitleCacheEntry {
+                value,
+                last_used: tick,
+            },
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }

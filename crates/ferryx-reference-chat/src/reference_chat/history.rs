@@ -521,7 +521,11 @@ pub fn resolve_reference_history_stream_with_env(
         if !reads_omo_root(kind) {
             continue;
         }
-        if let Some(path) = crate::agent_transcript::transcript_path_for_session(home, session_id) {
+        if let Some(path) = crate::agent_transcript::transcript_path_for_session_with_cwd(
+            home,
+            session_id,
+            identity.cwd.as_deref(),
+        ) {
             return Ok(native_stream(identity, kind, &path));
         }
     }
@@ -1233,11 +1237,32 @@ pub fn reference_history_line_opens_turn(kind: ReferenceNativeHistoryKind, line:
     }
 }
 
+fn slice_as_utf8_cow<'a>(
+    bytes: &'a [u8],
+    whole_utf8: Option<&'a str>,
+    range: std::ops::Range<usize>,
+) -> std::borrow::Cow<'a, str> {
+    if let Some(text) = whole_utf8 {
+        if text.is_char_boundary(range.start) && text.is_char_boundary(range.end) {
+            return std::borrow::Cow::Borrowed(&text[range]);
+        }
+    }
+    String::from_utf8_lossy(&bytes[range])
+}
+
 /// The byte offsets of the lines that open a turn, ascending.
 ///
 /// Offsets are taken over the raw bytes (never over a lossily decoded string) so a cursor minted
 /// from one of them names a real position in the stream the caller holds.
 pub fn reference_history_turn_starts(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Vec<usize> {
+    reference_history_turn_starts_with_utf8(kind, bytes, std::str::from_utf8(bytes).ok())
+}
+
+fn reference_history_turn_starts_with_utf8(
+    kind: ReferenceNativeHistoryKind,
+    bytes: &[u8],
+    utf8: Option<&str>,
+) -> Vec<usize> {
     let mut starts: Vec<usize> = Vec::new();
     let mut line_start = 0usize;
     while line_start < bytes.len() {
@@ -1246,13 +1271,21 @@ pub fn reference_history_turn_starts(kind: ReferenceNativeHistoryKind, bytes: &[
             .position(|byte| *byte == b'\n')
             .map(|index| line_start + index)
             .unwrap_or(bytes.len());
-        let mut line = &bytes[line_start..line_end];
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
+        let mut trimmed_end = line_end;
+        if trimmed_end > line_start && bytes[trimmed_end - 1] == b'\r' {
+            trimmed_end -= 1;
         }
-        if !line.is_empty() {
-            let text = String::from_utf8_lossy(line);
-            if reference_history_line_opens_turn(kind, text.trim()) {
+        if trimmed_end > line_start {
+            let opens = match utf8 {
+                Some(text) => {
+                    reference_history_line_opens_turn(kind, text[line_start..trimmed_end].trim())
+                }
+                None => {
+                    let text = String::from_utf8_lossy(&bytes[line_start..trimmed_end]);
+                    reference_history_line_opens_turn(kind, text.trim())
+                }
+            };
+            if opens {
                 starts.push(line_start);
             }
         }
@@ -1437,6 +1470,17 @@ impl ReferenceHistoryGenerationTracker {
         turns: &[ReferenceTurn],
     ) -> String {
         let fingerprints: Vec<String> = turns.iter().map(reference_turn_fingerprint).collect();
+        self.observe_window_fingerprints(stream_id, provider_session_id, window_start, fingerprints)
+    }
+
+    /// Observe precomputed per-turn fingerprints of a stream read from `window_start` onward.
+    fn observe_window_fingerprints(
+        &self,
+        stream_id: &str,
+        provider_session_id: Option<&str>,
+        window_start: u64,
+        fingerprints: Vec<String>,
+    ) -> String {
         let mut inner = self
             .inner
             .lock()
@@ -1540,23 +1584,19 @@ pub fn reference_history_generation(
     }
 }
 
-/// The generation of a stream read as a bounded window starting at `window_start`.
-///
-/// Every native read is tracked by incarnation, whether or not a provider session is known and
-/// whether the store was read whole or as a tail window: a tail window's first turn moves with
-/// every append, so a genesis digest over it would rotate on every poll, and switching methods
-/// when a growing store passes the read cap would rotate the token on a plain append.
-fn reference_history_window_generation(
+/// The generation of a stream read as a bounded window starting at `window_start`, from
+/// precomputed per-turn fingerprints.
+fn reference_history_window_generation_from_fingerprints(
     stream_id: &str,
     provider_session_id: Option<&str>,
     window_start: u64,
-    turns: &[ReferenceTurn],
+    fingerprints: Vec<String>,
 ) -> String {
-    global_reference_history_generation_tracker().observe_window(
+    global_reference_history_generation_tracker().observe_window_fingerprints(
         stream_id,
         provider_session_id,
         window_start,
-        turns,
+        fingerprints,
     )
 }
 
@@ -1668,11 +1708,41 @@ pub fn attach_reference_history_identity(
     bytes: &[u8],
     turns: &mut [ReferenceTurn],
 ) -> bool {
-    if !reference_history_turns_align(kind, bytes, turns) {
+    if !reference_history_reader_may_align(kind) {
         clear_reference_anchor_ids(turns);
         return false;
     }
     let starts = reference_history_turn_starts(kind, bytes);
+    attach_reference_history_identity_with_starts(
+        kind,
+        generation,
+        base_offset,
+        bytes,
+        &starts,
+        turns,
+    )
+}
+
+fn attach_reference_history_identity_with_starts(
+    kind: ReferenceNativeHistoryKind,
+    generation: &str,
+    base_offset: u64,
+    bytes: &[u8],
+    starts: &[usize],
+    turns: &mut [ReferenceTurn],
+) -> bool {
+    if !reference_history_reader_may_align(kind) {
+        clear_reference_anchor_ids(turns);
+        return false;
+    }
+    let users = turns
+        .iter()
+        .filter(|turn| turn.role == ReferenceTurnRole::User)
+        .count();
+    if starts.len() != users {
+        clear_reference_anchor_ids(turns);
+        return false;
+    }
     let mut opener = 0usize;
     let mut segment_offset = 0u64;
     let mut local = 0usize;
@@ -1818,9 +1888,9 @@ fn reference_history_reset_end(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -
 
 /// The task titles OmO's `task` calls recorded in these bytes, so a page inherits the titles its
 /// older pages named (as `conversation.ts` carries `taskTitles` across pages).
-fn reference_history_task_titles(bytes: &[u8]) -> HashMap<String, String> {
+fn reference_history_task_titles_str(text: &str) -> HashMap<String, String> {
     let mut titles = HashMap::new();
-    for line in String::from_utf8_lossy(bytes).split('\n') {
+    for line in text.split('\n') {
         if !line.contains("\"task\"") {
             continue;
         }
@@ -1832,6 +1902,333 @@ fn reference_history_task_titles(bytes: &[u8]) -> HashMap<String, String> {
         }
     }
     titles
+}
+
+const REFERENCE_HISTORY_WINDOW_CACHE_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WindowFingerprintCacheKey {
+    stream_id: String,
+    kind: ReferenceNativeHistoryKind,
+    agent_running: bool,
+}
+
+#[derive(Clone)]
+struct CachedWindowPrefix {
+    len: usize,
+    hash: [u8; 32],
+    fingerprints: Vec<String>,
+    task_titles: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+struct CachedWindowFingerprints {
+    window_start: u64,
+    whole_from: usize,
+    whole_len: usize,
+    whole_hash: [u8; 32],
+    whole_fingerprints: Vec<String>,
+    prefix: Option<CachedWindowPrefix>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ReferenceHistoryWindowCacheInner {
+    entries: HashMap<WindowFingerprintCacheKey, CachedWindowFingerprints>,
+    clock: u64,
+}
+
+#[derive(Default)]
+struct ReferenceHistoryWindowCache {
+    inner: Mutex<ReferenceHistoryWindowCacheInner>,
+}
+
+impl ReferenceHistoryWindowCache {
+    fn get(&self, key: &WindowFingerprintCacheKey) -> Option<CachedWindowFingerprints> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.clock = inner.clock.wrapping_add(1);
+        let now = inner.clock;
+        let entry = inner.entries.get_mut(key)?;
+        entry.last_used = now;
+        Some(entry.clone())
+    }
+
+    fn insert(&self, key: WindowFingerprintCacheKey, mut entry: CachedWindowFingerprints) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.clock = inner.clock.wrapping_add(1);
+        let now = inner.clock;
+        entry.last_used = now;
+        if !inner.entries.contains_key(&key)
+            && inner.entries.len() >= REFERENCE_HISTORY_WINDOW_CACHE_CAPACITY
+        {
+            if let Some(lru_key) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, cached)| cached.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                inner.entries.remove(&lru_key);
+            }
+        }
+        inner.entries.insert(key, entry);
+    }
+}
+
+static REFERENCE_HISTORY_WINDOW_CACHE: OnceLock<ReferenceHistoryWindowCache> = OnceLock::new();
+
+fn global_reference_history_window_cache() -> &'static ReferenceHistoryWindowCache {
+    REFERENCE_HISTORY_WINDOW_CACHE.get_or_init(ReferenceHistoryWindowCache::default)
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn turn_has_unanswered_tool_call(turn: &ReferenceTurn) -> bool {
+    turn.parts.iter().any(|part| match part {
+        ReferencePart::Tool {
+            call_id,
+            output,
+            status,
+            error,
+            ..
+        } => {
+            matches!(status, Some(ReferenceToolStatus::Running))
+                || (call_id.is_some()
+                    && output.is_empty()
+                    && *error != Some(true)
+                    && !matches!(
+                        status,
+                        Some(
+                            ReferenceToolStatus::Completed
+                                | ReferenceToolStatus::Failed
+                                | ReferenceToolStatus::Cancelled
+                                | ReferenceToolStatus::Unverifiable
+                        )
+                    ))
+        }
+        _ => false,
+    })
+}
+
+fn build_cached_window_prefix(
+    kind: ReferenceNativeHistoryKind,
+    whole_bytes: &[u8],
+    whole_utf8: Option<&str>,
+    whole_starts: &[usize],
+    whole_turns: &[ReferenceTurn],
+    whole_fingerprints: &[String],
+    has_reset: bool,
+) -> Option<CachedWindowPrefix> {
+    if !matches!(
+        kind,
+        ReferenceNativeHistoryKind::Omo | ReferenceNativeHistoryKind::Omp
+    ) || has_reset
+        || whole_starts.len() < 2
+    {
+        return None;
+    }
+    let user_positions: Vec<usize> = whole_turns
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, turn)| (turn.role == ReferenceTurnRole::User).then_some(idx))
+        .collect();
+    if user_positions.len() != whole_starts.len() {
+        return None;
+    }
+    let split_start = *whole_starts.last()?;
+    let split_turn_idx = *user_positions.last()?;
+    if split_start == 0
+        || split_start >= whole_bytes.len()
+        || split_turn_idx == 0
+        || whole_turns[..split_turn_idx]
+            .iter()
+            .any(turn_has_unanswered_tool_call)
+    {
+        return None;
+    }
+    let prefix_text = slice_as_utf8_cow(whole_bytes, whole_utf8, 0..split_start);
+    Some(CachedWindowPrefix {
+        len: split_start,
+        hash: sha256_bytes(&whole_bytes[..split_start]),
+        fingerprints: whole_fingerprints[..split_turn_idx].to_vec(),
+        task_titles: reference_history_task_titles_str(&prefix_text),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_whole_window_fingerprints(
+    stream: &ReferenceHistoryStream,
+    agent_running: bool,
+    window_start: u64,
+    whole_from: usize,
+    view: &[u8],
+    view_utf8: Option<&str>,
+    raw_starts: &[usize],
+    has_reset: bool,
+    reusable_page_turns: Option<&[ReferenceTurn]>,
+) -> Result<Vec<String>, ScopeError> {
+    let whole_bytes = &view[whole_from..];
+    let whole_utf8 = view_utf8.and_then(|text| {
+        text.is_char_boundary(whole_from)
+            .then(|| &text[whole_from..])
+    });
+    let key = WindowFingerprintCacheKey {
+        stream_id: stream.stream_id.clone(),
+        kind: stream.kind,
+        agent_running,
+    };
+
+    if let Some(cached) = global_reference_history_window_cache().get(&key) {
+        if cached.window_start == window_start && cached.whole_from == whole_from {
+            if cached.whole_len == whole_bytes.len()
+                && sha256_bytes(whole_bytes) == cached.whole_hash
+            {
+                return Ok(cached.whole_fingerprints);
+            }
+            if let Some(prefix) = &cached.prefix {
+                if whole_bytes.len() > prefix.len
+                    && sha256_bytes(&whole_bytes[..prefix.len]) == prefix.hash
+                    && reference_history_reset_end(stream.kind, &whole_bytes[prefix.len..])
+                        .is_none()
+                {
+                    let tail_text =
+                        slice_as_utf8_cow(whole_bytes, whole_utf8, prefix.len..whole_bytes.len());
+                    let mut titles = prefix.task_titles.clone();
+                    let mut tail_turns = if stream.kind == ReferenceNativeHistoryKind::Omo {
+                        super::history_omo::parse_omo_transcript(
+                            &tail_text,
+                            usize::MAX,
+                            true,
+                            &mut titles,
+                        )
+                    } else {
+                        super::history_omp::parse_omp_transcript_with_titles(&tail_text, titles)
+                    };
+                    super::history_parse::reference_finalize_work_status(
+                        &mut tail_turns,
+                        agent_running,
+                    );
+                    let tail_fps: Vec<String> =
+                        tail_turns.iter().map(reference_turn_fingerprint).collect();
+                    let mut whole_fingerprints =
+                        Vec::with_capacity(prefix.fingerprints.len() + tail_fps.len());
+                    whole_fingerprints.extend_from_slice(&prefix.fingerprints);
+                    whole_fingerprints.extend(tail_fps);
+
+                    let tail_starts: Vec<usize> = raw_starts
+                        .iter()
+                        .filter_map(|&s| s.checked_sub(whole_from + prefix.len))
+                        .collect();
+                    let new_prefix = if tail_starts.len() >= 2 {
+                        let tail_user_positions: Vec<usize> = tail_turns
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, turn)| {
+                                (turn.role == ReferenceTurnRole::User).then_some(idx)
+                            })
+                            .collect();
+                        if tail_user_positions.len() == tail_starts.len() {
+                            let rel_split = *tail_starts.last().unwrap();
+                            let rel_turn_idx = *tail_user_positions.last().unwrap();
+                            if rel_split > 0
+                                && rel_turn_idx > 0
+                                && !tail_turns[..rel_turn_idx]
+                                    .iter()
+                                    .any(turn_has_unanswered_tool_call)
+                            {
+                                let abs_split = prefix.len + rel_split;
+                                let mut updated_titles = prefix.task_titles.clone();
+                                let delta_text = slice_as_utf8_cow(
+                                    whole_bytes,
+                                    whole_utf8,
+                                    prefix.len..abs_split,
+                                );
+                                for (k, v) in reference_history_task_titles_str(&delta_text) {
+                                    updated_titles.insert(k, v);
+                                }
+                                Some(CachedWindowPrefix {
+                                    len: abs_split,
+                                    hash: sha256_bytes(&whole_bytes[..abs_split]),
+                                    fingerprints: whole_fingerprints
+                                        [..prefix.fingerprints.len() + rel_turn_idx]
+                                        .to_vec(),
+                                    task_titles: updated_titles,
+                                })
+                            } else {
+                                Some(prefix.clone())
+                            }
+                        } else {
+                            Some(prefix.clone())
+                        }
+                    } else {
+                        Some(prefix.clone())
+                    };
+
+                    global_reference_history_window_cache().insert(
+                        key,
+                        CachedWindowFingerprints {
+                            window_start,
+                            whole_from,
+                            whole_len: whole_bytes.len(),
+                            whole_hash: sha256_bytes(whole_bytes),
+                            whole_fingerprints: whole_fingerprints.clone(),
+                            prefix: new_prefix,
+                            last_used: 0,
+                        },
+                    );
+                    return Ok(whole_fingerprints);
+                }
+            }
+        }
+    }
+
+    let parsed_whole;
+    let whole_turns: &[ReferenceTurn] = match reusable_page_turns {
+        Some(turns) => turns,
+        None => {
+            let mut whole = parse_reference_history_turns(stream.kind, whole_bytes)?;
+            super::history_parse::reference_finalize_work_status(&mut whole, agent_running);
+            parsed_whole = whole;
+            &parsed_whole
+        }
+    };
+    let whole_fingerprints: Vec<String> =
+        whole_turns.iter().map(reference_turn_fingerprint).collect();
+    let whole_starts: Vec<usize> = raw_starts
+        .iter()
+        .filter_map(|&s| s.checked_sub(whole_from))
+        .collect();
+    let prefix = build_cached_window_prefix(
+        stream.kind,
+        whole_bytes,
+        whole_utf8,
+        &whole_starts,
+        whole_turns,
+        &whole_fingerprints,
+        has_reset,
+    );
+    global_reference_history_window_cache().insert(
+        key,
+        CachedWindowFingerprints {
+            window_start,
+            whole_from,
+            whole_len: whole_bytes.len(),
+            whole_hash: sha256_bytes(whole_bytes),
+            whole_fingerprints: whole_fingerprints.clone(),
+            prefix,
+            last_used: 0,
+        },
+    );
+    Ok(whole_fingerprints)
 }
 
 /// The page size a caller's `limit` resolves to.
@@ -1916,16 +2313,24 @@ pub fn reference_history_page_from_window(
         Some(segments) => std::borrow::Cow::Owned(branch_bytes(bytes, segments)),
         None => std::borrow::Cow::Borrowed(bytes),
     };
+    let view_utf8 = std::str::from_utf8(&view).ok();
 
-    let mut starts = reference_history_turn_starts(stream.kind, &view);
+    let raw_starts = reference_history_turn_starts_with_utf8(stream.kind, &view, view_utf8);
     // Taken before the reset filter: the whole-stream generation below starts at this boundary.
-    let first_start = starts.first().copied();
+    let first_start = raw_starts.first().copied();
     // A reset clears every turn before it: no page may start before it, so no cursor can reach
     // the cleared conversation.
     let reset = reference_history_reset_end(stream.kind, &view);
-    if let Some(reset) = reset {
-        starts.retain(|start| *start > reset);
-    }
+    let starts: std::borrow::Cow<'_, [usize]> = match reset {
+        Some(reset) => std::borrow::Cow::Owned(
+            raw_starts
+                .iter()
+                .copied()
+                .filter(|start| *start > reset)
+                .collect(),
+        ),
+        None => std::borrow::Cow::Borrowed(&raw_starts),
+    };
     let stream_length = window_start + view.len() as u64;
 
     let end = match cursor {
@@ -2003,8 +2408,13 @@ pub fn reference_history_page_from_window(
         ReferenceNativeHistoryKind::Omo | ReferenceNativeHistoryKind::Omp
             if page_start < end_relative =>
         {
-            let mut titles = reference_history_task_titles(&view[..page_start]);
-            let text = String::from_utf8_lossy(page_bytes);
+            let mut titles = if page_start > 0 {
+                let prefix_text = slice_as_utf8_cow(&view, view_utf8, 0..page_start);
+                reference_history_task_titles_str(&prefix_text)
+            } else {
+                HashMap::new()
+            };
+            let text = slice_as_utf8_cow(&view, view_utf8, page_start..end_relative);
             if stream.kind == ReferenceNativeHistoryKind::Omo {
                 super::history_omo::parse_omo_transcript(&text, usize::MAX, true, &mut titles)
             } else {
@@ -2028,33 +2438,52 @@ pub fn reference_history_page_from_window(
     } else {
         0
     };
-    let mut whole = parse_reference_history_turns(stream.kind, &view[whole_from..])?;
-    // The window ends at the file end this read holds. That tail is live only when the
-    // owning host verified the agent is still running; unknown stays unverifiable.
-    super::history_parse::reference_finalize_work_status(&mut whole, identity.agent_running);
-    let generation = reference_history_window_generation(
+    let can_reuse_page_turns = whole_from == page_start
+        && end_relative == view.len()
+        && (page_start == 0
+            || !matches!(
+                stream.kind,
+                ReferenceNativeHistoryKind::Omo | ReferenceNativeHistoryKind::Omp
+            ));
+    let whole_fingerprints = compute_whole_window_fingerprints(
+        stream,
+        identity.agent_running,
+        window_start,
+        whole_from,
+        &view,
+        view_utf8,
+        &raw_starts,
+        reset.is_some(),
+        can_reuse_page_turns.then_some(turns.as_slice()),
+    )?;
+    let generation = reference_history_window_generation_from_fingerprints(
         &stream.stream_id,
         identity.provider_session_id(),
         window_start,
-        &whole,
+        whole_fingerprints,
     );
-    attach_reference_history_identity(
+    let page_starts: Vec<usize> = starts[start_index..end_index]
+        .iter()
+        .map(|start| start - page_start)
+        .collect();
+    attach_reference_history_identity_with_starts(
         stream.kind,
         &generation,
         window_start + page_start as u64,
         page_bytes,
+        &page_starts,
         &mut turns,
     );
     super::payload::bind_reference_payload_refs(stream.kind, &generation, page_bytes, &mut turns);
 
     let selection = match stream.kind {
         ReferenceNativeHistoryKind::Omo => {
-            super::history_omo::omo_session_selection(&String::from_utf8_lossy(&view))
+            let text = slice_as_utf8_cow(&view, view_utf8, 0..view.len());
+            super::history_omo::omo_session_selection(&text)
         }
         ReferenceNativeHistoryKind::Antigravity => {
-            super::history_antigravity::antigravity_session_selection(&String::from_utf8_lossy(
-                &view,
-            ))
+            let text = slice_as_utf8_cow(&view, view_utf8, 0..view.len());
+            super::history_antigravity::antigravity_session_selection(&text)
         }
         _ => Default::default(),
     };
@@ -2190,7 +2619,7 @@ fn thread_title_line(text: &str) -> Option<String> {
     Some(cut)
 }
 
-const REFERENCE_HISTORY_PAGE_CACHE_CAPACITY: usize = 16;
+const REFERENCE_HISTORY_PAGE_CACHE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct HistoryFileStamp {
@@ -2342,7 +2771,7 @@ pub async fn read_reference_history_page(
     ferryx_foundation::blocking::run_blocking(move || {
         let page = (|| -> Result<ReferenceHistoryPage, ScopeError> {
             let pre_stamp = HistoryFileStamp::read(&path);
-            let cache_key = pre_stamp.map(|stamp| HistoryPageCacheKey {
+            let make_cache_key = |stamp: HistoryFileStamp| HistoryPageCacheKey {
                 path: path.clone(),
                 stamp,
                 stream_id: stream.stream_id.clone(),
@@ -2351,38 +2780,49 @@ pub async fn read_reference_history_page(
                 agent_running: identity.agent_running,
                 limit: normalized_limit,
                 cursor: cursor.as_ref().map(|c| (c.stream_id.clone(), c.offset)),
-            });
-            if let Some(key) = cache_key.as_ref() {
-                if let Some(cached) = global_reference_history_page_cache().get(key) {
+            };
+            if let Some(stamp) = pre_stamp {
+                let key = make_cache_key(stamp);
+                if let Some(cached) = global_reference_history_page_cache().get(&key) {
                     return Ok(cached);
                 }
             }
             // A pi store past the branch cap is disclosed like a branch past it: the pane shows
             // its own output rather than an error that leaves it with nothing.
-            let page = match read_reference_history_window(&path, kind) {
+            let (page, cache_stamp) = match read_reference_history_window(&path, kind) {
                 Err(error)
                     if kind == ReferenceNativeHistoryKind::Pi
                         && error.code == ScopeErrorCode::PayloadTooLarge =>
                 {
                     ensure_history_cursor_stream(&stream, cursor.as_ref())?;
-                    unreadable_page(&stream, super::history_pi::PI_BRANCH_UNREADABLE)
+                    let post_stamp = HistoryFileStamp::read(&path);
+                    let stamp = pre_stamp.filter(|pre| post_stamp.as_ref() == Some(pre));
+                    (
+                        unreadable_page(&stream, super::history_pi::PI_BRANCH_UNREADABLE),
+                        stamp,
+                    )
                 }
                 other => {
                     let window = other?;
-                    reference_history_page_from_window(
+                    let read_end = window.start + window.bytes.len() as u64;
+                    let after_read_stamp = HistoryFileStamp::read(&path);
+                    let stamp = after_read_stamp.filter(|after| {
+                        after.len == read_end
+                            && pre_stamp.is_some_and(|pre| *after == pre || after.len > pre.len)
+                    });
+                    let page = reference_history_page_from_window(
                         &stream,
                         &identity,
                         window.start,
                         &window.bytes,
                         normalized_limit,
                         cursor.as_ref(),
-                    )?
+                    )?;
+                    (page, stamp)
                 }
             };
-            if let Some(key) = cache_key {
-                if HistoryFileStamp::read(&path) == Some(key.stamp) {
-                    global_reference_history_page_cache().insert(key, page.clone());
-                }
+            if let Some(stamp) = cache_stamp {
+                global_reference_history_page_cache().insert(make_cache_key(stamp), page.clone());
             }
             Ok(page)
         })();
@@ -5477,6 +5917,214 @@ mod tests {
         assert_eq!(
             validate_remote_bounded_full_file_read(budget, budget, budget),
             Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn read_reference_history_page_avoids_lru_thrash_across_40_sessions() {
+        let home = TempHome::new();
+        let mut items = Vec::with_capacity(40);
+        for idx in 0..40usize {
+            let sid = format!("thrash-{idx:03}");
+            let path = home.write_session("--w--", &format!("2026-12-30_{sid}.jsonl"), THREE_TURNS);
+            let ident = bound_identity("omo", &format!("backend-{idx:03}"), &sid);
+            let stream = omo_stream(&home, &ident);
+            items.push((path, ident, stream));
+        }
+
+        // Round 1 populates the cache for all 40 sessions (well above the old cap=16).
+        let mut first_pages = Vec::with_capacity(items.len());
+        for (_, ident, stream) in &items {
+            let page = read_reference_history_page(stream, ident, 2, None)
+                .await
+                .expect("round 1 page");
+            first_pages.push(page);
+        }
+
+        // All 40 entries must remain resident in the page cache (100% hit rate, zero thrash).
+        let mut hits = 0usize;
+        for ((path, ident, stream), expected) in items.iter().zip(first_pages.iter()) {
+            let stamp = HistoryFileStamp::read(path).expect("file stamp");
+            let key = HistoryPageCacheKey {
+                path: path.clone(),
+                stamp,
+                stream_id: stream.stream_id.clone(),
+                kind: stream.kind,
+                provider_session_id: ident.provider_session_id().map(str::to_string),
+                agent_running: ident.agent_running,
+                limit: 2,
+                cursor: None,
+            };
+            if global_reference_history_page_cache().get(&key).as_ref() == Some(expected) {
+                hits += 1;
+            }
+        }
+        assert_eq!(
+            hits, 40,
+            "all 40 active sessions must stay cached without LRU thrashing"
+        );
+    }
+
+    #[test]
+    fn incremental_window_cache_preserves_generation_tracker_invariants_on_append_rewrite_truncation_and_reset(
+    ) {
+        let home = TempHome::new();
+        let sid = format!("inc-cache-{}", uuid::Uuid::new_v4());
+        let _path = home.write_session("--w--", &format!("2026-12-30_{sid}.jsonl"), THREE_TURNS);
+        let ident = bound_identity("omo", &format!("backend-{sid}"), &sid).with_agent_running(true);
+        let stream = omo_stream(&home, &ident);
+
+        // Initial read with limit=1 so page_start > whole_from, populating CachedWindowPrefix.
+        let p1 =
+            reference_history_page_from_bytes(&stream, &ident, THREE_TURNS.as_bytes(), 1, None)
+                .expect("initial page");
+        assert_eq!(p1.turns.len(), 2);
+
+        // Invariant 1 (pagination-independent): reading an older page preserves generation.
+        let older = reference_history_page_from_bytes(
+            &stream,
+            &ident,
+            THREE_TURNS.as_bytes(),
+            1,
+            p1.cursor.as_ref(),
+        )
+        .expect("older page");
+        assert_eq!(older.generation, p1.generation);
+
+        // Invariant 2 (append preserves): appending a 4th user turn + assistant reply uses
+        // incremental tail parsing and keeps generation identical.
+        let mut appended = String::from(THREE_TURNS);
+        appended.push_str(
+            r#"{"type":"message","id":"m7","timestamp":"2026-10-06T09:00:07.000Z","message":{"role":"user","content":[{"type":"text","text":"fourth"}]}}"#,
+        );
+        appended.push('\n');
+        let p2 = reference_history_page_from_bytes(&stream, &ident, appended.as_bytes(), 1, None)
+            .expect("appended user turn");
+        assert_eq!(p2.generation, p1.generation);
+        assert_eq!(first_text(&p2.turns[0]), "fourth");
+
+        appended.push_str(
+            r#"{"type":"message","id":"m8","timestamp":"2026-10-06T09:00:08.000Z","message":{"role":"assistant","content":[{"type":"text","text":"four"}]}}"#,
+        );
+        appended.push('\n');
+        let p3 = reference_history_page_from_bytes(&stream, &ident, appended.as_bytes(), 1, None)
+            .expect("appended assistant turn");
+        assert_eq!(p3.generation, p1.generation);
+        assert_eq!(first_text(&p3.turns[1]), "four");
+
+        // Invariant 3 (prefix rewrite rotates): modifying turn 1 invalidates the prefix hash
+        // and rotates generation.
+        let rewritten = appended.replacen("\"first\"", "\"first-rewritten\"", 1);
+        let p4 = reference_history_page_from_bytes(&stream, &ident, rewritten.as_bytes(), 1, None)
+            .expect("rewritten prefix");
+        assert_ne!(
+            p4.generation, p1.generation,
+            "rewriting a closed prefix turn must invalidate incremental cache and rotate generation"
+        );
+
+        // Invariant 4 (truncation rotates): shortening back to 2 turns rotates generation.
+        let cut = THREE_TURNS
+            .find(r#"{"type":"message","id":"m5""#)
+            .expect("third turn");
+        let truncated = &THREE_TURNS[..cut];
+        let p5 = reference_history_page_from_bytes(&stream, &ident, truncated.as_bytes(), 1, None)
+            .expect("truncated stream");
+        assert_ne!(
+            p5.generation, p4.generation,
+            "truncating the stream must rotate generation"
+        );
+
+        // Appending a context_clear resets the visible conversation cleanly without stale prefix.
+        let mut cleared = String::from(THREE_TURNS);
+        cleared.push_str(
+            r#"{"type":"custom_message","customType":"context_clear","content":"cleared"}"#,
+        );
+        cleared.push('\n');
+        cleared.push_str(
+            r#"{"type":"message","id":"m9","timestamp":"2026-10-06T09:00:09.000Z","message":{"role":"user","content":[{"type":"text","text":"after clear"}]}}"#,
+        );
+        cleared.push('\n');
+        let p6 = reference_history_page_from_bytes(&stream, &ident, cleared.as_bytes(), 10, None)
+            .expect("post-clear page");
+        assert_eq!(p6.turns.len(), 1);
+        assert_eq!(first_text(&p6.turns[0]), "after clear");
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_history_page_cache_40_sessions_4mb_3_sweeps() {
+        let home = TempHome::new();
+        let padding = "x".repeat(4096);
+        let mut body = String::with_capacity(4 * 1024 * 1024 + 8192);
+        body.push_str(
+            r#"{"type":"session","id":"bench","cwd":"/w","timestamp":"2026-12-30T00:00:00.000Z"}"#,
+        );
+        body.push('\n');
+        let mut turn_idx = 0usize;
+        while body.len() < 3_900_000 {
+            body.push_str(&format!(
+                r#"{{"type":"message","id":"u{turn_idx}","timestamp":"2026-12-30T00:00:01.000Z","message":{{"role":"user","content":[{{"type":"text","text":"prompt {turn_idx}"}}]}}}}"#
+            ));
+            body.push('\n');
+            body.push_str(&format!(
+                r#"{{"type":"message","id":"a{turn_idx}","timestamp":"2026-12-30T00:00:02.000Z","message":{{"role":"assistant","content":[{{"type":"text","text":"reply {turn_idx} {padding}"}}]}}}}"#
+            ));
+            body.push('\n');
+            turn_idx += 1;
+        }
+
+        let mut sessions = Vec::with_capacity(40);
+        for i in 0..40usize {
+            let sid = format!("bench4mb-{i:03}");
+            let path = home.write_session("--w--", &format!("2026-12-30_{sid}.jsonl"), &body);
+            let ident = bound_identity("omo", &format!("bench-backend-{i:03}"), &sid);
+            let stream = omo_stream(&home, &ident);
+            sessions.push((path, ident, stream));
+        }
+
+        let t0 = std::time::Instant::now();
+        for (_, ident, stream) in &sessions {
+            let page = read_reference_history_page(stream, ident, 20, None)
+                .await
+                .expect("cold sweep");
+            assert!(!page.turns.is_empty());
+        }
+        let cold_sweep = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        for _round in 0..2 {
+            for (_, ident, stream) in &sessions {
+                let page = read_reference_history_page(stream, ident, 20, None)
+                    .await
+                    .expect("warm sweep");
+                assert!(!page.turns.is_empty());
+            }
+        }
+        let warm_2_sweeps = t1.elapsed();
+
+        // Also benchmark 5 incremental 1-turn appends on a 4 MB transcript.
+        let (ref active_path, ref active_ident, ref active_stream) = sessions[0];
+        let mut active_body = body;
+        let t2 = std::time::Instant::now();
+        for step in 0..5usize {
+            active_body.push_str(&format!(
+                r#"{{"type":"message","id":"inc-u-{step}","timestamp":"2026-12-30T00:05:00.000Z","message":{{"role":"user","content":[{{"type":"text","text":"incremental {step}"}}]}}}}"#
+            ));
+            active_body.push('\n');
+            std::fs::write(active_path, &active_body).expect("write append");
+            let page = read_reference_history_page(active_stream, active_ident, 20, None)
+                .await
+                .expect("incremental append");
+            assert!(!page.turns.is_empty());
+        }
+        let incremental_5_appends = t2.elapsed();
+
+        eprintln!(
+            "10WH_BENCH history_page_40x4mb cold_sweep_1={:?} warm_sweeps_2_3={:?} total_3_sweeps={:?} incremental_5_appends={:?}",
+            cold_sweep,
+            warm_2_sweeps,
+            cold_sweep + warm_2_sweeps,
+            incremental_5_appends
         );
     }
 }
