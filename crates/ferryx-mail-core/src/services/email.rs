@@ -823,17 +823,11 @@ mod tests {
     #[test]
     fn list_thread_emails_uses_partial_indexes_and_returns_chain() {
         let conn = setup_test_db();
+        seed_test_data(&conn);
         crate::db::ensure_perf_schema(&conn).unwrap();
         conn.execute(
-            "INSERT INTO accounts (id, email, imap_host, smtp_host, created_at)
-             VALUES ('acc2', 'other@example.com', 'imap.test', 'smtp.test', 'now')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
             "INSERT INTO folders (id, account_id, name, path, folder_type)
-             VALUES ('fold2', 'acc1', 'Archive', 'Archive', 'archive'),
-                    ('fold_other', 'acc2', 'INBOX', 'INBOX', 'inbox')",
+             VALUES ('fold_arch', 'acc1', 'Archive', 'Archive', 'archive')",
             [],
         )
         .unwrap();
@@ -864,7 +858,7 @@ mod tests {
         insert(
             "t2",
             "acc1",
-            "fold2",
+            "fold_arch",
             11,
             "<t2@test>",
             Some("<t1@test>"),
@@ -882,7 +876,7 @@ mod tests {
         insert(
             "other_acc",
             "acc2",
-            "fold_other",
+            "fold3",
             1,
             "<t1@test>",
             None,
@@ -934,20 +928,21 @@ mod tests {
     #[test]
     fn move_and_delete_no_recount_update_counts_on_explicit_recount() {
         let conn = setup_test_db();
+        seed_test_data(&conn);
         conn.execute(
             "INSERT INTO folders (id, account_id, name, path, folder_type)
-             VALUES ('fold2', 'acc1', 'Archive', 'Archive', 'archive')",
+             VALUES ('fold_arch', 'acc1', 'Archive', 'Archive', 'archive')",
             [],
         )
         .unwrap();
-        let [from, to] = move_email_no_recount(&conn, "em1", "fold2").unwrap();
+        let [from, to] = move_email_no_recount(&conn, "em1", "fold_arch").unwrap();
         assert_eq!(from, "fold1");
-        assert_eq!(to, "fold2");
+        assert_eq!(to, "fold_arch");
         let deleted_from = delete_email_no_recount(&conn, "em2").unwrap();
         assert_eq!(deleted_from, "fold1");
 
         recount_folder(&conn, "fold1").unwrap();
-        recount_folder(&conn, "fold2").unwrap();
+        recount_folder(&conn, "fold_arch").unwrap();
 
         let f1_total: i64 = conn
             .query_row(
@@ -958,12 +953,12 @@ mod tests {
             .unwrap();
         let f2_total: i64 = conn
             .query_row(
-                "SELECT total_count FROM folders WHERE id = 'fold2'",
+                "SELECT total_count FROM folders WHERE id = 'fold_arch'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(f1_total, 1);
+        assert_eq!(f1_total, 0);
         assert_eq!(f2_total, 1);
     }
 
@@ -971,6 +966,7 @@ mod tests {
     #[ignore = "10WH benchmark"]
     fn bench_list_thread_emails_10wh() {
         let conn = setup_test_db();
+        seed_test_data(&conn);
         crate::db::ensure_perf_schema(&conn).unwrap();
         conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
         for i in 10..5010_i64 {
@@ -1007,9 +1003,10 @@ mod tests {
     #[ignore = "10WH benchmark"]
     fn bench_bulk_move_no_recount_10wh() {
         let conn = setup_test_db();
+        seed_test_data(&conn);
         conn.execute(
             "INSERT INTO folders (id, account_id, name, path, folder_type)
-             VALUES ('fold2', 'acc1', 'Archive', 'Archive', 'archive')",
+             VALUES ('fold_arch', 'acc1', 'Archive', 'Archive', 'archive')",
             [],
         )
         .unwrap();
@@ -1028,7 +1025,8 @@ mod tests {
         conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
         let mut touched = std::collections::HashSet::new();
         for i in 10..510_i64 {
-            let [old_f, new_f] = move_email_no_recount(&conn, &format!("m{i}"), "fold2").unwrap();
+            let [old_f, new_f] =
+                move_email_no_recount(&conn, &format!("m{i}"), "fold_arch").unwrap();
             touched.insert(old_f);
             touched.insert(new_f);
         }
