@@ -242,22 +242,24 @@ async fn copy_file(command: FileCp) -> (Value, i32) {
             )
             .await
         } else {
-            put_file(
+            put_file_pipelined(
                 &mut reader,
                 &mut write_half,
                 &host,
                 &command.local_path,
                 &command.remote_path,
+                Some(connect_worker_daemon),
             )
             .await
         }
     } else {
-        get_any(
+        get_any_pipelined(
             &mut reader,
             &mut write_half,
             &host,
             &command.local_path,
             &command.remote_path,
+            Some(connect_worker_daemon),
         )
         .await
     };
@@ -282,6 +284,31 @@ fn required_capabilities(command: &FileCp, capabilities: &[String]) -> Option<&'
         .find(|need| !capabilities.iter().any(|cap| cap == *need))
 }
 
+/// Maximum concurrent daemon IPC worker connections used to pipeline multi-chunk
+/// `FileWrite` / `FileRead` transfers over the daemon's multiplexed host tunnel.
+const FILE_CP_PIPELINE_WORKERS: usize = 8;
+
+#[cfg(unix)]
+type DaemonStream = tokio::net::UnixStream;
+#[cfg(not(unix))]
+type DaemonStream = tokio::net::TcpStream;
+
+type DaemonWorker = (
+    tokio::io::BufReader<tokio::io::ReadHalf<DaemonStream>>,
+    tokio::io::WriteHalf<DaemonStream>,
+);
+
+async fn connect_worker_daemon() -> Result<DaemonWorker, String> {
+    let stream = connect_daemon()
+        .await
+        .map_err(|(value, _)| value.to_string())?;
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(read_half);
+    handshake(&mut reader, &mut write_half).await?;
+    Ok((reader, write_half))
+}
+
+#[allow(dead_code)]
 async fn put_file<R, W>(
     reader: &mut tokio::io::BufReader<R>,
     writer: &mut W,
@@ -293,6 +320,45 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    type NoWorker = fn() -> std::future::Ready<
+        Result<
+            (
+                tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+                tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            ),
+            String,
+        >,
+    >;
+    put_file_pipelined(
+        reader,
+        writer,
+        host,
+        local,
+        remote,
+        Option::<NoWorker>::None,
+    )
+    .await
+}
+
+async fn put_file_pipelined<R, W, C, CFut, WR, WW>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    host: &HostView,
+    local: &Path,
+    remote: &str,
+    connect_worker: Option<C>,
+) -> (Value, i32)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+    C: Fn() -> CFut,
+    CFut: std::future::Future<Output = Result<(tokio::io::BufReader<WR>, WW), String>>,
+    WR: tokio::io::AsyncRead + Unpin,
+    WW: tokio::io::AsyncWrite + Unpin,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
     let mut file = match std::fs::File::open(local) {
         Ok(file) => file,
         Err(error) => {
@@ -309,54 +375,233 @@ where
     };
     let mut upload_id = uuid::Uuid::new_v4().to_string();
     let mut restarted = false;
-    let mut offset = 0u64;
     let chunk_max = m::FILE_WRITE_CHUNK_MAX_BYTES as usize;
-    loop {
-        let mut buf = vec![0u8; chunk_max];
-        let read = if total == 0 && offset == 0 {
-            0
-        } else {
-            match file.read(&mut buf) {
-                Ok(0) if offset != total => {
-                    return failure("INTERNAL", "local file ended before its declared length")
+    let num_chunks = if total == 0 {
+        1
+    } else {
+        total.div_ceil(chunk_max as u64)
+    };
+
+    'upload: loop {
+        // Pipeline all non-final chunks concurrently when a worker pool is available, waiting for
+        // every prior chunk to succeed before sending the final completing chunk.
+        if num_chunks > 1 {
+            if let Some(ref connect) = connect_worker {
+                let want_workers = ((num_chunks - 1) as usize).min(FILE_CP_PIPELINE_WORKERS);
+                if want_workers >= 2 {
+                    let workers: Vec<_> =
+                        futures_util::future::join_all((0..want_workers).map(|_| connect()))
+                            .await
+                            .into_iter()
+                            .filter_map(Result::ok)
+                            .collect();
+                    if workers.len() >= 2 {
+                        let (tx, rx) =
+                            tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(workers.len() * 2);
+                        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let non_final_chunks = num_chunks - 1;
+
+                        let producer = {
+                            let cancel = Arc::clone(&cancel);
+                            let file = &mut file;
+                            async move {
+                                for idx in 0..non_final_chunks {
+                                    if cancel.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let offset = idx * chunk_max as u64;
+                                    let want = (total - offset).min(chunk_max as u64) as usize;
+                                    let mut buf = vec![0u8; want];
+                                    if let Err(error) = file.read_exact(&mut buf) {
+                                        cancel.store(true, Ordering::Release);
+                                        return Err(failure(
+                                            "INTERNAL",
+                                            &format!(
+                                                "local file ended before its declared length: {error}"
+                                            ),
+                                        ));
+                                    }
+                                    if tx.send((offset, buf)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(())
+                            }
+                        };
+
+                        let worker_futs =
+                            workers.into_iter().map(|(mut w_reader, mut w_writer)| {
+                                let rx = Arc::clone(&rx);
+                                let cancel = Arc::clone(&cancel);
+                                let upload_id = upload_id.as_str();
+                                async move {
+                                    loop {
+                                        if cancel.load(Ordering::Acquire) {
+                                            return Ok(());
+                                        }
+                                        let item = {
+                                            let mut guard = rx.lock().await;
+                                            guard.recv().await
+                                        };
+                                        let Some((offset, bytes)) = item else {
+                                            return Ok(());
+                                        };
+                                        if cancel.load(Ordering::Acquire) {
+                                            return Ok(());
+                                        }
+                                        let request = m::FileWriteRequest {
+                                            request_id: uuid::Uuid::new_v4().to_string(),
+                                            path: remote.to_string(),
+                                            upload_id: upload_id.to_string(),
+                                            offset,
+                                            total_bytes: total,
+                                            data: base64::engine::general_purpose::STANDARD
+                                                .encode(&bytes),
+                                        };
+                                        match operation(
+                                            &mut w_reader,
+                                            &mut w_writer,
+                                            host,
+                                            Operation::FileWrite { request },
+                                        )
+                                        .await
+                                        {
+                                            Ok(OperationResult::FileWrite(_)) => {}
+                                            Ok(_) => {
+                                                cancel.store(true, Ordering::Release);
+                                                return Err(wrong_answer());
+                                            }
+                                            Err(error) => {
+                                                cancel.store(true, Ordering::Release);
+                                                return Err(error);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                        let (prod_res, worker_results) =
+                            tokio::join!(producer, futures_util::future::join_all(worker_futs));
+                        for res in worker_results {
+                            if let Err(error) = res {
+                                if error.code == "STAGING_LOST" && !restarted {
+                                    restarted = true;
+                                    upload_id = uuid::Uuid::new_v4().to_string();
+                                    if file.seek(SeekFrom::Start(0)).is_err() {
+                                        return failure(
+                                            "INTERNAL",
+                                            "could not restart the local read",
+                                        );
+                                    }
+                                    continue 'upload;
+                                }
+                                return error.into_failure();
+                            }
+                        }
+                        if let Err(failed) = prod_res {
+                            return failed;
+                        }
+
+                        // Every non-final chunk succeeded; send the final completing chunk now.
+                        let final_offset = non_final_chunks * chunk_max as u64;
+                        let final_len = (total - final_offset) as usize;
+                        let mut final_buf = vec![0u8; final_len];
+                        if let Err(error) = file.read_exact(&mut final_buf) {
+                            return failure(
+                                "INTERNAL",
+                                &format!("local file ended before its declared length: {error}"),
+                            );
+                        }
+                        let request = m::FileWriteRequest {
+                            request_id: uuid::Uuid::new_v4().to_string(),
+                            path: remote.to_string(),
+                            upload_id: upload_id.clone(),
+                            offset: final_offset,
+                            total_bytes: total,
+                            data: base64::engine::general_purpose::STANDARD.encode(&final_buf),
+                        };
+                        match operation(reader, writer, host, Operation::FileWrite { request })
+                            .await
+                        {
+                            Ok(OperationResult::FileWrite(result)) if result.complete => {
+                                return ok_copy(total, &result.path, "put");
+                            }
+                            Ok(OperationResult::FileWrite(_)) => {
+                                return failure(
+                                    "INTERNAL",
+                                    "the paired host did not publish the file",
+                                );
+                            }
+                            Err(error) if error.code == "STAGING_LOST" && !restarted => {
+                                restarted = true;
+                                upload_id = uuid::Uuid::new_v4().to_string();
+                                if file.seek(SeekFrom::Start(0)).is_err() {
+                                    return failure("INTERNAL", "could not restart the local read");
+                                }
+                                continue 'upload;
+                            }
+                            Err(error) => return error.into_failure(),
+                            Ok(_) => {
+                                return failure(
+                                    "INTERNAL",
+                                    "paired host answered a different operation",
+                                )
+                            }
+                        }
+                    }
                 }
-                Ok(n) => n,
-                Err(error) => return failure("INTERNAL", &error.to_string()),
             }
-        };
-        let bytes = if total == 0 { &[][..] } else { &buf[..read] };
-        let request = m::FileWriteRequest {
-            request_id: uuid::Uuid::new_v4().to_string(),
-            path: remote.to_string(),
-            upload_id: upload_id.clone(),
-            offset,
-            total_bytes: total,
-            data: base64::engine::general_purpose::STANDARD.encode(bytes),
-        };
-        match operation(reader, writer, host, Operation::FileWrite { request }).await {
-            Ok(OperationResult::FileWrite(result)) if result.complete => {
-                return ok_copy(total, &result.path, "put");
-            }
-            Ok(OperationResult::FileWrite(_)) if offset + bytes.len() as u64 == total => {
-                return failure("INTERNAL", "the paired host did not publish the file");
-            }
-            Ok(OperationResult::FileWrite(_)) => {
-                offset += bytes.len() as u64;
-            }
-            Err(error) if error.code == "STAGING_LOST" && !restarted => {
-                restarted = true;
-                upload_id = uuid::Uuid::new_v4().to_string();
-                offset = 0;
-                if file.seek(SeekFrom::Start(0)).is_err() {
-                    return failure("INTERNAL", "could not restart the local read");
-                }
-                continue;
-            }
-            Err(error) => return error.into_failure(),
-            Ok(_) => return failure("INTERNAL", "paired host answered a different operation"),
         }
-        if total == 0 {
-            break;
+
+        // Sequential fallback for single-chunk files or single-connection callers.
+        let mut offset = 0u64;
+        loop {
+            let mut buf = vec![0u8; chunk_max];
+            let read = if total == 0 && offset == 0 {
+                0
+            } else {
+                match file.read(&mut buf) {
+                    Ok(0) if offset != total => {
+                        return failure("INTERNAL", "local file ended before its declared length")
+                    }
+                    Ok(n) => n,
+                    Err(error) => return failure("INTERNAL", &error.to_string()),
+                }
+            };
+            let bytes = if total == 0 { &[][..] } else { &buf[..read] };
+            let request = m::FileWriteRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                path: remote.to_string(),
+                upload_id: upload_id.clone(),
+                offset,
+                total_bytes: total,
+                data: base64::engine::general_purpose::STANDARD.encode(bytes),
+            };
+            match operation(reader, writer, host, Operation::FileWrite { request }).await {
+                Ok(OperationResult::FileWrite(result)) if result.complete => {
+                    return ok_copy(total, &result.path, "put");
+                }
+                Ok(OperationResult::FileWrite(_)) if offset + bytes.len() as u64 == total => {
+                    return failure("INTERNAL", "the paired host did not publish the file");
+                }
+                Ok(OperationResult::FileWrite(_)) => {
+                    offset += bytes.len() as u64;
+                }
+                Err(error) if error.code == "STAGING_LOST" && !restarted => {
+                    restarted = true;
+                    upload_id = uuid::Uuid::new_v4().to_string();
+                    if file.seek(SeekFrom::Start(0)).is_err() {
+                        return failure("INTERNAL", "could not restart the local read");
+                    }
+                    continue 'upload;
+                }
+                Err(error) => return error.into_failure(),
+                Ok(_) => return failure("INTERNAL", "paired host answered a different operation"),
+            }
+            if total == 0 {
+                break 'upload;
+            }
         }
     }
     ok_copy(total, remote, "put")
@@ -373,6 +618,45 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    type NoWorker = fn() -> std::future::Ready<
+        Result<
+            (
+                tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+                tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            ),
+            String,
+        >,
+    >;
+    get_file_pipelined(
+        reader,
+        writer,
+        host,
+        local,
+        remote,
+        Option::<NoWorker>::None,
+    )
+    .await
+}
+
+async fn get_file_pipelined<R, W, C, CFut, WR, WW>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    host: &HostView,
+    local: &Path,
+    remote: &str,
+    connect_worker: Option<C>,
+) -> (Value, i32)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+    C: Fn() -> CFut,
+    CFut: std::future::Future<Output = Result<(tokio::io::BufReader<WR>, WW), String>>,
+    WR: tokio::io::AsyncRead + Unpin,
+    WW: tokio::io::AsyncWrite + Unpin,
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
     let parent = local.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() && !parent.exists() {
         return failure(
@@ -385,51 +669,254 @@ where
         Ok(file) => file,
         Err(error) => return failure("INTERNAL", &error.to_string()),
     };
-    let mut offset = 0u64;
-    let mut version = String::new();
-    loop {
-        let request = m::FileReadRequest {
-            request_id: uuid::Uuid::new_v4().to_string(),
-            session_id: None,
-            cwd: None,
-            path: remote.to_string(),
-            offset,
-            length: m::FILE_READ_CHUNK_MAX_BYTES,
-            copy: true,
-        };
-        let page = match operation(reader, writer, host, Operation::FileRead { request }).await {
-            Ok(OperationResult::FileRead(page)) => page,
-            Err(error) => {
-                let _ = std::fs::remove_file(&partial);
-                return error.into_failure();
-            }
-            Ok(_) => {
-                let _ = std::fs::remove_file(&partial);
-                return failure("INTERNAL", "paired host answered a different operation");
-            }
-        };
+
+    // Fetch chunk 0 first to discover `total_bytes`, `version`, and the host's chunk stride.
+    let first_request = m::FileReadRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        session_id: None,
+        cwd: None,
+        path: remote.to_string(),
+        offset: 0,
+        length: m::FILE_READ_CHUNK_MAX_BYTES,
+        copy: true,
+    };
+    let first_page = match operation(
+        reader,
+        writer,
+        host,
+        Operation::FileRead {
+            request: first_request,
+        },
+    )
+    .await
+    {
+        Ok(OperationResult::FileRead(page)) => page,
+        Err(error) => {
+            let _ = std::fs::remove_file(&partial);
+            return error.into_failure();
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(&partial);
+            return failure("INTERNAL", "paired host answered a different operation");
+        }
+    };
+    let version = first_page.version;
+    let total = first_page.total_bytes;
+    let first_bytes = match base64::engine::general_purpose::STANDARD.decode(first_page.data) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let _ = std::fs::remove_file(&partial);
+            return failure("INTERNAL", "remote file page was not base64");
+        }
+    };
+    if out.write_all(&first_bytes).is_err() {
+        let _ = std::fs::remove_file(&partial);
+        return failure("INTERNAL", "failed to write the local copy");
+    }
+    let mut offset = first_bytes.len() as u64;
+
+    if !first_page.eof && offset < total {
         if offset == 0 {
-            version = page.version.clone();
-        } else if !page.version.is_empty() && page.version != version {
             let _ = std::fs::remove_file(&partial);
-            return failure("INTERNAL", "remote file changed during the copy");
+            return failure("INTERNAL", "paired host made no progress");
         }
-        let bytes = match base64::engine::general_purpose::STANDARD.decode(page.data) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                let _ = std::fs::remove_file(&partial);
-                return failure("INTERNAL", "remote file page was not base64");
+        let stride = offset;
+        let mut offsets = Vec::new();
+        let mut next_offset = offset;
+        while next_offset < total {
+            offsets.push(next_offset);
+            next_offset = next_offset.saturating_add(stride);
+        }
+
+        let mut completed_via_pipeline = false;
+        if offsets.len() > 1 {
+            if let Some(ref connect) = connect_worker {
+                let want_workers = offsets.len().min(FILE_CP_PIPELINE_WORKERS);
+                let workers: Vec<_> =
+                    futures_util::future::join_all((0..want_workers).map(|_| connect()))
+                        .await
+                        .into_iter()
+                        .filter_map(Result::ok)
+                        .collect();
+                if workers.len() >= 2 {
+                    let (tx, mut rx) =
+                        tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(workers.len() * 2);
+                    let next_idx = Arc::new(AtomicUsize::new(0));
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let offsets_ref = &offsets;
+                    let version_ref = version.as_str();
+
+                    let worker_futs: Vec<_> = workers
+                        .into_iter()
+                        .map(|(mut w_reader, mut w_writer)| {
+                            let tx = tx.clone();
+                            let next_idx = Arc::clone(&next_idx);
+                            let cancel = Arc::clone(&cancel);
+                            async move {
+                                loop {
+                                    if cancel.load(Ordering::Acquire) {
+                                        return Ok(());
+                                    }
+                                    let idx = next_idx.fetch_add(1, Ordering::AcqRel);
+                                    let Some(&expected_offset) = offsets_ref.get(idx) else {
+                                        return Ok(());
+                                    };
+                                    let request = m::FileReadRequest {
+                                        request_id: uuid::Uuid::new_v4().to_string(),
+                                        session_id: None,
+                                        cwd: None,
+                                        path: remote.to_string(),
+                                        offset: expected_offset,
+                                        length: m::FILE_READ_CHUNK_MAX_BYTES,
+                                        copy: true,
+                                    };
+                                    let page = match operation(
+                                        &mut w_reader,
+                                        &mut w_writer,
+                                        host,
+                                        Operation::FileRead { request },
+                                    )
+                                    .await
+                                    {
+                                        Ok(OperationResult::FileRead(page)) => page,
+                                        Err(error) => {
+                                            cancel.store(true, Ordering::Release);
+                                            return Err(error);
+                                        }
+                                        Ok(_) => {
+                                            cancel.store(true, Ordering::Release);
+                                            return Err(wrong_answer());
+                                        }
+                                    };
+                                    if !page.version.is_empty() && page.version != version_ref {
+                                        cancel.store(true, Ordering::Release);
+                                        return Err(OpError::internal(
+                                            "remote file changed during the copy",
+                                        ));
+                                    }
+                                    if page.offset != expected_offset {
+                                        cancel.store(true, Ordering::Release);
+                                        return Err(OpError::internal(
+                                            "paired host answered a different offset",
+                                        ));
+                                    }
+                                    let bytes = match base64::engine::general_purpose::STANDARD
+                                        .decode(page.data)
+                                    {
+                                        Ok(bytes) => bytes,
+                                        Err(_) => {
+                                            cancel.store(true, Ordering::Release);
+                                            return Err(OpError::internal(
+                                                "remote file page was not base64",
+                                            ));
+                                        }
+                                    };
+                                    let expected_len = (total - expected_offset).min(stride);
+                                    if bytes.len() as u64 != expected_len {
+                                        cancel.store(true, Ordering::Release);
+                                        return Err(OpError::internal(
+                                            "remote file chunk length did not match declared size",
+                                        ));
+                                    }
+                                    if tx.send((expected_offset, bytes)).await.is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        })
+                        .collect();
+                    drop(tx);
+
+                    let writer_fut = {
+                        let cancel = Arc::clone(&cancel);
+                        let out = &mut out;
+                        async move {
+                            let mut written = 0u64;
+                            while let Some((chunk_offset, chunk_bytes)) = rx.recv().await {
+                                if out.seek(SeekFrom::Start(chunk_offset)).is_err()
+                                    || out.write_all(&chunk_bytes).is_err()
+                                {
+                                    cancel.store(true, Ordering::Release);
+                                    return Err(failure(
+                                        "INTERNAL",
+                                        "failed to write the local copy",
+                                    ));
+                                }
+                                written += chunk_bytes.len() as u64;
+                            }
+                            Ok(written)
+                        }
+                    };
+
+                    let (worker_results, write_res) =
+                        tokio::join!(futures_util::future::join_all(worker_futs), writer_fut);
+                    for res in worker_results {
+                        if let Err(error) = res {
+                            let _ = std::fs::remove_file(&partial);
+                            return error.into_failure();
+                        }
+                    }
+                    match write_res {
+                        Ok(written) => {
+                            offset += written;
+                            completed_via_pipeline = true;
+                        }
+                        Err(failed) => {
+                            let _ = std::fs::remove_file(&partial);
+                            return failed;
+                        }
+                    }
+                }
             }
-        };
-        if out.write_all(&bytes).is_err() {
-            let _ = std::fs::remove_file(&partial);
-            return failure("INTERNAL", "failed to write the local copy");
         }
-        offset += bytes.len() as u64;
-        if page.eof || offset >= page.total_bytes {
-            break;
+
+        if !completed_via_pipeline {
+            loop {
+                let request = m::FileReadRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    session_id: None,
+                    cwd: None,
+                    path: remote.to_string(),
+                    offset,
+                    length: m::FILE_READ_CHUNK_MAX_BYTES,
+                    copy: true,
+                };
+                let page = match operation(reader, writer, host, Operation::FileRead { request })
+                    .await
+                {
+                    Ok(OperationResult::FileRead(page)) => page,
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&partial);
+                        return error.into_failure();
+                    }
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&partial);
+                        return failure("INTERNAL", "paired host answered a different operation");
+                    }
+                };
+                if !page.version.is_empty() && page.version != version {
+                    let _ = std::fs::remove_file(&partial);
+                    return failure("INTERNAL", "remote file changed during the copy");
+                }
+                let bytes = match base64::engine::general_purpose::STANDARD.decode(page.data) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&partial);
+                        return failure("INTERNAL", "remote file page was not base64");
+                    }
+                };
+                if out.write_all(&bytes).is_err() {
+                    let _ = std::fs::remove_file(&partial);
+                    return failure("INTERNAL", "failed to write the local copy");
+                }
+                offset += bytes.len() as u64;
+                if page.eof || offset >= page.total_bytes {
+                    break;
+                }
+            }
         }
     }
+
     if out.sync_all().is_err() {
         let _ = std::fs::remove_file(&partial);
         return failure("INTERNAL", "failed to flush the local copy");
@@ -682,6 +1169,7 @@ where
     Ok(copied)
 }
 
+#[allow(dead_code)]
 async fn get_any<R, W>(
     reader: &mut tokio::io::BufReader<R>,
     writer: &mut W,
@@ -693,13 +1181,51 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    type NoWorker = fn() -> std::future::Ready<
+        Result<
+            (
+                tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+                tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            ),
+            String,
+        >,
+    >;
+    get_any_pipelined(
+        reader,
+        writer,
+        host,
+        local,
+        remote,
+        Option::<NoWorker>::None,
+    )
+    .await
+}
+
+async fn get_any_pipelined<R, W, C, CFut, WR, WW>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    host: &HostView,
+    local: &Path,
+    remote: &str,
+    connect_worker: Option<C>,
+) -> (Value, i32)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+    C: Fn() -> CFut,
+    CFut: std::future::Future<Output = Result<(tokio::io::BufReader<WR>, WW), String>>,
+    WR: tokio::io::AsyncRead + Unpin,
+    WW: tokio::io::AsyncWrite + Unpin,
+{
     match list_all(reader, writer, host, remote).await {
         Ok(_) => match get_tree_counted(reader, writer, host, remote, local, 0).await {
             Ok(copied) => ok_tree(copied, remote, "get"),
             Err(failed) => failed,
         },
         Err(error) if error.code == "NOT_DIRECTORY" => match local_destination(local, remote) {
-            Ok(local) => get_file(reader, writer, host, &local, remote).await,
+            Ok(local) => {
+                get_file_pipelined(reader, writer, host, &local, remote, connect_worker).await
+            }
             Err(message) => failure("INVALID_PATH", &message),
         },
         Err(error) => error.into_failure(),
@@ -1179,5 +1705,144 @@ mod tests {
         let uploads = uploads.lock().unwrap();
         assert_eq!(uploads.len(), 2);
         assert_ne!(uploads[0], uploads[1], "the restart uses a fresh upload id");
+    }
+
+    #[tokio::test]
+    async fn put_file_pipelined_waits_for_all_non_final_chunks_before_completing() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("multi.bin");
+        let chunk_len = m::FILE_WRITE_CHUNK_MAX_BYTES as usize;
+        let payload: Vec<u8> = (0..(chunk_len * 4)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&local, &payload).unwrap();
+
+        let received = Arc::new(Mutex::new(vec![0u8; payload.len()]));
+        let seen_offsets = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let make_handler = {
+            let received = Arc::clone(&received);
+            let seen_offsets = Arc::clone(&seen_offsets);
+            move || {
+                let received = Arc::clone(&received);
+                let seen_offsets = Arc::clone(&seen_offsets);
+                move |operation: Operation| match operation {
+                    Operation::FileWrite { request } => {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(&request.data)
+                            .unwrap();
+                        let start = request.offset as usize;
+                        received.lock().unwrap()[start..start + bytes.len()]
+                            .copy_from_slice(&bytes);
+                        seen_offsets.lock().unwrap().push(request.offset);
+                        let complete = request.offset + bytes.len() as u64 == request.total_bytes;
+                        ok(OperationResult::FileWrite(m::FileWriteResult {
+                            path: "/h/multi.bin".into(),
+                            offset: request.offset,
+                            complete,
+                        }))
+                    }
+                    other => panic!("unexpected operation {other:?}"),
+                }
+            }
+        };
+
+        let (mut reader, mut writer, daemon) = fake_daemon(make_handler());
+        let bg_tasks = Arc::new(Mutex::new(Vec::new()));
+        let bg_tasks_clone = Arc::clone(&bg_tasks);
+        let connect = move || {
+            let (r, w, handle) = fake_daemon(make_handler());
+            bg_tasks_clone.lock().unwrap().push(handle);
+            async move { Ok::<_, String>((r, w)) }
+        };
+
+        let (value, code) = put_file_pipelined(
+            &mut reader,
+            &mut writer,
+            &host(),
+            &local,
+            "~/multi.bin",
+            Some(connect),
+        )
+        .await;
+        daemon.abort();
+        for task in bg_tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+
+        assert_eq!(code, EXIT_OK, "{value}");
+        assert_eq!(*received.lock().unwrap(), payload);
+        let offsets = seen_offsets.lock().unwrap();
+        assert_eq!(offsets.len(), 4);
+        assert_eq!(
+            *offsets.last().unwrap(),
+            (chunk_len * 3) as u64,
+            "final completing chunk must arrive strictly after all non-final chunks: {offsets:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_file_pipelined_fetches_multi_chunk_file_and_publishes_atomically() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("download.bin");
+        let chunk_len = m::FILE_READ_CHUNK_MAX_BYTES as usize;
+        let payload = Arc::new(
+            (0..(chunk_len * 3 + 1234))
+                .map(|i| (i % 239) as u8)
+                .collect::<Vec<u8>>(),
+        );
+
+        let make_handler = {
+            let payload = Arc::clone(&payload);
+            move || {
+                let payload = Arc::clone(&payload);
+                move |operation: Operation| match operation {
+                    Operation::FileRead { request } => {
+                        let start = request.offset as usize;
+                        let end = (start + request.length as usize).min(payload.len());
+                        ok(OperationResult::FileRead(m::FileReadResult {
+                            resolved_path: "/h/download.bin".into(),
+                            total_bytes: payload.len() as u64,
+                            offset: request.offset,
+                            data: base64::engine::general_purpose::STANDARD
+                                .encode(&payload[start..end]),
+                            eof: end == payload.len(),
+                            version: "v-pipe-1".into(),
+                        }))
+                    }
+                    other => panic!("unexpected operation {other:?}"),
+                }
+            }
+        };
+
+        let (mut reader, mut writer, daemon) = fake_daemon(make_handler());
+        let bg_tasks = Arc::new(Mutex::new(Vec::new()));
+        let bg_tasks_clone = Arc::clone(&bg_tasks);
+        let connect = move || {
+            let (r, w, handle) = fake_daemon(make_handler());
+            bg_tasks_clone.lock().unwrap().push(handle);
+            async move { Ok::<_, String>((r, w)) }
+        };
+
+        let (value, code) = get_file_pipelined(
+            &mut reader,
+            &mut writer,
+            &host(),
+            &local,
+            "~/download.bin",
+            Some(connect),
+        )
+        .await;
+        daemon.abort();
+        for task in bg_tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+
+        assert_eq!(code, EXIT_OK, "{value}");
+        assert_eq!(std::fs::read(&local).unwrap(), *payload);
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["download.bin".to_owned()]);
     }
 }

@@ -1065,3 +1065,164 @@ async fn an_unread_client_stream_is_reset_without_closing_the_tunnel() {
         .expect("an unread stream must not block the tunnel");
     assert!(mux.is_live());
 }
+
+struct CountingWriter {
+    inner: tokio::io::DuplexStream,
+    flushes: Arc<AtomicUsize>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl tokio::io::AsyncWrite for CountingWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+        }
+        res
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(res, std::task::Poll::Ready(Ok(()))) {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+        }
+        res
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Interactive single-byte keystrokes flush immediately with zero artificial delay, while a
+/// 100-frame queued burst coalesces flushes up to `WRITER_MAX_UNFLUSHED_FRAMES`.
+#[tokio::test]
+async fn run_writer_flushes_interactive_keystroke_immediately_and_batches_bursts() {
+    let (client_io, mut server_io) = tokio::io::duplex(256 * 1024);
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let writer = CountingWriter {
+        inner: client_io,
+        flushes: Arc::clone(&flushes),
+        writes: Arc::clone(&writes),
+    };
+    let queue = FairQueue::new();
+    let writer_task = tokio::spawn(run_writer(writer, MuxCipher::Stream, Arc::clone(&queue)));
+
+    // 1. Single 1-byte keystroke: must be flushed immediately without waiting for more frames.
+    assert!(queue.push_data(1, b"k"));
+    let first = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_frame_or_end(&mut server_io, MAX_ATTACH_FRAME),
+    )
+    .await
+    .expect("single interactive keystroke must flush immediately")
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        decode_mux_frame(&first),
+        Some((1, MuxKind::Data, &b"k"[..]))
+    );
+    // Wait briefly for the post-write flush counter to tick.
+    tokio::task::yield_now().await;
+    let flushes_after_single = flushes.load(Ordering::SeqCst);
+    assert!(
+        flushes_after_single >= 1,
+        "expected immediate flush for single keystroke, got {flushes_after_single}"
+    );
+
+    // 2. Enqueue a 100-frame burst back-to-back before yielding; writer must coalesce flushes.
+    for i in 0..100u8 {
+        assert!(queue.push_channel_frame(2, encode_mux_frame(2, MuxKind::Data, &[i; 64]),));
+    }
+    for i in 0..100u8 {
+        let frame = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_frame_or_end(&mut server_io, MAX_ATTACH_FRAME),
+        )
+        .await
+        .expect("burst frame arrives")
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            decode_mux_frame(&frame),
+            Some((2, MuxKind::Data, &[i; 64][..]))
+        );
+    }
+    queue.mark_dead();
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+
+    let burst_flushes = flushes.load(Ordering::SeqCst) - flushes_after_single;
+    assert!(
+        burst_flushes <= 8,
+        "expected 100-frame burst to coalesce into <= 8 flushes (cap 32/flush), got {burst_flushes}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_mux_and_secure_stream_throughput() {
+    // 1. 100 MiB bulk SecureStream throughput (3,200 x 32 KiB frames).
+    let (mut client_sec, mut server_sec) = encrypted_pair().await;
+    let payload = vec![0x5Au8; RELAY_MUX_SEGMENT];
+    let bulk_start = std::time::Instant::now();
+    let reader = tokio::spawn(async move {
+        for _ in 0..3200 {
+            let _ = server_sec.recv_frame().await.unwrap();
+        }
+    });
+    for _ in 0..3200 {
+        client_sec.send_frame(&payload).await.unwrap();
+    }
+    reader.await.unwrap();
+    let bulk_elapsed = bulk_start.elapsed();
+    let bulk_mib_s = 100.0 / bulk_elapsed.as_secs_f64();
+    eprintln!(
+        "10WH_BENCH secure_stream_100mib elapsed_ms={:.2} mib_per_s={:.2}",
+        bulk_elapsed.as_secs_f64() * 1000.0,
+        bulk_mib_s
+    );
+
+    // 2. 10,000 x 256 B small-frame burst through run_writer (MuxCipher::Noise) with coalesced flushes.
+    let (client_pair, mut server_pair) = encrypted_pair().await;
+    let cipher = MuxCipher::noise(client_pair.transport);
+    let queue = FairQueue::new();
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let counting = CountingWriter {
+        inner: client_pair.inner,
+        flushes: Arc::clone(&flushes),
+        writes: Arc::clone(&writes),
+    };
+    let writer_task = tokio::spawn(run_writer(counting, cipher, Arc::clone(&queue)));
+    let small_start = std::time::Instant::now();
+    let small_reader = tokio::spawn(async move {
+        for _ in 0..10_000 {
+            let _ = server_pair.recv_frame().await.unwrap();
+        }
+    });
+    let small_payload = vec![0x33u8; 256];
+    for _ in 0..10_000 {
+        assert!(queue.push_channel_frame(1, encode_mux_frame(1, MuxKind::Data, &small_payload),));
+    }
+    small_reader.await.unwrap();
+    let small_elapsed = small_start.elapsed();
+    queue.mark_dead();
+    let _ = writer_task.await;
+    eprintln!(
+        "10WH_BENCH mux_writer_10k_256b elapsed_ms={:.2} flushes={} writes={}",
+        small_elapsed.as_secs_f64() * 1000.0,
+        flushes.load(Ordering::SeqCst),
+        writes.load(Ordering::SeqCst)
+    );
+}
