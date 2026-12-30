@@ -4547,8 +4547,6 @@ mod tests {
                 .submit_mail_alert(
                     "acct-burst".into(),
                     format!("msg-{i}"),
-                    format!("ep-{i}"),
-                    false,
                     format!("Subject {i}"),
                     "Body".into(),
                     None,
