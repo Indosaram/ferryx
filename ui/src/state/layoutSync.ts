@@ -1415,6 +1415,50 @@ export function canonicalJson(value: unknown): string {
       : part);
 }
 
+/**
+ * Key-order-independent JSON equality matching `canonicalJson(a) === canonicalJson(b)` without
+ * allocating sorted objects or serialized strings, and exiting early on the first mismatch.
+ */
+export function deepEqualJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    const aNull = a === null || (typeof a === "number" && !Number.isFinite(a));
+    const bNull = b === null || (typeof b === "number" && !Number.isFinite(b));
+    return aNull && bNull;
+  }
+  const aIsArray = Array.isArray(a);
+  if (aIsArray !== Array.isArray(b)) return false;
+  if (aIsArray) {
+    const arrA = a as unknown[];
+    const arrB = b as unknown[];
+    if (arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i++) {
+      const va = arrA[i] === undefined ? null : arrA[i];
+      const vb = arrB[i] === undefined ? null : arrB[i];
+      if (!deepEqualJson(va, vb)) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  let countA = 0;
+  for (const key in objA) {
+    if (!Object.prototype.hasOwnProperty.call(objA, key)) continue;
+    const va = objA[key];
+    if (va === undefined) continue;
+    countA++;
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    const vb = objB[key];
+    if (vb === undefined || !deepEqualJson(va, vb)) return false;
+  }
+  let countB = 0;
+  for (const key in objB) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) continue;
+    if (objB[key] !== undefined) countB++;
+  }
+  return countA === countB;
+}
+
 const MAX_UNANSWERED_PUTS = 8;
 
 /** Consecutive conflicts an edit is re-sent over before it waits for the next local change. */
@@ -1594,7 +1638,7 @@ function leavesByKey(tabs: readonly SharedTab[]): Map<string, SharedLeaf> {
   return new Map(tabs.flatMap((tab) => paneLeaves(tab.paneTree).map((leaf) => [paneKey(tab.id, leaf.leafId), leaf] as const)));
 }
 
-const same = (left: unknown, right: unknown) => canonicalJson(left) === canonicalJson(right);
+const same = (left: unknown, right: unknown) => deepEqualJson(left, right);
 
 /** A tab only this window can show (Mail, a remote browser, a file outside the workspace). */
 const isWindowOnly = (tab: SharedTab) => !tab.paneTree && !tab.content && tab.kind !== "terminal";
