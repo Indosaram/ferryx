@@ -590,12 +590,22 @@ impl HostMux {
 
 async fn read_frame_async<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<MuxFrame>> {
     use tokio::io::AsyncReadExt;
-    let mut len = [0u8; 4];
-    match reader.read(&mut len[..1]).await? {
-        0 => return Ok(None),
-        _ => reader.read_exact(&mut len[1..]).await?,
-    };
-    let len = u32::from_be_bytes(len) as usize;
+    let mut len_buf = [0u8; 4];
+    let mut header_read = 0usize;
+    while header_read < 4 {
+        let n = reader.read(&mut len_buf[header_read..]).await?;
+        if n == 0 {
+            if header_read == 0 {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated mux frame header",
+            ));
+        }
+        header_read += n;
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
     if !(5..=MUX_SEGMENT + 64).contains(&len) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -623,8 +633,9 @@ async fn write_task<W: AsyncWrite + Unpin>(
     let mut out = Vec::with_capacity(WRITE_BATCH_MAX_BYTES);
     let mut high_open = true;
     let mut background_open = true;
+
     while high_open || background_open {
-        let next = match high.try_recv() {
+        let first = match high.try_recv() {
             Ok(frame) => Some(frame),
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 high_open = false;
@@ -653,7 +664,7 @@ async fn write_task<W: AsyncWrite + Unpin>(
                 }
             }
         };
-        let Some(frame) = next else {
+        let Some(frame) = first else {
             break;
         };
         out.clear();

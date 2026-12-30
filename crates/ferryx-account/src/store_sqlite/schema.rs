@@ -349,6 +349,9 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     if user_version < MAIL_ALERTS_INDEXES_SCHEMA_VERSION && !read_only {
         migrate_to_v16(conn)?;
     }
+    if !read_only {
+        ensure_mail_alert_indexes(conn)?;
+    }
 
     Ok(())
 }
@@ -971,35 +974,109 @@ fn migrate_to_v15(conn: &mut Connection) -> Result<(), String> {
         .map_err(|error| format!("Failed to commit v15 mail sync migration: {error}"))
 }
 
-/// Adds secondary indexes on `mail_alert_*` hot predicate columns to eliminate full-table scans
-/// during challenge registration/pruning, device check-in sweeps, watcher deletion checks, and
-/// mailbox expiry sweeps.
+/// Covering and partial indexes for `mail_alert_*` scheduler, expiry, pruning, challenge lookup,
+/// and watcher queries.
+const MAIL_ALERT_INDEXES: [(&str, &str, &str); 7] = [
+    (
+        "mail_alert_devices",
+        "mail_alert_devices_last_checkin",
+        "CREATE INDEX IF NOT EXISTS mail_alert_devices_last_checkin \
+         ON mail_alert_devices(last_checkin_at, device_id);",
+    ),
+    (
+        "mail_alert_challenges",
+        "mail_alert_challenges_expires",
+        "CREATE INDEX IF NOT EXISTS mail_alert_challenges_expires \
+         ON mail_alert_challenges(expires_at);",
+    ),
+    (
+        "mail_alert_challenges",
+        "mail_alert_challenges_token",
+        "CREATE INDEX IF NOT EXISTS mail_alert_challenges_token \
+         ON mail_alert_challenges(push_token_hmac);",
+    ),
+    (
+        "mail_alert_mailboxes",
+        "mail_alert_mailboxes_expires",
+        "CREATE INDEX IF NOT EXISTS mail_alert_mailboxes_expires \
+         ON mail_alert_mailboxes(expires_at, mailbox_handle, device_id) \
+         WHERE expires_at IS NOT NULL;",
+    ),
+    (
+        "mail_alert_pending_watcher_deletions",
+        "mail_alert_pending_watcher_deletions_handle",
+        "CREATE INDEX IF NOT EXISTS mail_alert_pending_watcher_deletions_handle \
+         ON mail_alert_pending_watcher_deletions(mailbox_handle);",
+    ),
+    (
+        "mail_alert_pending_watcher_deletions",
+        "mail_alert_pending_watcher_deletions_created",
+        "CREATE INDEX IF NOT EXISTS mail_alert_pending_watcher_deletions_created \
+         ON mail_alert_pending_watcher_deletions(created_at, deletion_id);",
+    ),
+    (
+        "mail_alert_host_watchers",
+        "mail_alert_host_watchers_last_seen",
+        "CREATE INDEX IF NOT EXISTS mail_alert_host_watchers_last_seen \
+         ON mail_alert_host_watchers(last_seen_at, mailbox_handle);",
+    ),
+];
+
+/// Adds secondary covering/partial indexes on `mail_alert_*` hot predicate columns and bumps
+/// `user_version` to [`MAIL_ALERTS_INDEXES_SCHEMA_VERSION`].
 fn migrate_to_v16(conn: &mut Connection) -> Result<(), String> {
     let tx = conn
         .transaction()
         .map_err(|error| format!("Failed to begin v16 migration transaction: {error}"))?;
-    tx.execute_batch(
-        r#"
-        CREATE INDEX IF NOT EXISTS mail_alert_challenges_expires
-            ON mail_alert_challenges(expires_at);
-        CREATE INDEX IF NOT EXISTS mail_alert_challenges_token
-            ON mail_alert_challenges(push_token_hmac);
-        CREATE INDEX IF NOT EXISTS mail_alert_devices_checkin
-            ON mail_alert_devices(last_checkin_at);
-        CREATE INDEX IF NOT EXISTS mail_alert_pending_deletions_handle
-            ON mail_alert_pending_watcher_deletions(mailbox_handle);
-        CREATE INDEX IF NOT EXISTS mail_alert_mailboxes_expires
-            ON mail_alert_mailboxes(expires_at)
-            WHERE expires_at IS NOT NULL;
-        "#,
-    )
-    .map_err(|error| format!("Failed to apply v16 mail alert indexes migration: {error}"))?;
+    for (table, _index_name, ddl) in MAIL_ALERT_INDEXES {
+        if super::codec::table_exists(&tx, table)? {
+            tx.execute_batch(ddl).map_err(|error| {
+                format!("Failed to apply v16 mail_alert index on {table}: {error}")
+            })?;
+        }
+    }
     tx.pragma_update(None, "user_version", MAIL_ALERTS_INDEXES_SCHEMA_VERSION)
         .map_err(|error| {
             format!("Failed to set user_version to {MAIL_ALERTS_INDEXES_SCHEMA_VERSION}: {error}")
         })?;
     tx.commit()
         .map_err(|error| format!("Failed to commit v16 mail alert indexes migration: {error}"))
+}
+
+/// Idempotently creates any missing covering/partial indexes in [`MAIL_ALERT_INDEXES`] for
+/// existing v15/v16 databases (for example, databases upgraded to v16 before all 7 indexes were
+/// unified). Checks `sqlite_master` first so already-indexed databases avoid taking a write lock
+/// on open, and guards each index with `table_exists` for synthetic/partial test schemas.
+fn ensure_mail_alert_indexes(conn: &mut Connection) -> Result<(), String> {
+    let existing: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN (\
+             'mail_alert_devices_last_checkin',\
+             'mail_alert_challenges_expires',\
+             'mail_alert_challenges_token',\
+             'mail_alert_mailboxes_expires',\
+             'mail_alert_pending_watcher_deletions_handle',\
+             'mail_alert_pending_watcher_deletions_created',\
+             'mail_alert_host_watchers_last_seen')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Failed to inspect mail_alert indexes: {error}"))?;
+    if existing as usize == MAIL_ALERT_INDEXES.len() {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin mail_alert index migration: {error}"))?;
+    for (table, _index_name, ddl) in MAIL_ALERT_INDEXES {
+        if super::codec::table_exists(&tx, table)? {
+            tx.execute_batch(ddl).map_err(|error| {
+                format!("Failed to create mail_alert index on {table}: {error}")
+            })?;
+        }
+    }
+    tx.commit()
+        .map_err(|error| format!("Failed to commit mail_alert index migration: {error}"))
 }
 
 #[cfg(test)]
@@ -1728,30 +1805,126 @@ mod tests {
         );
     }
 
-    /// A v15 store upgrades additively to v16, creating all 5 `mail_alert_*` secondary indexes
+    #[test]
+    fn mail_alert_indexes_are_created_idempotently_and_used_by_query_planner() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        init_schema(&mut conn, false).unwrap();
+        // Second call hits the fast already-indexed path without error.
+        init_schema(&mut conn, false).unwrap();
+
+        let count_indexes = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN (\
+                 'mail_alert_devices_last_checkin',\
+                 'mail_alert_challenges_expires',\
+                 'mail_alert_challenges_token',\
+                 'mail_alert_mailboxes_expires',\
+                 'mail_alert_pending_watcher_deletions_handle',\
+                 'mail_alert_pending_watcher_deletions_created',\
+                 'mail_alert_host_watchers_last_seen')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_indexes(&conn), 7);
+
+        // Simulate an existing v16 database from before the index migration: drop all 7 indexes,
+        // verify standby skips them, then verify primary recreates all 7 idempotently.
+        for (_, idx, _) in MAIL_ALERT_INDEXES {
+            conn.execute_batch(&format!("DROP INDEX {idx};")).unwrap();
+        }
+        assert_eq!(count_indexes(&conn), 0);
+        init_schema(&mut conn, true).unwrap();
+        assert_eq!(count_indexes(&conn), 0, "standby must not write indexes");
+        init_schema(&mut conn, false).unwrap();
+        assert_eq!(
+            count_indexes(&conn),
+            7,
+            "existing v16 db gains all 7 indexes"
+        );
+
+        // Verify EXPLAIN QUERY PLAN uses every single index.
+        let plan_for = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            details.join(" | ")
+        };
+
+        let cases = [
+            (
+                "SELECT device_id FROM mail_alert_devices WHERE last_checkin_at >= 1000",
+                "mail_alert_devices_last_checkin",
+            ),
+            (
+                "DELETE FROM mail_alert_challenges WHERE expires_at < 1000",
+                "mail_alert_challenges_expires",
+            ),
+            (
+                "DELETE FROM mail_alert_challenges WHERE push_token_hmac = x'00'",
+                "mail_alert_challenges_token",
+            ),
+            (
+                "SELECT m.device_id, m.mailbox_handle, m.expires_at \
+                 FROM mail_alert_mailboxes m \
+                 LEFT JOIN mail_alert_expiry_notices n ON n.mailbox_handle = m.mailbox_handle \
+                 WHERE m.expires_at IS NOT NULL AND m.expires_at < 1000 \
+                   AND n.expires_at IS NOT m.expires_at",
+                "mail_alert_mailboxes_expires",
+            ),
+            (
+                "SELECT EXISTS(SELECT 1 FROM mail_alert_pending_watcher_deletions \
+                 WHERE mailbox_handle = 'mbx-1')",
+                "mail_alert_pending_watcher_deletions_handle",
+            ),
+            (
+                "SELECT deletion_id, mailbox_handle, watcher_capability_hash, created_at \
+                 FROM mail_alert_pending_watcher_deletions \
+                 ORDER BY created_at ASC, deletion_id ASC LIMIT 500",
+                "mail_alert_pending_watcher_deletions_created",
+            ),
+            (
+                "SELECT h.mailbox_handle FROM mail_alert_host_watchers h \
+                 JOIN mail_alert_mailboxes m ON m.mailbox_handle = h.mailbox_handle \
+                 WHERE h.last_seen_at <= 1000 AND m.server_watch_state IS 'active'",
+                "mail_alert_host_watchers_last_seen",
+            ),
+        ];
+        for (sql, expected_index) in cases {
+            let plan = plan_for(sql);
+            assert!(
+                plan.contains(expected_index),
+                "expected query plan to use {expected_index}, got: {plan}"
+            );
+        }
+
+        // Bad-condition: synthetic v16 database missing mail_alert_* tables must not fail.
+        let mut synthetic = Connection::open_in_memory().unwrap();
+        synthetic
+            .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+            .unwrap();
+        init_schema(&mut synthetic, false).unwrap();
+    }
+
+    /// A v15 store upgrades additively to v16, creating all 7 `mail_alert_*` secondary indexes
     /// (and skipping on a read-only standby), and SQLite's query planner uses each index.
     #[test]
     fn v15_upgrades_to_v16_adding_mail_alert_indexes_and_skips_standby() {
         let mut conn = Connection::open_in_memory().unwrap();
         init_schema(&mut conn, false).unwrap();
         // Roll back to a v15 database (drop v16 indexes and set user_version = 15).
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS mail_alert_challenges_expires;
-             DROP INDEX IF EXISTS mail_alert_challenges_token;
-             DROP INDEX IF EXISTS mail_alert_devices_checkin;
-             DROP INDEX IF EXISTS mail_alert_pending_deletions_handle;
-             DROP INDEX IF EXISTS mail_alert_mailboxes_expires;
-             PRAGMA user_version = 15;",
-        )
-        .unwrap();
+        for (_, idx, _) in MAIL_ALERT_INDEXES {
+            conn.execute_batch(&format!("DROP INDEX IF EXISTS {idx};"))
+                .unwrap();
+        }
+        conn.pragma_update(None, "user_version", MAIL_SYNC_SCHEMA_VERSION)
+            .unwrap();
 
-        let expected_indexes = [
-            "mail_alert_challenges_expires",
-            "mail_alert_challenges_token",
-            "mail_alert_devices_checkin",
-            "mail_alert_pending_deletions_handle",
-            "mail_alert_mailboxes_expires",
-        ];
         let index_exists = |conn: &Connection, name: &str| -> bool {
             conn.query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
@@ -1768,21 +1941,21 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, MAIL_SYNC_SCHEMA_VERSION);
-        for idx in expected_indexes {
+        for (_, idx, _) in MAIL_ALERT_INDEXES {
             assert!(
                 !index_exists(&conn, idx),
                 "standby must not create index {idx}"
             );
         }
 
-        // Writable open upgrades v15 -> v16 idempotently and creates all 5 indexes.
+        // Writable open upgrades v15 -> v16 idempotently and creates all 7 indexes.
         init_schema(&mut conn, false).unwrap();
         init_schema(&mut conn, false).unwrap();
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
-        for idx in expected_indexes {
+        for (_, idx, _) in MAIL_ALERT_INDEXES {
             assert!(index_exists(&conn, idx), "v16 must create index {idx}");
         }
 
@@ -1806,19 +1979,115 @@ mod tests {
         );
         assert!(
             plan_for("SELECT device_id FROM mail_alert_devices WHERE last_checkin_at < 100")
-                .contains("mail_alert_devices_checkin")
+                .contains("mail_alert_devices_last_checkin")
         );
         assert!(
             plan_for(
                 "SELECT EXISTS(SELECT 1 FROM mail_alert_pending_watcher_deletions WHERE mailbox_handle = 'h')"
             )
-            .contains("mail_alert_pending_deletions_handle")
+            .contains("mail_alert_pending_watcher_deletions_handle")
         );
         assert!(
             plan_for(
                 "SELECT mailbox_handle FROM mail_alert_mailboxes WHERE expires_at IS NOT NULL AND expires_at < 100"
             )
             .contains("mail_alert_mailboxes_expires")
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_mail_alert_indexes_10wh() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        init_schema(&mut conn, false).unwrap();
+
+        let tx = conn.transaction().unwrap();
+        for i in 0..10_000i64 {
+            let dev = format!("dev-{i:06}");
+            let pk = vec![(i & 0xff) as u8; 32];
+            let mut pk_unique = pk;
+            pk_unique[..8].copy_from_slice(&i.to_be_bytes());
+            tx.execute(
+                "INSERT INTO mail_alert_devices \
+                 (device_id, public_key, push_platform, push_token_enc, push_token_hmac, \
+                  apns_env, last_checkin_at, created_at, updated_at) \
+                 VALUES (?1, ?2, 'apns', x'01', ?2, 'production', ?3, 1, 1)",
+                rusqlite::params![dev, pk_unique, if i < 100 { 100 } else { 1_000_000 }],
+            )
+            .unwrap();
+            let mbx = format!("mbx-{i:06}");
+            let expires: Option<i64> = if i < 50 { Some(500) } else { None };
+            tx.execute(
+                "INSERT INTO mail_alert_mailboxes \
+                 (mailbox_handle, device_id, provider, server_watch_state, expires_at, \
+                  created_at, updated_at) \
+                 VALUES (?1, ?2, 'gmail', 'active', ?3, 1, 1)",
+                rusqlite::params![mbx, dev, expires],
+            )
+            .unwrap();
+            if i < 5_000 {
+                tx.execute(
+                    "INSERT INTO mail_alert_pending_watcher_deletions \
+                     (deletion_id, mailbox_handle, watcher_capability_hash, created_at) \
+                     VALUES (?1, ?2, x'aa', ?3)",
+                    rusqlite::params![format!("del-{i:06}"), mbx, i],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO mail_alert_host_watchers \
+                     (mailbox_handle, capability_hash, last_seen_at) \
+                     VALUES (?1, x'bb', ?2)",
+                    rusqlite::params![mbx, if i < 20 { 100 } else { 1_000_000 }],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let started = std::time::Instant::now();
+        let iters = 500u32;
+        for _ in 0..iters {
+            let _: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM mail_alert_devices WHERE last_checkin_at < 500",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let _: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM mail_alert_mailboxes m \
+                     LEFT JOIN mail_alert_expiry_notices n ON n.mailbox_handle = m.mailbox_handle \
+                     WHERE m.expires_at IS NOT NULL AND m.expires_at < 1000 \
+                       AND n.expires_at IS NOT m.expires_at",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let _: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mail_alert_pending_watcher_deletions \
+                     WHERE mailbox_handle = 'mbx-004999')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let _: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM mail_alert_host_watchers h \
+                     JOIN mail_alert_mailboxes m ON m.mailbox_handle = h.mailbox_handle \
+                     WHERE h.last_seen_at <= 500 AND m.server_watch_state IS 'active'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        }
+        let elapsed = started.elapsed();
+        println!(
+            "10WH_BENCH ferryx-account::mail_alert_indexes iters={iters} rows=10000 total_ms={:.2} us_per_iter={:.1}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1_000_000.0 / f64::from(iters)
         );
     }
 }

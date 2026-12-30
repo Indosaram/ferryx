@@ -309,15 +309,20 @@ fn seal_seqs_persist_atomically_across_push_store_reloads() {
     assert_eq!(store.next_seal_seq("dev-1").unwrap(), 2);
     drop(store);
 
-    // Reloading must continue at seq=3, never reusing seq=1.
+    // Reloading must continue strictly above the pre-restart seq (stride high-water floor),
+    // never reusing seq=1 or seq=2.
     let reloaded = PushStore::load(Some(path.clone()));
-    assert_eq!(reloaded.next_seal_seq("dev-1").unwrap(), 3);
+    let after_reload = reloaded.next_seal_seq("dev-1").unwrap();
+    assert!(
+        after_reload > 2,
+        "reloaded seq {after_reload} must be strictly greater than pre-restart seq 2"
+    );
 
     // Re-registering the same seal key keeps the monotonic sequence floor.
     reloaded
         .set_device_seal_key("dev-1", Some(key1.to_string()))
         .unwrap();
-    assert_eq!(reloaded.next_seal_seq("dev-1").unwrap(), 4);
+    assert_eq!(reloaded.next_seal_seq("dev-1").unwrap(), after_reload + 1);
 
     // Rotating to a different seal key resets the sequence counter to 1.
     reloaded
@@ -326,7 +331,11 @@ fn seal_seqs_persist_atomically_across_push_store_reloads() {
     assert_eq!(reloaded.next_seal_seq("dev-1").unwrap(), 1);
 
     let reloaded2 = PushStore::load(Some(path));
-    assert_eq!(reloaded2.next_seal_seq("dev-1").unwrap(), 2);
+    let after_reload2 = reloaded2.next_seal_seq("dev-1").unwrap();
+    assert!(
+        after_reload2 > 1,
+        "reloaded seq {after_reload2} after key rotation must be strictly greater than 1"
+    );
 }
 
 #[test]
@@ -340,7 +349,10 @@ fn next_seal_seq_fails_closed_and_rolls_back_on_persist_error() {
     store
         .set_device_seal_key("dev-1", Some(key1.to_string()))
         .unwrap();
-    assert_eq!(store.next_seal_seq("dev-1").unwrap(), 1);
+    // Advance up to the end of the first persisted stride so the very next call must persist.
+    for expected in 1..=SEAL_SEQ_PERSIST_STRIDE {
+        assert_eq!(store.next_seal_seq("dev-1").unwrap(), expected);
+    }
 
     // Replace parent directory with a regular file so atomic persist fails (ENOTDIR even as root).
     let backup_dir = dir.path().join("store-dir-bak");
@@ -349,13 +361,18 @@ fn next_seal_seq_fails_closed_and_rolls_back_on_persist_error() {
 
     assert!(store.next_seal_seq("dev-1").is_err());
 
-    // Restore directory and verify neither in-memory nor persisted seq skipped past 1.
+    // Restore directory and verify neither in-memory nor persisted seq skipped past the stride.
     std::fs::remove_file(&sub_dir).unwrap();
     std::fs::rename(&backup_dir, &sub_dir).unwrap();
-    assert_eq!(store.next_seal_seq("dev-1").unwrap(), 2);
+    let next = store.next_seal_seq("dev-1").unwrap();
+    assert_eq!(next, SEAL_SEQ_PERSIST_STRIDE + 1);
 
     let reloaded = PushStore::load(Some(path));
-    assert_eq!(reloaded.next_seal_seq("dev-1").unwrap(), 3);
+    let after_reload = reloaded.next_seal_seq("dev-1").unwrap();
+    assert!(
+        after_reload > next,
+        "reloaded seq {after_reload} must be strictly greater than {next}"
+    );
 }
 
 #[test]
@@ -487,8 +504,8 @@ fn revoke_and_retain_prune_seal_keys_and_seal_seqs_and_roll_back_on_persist_erro
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert!(persisted["seal_keys"].get("dev-1").is_none());
     assert!(persisted["seal_seqs"].get("dev-1").is_none());
-    assert_eq!(persisted["seal_seqs"]["dev-2"], 2);
-    assert_eq!(persisted["seal_seqs"]["dev-3"], 2);
+    assert_eq!(persisted["seal_seqs"]["dev-2"], SEAL_SEQ_PERSIST_STRIDE);
+    assert_eq!(persisted["seal_seqs"]["dev-3"], SEAL_SEQ_PERSIST_STRIDE);
 
     // Retaining only dev-3 prunes both dev-2 (with token) and dev-orphan (seal-only, no token).
     store
@@ -505,7 +522,7 @@ fn revoke_and_retain_prune_seal_keys_and_seal_seqs_and_roll_back_on_persist_erro
     assert!(persisted["seal_keys"].get("dev-orphan").is_none());
     assert!(persisted["seal_seqs"].get("dev-2").is_none());
     assert!(persisted["seal_seqs"].get("dev-orphan").is_none());
-    assert_eq!(persisted["seal_seqs"]["dev-3"], 2);
+    assert_eq!(persisted["seal_seqs"]["dev-3"], SEAL_SEQ_PERSIST_STRIDE);
 
     // Persisting failure rolls back apns, seal_keys, and seal_seqs atomically.
     let backup_dir = dir.path().join("store-dir-bak");
@@ -590,4 +607,81 @@ fn phone_loudness_explicit_null_resets_override_while_absent_keys_preserve() {
         1
     );
     assert_eq!(reloaded.apns_for_device("d1")[0].loudness.finished, None);
+}
+
+#[test]
+fn next_seal_seq_stride_amortizes_disk_writes_and_survives_unrelated_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(PUSH_SUBSCRIPTIONS_FILE);
+    let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+    let store = PushStore::load(Some(path.clone()));
+    store
+        .set_device_seal_key("dev-stride", Some(key.to_string()))
+        .unwrap();
+
+    // First call persists the high-water floor (`SEAL_SEQ_PERSIST_STRIDE`).
+    assert_eq!(store.next_seal_seq("dev-stride").unwrap(), 1);
+    let raw_after_first = std::fs::read_to_string(&path).unwrap();
+    let parsed_first: serde_json::Value = serde_json::from_str(&raw_after_first).unwrap();
+    assert_eq!(
+        parsed_first["seal_seqs"]["dev-stride"].as_u64(),
+        Some(SEAL_SEQ_PERSIST_STRIDE)
+    );
+
+    // An unrelated persist (muting a session) must NOT clobber the high-water floor downward.
+    assert!(store.set_session_muted("mac:s1", true).unwrap());
+    let parsed_after_mute: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        parsed_after_mute["seal_seqs"]["dev-stride"].as_u64(),
+        Some(SEAL_SEQ_PERSIST_STRIDE)
+    );
+
+    // Calls 2..=64 stay in-memory and never touch disk; call 65 advances floor to 128.
+    for expected in 2..=SEAL_SEQ_PERSIST_STRIDE {
+        assert_eq!(store.next_seal_seq("dev-stride").unwrap(), expected);
+    }
+    assert_eq!(
+        store.next_seal_seq("dev-stride").unwrap(),
+        SEAL_SEQ_PERSIST_STRIDE + 1
+    );
+    let parsed_second: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        parsed_second["seal_seqs"]["dev-stride"].as_u64(),
+        Some(SEAL_SEQ_PERSIST_STRIDE * 2)
+    );
+
+    // Reloading after crash/restart resumes strictly above the persisted floor.
+    let reloaded = PushStore::load(Some(path));
+    assert_eq!(
+        reloaded.next_seal_seq("dev-stride").unwrap(),
+        SEAL_SEQ_PERSIST_STRIDE * 2 + 1
+    );
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_next_seal_seq_10wh() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(PUSH_SUBSCRIPTIONS_FILE);
+    let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    let store = PushStore::load(Some(path));
+    store
+        .set_device_seal_key("dev-bench", Some(key.to_string()))
+        .unwrap();
+
+    const ITERS: u64 = 2_048;
+    let start = std::time::Instant::now();
+    for expected in 1..=ITERS {
+        assert_eq!(store.next_seal_seq("dev-bench").unwrap(), expected);
+    }
+    let elapsed = start.elapsed();
+    let us_per_op = (elapsed.as_secs_f64() * 1_000_000.0) / ITERS as f64;
+    println!(
+        "10WH_BENCH ferryx_remote_push::next_seal_seq iters={ITERS} stride={SEAL_SEQ_PERSIST_STRIDE} elapsed_ms={:.2} us_per_op={:.2}",
+        elapsed.as_secs_f64() * 1_000.0,
+        us_per_op
+    );
 }

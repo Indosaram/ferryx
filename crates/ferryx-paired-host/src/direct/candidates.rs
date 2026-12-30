@@ -110,7 +110,10 @@ pub fn assemble_candidates(
 /// Binds the optional IPv6 socket. `None` on a host without IPv6; v2 then publishes IPv4 only.
 pub async fn bind_v6_socket() -> Option<UdpSocket> {
     match UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await {
-        Ok(socket) => Some(socket),
+        Ok(socket) => {
+            ferryx_remote_core::tcp_keepalive::configure_udp_socket_buffers(&socket);
+            Some(socket)
+        }
         Err(error) => {
             tracing::debug!(
                 "direct: no IPv6 UDP socket ({error}); publishing IPv4 candidates only"
