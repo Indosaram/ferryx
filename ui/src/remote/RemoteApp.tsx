@@ -1756,6 +1756,7 @@ function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[]
       role: turn.role,
       content: text,
       timestamp: turn.startedAt ?? undefined,
+      lastActivityAt: turn.endedAt ?? undefined,
       referenceParts: parts,
       referenceSource: turn.source ?? null,
       referenceAbandoned: turn.abandoned ?? null,
@@ -2831,6 +2832,22 @@ export const RemoteHostConnection: React.FC<{
   const lastFollowedRef = useRef<{ connection: AccountConnection; key: string | null } | null>(null);
   const exactContinuityRestoreRef = useRef(false);
   const restoredFocusBaseline = useRef<AccountConnection | null>(null);
+  // The chat someone has touched or typed in on this screen. Following the desktop away from it
+  // would hand their next message to another agent, so only a chat merely being watched follows.
+  const handledChatSessionRef = useRef<string | null>(null);
+  useEffect(() => {
+    const note = () => {
+      if (viewModeRef.current === "chat") {
+        handledChatSessionRef.current = modelRef.current.context.activeTerminal?.sessionId ?? null;
+      }
+    };
+    window.addEventListener("pointerdown", note, true);
+    window.addEventListener("keydown", note, true);
+    return () => {
+      window.removeEventListener("pointerdown", note, true);
+      window.removeEventListener("keydown", note, true);
+    };
+  }, []);
   /* The exact restore is a settle-scoped fence: it exists only while selectAccountOption is in
      flight for an automatically restored session, and it must end with that attempt. A follow
      that arrived during the window is remembered and replayed once the fence lifts. */
@@ -5181,7 +5198,8 @@ export const RemoteHostConnection: React.FC<{
         lastFollowedRef.current = { connection, key };
         // A newer desktop focus supersedes any timed-out attempt still waiting on its answer.
         lateSelectionRef.current = null;
-        if (alreadyShown) return;
+        const handled = handledChatSessionRef.current;
+        if (alreadyShown || (handled !== null && viewModeRef.current === "chat" && handled === current.activeTerminal?.sessionId)) return;
         const applied = await selectContextRef.current({
           machineId,
           workspaceId,
@@ -10834,7 +10852,7 @@ export const RemoteHostConnection: React.FC<{
                     className="inline-flex h-11 min-w-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     <HarnessIcon id={activeHarness.id} className="size-4 shrink-0" />
-                    {runningModelName ? <span className="min-w-0 truncate">{runningModelName}</span> : null}
+                    {runningModelName ? <span className="max-w-44 truncate">{runningModelName}</span> : null}
                     <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
                   </button>
                 ) : undefined;
