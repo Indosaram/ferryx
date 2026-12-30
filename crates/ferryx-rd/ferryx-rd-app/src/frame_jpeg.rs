@@ -5,6 +5,28 @@ use std::io::Cursor;
 use ferryx_rd_decode::Nv12Frame;
 use image::{codecs::jpeg::JpegEncoder, ColorType};
 
+/// Reusable scratch buffers for NV12 -> JPEG presentation, eliminating
+/// per-frame 24.88 MB (at 4K) RGB8 + JPEG output heap allocations.
+#[derive(Default)]
+pub struct Nv12JpegEncoder {
+    rgb: Vec<u8>,
+    jpeg: Vec<u8>,
+}
+
+impl Nv12JpegEncoder {
+    /// Encodes `frame` into the internal reusable JPEG buffer and returns a
+    /// slice borrowing the encoded bytes.
+    pub fn encode(&mut self, frame: &Nv12Frame, quality: u8) -> Result<&[u8], String> {
+        nv12_frame_to_jpeg_into(frame, quality, &mut self.rgb, &mut self.jpeg)?;
+        Ok(&self.jpeg)
+    }
+
+    /// Current capacity of the reusable RGB scratch buffer (bytes).
+    pub fn rgb_capacity(&self) -> usize {
+        self.rgb.capacity()
+    }
+}
+
 #[inline(always)]
 fn clamp_u8(val: i32) -> u8 {
     val.clamp(0, 255) as u8
@@ -127,6 +149,22 @@ pub fn nv12_planes_to_rgb_into(
     }
 
     Some(())
+}
+
+/// Converts a strided NV12 frame into `rgb` (packed RGB8), reusing its backing
+/// allocation across frames. Odd dimensions are allowed: the last odd
+/// row/column reuses the chroma sample of its pair. Returns `None` when a plane
+/// is shorter than its declared stride and dimensions require.
+pub fn nv12_frame_to_rgb_into(frame: &Nv12Frame, rgb: &mut Vec<u8>) -> Option<()> {
+    nv12_planes_to_rgb_into(
+        frame.width,
+        frame.height,
+        frame.y_stride,
+        frame.uv_stride,
+        &frame.y_plane,
+        &frame.uv_plane,
+        rgb,
+    )
 }
 
 /// Converts strided NV12 planes to packed RGB8 using fixed-point BT.709 integer math,
@@ -256,6 +294,34 @@ mod tests {
         let jpeg = nv12_frame_to_jpeg(&frame(16, 16, 16, 16, 60), 70).unwrap();
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
         assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn pooled_encoder_reuses_rgb_buffer_across_frames_and_resizes() {
+        let mut encoder = Nv12JpegEncoder::default();
+        let f1 = frame(64, 48, 80, 80, 90);
+        let j1 = encoder.encode(&f1, 80).unwrap().to_vec();
+        let cap_after_first = encoder.rgb_capacity();
+        assert!(cap_after_first >= 64 * 48 * 3);
+
+        // Second frame at same dimensions must not reallocate RGB scratch.
+        let f2 = frame(64, 48, 80, 80, 140);
+        let j2 = encoder.encode(&f2, 80).unwrap().to_vec();
+        assert_eq!(encoder.rgb_capacity(), cap_after_first);
+        assert_ne!(j1, j2);
+        assert_eq!(&j2[..2], &[0xFF, 0xD8]);
+        assert_eq!(&j2[j2.len() - 2..], &[0xFF, 0xD9]);
+
+        // Odd smaller frame reuses existing capacity without shrinking/panicking.
+        let odd = frame(17, 15, 32, 32, 110);
+        let j_odd = encoder.encode(&odd, 75).unwrap();
+        assert_eq!(&j_odd[..2], &[0xFF, 0xD8]);
+        assert_eq!(encoder.rgb_capacity(), cap_after_first);
+
+        // Invalid frame returns Err without poisoning subsequent encodes.
+        let invalid = frame(0, 16, 16, 16, 0);
+        assert!(encoder.encode(&invalid, 80).is_err());
+        assert!(encoder.encode(&f1, 80).is_ok());
     }
 
     #[test]
@@ -393,6 +459,29 @@ mod tests {
                 "{w}x{h} (strides {y_stride}/{uv_stride}) max_diff={max_diff} > 1 LSB"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_frame_jpeg_4k_rgb_reuse() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let f = frame(3840, 2160, 3840, 3840, 120);
+        let mut rgb = Vec::new();
+        // Warm up allocation once so steady-state measures zero-alloc reuse.
+        nv12_frame_to_rgb_into(&f, &mut rgb).unwrap();
+        let cap = rgb.capacity();
+
+        let iters = 20u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            nv12_frame_to_rgb_into(black_box(&f), &mut rgb).unwrap();
+            black_box(&rgb);
+        }
+        assert_eq!(rgb.capacity(), cap);
+        let reuse_ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
+        println!("10WH_BENCH frame_jpeg_4k_nv12_to_rgb_reuse_ms={reuse_ms:.3} cap_bytes={cap}");
     }
 
     #[test]

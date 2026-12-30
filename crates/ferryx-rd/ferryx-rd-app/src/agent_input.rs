@@ -364,34 +364,55 @@ pub fn encode_nv12_screenshot(
     Ok(base64::prelude::BASE64_STANDARD.encode(&output))
 }
 
-fn composite_cursor_rgba(img: &mut image::RgbImage, overlay: &CursorOverlay) {
+#[allow(clippy::too_many_arguments)]
+fn composite_cursor_rgba(
+    img: &mut image::RgbImage,
+    overlay: &CursorOverlay,
+    src_width: u32,
+    src_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) {
     if !overlay.cursor.visible || overlay.cursor.x < 0.0 || overlay.cursor.y < 0.0 {
         return;
     }
     let img_w = img.width() as i32;
     let img_h = img.height() as i32;
-    if img_w <= 0 || img_h <= 0 {
+    if img_w <= 0 || img_h <= 0 || src_width == 0 || src_height == 0 || crop_w == 0 || crop_h == 0 {
         return;
     }
-    let cx = (overlay.cursor.x.clamp(0.0, 1.0) * (img_w - 1) as f32).round() as i32;
-    let cy = (overlay.cursor.y.clamp(0.0, 1.0) * (img_h - 1) as f32).round() as i32;
+    let src_cx = overlay.cursor.x.clamp(0.0, 1.0) * (src_width - 1) as f32;
+    let src_cy = overlay.cursor.y.clamp(0.0, 1.0) * (src_height - 1) as f32;
+    let scale_x = img_w as f32 / crop_w as f32;
+    let scale_y = img_h as f32 / crop_h as f32;
+    let cx = ((src_cx - crop_x as f32) * scale_x).round() as i32;
+    let cy = ((src_cy - crop_y as f32) * scale_y).round() as i32;
 
     if let Some(shape) = overlay.shape.as_ref() {
-        let start_x = cx - i32::from(shape.hotspot_x);
-        let start_y = cy - i32::from(shape.hotspot_y);
+        let start_x = cx - (f32::from(shape.hotspot_x) * scale_x).round() as i32;
+        let start_y = cy - (f32::from(shape.hotspot_y) * scale_y).round() as i32;
         let sw = i32::from(shape.width);
         let sh = i32::from(shape.height);
-        for sy in 0..sh {
-            let dy = start_y + sy;
+        if sw <= 0 || sh <= 0 {
+            return;
+        }
+        let dst_w = ((sw as f32 * scale_x).round() as i32).max(1);
+        let dst_h = ((sh as f32 * scale_y).round() as i32).max(1);
+        for oy in 0..dst_h {
+            let dy = start_y + oy;
             if dy < 0 || dy >= img_h {
                 continue;
             }
-            for sx in 0..sw {
-                let dx = start_x + sx;
+            let sy = ((oy as i64 * sh as i64) / dst_h as i64).min((sh - 1) as i64) as usize;
+            for ox in 0..dst_w {
+                let dx = start_x + ox;
                 if dx < 0 || dx >= img_w {
                     continue;
                 }
-                let idx = ((sy as usize) * (sw as usize) + (sx as usize)) * 4;
+                let sx = ((ox as i64 * sw as i64) / dst_w as i64).min((sw - 1) as i64) as usize;
+                let idx = (sy * (sw as usize) + sx) * 4;
                 if idx + 3 >= shape.rgba.len() {
                     continue;
                 }
@@ -474,41 +495,6 @@ fn resolve_crop_rect(crop: CropRect, width: u32, height: u32) -> Result<AppliedC
     })
 }
 
-fn remap_cursor_for_crop(
-    overlay: &CursorOverlay,
-    src_w: u32,
-    src_h: u32,
-    crop: Option<AppliedCrop>,
-) -> Option<CursorOverlay> {
-    if !overlay.cursor.visible || overlay.cursor.x < 0.0 || overlay.cursor.y < 0.0 {
-        return None;
-    }
-    let Some(crop) = crop else {
-        return Some(overlay.clone());
-    };
-    let cx = overlay.cursor.x * src_w.saturating_sub(1) as f32;
-    let cy = overlay.cursor.y * src_h.saturating_sub(1) as f32;
-    let local_x = cx - crop.x as f32;
-    let local_y = cy - crop.y as f32;
-    let norm_x = if crop.width > 1 {
-        local_x / (crop.width - 1) as f32
-    } else {
-        0.0
-    };
-    let norm_y = if crop.height > 1 {
-        local_y / (crop.height - 1) as f32
-    } else {
-        0.0
-    };
-    if !(0.0..=1.0).contains(&norm_x) || !(0.0..=1.0).contains(&norm_y) {
-        return None;
-    }
-    let mut remapped = overlay.clone();
-    remapped.cursor.x = norm_x;
-    remapped.cursor.y = norm_y;
-    Some(remapped)
-}
-
 pub fn encode_nv12_screenshot_with_options(
     width: u32,
     height: u32,
@@ -525,25 +511,25 @@ pub fn encode_nv12_screenshot_with_options(
     } else {
         None
     };
-
-    let (src_w, src_h) = match crop_applied {
-        Some(ref c) => (c.width, c.height),
-        None => (width, height),
+    let (crop_x, crop_y, crop_w, crop_h) = match &crop_applied {
+        Some(c) => (c.x, c.y, c.width, c.height),
+        None => (0, 0, width, height),
     };
+
     let (out_w, out_h) = if let Some(max_edge) = options.max_edge.filter(|edge| *edge > 0) {
         let clamped_edge = max_edge.min(MAX_SCREENSHOT_EDGE);
-        let longest = src_w.max(src_h);
+        let longest = crop_w.max(crop_h);
         if longest > clamped_edge {
             let scale = clamped_edge as f64 / longest as f64;
             (
-                ((src_w as f64 * scale).round() as u32).max(1),
-                ((src_h as f64 * scale).round() as u32).max(1),
+                ((crop_w as f64 * scale).round() as u32).max(1),
+                ((crop_h as f64 * scale).round() as u32).max(1),
             )
         } else {
-            (src_w, src_h)
+            (crop_w, crop_h)
         }
     } else {
-        (src_w, src_h)
+        (crop_w, crop_h)
     };
 
     let rgb = nv12_crop_scale_to_rgb(width, height, nv12_buf, crop_applied.clone(), out_w, out_h)
@@ -553,14 +539,11 @@ pub fn encode_nv12_screenshot_with_options(
 
     if options.include_cursor {
         if let Some(overlay) = cursor_overlay {
-            if let Some(mapped) =
-                remap_cursor_for_crop(overlay, width, height, crop_applied.clone())
-            {
-                composite_cursor_rgba(&mut img, &mapped);
-            }
+            composite_cursor_rgba(
+                &mut img, overlay, width, height, crop_x, crop_y, crop_w, crop_h,
+            );
         }
     }
-
     let mut output = Vec::new();
     let mut cursor = Cursor::new(&mut output);
     let mime_type = match options.format {
@@ -2454,6 +2437,116 @@ mod tests {
     }
 
     #[test]
+    fn nv12_crop_and_scale_matches_bt709_accuracy_with_odd_crop_and_bad_inputs() {
+        let w = 64u32;
+        let h = 48u32;
+        let y_len = (w * h) as usize;
+        let mut nv12 = vec![0u8; y_len + y_len / 2];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                nv12[y * w as usize + x] = ((x * 3 + y * 5) % 256) as u8;
+            }
+        }
+        for y in 0..(h as usize / 2) {
+            for x in (0..w as usize).step_by(2) {
+                let off = y_len + y * w as usize + x;
+                nv12[off] = (64 + (x % 128)) as u8;
+                nv12[off + 1] = (192 - (y % 128)) as u8;
+            }
+        }
+
+        // Odd crop origin (1, 3) and odd crop dimensions (17x15) must match full-frame
+        // BT.709 f32 reference within 1 LSB.
+        let cropped = nv12_crop_scale_to_rgb(
+            w,
+            h,
+            &nv12,
+            Some(AppliedCrop {
+                x: 1,
+                y: 3,
+                width: 17,
+                height: 15,
+            }),
+            17,
+            15,
+        )
+        .unwrap();
+        assert_eq!(cropped.len(), 17 * 15 * 3);
+        for dy in 0..15usize {
+            let sy = 3 + dy;
+            for dx in 0..17usize {
+                let sx = 1 + dx;
+                let y_val = nv12[sy * w as usize + sx] as f32;
+                let uv_off = y_len + (sy / 2) * w as usize + (sx / 2) * 2;
+                let u_val = nv12[uv_off] as f32 - 128.0;
+                let v_val = nv12[uv_off + 1] as f32 - 128.0;
+                let ref_r = (y_val + 1.5748 * v_val).clamp(0.0, 255.0) as i32;
+                let ref_g = (y_val - 0.1873 * u_val - 0.4681 * v_val).clamp(0.0, 255.0) as i32;
+                let ref_b = (y_val + 1.8556 * u_val).clamp(0.0, 255.0) as i32;
+                let dst = (dy * 17 + dx) * 3;
+                assert!((i32::from(cropped[dst]) - ref_r).abs() <= 1);
+                assert!((i32::from(cropped[dst + 1]) - ref_g).abs() <= 1);
+                assert!((i32::from(cropped[dst + 2]) - ref_b).abs() <= 1);
+            }
+        }
+
+        // Bad-condition inputs must fail cleanly without panicking.
+        let basic_crop = Some(AppliedCrop {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+        });
+        assert!(nv12_crop_scale_to_rgb(63, 48, &nv12, basic_crop.clone(), 16, 16).is_none());
+        assert!(nv12_crop_scale_to_rgb(64, 47, &nv12, basic_crop.clone(), 16, 16).is_none());
+        assert!(
+            nv12_crop_scale_to_rgb(64, 48, &nv12[..y_len], basic_crop.clone(), 16, 16).is_none()
+        );
+        assert!(nv12_crop_scale_to_rgb(64, 48, &nv12, basic_crop.clone(), 0, 16).is_none());
+        assert!(nv12_crop_scale_to_rgb(64, 48, &nv12, basic_crop, 16, 0).is_none());
+
+        // Zero-dimension cursor shape must not panic during overlay compositing.
+        let zero_shape_overlay = CursorOverlay {
+            cursor: CursorSnapshot {
+                x: 0.5,
+                y: 0.5,
+                visible: true,
+                cursor_type: 1,
+                shape_id: 1,
+            },
+            shape: Some(ferryx_rd_proto::CursorShape {
+                shape_id: 1,
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba: Vec::new(),
+            }),
+        };
+        let encoded = encode_nv12_screenshot_with_options(
+            w,
+            h,
+            &nv12,
+            ScreenshotOptions {
+                format: ScreenshotFormat::Jpeg,
+                quality: Some(75),
+                max_edge: Some(32),
+                crop: Some(CropRect {
+                    x: 1.0,
+                    y: 3.0,
+                    width: 31.0,
+                    height: 23.0,
+                    normalized: false,
+                }),
+                include_cursor: true,
+            },
+            Some(&zero_shape_overlay),
+        )
+        .unwrap();
+        assert_eq!((encoded.width, encoded.height), (31, 23));
+    }
+
+    #[test]
     fn nv12_crop_scale_matches_full_bt709_crop_and_clamps_bounds() {
         let (w, h) = (32u32, 24u32);
         let mut nv12 = vec![0u8; (w * h * 3 / 2) as usize];
@@ -2554,6 +2647,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!((scaled.width, scaled.height), (32, 24));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_agent_screenshot_crop_and_resize_4k() {
+        use std::hint::black_box;
+        let w = 3840u32;
+        let h = 2160u32;
+        let nv12 = vec![128u8; (w as usize) * (h as usize) * 3 / 2];
+        let crop = Some(AppliedCrop {
+            x: 100,
+            y: 100,
+            width: 256,
+            height: 256,
+        });
+
+        let iters = 20u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let rgb = nv12_crop_scale_to_rgb(w, h, &nv12, crop.clone(), 256, 256).unwrap();
+            black_box(rgb);
+        }
+        let crop_ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let rgb = nv12_crop_scale_to_rgb(w, h, &nv12, None, 1280, 720).unwrap();
+            black_box(rgb);
+        }
+        let resize_ms = t1.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
+
+        println!(
+            "10WH_BENCH agent_screenshot_4k_crop256_ms={crop_ms:.3} agent_screenshot_4k_resize1280_ms={resize_ms:.3}"
+        );
     }
 
     #[test]

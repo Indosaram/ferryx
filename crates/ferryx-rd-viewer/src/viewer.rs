@@ -2471,6 +2471,29 @@ mod tests {
     }
 
     #[test]
+    fn viewer_canvas_jpeg_encoder_reuses_scratch_for_wire_messages() {
+        let mut encoder = ferryx_rd_app::Nv12JpegEncoder::default();
+        let make_frame = |luma: u8| ferryx_rd_decode::Nv12Frame {
+            width: 32,
+            height: 24,
+            y_stride: 32,
+            uv_stride: 32,
+            y_plane: vec![luma; 32 * 24],
+            uv_plane: vec![128; 32 * 12],
+            timestamp_ms: 0,
+        };
+        let jpeg1 = encoder.encode(&make_frame(80), 75).unwrap();
+        let msg1 = wire::encode_video_message(32, 24, 1, jpeg1);
+        let cap = encoder.rgb_capacity();
+        assert!(msg1.len() > 20);
+
+        let jpeg2 = encoder.encode(&make_frame(160), 75).unwrap();
+        let msg2 = wire::encode_video_message(32, 24, 2, jpeg2);
+        assert_eq!(encoder.rgb_capacity(), cap);
+        assert_ne!(msg1, msg2);
+    }
+
+    #[test]
     fn viewer_loopback_udp_buffer_and_nv12_pool_smoke() {
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
         let (rcv, snd) = ferryx_rd_net::configure_std_udp_buffers(
@@ -2497,6 +2520,36 @@ mod tests {
         let (y2, uv2) = pool.take_planes(64 * 64, 64 * 32);
         assert_eq!(y2.as_ptr(), y_ptr);
         assert_eq!(uv2.as_ptr(), uv_ptr);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_viewer_canvas_jpeg_encode_1080p_reuse() {
+        use std::hint::black_box;
+
+        let frame = ferryx_rd_decode::Nv12Frame {
+            width: 1920,
+            height: 1080,
+            y_stride: 1920,
+            uv_stride: 1920,
+            y_plane: vec![128; 1920 * 1080],
+            uv_plane: vec![128; 1920 * 540],
+            timestamp_ms: 0,
+        };
+        let mut encoder = ferryx_rd_app::Nv12JpegEncoder::default();
+        let _ = encoder.encode(&frame, 70).unwrap();
+        let cap = encoder.rgb_capacity();
+
+        let iters = 10u32;
+        let t0 = Instant::now();
+        for i in 0..iters {
+            let jpeg = encoder.encode(black_box(&frame), 70).unwrap();
+            let msg = wire::encode_video_message(frame.width, frame.height, u64::from(i), jpeg);
+            black_box(msg);
+        }
+        assert_eq!(encoder.rgb_capacity(), cap);
+        let avg_ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
+        println!("10WH_BENCH viewer_canvas_jpeg_1080p_reuse_ms={avg_ms:.3} cap_bytes={cap}");
     }
 
     #[test]

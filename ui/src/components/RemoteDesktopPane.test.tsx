@@ -2209,28 +2209,71 @@ describe("RemoteDesktopPane IME proxy, caps, fullscreen and control layout", () 
     first.unmount();
   });
 
-  it("caches canvas getBoundingClientRect across rapid pointermove events and invalidates on resize", async () => {
+  it("caches canvas and viewport layout rects across high-rate pointermove/wheel bursts and invalidates on resize/scroll", async () => {
     await renderConnected();
     const canvas = screen.getByTestId("remote-desktop-canvas") as HTMLCanvasElement;
-    const rectSpy = vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(paneRect(400, 200));
+    const viewport = canvas.parentElement as HTMLDivElement;
     act(() => channels[0].onmessage(nativePresentedFrame(400, 200)));
 
-    for (let i = 0; i < 20; i += 1) {
-      fireEvent.pointerMove(canvas, { clientX: 100 + i, clientY: 50, pointerId: 1 });
-    }
-    expect(rectSpy).toHaveBeenCalledTimes(1);
+    let currentCanvasRect = paneRect(400, 200);
+    const canvasRectSpy = vi.spyOn(canvas, "getBoundingClientRect").mockImplementation(() => currentCanvasRect);
+    const viewportRectSpy = vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue(paneRect(400, 200));
 
-    rectSpy.mockReturnValue(paneRect(800, 400));
+    // Burst of 200 pointermove + 50 wheel events must measure canvas layout only once.
+    for (let i = 0; i < 200; i += 1) {
+      fireEvent.pointerMove(canvas, { clientX: 50 + (i % 100), clientY: 50, pointerId: 1 });
+    }
+    for (let i = 0; i < 50; i += 1) {
+      fireEvent.wheel(canvas, { clientX: 80 + i, clientY: 60, deltaX: 0, deltaY: 120, deltaMode: 0 });
+    }
+    expect(canvasRectSpy).toHaveBeenCalledTimes(1);
+
+    // Window resize invalidates the cached rect so the next pointermove observes the new geometry.
+    currentCanvasRect = paneRect(800, 400);
     act(() => {
       window.dispatchEvent(new Event("resize"));
     });
     invoke.mockClear();
-    fireEvent.pointerMove(canvas, { clientX: 400, clientY: 200, pointerId: 1 });
-    expect(rectSpy).toHaveBeenCalledTimes(2);
-    await waitFor(() => expect(sentInputEvents()).toContainEqual({
-      kind: "mouseMove",
-      x: 0.5,
-      y: 0.5,
-    }));
+    fireEvent.pointerMove(canvas, { clientX: 200, clientY: 100, pointerId: 1 });
+    expect(canvasRectSpy).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "mouseMove", x: 0.25, y: 0.25 }));
+
+    // Switch to 1:1 (actual) mode: rapid edge pointermoves batch scrollLeft/scrollTop into rAF
+    // without calling viewport.getBoundingClientRect() on every event.
+    fireEvent.click(screen.getByTestId("rd-quality-trigger"));
+    fireEvent.click(screen.getByTestId("rd-scale-actual"));
+    await waitFor(() => expect(canvas).toHaveAttribute("data-rd-fit-mode", "actual"));
+    canvasRectSpy.mockClear();
+    viewportRectSpy.mockClear();
+
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    try {
+      viewport.scrollLeft = 100;
+      viewport.scrollTop = 100;
+      for (let i = 0; i < 20; i += 1) {
+        fireEvent.pointerMove(canvas, { clientX: 10, clientY: 10 });
+      }
+      // Cached rect: 1 read for viewport, 1 read for canvas across all 20 moves.
+      expect(viewportRectSpy).toHaveBeenCalledTimes(1);
+      expect(canvasRectSpy).toHaveBeenCalledTimes(1);
+      // Edge pan writes (and coalesced input flush) are deferred to O(1) rAF callbacks
+      // with no synchronous scrollLeft mutation during the 20 pointermove burst.
+      expect(viewport.scrollLeft).toBe(100);
+      expect(rafQueue.length).toBeGreaterThanOrEqual(1);
+      expect(rafQueue.length).toBeLessThanOrEqual(2);
+      act(() => {
+        while (rafQueue.length > 0) {
+          rafQueue.shift()?.(16);
+        }
+      });
+      expect(viewport.scrollLeft).toBeLessThan(100);
+      expect(viewport.scrollTop).toBeLessThan(100);
+    } finally {
+      rafSpy.mockRestore();
+    }
   });
 });
