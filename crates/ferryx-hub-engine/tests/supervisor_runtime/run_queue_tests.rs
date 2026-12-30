@@ -734,6 +734,96 @@ async fn a_pane_opened_before_a_restart_is_found_stopped_and_closed() {
     assert_eq!(queued.run_state, RunState::Ready);
 }
 
+/// The upgrade from main, which ran a goal's steps on harness threads of its own core: a step it
+/// had started when the update cut it off is never started again by itself. It is ended, its goal
+/// held for the owner, who is told once what was cut off; his approval goes on with it once, and
+/// the new worker is told that the step may be partly done.
+#[tokio::test]
+async fn a_step_main_started_is_held_and_told_once_never_started_again_silently() {
+    let bot = ferryx_hub_core::running_bot::BotScope::open(Default::default(), None);
+    bot.scope(async {
+        let mut f = fixture().await;
+        ferryx_hub_engine::supervisor::owner_commands::install_agent_host(f.host.clone());
+        let goal = admit_with(&f.pool, "m-1", "Append READY to log.txt.").await;
+        let (request, _events) = start(&mut f, "thread-1").await;
+        drop(f.dispatcher);
+        // The run as main left it: on a thread of its core, with no pane (main has no pane columns).
+        sqlx::query(
+            "UPDATE supervisor_goal_runs SET fap_thread = 'main-thread', pane_launch = NULL,
+                    pane_request = NULL, pane_conversation = NULL, pane_guard = NULL,
+                    pane_cwd = NULL, pane_state = NULL
+              WHERE run_id = ?",
+        )
+        .bind(&request.run_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+        f.queue.recover().await.unwrap();
+        // A second start of the new version finds nothing more to settle.
+        f.queue.recover().await.unwrap();
+
+        assert_eq!(*f.host.stopped.lock().unwrap(), ["main-thread"]);
+        let (state, failure): (String, Option<String>) = sqlx::query_as(
+            "SELECT state, failure FROM supervisor_goal_runs WHERE run_id = ?",
+        )
+        .bind(&request.run_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "stopped");
+        assert!(
+            failure.as_deref().is_some_and(|f| f.starts_with("RUN_CUT_OFF")),
+            "{failure:?}"
+        );
+        let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+        assert_eq!(held.run_state, RunState::AwaitingOwner);
+        assert!(
+            held.state_detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with(RUN_UNCONFIRMED)),
+            "{:?}",
+            held.state_detail
+        );
+        let dispatcher = Dispatcher::new(
+            f.pool.clone(),
+            Arc::clone(&f.runtime),
+            Arc::new(RecordingControl::observing()),
+            f.queue.clone(),
+            LOCAL_HOST_ID,
+        );
+        dispatcher.drain().await;
+        assert!(f.runs.try_recv().is_err(), "nothing started by itself");
+        for _ in 0..2 {
+            ferryx_hub_engine::spend_guard::send_notices(&f.pool, "slack:C:U")
+                .await
+                .unwrap();
+        }
+        let told: Vec<String> = sqlx::query_scalar(
+            "SELECT text FROM chat_outbox WHERE cancelled_at IS NULL AND instr(text, 'log.txt') > 0",
+        )
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains(&goal), "{told:?}");
+
+        ferryx_hub_engine::supervisor::request::approve_goal(&f.pool, &f.runtime, &held, OWNER)
+            .await
+            .unwrap();
+        dispatcher.drain().await;
+        let (again, _again_events) = next(&mut f.runs).await;
+        assert!(
+            again.prompt.contains("may be partly done"),
+            "{}",
+            again.prompt
+        );
+        dispatcher.drain().await;
+        assert!(f.runs.try_recv().is_err(), "the step goes on once");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_start_refused_for_want_of_a_guard_waits_without_using_up_a_retry() {
     let mut f = fixture().await;
