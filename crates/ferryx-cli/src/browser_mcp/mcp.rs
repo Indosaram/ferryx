@@ -700,7 +700,7 @@ async fn call_tool<T: Transport>(transport: &T, id: Value, params: Option<&Value
         Ok(call) => pipe::execute_on_host(transport, explicit_host.as_deref(), call).await,
         Err(error) => Err(error),
     };
-    if tool.op == "screenshot" {
+    if op == "screenshot" {
         let is_remote = effective_host.is_some();
         return result(id, screenshot_result(outcome, is_remote).await);
     }
