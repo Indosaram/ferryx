@@ -27,9 +27,60 @@ pub fn init_database(db_path: &Path) -> Result<Connection, AppError> {
     conn.execute_batch("PRAGMA temp_store=MEMORY;")?;
 
     migrations::run_migrations(&conn)?;
+    ensure_filtered_emails_au_trigger(&conn)?;
     ensure_performance_indexes(&conn)?;
 
     Ok(conn)
+}
+
+/// Upgrades the legacy unfiltered `emails_au` FTS5 trigger idempotently so
+/// updates to non-FTS columns (`is_read`, `is_starred`, `folder_id`, `date`,
+/// etc.) do not re-tokenize and re-index `body_text` twice.
+pub fn ensure_filtered_emails_au_trigger(conn: &Connection) -> Result<(), AppError> {
+    let has_fts: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'emails')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'emails_fts')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !has_fts {
+        return Ok(());
+    }
+    let current_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'emails_au'",
+            [],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    if let Some(sql) = current_sql.as_deref() {
+        let lower = sql.to_ascii_lowercase();
+        if lower.contains("after update of subject, from_address, from_name, snippet, body_text")
+            && lower.contains("when old.subject is not new.subject")
+        {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS emails_au;
+         CREATE TRIGGER emails_au
+         AFTER UPDATE OF subject, from_address, from_name, snippet, body_text ON emails
+         WHEN OLD.subject IS NOT NEW.subject
+           OR OLD.from_address IS NOT NEW.from_address
+           OR OLD.from_name IS NOT NEW.from_name
+           OR OLD.snippet IS NOT NEW.snippet
+           OR OLD.body_text IS NOT NEW.body_text
+         BEGIN
+             INSERT INTO emails_fts(emails_fts, rowid, subject, from_address, from_name, snippet, body_text)
+             VALUES ('delete', OLD.rowid, OLD.subject, OLD.from_address, OLD.from_name, OLD.snippet, OLD.body_text);
+             INSERT INTO emails_fts(rowid, subject, from_address, from_name, snippet, body_text)
+             VALUES (NEW.rowid, NEW.subject, NEW.from_address, NEW.from_name, NEW.snippet, NEW.body_text);
+         END;",
+    )?;
+    Ok(())
 }
 
 fn table_exists(conn: &Connection, table: &str) -> bool {
@@ -364,6 +415,7 @@ fn finish_pool_setup(conn: Connection, db_path: &Path) -> Result<SqlitePool, App
     .map_err(|e| db_step_error("connection pragmas", db_path, &e))?;
 
     migrations::run_migrations(&conn)?;
+    ensure_filtered_emails_au_trigger(&conn)?;
     ensure_performance_indexes(&conn)?;
 
     // Fold the schema the migrations just wrote into the database file itself.
@@ -1253,5 +1305,127 @@ mod tests {
         drop(stmt);
         drop(conn);
         remove_database_files(&db_path);
+    }
+}
+
+#[cfg(test)]
+mod w3_email_fts_tests {
+    use super::*;
+
+    fn seed_account_and_folder(conn: &Connection) {
+        conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+        migrations::run_migrations(conn).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                "acc1",
+                "alice@example.test",
+                "Alice",
+                "imap.example.test",
+                993,
+                "Tls",
+                "smtp.example.test",
+                587,
+                "Tls",
+                "alice"
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type) VALUES ('f1', 'acc1', 'INBOX', 'INBOX', 'inbox')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders (id, account_id, name, path, folder_type) VALUES ('f2', 'acc1', 'Archive', 'Archive', 'archive')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ensure_filtered_emails_au_trigger_is_idempotent_and_syncs_fts() {
+        // Legacy/partial DB without emails/emails_fts must be a safe no-op.
+        let bare = Connection::open_in_memory().unwrap();
+        ensure_filtered_emails_au_trigger(&bare).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        seed_account_and_folder(&conn);
+        ensure_filtered_emails_au_trigger(&conn).unwrap();
+        ensure_filtered_emails_au_trigger(&conn).unwrap();
+
+        let trigger_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'emails_au'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let lower = trigger_sql.to_ascii_lowercase();
+        assert!(
+            lower.contains("after update of subject, from_address, from_name, snippet, body_text")
+        );
+        assert!(lower.contains("when old.subject is not new.subject"));
+
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, from_name, date, snippet, is_read, is_starred, is_draft, has_attachments, body_text, raw_size)
+             VALUES ('e1', 'acc1', 'f1', 1, '<m1@test>', 'Quarterly Alpha', 'bob@example.test', 'Bob', '2026-12-30 00:00:00', 'Initial snippet', 0, 0, 0, 0, 'Body contains zebra', 100)",
+            [],
+        )
+        .unwrap();
+
+        let matches = |q: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM emails_fts WHERE emails_fts MATCH ?1",
+                [q],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(matches("zebra"), 1);
+
+        // Non-FTS updates must preserve FTS5 visibility.
+        conn.execute(
+            "UPDATE emails SET is_read = 1, is_starred = 1, folder_id = 'f2', date = 'now' WHERE id = 'e1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(matches("zebra"), 1);
+        assert_eq!(matches("Alpha"), 1);
+
+        // FTS column update (including NULL -> non-NULL) must update FTS5.
+        conn.execute(
+            "UPDATE emails SET subject = 'Quarterly Beta', body_text = 'Updated giraffe' WHERE id = 'e1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(matches("Alpha"), 0);
+        assert_eq!(matches("zebra"), 0);
+        assert_eq!(matches("Beta"), 1);
+        assert_eq!(matches("giraffe"), 1);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_w3_filtered_emails_au_trigger() {
+        let conn = Connection::open_in_memory().unwrap();
+        seed_account_and_folder(&conn);
+        ensure_filtered_emails_au_trigger(&conn).unwrap();
+        let body: String = (0..120).map(|i| format!("token_{i} payload ")).collect();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 0..1000 {
+            conn.execute(
+                "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, date, snippet, is_read, is_starred, is_draft, has_attachments, body_text, raw_size)
+                 VALUES (?1, 'acc1', 'f1', ?2, ?3, 'Bench Subject', 'sender@example.test', '2026-12-30 00:00:00', 'snip', 0, 0, 0, 0, ?4, 2000)",
+                rusqlite::params![format!("b{i}"), i + 1, format!("<b{i}@test>"), body],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+        let start = std::time::Instant::now();
+        conn.execute("UPDATE emails SET is_read = 1", []).unwrap();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("10WH_BENCH emails_au_update_is_read rows=1000 elapsed_ms={elapsed_ms:.3}");
     }
 }

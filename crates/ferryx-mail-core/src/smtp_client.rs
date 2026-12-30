@@ -41,9 +41,14 @@ pub struct InlineImage {
 /// replaces the `src` with a `cid:` reference, and returns the modified HTML plus the
 /// extracted images. Invalid base64 data is silently skipped (image tag preserved as-is).
 pub fn extract_inline_images(html: &str) -> (String, Vec<InlineImage>) {
-    let re =
+    if !html.contains("data:image/") {
+        return (html.to_string(), Vec::new());
+    }
+    static INLINE_IMAGE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = INLINE_IMAGE_RE.get_or_init(|| {
         Regex::new(r#"(?i)<img([^>]*)\ssrc=["']data:(image/[^;]+);base64,([^"']+)["']([^>]*)>"#)
-            .expect("valid regex");
+            .expect("valid regex")
+    });
 
     let mut images: Vec<InlineImage> = Vec::new();
     let engine = base64::engine::general_purpose::STANDARD;
