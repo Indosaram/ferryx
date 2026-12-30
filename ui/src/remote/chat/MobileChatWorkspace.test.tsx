@@ -348,6 +348,26 @@ describe("MobileChatWorkspace", () => {
     expect(screen.getByText("next question").compareDocumentPosition(activity)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 
+  it("counts a running turn from the message that opened it, not from when the chat was opened", () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    try {
+      render(
+        <MobileChatWorkspace
+          messages={[
+            { id: "u1", role: "user" as const, content: "wait", timestamp: 1_000_000 - 125_000 },
+            { id: "a1", role: "assistant" as const, content: "waiting", timestamp: 1_000_000 - 100_000 },
+          ]}
+          onSendMessage={vi.fn()}
+          isRunning
+          activityState="thinking"
+        />,
+      );
+      expect(screen.getByText("waiting").closest("[data-timeline-row-kind]")).toHaveTextContent("2m 05s");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("drops Thinking and Stop/Interrupt the moment the owner reports the turn ended", () => {
     const messages = [
       { id: "u1", role: "user" as const, content: "hi", timestamp: 1 },
@@ -944,6 +964,13 @@ describe("MobileChatWorkspace", () => {
     );
     expect(screen.getByTestId("chat-checkout-row")).toContainElement(screen.getByTestId("chat-header-branch"));
     expect(screen.getByTestId("chat-header-pr")).toHaveAttribute("href", "https://github.com/org/repo/pull/99");
+  });
+
+  it("does not repeat a branch the header already names", () => {
+    render(
+      <MobileChatWorkspace messages={[]} onSendMessage={vi.fn()} showHeader={false} worktreeLabel="main" headerBranch="main" />,
+    );
+    expect(screen.queryByTestId("chat-checkout-row")).toBeNull();
   });
 
   it("renders desktop header branch/PR pills, opens external PR links, and mounts find bar inside workspace", () => {

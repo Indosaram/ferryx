@@ -91,6 +91,9 @@ function refused(status: number, code: string): FileReadOutcome {
   return { ok: false, response: { status, body: JSON.stringify({ error: { code } }) } };
 }
 
+/** Max concurrent ranged chunk requests once total size and chunk stride are known. */
+export const REMOTE_FILE_READ_CONCURRENCY = 8;
+
 export type ReadWholeFileOptions = FileReadSendOptions & {
   readonly onProgress?: (loaded: number, total: number) => void;
 };
@@ -101,10 +104,10 @@ export async function readWholeFile(
   request: Readonly<Record<string, unknown>>,
   { signal, machineId, onProgress }: ReadWholeFileOptions,
 ): Promise<FileReadOutcome | null> {
-  const post = async (body: Readonly<Record<string, unknown>>) => {
-    signal?.throwIfAborted();
-    const response = await send(JSON.stringify(body), { signal, machineId });
-    signal?.throwIfAborted();
+  const post = async (body: Readonly<Record<string, unknown>>, reqSignal: AbortSignal | undefined = signal) => {
+    reqSignal?.throwIfAborted();
+    const response = await send(JSON.stringify(body), { signal: reqSignal, machineId });
+    reqSignal?.throwIfAborted();
     return response;
   };
   let response = await post({ ...request, includeBinary: true });
@@ -124,24 +127,157 @@ export async function readWholeFile(
   if (size > ceiling) return refused(413, "FILE_TOO_LARGE");
   if (eof) return { ok: true, file: { ...meta, bytes: data } };
   if (!version || data.length > size) return null;
+
   const bytes = new Uint8Array(size);
   bytes.set(data);
   let loaded = data.length;
-  let done = false;
+  onProgress?.(loaded, size);
+
+  // Pipeline remaining chunks with bounded concurrency when total size and stride are known.
+  const chunkSize = data.length;
+  let serialFallbackOffset: number | null = null;
+  if (first.size !== null && chunkSize > 0 && loaded < size) {
+    const offsets: number[] = [];
+    for (let off = loaded; off < size; off += chunkSize) {
+      offsets.push(off);
+    }
+
+    if (offsets.length > 1) {
+      const pipelineController = new AbortController();
+      const onCallerAbort = () => pipelineController.abort(signal?.reason);
+      if (signal) {
+        if (signal.aborted) {
+          signal.throwIfAborted();
+        }
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+
+      type PipelineTerminal =
+        | { readonly kind: "outcome"; readonly value: FileReadOutcome | null }
+        | { readonly kind: "short" };
+      // Per-slot received byte count so we can safely recover a contiguous prefix on short non-EOF chunks.
+      const receivedLens = new Int32Array(offsets.length).fill(-1);
+      const state: {
+        firstTerminal: PipelineTerminal | null;
+        workerError: unknown;
+        cursor: number;
+      } = { firstTerminal: null, workerError: null, cursor: 0 };
+
+      const worker = async () => {
+        while (state.firstTerminal === null && state.workerError === null && !pipelineController.signal.aborted) {
+          const slot = state.cursor++;
+          if (slot >= offsets.length) return;
+          const expectedOffset = offsets[slot]!;
+          const expectedLen = Math.min(chunkSize, size - expectedOffset);
+          let next: FileReadResponse | null;
+          try {
+            next = await post(
+              { ...request, includeBinary: true, offset: expectedOffset, version },
+              pipelineController.signal,
+            );
+          } catch (err) {
+            if (signal?.aborted) {
+              if (state.workerError === null) state.workerError = err;
+              return;
+            }
+            if (pipelineController.signal.aborted) return;
+            if (state.workerError === null) {
+              state.workerError = err;
+              pipelineController.abort();
+            }
+            return;
+          }
+          if (state.firstTerminal !== null || state.workerError !== null || pipelineController.signal.aborted) return;
+          if (!next || next.status !== 200) {
+            state.firstTerminal = { kind: "outcome", value: { ok: false, response: next } };
+            pipelineController.abort();
+            return;
+          }
+          const chunk = parseChunk(next.body);
+          if (!chunk?.data) {
+            state.firstTerminal = { kind: "outcome", value: null };
+            pipelineController.abort();
+            return;
+          }
+          if (chunk.version !== version || chunk.size !== size) {
+            state.firstTerminal = { kind: "outcome", value: refused(409, "FILE_CHANGED") };
+            pipelineController.abort();
+            return;
+          }
+          if (chunk.offset !== expectedOffset || expectedOffset + chunk.data.length > size) {
+            state.firstTerminal = { kind: "outcome", value: null };
+            pipelineController.abort();
+            return;
+          }
+          if (chunk.data.length === 0 && !chunk.eof) {
+            state.firstTerminal = { kind: "outcome", value: null };
+            pipelineController.abort();
+            return;
+          }
+          bytes.set(chunk.data, expectedOffset);
+          receivedLens[slot] = chunk.data.length;
+          if (chunk.data.length < expectedLen) {
+            if (chunk.eof) {
+              state.firstTerminal = { kind: "outcome", value: refused(409, "FILE_CHANGED") };
+            } else {
+              // Server returned a shorter non-EOF chunk than chunk 0's stride: fall back to serial from the first gap.
+              state.firstTerminal = { kind: "short" };
+            }
+            pipelineController.abort();
+            return;
+          }
+          loaded += chunk.data.length;
+          onProgress?.(Math.min(loaded, size), size);
+        }
+      };
+
+      try {
+        const poolSize = Math.min(REMOTE_FILE_READ_CONCURRENCY, offsets.length);
+        await Promise.all(Array.from({ length: poolSize }, worker));
+      } finally {
+        signal?.removeEventListener("abort", onCallerAbort);
+      }
+
+      if (signal?.aborted) signal.throwIfAborted();
+      if (state.workerError !== null) throw state.workerError;
+      if (state.firstTerminal !== null) {
+        if (state.firstTerminal.kind === "outcome") return state.firstTerminal.value;
+        // Recompute contiguous filled prefix from chunk 0 onward for serial fallback.
+        let contiguous = chunkSize;
+        for (let i = 0; i < offsets.length; i++) {
+          const got = receivedLens[i]!;
+          if (got < 0) break;
+          contiguous += got;
+          const expectedLen = Math.min(chunkSize, size - offsets[i]!);
+          if (got < expectedLen) break;
+        }
+        serialFallbackOffset = contiguous;
+      } else {
+        if (loaded !== size) return refused(409, "FILE_CHANGED");
+        return { ok: true, file: { ...meta, bytes } };
+      }
+    }
+  }
+
+  // Serial path: single remaining chunk, unknown size, or fallback after a short non-EOF chunk.
+  let serialLoaded = serialFallbackOffset ?? loaded;
+  let done = serialLoaded >= size;
+  let firstSerialIter = serialFallbackOffset === null;
   while (!done) {
-    onProgress?.(loaded, size);
-    const next = await post({ ...request, includeBinary: true, offset: loaded, version });
+    if (!firstSerialIter) onProgress?.(serialLoaded, size);
+    firstSerialIter = false;
+    const next = await post({ ...request, includeBinary: true, offset: serialLoaded, version });
     if (!next || next.status !== 200) return { ok: false, response: next };
     const chunk = parseChunk(next.body);
     if (!chunk?.data) return null;
     if (chunk.version !== version || chunk.size !== size) return refused(409, "FILE_CHANGED");
-    if (chunk.offset !== loaded || loaded + chunk.data.length > size) return null;
+    if (chunk.offset !== serialLoaded || serialLoaded + chunk.data.length > size) return null;
     if (chunk.data.length === 0 && !chunk.eof) return null;
-    bytes.set(chunk.data, loaded);
-    loaded += chunk.data.length;
+    bytes.set(chunk.data, serialLoaded);
+    serialLoaded += chunk.data.length;
     done = chunk.eof;
   }
-  if (loaded !== size) return refused(409, "FILE_CHANGED");
+  if (serialLoaded !== size) return refused(409, "FILE_CHANGED");
   return { ok: true, file: { ...meta, bytes } };
 }
 

@@ -248,23 +248,84 @@ const BRIDGE_SCRIPT_TEMPLATE: &str = r#"
     ? console.warn.bind(console)
     : null;
 
+  const MAX_CONSOLE_ENTRIES = 500;
+  const MAX_CONSOLE_ENTRY_CHARS = 4096;
+  const MAX_CONSOLE_RING_CHARS = 2 * 1024 * 1024;
+  const MAX_CONSOLE_DEPTH = 4;
+  const MAX_CONSOLE_PROPS = 30;
+  const MAX_CONSOLE_ARRAY_ITEMS = 20;
+  const CONSOLE_TRUNC = '...[truncated]';
   const consoleRing = (window.__FERRYX_BROWSER_CONSOLE__ = window.__FERRYX_BROWSER_CONSOLE__ || []);
+  let consoleRingChars = 0;
+  for (let i = 0; i < consoleRing.length; i++) {
+    consoleRingChars += consoleRing[i] && consoleRing[i].text ? String(consoleRing[i].text).length : 0;
+  }
+  const clipConsoleText = (s) => (s.length > MAX_CONSOLE_ENTRY_CHARS ? s.slice(0, MAX_CONSOLE_ENTRY_CHARS) + CONSOLE_TRUNC : s);
   const pushConsoleEntry = (level, text) => {
     try {
-      while (consoleRing.length >= 500) {
-        consoleRing.shift();
+      const safeText = clipConsoleText(String(text));
+      while (consoleRing.length > 0 && (consoleRing.length >= MAX_CONSOLE_ENTRIES || consoleRingChars + safeText.length > MAX_CONSOLE_RING_CHARS)) {
+        const removed = consoleRing.shift();
+        consoleRingChars -= removed && removed.text ? String(removed.text).length : 0;
+        if (consoleRingChars < 0) consoleRingChars = 0;
       }
       consoleRing.push({
         level: String(level),
-        text: String(text),
+        text: safeText,
         atMs: Date.now(),
       });
+      consoleRingChars += safeText.length;
     } catch (error) {
       // The ring itself is broken, so the entry cannot be recorded. Report it on the
       // native console only: the patched console pushes into this same ring, so going
       // through it here would recurse forever.
       if (nativeConsoleWarn) nativeConsoleWarn.call(console, '[ferryx] console capture failed', error);
     }
+  };
+  const showConsoleBounded = (val, depth, seen) => {
+    if (val === null) return 'null';
+    if (val === undefined) return 'undefined';
+    const t = typeof val;
+    if (t === 'string') return depth === 0 ? clipConsoleText(val) : JSON.stringify(clipConsoleText(val));
+    if (t !== 'object') return String(val);
+    if (seen.has(val)) return '"[Circular]"';
+    if (depth >= MAX_CONSOLE_DEPTH) return Array.isArray(val) ? `"[Array(${val.length})]"` : '"[Object]"';
+    seen.add(val);
+    try {
+      if (Array.isArray(val)) {
+        const len = Math.min(val.length, MAX_CONSOLE_ARRAY_ITEMS);
+        const parts = [];
+        let approx = 2;
+        for (let i = 0; i < len; i++) {
+          const item = showConsoleBounded(val[i], depth + 1, seen);
+          parts.push(item);
+          approx += item.length + 1;
+          if (approx > MAX_CONSOLE_ENTRY_CHARS) return '[' + parts.join(',') + ',' + CONSOLE_TRUNC + ']';
+        }
+        if (val.length > MAX_CONSOLE_ARRAY_ITEMS) parts.push(`"...+${val.length - MAX_CONSOLE_ARRAY_ITEMS} more"`);
+        return '[' + parts.join(',') + ']';
+      }
+      const keys = Object.keys(val);
+      const len = Math.min(keys.length, MAX_CONSOLE_PROPS);
+      const parts = [];
+      let approx = 2;
+      for (let i = 0; i < len; i++) {
+        const k = keys[i];
+        let v;
+        try { v = showConsoleBounded(val[k], depth + 1, seen); } catch (_) { v = '"[Throws]"'; }
+        const pair = JSON.stringify(k) + ':' + v;
+        parts.push(pair);
+        approx += pair.length + 1;
+        if (approx > MAX_CONSOLE_ENTRY_CHARS) return '{' + parts.join(',') + ',' + CONSOLE_TRUNC + '}';
+      }
+      if (keys.length > MAX_CONSOLE_PROPS) parts.push(`"...":"+${keys.length - MAX_CONSOLE_PROPS} more"`);
+      return '{' + parts.join(',') + '}';
+    } finally {
+      seen.delete(val);
+    }
+  };
+  const showConsoleArg = (arg) => {
+    try { return showConsoleBounded(arg, 0, new WeakSet()); } catch (_) { return clipConsoleText(String(arg)); }
   };
 
   // A swallowed failure is invisible to `ferryx browser console`, which is how a broken
@@ -286,14 +347,12 @@ const BRIDGE_SCRIPT_TEMPLATE: &str = r#"
     if (typeof original === 'function') {
       console[level] = function (...args) {
         try {
-          const text = args.map((arg) => {
-            if (arg === null) return 'null';
-            if (arg === undefined) return 'undefined';
-            if (typeof arg === 'object') {
-              try { return JSON.stringify(arg); } catch (_) { return String(arg); }
-            }
-            return String(arg);
-          }).join(' ');
+          let text = '';
+          for (let i = 0; i < args.length; i++) {
+            if (i > 0) text += ' ';
+            text += showConsoleArg(args[i]);
+            if (text.length > MAX_CONSOLE_ENTRY_CHARS) { text = text.slice(0, MAX_CONSOLE_ENTRY_CHARS) + CONSOLE_TRUNC; break; }
+          }
           pushConsoleEntry(level, text);
         } catch (error) {
           reportBridgeFailure('console capture failed', error);
@@ -1644,5 +1703,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bridge_script_bounds_console_serialization_and_ring_memory() {
+        let script = browser_guest_bridge_script(TEST_NONCE, false);
+        assert!(script.contains("MAX_CONSOLE_ENTRY_CHARS = 4096"));
+        assert!(script.contains("MAX_CONSOLE_RING_CHARS = 2 * 1024 * 1024"));
+        assert!(script.contains("MAX_CONSOLE_DEPTH = 4"));
+        assert!(script.contains("MAX_CONSOLE_PROPS = 30"));
+        assert!(script.contains("MAX_CONSOLE_ARRAY_ITEMS = 20"));
+        assert!(script.contains("[Circular]"));
+        assert!(script.contains("...[truncated]"));
     }
 }

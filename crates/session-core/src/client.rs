@@ -145,10 +145,20 @@ impl ReplicaClient {
         self.awaiting_first = false;
         self.resync_requested = false;
         self.last_applied_snapshot = snapshot_id;
-        self.replica = Some(Replica::from_body(&body.state));
+        let canonical_links = body.state.hyperlinks.windows(2).all(|w| w[0].id < w[1].id);
+        let (replica, digest) = if canonical_links {
+            let replica = Replica::from_body_owned(body.state);
+            let digest = replica.state_digest();
+            (replica, digest)
+        } else {
+            let digest = fxsh::state_digest(&body.state);
+            let replica = Replica::from_body_owned(body.state);
+            (replica, digest)
+        };
+        self.replica = Some(replica);
         self.local_revision = body.revision;
         self.last_ui_event_id = body.next_ui_event_id.saturating_sub(1);
-        if fxsh::state_digest(&body.state) != body.state_digest {
+        if digest != body.state_digest {
             self.buffered.clear();
             self.resync_requested = true;
             return ClientOut::DigestMismatch;
@@ -205,5 +215,102 @@ impl ReplicaClient {
             events,
             ui_event_gap: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fxsh::types::Hyperlink;
+    use fxsh::wire::Digest;
+
+    #[test]
+    fn install_owned_verifies_canonical_and_noncanonical_hyperlinks_and_mismatch() {
+        let mut r = Replica::new(4, 2);
+        r.hyperlinks.insert(1, "https://example.com/1".to_owned());
+        r.hyperlinks.insert(2, "https://example.com/2".to_owned());
+        let state = r.to_body();
+        let digest = r.state_digest();
+
+        let inc = Uuid([7u8; 16]);
+        let mut client = ReplicaClient::new(inc);
+        client.adopt(1, true, 0);
+        let frame = SnapshotFrame {
+            subscription_id: 1,
+            session_incarnation: inc,
+            snapshot_id: 1,
+            payload: SnapshotPayload::Full(Body {
+                revision: 5,
+                state: state.clone(),
+                state_digest: digest,
+                next_ui_event_id: 1,
+                ui_event_gap: false,
+            }),
+        };
+        assert_eq!(
+            client.on_snapshot(&frame),
+            Some(ClientOut::Applied {
+                revision: 5,
+                events: Vec::new(),
+                ui_event_gap: false,
+            })
+        );
+        assert_eq!(client.replica.as_ref(), Some(&r));
+
+        // Non-canonical (unsorted) hyperlinks still validate against raw wire digest.
+        let mut unsorted_state = state.clone();
+        unsorted_state.hyperlinks = vec![
+            Hyperlink {
+                id: 2,
+                uri: "https://example.com/2".to_owned(),
+            },
+            Hyperlink {
+                id: 1,
+                uri: "https://example.com/1".to_owned(),
+            },
+        ];
+        let raw_digest = fxsh::state_digest(&unsorted_state);
+        let mut client2 = ReplicaClient::new(inc);
+        client2.adopt(1, true, 0);
+        let frame2 = SnapshotFrame {
+            subscription_id: 1,
+            session_incarnation: inc,
+            snapshot_id: 1,
+            payload: SnapshotPayload::Full(Body {
+                revision: 5,
+                state: unsorted_state,
+                state_digest: raw_digest,
+                next_ui_event_id: 1,
+                ui_event_gap: false,
+            }),
+        };
+        assert_eq!(
+            client2.on_snapshot(&frame2),
+            Some(ClientOut::Applied {
+                revision: 5,
+                events: Vec::new(),
+                ui_event_gap: false,
+            })
+        );
+
+        // Bad digest triggers DigestMismatch.
+        let mut client3 = ReplicaClient::new(inc);
+        client3.adopt(1, true, 0);
+        let bad_frame = SnapshotFrame {
+            subscription_id: 1,
+            session_incarnation: inc,
+            snapshot_id: 1,
+            payload: SnapshotPayload::Full(Body {
+                revision: 5,
+                state,
+                state_digest: Digest([0xFF; 16]),
+                next_ui_event_id: 1,
+                ui_event_gap: false,
+            }),
+        };
+        assert_eq!(
+            client3.on_snapshot(&bad_frame),
+            Some(ClientOut::DigestMismatch)
+        );
     }
 }

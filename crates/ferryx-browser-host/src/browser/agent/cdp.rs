@@ -191,6 +191,16 @@ pub fn screenshot_params() -> Value {
     json!({ "format": "png", "fromSurface": true })
 }
 
+/// `Page.captureScreenshot` params for a fast direct JPEG of the visible page.
+pub fn screenshot_jpeg_params(quality: u8) -> Value {
+    json!({
+        "format": "jpeg",
+        "quality": quality.clamp(1, 100),
+        "fromSurface": true,
+        "optimizeForSpeed": true,
+    })
+}
+
 /// Decodes a `Page.captureScreenshot` result into PNG bytes and their pixel size.
 pub fn screenshot_png(result: &Value) -> Result<(Vec<u8>, u32, u32), BrowserError> {
     use base64::Engine as _;
@@ -205,6 +215,20 @@ pub fn screenshot_png(result: &Value) -> Result<(Vec<u8>, u32, u32), BrowserErro
     Ok((bytes, width, height))
 }
 
+/// Decodes a `Page.captureScreenshot` result into JPEG bytes and their pixel size.
+pub fn screenshot_jpeg(result: &Value) -> Result<(Vec<u8>, u32, u32), BrowserError> {
+    use base64::Engine as _;
+    let data = result.get("data").and_then(Value::as_str).ok_or_else(|| {
+        BrowserError::AutomationFailed("Page.captureScreenshot returned no data".into())
+    })?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| BrowserError::AutomationFailed(format!("screenshot data: {error}")))?;
+    let (width, height) = jpeg_size(&bytes)
+        .ok_or_else(|| BrowserError::AutomationFailed("screenshot is not a JPEG".into()))?;
+    Ok((bytes, width, height))
+}
+
 /// Width and height from a PNG's IHDR chunk.
 fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -214,6 +238,56 @@ fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
     let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
     (width > 0 && height > 0).then_some((width, height))
+}
+
+/// Width and height from a JPEG's Start-Of-Frame (SOF) marker segment.
+pub(crate) fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2;
+    while i < bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[i];
+        i += 1;
+        match marker {
+            // Standalone markers without a length payload.
+            0xD8 | 0x01 | 0xD0..=0xD7 => continue,
+            // End of Image, Start of Scan, or stuffed zero: SOF always precedes SOS.
+            0xD9 | 0xDA | 0x00 => return None,
+            _ => {}
+        }
+        if i + 2 > bytes.len() {
+            return None;
+        }
+        let len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if len < 2 || i + len > bytes.len() {
+            return None;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof {
+            // SOF segment: 2-byte length, 1-byte precision, 2-byte height, 2-byte width.
+            if len < 7 {
+                return None;
+            }
+            let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]);
+            let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+            return (width > 0 && height > 0).then_some((u32::from(width), u32::from(height)));
+        }
+        i += len;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -311,5 +385,54 @@ mod tests {
         assert!(screenshot_png(&json!({ "data": "aGVsbG8=" })).is_err());
         assert!(screenshot_png(&json!({})).is_err());
         assert_eq!(screenshot_params()["format"], "png");
+    }
+
+    #[test]
+    fn jpeg_screenshots_parse_sof_dimensions_and_reject_malformed_data() {
+        use base64::Engine as _;
+
+        // Minimal baseline SOF0 JPEG with a preceding APP0 segment and 0xFF padding before SOF0.
+        let mut baseline = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0 (len=4)
+            0xFF, 0xFF, 0xC0, 0x00, 0x0B, 0x08, // padded SOF0 (len=11, precision=8)
+        ];
+        baseline.extend_from_slice(&800u16.to_be_bytes()); // height
+        baseline.extend_from_slice(&1280u16.to_be_bytes()); // width
+        baseline.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]); // 1 component
+        baseline.extend_from_slice(&[0xFF, 0xD9]); // EOI
+
+        let data = base64::engine::general_purpose::STANDARD.encode(&baseline);
+        let (bytes, width, height) = screenshot_jpeg(&json!({ "data": data })).unwrap();
+        assert_eq!((bytes, width, height), (baseline, 1280, 800));
+
+        // Progressive SOF2 (0xC2) after a DHT (0xC4, must NOT be mistaken for SOF).
+        let mut progressive = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC4, 0x00, 0x04, 0x00, 0x00, // DHT (len=4)
+            0xFF, 0xC2, 0x00, 0x0B, 0x08, // SOF2 (len=11)
+        ];
+        progressive.extend_from_slice(&1600u16.to_be_bytes()); // height
+        progressive.extend_from_slice(&2560u16.to_be_bytes()); // width
+        progressive.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        assert_eq!(jpeg_size(&progressive), Some((2560, 1600)));
+
+        // Malformed / truncated / zero-dimension / non-JPEG cases.
+        assert_eq!(jpeg_size(&[]), None);
+        assert_eq!(jpeg_size(&[0xFF, 0xD8, 0xFF, 0xD9]), None);
+        assert_eq!(jpeg_size(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02]), None);
+        assert_eq!(
+            jpeg_size(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x07, 0x08, 0x00, 0x00, 0x00, 0x10]),
+            None
+        );
+        assert!(screenshot_jpeg(&json!({ "data": "aGVsbG8=" })).is_err());
+        assert!(screenshot_jpeg(&json!({})).is_err());
+
+        // Quality clamping in screenshot_jpeg_params.
+        assert_eq!(screenshot_jpeg_params(0)["quality"], 1);
+        assert_eq!(screenshot_jpeg_params(70)["format"], "jpeg");
+        assert_eq!(screenshot_jpeg_params(70)["quality"], 70);
+        assert_eq!(screenshot_jpeg_params(70)["optimizeForSpeed"], true);
+        assert_eq!(screenshot_jpeg_params(150)["quality"], 100);
     }
 }

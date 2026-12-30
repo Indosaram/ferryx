@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Semaphore};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
@@ -38,9 +38,11 @@ const PING: u8 = 11;
 
 const STDOUT: u32 = 1;
 const STDERR: u32 = 2;
-const WINDOW_BYTES: usize = 128 * 1024;
-const CHUNK: usize = 32 * 1024;
+const WINDOW_BYTES: usize = 2 * 1024 * 1024;
+const CHUNK: usize = 64 * 1024;
 const MAX_FRAME: usize = 256 * 1024;
+const READ_BUF_CAPACITY: usize = 256 * 1024;
+const WRITE_BATCH_LIMIT: usize = 256 * 1024;
 const MAX_STREAMS: usize = 512;
 /// How much login noise may come before the script's first bytes.
 const MAX_PREAMBLE: usize = 64 * 1024;
@@ -162,12 +164,33 @@ impl Inbox {
 
     /// Copy everything the box sends into `sink`, giving credit back as it is written.
     async fn copy_to<W: AsyncWrite + Unpin>(&mut self, sink: &mut W) -> Result<(), String> {
+        let ack_threshold = WINDOW_BYTES / 4;
+        let mut unacked: usize = 0;
         while let Some(data) = self.data.recv().await {
             // A closed local reader does not stop the command; its output is dropped.
-            let written = sink.write_all(&data).await.is_ok() && sink.flush().await.is_ok();
+            let mut written = sink.write_all(&data).await.is_ok();
             self.unread.fetch_sub(data.len(), Ordering::AcqRel);
-            let size = (data.len() as u32).to_be_bytes();
-            self.link.send(WINDOW, self.stream, &size).await?;
+            unacked += data.len();
+
+            while written && unacked < ack_threshold {
+                match self.data.try_recv() {
+                    Ok(more) => {
+                        written = sink.write_all(&more).await.is_ok();
+                        self.unread.fetch_sub(more.len(), Ordering::AcqRel);
+                        unacked += more.len();
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if written {
+                written = sink.flush().await.is_ok();
+            }
+            if unacked > 0 {
+                let size = (unacked as u32).to_be_bytes();
+                unacked = 0;
+                self.link.send(WINDOW, self.stream, &size).await?;
+            }
             if !written && self.stream > STDERR {
                 return Ok(());
             }
@@ -234,9 +257,11 @@ async fn serve_stream(
 
 async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, String> {
     let gone = |_| "the box closed the tunnel".to_string();
-    let kind = reader.read_u8().await.map_err(gone)?;
-    let stream = reader.read_u32().await.map_err(gone)?;
-    let size = reader.read_u32().await.map_err(gone)? as usize;
+    let mut header = [0u8; 9];
+    reader.read_exact(&mut header).await.map_err(gone)?;
+    let kind = header[0];
+    let stream = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    let size = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
     if size > MAX_FRAME {
         return Err("the box sent an oversized frame".into());
     }
@@ -300,7 +325,7 @@ fn run_message(proxy: &CredentialProxy, spec: &RunSpec) -> Vec<u8> {
 /// `ready` is called once the proxy settings are on the box, only when there is no command.
 #[allow(clippy::too_many_arguments)]
 pub async fn run<R, W, O, E>(
-    mut reader: R,
+    reader: R,
     mut writer: W,
     proxy: Arc<CredentialProxy>,
     spec: RunSpec,
@@ -315,6 +340,7 @@ where
     O: AsyncWrite + Unpin + Send + 'static,
     E: AsyncWrite + Unpin + Send + 'static,
 {
+    let mut reader = BufReader::with_capacity(READ_BUF_CAPACITY, reader);
     tokio::time::timeout(READY_TIMEOUT, await_ready(&mut reader))
         .await
         .map_err(|_| "the box did not start the tunnel in time".to_string())??;
@@ -323,8 +349,17 @@ where
     let mut tasks = tokio::task::JoinSet::new();
     let (frames, mut outgoing) = mpsc::channel::<Vec<u8>>(64);
     tasks.spawn(ferryx_foundation::task::boxed(async move {
+        let mut batch = Vec::with_capacity(WRITE_BATCH_LIMIT);
         while let Some(frame) = outgoing.recv().await {
-            if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
+            batch.clear();
+            batch.extend_from_slice(&frame);
+            while batch.len() < WRITE_BATCH_LIMIT {
+                match outgoing.try_recv() {
+                    Ok(more) => batch.extend_from_slice(&more),
+                    Err(_) => break,
+                }
+            }
+            if writer.write_all(&batch).await.is_err() || writer.flush().await.is_err() {
                 return;
             }
         }

@@ -3096,6 +3096,9 @@ impl native_pipeline::Encoder<WindowsRawFrame> for WindowsSessionEncoder {
                 .map_err(|error| format!("mf resize: {error}"))?;
         }
         let result = self.encoder.encode_nv12(&frame.nv12, frame.captured_at);
+        if let Ok(buf) = Arc::try_unwrap(frame.nv12) {
+            crate::buffer_pool::bgra_buffer_pool().recycle(buf);
+        }
         if let (Some(trace), Some(started)) = (trace, started) {
             trace.record(host_trace::Record {
                 event: 40,
@@ -3217,6 +3220,9 @@ impl MediaSource for WindowsMediaSource {
                 // Share the immutable NV12 allocation with the keepalive cache.
                 // Repeats retain the real original capture instant.
                 let mut last_frame: Option<WindowsRawFrame> = None;
+                let mut nv12_buf: Vec<u8> = Vec::new();
+                let mut last_dims: (u32, u32) = (0, 0);
+                let mut dirty_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
                 let mut capture_id = 0_u64;
                 let mut consecutive_failures = 0_u32;
                 let mut last_emit = Instant::now();
@@ -3247,26 +3253,43 @@ impl MediaSource for WindowsMediaSource {
                                 });
                             }
                             let captured_at = Instant::now();
-                            let nv12 = match bgra_to_nv12(
+                            dirty_rects.clear();
+                            dirty_rects.extend(
+                                frame
+                                    .dirty_regions
+                                    .iter()
+                                    .map(|r| (r.x, r.y, r.width, r.height)),
+                            );
+                            if let Err(error) = bgra_to_nv12_dirty_rects(
                                 frame.width,
                                 frame.height,
                                 &frame.bgra,
                                 frame.stride as usize,
+                                &mut nv12_buf,
+                                &dirty_rects,
+                                !frame.move_regions.is_empty(),
+                                last_dims == (frame.width, frame.height),
                             ) {
-                                Ok(nv12) => nv12,
-                                Err(error) => {
-                                    native_media_error(
-                                        &handoff,
-                                        &sender,
-                                        format!("nv12 conversion: {error}"),
-                                    );
-                                    return;
-                                }
-                            };
+                                native_media_error(
+                                    &handoff,
+                                    &sender,
+                                    format!("nv12 conversion: {error}"),
+                                );
+                                return;
+                            }
+                            last_dims = (frame.width, frame.height);
+                            let mut publish_buf = last_frame
+                                .take()
+                                .and_then(|prev| Arc::try_unwrap(prev.nv12).ok())
+                                .unwrap_or_else(|| {
+                                    crate::buffer_pool::bgra_buffer_pool().checkout(nv12_buf.len())
+                                });
+                            publish_buf.clear();
+                            publish_buf.extend_from_slice(&nv12_buf);
                             capture_id += 1;
                             let published_at = Instant::now();
                             let raw = WindowsRawFrame {
-                                nv12: Arc::new(nv12),
+                                nv12: Arc::new(publish_buf),
                                 captured_at,
                                 published_at,
                                 capture_id,
@@ -3511,6 +3534,84 @@ struct LinuxMediaSource {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn downscale_bgra_nearest_into(
+    src: &[u8],
+    src_stride: usize,
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    dst: &mut Vec<u8>,
+    x_lut: &mut Vec<usize>,
+) {
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
+        dst.clear();
+        return;
+    }
+    let (sw_u, sh_u, dw_u, dh_u) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    let dst_row_bytes = dw_u * 4;
+    let total_bytes = dst_row_bytes * dh_u;
+    if x_lut.len() != dw_u {
+        x_lut.clear();
+        x_lut.reserve(dw_u);
+        for dx in 0..dw_u {
+            x_lut.push(((dx as u64) * (sw as u64) / (dw as u64)) as usize);
+        }
+    }
+    let full_src_ok = src_stride >= sw_u * 4
+        && src_stride
+            .checked_mul(sh_u.saturating_sub(1))
+            .and_then(|base| base.checked_add(sw_u * 4))
+            .is_some_and(|req| src.len() >= req);
+    if full_src_ok {
+        dst.clear();
+        if dst.capacity() < total_bytes {
+            dst.reserve_exact(total_bytes);
+        }
+        // SAFETY: Every byte in `0..total_bytes` is overwritten unconditionally below.
+        unsafe {
+            dst.set_len(total_bytes);
+        }
+        for dy in 0..dh_u {
+            let sy = ((dy as u64) * (sh as u64) / (dh as u64)) as usize;
+            let src_row = &src[sy * src_stride..sy * src_stride + sw_u * 4];
+            let dst_row = &mut dst[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+            // SAFETY: align_to splits off any unaligned prefix/suffix; when both
+            // slices are 4-byte aligned (normal for Vec<u8> and BGRA strides),
+            // this copies one u32 per pixel with zero per-pixel u64 divisions.
+            let (sp, src_u32, _) = unsafe { src_row.align_to::<u32>() };
+            let (dp, dst_u32, _) = unsafe { dst_row.align_to_mut::<u32>() };
+            if sp.is_empty() && dp.is_empty() && src_u32.len() == sw_u && dst_u32.len() == dw_u {
+                for (dst_px, &sx) in dst_u32.iter_mut().zip(x_lut.iter()) {
+                    *dst_px = src_u32[sx];
+                }
+            } else {
+                for (dx, &sx) in x_lut.iter().enumerate() {
+                    let s = sx * 4;
+                    let d = dx * 4;
+                    dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+                }
+            }
+        }
+    } else {
+        dst.clear();
+        dst.resize(total_bytes, 0);
+        for dy in 0..dh_u {
+            let sy = ((dy as u64) * (sh as u64) / (dh as u64)) as usize;
+            let src_row_start = sy * src_stride;
+            let dst_row_start = dy * dst_row_bytes;
+            for (dx, &sx) in x_lut.iter().enumerate() {
+                let src_px = src_row_start + sx * 4;
+                let dst_px = dst_row_start + dx * 4;
+                if src_px + 4 <= src.len() && dst_px + 4 <= dst.len() {
+                    dst[dst_px..dst_px + 4].copy_from_slice(&src[src_px..src_px + 4]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn downscale_bgra_nearest(
     src: &[u8],
     src_stride: usize,
@@ -3522,20 +3623,21 @@ fn downscale_bgra_nearest(
     if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
         return Vec::new();
     }
-    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
-    for dy in 0..dh {
-        let sy = ((dy as u64) * (sh as u64) / (dh as u64)) as u32;
-        let src_row_start = (sy as usize) * src_stride;
-        let dst_row_start = (dy as usize) * (dw as usize) * 4;
-        for dx in 0..dw {
-            let sx = ((dx as u64) * (sw as u64) / (dw as u64)) as u32;
-            let src_px = src_row_start + (sx as usize) * 4;
-            let dst_px = dst_row_start + (dx as usize) * 4;
-            if src_px + 4 <= src.len() && dst_px + 4 <= dst.len() {
-                dst[dst_px..dst_px + 4].copy_from_slice(&src[src_px..src_px + 4]);
-            }
-        }
+    let total_bytes = (dw as usize) * (dh as usize) * 4;
+    let mut dst = crate::buffer_pool::bgra_buffer_pool().checkout(total_bytes);
+    thread_local! {
+        static X_LUT_CACHE: std::cell::RefCell<(u32, u32, Vec<usize>)> =
+            const { std::cell::RefCell::new((0, 0, Vec::new())) };
     }
+    X_LUT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != sw || cache.1 != dw {
+            cache.0 = sw;
+            cache.1 = dw;
+            cache.2.clear();
+        }
+        downscale_bgra_nearest_into(src, src_stride, sw, sh, dw, dh, &mut dst, &mut cache.2);
+    });
     dst
 }
 
@@ -3546,6 +3648,14 @@ pub(crate) struct LinuxRawFrame {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) captured_at: Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxRawFrame {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.bgra);
+        crate::buffer_pool::bgra_buffer_pool().recycle(buf);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3794,49 +3904,155 @@ impl MediaHandle for LinuxMediaHandle {
     }
 }
 
-/// BT.601 limited-range BGRA8 -> NV12 conversion for tightly packed input.
-#[cfg(target_os = "windows")]
-fn bgra_to_nv12(
+/// Converts a 2x2-aligned rectangle `[x0..x1) x [y0..y1)` of BGRA8 pixels into
+/// full-range BT.601 NV12 in-place, reading each 2x2 block once and computing
+/// 2x2-averaged chroma once per row pair.
+#[cfg(any(target_os = "windows", test))]
+#[allow(clippy::too_many_arguments)]
+fn bgra_to_nv12_rect_into(
+    w: usize,
+    h: usize,
+    bgra: &[u8],
+    stride: usize,
+    nv12: &mut [u8],
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) {
+    let y_len = w * h;
+    let (y_plane, uv_plane) = nv12.split_at_mut(y_len);
+    for row in (y0..y1).step_by(2) {
+        let src0 = &bgra[row * stride..row * stride + w * 4];
+        let src1 = &bgra[(row + 1) * stride..(row + 1) * stride + w * 4];
+        let (y_row0, y_row1) = y_plane[row * w..(row + 2) * w].split_at_mut(w);
+        let uv_row = &mut uv_plane[(row / 2) * w..(row / 2 + 1) * w];
+        for col in (x0..x1).step_by(2) {
+            let p0 = col * 4;
+            let b00 = i32::from(src0[p0]);
+            let g00 = i32::from(src0[p0 + 1]);
+            let r00 = i32::from(src0[p0 + 2]);
+            let b01 = i32::from(src0[p0 + 4]);
+            let g01 = i32::from(src0[p0 + 5]);
+            let r01 = i32::from(src0[p0 + 6]);
+
+            let b10 = i32::from(src1[p0]);
+            let g10 = i32::from(src1[p0 + 1]);
+            let r10 = i32::from(src1[p0 + 2]);
+            let b11 = i32::from(src1[p0 + 4]);
+            let g11 = i32::from(src1[p0 + 5]);
+            let r11 = i32::from(src1[p0 + 6]);
+
+            y_row0[col] = ((77 * r00 + 150 * g00 + 29 * b00 + 128) >> 8).clamp(0, 255) as u8;
+            y_row0[col + 1] = ((77 * r01 + 150 * g01 + 29 * b01 + 128) >> 8).clamp(0, 255) as u8;
+            y_row1[col] = ((77 * r10 + 150 * g10 + 29 * b10 + 128) >> 8).clamp(0, 255) as u8;
+            y_row1[col + 1] = ((77 * r11 + 150 * g11 + 29 * b11 + 128) >> 8).clamp(0, 255) as u8;
+
+            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+            uv_row[col] =
+                (128 + ((-43 * r_avg - 85 * g_avg + 128 * b_avg + 128) >> 8)).clamp(0, 255) as u8;
+            uv_row[col + 1] =
+                (128 + ((128 * r_avg - 107 * g_avg - 21 * b_avg + 128) >> 8)).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Full-frame BGRA8 -> NV12 conversion into a reusable caller-owned buffer.
+/// Processes rows in 2x2 pairs so chroma is averaged and written once per pair.
+#[cfg(any(target_os = "windows", test))]
+fn bgra_to_nv12_into(
     width: u32,
     height: u32,
     bgra: &[u8],
     stride: usize,
-) -> Result<Vec<u8>, &'static str> {
+    nv12: &mut Vec<u8>,
+) -> Result<(), &'static str> {
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
         return Err("display dimensions must be non-zero and even");
     }
-    if bgra.len() < stride * h || stride < w * 4 {
+    if stride < w * 4 || bgra.len() < stride.saturating_mul(h) {
         return Err("bgra buffer smaller than stride * height");
     }
-    let y_plane = w * h;
-    let mut nv12 = vec![128u8; y_plane + y_plane / 2];
-    let (y_plane, uv_plane) = nv12.split_at_mut(y_plane);
-    for row in 0..h {
-        let src = &bgra[row * stride..row * stride + w * 4];
-        let y_row = &mut y_plane[row * w..(row + 1) * w];
-        for col in (0..w).step_by(2) {
-            let (b0, g0, r0) = (
-                src[col * 4] as u32,
-                src[col * 4 + 1] as u32,
-                src[col * 4 + 2] as u32,
-            );
-            let (b1, g1, r1) = (
-                src[col * 4 + 4] as u32,
-                src[col * 4 + 5] as u32,
-                src[col * 4 + 6] as u32,
-            );
-            y_row[col] = ((77 * r0 + 150 * g0 + 29 * b0) >> 8) as u8;
-            y_row[col + 1] = ((77 * r1 + 150 * g1 + 29 * b1) >> 8) as u8;
-            let (b_avg, g_avg, r_avg) = ((b0 + b1) / 2, (g0 + g1) / 2, (r0 + r1) / 2);
-            let uv_index = (row / 2) * w + col;
-            uv_plane[uv_index] =
-                (128 + ((-43 * r_avg as i32 - 85 * g_avg as i32 + 128 * b_avg as i32) >> 8)) as u8;
-            uv_plane[uv_index + 1] =
-                (128 + ((128 * r_avg as i32 - 107 * g_avg as i32 - 21 * b_avg as i32) >> 8)) as u8;
+    let needed = w * h + (w * h) / 2;
+    if nv12.len() != needed {
+        nv12.clear();
+        if nv12.capacity() < needed {
+            nv12.reserve_exact(needed);
+        }
+        // SAFETY: `bgra_to_nv12_rect_into(0..w, 0..h)` writes every byte of
+        // both the Y plane (`w * h`) and UV plane (`w * h / 2`).
+        unsafe {
+            nv12.set_len(needed);
         }
     }
-    Ok(nv12)
+    bgra_to_nv12_rect_into(w, h, bgra, stride, nv12, 0, 0, w, h);
+    Ok(())
+}
+
+/// Incrementally updates only the 2x2-aligned DXGI dirty rectangles inside a
+/// persistent NV12 buffer when dimensions are unchanged, no move rects are
+/// present, and total dirty area is at most 50% of the frame. Falls back to
+/// full-frame conversion otherwise. Returns `Ok(true)` if the dirty-rect fast
+/// path was used, `Ok(false)` if a full-frame conversion ran.
+#[cfg(any(target_os = "windows", test))]
+#[allow(clippy::too_many_arguments)]
+fn bgra_to_nv12_dirty_rects(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    stride: usize,
+    nv12: &mut Vec<u8>,
+    dirty_rects: &[(u32, u32, u32, u32)],
+    has_moves: bool,
+    same_dims: bool,
+) -> Result<bool, &'static str> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
+        return Err("display dimensions must be non-zero and even");
+    }
+    if stride < w * 4 || bgra.len() < stride.saturating_mul(h) {
+        return Err("bgra buffer smaller than stride * height");
+    }
+    let needed = w * h + (w * h) / 2;
+    if same_dims && !has_moves && !dirty_rects.is_empty() && nv12.len() == needed {
+        let frame_area = (w as u64) * (h as u64);
+        let mut dirty_area = 0_u64;
+        for &(rx, ry, rw, rh) in dirty_rects {
+            if rw == 0 || rh == 0 {
+                continue;
+            }
+            let x0 = (rx as usize).min(w) & !1;
+            let y0 = (ry as usize).min(h) & !1;
+            let x1 = ((rx as usize).saturating_add(rw as usize).min(w) + 1) & !1;
+            let y1 = ((ry as usize).saturating_add(rh as usize).min(h) + 1) & !1;
+            let x1 = x1.min(w);
+            let y1 = y1.min(h);
+            if x1 > x0 && y1 > y0 {
+                dirty_area = dirty_area.saturating_add(((x1 - x0) as u64) * ((y1 - y0) as u64));
+            }
+        }
+        if dirty_area > 0 && dirty_area.saturating_mul(2) <= frame_area {
+            for &(rx, ry, rw, rh) in dirty_rects {
+                if rw == 0 || rh == 0 {
+                    continue;
+                }
+                let x0 = (rx as usize).min(w) & !1;
+                let y0 = (ry as usize).min(h) & !1;
+                let x1 = (((rx as usize).saturating_add(rw as usize).min(w) + 1) & !1).min(w);
+                let y1 = (((ry as usize).saturating_add(rh as usize).min(h) + 1) & !1).min(h);
+                if x1 > x0 && y1 > y0 {
+                    bgra_to_nv12_rect_into(w, h, bgra, stride, nv12, x0, y0, x1, y1);
+                }
+            }
+            return Ok(true);
+        }
+    }
+    bgra_to_nv12_into(width, height, bgra, stride, nv12)?;
+    Ok(false)
 }
 
 /// Requested pipeline configuration passed to the restart factory. Only the
@@ -7699,8 +7915,30 @@ fn video_expired(frame: &VideoFrame, now: Instant) -> bool {
     !frame.is_key_frame && now >= frame.encode_completed_at + VIDEO_SEND_DEADLINE
 }
 
+enum PendingFrameData {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl PendingFrameData {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes.as_slice(),
+            Self::Shared(bytes) => bytes.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 struct PendingVideo {
-    frame: VideoFrame,
+    data: PendingFrameData,
+    is_key_frame: bool,
+    capture_at: Instant,
+    encode_started_at: Instant,
+    encode_completed_at: Instant,
     index: usize,
     chunk_size: usize,
     parity: VecDeque<ferryx_rd_proto::FrameParity>,
@@ -7738,6 +7976,8 @@ struct UdpSender {
     audio_capture_at: Option<Instant>,
     audio_next_capture_at: Option<Instant>,
     audio_opus: Option<crate::audio_opus::AudioOpusEncoder>,
+    audio_opus_payload: Vec<u8>,
+    audio_timed_payload: Vec<u8>,
     payload: Vec<u8>,
     datagram: Vec<u8>,
     /// Empty between frames; only its allocation is kept for the FEC slice table.
@@ -7762,10 +8002,17 @@ impl UdpSender {
         let mut resent = 0;
         for _ in 0..self.burst_packets() {
             // Recheck at each actual send, not just at NACK admission.
-            let Some(payload) = self.recovery.next(Instant::now().max(now)) else {
+            let mut payload = std::mem::take(&mut self.payload);
+            let has_next = self
+                .recovery
+                .next_into(Instant::now().max(now), &mut payload);
+            if !has_next {
+                self.payload = payload;
                 break;
-            };
-            self.send_packet(socket, peer, cipher, PacketType::FrameChunk, &payload)?;
+            }
+            let result = self.send_packet(socket, peer, cipher, PacketType::FrameChunk, &payload);
+            self.payload = payload;
+            result?;
             resent += 1;
         }
         if resent > 0 {
@@ -7936,9 +8183,24 @@ impl UdpSender {
         } else {
             VecDeque::new()
         };
-        self.recovery.begin(frame_id, frame.encode_completed_at);
+        let frame_data = if self.recovery.enabled {
+            let shared = Arc::new(frame.data);
+            self.recovery.retain_frame(
+                frame_id,
+                frame.encode_completed_at,
+                Arc::clone(&shared),
+                chunk_size,
+            );
+            PendingFrameData::Shared(shared)
+        } else {
+            PendingFrameData::Owned(frame.data)
+        };
         self.pending = Some(PendingVideo {
-            frame,
+            data: frame_data,
+            is_key_frame: frame.is_key_frame,
+            capture_at: frame.capture_at,
+            encode_started_at: frame.encode_started_at,
+            encode_completed_at: frame.encode_completed_at,
             index: 0,
             chunk_size,
             parity,
@@ -7967,7 +8229,7 @@ impl UdpSender {
         // Expiry is decided once, at admission. Once the header is on the wire the client
         // holds part of this frame: abandoning it breaks the reference chain and corrupts
         // the picture until the next IDR, which costs far more than finishing late.
-        let chunks = pending.frame.data.len().div_ceil(pending.chunk_size);
+        let chunks = pending.data.len().div_ceil(pending.chunk_size);
         let end = (pending.index + self.burst_packets()).min(chunks);
         #[cfg(target_os = "linux")]
         let mut batch = std::mem::take(&mut self.batch);
@@ -7982,8 +8244,9 @@ impl UdpSender {
         #[cfg(target_os = "macos")]
         self.send_mac_audio(socket, peer, cipher)?;
         for index in pending.index..end {
-            let bytes = &pending.frame.data[index * pending.chunk_size
-                ..((index + 1) * pending.chunk_size).min(pending.frame.data.len())];
+            let data = pending.data.as_slice();
+            let bytes = &data
+                [index * pending.chunk_size..((index + 1) * pending.chunk_size).min(data.len())];
             let mut payload = std::mem::take(&mut self.payload);
             payload.clear();
             payload.extend_from_slice(&pending.frame_id.to_le_bytes());
@@ -8002,7 +8265,6 @@ impl UdpSender {
             };
             #[cfg(not(target_os = "linux"))]
             let sent = self.send_packet(socket, peer, cipher, PacketType::FrameChunk, &payload);
-            self.recovery.retain(index as u16, &payload);
             self.payload = payload;
             #[cfg(target_os = "linux")]
             if let Err(error) = sent {
@@ -8015,10 +8277,15 @@ impl UdpSender {
         #[cfg(target_os = "linux")]
         {
             let count = if batching { end - pending.index } else { 0 };
-            let result = ferryx_rd_net::udp_gcm::send_datagram_batch(socket, peer, &batch[..count]);
-            self.batch = batch;
-            if result? != count {
-                return Err(SessionError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
+            if batching && count > 0 {
+                let result =
+                    ferryx_rd_net::udp_gcm::send_datagram_batch(socket, peer, &batch[..count]);
+                self.batch = batch;
+                if result? != count {
+                    return Err(SessionError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
+                }
+            } else {
+                self.batch = batch;
             }
         }
         let sent_bytes = (end - pending.index) * self.budget.max_udp_payload_bytes;
@@ -8027,7 +8294,7 @@ impl UdpSender {
             pending.next_at = paced_next(
                 pending.next_at,
                 Instant::now(),
-                self.burst_interval(sent_bytes, pending.frame.data.len()),
+                self.burst_interval(sent_bytes, pending.data.len()),
             );
             self.pending = Some(pending);
             return Ok(());
@@ -8050,7 +8317,7 @@ impl UdpSender {
                 Instant::now(),
                 self.burst_interval(
                     self.burst_packets() * self.budget.max_udp_payload_bytes,
-                    pending.frame.data.len(),
+                    pending.data.len(),
                 ),
             );
             self.pending = Some(pending);
@@ -8058,15 +8325,15 @@ impl UdpSender {
         }
         let stats = TimestampStats {
             frame_id: pending.frame_id,
-            capture_us: monotonic_us(pending.session_origin, pending.frame.capture_at),
-            encode_start_us: monotonic_us(pending.session_origin, pending.frame.encode_started_at),
-            encode_end_us: monotonic_us(pending.session_origin, pending.frame.encode_completed_at),
+            capture_us: monotonic_us(pending.session_origin, pending.capture_at),
+            encode_start_us: monotonic_us(pending.session_origin, pending.encode_started_at),
+            encode_end_us: monotonic_us(pending.session_origin, pending.encode_completed_at),
             send_us: monotonic_us(pending.session_origin, Instant::now()),
         };
         if let Some(applied) = &self.input_echo {
             let echo = applied.lock().expect("input echo poisoned").for_frame(
                 pending.frame_id,
-                pending.frame.capture_at,
+                pending.capture_at,
                 pending.session_origin,
             );
             if let Some(echo) = echo {
@@ -8074,7 +8341,7 @@ impl UdpSender {
             }
         }
         self.send_packet(socket, peer, cipher, PacketType::Ping, &stats.encode())?;
-        if pending.frame.is_key_frame {
+        if pending.is_key_frame {
             self.needs_keyframe = false;
             self.last_idr_request = None;
             self.idr_limiter.keyframe_sent();
@@ -8141,7 +8408,7 @@ impl UdpSender {
             && !self
                 .pending
                 .as_ref()
-                .is_some_and(|pending| pending.frame.is_key_frame)
+                .is_some_and(|pending| pending.is_key_frame)
         {
             match request_forced_idr(&self.idr_limiter, pipeline, now) {
                 // Only a granted request starts the retry clock; a rejected one is
@@ -8204,27 +8471,27 @@ impl UdpSender {
             self.audio_next_capture_at = Some(captured_at);
         }
         if self.audio_opus_enabled {
-            if self.audio_opus.is_none() {
-                self.audio_opus = Some(
-                    crate::audio_opus::AudioOpusEncoder::new()
-                        .map_err(|error| SessionError::Store(format!("Opus encoder: {error}")))?,
-                );
-            }
-            let packets = self
-                .audio_opus
-                .as_mut()
-                .expect("initialized encoder")
-                .encode_pcm(bytes)
-                .map_err(|error| SessionError::Store(format!("Opus encode: {error}")))?;
-            for packet in packets {
-                let mut payload = Vec::with_capacity(packet.len() + 1);
+            let mut encoder = match self.audio_opus.take() {
+                Some(encoder) => encoder,
+                None => crate::audio_opus::AudioOpusEncoder::new()
+                    .map_err(|error| SessionError::Store(format!("Opus encoder: {error}")))?,
+            };
+            let encode_result = encoder.encode_pcm_into(bytes, |packet| {
+                let mut payload = std::mem::take(&mut self.audio_opus_payload);
+                payload.clear();
                 payload.push(1); // AUDIO_OPUS: restricted-lowdelay Opus, 48k stereo, 10ms.
-                payload.extend_from_slice(&packet);
-                self.send_timed_audio_payload(socket, peer, cipher, &payload)?;
+                payload.extend_from_slice(packet);
+                let sent = self.send_timed_audio_payload(socket, peer, cipher, &payload);
+                self.audio_opus_payload = payload;
+                sent?;
                 self.audio_next_capture_at = self
                     .audio_next_capture_at
                     .map(|at| at + Duration::from_millis(10));
-            }
+                Ok::<(), SessionError>(())
+            });
+            self.audio_opus = Some(encoder);
+            encode_result
+                .map_err(|error| SessionError::Store(format!("Opus encode: {error}")))??;
             return Ok(());
         }
         self.audio_next_capture_at = Some(captured_at);
@@ -8243,12 +8510,16 @@ impl UdpSender {
                 .audio_session_origin
                 .expect("negotiated audio session origin");
             let capture = self.audio_next_capture_at.expect("audio capture timestamp");
-            let payload = ferryx_rd_proto::audio_source_prefix(
+            let mut payload = std::mem::take(&mut self.audio_timed_payload);
+            ferryx_rd_proto::write_audio_source_prefix_into(
                 bytes,
                 monotonic_us(origin, capture),
                 Capabilities::AUDIO_SOURCE_TIME,
+                &mut payload,
             );
-            self.send_audio_payload(socket, peer, cipher, &payload)
+            let sent = self.send_audio_payload(socket, peer, cipher, &payload);
+            self.audio_timed_payload = payload;
+            sent
         } else {
             self.send_audio_payload(socket, peer, cipher, bytes)
         }
@@ -10235,13 +10506,11 @@ mod tests {
         // A recovery IDR can still fail at the socket. Losing that IDR must
         // not latch recovery permanently: another request follows the limiter.
         sender.pending = Some(PendingVideo {
-            frame: VideoFrame {
-                data: vec![1],
-                is_key_frame: true,
-                capture_at: old,
-                encode_started_at: old,
-                encode_completed_at: old,
-            },
+            data: PendingFrameData::Owned(vec![1]),
+            is_key_frame: true,
+            capture_at: old,
+            encode_started_at: old,
+            encode_completed_at: old,
             index: 0,
             chunk_size: SENDER_MAX_VIDEO_CHUNK_BYTES,
             parity: VecDeque::new(),
@@ -10342,11 +10611,66 @@ mod tests {
             if opus {
                 assert_eq!(fragment.data[0], 1);
                 assert_eq!(fragment.header.fragment_count, 1);
-                assert!(fragment.data.len() < 500);
+                assert_eq!(&fragment.data[1..], &crate::audio_opus::OPUS_SILENCE_FRAME);
             } else {
                 assert_eq!(fragment.data, pcm[..SENDER_MAX_AUDIO_FRAGMENT_BYTES]);
                 assert!(fragment.header.fragment_count > 1);
             }
+        }
+    }
+
+    #[test]
+    fn opus_silence_fast_path_preserves_frame_id_continuity_and_reuses_buffers() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer = rx.local_addr().unwrap();
+        let mut cipher =
+            DatagramCipher::derive(&[5; 32], &[6; 16], Direction::HostToClient).unwrap();
+        let mut decipher =
+            DatagramCipher::derive(&[5; 32], &[6; 16], Direction::HostToClient).unwrap();
+        let origin = Instant::now();
+        let mut sender = UdpSender {
+            audio_opus_enabled: true,
+            audio_source_time_enabled: true,
+            audio_session_origin: Some(origin),
+            ..Default::default()
+        };
+        let silent_block = vec![0_u8; crate::audio_opus::OPUS_FRAME_SAMPLES * 4];
+        // Prime scratch capacities on the first block, then verify zero reallocation
+        // and strictly contiguous audio_frame_id across subsequent silent blocks.
+        for block in 0..5_u32 {
+            sender.audio_capture_at = Some(origin + Duration::from_millis(u64::from(block) * 10));
+            sender
+                .send_audio(&tx, peer, &mut cipher, &silent_block)
+                .unwrap();
+        }
+        let opus_cap = sender.audio_opus_payload.capacity();
+        let timed_cap = sender.audio_timed_payload.capacity();
+        for block in 5..10_u32 {
+            sender.audio_capture_at = Some(origin + Duration::from_millis(u64::from(block) * 10));
+            sender
+                .send_audio(&tx, peer, &mut cipher, &silent_block)
+                .unwrap();
+        }
+        assert_eq!(sender.audio_opus_payload.capacity(), opus_cap);
+        assert_eq!(sender.audio_timed_payload.capacity(), timed_cap);
+
+        let mut datagram = [0_u8; 2048];
+        for expected_id in 1..=10_u32 {
+            let size = rx.recv(&mut datagram).unwrap();
+            let (header, payload) = decipher.open_datagram(&datagram[..size]).unwrap();
+            assert_eq!(header.packet_type, PacketType::AudioFrame);
+            let fragment = AudioFragment::decode(&payload).unwrap();
+            assert_eq!(fragment.header.frame_id, expected_id);
+            let (capture_us, coded) = ferryx_rd_proto::split_audio_source_time(
+                &fragment.data,
+                Capabilities::AUDIO_SOURCE_TIME,
+            )
+            .unwrap();
+            assert_eq!(capture_us, Some(u64::from(expected_id - 1) * 10_000));
+            assert_eq!(coded[0], 1);
+            assert_eq!(&coded[1..], &crate::audio_opus::OPUS_SILENCE_FRAME);
         }
     }
 
@@ -10379,7 +10703,7 @@ mod tests {
             .unwrap();
         // The relay stalled pacing past the deadline while the frame was in flight.
         let pending = sender.pending.as_mut().unwrap();
-        pending.frame.encode_completed_at = now - VIDEO_SEND_DEADLINE * 2;
+        pending.encode_completed_at = now - VIDEO_SEND_DEADLINE * 2;
         while sender.pending.is_some() {
             sender.send_video_burst(&tx, peer, &mut cipher).unwrap();
         }
@@ -14201,6 +14525,204 @@ mod tests {
         assert_eq!(&dst[8..12], &[255, 0, 0, 255]);
         // Pixel (1,1) sampled from (2,2) -> White
         assert_eq!(&dst[12..16], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn downscale_bgra_nearest_matches_reference_for_padded_and_non_divisible_dims() {
+        let (sw, sh, dw, dh) = (19u32, 13u32, 7u32, 5u32);
+        let src_stride = (sw as usize) * 4 + 12;
+        let mut src = vec![0xEE_u8; src_stride * (sh as usize)];
+        for y in 0..sh as usize {
+            for x in 0..sw as usize {
+                let off = y * src_stride + x * 4;
+                src[off] = (x * 13 % 251) as u8;
+                src[off + 1] = (y * 17 % 251) as u8;
+                src[off + 2] = ((x + y) * 7 % 251) as u8;
+                src[off + 3] = 255;
+            }
+        }
+        let dst = downscale_bgra_nearest(&src, src_stride, sw, sh, dw, dh);
+        assert_eq!(dst.len(), (dw * dh * 4) as usize);
+        for dy in 0..dh {
+            let sy = ((dy as u64) * (sh as u64) / (dh as u64)) as usize;
+            for dx in 0..dw {
+                let sx = ((dx as u64) * (sw as u64) / (dw as u64)) as usize;
+                let expected = &src[sy * src_stride + sx * 4..sy * src_stride + sx * 4 + 4];
+                let got_off = ((dy * dw + dx) * 4) as usize;
+                assert_eq!(&dst[got_off..got_off + 4], expected);
+            }
+        }
+        assert!(downscale_bgra_nearest(&src, src_stride, sw, sh, 0, dh).is_empty());
+    }
+
+    #[test]
+    fn bgra_to_nv12_into_averages_2x2_chroma_and_reuses_buffer() {
+        // 4x4 frame with padded stride where even and odd rows have distinct colors
+        // so 2x2 chroma averaging (instead of odd-row overwrite) is verified.
+        let (w, h) = (4u32, 4u32);
+        let stride = (w as usize) * 4 + 8;
+        let mut bgra = vec![0x99_u8; stride * (h as usize)];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                // Row 0,2: pure blue (B=255, G=0, R=0); Row 1,3: pure red (B=0, G=0, R=255)
+                let (b, g, r) = if y % 2 == 0 { (255, 0, 0) } else { (0, 0, 255) };
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 0; // alpha ignored
+            }
+        }
+
+        let mut nv12 = Vec::new();
+        bgra_to_nv12_into(w, h, &bgra, stride, &mut nv12).unwrap();
+        let ptr = nv12.as_ptr();
+        assert_eq!(nv12.len(), (w * h * 3 / 2) as usize);
+
+        // Reference BT.601 full-range Y:
+        // Blue: (29 * 255 + 128) >> 8 = 29; Red: (77 * 255 + 128) >> 8 = 77.
+        assert_eq!(nv12[0], 29);
+        assert_eq!(nv12[w as usize], 77);
+        // 2x2 average of 2 blue + 2 red pixels => r_avg = 128, g_avg = 0, b_avg = 128.
+        let expected_u = (128 + ((-43 * 128 + 128 * 128 + 128) >> 8)).clamp(0, 255) as u8;
+        let expected_v = (128 + ((128 * 128 - 21 * 128 + 128) >> 8)).clamp(0, 255) as u8;
+        let uv_start = (w * h) as usize;
+        assert_eq!(nv12[uv_start], expected_u);
+        assert_eq!(nv12[uv_start + 1], expected_v);
+
+        // Second call reuses the exact same heap allocation without reallocating.
+        bgra_to_nv12_into(w, h, &bgra, stride, &mut nv12).unwrap();
+        assert_eq!(nv12.as_ptr(), ptr);
+
+        // Odd or zero dimensions and short buffers are rejected.
+        assert!(bgra_to_nv12_into(3, 4, &bgra, stride, &mut nv12).is_err());
+        assert!(bgra_to_nv12_into(4, 3, &bgra, stride, &mut nv12).is_err());
+        assert!(bgra_to_nv12_into(0, 4, &bgra, stride, &mut nv12).is_err());
+        assert!(bgra_to_nv12_into(4, 4, &bgra[..8], stride, &mut nv12).is_err());
+    }
+
+    #[test]
+    fn bgra_to_nv12_dirty_rects_matches_full_frame_byte_for_byte() {
+        let (w, h) = (64u32, 48u32);
+        let stride = (w as usize) * 4 + 16;
+        let mut bgra: Vec<u8> = (0..stride * (h as usize))
+            .map(|i| ((i * 19 + 5) % 256) as u8)
+            .collect();
+
+        let mut incremental = Vec::new();
+        // First frame (same_dims = false) must fall back to full conversion.
+        assert!(!bgra_to_nv12_dirty_rects(
+            w,
+            h,
+            &bgra,
+            stride,
+            &mut incremental,
+            &[(3, 5, 7, 9)],
+            false,
+            false
+        )
+        .unwrap());
+
+        // Mutate two odd-aligned dirty rects in the BGRA frame.
+        let rects = [(3u32, 5u32, 9u32, 7u32), (41u32, 29u32, 11u32, 9u32)];
+        for &(rx, ry, rw, rh) in &rects {
+            for y in ry..ry + rh {
+                for x in rx..rx + rw {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    bgra[off] = bgra[off].wrapping_add(73);
+                    bgra[off + 1] = bgra[off + 1].wrapping_add(41);
+                    bgra[off + 2] = bgra[off + 2].wrapping_add(119);
+                }
+            }
+        }
+
+        // Incremental dirty-rect update must take the fast path and match full-frame byte-for-byte.
+        assert!(bgra_to_nv12_dirty_rects(
+            w,
+            h,
+            &bgra,
+            stride,
+            &mut incremental,
+            &rects,
+            false,
+            true
+        )
+        .unwrap());
+
+        let mut full = Vec::new();
+        bgra_to_nv12_into(w, h, &bgra, stride, &mut full).unwrap();
+        assert_eq!(incremental, full);
+
+        // Move regions or >50% damage force a clean full-frame fallback.
+        assert!(!bgra_to_nv12_dirty_rects(
+            w,
+            h,
+            &bgra,
+            stride,
+            &mut incremental,
+            &rects,
+            true,
+            true
+        )
+        .unwrap());
+        assert!(!bgra_to_nv12_dirty_rects(
+            w,
+            h,
+            &bgra,
+            stride,
+            &mut incremental,
+            &[(0, 0, w, h)],
+            false,
+            true
+        )
+        .unwrap());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_nv12_dirty_rects_and_downscale_4k() {
+        let (w, h) = (3840u32, 2160u32);
+        let stride = (w as usize) * 4;
+        let bgra: Vec<u8> = (0..stride * (h as usize))
+            .map(|i| (i.wrapping_mul(29) & 0xFF) as u8)
+            .collect();
+        let mut nv12 = Vec::new();
+        bgra_to_nv12_into(w, h, &bgra, stride, &mut nv12).unwrap();
+
+        let iters = 20;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            bgra_to_nv12_into(w, h, &bgra, stride, &mut nv12).unwrap();
+            std::hint::black_box(&nv12);
+        }
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        // 2% dirty rect (~544x306 on 4K)
+        let dirty = [(100u32, 100u32, 544u32, 306u32)];
+        let dirty_iters = 200;
+        let t1 = std::time::Instant::now();
+        for _ in 0..dirty_iters {
+            let used =
+                bgra_to_nv12_dirty_rects(w, h, &bgra, stride, &mut nv12, &dirty, false, true)
+                    .unwrap();
+            debug_assert!(used);
+            std::hint::black_box(&nv12);
+        }
+        let dirty_ms = t1.elapsed().as_secs_f64() * 1000.0 / dirty_iters as f64;
+
+        let downscale_iters = 20;
+        let t2 = std::time::Instant::now();
+        for _ in 0..downscale_iters {
+            let scaled = downscale_bgra_nearest(&bgra, stride, w, h, 1920, 1080);
+            std::hint::black_box(&scaled);
+            crate::buffer_pool::bgra_buffer_pool().recycle(scaled);
+        }
+        let downscale_ms = t2.elapsed().as_secs_f64() * 1000.0 / downscale_iters as f64;
+
+        eprintln!(
+            "10WH_BENCH nv12_4k_full_ms={full_ms:.3} nv12_4k_dirty2pct_ms={dirty_ms:.4} dirty_speedup={:.1}x downscale_4k_to_1080p_ms={downscale_ms:.3}",
+            full_ms / dirty_ms
+        );
     }
 
     #[cfg(target_os = "macos")]

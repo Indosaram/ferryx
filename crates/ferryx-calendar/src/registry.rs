@@ -287,6 +287,7 @@ impl Registry {
     /// Every connection's events in `window`. One connection failing (or an unreadable
     /// registry file, reported under the id `registry`) does not fail the read.
     pub async fn events_in(&self, window: &TimeWindow) -> CalendarRead {
+        const CONNECTION_CONCURRENCY: usize = 4;
         let mut read = CalendarRead::default();
         let connections = match self.connections() {
             Ok(connections) => connections,
@@ -295,16 +296,40 @@ impl Registry {
                 return read;
             }
         };
-        for connection in connections {
-            let result = match self.provider_of(&connection) {
-                Ok(provider) => provider.list_events(window).await,
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(events) => read.events.extend(events),
-                Err(error) => read.failures.push((connection.id.clone(), error)),
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(CONNECTION_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut indexed_failures: Vec<(usize, String, CalendarError)> = Vec::new();
+        let window = *window;
+        for (idx, connection) in connections.into_iter().enumerate() {
+            let conn_id = connection.id.clone();
+            match self.provider_of(&connection) {
+                Ok(provider) => {
+                    let permit_sem = Arc::clone(&semaphore);
+                    join_set.spawn(async move {
+                        let _permit = permit_sem.acquire_owned().await;
+                        let result = provider.list_events(&window).await;
+                        (idx, conn_id, result)
+                    });
+                }
+                Err(error) => indexed_failures.push((idx, conn_id, error)),
             }
         }
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_, _, Ok(events))) => read.events.extend(events),
+                Ok((idx, conn_id, Err(error))) => indexed_failures.push((idx, conn_id, error)),
+                Err(join_err) => indexed_failures.push((
+                    usize::MAX,
+                    "registry".into(),
+                    CalendarError::Invalid(join_err.to_string()),
+                )),
+            }
+        }
+        indexed_failures.sort_by_key(|(idx, _, _)| *idx);
+        read.failures = indexed_failures
+            .into_iter()
+            .map(|(_, id, err)| (id, err))
+            .collect();
         read.events.sort_by(|a, b| {
             (a.start, &a.connection_id, &a.event_id).cmp(&(b.start, &b.connection_id, &b.event_id))
         });

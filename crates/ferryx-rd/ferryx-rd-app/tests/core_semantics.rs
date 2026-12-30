@@ -88,28 +88,18 @@ fn abr_reduces_above_five_percent_and_probes_gradually_to_last_good_rate() {
     assert_eq!(abr.evaluate(0.05, start), None);
     assert_eq!(abr.evaluate(0.051, start), Some(6_000_000));
     assert_eq!(abr.evaluate(0.0, start + Duration::from_secs(1)), None);
+    // +25%/s climbs to last_known_good (7.2 Mbps) and holds until PROBE_AFTER (3s).
     assert_eq!(
         abr.evaluate(0.0, start + Duration::from_secs(2)),
-        Some(6_300_000)
-    );
-    assert_eq!(
-        abr.evaluate(0.0, start + Duration::from_secs(3)),
-        Some(6_615_000)
-    );
-    assert_eq!(
-        abr.evaluate(0.0, start + Duration::from_secs(4)),
-        Some(6_945_750)
-    );
-    assert_eq!(
-        abr.evaluate(0.0, start + Duration::from_secs(5)),
         Some(7_200_000)
     );
-    // After 10s of stability, ABR resumes probing toward the 20 Mbps user cap.
+    assert_eq!(abr.evaluate(0.0, start + Duration::from_secs(3)), None);
+    // After 3s of stability, ABR resumes probing toward the 20 Mbps user cap.
     assert_eq!(
-        abr.evaluate(0.0, start + Duration::from_secs(31)),
-        Some(7_560_000)
+        abr.evaluate(0.0, start + Duration::from_secs(4)),
+        Some(9_000_000)
     );
-    for second in 32..60 {
+    for second in 5..20 {
         if let Some(rate) = abr.evaluate(0.0, start + Duration::from_secs(second)) {
             assert!(rate <= 20_000_000);
         }

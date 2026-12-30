@@ -53,6 +53,67 @@ pub(crate) async fn forget_ended_session_route(routes: &LegacyRoutes, session_id
     }
 }
 
+const LEGACY_PEER_POOL_SIZE: usize = 8;
+pub const HANDOVER_DESCRIBE_CONCURRENCY: usize = 8;
+
+type LegacyConnection = (BufReader<LegacyReadHalf>, LegacyWriteHalf);
+
+struct LegacyConnectionPool {
+    permits: tokio::sync::Semaphore,
+    idle: parking_lot::Mutex<Vec<LegacyConnection>>,
+}
+
+impl std::fmt::Debug for LegacyConnectionPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LegacyConnectionPool")
+            .field("idle", &self.idle.lock().len())
+            .finish()
+    }
+}
+
+impl LegacyConnectionPool {
+    fn new(capacity: usize) -> Self {
+        Self {
+            permits: tokio::sync::Semaphore::new(capacity),
+            idle: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_idle(&self) -> Option<LegacyConnection> {
+        self.idle.lock().pop()
+    }
+
+    fn put_idle(&self, conn: LegacyConnection) {
+        let mut idle = self.idle.lock();
+        if idle.len() < LEGACY_PEER_POOL_SIZE {
+            idle.push(conn);
+        }
+    }
+
+    #[allow(dead_code)]
+    fn clear(&self) {
+        self.idle.lock().clear();
+    }
+
+    #[cfg(feature = "test-support")]
+    fn idle_len(&self) -> usize {
+        self.idle.lock().len()
+    }
+}
+
+enum LegacyExchangeError {
+    WriteFailedBeforeSend(String),
+    Other(String),
+}
+
+impl LegacyExchangeError {
+    fn into_message(self) -> String {
+        match self {
+            Self::WriteFailedBeforeSend(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LegacyPeer {
     socket_path: PathBuf,
@@ -69,6 +130,9 @@ pub struct LegacyPeer {
     listing: Arc<parking_lot::Mutex<legacy_peer_liveness::ListingHealth>>,
     /// Pid and epoch from the last successful handshake.
     identity: Arc<parking_lot::Mutex<Option<(u32, u64)>>>,
+    /// Bounded pool of persistent handshook connections to this predecessor, avoiding per-RPC
+    /// socket validation (`lstat`), connect, and JSON handshake overhead.
+    pool: Arc<LegacyConnectionPool>,
 }
 
 type RecoveryFeed =
@@ -106,7 +170,13 @@ impl LegacyPeer {
             dead: Arc::default(),
             listing: Arc::default(),
             identity: Arc::default(),
+            pool: Arc::new(LegacyConnectionPool::new(LEGACY_PEER_POOL_SIZE)),
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn pool_idle_len(&self) -> usize {
+        self.pool.idle_len()
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -242,34 +312,121 @@ impl LegacyPeer {
         }
     }
 
-    pub async fn send_request(&self, req: &DaemonRequest) -> Result<DaemonResponse, String> {
-        let (mut reader, mut write_half) = self.connect_and_handshake().await?;
+    async fn exchange_on(
+        reader: &mut BufReader<LegacyReadHalf>,
+        write_half: &mut LegacyWriteHalf,
+        req_json: &str,
+    ) -> Result<DaemonResponse, LegacyExchangeError> {
+        let classify_write_io = |e: std::io::Error| {
+            let msg = e.to_string();
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+            ) {
+                LegacyExchangeError::WriteFailedBeforeSend(msg)
+            } else {
+                LegacyExchangeError::Other(msg)
+            }
+        };
 
-        let mut line = String::new();
-        let mut req_json = serde_json::to_string(req).map_err(|e| e.to_string())?;
-        req_json.push('\n');
         write_half
             .write_all(req_json.as_bytes())
             .await
-            .map_err(|e| e.to_string())?;
-        write_half.flush().await.map_err(|e| e.to_string())?;
+            .map_err(classify_write_io)?;
+        write_half.flush().await.map_err(classify_write_io)?;
 
-        line.clear();
-        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+        let mut line = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
             .await
-            .map_err(|_| "Legacy request timed out".to_string())?
-            .map_err(|e| format!("Legacy response read failed: {e}"))?;
+            .map_err(|_| LegacyExchangeError::Other("Legacy request timed out".to_string()))?
+            .map_err(|e| LegacyExchangeError::Other(format!("Legacy response read failed: {e}")))?;
 
-        if line.trim().is_empty() {
-            return Err("Legacy daemon closed connection without response".to_string());
+        if read == 0 || line.trim().is_empty() {
+            return Err(LegacyExchangeError::Other(
+                "Legacy daemon closed connection without response".to_string(),
+            ));
         }
 
-        let response: DaemonResponse = serde_json::from_str(line.trim())
-            .map_err(|e| format!("Failed to parse legacy response: {e}"))?;
+        serde_json::from_str(line.trim()).map_err(|e| {
+            LegacyExchangeError::Other(format!("Failed to parse legacy response: {e}"))
+        })
+    }
+
+    pub async fn send_request(&self, req: &DaemonRequest) -> Result<DaemonResponse, String> {
+        let mut req_json = serde_json::to_string(req).map_err(|e| e.to_string())?;
+        req_json.push('\n');
+
+        let _permit = self
+            .pool
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| "Legacy peer connection pool closed".to_string())?;
+
+        let retry_safe = crate::daemon::client::request_is_retry_safe(req);
+        if let Some((mut reader, mut write_half)) = self.pool.take_idle() {
+            match Self::exchange_on(&mut reader, &mut write_half, &req_json).await {
+                Ok(response) => {
+                    self.pool.put_idle((reader, write_half));
+                    if self.forget_explicitly_missing_session(req, &response) {
+                        self.persist_sessions().await?;
+                    }
+                    return Ok(response);
+                }
+                Err(error) => {
+                    drop(reader);
+                    drop(write_half);
+                    if !retry_safe
+                        && !matches!(error, LegacyExchangeError::WriteFailedBeforeSend(_))
+                    {
+                        return Err(error.into_message());
+                    }
+                }
+            }
+        }
+
+        let (mut reader, mut write_half) = self.connect_and_handshake().await?;
+        let response = Self::exchange_on(&mut reader, &mut write_half, &req_json)
+            .await
+            .map_err(LegacyExchangeError::into_message)?;
+        self.pool.put_idle((reader, write_half));
         if self.forget_explicitly_missing_session(req, &response) {
             self.persist_sessions().await?;
         }
         Ok(response)
+    }
+
+    /// Describes all `listed` sessions during daemon handover with bounded concurrency
+    /// ([`HANDOVER_DESCRIBE_CONCURRENCY`]) over the persistent connection pool, preserving
+    /// deterministic input order for error reporting.
+    pub async fn describe_sessions_for_handover(
+        &self,
+        listed: &[String],
+    ) -> Result<std::collections::HashMap<String, DaemonSessionDetails>, String> {
+        use futures_util::stream::{self, StreamExt};
+
+        let mut expected_owners = std::collections::HashMap::with_capacity(listed.len());
+        let mut responses = stream::iter(listed.iter().cloned())
+            .map(|session_id| async move {
+                let response = self
+                    .send_request(&DaemonRequest::DescribeSession {
+                        session_id: session_id.clone(),
+                    })
+                    .await?;
+                Ok::<_, String>((session_id, response))
+            })
+            .buffered(HANDOVER_DESCRIBE_CONCURRENCY);
+
+        while let Some(result) = responses.next().await {
+            let (session_id, response) = result?;
+            if let DaemonResponse::DescribeSessionOk { session, .. } = response {
+                expected_owners.insert(session_id, session);
+            }
+        }
+        Ok(expected_owners)
     }
 
     pub fn forget_explicitly_missing_session(

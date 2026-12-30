@@ -2,10 +2,11 @@
 
 #[cfg(target_os = "macos")]
 pub mod macos {
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
 
     use objc2_core_foundation::{
         kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionary, CFRetained,
@@ -27,15 +28,6 @@ pub mod macos {
         _private: [u8; 0],
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct RasterRect {
-        x: CGFloat,
-        y: CGFloat,
-        width: CGFloat,
-        height: CGFloat,
-    }
-
     extern "C" {
         fn CGBitmapContextCreate(
             data: *mut c_void,
@@ -46,7 +38,6 @@ pub mod macos {
             space: *const CGColorSpace,
             bitmap_info: u32,
         ) -> *mut CGContext;
-        fn CGContextClearRect(context: *mut CGContext, rect: RasterRect);
         fn CGContextSetAllowsFontSmoothing(context: *mut CGContext, flag: bool);
         fn CGContextSetShouldSmoothFonts(context: *mut CGContext, flag: bool);
         fn CGContextSetAllowsFontSubpixelPositioning(context: *mut CGContext, flag: bool);
@@ -98,36 +89,28 @@ pub mod macos {
             .map(|cs| &*cs.0)
     }
 
-    struct ScratchBitmapContext {
-        context: *mut CGContext,
-        // Backing pixel storage pinned in place for the lifetime of `context`.
-        // `Drop` releases `context` before `buffer` is freed.
-        buffer: Box<[u8]>,
+    /// Thread-local reusable RGBA bitmap context and backing pixel buffer.
+    /// Avoids recreating `CGColorSpace`, pixel storage, `CGBitmapContext`, and 9 state setters
+    /// on every glyph atlas miss without cross-thread lock contention.
+    struct CachedBitmapContext {
         width: u32,
         height: u32,
+        // Backing pixel storage pinned in place for the lifetime of `context`.
+        // `Drop` releases `context` before `rgba_buffer` is freed.
+        rgba_buffer: Box<[u8]>,
+        context: *mut CGContext,
     }
 
-    // SAFETY: Accessed exclusively through the `SCRATCH_CONTEXT` mutex.
-    unsafe impl Send for ScratchBitmapContext {}
-
-    impl Drop for ScratchBitmapContext {
-        fn drop(&mut self) {
-            if !self.context.is_null() {
-                unsafe { CGContextRelease(self.context) };
-                self.context = ptr::null_mut();
-            }
-        }
-    }
-
-    impl ScratchBitmapContext {
+    impl CachedBitmapContext {
         fn new(width: u32, height: u32) -> Option<Self> {
             let color_space = cached_rgb_color_space()?;
             let bytes_per_row = (width as usize).checked_mul(4)?;
             let total_bytes = bytes_per_row.checked_mul(height as usize)?;
-            let mut buffer = vec![0u8; total_bytes].into_boxed_slice();
+            let mut rgba_buffer = vec![0u8; total_bytes].into_boxed_slice();
+
             let context = unsafe {
                 CGBitmapContextCreate(
-                    buffer.as_mut_ptr() as *mut c_void,
+                    rgba_buffer.as_mut_ptr() as *mut c_void,
                     width as usize,
                     height as usize,
                     8,
@@ -151,29 +134,26 @@ pub mod macos {
                 CGContextSetRGBFillColor(context, 1.0, 1.0, 1.0, 1.0);
             }
             Some(Self {
-                context,
-                buffer,
                 width,
                 height,
+                rgba_buffer,
+                context,
             })
         }
+    }
 
-        fn clear(&mut self) {
-            unsafe {
-                CGContextClearRect(
-                    self.context,
-                    RasterRect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: self.width as CGFloat,
-                        height: self.height as CGFloat,
-                    },
-                );
+    impl Drop for CachedBitmapContext {
+        fn drop(&mut self) {
+            if !self.context.is_null() {
+                unsafe { CGContextRelease(self.context) };
+                self.context = ptr::null_mut();
             }
         }
     }
 
-    static SCRATCH_CONTEXT: Mutex<Option<ScratchBitmapContext>> = Mutex::new(None);
+    thread_local! {
+        static RASTER_SCRATCH: RefCell<Option<CachedBitmapContext>> = const { RefCell::new(None) };
+    }
 
     /// Rasterizes a text cluster/character using `font` into an 8-bit alpha mask buffer (`width * height`),
     /// top-left origin.
@@ -301,95 +281,96 @@ pub mod macos {
                 0.0
             };
 
-            let mut guard = match SCRATCH_CONTEXT.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let needs_recreate = guard
-                .as_ref()
-                .is_none_or(|ctx| ctx.width != width || ctx.height != height);
-            if needs_recreate {
-                *guard = ScratchBitmapContext::new(width, height);
-            }
-            let Some(scratch) = guard.as_mut() else {
-                unsafe { CFRelease(attr_str) };
-                return None;
-            };
-
-            scratch.clear();
-            unsafe {
-                CGContextSetTextPosition(scratch.context, pos_x, baseline_y);
-                CTLineDraw(&line, scratch.context);
-                CFRelease(attr_str);
-            }
-            let rgba_buffer = &scratch.buffer;
-
-            let mut any_ink = false;
             let w = width as usize;
             let h = height as usize;
-
-            for y in 0..h {
-                let src_y = y;
-                let italic_offset = if needs_synthetic_italic {
-                    let shift = ((h.saturating_sub(1 + y)) * w) / ((3 * h).max(1));
-                    shift.min(w / 3) as i32
-                } else {
-                    0
+            let any_ink = RASTER_SCRATCH.with(|cell| {
+                let Ok(mut slot) = cell.try_borrow_mut() else {
+                    unsafe { CFRelease(attr_str) };
+                    return None;
                 };
+                if slot
+                    .as_ref()
+                    .is_none_or(|ctx| ctx.width != width || ctx.height != height)
+                {
+                    *slot = CachedBitmapContext::new(width, height);
+                }
+                let Some(cached) = slot.as_mut() else {
+                    unsafe { CFRelease(attr_str) };
+                    return None;
+                };
+                cached.rgba_buffer.fill(0);
+                unsafe {
+                    CGContextSetTextPosition(cached.context, pos_x, baseline_y);
+                    CTLineDraw(&line, cached.context);
+                    CFRelease(attr_str);
+                }
 
-                for x in 0..w {
-                    let src_idx = (src_y * w + x) * 4;
-                    let alpha = rgba_buffer[src_idx + 3].max(rgba_buffer[src_idx]);
-                    if alpha == 0 {
-                        continue;
-                    }
-                    any_ink = true;
+                let rgba_buffer = &cached.rgba_buffer;
+                let mut any_ink = false;
+                for y in 0..h {
+                    let src_y = y;
+                    let italic_offset = if needs_synthetic_italic {
+                        let shift = ((h.saturating_sub(1 + y)) * w) / ((3 * h).max(1));
+                        shift.min(w / 3) as i32
+                    } else {
+                        0
+                    };
 
-                    let px = (x as i32) + italic_offset;
-                    if px >= 0 && (px as usize) < w {
-                        if subpixel {
-                            // RGBA subpixel coverage: R, G, B each hold per-channel coverage, A holds max coverage.
-                            let dst_idx = (y * w + (px as usize)) * 4;
-                            let r = rgba_buffer[src_idx];
-                            let g = rgba_buffer[src_idx + 1];
-                            let b = rgba_buffer[src_idx + 2];
-                            let a = rgba_buffer[src_idx + 3];
-                            if is_combining {
-                                buffer[dst_idx] = buffer[dst_idx].saturating_add(r);
-                                buffer[dst_idx + 1] = buffer[dst_idx + 1].saturating_add(g);
-                                buffer[dst_idx + 2] = buffer[dst_idx + 2].saturating_add(b);
-                                buffer[dst_idx + 3] = buffer[dst_idx + 3].saturating_add(a);
+                    for x in 0..w {
+                        let src_idx = (src_y * w + x) * 4;
+                        let alpha = rgba_buffer[src_idx + 3].max(rgba_buffer[src_idx]);
+                        if alpha == 0 {
+                            continue;
+                        }
+                        any_ink = true;
+
+                        let px = (x as i32) + italic_offset;
+                        if px >= 0 && (px as usize) < w {
+                            if subpixel {
+                                // RGBA subpixel coverage: R, G, B each hold per-channel coverage, A holds max coverage.
+                                let dst_idx = (y * w + (px as usize)) * 4;
+                                let r = rgba_buffer[src_idx];
+                                let g = rgba_buffer[src_idx + 1];
+                                let b = rgba_buffer[src_idx + 2];
+                                let a = rgba_buffer[src_idx + 3];
+                                if is_combining {
+                                    buffer[dst_idx] = buffer[dst_idx].saturating_add(r);
+                                    buffer[dst_idx + 1] = buffer[dst_idx + 1].saturating_add(g);
+                                    buffer[dst_idx + 2] = buffer[dst_idx + 2].saturating_add(b);
+                                    buffer[dst_idx + 3] = buffer[dst_idx + 3].saturating_add(a);
+                                } else {
+                                    buffer[dst_idx] = buffer[dst_idx].max(r);
+                                    buffer[dst_idx + 1] = buffer[dst_idx + 1].max(g);
+                                    buffer[dst_idx + 2] = buffer[dst_idx + 2].max(b);
+                                    buffer[dst_idx + 3] = buffer[dst_idx + 3].max(a);
+                                }
+
+                                if needs_synthetic_bold && (px + 1) < (w as i32) {
+                                    let bold_idx = (y * w + ((px + 1) as usize)) * 4;
+                                    buffer[bold_idx] = buffer[bold_idx].saturating_add(r);
+                                    buffer[bold_idx + 1] = buffer[bold_idx + 1].saturating_add(g);
+                                    buffer[bold_idx + 2] = buffer[bold_idx + 2].saturating_add(b);
+                                    buffer[bold_idx + 3] = buffer[bold_idx + 3].saturating_add(a);
+                                }
                             } else {
-                                buffer[dst_idx] = buffer[dst_idx].max(r);
-                                buffer[dst_idx + 1] = buffer[dst_idx + 1].max(g);
-                                buffer[dst_idx + 2] = buffer[dst_idx + 2].max(b);
-                                buffer[dst_idx + 3] = buffer[dst_idx + 3].max(a);
-                            }
+                                // 8-bit alpha mask (grayscale).
+                                let dst_idx = y * w + (px as usize);
+                                if is_combining {
+                                    buffer[dst_idx] = buffer[dst_idx].saturating_add(alpha);
+                                } else {
+                                    buffer[dst_idx] = buffer[dst_idx].max(alpha);
+                                }
 
-                            if needs_synthetic_bold && (px + 1) < (w as i32) {
-                                let bold_idx = (y * w + ((px + 1) as usize)) * 4;
-                                buffer[bold_idx] = buffer[bold_idx].saturating_add(r);
-                                buffer[bold_idx + 1] = buffer[bold_idx + 1].saturating_add(g);
-                                buffer[bold_idx + 2] = buffer[bold_idx + 2].saturating_add(b);
-                                buffer[bold_idx + 3] = buffer[bold_idx + 3].saturating_add(a);
-                            }
-                        } else {
-                            // 8-bit alpha mask (grayscale).
-                            let dst_idx = y * w + (px as usize);
-                            if is_combining {
-                                buffer[dst_idx] = buffer[dst_idx].saturating_add(alpha);
-                            } else {
-                                buffer[dst_idx] = buffer[dst_idx].max(alpha);
-                            }
-
-                            if needs_synthetic_bold && (px + 1) < (w as i32) {
-                                let bold_idx = y * w + ((px + 1) as usize);
-                                buffer[bold_idx] = buffer[bold_idx].saturating_add(alpha);
+                                if needs_synthetic_bold && (px + 1) < (w as i32) {
+                                    let bold_idx = y * w + ((px + 1) as usize);
+                                    buffer[bold_idx] = buffer[bold_idx].saturating_add(alpha);
+                                }
                             }
                         }
                     }
                 }
-            }
+                Some(any_ink)
+            })?;
 
             Some(any_ink)
         }));

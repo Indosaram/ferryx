@@ -238,7 +238,8 @@ fn a_frame_is_encoded_as_negotiated_and_scaled_to_fit() {
     let frame = HeadlessFrame {
         width: 2,
         height: 1,
-        bgra: vec![0, 0, 255, 255, 255, 0, 0, 255],
+        sequence: 1,
+        bgra: Arc::new(vec![0, 0, 255, 255, 255, 0, 0, 255]),
     };
     let png = encode_frame(&frame, SnapshotOptions::png()).unwrap();
     assert_eq!((png.width, png.height), (2, 1));
@@ -261,7 +262,8 @@ fn a_frame_is_encoded_as_negotiated_and_scaled_to_fit() {
     let torn = HeadlessFrame {
         width: 2,
         height: 2,
-        bgra: vec![0; 8],
+        sequence: 2,
+        bgra: Arc::new(vec![0; 8]),
     };
     assert!(encode_frame(&torn, SnapshotOptions::png()).is_err());
 }
@@ -269,9 +271,7 @@ fn a_frame_is_encoded_as_negotiated_and_scaled_to_fit() {
 #[tokio::test]
 async fn a_viewer_frame_comes_from_the_tabs_off_screen_copy() {
     let engine = FakeEngine::ready();
-    let source = HeadlessFrameSource {
-        engine: engine.clone(),
-    };
+    let source = HeadlessFrameSource::new(engine.clone());
     assert!(source
         .capture_snapshot("browser-x", SnapshotOptions::png())
         .await
@@ -279,13 +279,181 @@ async fn a_viewer_frame_comes_from_the_tabs_off_screen_copy() {
     *engine.frame.lock() = Some(HeadlessFrame {
         width: 4,
         height: 2,
-        bgra: vec![128; 32],
+        sequence: 1,
+        bgra: Arc::new(vec![128; 32]),
     });
     let snapshot = source
         .capture_snapshot("browser-x", SnapshotOptions::png())
         .await
         .unwrap();
     assert_eq!((snapshot.width, snapshot.height), (4, 2));
+}
+
+#[tokio::test]
+async fn headless_frame_source_caches_static_frames_and_reencodes_on_change() {
+    let engine = FakeEngine::ready();
+    let source = HeadlessFrameSource::new(engine.clone());
+
+    *engine.frame.lock() = Some(HeadlessFrame {
+        width: 8,
+        height: 4,
+        sequence: 1,
+        bgra: Arc::new(vec![90; 8 * 4 * 4]),
+    });
+
+    let opts_q70 = SnapshotOptions::jpeg(70).with_bounds(8, 4);
+    let first = source
+        .capture_snapshot("tab-cache", opts_q70)
+        .await
+        .unwrap();
+    assert_eq!(source.encode_count(), 1);
+
+    // Static page (same sequence + same options): skips encode_frame completely.
+    for _ in 0..5 {
+        let again = source
+            .capture_snapshot("tab-cache", opts_q70)
+            .await
+            .unwrap();
+        assert_eq!(again, first);
+    }
+    assert_eq!(
+        source.encode_count(),
+        1,
+        "unchanged sequence + options must hit the encoded frame cache"
+    );
+
+    // Quality change forces a fresh encode.
+    let opts_q50 = SnapshotOptions::jpeg(50).with_bounds(8, 4);
+    let _ = source
+        .capture_snapshot("tab-cache", opts_q50)
+        .await
+        .unwrap();
+    assert_eq!(source.encode_count(), 2);
+
+    // Dimension bounds change forces a fresh encode.
+    let opts_small = SnapshotOptions::jpeg(50).with_bounds(4, 2);
+    let small = source
+        .capture_snapshot("tab-cache", opts_small)
+        .await
+        .unwrap();
+    assert_eq!((small.width, small.height), (4, 2));
+    assert_eq!(source.encode_count(), 3);
+
+    // Format change (PNG) forces a fresh encode.
+    let png_v1 = source
+        .capture_snapshot("tab-cache", SnapshotOptions::png())
+        .await
+        .unwrap();
+    assert_eq!(source.encode_count(), 4);
+
+    // New sequence from a paint invalidates cache and re-encodes new pixels.
+    *engine.frame.lock() = Some(HeadlessFrame {
+        width: 8,
+        height: 4,
+        sequence: 2,
+        bgra: Arc::new(vec![200; 8 * 4 * 4]),
+    });
+    let png_v2 = source
+        .capture_snapshot("tab-cache", SnapshotOptions::png())
+        .await
+        .unwrap();
+    assert_eq!(source.encode_count(), 5);
+    assert_ne!(png_v1.bytes, png_v2.bytes);
+
+    // Unversioned frame (sequence == 0) never serves stale cached bytes.
+    *engine.frame.lock() = Some(HeadlessFrame {
+        width: 8,
+        height: 4,
+        sequence: 0,
+        bgra: Arc::new(vec![40; 8 * 4 * 4]),
+    });
+    let _ = source
+        .capture_snapshot("tab-cache", SnapshotOptions::png())
+        .await
+        .unwrap();
+    let _ = source
+        .capture_snapshot("tab-cache", SnapshotOptions::png())
+        .await
+        .unwrap();
+    assert_eq!(source.encode_count(), 7);
+
+    // Disappearing tab clears cache and returns an error.
+    *engine.frame.lock() = None;
+    assert!(source
+        .capture_snapshot("tab-cache", SnapshotOptions::png())
+        .await
+        .is_err());
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_headless_frame_source_125_ticks() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (w, h) = (2560u32, 1600u32);
+    let mut bgra = vec![255u8; (w * h * 4) as usize];
+    for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+        px[0] = (i % 251) as u8;
+        px[1] = ((i / 2560) % 251) as u8;
+        px[2] = ((i * 7) % 251) as u8;
+    }
+    let bgra = Arc::new(bgra);
+    let opts = SnapshotOptions::jpeg(70).with_bounds(1280, 800);
+
+    // 1. Static 125 ticks (10 s @ 12.5 FPS): 1 encode + 124 cache hits.
+    let engine = FakeEngine::ready();
+    *engine.frame.lock() = Some(HeadlessFrame {
+        width: w,
+        height: h,
+        sequence: 1,
+        bgra: Arc::clone(&bgra),
+    });
+    let source = HeadlessFrameSource::new(engine.clone());
+    let t_static = std::time::Instant::now();
+    let mut static_bytes = 0usize;
+    rt.block_on(async {
+        for _ in 0..125 {
+            let snap = source.capture_snapshot("bench-tab", opts).await.unwrap();
+            static_bytes += snap.bytes.len();
+        }
+    });
+    let dt_static = t_static.elapsed();
+    assert_eq!(source.encode_count(), 1);
+
+    // 2. Mixed 125 ticks (10 active paints + 115 static ticks).
+    let engine_mixed = FakeEngine::ready();
+    let source_mixed = HeadlessFrameSource::new(engine_mixed.clone());
+    let t_mixed = std::time::Instant::now();
+    rt.block_on(async {
+        let mut seq = 0u64;
+        for tick in 0..125 {
+            if tick % 13 == 0 {
+                seq += 1;
+                *engine_mixed.frame.lock() = Some(HeadlessFrame {
+                    width: w,
+                    height: h,
+                    sequence: seq,
+                    bgra: Arc::clone(&bgra),
+                });
+            }
+            let _ = source_mixed
+                .capture_snapshot("bench-tab", opts)
+                .await
+                .unwrap();
+        }
+    });
+    let dt_mixed = t_mixed.elapsed();
+
+    eprintln!(
+        "10WH_BENCH headless_frame_source_125_ticks static_125_ms={:.3} static_encodes={} static_avg_bytes={} mixed_10active_115static_ms={:.3} mixed_encodes={}",
+        dt_static.as_secs_f64() * 1000.0,
+        source.encode_count(),
+        static_bytes / 125,
+        dt_mixed.as_secs_f64() * 1000.0,
+        source_mixed.encode_count(),
+    );
 }
 
 #[tokio::test]

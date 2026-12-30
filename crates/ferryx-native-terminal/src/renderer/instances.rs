@@ -125,6 +125,8 @@ pub struct RowCacheEntry {
     pub atlas_layer_overflow: bool,
     pub bg_instances: Vec<RectInstance>,
     pub glyph_instances: Vec<GlyphInstance>,
+    /// Sorted, deduplicated atlas key hashes for visible glyphs resident in the atlas on this row.
+    pub glyph_hashes: Vec<u64>,
 }
 
 /// Computes an O(1) hash of all non-cell inputs that affect row `row`.
@@ -214,9 +216,25 @@ pub fn compute_row_hash(
 
     if let Some(sel) = selection {
         true.hash(&mut hasher);
-        for col in 0..snapshot.cols {
-            sel.contains_cell(col, row).hash(&mut hasher);
-        }
+        let (min_r, max_r, min_c, max_c) = if sel.start_row < sel.end_row
+            || (sel.start_row == sel.end_row && sel.start_col <= sel.end_col)
+        {
+            (sel.start_row, sel.end_row, sel.start_col, sel.end_col)
+        } else {
+            (sel.end_row, sel.start_row, sel.end_col, sel.start_col)
+        };
+        let span: Option<(u16, u16)> = if row < min_r || row > max_r {
+            None
+        } else if min_r == max_r {
+            Some((min_c, max_c))
+        } else if row == min_r {
+            Some((min_c, u16::MAX))
+        } else if row == max_r {
+            Some((0, max_c))
+        } else {
+            Some((0, u16::MAX))
+        };
+        span.hash(&mut hasher);
     } else {
         false.hash(&mut hasher);
     }
@@ -232,6 +250,21 @@ pub fn build_row_instances(
     atlas: &mut GlyphAtlas,
     queue: &wgpu::Queue,
     prepared: Option<&PreparedGlyphs>,
+) -> Result<(Vec<RectInstance>, Vec<GlyphInstance>), NativeTerminalError> {
+    build_row_instances_impl(
+        row, snapshot, selection, config, atlas, queue, prepared, None,
+    )
+}
+
+pub(crate) fn build_row_instances_impl(
+    row: u16,
+    snapshot: &RenderSnapshot,
+    selection: Option<&SelectionSnapshot>,
+    config: &RendererConfig,
+    atlas: &mut GlyphAtlas,
+    queue: &wgpu::Queue,
+    prepared: Option<&PreparedGlyphs>,
+    mut glyph_hashes_out: Option<&mut Vec<u64>>,
 ) -> Result<(Vec<RectInstance>, Vec<GlyphInstance>), NativeTerminalError> {
     // Kitty images with z < i32::MIN / 2 rely on per-cell bg rects in
     // `image_background_occluders`; merge contiguous runs on all other frames.
@@ -359,6 +392,9 @@ pub fn build_row_instances(
                     None => atlas.get_or_insert(&c.text, c.bold, c.italic, is_wide, config, queue),
                 }?;
                 if let Some(entry) = entry {
+                    if let Some(hashes) = glyph_hashes_out.as_mut() {
+                        hashes.push(glyph_key_hash(&c.text, c.bold, c.italic));
+                    }
                     glyph_instances.push(GlyphInstance {
                         rect: [px_x, px_y, entry.width as f32, entry.height as f32],
                         uv: [
@@ -842,5 +878,87 @@ mod tests {
         assert_eq!(bg[4].rect[0], 30.0);
         assert_eq!(bg[4].rect[2], 10.0);
         assert_eq!(glyphs.len(), 1);
+    }
+
+    #[test]
+    fn compute_row_hash_o1_selection_span_matches_forward_and_reversed() {
+        let config = test_config();
+        let row = std::sync::Arc::new(vec![CellSnapshot::default(); 240]);
+        let snapshot = RenderSnapshot {
+            cols: 240,
+            rows: 4,
+            cursor: crate::cursor::CursorSnapshot {
+                x: 0,
+                y: 0,
+                visible: false,
+                blinking: false,
+                wide_tail: false,
+                visual_style: CursorVisualStyle::Block,
+            },
+            grid: vec![row.clone(), row.clone(), row.clone(), row],
+            images: Vec::new(),
+        };
+        let fwd = SelectionSnapshot {
+            start_col: 10,
+            start_row: 1,
+            end_col: 20,
+            end_row: 2,
+        };
+        let rev = SelectionSnapshot {
+            start_col: 20,
+            start_row: 2,
+            end_col: 10,
+            end_row: 1,
+        };
+        for r in 0..4 {
+            assert_eq!(
+                compute_row_hash(r, &snapshot, Some(&fwd), &config),
+                compute_row_hash(r, &snapshot, Some(&rev), &config)
+            );
+        }
+        assert_ne!(
+            compute_row_hash(1, &snapshot, Some(&fwd), &config),
+            compute_row_hash(0, &snapshot, Some(&fwd), &config)
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_compute_row_hash_240x80() {
+        let config = test_config();
+        let mut cell = CellSnapshot::default();
+        cell.text = "A".into();
+        let grid = vec![std::sync::Arc::new(vec![cell; 240]); 80];
+        let snapshot = RenderSnapshot {
+            cols: 240,
+            rows: 80,
+            cursor: crate::cursor::CursorSnapshot {
+                x: 5,
+                y: 5,
+                visible: true,
+                blinking: false,
+                wide_tail: false,
+                visual_style: CursorVisualStyle::Block,
+            },
+            grid,
+            images: Vec::new(),
+        };
+        let sel = SelectionSnapshot {
+            start_col: 10,
+            start_row: 2,
+            end_col: 120,
+            end_row: 60,
+        };
+        let start = std::time::Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..500 {
+            for r in 0..80 {
+                acc ^= compute_row_hash(r, &snapshot, Some(&sel), &config);
+            }
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH compute_row_hash_240x80_500frames elapsed_ms={elapsed_ms:.2} sink={acc}"
+        );
     }
 }

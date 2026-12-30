@@ -364,6 +364,29 @@ fn json_result(
     }
 }
 
+const REGEX_CACHE_CAP: usize = 64;
+
+/// Compiles `pattern` with a bounded process-local cache (capped at 64 entries).
+pub(super) fn compile_cached_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, regex::Regex>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let hit = {
+        let guard = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.get(pattern).cloned()
+    };
+    if let Some(re) = hit {
+        return Ok(re);
+    }
+    let compiled = regex::Regex::new(pattern)?;
+    let mut guard = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
+    if guard.len() >= REGEX_CACHE_CAP && !guard.contains_key(pattern) {
+        guard.clear();
+    }
+    guard.insert(pattern.to_owned(), compiled.clone());
+    Ok(compiled)
+}
+
 /// A command check's result from how it ended: (succeeded, the exit shown, stdout), or why it
 /// did not run.
 fn command_result(
@@ -377,7 +400,7 @@ fn command_result(
             passed: stdout_regex.is_none_or(|pattern| {
                 // An end anchor does not match before a final newline, so the output counts
                 // without it too.
-                regex::Regex::new(pattern)
+                compile_cached_regex(pattern)
                     .is_ok_and(|re| re.is_match(&stdout) || re.is_match(stdout.trim_end()))
             }),
             detail: stdout.trim().to_owned(),
@@ -832,7 +855,9 @@ impl NetworkChecks for ProcessChecks {
                 let code: u16 = code.trim().parse().unwrap_or(0);
                 let body: String = body.chars().take(HTTP_BODY_MAX).collect();
                 let matched = match body_regex {
-                    Some(pattern) => regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&body)),
+                    Some(pattern) => {
+                        compile_cached_regex(pattern).is_ok_and(|re| re.is_match(&body))
+                    }
                     None => true,
                 };
                 SignalResult {
@@ -951,5 +976,70 @@ async fn check_one(signal: &DoneSignal, cwd: &Path) -> SignalResult {
             passed: false,
             detail: "not checked by the in-process hub".into(),
         },
+    }
+}
+
+#[cfg(test)]
+mod regex_cache_tests {
+    use super::*;
+
+    #[test]
+    fn compile_cached_regex_caches_hits_evicts_past_cap_and_rejects_invalid() {
+        let re1 = compile_cached_regex(r"^status:\s+ok$").expect("valid regex");
+        assert!(re1.is_match("status: ok"));
+        assert!(!re1.is_match("status: fail"));
+
+        // Second lookup hits the cache cleanly and preserves exact matching.
+        let re2 = compile_cached_regex(r"^status:\s+ok$").expect("cached regex");
+        assert!(re2.is_match("status: ok"));
+
+        // Invalid regexes return Err without poisoning or caching bad entries.
+        assert!(compile_cached_regex(r"[unclosed").is_err());
+
+        // Exceeding the 64-entry cap evicts cleanly without panicking or unbounded growth.
+        for i in 0..80 {
+            let pat = format!(r"^lane-signal-pattern-{i}-[0-9]+$");
+            let re = compile_cached_regex(&pat).expect("dynamic regex");
+            assert!(re.is_match(&format!("lane-signal-pattern-{i}-42")));
+        }
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_signal_regex_cache() {
+        let patterns = [
+            r"^ok:\s+[0-9]+\s+tests\s+passed$",
+            r"BUILD\s+SUCCEEDED\s+in\s+[0-9.]+s",
+            r"deployed\s+version=[a-z0-9._-]+",
+            r"exit_code=0\b.*artifacts=[0-9]+",
+        ];
+        let sample = "ok: 128 tests passed";
+        let iters = 2_000usize;
+
+        let t0 = std::time::Instant::now();
+        let mut uncached_hits = 0usize;
+        for i in 0..iters {
+            let re = regex::Regex::new(patterns[i % patterns.len()]).expect("regex");
+            if re.is_match(sample) {
+                uncached_hits += 1;
+            }
+        }
+        let uncached_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let mut cached_hits = 0usize;
+        for i in 0..iters {
+            let re = compile_cached_regex(patterns[i % patterns.len()]).expect("cached");
+            if re.is_match(sample) {
+                cached_hits += 1;
+            }
+        }
+        let cached_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(uncached_hits, cached_hits);
+        println!(
+            "10WH_BENCH signal_regex_cache iters={iters} uncached_ms={uncached_ms:.2} cached_ms={cached_ms:.2} speedup={:.1}x",
+            uncached_ms / cached_ms.max(0.001)
+        );
     }
 }

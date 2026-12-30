@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::atlas::{GlyphAtlas, PreparedGlyphs};
 use super::instances::{
-    build_row_instances, compute_row_hash, compute_row_meta_hash, RowCacheEntry,
+    build_row_instances_impl, compute_row_hash, compute_row_meta_hash, RowCacheEntry,
 };
 use super::pipeline::{GlyphInstance, RectInstance};
 use super::types::{RendererConfig, SelectionSnapshot};
@@ -15,6 +15,7 @@ use crate::snapshot::RenderSnapshot;
 pub struct RowCacheManager {
     entries: Vec<RowCacheEntry>,
     last_atlas_generation: u64,
+    live_glyphs_changed: bool,
     scratch_bg: Vec<RectInstance>,
     scratch_glyph: Vec<GlyphInstance>,
     flattened_valid: bool,
@@ -63,6 +64,7 @@ impl RowCacheManager {
         Self {
             entries: Vec::new(),
             last_atlas_generation: 0,
+            live_glyphs_changed: false,
             scratch_bg: Vec::new(),
             scratch_glyph: Vec::new(),
             flattened_valid: false,
@@ -87,6 +89,20 @@ impl RowCacheManager {
         self.version
     }
 
+    /// True if the last `update_and_flatten` call changed the set of resident glyph hashes
+    /// across any visible row (or reset the row cache after resize / atlas generation change).
+    pub fn live_glyphs_changed(&self) -> bool {
+        self.live_glyphs_changed
+    }
+
+    /// Yields precomputed, per-row deduplicated atlas key hashes for every visible row.
+    /// Zero SipHash or HashMap lookups are performed here.
+    pub fn live_glyph_hashes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.glyph_hashes.iter().copied())
+    }
+
     pub fn update_and_flatten(
         &mut self,
         snapshot: &RenderSnapshot,
@@ -96,15 +112,19 @@ impl RowCacheManager {
         queue: &wgpu::Queue,
         prepared: Option<&PreparedGlyphs>,
     ) -> Result<(u16, u16), NativeTerminalError> {
+        self.live_glyphs_changed = false;
+
         if atlas.generation != self.last_atlas_generation {
             self.entries.clear();
             self.last_atlas_generation = atlas.generation;
             self.flattened_valid = false;
+            self.live_glyphs_changed = true;
         }
 
         if self.entries.len() != snapshot.rows as usize {
             self.entries = vec![RowCacheEntry::default(); snapshot.rows as usize];
             self.flattened_valid = false;
+            self.live_glyphs_changed = true;
         }
 
         let mut rebuilt: u16 = 0;
@@ -154,18 +174,32 @@ impl RowCacheManager {
                 touch_entry_layers(cached, atlas);
                 reused += 1;
             } else {
-                let (bg, glyph) = match build_row_instances(
-                    row, snapshot, selection, config, atlas, queue, prepared,
+                let mut glyph_hashes = Vec::new();
+                let (bg, glyph) = match build_row_instances_impl(
+                    row,
+                    snapshot,
+                    selection,
+                    config,
+                    atlas,
+                    queue,
+                    prepared,
+                    Some(&mut glyph_hashes),
                 ) {
                     Ok(instances) => instances,
                     Err(error) => {
                         // Earlier rows in this attempt may already have been cached.
                         self.entries.clear();
                         self.flattened_valid = false;
+                        self.live_glyphs_changed = true;
                         return Err(error);
                     }
                 };
                 let (atlas_layer_mask, atlas_layer_overflow) = compute_layer_mask(&glyph);
+                glyph_hashes.sort_unstable();
+                glyph_hashes.dedup();
+                if glyph_hashes != self.entries[row_idx].glyph_hashes {
+                    self.live_glyphs_changed = true;
+                }
                 self.entries[row_idx] = RowCacheEntry {
                     hash: row_hash,
                     row_arc: row_arc.map(Arc::downgrade),
@@ -174,6 +208,7 @@ impl RowCacheManager {
                     atlas_layer_overflow,
                     bg_instances: bg,
                     glyph_instances: glyph,
+                    glyph_hashes,
                 };
                 rebuilt += 1;
             }

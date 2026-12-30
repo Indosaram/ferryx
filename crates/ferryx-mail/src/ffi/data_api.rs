@@ -167,6 +167,50 @@ pub extern "C" fn MahoMailListVipContacts(
     })
 }
 
+pub(crate) fn populate_contacts_from_history(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+) -> rusqlite::Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let before_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM contacts WHERE account_id = ?1",
+        params![account_id],
+        |row| row.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO contacts (id, account_id, email, name, frequency, last_contacted_at, is_vip)
+         SELECT
+             lower(
+                 hex(randomblob(4)) || '-' ||
+                 hex(randomblob(2)) || '-' ||
+                 '4' || substr(hex(randomblob(2)), 2) || '-' ||
+                 substr('89ab', abs(random()) % 4 + 1, 1) || substr(hex(randomblob(2)), 2) || '-' ||
+                 hex(randomblob(6))
+             ),
+             ?1,
+             from_address,
+             from_name,
+             COUNT(*),
+             MAX(date),
+             0
+         FROM emails
+         WHERE account_id = ?1 AND from_address != '' AND from_address IS NOT NULL
+         GROUP BY from_address
+         ON CONFLICT(account_id, email) DO UPDATE SET
+             frequency = excluded.frequency,
+             last_contacted_at = excluded.last_contacted_at,
+             updated_at = datetime('now')",
+        params![account_id],
+    )?;
+    let after_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM contacts WHERE account_id = ?1",
+        params![account_id],
+        |row| row.get(0),
+    )?;
+    tx.commit()?;
+    Ok(after_count.saturating_sub(before_count) as usize)
+}
+
 #[no_mangle]
 pub extern "C" fn MahoMailPopulateContactsFromHistory(
     account_id: *const c_char,
@@ -183,49 +227,7 @@ pub extern "C" fn MahoMailPopulateContactsFromHistory(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-
-                let mut stmt = conn.prepare(
-                    "SELECT from_address, from_name, COUNT(*) as freq, MAX(date) as last_date
-                     FROM emails
-                     WHERE account_id = ?1 AND from_address != '' AND from_address IS NOT NULL
-                     GROUP BY from_address",
-                )?;
-
-                let senders: Vec<(String, Option<String>, i64, Option<String>)> = stmt
-                    .query_map(params![account_id], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                    })?
-                    .filter_map(|r| r.ok())
-                    .collect();
-
-                let mut inserted = 0usize;
-
-                for (email, name, freq, last_date) in &senders {
-                    let exists: bool = conn
-                        .query_row(
-                            "SELECT COUNT(*) > 0 FROM contacts WHERE account_id = ?1 AND email = ?2",
-                            params![account_id, email],
-                            |row| row.get(0),
-                        )
-                        .unwrap_or(false);
-
-                    if exists {
-                        conn.execute(
-                            "UPDATE contacts SET frequency = ?1, last_contacted_at = ?2, updated_at = datetime('now')
-                             WHERE account_id = ?3 AND email = ?4",
-                            params![freq, last_date, account_id, email],
-                        )?;
-                    } else {
-                        let id = Uuid::new_v4().to_string();
-                        conn.execute(
-                            "INSERT INTO contacts (id, account_id, email, name, frequency, last_contacted_at, is_vip)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
-                            params![id, account_id, email, name, freq, last_date],
-                        )?;
-                        inserted += 1;
-                    }
-                }
-
+                let inserted = populate_contacts_from_history(&conn, &account_id)?;
                 Ok(inserted)
             })
         })
@@ -1101,5 +1103,119 @@ mod tests {
         ));
         let (ok, _) = capture.wait(5000).expect("callback fired");
         assert!(ok);
+    }
+
+    #[test]
+    fn populate_contacts_from_history_upserts_and_preserves_existing_metadata() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let conn = pool.get().unwrap();
+
+        // Seed an existing VIP contact with custom name.
+        conn.execute(
+            "INSERT INTO contacts (id, account_id, email, name, frequency, last_contacted_at, is_vip)
+             VALUES ('vip-contact-1', 'acc1', 'alice@example.com', 'Custom Alice', 1, '2025-01-01T00:00:00Z', 1)",
+            [],
+        )
+        .unwrap();
+
+        // Seed emails: 2 from existing Alice, 1 from new Bob, 1 empty sender.
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, from_name, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+             VALUES ('c-em1', 'acc1', 'fold1', 201, '<c1@ex>', 'Hi', 'alice@example.com', 'Alice A', '[]', '2026-01-01T00:00:00Z', 'Hi', 0, 0, 0, 0, 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, from_name, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+             VALUES ('c-em2', 'acc1', 'fold1', 202, '<c2@ex>', 'Hi 2', 'alice@example.com', 'Alice B', '[]', '2026-06-01T00:00:00Z', 'Hi 2', 0, 0, 0, 0, 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, from_name, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+             VALUES ('c-em3', 'acc1', 'fold1', 203, '<c3@ex>', 'Hello', 'bob@example.com', 'Bob', '[]', '2026-05-01T00:00:00Z', 'Hello', 0, 0, 0, 0, 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, from_name, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+             VALUES ('c-em4', 'acc1', 'fold1', 204, '<c4@ex>', 'Blank', '', 'Empty', '[]', '2026-05-01T00:00:00Z', 'Blank', 0, 0, 0, 0, 10)",
+            [],
+        )
+        .unwrap();
+
+        let inserted_first = populate_contacts_from_history(&conn, "acc1").unwrap();
+        // pool_with_seeded_data also seeds em1/em2 senders plus bob@example.com; alice already existed.
+        assert!(inserted_first >= 1);
+
+        // Existing VIP contact kept id, custom name, and VIP status while updating frequency & date.
+        let (id, name, freq, last_date, is_vip): (
+            String,
+            Option<String>,
+            i64,
+            Option<String>,
+            bool,
+        ) = conn
+            .query_row(
+                "SELECT id, name, frequency, last_contacted_at, is_vip
+                 FROM contacts WHERE account_id = 'acc1' AND email = 'alice@example.com'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(id, "vip-contact-1");
+        assert_eq!(name.as_deref(), Some("Custom Alice"));
+        assert_eq!(freq, 2);
+        assert_eq!(last_date.as_deref(), Some("2026-06-01T00:00:00Z"));
+        assert!(is_vip);
+
+        // Newly inserted Bob got a valid UUID v4 id.
+        let bob_id: String = conn
+            .query_row(
+                "SELECT id FROM contacts WHERE account_id = 'acc1' AND email = 'bob@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(Uuid::parse_str(&bob_id).is_ok(), "invalid uuid: {bob_id}");
+
+        // Second run is idempotent and inserts 0 new contacts.
+        let inserted_second = populate_contacts_from_history(&conn, "acc1").unwrap();
+        assert_eq!(inserted_second, 0);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_populate_contacts_upsert() {
+        let pool = crate::test_support::pool_with_seeded_data();
+        let conn = pool.get().unwrap();
+
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..5000_i64 {
+                let sender_idx = i % 1000;
+                tx.execute(
+                    "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, from_name, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+                     VALUES (?1, 'acc1', 'fold1', ?2, ?3, 'Subj', ?4, ?5, '[]', '2026-06-01T00:00:00Z', 'Snip', 0, 0, 0, 0, 64)",
+                    params![
+                        format!("cb-{i}"),
+                        50_000 + i,
+                        format!("<cb-{i}@example.com>"),
+                        format!("sender{sender_idx}@example.com"),
+                        format!("Sender {sender_idx}")
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let t0 = Instant::now();
+        let inserted = populate_contacts_from_history(&conn, "acc1").unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(inserted >= 1000);
+        println!(
+            "10WH_BENCH populate_contacts_upsert emails=5000 senders=1000 inserted={inserted} elapsed_ms={elapsed_ms:.3}"
+        );
     }
 }
