@@ -1377,6 +1377,11 @@ fn sync_envelopes_with_cursor(
         let existing = existing_uids(&transaction, &folder.id, &merged)?;
         merged.retain(|env| !existing.contains(&env.uid));
     }
+    let mut pending_uids = ferryx_mail_core::services::offline_queue::pending_mail_mutation_uids(
+        &transaction,
+        account_id,
+        &current_folder.path,
+    )?;
     let (inserted, arrivals, pending_screened) = insert_envelopes_with_arrivals_inner(
         &transaction,
         account_id,
@@ -1384,7 +1389,17 @@ fn sync_envelopes_with_cursor(
         &merged,
         server_uid_validity,
         baseline_end,
+        Some(&pending_uids),
+        false,
     )?;
+    if inserted > 0 && (reconciliation.is_some() || flag_snapshot.is_some()) {
+        // Incoming mail rules may have queued new mutations on freshly inserted UIDs.
+        pending_uids = ferryx_mail_core::services::offline_queue::pending_mail_mutation_uids(
+            &transaction,
+            account_id,
+            &current_folder.path,
+        )?;
+    }
     if let Some(snapshot) = reconciliation {
         // The newest page covers the entire mailbox only when the mailbox's
         // EXISTS (from the same SELECT) fits in one page and the page holds
@@ -1406,29 +1421,29 @@ fn sync_envelopes_with_cursor(
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
         for uid in candidates {
-            if !present.contains(&uid)
-                && !ferryx_mail_core::services::offline_queue::has_pending_mail_mutation(
-                    &transaction,
-                    account_id,
-                    &folder.path,
-                    uid,
-                )?
-            {
+            if !present.contains(&uid) && !pending_uids.contains(&uid) {
                 transaction.execute(
                     "DELETE FROM emails WHERE account_id=?1 AND folder_id=?2 AND uid=?3",
                     params![account_id, folder.id, uid],
                 )?;
             }
         }
-        transaction.execute(
-            "UPDATE folders SET total_count=(SELECT count(*) FROM emails WHERE folder_id=?1),
-             unread_count=(SELECT count(*) FROM emails WHERE folder_id=?1 AND is_read=0) WHERE id=?1",
-            [&folder.id],
-        )?;
     }
     if let Some(snapshot) = flag_snapshot {
-        reconciliation::apply(&transaction, folder, snapshot)?;
+        reconciliation::apply_with_options(
+            &transaction,
+            folder,
+            snapshot,
+            Some(&pending_uids),
+            false,
+        )?;
     }
+    // Recompute folder total & unread counts once at transaction end (covered by idx_emails_folder_read).
+    transaction.execute(
+        "UPDATE folders SET total_count=(SELECT count(*) FROM emails WHERE folder_id=?1),
+         unread_count=(SELECT count(*) FROM emails WHERE folder_id=?1 AND is_read=0) WHERE id=?1",
+        [&folder.id],
+    )?;
     let pending_count = if !pending_screened.is_empty() {
         crate::ffi::gatekeeper_api::pending_count_for_account(&transaction, account_id)
     } else {
@@ -1500,6 +1515,8 @@ fn insert_envelopes_with_arrivals(
         server_uid_validity,
         // Reports the rebuild's mail too.
         rebuilding_baseline.then_some(0),
+        None,
+        true,
     )?;
     Ok((inserted, arrivals))
 }
@@ -1516,6 +1533,7 @@ fn received_before(envelope: &ImapEnvelope, end_ms: i64) -> bool {
 
 /// `baseline_end` is set while the folder's first listing or a rebuild is stored: mail received
 /// before it is history, which no rule acts on and nothing announces.
+#[allow(clippy::too_many_arguments)]
 fn insert_envelopes_with_arrivals_inner(
     conn: &rusqlite::Connection,
     account_id: &str,
@@ -1523,6 +1541,8 @@ fn insert_envelopes_with_arrivals_inner(
     envelopes: &[ImapEnvelope],
     server_uid_validity: u32,
     baseline_end: Option<i64>,
+    preloaded_pending_uids: Option<&std::collections::HashSet<u32>>,
+    update_counts: bool,
 ) -> Result<(usize, Vec<NewMailArrival>, Vec<GatekeeperPendingArrival>)> {
     let rebuilding_baseline = baseline_end.is_some();
     let reset_required = folder.uid_validity != 0
@@ -1537,6 +1557,19 @@ fn insert_envelopes_with_arrivals_inner(
     }
 
     let existing_uids = existing_uids(conn, &folder.id, envelopes)?;
+    let owned_pending_uids;
+    let pending_uids = match preloaded_pending_uids {
+        Some(set) => set,
+        None => {
+            owned_pending_uids =
+                ferryx_mail_core::services::offline_queue::pending_mail_mutation_uids(
+                    conn,
+                    account_id,
+                    &folder.path,
+                )?;
+            &owned_pending_uids
+        }
+    };
     let effective_uid_validity = if server_uid_validity == 0 {
         folder.uid_validity
     } else {
@@ -1562,12 +1595,7 @@ fn insert_envelopes_with_arrivals_inner(
         if env.uid > max_uid {
             max_uid = env.uid;
         }
-        if ferryx_mail_core::services::offline_queue::has_pending_mail_mutation(
-            conn,
-            account_id,
-            &folder.path,
-            env.uid,
-        )? {
+        if pending_uids.contains(&env.uid) {
             // What the server holds now is read again once the change is settled.
             store::request_reread(conn, account_id, &folder.path, env.uid.into(), None)?;
             continue;
@@ -1575,7 +1603,7 @@ fn insert_envelopes_with_arrivals_inner(
         if existing_uids.contains(&env.uid) {
             conn.execute(
                 "UPDATE emails SET is_read = ?1, is_starred = ?2
-                 WHERE folder_id = ?3 AND uid = ?4",
+                 WHERE folder_id = ?3 AND uid = ?4 AND (is_read != ?1 OR is_starred != ?2)",
                 params![
                     env.flags.iter().any(|flag| flag.contains("Seen")),
                     env.flags.iter().any(|flag| flag.contains("Flagged")),
@@ -1747,12 +1775,19 @@ fn insert_envelopes_with_arrivals_inner(
             }
         }
     }
-    conn.execute(
-        "UPDATE folders SET total_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1),
-             unread_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1 AND is_read = 0),
-             last_synced_uid = ?2, uid_validity = ?3 WHERE id = ?1",
-        params![folder.id, max_uid as i64, effective_uid_validity as i64],
-    )?;
+    if update_counts {
+        conn.execute(
+            "UPDATE folders SET total_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1),
+                 unread_count = (SELECT COUNT(*) FROM emails WHERE folder_id = ?1 AND is_read = 0),
+                 last_synced_uid = ?2, uid_validity = ?3 WHERE id = ?1",
+            params![folder.id, max_uid as i64, effective_uid_validity as i64],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE folders SET last_synced_uid = ?2, uid_validity = ?3 WHERE id = ?1",
+            params![folder.id, max_uid as i64, effective_uid_validity as i64],
+        )?;
+    }
     Ok((inserted, arrivals, gatekeeper_pending))
 }
 
