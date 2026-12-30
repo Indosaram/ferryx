@@ -59,6 +59,8 @@ struct FolderFetchResult {
     flag_snapshot: Option<reconciliation::Snapshot>,
     /// Set for backends that list by cursor rather than by UID.
     cursor: Option<CursorUpdate>,
+    /// True when `ListRange::Before(oldest_uid)` returned empty with a matching epoch.
+    history_exhausted_now: bool,
 }
 
 struct CursorUpdate {
@@ -118,6 +120,7 @@ fn fetch_by_cursor(
             to: list.sync_state,
             removed: list.removed,
         }),
+        history_exhausted_now: false,
     })
 }
 
@@ -467,14 +470,16 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
     })
     .await?;
 
-    let (folder_metadata, resolved) = list_remote_folders(Arc::clone(&ctx), resolved, None).await?;
+    let (folder_metadata, resolved, folder_ids) =
+        list_remote_folders(Arc::clone(&ctx), resolved, None).await?;
+    let folder_ids = folder_ids.map(Arc::new);
     let folders = store_folder_list(Arc::clone(&ctx), account_id.clone(), folder_metadata).await?;
 
     let mut pending = FuturesUnordered::new();
     for folder in folders {
         let ctx = Arc::clone(&ctx);
         let resolved = resolved.clone();
-        pending.push(sync_folder(ctx, resolved, folder));
+        pending.push(sync_folder(ctx, resolved, folder, folder_ids.clone()));
     }
 
     let mut inserted = 0usize;
@@ -483,7 +488,12 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
         inserted += folder_inserted;
         emit_arrivals(&ctx, &account_id, &folder, folder_inserted, arrivals).await;
         if let Some(next) = unfinished_listing(Arc::clone(&ctx), folder).await? {
-            pending.push(sync_folder(Arc::clone(&ctx), resolved.clone(), next));
+            pending.push(sync_folder(
+                Arc::clone(&ctx),
+                resolved.clone(),
+                next,
+                folder_ids.clone(),
+            ));
         }
     }
     Ok(inserted)
@@ -496,14 +506,16 @@ async fn list_remote_folders(
 ) -> Result<(
     Vec<ferryx_mail_core::folder_normalize::FolderMetadata>,
     AccountAuth,
+    Option<std::collections::HashMap<String, String>>,
 )> {
     spawn_blocking_result("folder fetch", move || {
         ferryx_mail_core::imap_client::with_socket_deadline(deadline, || {
             let mut client =
                 connect_mailbox_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?;
             let folders = client.list_folders();
+            let folder_ids = client.take_folder_ids();
             safe_logout(client);
-            Ok((folders?, resolved))
+            Ok((folders?, resolved, folder_ids))
         })
     })
     .await
@@ -918,11 +930,12 @@ async fn sync_account_receive_only_pass(
     )
     .await?;
 
-    let (folder_metadata, resolved) = before(
+    let (folder_metadata, resolved, folder_ids) = before(
         deadline,
         list_remote_folders(Arc::clone(&ctx), resolved, Some(deadline)),
     )
     .await?;
+    let folder_ids = folder_ids.map(Arc::new);
     let mut folders =
         store_folder_list(Arc::clone(&ctx), account_id.clone(), folder_metadata).await?;
     // Inbox first; then folders an earlier, cut-short pass never reached.
@@ -949,7 +962,16 @@ async fn sync_account_receive_only_pass(
                 )
             })
         };
-        sync_folder_until(&ctx, deadline, &resolved, folder, connect, outcome).await?;
+        sync_folder_until(
+            &ctx,
+            deadline,
+            &resolved,
+            folder,
+            folder_ids.clone(),
+            connect,
+            outcome,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -962,6 +984,7 @@ async fn sync_folder_until<B, F>(
     deadline: std::time::Instant,
     resolved: &AccountAuth,
     folder: FolderSyncTarget,
+    folder_ids: Option<Arc<std::collections::HashMap<String, String>>>,
     connect: F,
     outcome: &mut AccountRunOutcome,
 ) -> Result<()>
@@ -971,7 +994,13 @@ where
 {
     let mut unfinished = Some(folder);
     while let Some(folder) = unfinished {
-        let fetch = fetch_folder(Arc::clone(ctx), resolved.clone(), folder, connect.clone());
+        let fetch = fetch_folder(
+            Arc::clone(ctx),
+            resolved.clone(),
+            folder,
+            folder_ids.clone(),
+            connect.clone(),
+        );
         let fetched = before(deadline, fetch).await?;
         let (folder, inserted, arrivals) = store_folder(Arc::clone(ctx), fetched).await?;
         outcome.inserted += inserted;
@@ -1002,17 +1031,25 @@ async fn sync_folder(
     ctx: Arc<AppCtx>,
     resolved: AccountAuth,
     folder: FolderSyncTarget,
+    folder_ids: Option<Arc<std::collections::HashMap<String, String>>>,
 ) -> Result<(FolderSyncTarget, usize, Vec<NewMailArrival>)> {
     let connect_ctx = Arc::clone(&ctx);
-    sync_folder_with_connector(ctx, resolved, folder, move |auth| {
-        let mut auth_copy = auth.clone();
-        connect_mailbox_with_retry_pooled(
-            &connect_ctx.pool,
-            &connect_ctx.credential_key,
-            &mut auth_copy,
-        )
-    })
-    .await
+    let fetched = fetch_folder(
+        Arc::clone(&ctx),
+        resolved,
+        folder,
+        folder_ids,
+        move |auth| {
+            let mut auth_copy = auth.clone();
+            connect_mailbox_with_retry_pooled(
+                &connect_ctx.pool,
+                &connect_ctx.credential_key,
+                &mut auth_copy,
+            )
+        },
+    )
+    .await?;
+    store_folder(ctx, fetched).await
 }
 
 /// The folder to list again when only a part of its first listing is stored.
@@ -1053,7 +1090,7 @@ where
     B: Into<Box<dyn MailboxBackend>>,
     F: FnOnce(&AccountAuth) -> Result<B> + Send + 'static,
 {
-    let fetched = fetch_folder(Arc::clone(&ctx), resolved, folder, connect).await?;
+    let fetched = fetch_folder(Arc::clone(&ctx), resolved, folder, None, connect).await?;
     store_folder(ctx, fetched).await
 }
 
@@ -1071,6 +1108,7 @@ async fn fetch_folder<B, F>(
     ctx: Arc<AppCtx>,
     resolved: AccountAuth,
     folder: FolderSyncTarget,
+    folder_ids: Option<Arc<std::collections::HashMap<String, String>>>,
     connect: F,
 ) -> Result<FetchedFolder>
 where
@@ -1089,15 +1127,22 @@ where
         let conn = history_pool
             .get()
             .map_err(|error| MailFfiError::Pool(error.to_string()))?;
-        let oldest_uid: Option<u32> = conn.query_row(
-            "SELECT MIN(uid) FROM emails WHERE account_id=?1 AND folder_id=?2 AND uid>0",
-            params![resolved.account.id, fetched_folder.id],
-            |row| row.get(0),
-        )?;
+        let (oldest_uid, history_exhausted): (Option<u32>, bool) = conn
+            .query_row(
+                "SELECT (SELECT MIN(uid) FROM emails WHERE account_id=?1 AND folder_id=?2 AND uid>0), \
+                        COALESCE(history_exhausted, 0) \
+                 FROM folders WHERE id=?2 AND account_id=?1",
+                params![resolved.account.id, fetched_folder.id],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+            )
+            .unwrap_or((None, false));
         let flag_selection = reconciliation::select(&conn, &fetched_folder)?;
         let cursor = store::load_cursor(&conn, &fetched_folder.id)?;
         drop(conn);
         let mut client: Box<dyn MailboxBackend> = connect(&resolved)?.into();
+        if let Some(ids) = folder_ids.as_deref() {
+            client.seed_folder_ids(ids);
+        }
         if !client.lists_by_uid() {
             let fetched = fetch_by_cursor(client.as_mut(), fetched_folder, cursor);
             safe_logout(client);
@@ -1134,7 +1179,8 @@ where
                 "mailbox epoch changed during reconciliation".into(),
             ));
         }
-        if !reset_required && fetched_folder.uid_validity != 0 {
+        let mut history_exhausted_now = false;
+        if !reset_required && fetched_folder.uid_validity != 0 && !history_exhausted {
             if let Some(oldest_uid) = oldest_uid.filter(|uid| *uid > 1) {
                 let older = client.list_messages(
                     &fetched_folder.path,
@@ -1146,6 +1192,9 @@ where
                     return Err(MailFfiError::Internal(
                         "mailbox epoch changed during history fetch".into(),
                     ));
+                }
+                if history.is_empty() {
+                    history_exhausted_now = true;
                 }
                 envelopes.extend(history);
             }
@@ -1170,6 +1219,7 @@ where
             reconciliation_exists,
             flag_snapshot: flag_snapshot.transpose()?,
             cursor: None,
+            history_exhausted_now,
         })
     })
     .await?;
@@ -1193,12 +1243,14 @@ async fn store_folder(
         _permit,
     } = fetched;
     let result_folder = fetched.folder.clone();
+    let history_exhausted_now = fetched.history_exhausted_now;
+    let folder_id_for_exhausted = fetched.folder.id.clone();
     let (inserted, arrivals) = spawn_blocking_result("message batch write", move || {
         let mut conn = ctx
             .pool
             .get()
             .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        sync_envelopes_with_cursor(
+        let outcome = sync_envelopes_with_cursor(
             &mut conn,
             &account_id,
             &fetched.folder,
@@ -1211,7 +1263,14 @@ async fn store_folder(
             fetched.flag_snapshot.as_ref(),
             Some(fetched.reconciliation_exists),
             fetched.cursor.as_ref(),
-        )
+        )?;
+        if history_exhausted_now {
+            let _ = conn.execute(
+                "UPDATE folders SET history_exhausted = 1 WHERE id = ?1",
+                [&folder_id_for_exhausted],
+            );
+        }
+        Ok(outcome)
     })
     .await?;
     if inserted > 0 {
@@ -1543,8 +1602,11 @@ fn insert_envelopes_with_arrivals_inner(
         server_uid_validity
     };
     // Rule-generated outbox rows must capture the epoch of this fetched page.
+    // Reset history_exhausted whenever UIDVALIDITY changes so history is re-scanned.
     conn.execute(
-        "UPDATE folders SET uid_validity=?1 WHERE id=?2",
+        "UPDATE folders SET uid_validity=?1, \
+         history_exhausted = CASE WHEN uid_validity != 0 AND uid_validity != ?1 THEN 0 ELSE COALESCE(history_exhausted, 0) END \
+         WHERE id=?2",
         params![effective_uid_validity, folder.id],
     )?;
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();

@@ -494,6 +494,20 @@ impl<T: GraphTransport> MailboxBackend for GraphBackend<T> {
         self.load_folders()
     }
 
+    fn take_folder_ids(&mut self) -> Option<HashMap<String, String>> {
+        if self.folder_ids.is_empty() {
+            None
+        } else {
+            Some(self.folder_ids.clone())
+        }
+    }
+
+    fn seed_folder_ids(&mut self, ids: &HashMap<String, String>) {
+        if self.folder_ids.is_empty() {
+            self.folder_ids = ids.clone();
+        }
+    }
+
     fn folder_epoch(&mut self, _folder: &str) -> Result<u32, AppError> {
         Ok(EPOCH)
     }

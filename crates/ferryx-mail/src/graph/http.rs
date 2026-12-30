@@ -61,11 +61,15 @@ pub(crate) struct ReqwestGraph(reqwest::blocking::Client);
 
 impl ReqwestGraph {
     pub(crate) fn new() -> Result<Self, AppError> {
-        ferryx_mail_core::tls::http_blocking_client_builder()?
+        static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+        if let Some(client) = CLIENT.get() {
+            return Ok(Self(client.clone()));
+        }
+        let client = ferryx_mail_core::tls::http_blocking_client_builder()?
             .timeout(Duration::from_secs(120))
             .build()
-            .map(Self)
-            .map_err(|error| AppError::Network(format!("http client: {error}")))
+            .map_err(|error| AppError::Network(format!("http client: {error}")))?;
+        Ok(Self(CLIENT.get_or_init(|| client).clone()))
     }
 }
 

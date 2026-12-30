@@ -27,8 +27,53 @@ pub fn init_database(db_path: &Path) -> Result<Connection, AppError> {
     conn.execute_batch("PRAGMA temp_store=MEMORY;")?;
 
     migrations::run_migrations(&conn)?;
+    ensure_perf_schema(&conn)?;
 
     Ok(conn)
+}
+
+/// Applies idempotent performance indexes and additive columns without bumping
+/// the schema migration version number. Safe to run on every open, including
+/// legacy databases and partial-schema test fixtures.
+pub fn ensure_perf_schema(conn: &Connection) -> Result<(), AppError> {
+    let emails_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'emails')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if emails_exists {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_emails_account_message_id \
+                 ON emails(account_id, message_id) WHERE message_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_emails_account_in_reply_to \
+                 ON emails(account_id, in_reply_to) WHERE in_reply_to IS NOT NULL;",
+        )?;
+    }
+
+    let folders_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'folders')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if folders_exists {
+        let mut stmt = conn.prepare("PRAGMA table_info(folders)")?;
+        let has_history_exhausted = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "history_exhausted");
+        drop(stmt);
+        if !has_history_exhausted {
+            conn.execute_batch(
+                "ALTER TABLE folders ADD COLUMN history_exhausted INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 /// The one connection to a mail database, shared by every caller.
@@ -296,6 +341,7 @@ fn finish_pool_setup(conn: Connection, db_path: &Path) -> Result<SqlitePool, App
     .map_err(|e| db_step_error("connection pragmas", db_path, &e))?;
 
     migrations::run_migrations(&conn)?;
+    ensure_perf_schema(&conn)?;
 
     // Fold the schema the migrations just wrote into the database file itself.
     // With one long-lived connection nothing else would ever checkpoint, so the

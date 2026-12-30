@@ -74,10 +74,30 @@ async fn backfill_loop(
     token: CancellationToken,
     wake: Arc<tokio::sync::Notify>,
 ) {
+    let cached_client: Arc<std::sync::Mutex<Option<Box<dyn MailboxBackend>>>> =
+        Arc::new(std::sync::Mutex::new(None));
     run_backfill_loop(&account_id, &stop, &token, &wake, || {
-        backfill_batch(Arc::clone(&ctx), &account_id, Arc::clone(&stop))
+        let ctx = Arc::clone(&ctx);
+        let account_id = account_id.clone();
+        let stop = Arc::clone(&stop);
+        let cached = Arc::clone(&cached_client);
+        async move {
+            let taken = cached.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let (result, returned) = backfill_batch_reusing(ctx, &account_id, stop, taken).await?;
+            if let Some(client) = returned {
+                *cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
+            }
+            result
+        }
     })
     .await;
+    let leftover = cached_client
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(client) = leftover {
+        let _ = tokio::task::spawn_blocking(move || safe_logout(client)).await;
+    }
 }
 
 async fn run_backfill_loop<F, Fut>(
@@ -149,11 +169,12 @@ async fn run_backfill_loop<F, Fut>(
     }
 }
 
-async fn backfill_batch(
+async fn backfill_batch_reusing(
     ctx: Arc<AppCtx>,
     account_id: &str,
     stop: Arc<AtomicBool>,
-) -> Result<usize> {
+    cached: Option<Box<dyn MailboxBackend>>,
+) -> Result<(Result<usize>, Option<Box<dyn MailboxBackend>>)> {
     let account_id = account_id.to_string();
     tokio::task::spawn_blocking(move || {
         let worker = BackfillWorker {
@@ -161,10 +182,34 @@ async fn backfill_batch(
             account_id: &account_id,
             stop: &stop,
         };
-        backfill_batch_with_connector(&ctx, &worker, connect_mailbox)
+        let mut session = cached;
+        let result = backfill_batch_with_session(&ctx, &worker, &mut session, connect_mailbox);
+        let keep_open = matches!(result, Ok(n) if n > 0) && !stop.load(Ordering::SeqCst);
+        let returned = if keep_open {
+            session.take().filter(|c| !c.is_connection_broken())
+        } else {
+            if let Some(client) = session.take() {
+                safe_logout(client);
+            }
+            None
+        };
+        Ok((result, returned))
     })
     .await
     .map_err(|e| MailFfiError::Internal(format!("backfill join error: {e}")))?
+}
+
+#[allow(dead_code)]
+async fn backfill_batch(
+    ctx: Arc<AppCtx>,
+    account_id: &str,
+    stop: Arc<AtomicBool>,
+) -> Result<usize> {
+    let (result, client) = backfill_batch_reusing(ctx, account_id, stop, None).await?;
+    if let Some(client) = client {
+        let _ = tokio::task::spawn_blocking(move || safe_logout(client)).await;
+    }
+    result
 }
 
 struct BackfillWorker<'a> {
@@ -176,6 +221,20 @@ struct BackfillWorker<'a> {
 fn backfill_batch_with_connector<B: Into<Box<dyn MailboxBackend>>>(
     ctx: &AppCtx,
     worker: &BackfillWorker<'_>,
+    connect: impl FnOnce(&crate::account::AccountAuth) -> Result<B>,
+) -> Result<usize> {
+    let mut session = None;
+    let result = backfill_batch_with_session(ctx, worker, &mut session, connect);
+    if let Some(client) = session.take() {
+        safe_logout(client);
+    }
+    result
+}
+
+fn backfill_batch_with_session<B: Into<Box<dyn MailboxBackend>>>(
+    ctx: &AppCtx,
+    worker: &BackfillWorker<'_>,
+    session: &mut Option<Box<dyn MailboxBackend>>,
     connect: impl FnOnce(&crate::account::AccountAuth) -> Result<B>,
 ) -> Result<usize> {
     if worker.stop.load(Ordering::SeqCst) {
@@ -224,83 +283,149 @@ fn backfill_batch_with_connector<B: Into<Box<dyn MailboxBackend>>>(
             })
             .collect::<Result<Vec<_>>>()
     })?;
-    // Outside the lease: an OAuth2 refresh is an HTTP round trip (B6).
-    let resolved = resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, worker.account_id)?;
-    let mut client: Box<dyn MailboxBackend> = connect(&resolved)?.into();
-    let result = (|| -> Result<usize> {
-        let mut fetched = 0usize;
-        for (email_id, folder_id, folder_path, message, epoch) in identities {
-            if worker.stop.load(Ordering::SeqCst) {
-                break;
-            }
-            if client.folder_epoch(&folder_path)? != epoch {
-                return Err(MailFfiError::Internal(
-                    "mailbox epoch changed before body fetch".into(),
-                ));
-            }
-            let body = client.fetch_body(&folder_path, &message)?;
-            let uid = message.uid;
-            let committed =
-                worker
-                    .registry
-                    .with_backfill_commit(worker.account_id, worker.stop, || {
-                        let mut conn = ctx
-                            .pool
-                            .get()
-                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                        let transaction = conn
-                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                        let current: bool = transaction.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM emails e JOIN folders f
-                         ON e.folder_id=f.id AND e.account_id=f.account_id
-                         WHERE e.id=?1 AND e.account_id=?2 AND e.folder_id=?3
-                         AND e.uid=?4 AND f.path=?5 AND f.uid_validity=?6)",
-                            rusqlite::params![
-                                email_id,
-                                worker.account_id,
-                                folder_id,
-                                uid,
-                                folder_path,
-                                epoch
-                            ],
-                            |row| row.get(0),
-                        )?;
-                        if !current {
-                            return Err(MailFfiError::Internal(
-                                "mailbox identity changed during body fetch".into(),
-                            ));
-                        }
-                        match body {
-                            Some(body) => {
-                                ferryx_mail_core::services::email::update_email_body(
-                                    &transaction,
-                                    &email_id,
-                                    body.body_text,
-                                    body.body_html,
-                                )?;
-                            }
-                            None => {
-                                let now =
-                                    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-                                transaction.execute(
-                                    "UPDATE emails SET body_fetched_at = ?1 WHERE id = ?2",
-                                    rusqlite::params![now, email_id],
-                                )?;
-                            }
-                        }
-                        transaction.commit()?;
-                        Ok(())
-                    })?;
-            if committed.is_none() {
-                break;
-            }
-            crate::ffi::otp_api::maybe_emit_otp_for_email(ctx, worker.account_id, &email_id);
-            fetched += 1;
+
+    if session
+        .as_ref()
+        .is_some_and(|client| client.is_connection_broken())
+    {
+        if let Some(dead) = session.take() {
+            safe_logout(dead);
         }
-        Ok(fetched)
-    })();
-    safe_logout(client);
-    result
+    }
+    if session.is_none() {
+        // Outside the lease: an OAuth2 refresh is an HTTP round trip (B6).
+        let resolved =
+            resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, worker.account_id)?;
+        *session = Some(connect(&resolved)?.into());
+    }
+    let client = session
+        .as_mut()
+        .ok_or_else(|| MailFfiError::Internal("backfill session unavailable".into()))?;
+
+    type HydratedRow = (
+        String,
+        String,
+        String,
+        u32,
+        u32,
+        Option<ferryx_mail_core::imap_client::BodyFetchWithMdn>,
+    );
+    let mut hydrated: Vec<HydratedRow> = Vec::with_capacity(identities.len());
+
+    // Group UID-addressed (IMAP) messages by (folder_path, epoch) for chunked
+    // UID FETCH; keep remote_id-addressed (Graph/EWS) messages per-message.
+    let mut imap_groups: std::collections::BTreeMap<(String, u32), Vec<(String, String, u32)>> =
+        std::collections::BTreeMap::new();
+    let mut remote_items: Vec<(String, String, String, MessageRef, u32)> = Vec::new();
+    for (email_id, folder_id, folder_path, message, epoch) in identities {
+        if message.remote_id.is_none() {
+            imap_groups.entry((folder_path, epoch)).or_default().push((
+                email_id,
+                folder_id,
+                message.uid,
+            ));
+        } else {
+            remote_items.push((email_id, folder_id, folder_path, message, epoch));
+        }
+    }
+
+    for ((folder_path, epoch), items) in imap_groups {
+        if worker.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if client.folder_epoch(&folder_path)? != epoch {
+            return Err(MailFfiError::Internal(
+                "mailbox epoch changed before body fetch".into(),
+            ));
+        }
+        let uids: Vec<u32> = items.iter().map(|(_, _, uid)| *uid).collect();
+        let mut fetched_map = client.fetch_bodies(&folder_path, &uids)?;
+        for (email_id, folder_id, uid) in items {
+            let body = fetched_map.remove(&uid).flatten();
+            hydrated.push((email_id, folder_id, folder_path.clone(), uid, epoch, body));
+        }
+    }
+
+    for (email_id, folder_id, folder_path, message, epoch) in remote_items {
+        if worker.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if client.folder_epoch(&folder_path)? != epoch {
+            return Err(MailFfiError::Internal(
+                "mailbox epoch changed before body fetch".into(),
+            ));
+        }
+        let body = client.fetch_body(&folder_path, &message)?;
+        hydrated.push((email_id, folder_id, folder_path, message.uid, epoch, body));
+    }
+
+    if hydrated.is_empty() {
+        return Ok(0);
+    }
+
+    let otp_ids: Vec<String> = hydrated
+        .iter()
+        .map(|(email_id, _, _, _, _, _)| email_id.clone())
+        .collect();
+    let count = hydrated.len();
+    let committed = worker
+        .registry
+        .with_backfill_commit(worker.account_id, worker.stop, || {
+            let mut conn = ctx
+                .pool
+                .get()
+                .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+            let transaction =
+                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            for (email_id, folder_id, folder_path, uid, epoch, body) in hydrated {
+                let current: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM emails e JOIN folders f
+                     ON e.folder_id=f.id AND e.account_id=f.account_id
+                     WHERE e.id=?1 AND e.account_id=?2 AND e.folder_id=?3
+                     AND e.uid=?4 AND f.path=?5 AND f.uid_validity=?6)",
+                    rusqlite::params![
+                        email_id,
+                        worker.account_id,
+                        folder_id,
+                        uid,
+                        folder_path,
+                        epoch
+                    ],
+                    |row| row.get(0),
+                )?;
+                if !current {
+                    return Err(MailFfiError::Internal(
+                        "mailbox identity changed during body fetch".into(),
+                    ));
+                }
+                match body {
+                    Some(body) => {
+                        ferryx_mail_core::services::email::update_email_body(
+                            &transaction,
+                            &email_id,
+                            body.body_text,
+                            body.body_html,
+                        )?;
+                    }
+                    None => {
+                        transaction.execute(
+                            "UPDATE emails SET body_fetched_at = ?1 WHERE id = ?2",
+                            rusqlite::params![now, email_id],
+                        )?;
+                    }
+                }
+            }
+            transaction.commit()?;
+            Ok(())
+        })?;
+    if committed.is_none() {
+        return Ok(0);
+    }
+    for email_id in &otp_ids {
+        crate::ffi::otp_api::maybe_emit_otp_for_email(ctx, worker.account_id, email_id);
+    }
+    Ok(count)
 }
 
 #[cfg(test)]

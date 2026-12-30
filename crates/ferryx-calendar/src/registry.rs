@@ -287,6 +287,7 @@ impl Registry {
     /// Every connection's events in `window`. One connection failing (or an unreadable
     /// registry file, reported under the id `registry`) does not fail the read.
     pub async fn events_in(&self, window: &TimeWindow) -> CalendarRead {
+        const MAX_CONCURRENT_ACCOUNTS: usize = 6;
         let mut read = CalendarRead::default();
         let connections = match self.connections() {
             Ok(connections) => connections,
@@ -295,14 +296,30 @@ impl Registry {
                 return read;
             }
         };
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACCOUNTS));
+        let mut join_set = tokio::task::JoinSet::new();
         for connection in connections {
-            let result = match self.provider_of(&connection) {
-                Ok(provider) => provider.list_events(window).await,
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(events) => read.events.extend(events),
-                Err(error) => read.failures.push((connection.id.clone(), error)),
+            let conn_id = connection.id.clone();
+            match self.provider_of(&connection) {
+                Ok(provider) => {
+                    let window = window.clone();
+                    let permit_sem = Arc::clone(&semaphore);
+                    join_set.spawn(async move {
+                        let _permit = permit_sem.acquire_owned().await;
+                        (conn_id, provider.list_events(&window).await)
+                    });
+                }
+                Err(error) => read.failures.push((conn_id, error)),
+            }
+        }
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_, Ok(events))) => read.events.extend(events),
+                Ok((conn_id, Err(error))) => read.failures.push((conn_id, error)),
+                Err(join_err) => read.failures.push((
+                    "registry".into(),
+                    CalendarError::Invalid(format!("calendar task failed: {join_err}")),
+                )),
             }
         }
         read.events.sort_by(|a, b| {
