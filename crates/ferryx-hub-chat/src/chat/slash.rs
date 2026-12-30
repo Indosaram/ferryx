@@ -117,6 +117,15 @@ pub async fn execute(env: &SlashEnv<'_>, invocation: &SlashInvocation) -> Result
         Ok(command) => command,
         Err(usage) => return Ok(SlashReply::private(usage)),
     };
+    // An approval is given only by the owner, and only in his DM or the app.
+    if gives_approval(&command) {
+        if invocation.user_id != env.owner_id {
+            return Ok(SlashReply::private(OWNER_ONLY));
+        }
+        if !invocation.is_dm() {
+            return Ok(SlashReply::private(crate::chat::notice::answer_in_app_or_dm()));
+        }
+    }
     let key = session_key(invocation, env.bot_user_id);
     match command {
         SlackCommand::Help => Ok(SlashReply::private(help_text())),
@@ -504,6 +513,21 @@ async fn title(env: &SlashEnv<'_>, invocation: &SlashInvocation, text: &str) -> 
             "❌ Cannot rename to `{}`: this hub was built without Slack.",
             text.trim()
         )))
+    }
+}
+
+/// Whether `command` gives an approval: YOLO switched on (or toggled), which approves every
+/// later action of the session, and a skill or memory marked approved.
+fn gives_approval(command: &SlackCommand) -> bool {
+    match command {
+        SlackCommand::Yolo(mode) => {
+            let mode = mode.as_deref().map(str::to_ascii_lowercase);
+            !matches!(mode.as_deref(), Some("off" | "false" | "0"))
+        }
+        SlackCommand::Skill { action, .. } | SlackCommand::Memory { action, .. } => {
+            action == "approve"
+        }
+        _ => false,
     }
 }
 

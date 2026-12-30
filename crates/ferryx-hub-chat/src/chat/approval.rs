@@ -100,8 +100,9 @@ pub fn click_failure_kind(message: &str) -> ClickFailure {
     }
 }
 
-/// Slack `block_actions` from the owner. A stranger's click is refused and produces no op.
-/// `host_id` is part of the answer's idempotency key.
+/// Slack `block_actions` from the owner in his DM. A stranger's click, and the owner's own click
+/// in a shared channel (an approval is answered only in the app or the DM), are refused and
+/// produce no op. `host_id` is part of the answer's idempotency key.
 pub fn slack_approval_op(
     payload: &Value,
     owner_id: &str,
@@ -133,6 +134,11 @@ pub fn slack_approval_op(
     if user.is_empty() || user != owner_id {
         return Err(HubError::message(
             "slack approval click is not from the owner",
+        ));
+    }
+    if crate::chat::notice::slack_click_shared(payload) {
+        return Err(HubError::message(
+            "slack approval click came from a shared channel",
         ));
     }
     if let Some(click) = values.iter().find_map(|value| parse_approval_value(value)) {

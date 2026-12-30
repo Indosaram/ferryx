@@ -679,6 +679,9 @@ pub enum Update {
         id: String,
         from_id: i64,
         data: String,
+        /// Whether the button sits on a message in a group or channel, where other people read
+        /// it; such a click never answers an approval.
+        shared: bool,
     },
     Other {
         update_id: i64,
@@ -801,6 +804,10 @@ pub fn parse_update(value: &Value, bot: &str) -> Option<Update> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned(),
+            shared: query
+                .pointer("/message/chat/type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind != "private"),
         });
     }
     Some(Update::Other { update_id })
@@ -1070,13 +1077,22 @@ impl Telegram {
                 Ok(self.submit(&message).await)
             }
             Update::Callback {
-                id, from_id, data, ..
+                id,
+                from_id,
+                data,
+                shared,
+                ..
             } => {
                 if !self.is_owner(Some(from_id)) {
                     tracing::debug!(
                         "telegram button click from someone other than the owner ignored"
                     );
                     return done(Handled::Ignored);
+                }
+                // An approval is answered only in the owner's private chat or the app.
+                if shared {
+                    acknowledge(&id, &crate::chat::notice::answer_in_app_or_dm()).await;
+                    return done(Handled::Refused);
                 }
                 Ok(Accepted::Done(self.answer_click(&id, &data).await?))
             }
@@ -1258,6 +1274,8 @@ impl Telegram {
             &message.chat,
             notice,
             &message.text,
+            // Only the owner's private chat reaches here ([`ChannelAdapter::is_owner`]).
+            true,
         )
         .await
     }
@@ -1818,6 +1836,10 @@ impl ChannelAdapter for TelegramAdapter {
     /// A group's chat id is negative; a private chat's is the user's own id.
     fn is_private(&self, chat: &str) -> bool {
         !chat.is_empty() && !chat.starts_with('-')
+    }
+
+    fn is_shared(&self, chat: &str) -> bool {
+        chat.starts_with('-')
     }
 
     fn available(&self) -> bool {
@@ -2572,9 +2594,16 @@ mod tests {
                 update_id: 6,
                 id: "cb".into(),
                 from_id: 42,
-                data: "ap:p:0".into()
+                data: "ap:p:0".into(),
+                shared: false,
             })
         );
+        let in_group = json!({"update_id": 8, "callback_query": {"id": "cb", "from": {"id": 42},
+            "message": {"message_id": 3, "chat": {"id": -100, "type": "supergroup"}}, "data": "ap:p:0"}});
+        assert!(matches!(
+            parse_update(&in_group, "123456"),
+            Some(Update::Callback { shared: true, .. })
+        ));
         assert_eq!(
             parse_update(&json!({"update_id": 7, "edited_message": {}}), "123456"),
             Some(Update::Other { update_id: 7 })
@@ -2996,6 +3025,35 @@ pub mod stub_tests {
                 json!({"callback_query_id": "cb-1", "text": "Answered."})
             );
             assert_eq!(acks[1]["text"], "This question is no longer open.");
+        }
+
+        /// An approval card that sits in a group is answered only in the private chat or the app:
+        /// the owner's click there is refused and the prompt stays open.
+        #[tokio::test]
+        async fn an_approval_click_in_a_group_is_refused_and_leaves_the_prompt_open() {
+            let pool = owner_pool().await;
+            let (base, calls) = serve_stub(Vec::new()).await;
+            let (telegram, control) = connector(&pool);
+            with_test_api(base, TOKEN.into(), async {
+                remember_card(&mut pool.acquire().await.unwrap(), &card("prompt-7"))
+                    .await
+                    .unwrap();
+                let click = json!({"update_id": 9, "callback_query": {"id": "cb-1",
+                "from": {"id": OWNER_ID}, "message": {"message_id": 5,
+                    "chat": {"id": -1001, "type": "supergroup"}},
+                "data": callback_data("prompt-7", "rev-1", 1).unwrap()}});
+                assert_eq!(
+                    telegram.handle_update(parsed(&click)).await.unwrap(),
+                    Handled::Refused
+                );
+            })
+            .await;
+            assert!(control.ops().is_empty(), "{:?}", control.ops());
+            assert_eq!(calls_of(&calls, "answerCallbackQuery").len(), 1);
+            assert!(
+                card_for(&pool, "prompt-7").await.unwrap().is_some(),
+                "the prompt is still open"
+            );
         }
 
         #[tokio::test]

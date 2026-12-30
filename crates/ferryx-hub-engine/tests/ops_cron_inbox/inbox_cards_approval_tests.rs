@@ -37,7 +37,7 @@ async fn seed(pool: &SqlitePool, item: &str, status: &str, effect: &str, signatu
 
 fn click(user: &str, value: &str) -> Value {
     json!({"type": "block_actions", "user": {"id": user},
-            "channel": {"id": "C1"}, "container": {"message_ts": "100.1"},
+            "channel": {"id": "D1"}, "container": {"message_ts": "100.1"},
             "actions": [{"action_id": value, "value": value}]})
 }
 
@@ -545,4 +545,33 @@ async fn a_click_after_a_restart_is_resolved_from_the_database() {
         name.push(suffix);
         let _ = std::fs::remove_file(std::path::PathBuf::from(name));
     }
+}
+
+/// A card left in a shared channel is answered only in the app or the owner's DM: the owner's
+/// click there changes nothing, and the app's answer hands the item over as the button would.
+#[tokio::test]
+async fn a_click_in_a_shared_channel_changes_nothing_and_the_app_still_answers() {
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
+    let id = seed(
+        &pool,
+        "item-shared",
+        "proposed",
+        "draft",
+        "draft:inbox_draft:bob@example.com",
+    )
+    .await;
+    let mut in_channel = click("UOWNER", &button_value(id, Choice::Once));
+    in_channel["channel"]["id"] = json!("C1");
+    let reply = handle_click(&pool, &in_channel, "UOWNER")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reply.card_line.is_none(), "the card keeps its buttons");
+    assert!(reply.ephemeral.is_some());
+    assert_eq!(state(&pool, id).await, "pending");
+    assert!(matches!(
+        resolve(&pool, id, Choice::Once, "app").await.unwrap(),
+        Resolution::Approved { .. }
+    ));
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE kind = 'action_loop' AND lead_session_key = 'lead-session'").await, 1);
 }

@@ -41,7 +41,20 @@ fn an_owner_click_becomes_an_answer_and_a_stranger_does_not() {
         "user": {"id": "UOWNER"},
         "actions": [{"value": "ferryx:approval:pane-1:prompt-9:rev-42:0:once"}]
     });
-    assert!(slack_approval_op(&owner_in_channel, "UOWNER", "").is_ok());
+    assert!(
+        slack_approval_op(&owner_in_channel, "UOWNER", "").is_err(),
+        "an approval is never answered in a shared channel, even by the owner"
+    );
+    let owner_in_dm = json!({
+        "type": "block_actions",
+        "container": {"channel_id": "D0OWNERDM"},
+        "user": {"id": "UOWNER"},
+        "actions": [{"value": "ferryx:approval:pane-1:prompt-9:rev-42:0:once"}]
+    });
+    assert!(matches!(
+        slack_approval_op(&owner_in_dm, "UOWNER", ""),
+        Ok(Some(AgentOp::Answer { .. }))
+    ));
 }
 
 fn request_id_of(session: &str, revision: &str, host: &str, index: u32) -> String {
