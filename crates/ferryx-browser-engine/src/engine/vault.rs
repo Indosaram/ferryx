@@ -207,13 +207,72 @@ fn on_event(browser: &mut Browser, method: &str, params: &Value) {
     }
 }
 
+/// Returns whether `VaultObserver` handles `method` at all.
+/// Checking this before `serde_json::from_slice` avoids parsing hundreds of unrelated CDP events
+/// (network, DOM, console, animation, etc.) on every tab.
+fn is_handled_vault_event(method: &str) -> bool {
+    matches!(
+        method,
+        "Page.frameNavigated"
+            | "Runtime.executionContextCreated"
+            | "Runtime.executionContextDestroyed"
+            | "Runtime.executionContextsCleared"
+            | "Runtime.bindingCalled"
+            | "Page.javascriptDialogOpening"
+            | "Page.javascriptDialogClosed"
+    )
+}
+
+/// Returns whether a handled vault event reads fields from its JSON `params`.
+fn vault_event_needs_params(method: &str) -> bool {
+    matches!(
+        method,
+        "Page.frameNavigated"
+            | "Runtime.executionContextCreated"
+            | "Runtime.executionContextDestroyed"
+            | "Runtime.bindingCalled"
+            | "Page.javascriptDialogOpening"
+    )
+}
+
+/// Pre-filters by `method` before parsing `params`. Returns `None` for unhandled events so
+/// `serde_json::from_slice` is never invoked on unrelated CDP traffic.
+fn parse_vault_event_params(method: &str, params: Option<&[u8]>) -> Option<Value> {
+    if !is_handled_vault_event(method) {
+        return None;
+    }
+    if !vault_event_needs_params(method) {
+        return Some(Value::Null);
+    }
+    Some(
+        params
+            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+            .unwrap_or(Value::Null),
+    )
+}
+
+/// Pre-filters CDP method results by `success` and expected `frame_tree_request` id before
+/// parsing `result`, avoiding full DOM parses of multi-MB screenshots or response bodies.
+fn parse_vault_method_result(
+    expected_frame_tree_request: Option<i32>,
+    message_id: i32,
+    success: i32,
+    result: Option<&[u8]>,
+) -> Option<Value> {
+    if success == 0 || expected_frame_tree_request != Some(message_id) {
+        return None;
+    }
+    result.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+}
+
 fn on_result(browser: &mut Browser, message_id: i32, result: &Value) {
     let expected = with_state(browser, |state| state.frame_tree_request).flatten();
-    if expected == Some(message_id)
-        && let Some(id) = result["frameTree"]["frame"]["id"].as_str()
-    {
+    if expected == Some(message_id) {
         with_state(browser, |state| {
-            state.main_frame.get_or_insert_with(|| id.to_string());
+            state.frame_tree_request = None;
+            if let Some(id) = result["frameTree"]["frame"]["id"].as_str() {
+                state.main_frame.get_or_insert_with(|| id.to_string());
+            }
         });
     }
 }
@@ -224,8 +283,9 @@ wrap_dev_tools_message_observer! {
     impl DevToolsMessageObserver {
         fn on_dev_tools_event(&self, browser: Option<&mut Browser>, method: Option<&CefString>, params: Option<&[u8]>) {
             let (Some(browser), Some(method)) = (browser, method) else { return };
-            let params = params.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()).unwrap_or(Value::Null);
-            on_event(browser, &method.to_string(), &params);
+            let method = method.to_string();
+            let Some(params) = parse_vault_event_params(&method, params) else { return };
+            on_event(browser, &method, &params);
         }
 
         fn on_dev_tools_method_result(
@@ -239,9 +299,150 @@ wrap_dev_tools_message_observer! {
             if success == 0 {
                 return;
             }
-            if let Some(result) = result.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()) {
+            let expected = with_state(browser, |state| state.frame_tree_request).flatten();
+            if let Some(result) = parse_vault_method_result(expected, message_id, success, result) {
                 on_result(browser, message_id, &result);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unhandled_events_skip_json_parsing_even_on_corrupt_or_huge_payloads() {
+        let corrupt = b"{not valid json at all";
+        let huge = format!(r#"{{"data":"{}"}}"#, "A".repeat(2 * 1024 * 1024));
+        for method in [
+            "Network.dataReceived",
+            "Network.responseReceived",
+            "DOM.documentUpdated",
+            "Runtime.consoleAPICalled",
+            "Animation.animationCreated",
+        ] {
+            assert_eq!(parse_vault_event_params(method, Some(corrupt)), None);
+            assert_eq!(
+                parse_vault_event_params(method, Some(huge.as_bytes())),
+                None
+            );
+        }
+        // Param-less handled events return Value::Null without parsing.
+        assert_eq!(
+            parse_vault_event_params("Runtime.executionContextsCleared", Some(corrupt)),
+            Some(Value::Null)
+        );
+        assert_eq!(
+            parse_vault_event_params("Page.javascriptDialogClosed", Some(corrupt)),
+            Some(Value::Null)
+        );
+        // Handled events with params still parse cleanly.
+        let parsed =
+            parse_vault_event_params("Page.frameNavigated", Some(br#"{"frame":{"id":"F1"}}"#))
+                .expect("handled event must parse");
+        assert_eq!(parsed["frame"]["id"].as_str(), Some("F1"));
+    }
+
+    #[test]
+    fn method_result_prefilter_skips_non_matching_ids_and_failures() {
+        let screenshot = format!(r#"{{"data":"{}"}}"#, "B".repeat(2 * 1024 * 1024));
+        assert_eq!(
+            parse_vault_method_result(None, 42, 1, Some(screenshot.as_bytes())),
+            None
+        );
+        assert_eq!(
+            parse_vault_method_result(Some(1_000_000), 42, 1, Some(screenshot.as_bytes())),
+            None
+        );
+        assert_eq!(
+            parse_vault_method_result(Some(1_000_000), 1_000_000, 0, Some(screenshot.as_bytes())),
+            None
+        );
+        let frame_tree = br#"{"frameTree":{"frame":{"id":"MAIN-FRAME"}}}"#;
+        let parsed = parse_vault_method_result(Some(1_000_000), 1_000_000, 1, Some(frame_tree))
+            .expect("matching frame_tree_request must parse");
+        assert_eq!(
+            parsed["frameTree"]["frame"]["id"].as_str(),
+            Some("MAIN-FRAME")
+        );
+    }
+
+    #[ignore = "10WH benchmark"]
+    #[test]
+    fn bench_10wh_vault_observer_prefilter() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let event_payload = format!(
+            r#"{{"requestId":"r1","timestamp":12345.67,"body":"{}"}}"#,
+            "x".repeat(1024)
+        );
+        let screenshot_payload = format!(r#"{{"data":"{}"}}"#, "A".repeat(2 * 1024 * 1024));
+        let response_payload = format!(r#"{{"body":"{}"}}"#, "B".repeat(1024 * 1024));
+
+        let rounds = 10;
+        let before_start = Instant::now();
+        let mut before_parsed = 0usize;
+        for _ in 0..rounds {
+            for _ in 0..500 {
+                if serde_json::from_slice::<Value>(black_box(event_payload.as_bytes())).is_ok() {
+                    before_parsed += 1;
+                }
+            }
+            for _ in 0..10 {
+                if serde_json::from_slice::<Value>(black_box(screenshot_payload.as_bytes())).is_ok()
+                {
+                    before_parsed += 1;
+                }
+                if serde_json::from_slice::<Value>(black_box(response_payload.as_bytes())).is_ok() {
+                    before_parsed += 1;
+                }
+            }
+        }
+        let before_ms = before_start.elapsed().as_secs_f64() * 1000.0;
+
+        let after_start = Instant::now();
+        let mut after_parsed = 0usize;
+        for _ in 0..rounds {
+            for _ in 0..500 {
+                if parse_vault_event_params(
+                    black_box("Network.dataReceived"),
+                    Some(black_box(event_payload.as_bytes())),
+                )
+                .is_some()
+                {
+                    after_parsed += 1;
+                }
+            }
+            for i in 0..10 {
+                if parse_vault_method_result(
+                    Some(1_000_000),
+                    black_box(i),
+                    1,
+                    Some(black_box(screenshot_payload.as_bytes())),
+                )
+                .is_some()
+                {
+                    after_parsed += 1;
+                }
+                if parse_vault_method_result(
+                    Some(1_000_000),
+                    black_box(100 + i),
+                    1,
+                    Some(black_box(response_payload.as_bytes())),
+                )
+                .is_some()
+                {
+                    after_parsed += 1;
+                }
+            }
+        }
+        let after_ms = after_start.elapsed().as_secs_f64() * 1000.0;
+        let speedup = before_ms / after_ms.max(0.0001);
+        println!(
+            "10WH_BENCH vault_observer_prefilter before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.1}x before_parsed={before_parsed} after_parsed={after_parsed}"
+        );
+        assert_eq!(after_parsed, 0);
     }
 }

@@ -269,6 +269,8 @@ pub fn publish<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: BrowserMedia
 /// Drops a closed tab's throttle state.
 pub fn forget_browser(browser_id: &str) {
     THROTTLES.lock().remove(browser_id);
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    POLL_SCHEDULER.lock().forget(browser_id);
 }
 
 /// Handles the `media` envelope the trusted bridge delivered for `browser_id`.
@@ -456,6 +458,137 @@ pub fn media_reporter_script(post: &str) -> String {
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
+/// Maximum concurrent CDP `Runtime.evaluate` probes during one media poll tick, so a single
+/// hung or slow tab cannot stall healthy tabs.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const ENGINE_POLL_CONCURRENCY: usize = 8;
+
+/// Idle hidden tabs (neither visible nor playing/recently playing media) are probed once every
+/// `HIDDEN_TAB_BACKOFF_TICKS` ticks (10s at the 1s base interval) instead of every second.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const HIDDEN_TAB_BACKOFF_TICKS: u64 = 10;
+
+/// After a tab stops playing or loses media, keep polling it on the 1s cadence for a short grace
+/// window so rapid play/pause transitions remain responsive before backing off.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const RECENT_MEDIA_GRACE_TICKS: u64 = 5;
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone)]
+struct PollCandidate {
+    browser_id: String,
+    visible: bool,
+    suspended: bool,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Default, Clone, Copy)]
+struct TabPollMeta {
+    last_polled_tick: u64,
+    has_media_or_playing: bool,
+    last_active_media_tick: Option<u64>,
+}
+
+/// Decides which open Chromium engine tabs are due for a media snapshot on each 1s tick:
+/// - Suspended tabs are skipped.
+/// - Visible tabs, tabs currently playing/holding media, tabs in their recent-media grace window,
+///   and newly opened tabs (never probed yet) are polled on the 1s cadence.
+/// - Idle hidden tabs back off to once every [`HIDDEN_TAB_BACKOFF_TICKS`] ticks.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Default)]
+struct EnginePollScheduler {
+    tick: u64,
+    tabs: HashMap<String, TabPollMeta>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+impl EnginePollScheduler {
+    fn select_due_tabs(&mut self, candidates: &[PollCandidate]) -> Vec<String> {
+        self.tick = self.tick.saturating_add(1);
+        let live: std::collections::HashSet<&str> = candidates
+            .iter()
+            .filter(|c| !c.suspended)
+            .map(|c| c.browser_id.as_str())
+            .collect();
+        self.tabs.retain(|id, _| live.contains(id.as_str()));
+
+        let mut prioritized: Vec<(u8, String)> = Vec::new();
+        for candidate in candidates {
+            if candidate.suspended {
+                continue;
+            }
+            let tier = match self.tabs.get(&candidate.browser_id) {
+                None => Some(if candidate.visible { 0 } else { 1 }),
+                Some(meta) => {
+                    let in_grace = meta.last_active_media_tick.is_some_and(|last| {
+                        self.tick.saturating_sub(last) <= RECENT_MEDIA_GRACE_TICKS
+                    });
+                    if candidate.visible || meta.has_media_or_playing || in_grace {
+                        Some(0)
+                    } else if self.tick.saturating_sub(meta.last_polled_tick)
+                        >= HIDDEN_TAB_BACKOFF_TICKS
+                    {
+                        Some(2)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(priority) = tier {
+                let entry = self.tabs.entry(candidate.browser_id.clone()).or_default();
+                entry.last_polled_tick = self.tick;
+                prioritized.push((priority, candidate.browser_id.clone()));
+            }
+        }
+        prioritized.sort_by_key(|(priority, _)| *priority);
+        prioritized.into_iter().map(|(_, id)| id).collect()
+    }
+
+    fn record_snapshot(&mut self, browser_id: &str, state: &BrowserMediaState) {
+        let entry = self.tabs.entry(browser_id.to_string()).or_default();
+        let active = state.playing || state.has_media;
+        entry.has_media_or_playing = active;
+        if active {
+            entry.last_active_media_tick = Some(self.tick);
+        }
+    }
+
+    fn forget(&mut self, browser_id: &str) {
+        self.tabs.remove(browser_id);
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+static POLL_SCHEDULER: LazyLock<Mutex<EnginePollScheduler>> = LazyLock::new(Default::default);
+
+/// Runs media probes across `due_tabs` with bounded concurrency, delivering each result to
+/// `on_result` as soon as its future resolves so one hung tab never blocks healthy tabs.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn poll_due_tabs_concurrently<F, Fut, H>(
+    due_tabs: Vec<String>,
+    concurrency: usize,
+    probe: F,
+    mut on_result: H,
+) where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<BrowserMediaState, crate::browser::BrowserError>>,
+    H: FnMut(String, Result<BrowserMediaState, crate::browser::BrowserError>),
+{
+    use futures_util::stream::{self, StreamExt};
+
+    let limit = concurrency.max(1);
+    let mut stream = stream::iter(due_tabs)
+        .map(move |browser_id| {
+            let fut = probe(browser_id.clone());
+            async move { (browser_id, fut.await) }
+        })
+        .buffer_unordered(limit);
+
+    while let Some((browser_id, result)) = stream.next().await {
+        on_result(browser_id, result);
+    }
+}
+
 /// Keeps `browser_media_state` flowing for Chromium engine tabs, which have no page-world push
 /// channel: every second each open engine tab is asked for one snapshot through the existing
 /// page-script evaluation path, and the answers go through the same throttle as the webview
@@ -502,26 +635,55 @@ async fn run_engine_poll<W, WaitFut, P, PollFut>(
     }
 }
 
-/// One poll round: a snapshot of every open engine tab, published through the throttle.
+/// One poll round: selects due engine tabs (visible + active/recent media on the 1s cadence,
+/// idle hidden tabs backed off, suspended tabs skipped) and probes them with bounded concurrency.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn poll_engine_tabs<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     manager: &crate::browser::manager::BrowserManager,
 ) {
-    for browser_id in crate::browser::cef_engine::tab_ids() {
-        // A tab the manager already dropped needs no snapshot.
-        if manager.get_state(&browser_id).is_err() {
-            continue;
-        }
-        let snapshot = match engine_media_snapshot(&browser_id).await {
-            Ok(snapshot) => snapshot,
+    let candidates: Vec<PollCandidate> = crate::browser::cef_engine::tab_ids()
+        .into_iter()
+        .filter_map(|browser_id| {
+            if manager.suspended_tab(&browser_id).is_some() {
+                return Some(PollCandidate {
+                    browser_id,
+                    visible: false,
+                    suspended: true,
+                });
+            }
+            // A tab the manager already dropped needs no snapshot.
+            let state = manager.get_state(&browser_id).ok()?;
+            Some(PollCandidate {
+                browser_id,
+                visible: state.visible,
+                suspended: false,
+            })
+        })
+        .collect();
+
+    let due_tabs = POLL_SCHEDULER.lock().select_due_tabs(&candidates);
+    if due_tabs.is_empty() {
+        return;
+    }
+
+    poll_due_tabs_concurrently(
+        due_tabs,
+        ENGINE_POLL_CONCURRENCY,
+        |browser_id| async move { engine_media_snapshot(&browser_id).await },
+        |browser_id, result| match result {
+            Ok(snapshot) => {
+                POLL_SCHEDULER
+                    .lock()
+                    .record_snapshot(&browser_id, &snapshot);
+                publish(app, snapshot);
+            }
             Err(error) => {
                 tracing::trace!(browser_id = %browser_id, %error, "media snapshot unavailable");
-                continue;
             }
-        };
-        publish(app, snapshot);
-    }
+        },
+    )
+    .await;
 }
 
 /// One Chromium engine tab's media snapshot. Deliberately NOT the agent's `Runtime.evaluate`
@@ -968,5 +1130,206 @@ mod tests {
         let script = browser_media_snapshot_script();
         assert!(script.contains("null"));
         assert!(script.contains("navigator.mediaSession"));
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn scheduler_polls_visible_and_playing_tabs_every_tick_and_backs_off_idle_hidden_tabs() {
+        let mut scheduler = EnginePollScheduler::default();
+        let mut candidates = Vec::new();
+        candidates.push(PollCandidate {
+            browser_id: "visible-0".into(),
+            visible: true,
+            suspended: false,
+        });
+        candidates.push(PollCandidate {
+            browser_id: "playing-0".into(),
+            visible: false,
+            suspended: false,
+        });
+        for i in 0..98 {
+            candidates.push(PollCandidate {
+                browser_id: format!("hidden-{i}"),
+                visible: false,
+                suspended: false,
+            });
+        }
+        for i in 0..2 {
+            candidates.push(PollCandidate {
+                browser_id: format!("suspended-{i}"),
+                visible: false,
+                suspended: true,
+            });
+        }
+
+        // Tick 1: all 100 live tabs are probed once (visible first); suspended tabs are skipped.
+        let tick1 = scheduler.select_due_tabs(&candidates);
+        assert_eq!(tick1.len(), 100);
+        assert_eq!(tick1[0], "visible-0");
+        assert!(!tick1.iter().any(|id| id.starts_with("suspended-")));
+
+        // Record snapshots: only playing-0 has active media.
+        scheduler.record_snapshot("visible-0", &BrowserMediaState::empty("visible-0"));
+        scheduler.record_snapshot("playing-0", &state(true, "Track"));
+        for i in 0..98 {
+            let id = format!("hidden-{i}");
+            scheduler.record_snapshot(&id, &BrowserMediaState::empty(&id));
+        }
+
+        // Ticks 2..=10: only visible-0 and playing-0 are polled; all 98 idle hidden tabs back off.
+        for _ in 2..=HIDDEN_TAB_BACKOFF_TICKS {
+            let due = scheduler.select_due_tabs(&candidates);
+            assert_eq!(due.len(), 2);
+            assert!(due.contains(&"visible-0".to_string()));
+            assert!(due.contains(&"playing-0".to_string()));
+            scheduler.record_snapshot("playing-0", &state(true, "Track"));
+        }
+
+        // Tick 11: idle hidden tabs become due again after HIDDEN_TAB_BACKOFF_TICKS ticks.
+        let tick11 = scheduler.select_due_tabs(&candidates);
+        assert_eq!(tick11.len(), 100);
+
+        // When playing-0 stops, it stays on the 1s cadence during RECENT_MEDIA_GRACE_TICKS,
+        // then backs off like any other idle hidden tab.
+        scheduler.record_snapshot("playing-0", &BrowserMediaState::empty("playing-0"));
+        for _ in 0..RECENT_MEDIA_GRACE_TICKS {
+            let due = scheduler.select_due_tabs(&candidates);
+            assert!(
+                due.contains(&"playing-0".to_string()),
+                "recently playing tab stays responsive during grace window"
+            );
+        }
+        let after_grace = scheduler.select_due_tabs(&candidates);
+        assert_eq!(after_grace, vec!["visible-0".to_string()]);
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn bounded_concurrency_prevents_one_hung_tab_from_stalling_healthy_tabs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let due: Vec<String> = std::iter::once("hung-tab".to_string())
+            .chain((0..24).map(|i| format!("healthy-{i}")))
+            .collect();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let started = Instant::now();
+        let mut healthy_done_elapsed = Duration::ZERO;
+        let mut healthy_count = 0usize;
+        let mut hung_failed = false;
+
+        poll_due_tabs_concurrently(
+            due,
+            ENGINE_POLL_CONCURRENCY,
+            |browser_id| {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    let res = if browser_id == "hung-tab" {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        Err(crate::browser::BrowserError::AutomationFailed(
+                            "timed out".into(),
+                        ))
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Ok(BrowserMediaState::empty(&browser_id))
+                    };
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    res
+                }
+            },
+            |browser_id, result| {
+                if browser_id == "hung-tab" {
+                    assert!(result.is_err());
+                    hung_failed = true;
+                } else {
+                    assert!(result.is_ok());
+                    healthy_count += 1;
+                    if healthy_count == 24 {
+                        healthy_done_elapsed = started.elapsed();
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(healthy_count, 24);
+        assert!(hung_failed);
+        assert!(
+            peak.load(Ordering::SeqCst) <= ENGINE_POLL_CONCURRENCY,
+            "concurrency must stay bounded by ENGINE_POLL_CONCURRENCY"
+        );
+        assert!(
+            healthy_done_elapsed < Duration::from_millis(250),
+            "24 healthy tabs must finish before the 300ms hung tab (took {healthy_done_elapsed:?})"
+        );
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[ignore = "10WH benchmark"]
+    #[tokio::test]
+    async fn bench_10wh_poll_engine_tabs_backoff_and_concurrency() {
+        let candidates: Vec<PollCandidate> = std::iter::once(PollCandidate {
+            browser_id: "visible-0".into(),
+            visible: true,
+            suspended: false,
+        })
+        .chain(std::iter::once(PollCandidate {
+            browser_id: "playing-0".into(),
+            visible: false,
+            suspended: false,
+        }))
+        .chain((0..98).map(|i| PollCandidate {
+            browser_id: format!("hidden-{i}"),
+            visible: false,
+            suspended: false,
+        }))
+        .collect();
+
+        // Warm scheduler on tick 1 so steady-state tick 2 measures the 1s cadence.
+        let mut scheduler = EnginePollScheduler::default();
+        let _ = scheduler.select_due_tabs(&candidates);
+        scheduler.record_snapshot("visible-0", &BrowserMediaState::empty("visible-0"));
+        scheduler.record_snapshot("playing-0", &state(true, "Song"));
+        for i in 0..98 {
+            let id = format!("hidden-{i}");
+            scheduler.record_snapshot(&id, &BrowserMediaState::empty(&id));
+        }
+
+        // BEFORE: serial probe of all 100 tabs at 2ms simulated IPC RTT.
+        let before_start = Instant::now();
+        let mut before_calls = 0usize;
+        for c in &candidates {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            before_calls += 1;
+            let _ = BrowserMediaState::empty(&c.browser_id);
+        }
+        let before_ms = before_start.elapsed().as_secs_f64() * 1000.0;
+
+        // AFTER: scheduled due tabs + bounded concurrency.
+        let after_start = Instant::now();
+        let due = scheduler.select_due_tabs(&candidates);
+        let mut after_calls = 0usize;
+        poll_due_tabs_concurrently(
+            due,
+            ENGINE_POLL_CONCURRENCY,
+            |browser_id| async move {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                Ok(BrowserMediaState::empty(&browser_id))
+            },
+            |_id, _res| {
+                after_calls += 1;
+            },
+        )
+        .await;
+        let after_ms = after_start.elapsed().as_secs_f64() * 1000.0;
+        let speedup = before_ms / after_ms.max(0.001);
+        println!(
+            "10WH_BENCH media_poll_engine_tabs before_ms={before_ms:.2} after_ms={after_ms:.2} speedup={speedup:.1}x before_calls={before_calls} after_calls={after_calls}"
+        );
+        assert_eq!(after_calls, 2);
     }
 }

@@ -498,3 +498,134 @@ fn history_deletes_and_clears_leave_sync_markers() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn bookmarks_save_writes_compact_json_and_rotates_backup_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = BookmarkStore::default_path(dir.path());
+    let backup = path.with_file_name("bookmarks.json.bak");
+    let (mut store, outcome) = store_in(&dir);
+    assert_eq!(outcome, LoadOutcome::Fresh);
+    store
+        .add_bookmark("First", "https://first.example/", BAR_ROOT)
+        .unwrap();
+    store.save().unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !raw.contains('\n'),
+        "saved bookmarks.json should use compact JSON without pretty-print newlines"
+    );
+    assert!(!backup.exists(), "first save has no prior copy to back up");
+
+    // Second save rotates the first good copy into .bak atomically.
+    store
+        .add_bookmark("Second", "https://second.example/", BAR_ROOT)
+        .unwrap();
+    store.save().unwrap();
+    assert!(backup.exists(), "second save rotates previous copy to .bak");
+
+    // External deletion of bookmarks.json before a subsequent save is tolerated cleanly.
+    std::fs::remove_file(&path).unwrap();
+    store
+        .add_bookmark("Third", "https://third.example/", BAR_ROOT)
+        .unwrap();
+    store.save().unwrap();
+    let (reopened, outcome) = store_in(&dir);
+    assert_eq!(outcome, LoadOutcome::Loaded);
+    assert_eq!(reopened.tree().bookmarks.len(), 3);
+}
+
+#[test]
+fn bookmarks_recovered_from_backup_does_not_overwrite_backup_with_corrupt_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = BookmarkStore::default_path(dir.path());
+    let backup = path.with_file_name("bookmarks.json.bak");
+    let (mut store, _) = store_in(&dir);
+    store
+        .add_bookmark("GoodV1", "https://v1.example/", BAR_ROOT)
+        .unwrap();
+    store.save().unwrap();
+    store
+        .add_bookmark("GoodV2", "https://v2.example/", BAR_ROOT)
+        .unwrap();
+    store.save().unwrap();
+
+    // Corrupt main file so next open recovers GoodV1 from .bak.
+    std::fs::write(&path, b"{corrupt").unwrap();
+    let (mut recovered, outcome) = store_in(&dir);
+    assert_eq!(outcome, LoadOutcome::RecoveredFromBackup);
+
+    // First save after recovery must NOT rotate the corrupt main file over .bak.
+    recovered
+        .add_bookmark("AfterRecovery", "https://v3.example/", BAR_ROOT)
+        .unwrap();
+    recovered.save().unwrap();
+    let backup_bytes = std::fs::read(&backup).unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&backup_bytes).is_ok(),
+        "backup must remain valid JSON and never be overwritten by the torn main file"
+    );
+
+    // Subsequent save now rotates the newly written valid main file into .bak.
+    recovered
+        .add_bookmark("Fourth", "https://v4.example/", BAR_ROOT)
+        .unwrap();
+    recovered.save().unwrap();
+    let rotated_backup: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
+    assert_eq!(rotated_backup["bookmarks"].as_array().unwrap().len(), 2);
+}
+
+#[ignore = "10WH benchmark"]
+#[test]
+fn bench_10wh_bookmark_store_save() {
+    use std::time::Instant;
+
+    let dir_before = tempfile::tempdir().unwrap();
+    let path_before = BookmarkStore::default_path(dir_before.path());
+    let (mut store_before, _) = BookmarkStore::open(&path_before);
+    for i in 0..10_000 {
+        store_before
+            .add_bookmark(
+                &format!("Bookmark {i}"),
+                &format!("https://example.com/item/{i}"),
+                BAR_ROOT,
+            )
+            .unwrap();
+    }
+    store_before.save().unwrap();
+
+    // BEFORE: to_vec_pretty + write temp + sync_all + read_tree(path) + fs::copy(.bak) + persist.
+    let before_start = Instant::now();
+    let pretty_bytes = serde_json::to_vec_pretty(store_before.tree()).unwrap();
+    let parent_before = path_before.parent().unwrap();
+    let mut temp = tempfile::NamedTempFile::new_in(parent_before).unwrap();
+    std::io::Write::write_all(&mut temp, &pretty_bytes).unwrap();
+    temp.as_file().sync_all().unwrap();
+    let existing = std::fs::read(&path_before).unwrap();
+    let _: super::bookmarks::BookmarkTree = serde_json::from_slice(&existing).unwrap();
+    std::fs::copy(
+        &path_before,
+        path_before.with_file_name("bookmarks.json.bak"),
+    )
+    .unwrap();
+    temp.persist(&path_before).unwrap();
+    let before_ms = before_start.elapsed().as_secs_f64() * 1000.0;
+
+    // AFTER: BookmarkStore::save (compact JSON + in-memory last-good atomic rename to .bak).
+    let dir_after = tempfile::tempdir().unwrap();
+    let path_after = BookmarkStore::default_path(dir_after.path());
+    let (mut store_after, _) = BookmarkStore::open(&path_after);
+    store_after.replace_tree(store_before.tree().clone());
+    store_after.save().unwrap();
+    let after_start = Instant::now();
+    store_after.save().unwrap();
+    let after_ms = after_start.elapsed().as_secs_f64() * 1000.0;
+    let compact_bytes = std::fs::read(&path_after).unwrap().len();
+    let speedup = before_ms / after_ms.max(0.001);
+    println!(
+        "10WH_BENCH bookmark_store_save before_ms={before_ms:.2} after_ms={after_ms:.2} speedup={speedup:.1}x pretty_bytes={} compact_bytes={compact_bytes}",
+        pretty_bytes.len()
+    );
+    assert!(compact_bytes < pretty_bytes.len());
+}
