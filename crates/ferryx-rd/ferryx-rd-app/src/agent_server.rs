@@ -76,6 +76,15 @@ pub struct FrameSnapshot {
 
 pub trait AgentServerBackend: Send + Sync + 'static {
     fn send_input_event(&self, event: ferryx_rd_proto::InputEvent) -> Result<(), String>;
+    /// Dispatches a consecutive burst of input events in order. Backends that support
+    /// coalescing (such as `ClientSession::send_inputs`) override this to amortize
+    /// locking and UDP framing across the entire batch.
+    fn send_input_events(&self, events: &[ferryx_rd_proto::InputEvent]) -> Result<(), String> {
+        for event in events {
+            self.send_input_event(event.clone())?;
+        }
+        Ok(())
+    }
     fn get_screen_info(&self) -> ScreenInfo;
     fn get_latest_frame_nv12(&self) -> Option<(u32, u32, Arc<Vec<u8>>)>;
     fn get_latest_frame_metadata(&self) -> Option<FrameMetadata> {
@@ -1067,7 +1076,6 @@ pub async fn execute_agent_actions_async(
     current_pos: &mut (f32, f32),
     pace_sleeps: bool,
 ) -> Result<usize, ActionDispatchError> {
-    use ferryx_rd_proto::InputEventType;
     let screen = backend.get_extended_screen_info();
     let host_is_macos = screen
         .host_os
@@ -1077,26 +1085,61 @@ pub async fn execute_agent_actions_async(
     let mut held_buttons: std::collections::HashSet<MouseButton> = std::collections::HashSet::new();
     let mut held_keys: std::collections::HashMap<u16, ferryx_rd_proto::Modifiers> =
         std::collections::HashMap::new();
+    let mut pending_events: Vec<ferryx_rd_proto::InputEvent> = Vec::new();
 
     for action in actions {
-        let steps = convert_agent_action_to_steps(
+        let steps = match convert_agent_action_to_steps(
             action,
             tracker,
             current_pos,
             screen.screen.width as f32,
             screen.screen.height as f32,
             host_is_macos,
-        )
-        .map_err(|err| ActionDispatchError::Invalid(err.to_string()))?;
+        ) {
+            Ok(steps) => steps,
+            Err(err) => {
+                flush_pending_events_async(
+                    backend,
+                    tracker,
+                    *current_pos,
+                    &mut pending_events,
+                    &mut held_buttons,
+                    &mut held_keys,
+                    &mut total_events,
+                )
+                .await?;
+                return Err(ActionDispatchError::Invalid(err.to_string()));
+            }
+        };
 
         for step in steps {
             match step {
                 InputStep::Sleep(dur) => {
+                    flush_pending_events_async(
+                        backend,
+                        tracker,
+                        *current_pos,
+                        &mut pending_events,
+                        &mut held_buttons,
+                        &mut held_keys,
+                        &mut total_events,
+                    )
+                    .await?;
                     if pace_sleeps && !dur.is_zero() {
                         tokio::time::sleep(dur).await;
                     }
                 }
                 InputStep::UnicodeText(text) => {
+                    flush_pending_events_async(
+                        backend,
+                        tracker,
+                        *current_pos,
+                        &mut pending_events,
+                        &mut held_buttons,
+                        &mut held_keys,
+                        &mut total_events,
+                    )
+                    .await?;
                     let b = Arc::clone(backend);
                     let pos = *current_pos;
                     let sent = tokio::task::spawn_blocking(move || b.send_unicode_text(&text, pos))
@@ -1118,6 +1161,16 @@ pub async fn execute_agent_actions_async(
                     }
                 }
                 InputStep::ClipboardPaste(text) => {
+                    flush_pending_events_async(
+                        backend,
+                        tracker,
+                        *current_pos,
+                        &mut pending_events,
+                        &mut held_buttons,
+                        &mut held_keys,
+                        &mut total_events,
+                    )
+                    .await?;
                     let b = Arc::clone(backend);
                     let res = tokio::task::spawn_blocking(move || b.write_clipboard(&text))
                         .await
@@ -1136,58 +1189,101 @@ pub async fn execute_agent_actions_async(
                     total_events += 1;
                 }
                 InputStep::Event(event) => {
-                    let b = Arc::clone(backend);
-                    let res = tokio::task::spawn_blocking(move || b.send_input_event(event))
-                        .await
-                        .map_err(|e| ActionDispatchError::Backend(e.to_string()))?;
-                    if let Err(err) = res {
-                        return Err(rollback_held_async(
-                            backend,
-                            tracker,
-                            *current_pos,
-                            held_buttons,
-                            held_keys,
-                            err,
-                        )
-                        .await);
-                    }
-                    match event.event_type {
-                        InputEventType::LeftMouseDown => {
-                            held_buttons.insert(MouseButton::Left);
-                        }
-                        InputEventType::RightMouseDown => {
-                            held_buttons.insert(MouseButton::Right);
-                        }
-                        InputEventType::MiddleMouseDown => {
-                            held_buttons.insert(MouseButton::Middle);
-                        }
-                        InputEventType::LeftMouseUp => {
-                            held_buttons.remove(&MouseButton::Left);
-                        }
-                        InputEventType::RightMouseUp => {
-                            held_buttons.remove(&MouseButton::Right);
-                        }
-                        InputEventType::MiddleMouseUp => {
-                            held_buttons.remove(&MouseButton::Middle);
-                        }
-                        InputEventType::KeyDown => {
-                            held_keys.insert(event.key_code, event.modifiers);
-                        }
-                        InputEventType::KeyUp => {
-                            held_keys.remove(&event.key_code);
-                        }
-                        InputEventType::Reset => {
-                            held_buttons.clear();
-                            held_keys.clear();
-                        }
-                        _ => {}
-                    }
-                    total_events += 1;
+                    pending_events.push(event);
                 }
             }
         }
     }
+    flush_pending_events_async(
+        backend,
+        tracker,
+        *current_pos,
+        &mut pending_events,
+        &mut held_buttons,
+        &mut held_keys,
+        &mut total_events,
+    )
+    .await?;
     Ok(total_events)
+}
+
+async fn flush_pending_events_async(
+    backend: &Arc<dyn AgentServerBackend>,
+    tracker: &mut InputStateTracker,
+    pos: (f32, f32),
+    pending: &mut Vec<ferryx_rd_proto::InputEvent>,
+    held_buttons: &mut std::collections::HashSet<MouseButton>,
+    held_keys: &mut std::collections::HashMap<u16, ferryx_rd_proto::Modifiers>,
+    total_events: &mut usize,
+) -> Result<(), ActionDispatchError> {
+    use ferryx_rd_proto::InputEventType;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch = std::mem::take(pending);
+    let batch_len = batch.len();
+    let mut rollback_buttons = held_buttons.clone();
+    let mut rollback_keys = held_keys.clone();
+    let mut next_buttons = held_buttons.clone();
+    let mut next_keys = held_keys.clone();
+    for event in &batch {
+        match event.event_type {
+            InputEventType::LeftMouseDown => {
+                rollback_buttons.insert(MouseButton::Left);
+                next_buttons.insert(MouseButton::Left);
+            }
+            InputEventType::RightMouseDown => {
+                rollback_buttons.insert(MouseButton::Right);
+                next_buttons.insert(MouseButton::Right);
+            }
+            InputEventType::MiddleMouseDown => {
+                rollback_buttons.insert(MouseButton::Middle);
+                next_buttons.insert(MouseButton::Middle);
+            }
+            InputEventType::LeftMouseUp => {
+                next_buttons.remove(&MouseButton::Left);
+            }
+            InputEventType::RightMouseUp => {
+                next_buttons.remove(&MouseButton::Right);
+            }
+            InputEventType::MiddleMouseUp => {
+                next_buttons.remove(&MouseButton::Middle);
+            }
+            InputEventType::KeyDown => {
+                rollback_keys.insert(event.key_code, event.modifiers);
+                next_keys.insert(event.key_code, event.modifiers);
+            }
+            InputEventType::KeyUp => {
+                next_keys.remove(&event.key_code);
+            }
+            InputEventType::Reset => {
+                next_buttons.clear();
+                next_keys.clear();
+            }
+            _ => {}
+        }
+    }
+    let b = Arc::clone(backend);
+    let res = tokio::task::spawn_blocking(move || b.send_input_events(&batch))
+        .await
+        .map_err(|e| ActionDispatchError::Backend(e.to_string()))?;
+    if let Err(err) = res {
+        held_buttons.clear();
+        held_keys.clear();
+        return Err(rollback_held_async(
+            backend,
+            tracker,
+            pos,
+            rollback_buttons,
+            rollback_keys,
+            err,
+        )
+        .await);
+    }
+    *held_buttons = next_buttons;
+    *held_keys = next_keys;
+    *total_events += batch_len;
+    Ok(())
 }
 
 async fn rollback_held_async(
@@ -2856,5 +2952,141 @@ mod tests {
 
         shutdown.send(true).unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_agent_actions_coalesces_consecutive_events_into_single_batch() {
+        struct RecordingBackend {
+            batch_sizes: std::sync::Mutex<Vec<usize>>,
+        }
+        impl AgentServerBackend for RecordingBackend {
+            fn send_input_event(&self, _event: ferryx_rd_proto::InputEvent) -> Result<(), String> {
+                panic!("expected batched send_input_events");
+            }
+            fn send_input_events(
+                &self,
+                events: &[ferryx_rd_proto::InputEvent],
+            ) -> Result<(), String> {
+                self.batch_sizes.lock().unwrap().push(events.len());
+                Ok(())
+            }
+            fn get_screen_info(&self) -> ScreenInfo {
+                ScreenInfo {
+                    width: 1920,
+                    height: 1080,
+                    scale: 1.0,
+                    logical_width: None,
+                    logical_height: None,
+                    monitors: Vec::new(),
+                    connected_host: "test".into(),
+                }
+            }
+            fn get_latest_frame_nv12(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+                None
+            }
+        }
+
+        let backend = Arc::new(RecordingBackend {
+            batch_sizes: std::sync::Mutex::new(Vec::new()),
+        });
+        let backend_dyn: Arc<dyn AgentServerBackend> = backend.clone();
+        let mut tracker = InputStateTracker::default();
+        let mut pos = (0.1f32, 0.1f32);
+
+        // Empty action list dispatches zero batches.
+        let count = execute_agent_actions_async(&backend_dyn, &[], &mut tracker, &mut pos, false)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(backend.batch_sizes.lock().unwrap().is_empty());
+
+        // 100-step drag with pace_sleeps=false collapses into a single batch dispatch.
+        let actions = vec![AgentAction::Drag {
+            start_x: 0.1,
+            start_y: 0.1,
+            end_x: 0.9,
+            end_y: 0.9,
+            button: MouseButton::Left,
+            steps: 100,
+            duration_ms: 0,
+            normalized: true,
+        }];
+        let total =
+            execute_agent_actions_async(&backend_dyn, &actions, &mut tracker, &mut pos, false)
+                .await
+                .unwrap();
+        let sizes = backend.batch_sizes.lock().unwrap().clone();
+        assert_eq!(sizes.len(), 1, "expected 1 coalesced batch, got {sizes:?}");
+        assert_eq!(sizes[0], total);
+        assert!(total >= 102);
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_agent_input_batch_coalescing() {
+        struct CountingBackend {
+            batches: std::sync::atomic::AtomicUsize,
+            events: std::sync::atomic::AtomicUsize,
+        }
+        impl AgentServerBackend for CountingBackend {
+            fn send_input_event(&self, _event: ferryx_rd_proto::InputEvent) -> Result<(), String> {
+                self.batches
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.events
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            fn send_input_events(
+                &self,
+                events: &[ferryx_rd_proto::InputEvent],
+            ) -> Result<(), String> {
+                self.batches
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.events
+                    .fetch_add(events.len(), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            fn get_screen_info(&self) -> ScreenInfo {
+                ScreenInfo {
+                    width: 1920,
+                    height: 1080,
+                    scale: 1.0,
+                    logical_width: None,
+                    logical_height: None,
+                    monitors: Vec::new(),
+                    connected_host: "bench".into(),
+                }
+            }
+            fn get_latest_frame_nv12(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+                None
+            }
+        }
+        let backend = Arc::new(CountingBackend {
+            batches: std::sync::atomic::AtomicUsize::new(0),
+            events: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let backend_dyn: Arc<dyn AgentServerBackend> = backend.clone();
+        let mut tracker = InputStateTracker::default();
+        let mut pos = (0.0f32, 0.0f32);
+        let actions = vec![AgentAction::Drag {
+            start_x: 0.05,
+            start_y: 0.05,
+            end_x: 0.95,
+            end_y: 0.95,
+            button: MouseButton::Left,
+            steps: 500,
+            duration_ms: 0,
+            normalized: true,
+        }];
+        let t0 = std::time::Instant::now();
+        let total =
+            execute_agent_actions_async(&backend_dyn, &actions, &mut tracker, &mut pos, false)
+                .await
+                .unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH agent_input_coalesce_drag500 events={total} batches={} elapsed_ms={ms:.3}",
+            backend.batches.load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
 }

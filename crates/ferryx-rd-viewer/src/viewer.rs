@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use ferryx_rd_app::frame_queue::{FrameQueue, FrameQueueConfig, PlayoutMode, QueuedFrame};
 use ferryx_rd_app::{ClientSession, PairingRecord, ReconnectState, SessionEvent};
-use ferryx_rd_decode::{
-    detect_codec, CodecKind, DecodedVideoFrame, HardwareAcceleration, HevcDecoder,
-};
+#[cfg(not(target_os = "macos"))]
+use ferryx_rd_decode::DecodedVideoFrame;
+use ferryx_rd_decode::{detect_codec, CodecKind, HardwareAcceleration, HevcDecoder, Nv12FrameRef};
 use ferryx_rd_proto::{
     ControlMessage, DisplayModeStatus, StreamCodecPreference, StreamOptionsActive,
     StreamOptionsRequest,
@@ -1671,6 +1671,8 @@ fn spawn_jpeg_worker(
         .name("ferryx-rd-jpeg".to_owned())
         .spawn(move || {
             let mut last_jpeg: Option<Instant> = None;
+            let mut jpeg_rgb_scratch: Vec<u8> = Vec::new();
+            let mut jpeg_out: Vec<u8> = Vec::new();
             while let Some(job) = worker_slot.take() {
                 if signals.viewer_closed.load(Ordering::SeqCst) {
                     break;
@@ -1681,13 +1683,18 @@ fn spawn_jpeg_worker(
                     continue;
                 }
                 let quality = shared.jpeg_quality.load(Ordering::Relaxed).clamp(30, 95) as u8;
-                match ferryx_rd_app::nv12_frame_to_jpeg(&job.picture.frame, quality) {
-                    Ok(jpeg) => {
+                match ferryx_rd_app::nv12_frame_to_jpeg_into(
+                    &job.picture.frame,
+                    quality,
+                    &mut jpeg_rgb_scratch,
+                    &mut jpeg_out,
+                ) {
+                    Ok(()) => {
                         let message = wire::encode_video_message(
                             job.picture.frame.width,
                             job.picture.frame.height,
                             u64::from(job.frame_id),
-                            &jpeg,
+                            &jpeg_out,
                         );
                         if frames.send(Response::new(message)).is_err() {
                             signals.viewer_closed.store(true, Ordering::SeqCst);
@@ -1732,7 +1739,7 @@ fn recover(session: &ClientSession, queue: &FrameQueue) {
     }
 }
 
-fn present_native(shared: &ViewerShared, picture: &DecodedVideoFrame) -> NativeOutcome {
+fn present_native_ref(shared: &ViewerShared, picture: &Nv12FrameRef<'_>) -> NativeOutcome {
     let (outcome, failed) = {
         let mut guard = shared.surface_slot.lock();
         let slot = &mut *guard;
@@ -1740,7 +1747,7 @@ fn present_native(shared: &ViewerShared, picture: &DecodedVideoFrame) -> NativeO
             return NativeOutcome::NotAttached;
         };
         surface.set_stretch(shared.stretch_presentation.load(Ordering::Relaxed));
-        match surface.present_frame(picture) {
+        match surface.present_nv12_ref(picture) {
             Ok((width, height)) => {
                 let announce = slot.presented.observe(width, height);
                 (
@@ -1801,21 +1808,90 @@ fn decode_loop(context: DecodeContext) {
         };
         let codec = *codec;
         let decode_started = Instant::now();
-        let (decoded, accel) =
-            match dec.decode_with_color(&frame.data, i64::from(frame.timestamp_ms)) {
-                Ok(decoded) => (decoded, dec.acceleration()),
-                Err(error) => {
-                    tracing::debug!(%error, "remote desktop decode failed");
-                    decoder = None;
-                    recover(&session, &queue);
-                    continue;
+        let mut last_size: Option<(u32, u32)> = None;
+        let mut present_started: Option<Instant> = None;
+        let mut last_presented: Option<Presented> = None;
+        let mut fallback_picture: Option<DecodedVideoFrame> = None;
+        let frame_id = frame.header.frame_id;
+        let decode_result =
+            dec.decode_with_color_ref(&frame.data, i64::from(frame.timestamp_ms), |picture| {
+                last_size = Some((picture.width, picture.height));
+                let p_started = Instant::now();
+                present_started = Some(p_started);
+                let mut presented = None;
+                match if shared.canvas_presentation.load(Ordering::SeqCst) {
+                    NativeOutcome::NotAttached
+                } else {
+                    present_native_ref(&shared, &picture)
+                } {
+                    NativeOutcome::Presented(announce) => {
+                        if !native_backend {
+                            native_backend = true;
+                            shared.telemetry.lock().set_present_backend("wgpu");
+                        }
+                        presented = Some(match announce {
+                            Some((width, height)) => {
+                                let message = wire::encode_native_presented_frame(width, height);
+                                if frames.send(Response::new(message)).is_err() {
+                                    Presented::ChannelClosed
+                                } else {
+                                    Presented::Yes
+                                }
+                            }
+                            None => Presented::Yes,
+                        });
+                    }
+                    NativeOutcome::Failed => {
+                        native_backend = false;
+                        shared.telemetry.lock().set_present_backend("canvas2d");
+                    }
+                    NativeOutcome::NotAttached => {
+                        if native_backend {
+                            native_backend = false;
+                            shared.telemetry.lock().set_present_backend("canvas2d");
+                        }
+                    }
                 }
-            };
+                if presented.is_none() {
+                    #[cfg(not(target_os = "macos"))]
+                    // This frame goes to the canvas, so the older picture must not follow it.
+                    shared.last_picture.lock().take();
+                    fallback_picture = Some(picture.to_owned_frame());
+                } else {
+                    fallback_picture = None;
+                }
+                #[cfg(not(target_os = "macos"))]
+                if native_backend && !matches!(presented, Some(Presented::ChannelClosed)) {
+                    {
+                        let mut guard = shared.last_picture.lock();
+                        if let Some((saved_id, saved_pic)) = guard.as_mut() {
+                            picture.copy_into(saved_pic);
+                            *saved_id = frame_id;
+                        } else {
+                            *guard = Some((frame_id, picture.to_owned_frame()));
+                        }
+                    }
+                    // The canvas took over during this frame and found only the one before.
+                    if shared.canvas_presentation.load(Ordering::SeqCst) {
+                        shared.send_last_picture(&frames);
+                    }
+                }
+                last_presented = presented;
+            });
+        let accel = match decode_result {
+            Ok(_) => dec.acceleration(),
+            Err(error) => {
+                tracing::debug!(%error, "remote desktop decode failed");
+                decoder = None;
+                recover(&session, &queue);
+                continue;
+            }
+        };
         let decode_us = micros(decode_started.elapsed());
-        let Some(picture) = decoded.into_iter().last() else {
+        let Some((pic_width, pic_height)) = last_size else {
             continue;
         };
-        *shared.last_frame_size.lock() = (picture.frame.width, picture.frame.height);
+        *shared.last_frame_size.lock() = (pic_width, pic_height);
         if reported_backend != Some((codec, accel)) {
             reported_backend = Some((codec, accel));
             let accel = accel_name(accel);
@@ -1843,92 +1919,47 @@ fn decode_loop(context: DecodeContext) {
             announced_ready = true;
             session.video_ready();
         }
-
-        let present_started = Instant::now();
-        let mut presented = None;
-        match if shared.canvas_presentation.load(Ordering::SeqCst) {
-            NativeOutcome::NotAttached
-        } else {
-            present_native(&shared, &picture)
-        } {
-            NativeOutcome::Presented(announce) => {
-                if !native_backend {
-                    native_backend = true;
-                    shared.telemetry.lock().set_present_backend("wgpu");
-                }
-                presented = Some(match announce {
-                    Some((width, height)) => {
-                        let message = wire::encode_native_presented_frame(width, height);
-                        if frames.send(Response::new(message)).is_err() {
-                            Presented::ChannelClosed
-                        } else {
-                            Presented::Yes
-                        }
-                    }
-                    None => Presented::Yes,
-                });
-            }
-            NativeOutcome::Failed => {
-                native_backend = false;
-                shared.telemetry.lock().set_present_backend("canvas2d");
-            }
-            NativeOutcome::NotAttached => {
-                if native_backend {
-                    native_backend = false;
-                    shared.telemetry.lock().set_present_backend("canvas2d");
-                }
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        if presented.is_none() {
-            // This frame goes to the canvas, so the older picture must not follow it.
-            shared.last_picture.lock().take();
-        }
-        match presented {
+        let present_started = present_started.unwrap_or(decode_started);
+        match last_presented {
             Some(Presented::Yes) => {
                 let now = Instant::now();
                 shared.telemetry.lock().record_frame_at(
                     decode_us,
                     micros(now.saturating_duration_since(present_started)),
                     micros(now.saturating_duration_since(received)),
-                    picture.frame.width,
-                    picture.frame.height,
+                    pic_width,
+                    pic_height,
                     now,
                 );
-                let _ = session.frame_presented(frame.header.frame_id);
-                #[cfg(not(target_os = "macos"))]
-                if native_backend {
-                    *shared.last_picture.lock() = Some((frame.header.frame_id, picture));
-                    // The canvas took over during this frame and found only the one before.
-                    if shared.canvas_presentation.load(Ordering::SeqCst) {
-                        shared.send_last_picture(&frames);
-                    }
-                }
+                let _ = session.frame_presented(frame_id);
             }
             Some(Presented::ChannelClosed) => {
                 signals.viewer_closed.store(true, Ordering::SeqCst);
                 break;
             }
+            Some(Presented::Skipped) => {}
             None => {
                 if signals.viewer_closed.load(Ordering::SeqCst) {
                     break;
                 }
-                if jpeg_worker.is_none() {
-                    jpeg_worker = spawn_jpeg_worker(
-                        Arc::clone(&session),
-                        frames.clone(),
-                        shared.clone(),
-                        Arc::clone(&signals),
-                    );
-                }
-                if let Some((slot, _)) = &jpeg_worker {
-                    slot.push(JpegEncodeJob {
-                        frame_id: frame.header.frame_id,
-                        picture,
-                        decode_us,
-                        received,
-                        present_started,
-                    });
+                if let Some(picture) = fallback_picture {
+                    if jpeg_worker.is_none() {
+                        jpeg_worker = spawn_jpeg_worker(
+                            Arc::clone(&session),
+                            frames.clone(),
+                            shared.clone(),
+                            Arc::clone(&signals),
+                        );
+                    }
+                    if let Some((slot, _)) = &jpeg_worker {
+                        slot.push(JpegEncodeJob {
+                            frame_id,
+                            picture,
+                            decode_us,
+                            received,
+                            present_started,
+                        });
+                    }
                 }
             }
         }
