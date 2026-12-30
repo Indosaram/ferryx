@@ -980,7 +980,7 @@ describe("MahoCommandBar", () => {
     const { rerender } = render(
       <MahoCommandBar
         open={false}
-        mode="address"
+        mode="navigate"
         onClose={vi.fn()}
         onNavigate={vi.fn()}
         onSelectOpenTab={vi.fn()}
@@ -990,7 +990,10 @@ describe("MahoCommandBar", () => {
 
     // Background tab churn while closed renders nothing.
     act(() => {
-      browserStore.upsertTab({ browserId: "bg-0", loading: true });
+      browserStore.setState((prev) => ({
+        ...prev,
+        tabs: { ...prev.tabs, "bg-0": { ...prev.tabs["bg-0"], loading: true } },
+      }));
       browserStore.upsertTab({ browserId: "bg-1", title: "Updated Background 1" });
     });
     expect(screen.queryByRole("option")).toBeNull();
@@ -999,7 +1002,7 @@ describe("MahoCommandBar", () => {
     rerender(
       <MahoCommandBar
         open
-        mode="address"
+        mode="navigate"
         onClose={vi.fn()}
         onNavigate={vi.fn()}
         onSelectOpenTab={vi.fn()}

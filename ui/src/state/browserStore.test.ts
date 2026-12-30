@@ -699,15 +699,21 @@ describe("browserStore", () => {
 
       // Live/ephemeral-only updates must trigger zero localStorage writes.
       for (let i = 0; i < 20; i += 1) {
-        tracked.upsertTab({
-          browserId: "b1",
-          loading: i % 2 === 0,
-          canGoBack: i % 3 === 0,
-          canGoForward: i % 4 === 0,
-          playingMedia: i % 5 === 0,
-          agentControlled: i % 2 === 1,
-          hydrationError: i % 2 === 0 ? "ERR_TEMP" : null,
-        });
+        tracked.setState((prev) => ({
+          ...prev,
+          tabs: {
+            ...prev.tabs,
+            b1: {
+              ...prev.tabs.b1,
+              loading: i % 2 === 0,
+              canGoBack: i % 3 === 0,
+              canGoForward: i % 4 === 0,
+              playingMedia: i % 5 === 0,
+              agentControlled: i % 2 === 1,
+              hydrationError: i % 2 === 0 ? "ERR_TEMP" : undefined,
+            },
+          },
+        }));
       }
       expect(setItemSpy).not.toHaveBeenCalled();
 
@@ -753,7 +759,10 @@ describe("browserStore", () => {
       const pinnedBefore = selectPinnedTabs(store.getState());
       const favBefore = selectFavoriteTabs(store.getState());
 
-      store.upsertTab({ browserId: "fav-1", loading: true });
+      store.setState((prev) => ({
+        ...prev,
+        tabs: { ...prev.tabs, "fav-1": { ...prev.tabs["fav-1"], loading: true } },
+      }));
 
       expect(selectTodayTabs(store.getState())).toBe(todayBefore);
       expect(selectPinnedTabs(store.getState())).toBe(pinnedBefore);
