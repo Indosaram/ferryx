@@ -504,4 +504,48 @@ describe("global browser session hydration", () => {
     expect(applyAgentOverviewToStore(store, overview(false, false))).toBe(1);
     expect(store.getState().tabs.leased.agentControlled).toBe(false);
   });
+
+  it("hoists browser settings reads during suspended reporting and skips redundant reports on active-tab live updates", async () => {
+    const store = testStore();
+    for (let i = 0; i < 60; i += 1) {
+      store.upsertTab({ browserId: `tab-${i}`, url: `https://tab-${i}.test/` });
+    }
+    // Keep tab-0 live in the host so the remaining 59 tabs become suspended.
+    tauriMocks.listBrowsers.mockResolvedValueOnce([{ browserId: "tab-0", url: "https://tab-0.test/", title: null }]);
+
+    const getItemSpy = vi.spyOn(Storage.prototype, "getItem");
+    getItemSpy.mockClear();
+
+    const { unmount } = renderHook(() => useGlobalBrowserStoreSync(store));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(tauriMocks.setSuspendedBrowsers.mock.calls.length).toBeGreaterThanOrEqual(1);
+    const latestReport = tauriMocks.setSuspendedBrowsers.mock.calls.at(-1)?.[0] ?? [];
+    expect(latestReport).toHaveLength(59);
+    // Settings should be read a constant number of times, not O(N) per suspended tab.
+    expect(getItemSpy.mock.calls.length).toBeLessThan(10);
+
+    tauriMocks.setSuspendedBrowsers.mockClear();
+    // Rapid live-only updates on the active (non-suspended) tab must not re-report suspended browsers.
+    act(() => {
+      for (let i = 0; i < 20; i += 1) {
+        applyBrowserStateChangedToStore(store, {
+          browserId: "tab-0",
+          url: "https://tab-0.test/",
+          loading: i % 2 === 0,
+          canGoBack: i % 3 === 0,
+        });
+      }
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(tauriMocks.setSuspendedBrowsers).not.toHaveBeenCalled();
+
+    getItemSpy.mockRestore();
+    unmount();
+  });
 });

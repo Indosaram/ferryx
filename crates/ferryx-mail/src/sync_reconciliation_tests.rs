@@ -445,3 +445,109 @@ fn a_missing_folder_with_pending_intent_or_local_rows_is_kept() {
         );
     }
 }
+
+#[test]
+fn unchanged_flag_reconciliation_skips_noop_writes_and_keeps_counts_exact() {
+    let (ctx, folder) = fixture();
+    let conn = ctx.pool.get().unwrap();
+    // em1: is_read=false, is_starred=false; em2: is_read=true, is_starred=true.
+    let snapshot = Snapshot {
+        selection: select(&conn, &folder).unwrap(),
+        flags: vec![(1, false, false), (2, true, true)],
+    };
+    let before: i64 = conn
+        .query_row("SELECT total_changes()", [], |r| r.get(0))
+        .unwrap();
+    apply(&conn, &folder, &snapshot).unwrap();
+    let after: i64 = conn
+        .query_row("SELECT total_changes()", [], |r| r.get(0))
+        .unwrap();
+    // Only the single `UPDATE folders` row should be written (0 writes to `emails`).
+    assert_eq!(
+        after - before,
+        1,
+        "unchanged flags must not write rows in emails"
+    );
+    let counts: (i64, i64) = conn
+        .query_row(
+            "SELECT total_count, unread_count FROM folders WHERE id = 'fold1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (2, 1));
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_sync_commit_50k_emails_500_pending_mutations() {
+    let (ctx, mut folder) = fixture();
+    let mut conn = ctx.pool.get().unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    {
+        let mut ins_email = tx
+            .prepare(
+                "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, date, is_read, is_starred, body_text)
+                 VALUES (?1, 'acc1', 'fold1', ?2, ?3, 'Subject', 'a@example.com', '2025-05-01T12:00:00Z', ?4, 0, 'hello body text invoice')",
+            )
+            .unwrap();
+        for i in 10..=50_009_i64 {
+            ins_email
+                .execute(params![
+                    format!("sc-{i}"),
+                    i,
+                    format!("<sc-{i}@example.com>"),
+                    if i % 5 == 0 { 0 } else { 1 },
+                ])
+                .unwrap();
+        }
+        let mut ins_mut = tx
+            .prepare(
+                "INSERT INTO pending_mutations (id, account_id, email_uid, folder_path, mutation_type, payload_json)
+                 VALUES (?1, 'acc1', ?2, 'INBOX', 'mark_read', '{\"uid_validity\":1234}')",
+            )
+            .unwrap();
+        for m in 10..510_i64 {
+            ins_mut.execute(params![format!("pm-{m}"), m]).unwrap();
+        }
+        tx.execute(
+            "UPDATE folders SET last_synced_uid = 50009 WHERE id = 'fold1'",
+            [],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    folder.last_synced_uid = 50_009;
+
+    let recent_500: Vec<ImapEnvelope> = (49_510..=50_009_u32)
+        .map(|uid| {
+            let mut env = envelope(uid);
+            if uid % 5 != 0 {
+                env.flags = vec!["\\Seen".to_string()];
+            }
+            env
+        })
+        .collect();
+    let selection = select(&conn, &folder).unwrap();
+    let flags: Vec<(u32, bool, bool)> = selection
+        .messages
+        .iter()
+        .map(|m| (m.uid, m.uid % 5 != 0, false))
+        .collect();
+    let snapshot = Snapshot { selection, flags };
+
+    let t0 = std::time::Instant::now();
+    super::super::sync_envelopes_with_snapshots(
+        &mut conn,
+        "acc1",
+        &folder,
+        &recent_500,
+        1234,
+        Some(&recent_500),
+        Some(&snapshot),
+        Some(50_002),
+    )
+    .unwrap();
+    let commit_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("10WH_BENCH sync_commit_50k_500pending: folder_commit={commit_ms:.2}ms");
+}

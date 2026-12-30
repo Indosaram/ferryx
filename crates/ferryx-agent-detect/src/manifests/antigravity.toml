@@ -36,11 +36,14 @@ line_regex = ['^\s*[\u2800-\u28FF]+\s+\p{Alphabetic}+\w*ing\b']
 # " ⠏ Working… ⟦esc⟧" (screens/gjc/working.screen), which agy never draws.
 # cursor-agent's " ⠠⠜ Working" / " ⠠⠛ Running  34 tokens" row sits above its
 # "→ Add a follow-up" composer (screens/cursor-agent/live-working, live-running).
+# mhc leaves its "⠋ Loading… loading settings" start row above the question it asks when
+# another process holds the session (screens/omo/session-takeover.screen).
 not = [
   { line_regex = ['\(esc to cancel\)\s*$'] },
   { line_regex = ['\[stop\]\s*$'] },
   { line_regex = ['[\[⟦⟨]esc[\]⟧⟩]\s*$'] },
   { line_regex = ['^\s*→ Add a follow-up\b'] },
+  { line_regex = ['^\s*[\u2800-\u28FF] Loading… loading\b'] },
 ]
 
 [[rules]]

@@ -301,4 +301,102 @@ mod tests {
             .iter()
             .all(|(method, _)| matches!(method.as_str(), "auth.test" | "conversations.history")));
     }
+
+    #[tokio::test]
+    async fn slack_outbox_and_session_lookups_use_0961_indexes() {
+        let pool = crate::storage::memory().await.unwrap();
+        let checks = [
+            (
+                "report_adoption_prior",
+                "SELECT o.id, p.report_json FROM chat_outbox o
+                  LEFT JOIN report_delivery_parts p ON p.outbox_id = o.id
+                  WHERE o.platform = 'slack' AND o.posted_channel = 'C1' AND o.posted_ts = '1.1'",
+            ),
+            (
+                "report_mutation_click",
+                "SELECT c.outbox_id, c.desired_mutation_id FROM report_cards c
+                  JOIN chat_outbox o ON o.id = c.outbox_id
+                  WHERE o.platform = 'slack' AND o.posted_channel = 'C1' AND o.posted_ts = '1.1'",
+            ),
+            (
+                "sessions_slack_thread",
+                "SELECT COUNT(*) FROM sessions
+                  WHERE platform = 'slack' AND channel_id = 'C1' AND thread_id = '1.1'",
+            ),
+        ];
+        for (label, sql) in checks {
+            let plan: Vec<String> =
+                sqlx::query_as::<_, (i64, i64, i64, String)>(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, _, _, detail)| detail)
+                    .collect();
+            assert!(
+                plan.iter().all(|line| !line.starts_with("SCAN ")
+                    || line.starts_with("SCAN CONSTANT ROW")),
+                "{label} performed full-table SCAN: {plan:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    #[allow(clippy::print_stdout)]
+    async fn bench_10wh_slack_outbox_and_sessions_lookup() {
+        let pool = crate::storage::memory().await.unwrap();
+        let stamp = crate::storage::now_rfc3339();
+        let mut tx = pool.begin_write().await.unwrap();
+        for i in 0..5_000_i64 {
+            sqlx::query(
+                "INSERT INTO chat_outbox(session_key, platform, text, created_at, posted_channel, posted_ts)
+                 VALUES('s', 'slack', 't', ?, 'C1', ?)",
+            )
+            .bind(&stamp)
+            .bind(format!("1700000000.{i:06}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO sessions(session_key, platform, channel_id, thread_id, user_id)
+                 VALUES(?, 'slack', 'C1', ?, 'U1')",
+            )
+            .bind(format!("slack:C1:{i}"))
+            .bind(format!("1700000000.{i:06}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let t0 = std::time::Instant::now();
+        let mut conn = pool.acquire().await.unwrap();
+        let _ = prior(
+            &mut conn,
+            &Request {
+                channel: "C1".into(),
+                ts: "1700000000.004999".into(),
+                ..request("card:bench")
+            },
+        )
+        .await
+        .unwrap();
+        let slack_outbox_us = t0.elapsed().as_micros();
+        drop(conn);
+
+        let t1 = std::time::Instant::now();
+        let found: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sessions WHERE platform = 'slack' AND channel_id = 'C1' AND thread_id = '1700000000.004999'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let sessions_us = t1.elapsed().as_micros();
+
+        assert_eq!(found, 1);
+        println!(
+            "10WH_BENCH hub_chat slack_outbox_us={slack_outbox_us} sessions_lookup_us={sessions_us}"
+        );
+    }
 }

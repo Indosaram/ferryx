@@ -50,6 +50,11 @@ pub async fn eval(browser_id: &str, script: &str) -> Result<String, BrowserError
 static WORLDS: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Default::default);
 const WORLD_NAME: &str = "ferryx-agent";
 
+/// Last `Emulation.setDefaultBackgroundColorOverride` RGB applied per tab, so direct JPEG
+/// screenshots composite transparent pages inside Chromium's compositor without re-sending
+/// the override on every frame.
+static BG_OVERRIDE: LazyLock<Mutex<HashMap<String, [u8; 3]>>> = LazyLock::new(Default::default);
+
 async fn isolated_context(browser_id: &str) -> Result<i64, BrowserError> {
     if let Some(context) = WORLDS.lock().get(browser_id).copied() {
         return Ok(context);
@@ -168,6 +173,7 @@ pub fn on_devtools_event(browser_id: &str, session: Option<&str>, method: &str, 
 pub fn forget(browser_id: &str) {
     super::cdp_automation::forget(browser_id);
     WORLDS.lock().remove(browser_id);
+    BG_OVERRIDE.lock().remove(browser_id);
     ARMED.lock().retain(|(tab, _)| tab != browser_id);
     ARM_BACKOFF.lock().remove(browser_id);
     POLICY_SCRIPTS.lock().remove(browser_id);
@@ -246,6 +252,41 @@ pub async fn set_cookie(
     Ok(())
 }
 
+/// Maximum cookies sent in one `Network.setCookies` CDP batch call.
+const SET_COOKIES_BATCH_SIZE: usize = 256;
+
+/// Sets many cookies in the tab's profile via batched `Network.setCookies` calls (chunks of
+/// [`SET_COOKIES_BATCH_SIZE`]), falling back to individual `Network.setCookie` calls for a chunk
+/// if the batch call fails so valid cookies still restore and malformed ones keep exact errors.
+pub async fn set_cookies(
+    browser_id: &str,
+    cookies: &[crate::browser::PersistedCookie],
+    url: &str,
+) -> Result<(), BrowserError> {
+    if cookies.is_empty() {
+        return Ok(());
+    }
+    for chunk in cookies.chunks(SET_COOKIES_BATCH_SIZE) {
+        let params: Vec<Value> = chunk
+            .iter()
+            .map(|cookie| set_cookie_params(cookie, url))
+            .collect();
+        if call(
+            browser_id,
+            "Network.setCookies",
+            json!({ "cookies": params }),
+        )
+        .await
+        .is_err()
+        {
+            for cookie in chunk {
+                set_cookie(browser_id, cookie, url).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Deletes the cookie `name` that `url` would receive (narrowed by domain and path when given).
 pub async fn delete_cookie(
     browser_id: &str,
@@ -269,25 +310,94 @@ pub async fn delete_cookie(
 /// Records the page's console into `window.__FERRYX_BROWSER_CONSOLE__`, the ring the system
 /// webview's guest bridge keeps, so the same drain script reads both engines. It wraps the
 /// console only: Chromium keeps showing page dialogs itself.
+///
+/// Arguments are serialized with bounded depth/width/length (`MAX_ENTRY_CHARS = 4096`) and the
+/// ring enforces a `MAX_RING_CHARS = 2 MiB` memory cap so noisy SPAs logging huge objects cannot
+/// stall the page or exceed `MAX_RESPONSE_BYTES` when drained.
 const CONSOLE_CAPTURE_SCRIPT: &str = r#"(() => {
   if (window.__ferryxConsoleCapture) return;
   Object.defineProperty(window, '__ferryxConsoleCapture', { value: true });
+  const MAX_ENTRIES = 500;
+  const MAX_ENTRY_CHARS = 4096;
+  const MAX_RING_CHARS = 2 * 1024 * 1024;
+  const MAX_DEPTH = 4;
+  const MAX_PROPS = 30;
+  const MAX_ARRAY_ITEMS = 20;
+  const TRUNC = '...[truncated]';
   const ring = (window.__FERRYX_BROWSER_CONSOLE__ = window.__FERRYX_BROWSER_CONSOLE__ || []);
+  let ringChars = 0;
+  for (let i = 0; i < ring.length; i++) {
+    ringChars += ring[i] && ring[i].text ? String(ring[i].text).length : 0;
+  }
+  const clip = (s) => (s.length > MAX_ENTRY_CHARS ? s.slice(0, MAX_ENTRY_CHARS) + TRUNC : s);
   const push = (level, text) => {
-    while (ring.length >= 500) ring.shift();
-    ring.push({ level: String(level), text: String(text), atMs: Date.now() });
+    const safeText = clip(String(text));
+    while (ring.length > 0 && (ring.length >= MAX_ENTRIES || ringChars + safeText.length > MAX_RING_CHARS)) {
+      const removed = ring.shift();
+      ringChars -= removed && removed.text ? String(removed.text).length : 0;
+      if (ringChars < 0) ringChars = 0;
+    }
+    ring.push({ level: String(level), text: safeText, atMs: Date.now() });
+    ringChars += safeText.length;
+  };
+  const showBounded = (val, depth, seen) => {
+    if (val === null) return 'null';
+    if (val === undefined) return 'undefined';
+    const t = typeof val;
+    if (t === 'string') return depth === 0 ? clip(val) : JSON.stringify(clip(val));
+    if (t !== 'object') return String(val);
+    if (seen.has(val)) return '"[Circular]"';
+    if (depth >= MAX_DEPTH) return Array.isArray(val) ? `"[Array(${val.length})]"` : '"[Object]"';
+    seen.add(val);
+    try {
+      if (Array.isArray(val)) {
+        const len = Math.min(val.length, MAX_ARRAY_ITEMS);
+        const parts = [];
+        let approx = 2;
+        for (let i = 0; i < len; i++) {
+          const item = showBounded(val[i], depth + 1, seen);
+          parts.push(item);
+          approx += item.length + 1;
+          if (approx > MAX_ENTRY_CHARS) return '[' + parts.join(',') + ',' + TRUNC + ']';
+        }
+        if (val.length > MAX_ARRAY_ITEMS) parts.push(`"...+${val.length - MAX_ARRAY_ITEMS} more"`);
+        return '[' + parts.join(',') + ']';
+      }
+      const keys = Object.keys(val);
+      const len = Math.min(keys.length, MAX_PROPS);
+      const parts = [];
+      let approx = 2;
+      for (let i = 0; i < len; i++) {
+        const k = keys[i];
+        let v;
+        try { v = showBounded(val[k], depth + 1, seen); } catch (_) { v = '"[Throws]"'; }
+        const pair = JSON.stringify(k) + ':' + v;
+        parts.push(pair);
+        approx += pair.length + 1;
+        if (approx > MAX_ENTRY_CHARS) return '{' + parts.join(',') + ',' + TRUNC + '}';
+      }
+      if (keys.length > MAX_PROPS) parts.push(`"...":"+${keys.length - MAX_PROPS} more"`);
+      return '{' + parts.join(',') + '}';
+    } finally {
+      seen.delete(val);
+    }
   };
   const show = (arg) => {
-    if (arg === null) return 'null';
-    if (arg === undefined) return 'undefined';
-    if (typeof arg === 'object') { try { return JSON.stringify(arg); } catch (_) { return String(arg); } }
-    return String(arg);
+    try { return showBounded(arg, 0, new WeakSet()); } catch (_) { return clip(String(arg)); }
   };
   ['log', 'info', 'warn', 'error'].forEach((level) => {
     const original = console[level];
     if (typeof original !== 'function') return;
     console[level] = function (...args) {
-      try { push(level, args.map(show).join(' ')); } catch (_) {}
+      try {
+        let out = '';
+        for (let i = 0; i < args.length; i++) {
+          if (i > 0) out += ' ';
+          out += show(args[i]);
+          if (out.length > MAX_ENTRY_CHARS) { out = out.slice(0, MAX_ENTRY_CHARS) + TRUNC; break; }
+        }
+        push(level, out);
+      } catch (_) {}
       return original.apply(this, args);
     };
   });
@@ -764,6 +874,35 @@ pub async fn native_input(
     }
 }
 
+/// Sets Chromium's compositor default background color once per tab (and updates it if the
+/// app theme changes) so direct JPEG captures composite transparent pages cleanly without
+/// falling back to PNG decode + alpha-blend in Rust.
+async fn ensure_background_override(
+    browser_id: &str,
+    background: [u8; 3],
+) -> Result<(), BrowserError> {
+    if BG_OVERRIDE.lock().get(browser_id).copied() == Some(background) {
+        return Ok(());
+    }
+    call(
+        browser_id,
+        "Emulation.setDefaultBackgroundColorOverride",
+        json!({
+            "color": {
+                "r": background[0],
+                "g": background[1],
+                "b": background[2],
+                "a": 1,
+            }
+        }),
+    )
+    .await?;
+    BG_OVERRIDE
+        .lock()
+        .insert(browser_id.to_string(), background);
+    Ok(())
+}
+
 /// One frame of the page for a remote viewer, in the format and within the bounds it asked for.
 async fn capture_frame(
     browser_id: &str,
@@ -777,23 +916,61 @@ async fn capture_frame(
             BrowserError::AutomationUnsupported(super::limits::AutomationLimit::TabHidden).into(),
         );
     }
-    // PNG, because the page is transparent where it sets no background and JPEG turns that black.
+    let background = cef_engine::page_background();
+    ensure_background_override(browser_id, background).await?;
     let result = cef_engine::devtools(
         browser_id,
         "Page.captureScreenshot",
-        json!({ "format": "png", "fromSurface": true, "optimizeForSpeed": true }),
+        cdp::screenshot_jpeg_params(quality),
         CAPTURE_TIMEOUT,
     )
     .await?;
-    let background = cef_engine::page_background();
-    ferryx_foundation::blocking::run_blocking(move || {
-        Ok(page_jpeg(&result, background, quality, options)?)
-    })
-    .await
+    let (bytes, width, height) = cdp::screenshot_jpeg(&result)?;
+    let max_width = options.max_width.unwrap_or(width);
+    let max_height = options.max_height.unwrap_or(height);
+    if width <= max_width && height <= max_height {
+        return Ok(BrowserSnapshot::new(bytes, options.format, width, height));
+    }
+    ferryx_foundation::blocking::run_blocking(move || Ok(resize_jpeg(&bytes, quality, options)?))
+        .await
+}
+
+/// Downscales an oversized direct JPEG capture (e.g., high-DPI backing scale > 1x) to fit
+/// within the viewer's requested bounds without PNG decoding or alpha compositing.
+fn resize_jpeg(
+    bytes: &[u8],
+    quality: u8,
+    options: SnapshotOptions,
+) -> Result<BrowserSnapshot, BrowserError> {
+    let failed =
+        |error: image::ImageError| BrowserError::AutomationFailed(format!("page frame: {error}"));
+    let page =
+        image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).map_err(failed)?;
+    let max_width = options.max_width.unwrap_or(page.width());
+    let max_height = options.max_height.unwrap_or(page.height());
+    let page = if page.width() > max_width || page.height() > max_height {
+        page.resize(max_width, max_height, image::imageops::FilterType::Triangle)
+    } else {
+        page
+    };
+    let rgb = page.into_rgb8();
+    let mut out = Vec::new();
+    rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+        &mut out,
+        quality.clamp(1, 100),
+    ))
+    .map_err(failed)?;
+    Ok(BrowserSnapshot::new(
+        out,
+        options.format,
+        rgb.width(),
+        rgb.height(),
+    ))
 }
 
 /// The captured page over `background`, within the viewer's bounds: a screen above 1x captures
 /// more pixels than those allow.
+#[cfg(test)]
 fn page_jpeg(
     result: &Value,
     background: [u8; 3],
@@ -1589,28 +1766,83 @@ mod tests {
     #[tokio::test]
     async fn a_viewer_frame_is_a_jpeg_within_its_bounds() {
         use base64::Engine as _;
-        let mut page = Vec::new();
-        image::RgbaImage::new(800, 600)
-            .write_with_encoder(image::codecs::png::PngEncoder::new(&mut page))
+        let mut jpeg_bytes = Vec::new();
+        image::RgbImage::new(800, 600)
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut jpeg_bytes,
+                80,
+            ))
             .unwrap();
-        let data = base64::engine::general_purpose::STANDARD.encode(&page);
-        let cdp = FakeCdp::start("capture-frame", move |_, params| {
-            assert_eq!(params["format"], "png");
-            Reply::Ok(json!({ "data": data }))
+        let data = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+        let bg = cef_engine::page_background();
+        let cdp = FakeCdp::start("capture-frame", move |method, params| match method {
+            "Emulation.setDefaultBackgroundColorOverride" => {
+                assert_eq!(
+                    params,
+                    &json!({
+                        "color": { "r": bg[0], "g": bg[1], "b": bg[2], "a": 1 }
+                    })
+                );
+                Reply::Ok(json!({}))
+            }
+            "Page.captureScreenshot" => {
+                assert_eq!(params["format"], "jpeg");
+                assert_eq!(params["quality"], 80);
+                assert_eq!(params["fromSurface"], true);
+                assert_eq!(params["optimizeForSpeed"], true);
+                Reply::Ok(json!({ "data": data }))
+            }
+            other => panic!("unexpected CDP method: {other}"),
         });
         assert!(cef_engine::set_visible(&cdp.tab, true));
         let source = EngineSnapshotSource {
             browser_id: &cdp.tab,
         };
-        for (bounds, size) in [((800, 600), (800, 600)), ((400, 400), (400, 300))] {
-            let options = SnapshotOptions::jpeg(80).with_bounds(bounds.0, bounds.1);
-            let frame = source.capture_snapshot("", options).await.unwrap();
-            assert_eq!((frame.width, frame.height), size);
-            let decoded =
-                image::load_from_memory_with_format(&frame.bytes, image::ImageFormat::Jpeg)
-                    .unwrap();
-            assert_eq!((decoded.width(), decoded.height()), size);
-        }
+
+        // Within bounds: direct JPEG passthrough (exact bytes, no re-encode).
+        let exact = source
+            .capture_snapshot("", SnapshotOptions::jpeg(80).with_bounds(800, 600))
+            .await
+            .unwrap();
+        assert_eq!((exact.width, exact.height), (800, 600));
+        assert_eq!(exact.bytes, jpeg_bytes);
+
+        // Oversized capture: fallback resize fits requested bounds.
+        let resized = source
+            .capture_snapshot("", SnapshotOptions::jpeg(80).with_bounds(400, 400))
+            .await
+            .unwrap();
+        assert_eq!((resized.width, resized.height), (400, 300));
+        let decoded =
+            image::load_from_memory_with_format(&resized.bytes, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (400, 300));
+
+        // Background color override was sent only once for this tab across both captures.
+        assert_eq!(
+            cdp.methods(),
+            [
+                "Emulation.setDefaultBackgroundColorOverride",
+                "Page.captureScreenshot",
+                "Page.captureScreenshot",
+            ]
+        );
+
+        // After forget(), a subsequent capture re-applies the background override once.
+        forget(&cdp.tab);
+        let _ = source
+            .capture_snapshot("", SnapshotOptions::jpeg(80).with_bounds(800, 600))
+            .await
+            .unwrap();
+        assert_eq!(
+            cdp.methods(),
+            [
+                "Emulation.setDefaultBackgroundColorOverride",
+                "Page.captureScreenshot",
+                "Page.captureScreenshot",
+                "Emulation.setDefaultBackgroundColorOverride",
+                "Page.captureScreenshot",
+            ]
+        );
     }
 
     #[test]
@@ -2194,6 +2426,96 @@ mod tests {
         assert!(
             !ARM_BACKOFF.lock().contains_key(&cdp.tab),
             "a success clears the backoff"
+        );
+    }
+
+    fn sample_cookie(i: usize) -> crate::browser::PersistedCookie {
+        crate::browser::PersistedCookie {
+            name: format!("c{i}"),
+            value: format!("v{i}"),
+            domain: Some("example.test".into()),
+            path: Some("/".into()),
+            expires_unix: None,
+            secure: true,
+            http_only: true,
+            same_site: Some("lax".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn set_cookies_batches_in_chunks_of_256() {
+        let cdp = FakeCdp::start("set-cookies-batch", |method, _| match method {
+            "Network.setCookies" => Reply::Ok(json!({})),
+            other => Reply::Fail(Box::leak(
+                format!("unexpected method {other}").into_boxed_str(),
+            )),
+        });
+        assert!(set_cookies(&cdp.tab, &[], "https://example.test/")
+            .await
+            .is_ok());
+        assert!(cdp.methods().is_empty(), "empty slice sends no RPC");
+
+        let cookies: Vec<_> = (0..300).map(sample_cookie).collect();
+        set_cookies(&cdp.tab, &cookies, "https://example.test/")
+            .await
+            .expect("batched cookies");
+        let methods = cdp.methods();
+        assert_eq!(methods.len(), 2, "300 cookies split into 256 + 44 chunks");
+        assert!(methods.iter().all(|m| m == "Network.setCookies"));
+    }
+
+    #[tokio::test]
+    async fn set_cookies_falls_back_to_per_cookie_when_batch_fails() {
+        let cdp = FakeCdp::start("set-cookies-fallback", |method, params| match method {
+            "Network.setCookies" => Reply::Fail("malformed cookie in batch"),
+            "Network.setCookie" => {
+                if params.get("name").and_then(Value::as_str) == Some("c1") {
+                    Reply::Ok(json!({ "success": false }))
+                } else {
+                    Reply::Ok(json!({ "success": true }))
+                }
+            }
+            _ => Reply::Ok(json!({})),
+        });
+        let cookies: Vec<_> = (0..3).map(sample_cookie).collect();
+        let err = set_cookies(&cdp.tab, &cookies, "https://example.test/")
+            .await
+            .expect_err("malformed cookie surfaces exact error");
+        assert!(
+            matches!(err, BrowserError::AutomationFailed(ref msg) if msg.contains("'c1'")),
+            "unexpected error: {err:?}"
+        );
+        let methods = cdp.methods();
+        assert_eq!(methods[0], "Network.setCookies");
+        assert_eq!(methods[1], "Network.setCookie");
+        assert_eq!(methods[2], "Network.setCookie");
+    }
+
+    #[test]
+    fn console_capture_script_bounds_entry_and_ring_size() {
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("MAX_ENTRY_CHARS = 4096"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("MAX_RING_CHARS = 2 * 1024 * 1024"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("MAX_DEPTH = 4"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("MAX_PROPS = 30"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("MAX_ARRAY_ITEMS = 20"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("[Circular]"));
+        assert!(CONSOLE_CAPTURE_SCRIPT.contains("...[truncated]"));
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_set_cookies_batched() {
+        let cdp = FakeCdp::start("bench-set-cookies", |_, _| Reply::Ok(json!({})));
+        let cookies: Vec<_> = (0..500).map(sample_cookie).collect();
+        let start = std::time::Instant::now();
+        set_cookies(&cdp.tab, &cookies, "https://example.test/")
+            .await
+            .expect("bench cookies");
+        let elapsed = start.elapsed();
+        println!(
+            "10WH_BENCH set_cookies_batched count=500 rpcs={} elapsed_ms={:.3}",
+            cdp.methods().len(),
+            elapsed.as_secs_f64() * 1000.0
         );
     }
 }

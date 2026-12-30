@@ -56,9 +56,9 @@ pub use types::{
 };
 
 use types::{
-    decode_b64, parse_device_id, parse_item_id, PARKED_ITEM_INDEX_KEY, PARKED_RECORD_KEY_PREFIX,
-    SYNC_ITEM_INDEX_KEY, SYNC_SIGNATURE_KEY_PREFIX,
+    decode_b64, parse_device_id, parse_item_id, SYNC_ITEM_INDEX_KEY, SYNC_SIGNATURE_KEY_PREFIX,
 };
+pub(crate) use types::{PARKED_ITEM_INDEX_KEY, PARKED_RECORD_KEY_PREFIX};
 
 /// Reserved multi-digit placeholder for `batch_index` and `total_batches` when sizing batches.
 /// Since at most [`MAX_SYNC_ITEMS`] batches can exist, final stamped values are always shorter.
@@ -265,7 +265,7 @@ pub fn collect_sync_item_records_with_lock(
 pub fn rekey_store_to_active_devices_with_lock(
     store: &mut Store<'_>,
     identity: &Identity,
-    _lock: &super::store_lock::VaultStoreLockGuard,
+    lock: &super::store_lock::VaultStoreLockGuard,
 ) -> Result<Vec<String>, DeviceSyncError> {
     let active_ids = active_device_ids(store, identity)?;
     let recipients = active_recipients_for_store(store, identity)?;
@@ -276,12 +276,48 @@ pub fn rekey_store_to_active_devices_with_lock(
         }
         Err(_) => return Err(DeviceSyncError::Store),
     }
+    clear_all_record_signatures(store, lock)?;
+    Ok(active_ids)
+}
+
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    let last = bytes.last_mut()?;
+    if *last >= 0x7f {
+        return None;
+    }
+    *last += 1;
+    String::from_utf8(bytes).ok()
+}
+
+/// Clears every cached relayed record signature in one atomic SQLite DELETE instead of one
+/// autocommit `set_meta` fsync per item. [`load_record_signatures`] treats missing and empty rows
+/// identically.
+fn clear_all_record_signatures(
+    store: &mut Store<'_>,
+    lock: &super::store_lock::VaultStoreLockGuard,
+) -> Result<(), DeviceSyncError> {
+    let db_path = lock.path().parent().map(|home| home.join("vault.db"));
+    if let (Some(db_path), Some(upper_bound)) = (
+        db_path.filter(|path| path.exists()),
+        prefix_upper_bound(SYNC_SIGNATURE_KEY_PREFIX),
+    ) {
+        let conn = rusqlite::Connection::open(&db_path).map_err(|_| DeviceSyncError::Store)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))
+            .map_err(|_| DeviceSyncError::Store)?;
+        conn.execute(
+            "DELETE FROM meta WHERE key >= ?1 AND key < ?2",
+            rusqlite::params![SYNC_SIGNATURE_KEY_PREFIX, upper_bound],
+        )
+        .map_err(|_| DeviceSyncError::Store)?;
+        return Ok(());
+    }
     for id in store.all_item_ids().map_err(|_| DeviceSyncError::Store)? {
         store
             .set_meta(&record_signature_key(&id.to_string()), &[])
             .map_err(|_| DeviceSyncError::Store)?;
     }
-    Ok(active_ids)
+    Ok(())
 }
 
 /// Packs records into batches whose final serialized form is guaranteed at most
@@ -290,6 +326,22 @@ pub fn pack_batches(
     identity: &Identity,
     records: Vec<SyncItemRecord>,
 ) -> Result<Vec<VaultSyncV1>, DeviceSyncError> {
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn json_len<T: serde::Serialize>(value: &T) -> Result<usize, DeviceSyncError> {
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, value).map_err(|_| DeviceSyncError::InvalidRecord)?;
+        Ok(counter.0)
+    }
+
     let sender_device_id = identity.device_id().to_string();
     if records.len() > MAX_SYNC_ITEMS {
         return Err(DeviceSyncError::ItemLimitReached);
@@ -300,27 +352,28 @@ pub fn pack_batches(
     // estimate with an empty signature would under-count every batch by that much and let the
     // final re-serialize fail the cap instead of packing to fit.
     let signature_placeholder = "A".repeat(88);
-    let encoded_size = |items: &[SyncItemRecord]| -> Result<usize, DeviceSyncError> {
-        serde_json::to_vec(&VaultSyncV1 {
-            sender_device_id: sender_device_id.to_owned(),
-            batch_index: BATCH_INDEX_PLACEHOLDER,
-            total_batches: BATCH_INDEX_PLACEHOLDER,
-            items: items.to_vec(),
-            signature_b64: signature_placeholder.clone(),
-        })
-        .map(|bytes| bytes.len())
-        .map_err(|_| DeviceSyncError::InvalidRecord)
-    };
+    // Compact JSON serializes `items` as `[item_0,item_1,...]`, so the exact envelope byte length
+    // is `empty_envelope_len + sum(item_len) + max(0, k - 1)`.
+    let envelope_overhead = json_len(&VaultSyncV1 {
+        sender_device_id: sender_device_id.to_owned(),
+        batch_index: BATCH_INDEX_PLACEHOLDER,
+        total_batches: BATCH_INDEX_PLACEHOLDER,
+        items: Vec::new(),
+        signature_b64: signature_placeholder,
+    })?;
+    let mut current_bytes = envelope_overhead;
     for record in records {
-        current.push(record);
-        if encoded_size(&current)? <= MAX_SYNC_BATCH_BYTES {
-            continue;
-        }
-        let item = current.pop().ok_or(DeviceSyncError::BatchTooLarge)?;
-        if encoded_size(std::slice::from_ref(&item))? > MAX_SYNC_BATCH_BYTES {
+        let rec_bytes = json_len(&record)?;
+        if envelope_overhead.saturating_add(rec_bytes) > MAX_SYNC_BATCH_BYTES {
             return Err(DeviceSyncError::BatchTooLarge);
         }
-        if !current.is_empty() {
+        let comma_bytes = usize::from(!current.is_empty());
+        if !current.is_empty()
+            && current_bytes
+                .saturating_add(comma_bytes)
+                .saturating_add(rec_bytes)
+                > MAX_SYNC_BATCH_BYTES
+        {
             batches.push(VaultSyncV1 {
                 sender_device_id: sender_device_id.clone(),
                 batch_index: batches.len(),
@@ -328,8 +381,11 @@ pub fn pack_batches(
                 items: std::mem::take(&mut current),
                 signature_b64: String::new(),
             });
+            current_bytes = envelope_overhead;
         }
-        current.push(item);
+        let sep = usize::from(!current.is_empty());
+        current.push(record);
+        current_bytes = current_bytes.saturating_add(sep).saturating_add(rec_bytes);
     }
     if !current.is_empty() || batches.is_empty() {
         // An empty vault still answers with one signed, empty batch: the batch signature is how a
@@ -396,6 +452,22 @@ fn encode_record_signatures(
 /// A record signature and, for a deleted item, its tombstone signature.
 type RecordSignatures = (Vec<u8>, Option<Vec<u8>>);
 
+/// Returns `Some(has_tombstone_signature)` when `bytes` holds valid cached writer signature(s)
+/// for `version`, matching [`load_record_signatures`] byte-for-byte.
+pub(crate) fn cached_signature_has_tombstone(bytes: &[u8], version: i64) -> Option<bool> {
+    let (signed_version, rest) = bytes.split_first_chunk::<8>()?;
+    if i64::from_be_bytes(*signed_version) != version || rest.is_empty() {
+        return None;
+    }
+    if rest.len() == ED25519_SIGNATURE_LEN {
+        Some(false)
+    } else if rest.len() == ED25519_SIGNATURE_LEN * 2 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// The writer signatures stored for `id`, only when they were made for the row's current `version`.
 fn load_record_signatures(
     store: &Store<'_>,
@@ -408,21 +480,17 @@ fn load_record_signatures(
     else {
         return Ok(None);
     };
-    let Some((signed_version, rest)) = bytes.split_first_chunk::<8>() else {
+    let Some(has_tombstone_sig) = cached_signature_has_tombstone(&bytes, version) else {
         return Ok(None);
     };
-    if i64::from_be_bytes(*signed_version) != version || rest.is_empty() {
-        return Ok(None);
-    }
-    if rest.len() == ED25519_SIGNATURE_LEN {
+    let rest = &bytes[8..];
+    if !has_tombstone_sig {
         Ok(Some((rest.to_vec(), None)))
-    } else if rest.len() == ED25519_SIGNATURE_LEN * 2 {
+    } else {
         Ok(Some((
             rest[..ED25519_SIGNATURE_LEN].to_vec(),
             Some(rest[ED25519_SIGNATURE_LEN..].to_vec()),
         )))
-    } else {
-        Ok(None)
     }
 }
 
@@ -581,16 +649,13 @@ fn parked_is_superseded(
 
 fn clear_superseded_parked_records(
     store: &mut Store<'_>,
+    parked_ids: &mut BTreeSet<String>,
     item_id: &str,
     applied_version: i64,
     incoming_writer: &str,
     incoming_version: i64,
 ) -> Result<(), DeviceSyncError> {
-    let has_parked = store
-        .get_meta(&parked_record_key(item_id))
-        .map_err(|_| DeviceSyncError::Store)?
-        .is_some_and(|bytes| !bytes.is_empty());
-    if !has_parked {
+    if !parked_ids.contains(item_id) {
         return Ok(());
     }
     let mut records = parked_records(store, item_id)?;
@@ -600,6 +665,9 @@ fn clear_superseded_parked_records(
     });
     if records.len() != before {
         save_parked_records_for_item(store, item_id, &records)?;
+    }
+    if records.is_empty() {
+        parked_ids.remove(item_id);
     }
     Ok(())
 }
@@ -643,7 +711,7 @@ pub fn retry_parked_records(
                 &wire.writer_device_id,
                 &wire,
                 &sync_record,
-                false,
+                None,
             )? {
                 ApplyOneOutcome::Written(version) => {
                     written += 1;
@@ -743,7 +811,7 @@ fn apply_decoded_record(
     sender_device_id: &str,
     wire: &SyncItemRecord,
     sync_record: &SyncRecord,
-    park_on_undecryptable: bool,
+    parked_ids: Option<&mut BTreeSet<String>>,
 ) -> Result<ApplyOneOutcome, DeviceSyncError> {
     match store.merge_apply_detailed(sync_record) {
         Ok(report) => {
@@ -763,9 +831,10 @@ fn apply_decoded_record(
             let applied_version = report.version.value();
             match report.outcome {
                 MergeApplyOutcome::Unchanged => {
-                    if park_on_undecryptable {
+                    if let Some(parked_ids) = parked_ids {
                         clear_superseded_parked_records(
                             store,
+                            parked_ids,
                             &wire.id,
                             applied_version,
                             &wire.writer_device_id,
@@ -800,9 +869,10 @@ fn apply_decoded_record(
                                 .map_err(|_| DeviceSyncError::Store)?;
                         }
                     }
-                    if park_on_undecryptable {
+                    if let Some(parked_ids) = parked_ids {
                         clear_superseded_parked_records(
                             store,
+                            parked_ids,
                             &wire.id,
                             applied_version,
                             &wire.writer_device_id,
@@ -817,9 +887,10 @@ fn apply_decoded_record(
                     store
                         .set_meta(&record_signature_key(&wire.id), &[])
                         .map_err(|_| DeviceSyncError::Store)?;
-                    if park_on_undecryptable {
+                    if let Some(parked_ids) = parked_ids {
                         clear_superseded_parked_records(
                             store,
+                            parked_ids,
                             &wire.id,
                             applied_version,
                             &wire.writer_device_id,
@@ -839,8 +910,9 @@ fn apply_decoded_record(
             // decryption failed. This happens when a record was sealed before this device was
             // added to the recipient set: park it with its id so it is never overwritten or
             // treated as missing.
-            if park_on_undecryptable {
+            if let Some(parked_ids) = parked_ids {
                 park_undecryptable_record(store, wire)?;
+                parked_ids.insert(wire.id.clone());
             }
             Ok(ApplyOneOutcome::Parked)
         }
@@ -950,8 +1022,9 @@ pub fn apply_sync_batch_with_lock_and_sink(
     for id in store.all_item_ids().map_err(|_| DeviceSyncError::Store)? {
         existing_ids.insert(id.to_string());
     }
-    for id in parked_item_ids(store)? {
-        existing_ids.insert(id);
+    let mut parked_ids = parked_item_ids(store)?;
+    for id in &parked_ids {
+        existing_ids.insert(id.clone());
     }
     let net_new = incoming_ids
         .iter()
@@ -971,7 +1044,7 @@ pub fn apply_sync_batch_with_lock_and_sink(
             &batch.sender_device_id,
             wire,
             &sync_record,
-            true,
+            Some(&mut parked_ids),
         )? {
             ApplyOneOutcome::Written(_) => {
                 existing_ids.insert(wire.id.clone());
@@ -1025,8 +1098,9 @@ pub fn apply_sync_item_records_with_lock_and_sink(
     for id in store.all_item_ids().map_err(|_| DeviceSyncError::Store)? {
         existing_ids.insert(id.to_string());
     }
-    for id in parked_item_ids(store)? {
-        existing_ids.insert(id);
+    let mut parked_ids = parked_item_ids(store)?;
+    for id in &parked_ids {
+        existing_ids.insert(id.clone());
     }
     let net_new = incoming_ids
         .iter()
@@ -1046,7 +1120,7 @@ pub fn apply_sync_item_records_with_lock_and_sink(
             &wire.writer_device_id,
             wire,
             &sync_record,
-            true,
+            Some(&mut parked_ids),
         )? {
             ApplyOneOutcome::Written(_) => {
                 existing_ids.insert(wire.id.clone());

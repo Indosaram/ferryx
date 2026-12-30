@@ -1976,6 +1976,8 @@ async fn proxy_ws_to_tcp_with_liveness(
     });
 
     let tcp_to_ws = std::pin::pin!(async {
+        use futures_util::FutureExt as _;
+        const MAX_UNFLUSHED_MESSAGES: usize = 32;
         // 64 KiB matches the relay data channel's per-message cap (relay_server MAX_MESSAGE_SIZE).
         let mut buf = vec![0u8; 64 * 1024];
         let mut ping = tokio::time::interval(ping_interval);
@@ -1983,7 +1985,49 @@ async fn proxy_ws_to_tcp_with_liveness(
         ping.tick().await;
         let mut send_close = false;
         let mut idle_timed_out = false;
+        let mut unflushed = 0usize;
         loop {
+            // Drain immediately ready TCP reads with `feed()` up to the burst cap so bulk
+            // traffic coalesces WebSocket flushes, while idle/single reads flush at once.
+            let immediate_read = if unflushed > 0 && unflushed < MAX_UNFLUSHED_MESSAGES {
+                tcp_rx.read(&mut buf).now_or_never()
+            } else {
+                None
+            };
+            if let Some(read) = immediate_read {
+                match read {
+                    Ok(0) => {
+                        send_close = true;
+                        break;
+                    }
+                    Err(_) => break,
+                    Ok(n) => {
+                        if !matches!(
+                            tokio::time::timeout(
+                                CONTROL_WRITE_TIMEOUT,
+                                ws_tx.feed(Message::Binary(buf[..n].to_vec().into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            idle_timed_out = true;
+                            break;
+                        }
+                        unflushed += 1;
+                        continue;
+                    }
+                }
+            }
+            if unflushed > 0 {
+                if !matches!(
+                    tokio::time::timeout(CONTROL_WRITE_TIMEOUT, ws_tx.flush()).await,
+                    Ok(Ok(()))
+                ) {
+                    idle_timed_out = true;
+                    break;
+                }
+                unflushed = 0;
+            }
             tokio::select! {
                 read = tcp_rx.read(&mut buf) => match read {
                     Ok(0) => {
@@ -1995,7 +2039,7 @@ async fn proxy_ws_to_tcp_with_liveness(
                         if !matches!(
                             tokio::time::timeout(
                                 CONTROL_WRITE_TIMEOUT,
-                                ws_tx.send(Message::Binary(buf[..n].to_vec().into())),
+                                ws_tx.feed(Message::Binary(buf[..n].to_vec().into())),
                             )
                             .await,
                             Ok(Ok(()))
@@ -2003,6 +2047,7 @@ async fn proxy_ws_to_tcp_with_liveness(
                             idle_timed_out = true;
                             break;
                         }
+                        unflushed += 1;
                     }
                 },
                 Some(payload) = pong_rx.recv() => {
@@ -2036,6 +2081,9 @@ async fn proxy_ws_to_tcp_with_liveness(
                     }
                 }
             }
+        }
+        if !idle_timed_out && unflushed > 0 {
+            let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, ws_tx.flush()).await;
         }
         if send_close {
             let _ =
@@ -4302,5 +4350,83 @@ mod tests {
         .await
         .expect("silent non-mux proxy must terminate after idle timeout")
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_ws_to_tcp_flushes_immediately_on_idle_burst_and_eof() {
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway.local_addr().unwrap();
+
+        let gw = tokio::spawn(async move {
+            let (mut tcp, _) = gateway.accept().await.unwrap();
+            // 1. Single interactive byte must flush immediately while idle.
+            tcp.write_all(b"Z").await.unwrap();
+            let mut ack = [0u8; 1];
+            tcp.read_exact(&mut ack).await.unwrap();
+            assert_eq!(&ack, b"A");
+
+            // 2. Multi-chunk burst followed immediately by EOF must flush every byte before close.
+            let burst = vec![0x42u8; 256 * 1024];
+            tcp.write_all(&burst).await.unwrap();
+            tcp.shutdown().await.unwrap();
+        });
+
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = relay.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+            // Receive the single interactive byte immediately.
+            let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("single interactive byte must flush without waiting")
+                .unwrap()
+                .unwrap();
+            assert_eq!(first, Message::Binary(b"Z".to_vec().into()));
+            ws.send(Message::Binary(b"A".to_vec().into()))
+                .await
+                .unwrap();
+
+            // Receive the full 256 KiB burst followed by clean WebSocket Close.
+            let mut received = Vec::new();
+            let mut saw_close = false;
+            while let Some(item) = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("burst frames must arrive before close")
+            {
+                match item.unwrap() {
+                    Message::Binary(data) => received.extend_from_slice(&data),
+                    Message::Close(_) => {
+                        saw_close = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(received.len(), 256 * 1024);
+            assert!(received.iter().all(|&b| b == 0x42));
+            assert!(saw_close, "EOF on TCP must send a WebSocket Close frame");
+        });
+
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/tunnel/data/s"))
+            .await
+            .unwrap();
+        let tcp = TcpStream::connect(gateway_addr).await.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy_ws_to_tcp_with_liveness(
+                ws,
+                tcp,
+                Duration::from_secs(30),
+                Duration::from_secs(90),
+            ),
+        )
+        .await
+        .expect("proxy exits cleanly after TCP EOF")
+        .unwrap();
+        gw.await.unwrap();
+        peer.await.unwrap();
     }
 }

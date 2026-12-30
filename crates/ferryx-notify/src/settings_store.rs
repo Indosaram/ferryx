@@ -61,16 +61,18 @@ pub fn save_settings_to_path(path: &Path, settings: &NotificationSettings) -> Re
     let json = normalized
         .to_json_string()
         .map_err(|error| format!("failed to serialize notification settings: {error}"))?;
-    atomic_write_private(path, json.as_bytes())
+    atomic_write_private(path, json.as_bytes(), true)
 }
 
 pub fn save_diagnostics_to_path(
     path: &Path,
     diagnostics: &NotificationDiagnostics,
 ) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(diagnostics)
+    // Best-effort debug/telemetry file: compact JSON + atomic temp-file rename without
+    // forcing SSD/NVMe F_FULLFSYNC barriers on every notification burst.
+    let json = serde_json::to_string(diagnostics)
         .map_err(|error| format!("failed to serialize notification diagnostics: {error}"))?;
-    atomic_write_private(path, json.as_bytes())
+    atomic_write_private(path, json.as_bytes(), false)
 }
 
 /// One-time migration helper accepting legacy `localStorage` JSON or canonical
@@ -112,13 +114,13 @@ fn move_corrupt_aside(path: &Path, reason: &str) {
     );
 }
 
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn atomic_write_private(path: &Path, bytes: &[u8], sync: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create settings directory: {error}"))?;
     }
     let temp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
-    write_private_file(&temp, bytes)
+    write_private_file(&temp, bytes, sync)
         .map_err(|error| format!("failed to write temp notification file: {error}"))?;
     std::fs::rename(&temp, path).map_err(|error| {
         let _ = std::fs::remove_file(&temp);
@@ -127,7 +129,7 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private_file(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
@@ -136,18 +138,24 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .mode(0o600)
         .open(path)?;
     file.write_all(bytes)?;
-    file.sync_all()
+    if sync {
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private_file(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)?;
     file.write_all(bytes)?;
-    file.sync_all()
+    if sync {
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -219,5 +227,127 @@ mod tests {
         assert!(!migrated.include_mail_in_dock_badge);
         assert!((migrated.custom_sound_volume - 0.75).abs() < 1e-6);
         assert_eq!(migrated.phone_finished_mode, FinishedMode::EveryTurn);
+    }
+
+    #[test]
+    fn save_diagnostics_writes_compact_valid_json_atomically_without_leaving_tmp_files() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(NOTIFICATION_DIAGNOSTICS_FILE);
+        let mut diag = NotificationDiagnostics {
+            gui_snapshot_present: true,
+            bundle_or_aumid: Some("com.ferryx.desktop".to_string()),
+            permission_summary: "authorized".to_string(),
+            revision: 42,
+            ..Default::default()
+        };
+        for i in 0..crate::diagnostics::MAX_DIAGNOSTIC_EVENTS {
+            diag.push_event(crate::DiagnosticEvent {
+                timestamp_ms: 1_700_000_000_000 + i as u64,
+                kind: "session_state".to_string(),
+                key: Some(crate::AttentionKey::Session {
+                    host_id: "local".to_string(),
+                    backend_session_id: format!("sess-{i}"),
+                }),
+                outcome: "banner_shown".to_string(),
+                detail: Some(format!("episode-{i}")),
+            });
+        }
+
+        save_diagnostics_to_path(&path, &diag).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains('\n'),
+            "diagnostics JSON should be compact single-line"
+        );
+        let parsed: NotificationDiagnostics = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, diag);
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "atomic rename must not leave .tmp files"
+        );
+    }
+
+    #[test]
+    fn save_diagnostics_handles_missing_nested_parent_and_unwritable_target_dir() {
+        let dir = TempDir::new().unwrap();
+        let nested = dir
+            .path()
+            .join("deep")
+            .join("nested")
+            .join(NOTIFICATION_DIAGNOSTICS_FILE);
+        let diag = NotificationDiagnostics::default();
+        save_diagnostics_to_path(&nested, &diag).unwrap();
+        assert!(nested.is_file());
+
+        // Bad condition: target path is an existing directory -> rename fails and cleans up temp file.
+        let bad_target = dir.path().join("existing-dir-as-file.json");
+        std::fs::create_dir(&bad_target).unwrap();
+        assert!(save_diagnostics_to_path(&bad_target, &diag).is_err());
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "failed rename must remove temp file"
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_save_diagnostics_compact_no_sync_vs_pretty_sync() {
+        let dir = TempDir::new().unwrap();
+        let path_after = dir.path().join("diag-after.json");
+        let path_before = dir.path().join("diag-before.json");
+        let mut diag = NotificationDiagnostics {
+            gui_snapshot_present: true,
+            bundle_or_aumid: Some("com.ferryx.desktop".to_string()),
+            permission_summary: "authorized".to_string(),
+            revision: 1,
+            ..Default::default()
+        };
+        for i in 0..crate::diagnostics::MAX_DIAGNOSTIC_EVENTS {
+            diag.push_event(crate::DiagnosticEvent {
+                timestamp_ms: 1_700_000_000_000 + i as u64,
+                kind: "session_state".to_string(),
+                key: Some(crate::AttentionKey::Session {
+                    host_id: "local".to_string(),
+                    backend_session_id: format!("sess-{i}"),
+                }),
+                outcome: "banner_shown".to_string(),
+                detail: Some(format!("episode-{i}")),
+            });
+        }
+
+        let n = 50usize;
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            diag.revision = i as u64;
+            let pretty = serde_json::to_string_pretty(&diag).unwrap();
+            atomic_write_private(&path_before, pretty.as_bytes(), true).unwrap();
+        }
+        let before_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        for i in 0..n {
+            diag.revision = i as u64;
+            save_diagnostics_to_path(&path_after, &diag).unwrap();
+        }
+        let after_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "10WH_BENCH notify_diagnostics_write writes={} before_ms={:.3} after_ms={:.3} speedup={:.2}x",
+            n,
+            before_ms,
+            after_ms,
+            before_ms / after_ms.max(0.001)
+        );
     }
 }

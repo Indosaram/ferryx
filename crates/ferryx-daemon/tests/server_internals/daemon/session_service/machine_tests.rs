@@ -3126,3 +3126,43 @@ async fn a_close_an_older_generation_refuses_is_asked_again_without_remove_panes
     assert_eq!(closed, Some(Ok((409, reply.as_bytes().to_vec()))));
     assert!(backend.has_legacy_peer_for_session(kept));
 }
+
+#[test]
+fn agent_thread_title_cache_caches_negative_misses_and_recovers_after_ttl() {
+    use crate::daemon::session_service::{
+        AgentThreadTitleCache, AGENT_THREAD_TITLE_CACHE_CAPACITY, AGENT_THREAD_TITLE_MISS_TTL,
+    };
+
+    let cache = AgentThreadTitleCache::default();
+    let key = ("omo".to_owned(), "sess-untitled-1".to_owned());
+    let t0 = std::time::Instant::now();
+
+    // Cold lookup misses the cache.
+    assert_eq!(cache.get_at(&key, t0), None);
+
+    // Negative miss is cached and served as Some(None) within TTL, avoiding repeated fs scans.
+    cache.insert_at(key.clone(), None, t0);
+    assert_eq!(cache.get_at(&key, t0 + Duration::from_secs(5)), Some(None));
+
+    // Once TTL expires, the negative entry is evicted so a newly written first prompt is picked up.
+    let t_after = t0 + AGENT_THREAD_TITLE_MISS_TTL + Duration::from_secs(1);
+    assert_eq!(cache.get_at(&key, t_after), None);
+
+    // Positive title is cached permanently (does not expire after TTL).
+    cache.insert_at(key.clone(), Some("fix daemon cpu burn".to_owned()), t_after);
+    assert_eq!(
+        cache.get_at(&key, t_after + Duration::from_secs(3600)),
+        Some(Some("fix daemon cpu burn".to_owned()))
+    );
+
+    // Capacity is strictly bounded under large session fleets (>2048 distinct sessions).
+    let bounded = AgentThreadTitleCache::default();
+    for i in 0..(AGENT_THREAD_TITLE_CACHE_CAPACITY + 32) {
+        bounded.insert_at(("omo".to_owned(), format!("sess-{i:05}")), None, t0);
+    }
+    assert_eq!(bounded.len(), AGENT_THREAD_TITLE_CACHE_CAPACITY);
+    assert_eq!(
+        bounded.get_at(&("omo".to_owned(), "sess-00000".to_owned()), t0),
+        None
+    );
+}

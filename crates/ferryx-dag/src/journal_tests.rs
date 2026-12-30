@@ -251,3 +251,146 @@ fn test_parse_run_checkpoint_full_information_fields() {
     assert_eq!(artifact.sha256.as_deref(), Some("abcdef123456"));
     assert_eq!(artifact.bytes, Some(2048));
 }
+
+#[test]
+fn test_parse_run_summary_matches_full_checkpoint_and_handles_legacy_amend_history() {
+    for fixture in [FIXTURE_F107_JSON, FIXTURE_081E_JSON] {
+        let full = DagRunSummary::from(parse_run_checkpoint(fixture).expect("full parse"));
+        let lean = parse_run_summary(fixture).expect("lean summary parse");
+        assert_eq!(lean, full);
+    }
+
+    // Legacy checkpoint without `amendCount` derives amend_count from `amendHistory.len()`.
+    let legacy = r#"{
+        "runId": "dag_legacy_1",
+        "runKey": "legacy-key",
+        "name": "Legacy DAG",
+        "status": "running",
+        "updatedAt": "2026-09-18T10:00:00.000Z",
+        "amendHistory": [{"at": "2026-09-18T09:00:00.000Z"}, {"at": "2026-09-18T09:30:00.000Z"}],
+        "nodes": [
+            {"id": "n1", "state": "completed", "prompt": "huge payload ignored"},
+            {"id": "n2", "state": "running"},
+            {"id": "n3", "state": "failed"},
+            {"id": "n4", "state": "cancelled"},
+            {"id": "n5", "state": "skipped"},
+            {"id": "n6", "state": "pending"}
+        ],
+        "edges": [{"from": "n1", "to": "n2"}],
+        "waves": [{"index": 0, "nodeIds": ["n1"]}]
+    }"#;
+    let summary = parse_run_summary(legacy).expect("legacy summary");
+    assert_eq!(summary.amend_count, 2);
+    assert_eq!(summary.counts.total, 6);
+    assert_eq!(summary.counts.completed, 1);
+    assert_eq!(summary.counts.running, 1);
+    assert_eq!(summary.counts.failed, 1);
+    assert_eq!(summary.counts.cancelled, 1);
+    assert_eq!(summary.counts.skipped, 1);
+
+    // Corrupt JSON must still surface DagJournalError::Json.
+    assert!(matches!(
+        parse_run_summary("{not-json"),
+        Err(DagJournalError::Json(_))
+    ));
+}
+
+#[test]
+fn test_list_run_summaries_cache_invalidates_on_file_update_delete_and_corrupt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runs_dir = dir.path().join("runs");
+    std::fs::create_dir_all(&runs_dir).unwrap();
+
+    let p1 = runs_dir.join("dag_one.json");
+    let p2 = runs_dir.join("dag_two.json");
+    std::fs::write(
+        &p1,
+        r#"{"runId":"dag_one","runKey":"k1","name":"One","status":"running","updatedAt":"2026-09-18T10:00:00Z","nodes":[{"state":"running"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &p2,
+        r#"{"runId":"dag_two","runKey":"k2","name":"Two","status":"completed","updatedAt":"2026-09-18T11:00:00Z","nodes":[{"state":"completed"}]}"#,
+    )
+    .unwrap();
+
+    let first = list_run_summaries(dir.path()).expect("first list");
+    let second = list_run_summaries(dir.path()).expect("cached list");
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].run_id, "dag_two");
+    assert_eq!(first[1].run_id, "dag_one");
+
+    // Mutate dag_one (changes file length + mtime): cache must invalidate immediately.
+    std::fs::write(
+        &p1,
+        r#"{"runId":"dag_one","runKey":"k1","name":"One Updated","status":"completed","updatedAt":"2026-09-18T12:00:00Z","nodes":[{"state":"completed"},{"state":"completed"}]}"#,
+    )
+    .unwrap();
+    let updated = list_run_summaries(dir.path()).expect("updated list");
+    assert_eq!(updated[0].run_id, "dag_one");
+    assert_eq!(updated[0].status, DagRunStatus::Completed);
+    assert_eq!(updated[0].counts.completed, 2);
+
+    // Delete dag_two: must vanish from returned list.
+    std::fs::remove_file(&p2).unwrap();
+    let after_delete = list_run_summaries(dir.path()).expect("after delete");
+    assert_eq!(after_delete.len(), 1);
+    assert_eq!(after_delete[0].run_id, "dag_one");
+
+    // Corrupt file must still fail with Json error.
+    std::fs::write(runs_dir.join("dag_corrupt.json"), "{bad").unwrap();
+    assert!(matches!(
+        list_run_summaries(dir.path()),
+        Err(DagJournalError::Json(_))
+    ));
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_dag_list_run_summaries_5x10k() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runs_dir = dir.path().join("runs");
+    std::fs::create_dir_all(&runs_dir).unwrap();
+
+    for run_idx in 0..5usize {
+        let mut nodes = String::with_capacity(2_500_000);
+        nodes.push('[');
+        for n in 0..10_000usize {
+            if n > 0 {
+                nodes.push(',');
+            }
+            let state = match n % 5 {
+                0 => "completed",
+                1 => "running",
+                2 => "pending",
+                3 => "failed",
+                _ => "skipped",
+            };
+            nodes.push_str(&format!(
+                r#"{{"id":"n_{n}","label":"Node {n}","state":"{state}","prompt":"TASK: benchmark payload padding for node {n}"}}"#
+            ));
+        }
+        nodes.push(']');
+        let doc = format!(
+            r#"{{"runId":"dag_bench_{run_idx}","runKey":"k_{run_idx}","name":"Bench {run_idx}","status":"running","updatedAt":"2026-09-18T10:0{run_idx}:00Z","nodes":{nodes},"edges":[],"waves":[]}}"#
+        );
+        std::fs::write(runs_dir.join(format!("dag_bench_{run_idx}.json")), doc).unwrap();
+    }
+
+    let t_cold = std::time::Instant::now();
+    let cold = list_run_summaries(dir.path()).expect("cold list");
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(cold.len(), 5);
+    assert_eq!(cold[0].counts.total, 10_000);
+
+    let t_warm = std::time::Instant::now();
+    for _ in 0..20 {
+        let warm = list_run_summaries(dir.path()).expect("warm list");
+        assert_eq!(warm.len(), 5);
+    }
+    let warm_avg_ms = (t_warm.elapsed().as_secs_f64() * 1000.0) / 20.0;
+    println!(
+        "10WH_BENCH dag_list_run_summaries_5x10k cold_ms={cold_ms:.3} warm_avg_ms={warm_avg_ms:.4}"
+    );
+}

@@ -301,3 +301,142 @@ fn tls_fixture_returns_changed_flags_and_actual_uid_membership() {
     assert!(after[0].flags.iter().any(|flag| flag.contains("Seen")));
     assert!(after[0].flags.iter().any(|flag| flag.contains("Flagged")));
 }
+
+async fn tick_with_status(
+    ctx: &Arc<AppCtx>,
+    mailbox: Arc<Mutex<tls::Mailbox>>,
+    modseq: Arc<AtomicU64>,
+) -> Vec<String> {
+    let conn = ctx.pool.get().unwrap();
+    let auth = crate::account::resolve_account_auth(&conn, &ctx.credential_key, "acc1").unwrap();
+    let target = sync_targets(&conn, "acc1")
+        .unwrap()
+        .into_iter()
+        .find(|f| f.id == "fold1")
+        .unwrap();
+    drop(conn);
+    let peer = tls::Peer::new(move |tag, command| {
+        if command.to_uppercase().starts_with("STATUS ") {
+            let guard = mailbox.lock().unwrap();
+            let uid_next = guard.messages.keys().next_back().copied().unwrap_or(0) + 1;
+            let ms = modseq.load(Ordering::SeqCst);
+            return format!(
+                "* STATUS \"INBOX\" (MESSAGES {} UIDNEXT {} UIDVALIDITY {} HIGHESTMODSEQ {})\r\n{tag} OK complete\r\n",
+                guard.messages.len(),
+                uid_next,
+                guard.epoch,
+                ms
+            );
+        }
+        mailbox.lock().unwrap().reply(tag, command)
+    });
+    let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+    let result = sync_folder_with_connector(Arc::clone(ctx), auth, target, move |_| {
+        let mut peer = peer;
+        let client = peer.connect();
+        assert!(peer_tx.send(peer).is_ok());
+        Ok(client)
+    })
+    .await;
+    let peer = tokio::time::timeout(tls::DEADLINE, peer_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let commands = peer.finish();
+    result.unwrap();
+    commands
+}
+
+#[tokio::test]
+async fn status_highestmodseq_unchanged_skips_recent_and_resyncs_on_change() {
+    let ctx = context();
+    let mailbox = Arc::new(Mutex::new(tls::Mailbox::seeded(5)));
+    let modseq = Arc::new(AtomicU64::new(100));
+
+    // Pass 1: initial bootstrap populates DB and caches STATUS snapshot.
+    let pass1 = tick_with_status(&ctx, Arc::clone(&mailbox), Arc::clone(&modseq)).await;
+    assert!(pass1.iter().any(|c| c.starts_with("SELECT ")));
+    assert_eq!(rows(&ctx).len(), 5);
+
+    // Pass 2: unchanged HIGHESTMODSEQ -> must skip SELECT and FETCH completely!
+    let pass2 = tick_with_status(&ctx, Arc::clone(&mailbox), Arc::clone(&modseq)).await;
+    assert!(
+        pass2
+            .iter()
+            .any(|c| c.to_uppercase().starts_with("STATUS ")),
+        "pass 2 must probe STATUS: {pass2:?}"
+    );
+    assert!(
+        !pass2.iter().any(|c| c.starts_with("SELECT ")),
+        "unchanged folder must skip SELECT: {pass2:?}"
+    );
+    assert!(
+        !pass2
+            .iter()
+            .any(|c| c.starts_with("FETCH ") || c.starts_with("UID FETCH ")),
+        "unchanged folder must skip FETCH: {pass2:?}"
+    );
+
+    // Pass 3: flag changes remotely and HIGHESTMODSEQ bumps -> must re-sync and update DB.
+    mailbox.lock().unwrap().messages.insert(1, vec!["\\Seen"]);
+    modseq.store(101, Ordering::SeqCst);
+    let pass3 = tick_with_status(&ctx, Arc::clone(&mailbox), Arc::clone(&modseq)).await;
+    assert!(
+        pass3.iter().any(|c| c.starts_with("SELECT ")),
+        "changed HIGHESTMODSEQ must trigger sync: {pass3:?}"
+    );
+    assert_eq!(rows(&ctx)[0], (1, true, false));
+}
+
+#[test]
+fn idle_target_pins_to_inbox_even_when_listed_after_other_folders() {
+    let target = |id: &str, path: &str, folder_type: &str| FolderSyncTarget {
+        id: id.into(),
+        path: path.into(),
+        folder_type: folder_type.into(),
+        last_synced_uid: 0,
+        uid_validity: 0,
+    };
+    let folders = vec![
+        target("f1", "Archive", "archive"),
+        target("f2", "Sent", "sent"),
+        target("f3", "INBOX", "inbox"),
+        target("f4", "Trash", "trash"),
+    ];
+    let picked = select_idle_inbox_target(&folders).unwrap();
+    assert_eq!(picked.path, "INBOX");
+
+    let no_inbox = vec![target("f1", "Archive", "archive")];
+    assert_eq!(select_idle_inbox_target(&no_inbox).unwrap().path, "Archive");
+    assert!(select_idle_inbox_target(&[]).is_none());
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_imap_noop_sync_command_and_byte_count() {
+    use std::time::Instant;
+
+    let ctx = context();
+    let mailbox = Arc::new(Mutex::new(tls::Mailbox::seeded(500)));
+    let modseq = Arc::new(AtomicU64::new(42));
+
+    let t0 = Instant::now();
+    let pass1 = tick_with_status(&ctx, Arc::clone(&mailbox), Arc::clone(&modseq)).await;
+    let pass1_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    let pass2 = tick_with_status(&ctx, Arc::clone(&mailbox), Arc::clone(&modseq)).await;
+    let pass2_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let pass2_fetches = pass2
+        .iter()
+        .filter(|c| c.starts_with("FETCH ") || c.starts_with("UID FETCH "))
+        .count();
+    assert_eq!(pass2_fetches, 0);
+
+    eprintln!(
+        "10WH_BENCH imap_500_noop_sync pass1_cmds={} pass1_ms={pass1_ms:.2} pass2_cmds={} pass2_fetches={pass2_fetches} pass2_ms={pass2_ms:.2}",
+        pass1.len(),
+        pass2.len()
+    );
+}
