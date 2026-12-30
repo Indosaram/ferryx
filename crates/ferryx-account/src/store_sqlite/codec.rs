@@ -142,18 +142,25 @@ pub fn load_user_for_session_hash(
 }
 
 /// Targeted indexed lookup of one machine by `machine_id` (`machines_machine_id_unique`).
+/// Targeted indexed lookup of one machine by `machine_id`, joining `users` on its primary key
+/// so orphaned records or a missing/corrupt `users` table surface as a store outage rather than
+/// admitting an unverifiable machine.
 pub fn load_machine_by_id(
     conn: &Connection,
     machine_id: &str,
 ) -> Result<Option<MachineRecord>, String> {
     let sql = if column_exists(conn, "machines", "device_key")? {
-        "SELECT machine_record_id, user_id, machine_id, display_name, public_key, \
-         attach_public_key, relay_origin, platform, enrollment_epoch, enrolled_at, \
-         last_seen_at, device_key FROM machines WHERE machine_id = ?1"
+        "SELECT m.machine_record_id, m.user_id, m.machine_id, m.display_name, m.public_key, \
+         m.attach_public_key, m.relay_origin, m.platform, m.enrollment_epoch, m.enrolled_at, \
+         m.last_seen_at, m.device_key FROM machines m \
+         INNER JOIN users u ON u.user_id = m.user_id \
+         WHERE m.machine_id = ?1"
     } else {
-        "SELECT machine_record_id, user_id, machine_id, display_name, public_key, \
-         attach_public_key, relay_origin, platform, enrollment_epoch, enrolled_at, \
-         last_seen_at, NULL FROM machines WHERE machine_id = ?1"
+        "SELECT m.machine_record_id, m.user_id, m.machine_id, m.display_name, m.public_key, \
+         m.attach_public_key, m.relay_origin, m.platform, m.enrollment_epoch, m.enrolled_at, \
+         m.last_seen_at, NULL FROM machines m \
+         INNER JOIN users u ON u.user_id = m.user_id \
+         WHERE m.machine_id = ?1"
     };
     let mut stmt = conn
         .prepare_cached(sql)
