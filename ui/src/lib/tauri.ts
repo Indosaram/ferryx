@@ -306,6 +306,12 @@ export type TerminalDescribeResult = {
   isPairedProxy?: boolean | null;
   /** See `Session.continuity`; absent from older daemons. */
   continuity?: PaneContinuity | null;
+  /** Canonical agent running in this session, when the daemon knows one. Absent on older daemons. */
+  agentType?: string | null;
+  /** Conversation identity the daemon knows for this session. Absent on older daemons. */
+  providerSession?: AgentProviderSession | null;
+  /** True when the daemon explicitly observed the foreground agent exit back to a plain shell. */
+  agentReleased?: boolean | null;
 };
 
 function isTauri() {

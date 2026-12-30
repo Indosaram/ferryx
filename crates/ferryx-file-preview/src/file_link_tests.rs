@@ -31,6 +31,9 @@ fn details(workspace_id: Option<&str>, cwd: Option<&str>) -> DaemonSessionDetail
         stream_attachments: None,
         target_epoch: None,
         continuity: None,
+        agent_type: None,
+        provider_session: None,
+        agent_released: None,
     }
 }
 

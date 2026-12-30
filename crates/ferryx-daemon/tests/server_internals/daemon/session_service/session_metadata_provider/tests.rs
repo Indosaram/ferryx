@@ -55,9 +55,10 @@ fn a_forwarded_report_without_a_provider_stays_without_one() {
 }
 
 #[test]
-fn machine_admission_covers_process_bound_discovery_only() {
+fn machine_admission_covers_all_id_only_resumable_families() {
     for agent in [
         "omo",
+        "maho",
         "claude",
         "codex",
         "copilot",
@@ -71,11 +72,12 @@ fn machine_admission_covers_process_bound_discovery_only() {
         "cline",
         "crush",
         "antigravity",
+        "opencode",
     ] {
         assert!(machine_admits_agent(agent), "{agent} must be admitted");
     }
-    // CWD/newest-transcript guesses, and agents with no discovery adapter at all.
-    for agent in ["opencode", "pi", "aider", ""] {
+    // Transcript-path-only (`pi`) and non-resumable agents stay out of id-only machine admission.
+    for agent in ["pi", "aider", ""] {
         assert!(
             !machine_admits_agent(agent),
             "{agent} must stay unsupported"

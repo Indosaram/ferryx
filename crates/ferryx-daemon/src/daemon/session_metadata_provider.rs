@@ -307,17 +307,9 @@ impl DaemonSessionService {
                 return Err("AGENT_PROVIDER_MISMATCH".into());
             }
             Some(_) => {}
-            // claude keeps no process-bound record of a fresh session (no open transcript, no id
-            // in argv). Its proof is then the store-cwd check below, which it always gets because
-            // it is not in MACHINE_RESUME_NO_CWD_PROOF.
-            // antigravity has neither proof: its own store must hold the conversation.
-            None if agent == "antigravity" => {
-                ferryx_foundation::runtime_paths::home_dir()
-                    .and_then(|home| {
-                        ferryx_scope::agent_discovery::antigravity_transcript(&home, &provider.id)
-                    })
-                    .ok_or("AGENT_TRANSCRIPT_UNVERIFIED")?;
-            }
+            // Agents without a process-bound session record (claude, antigravity, opencode, omp,
+            // cline, crush) are proven by the store-cwd check below, which they always get because
+            // none of them are in MACHINE_RESUME_NO_CWD_PROOF.
             None if crate::daemon::server::provider_has_no_process_bound_session(
                 agent, provider,
             ) => {}

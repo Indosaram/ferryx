@@ -464,6 +464,100 @@ pub(super) fn antigravity_sources(
     }
 }
 
+/// Decodes a `file://` (or `file://localhost/...`) workspace URI into a local filesystem path,
+/// handling UTF-8 percent-encoding (e.g. spaces and non-ASCII directory names) as well as Windows
+/// drive URIs (`file:///C:/...`).
+fn decode_file_uri_path(uri: &str) -> Option<String> {
+    let raw = uri
+        .strip_prefix("file://localhost")
+        .filter(|rest| rest.starts_with('/'))
+        .or_else(|| uri.strip_prefix("file://"))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    // Strip the leading `/` before a Windows drive letter (`file:///C:/...` -> `C:/...`).
+    if decoded.len() >= 3
+        && decoded.as_bytes()[0] == b'/'
+        && decoded.as_bytes()[1].is_ascii_alphabetic()
+        && decoded.as_bytes()[2] == b':'
+    {
+        Some(decoded[1..].to_string())
+    } else {
+        Some(decoded)
+    }
+}
+
+/// Direct O(1) CWD lookup for one opencode session in `opencode.db`.
+pub(super) fn opencode_cwd(root: &Path, id: &str) -> Result<PathBuf> {
+    let path = root.join("opencode.db");
+    let connection = open(root, &path)?;
+    let directory: String = connection
+        .query_row("SELECT directory FROM session WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .map_err(|_| HistoryError::NotFound)?;
+    let cwd = checked_cwd(&directory)?;
+    Ok(PathBuf::from(cwd))
+}
+
+/// Direct O(1) CWD lookup for one antigravity conversation in `conversation_summaries.db`.
+/// Antigravity conversations can belong to multiple workspaces (`workspace_uris` JSON array), so
+/// this returns every valid decoded workspace path in order.
+pub(super) fn antigravity_cwds(root: &Path, id: &str) -> Result<Vec<PathBuf>> {
+    let path = root.join("conversation_summaries.db");
+    let connection = open(root, &path)?;
+    let workspaces: Option<String> = connection
+        .query_row(
+            "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|_| HistoryError::NotFound)?;
+    let uris: Value = serde_json::from_str(workspaces.as_deref().unwrap_or("[]"))
+        .map_err(|_| HistoryError::InvalidIdentity)?;
+    let Some(items) = uris.as_array() else {
+        return Err(HistoryError::InvalidIdentity);
+    };
+    let mut cwds = Vec::new();
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let Some(decoded) = decode_file_uri_path(raw) else {
+            continue;
+        };
+        if let Ok(cwd) = checked_cwd(&decoded) {
+            let pb = PathBuf::from(cwd);
+            if !cwds.contains(&pb) {
+                cwds.push(pb);
+            }
+        }
+    }
+    if cwds.is_empty() {
+        return Err(HistoryError::InvalidIdentity);
+    }
+    Ok(cwds)
+}
+
+/// Primary CWD for one antigravity conversation (the first valid workspace URI).
+pub(super) fn antigravity_cwd(root: &Path, id: &str) -> Result<PathBuf> {
+    antigravity_cwds(root, id).map(|mut cwds| cwds.remove(0))
+}
+
 pub(super) fn antigravity(cand: &Candidate, budget: usize) -> Result<Decoded> {
     let conversation = locator(cand)?;
     let connection = open(&cand.root, &cand.path)?;
@@ -479,9 +573,9 @@ pub(super) fn antigravity(cand: &Candidate, budget: usize) -> Result<Decoded> {
         .as_array()
         .and_then(|uris| uris.first())
         .and_then(Value::as_str)
-        .and_then(|uri| uri.strip_prefix("file://"))
+        .and_then(decode_file_uri_path)
         .ok_or(HistoryError::InvalidIdentity)?;
-    let cwd = checked_cwd(workspace)?;
+    let cwd = checked_cwd(&workspace)?;
     let transcript = cand
         .root
         .join("brain")

@@ -224,6 +224,18 @@ pub struct DaemonSessionDetails {
         skip_serializing_if = "Option::is_none"
     )]
     pub continuity: Option<PaneContinuity>,
+    /// Canonical agent running in this session, when the daemon knows one (absent once the
+    /// foreground agent exited back to a plain shell, or on older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// Conversation identity the daemon knows for this session (learned from the agent,
+    /// machine journal, or process discovery). Absent on older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session: Option<AgentProviderSession>,
+    /// True when the daemon explicitly observed the foreground agent exit back to a plain shell
+    /// and no new agent has taken over since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_released: Option<bool>,
 }
 
 pub struct DaemonSessionDetailsParams {
@@ -302,6 +314,9 @@ impl DaemonSessionDetails {
             stream_attachments: None,
             target_epoch: None,
             continuity: None,
+            agent_type: None,
+            provider_session: None,
+            agent_released: None,
         }
     }
 }
@@ -5825,6 +5840,9 @@ mod tests {
                 stream_attachments: None,
                 target_epoch: None,
                 continuity: None,
+                agent_type: None,
+                provider_session: None,
+                agent_released: None,
             },
         };
         let desc_resp_json = serde_json::to_string(&desc_resp).expect("serialize describe resp");

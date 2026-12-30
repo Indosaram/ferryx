@@ -2764,6 +2764,56 @@ describe("provider session probe allowlist", () => {
     // capture comes from its extension report (ctx.sessionManager) instead.
     expect(PROVIDER_SESSION_PROBE_AGENTS).not.toContain("pi");
   });
+
+  it("allows authoritative APPLY_PROVIDER_SESSION to replace agent family or clear on release without cross-contaminating", () => {
+    const claudeProvider = { key: "session_id" as const, id: "d49fdc31-682a-40b4-811a-eea8a17f6cf9" };
+    const agyProvider = { key: "session_id" as const, id: "1908f6de-ef1d-424b-8f89-d66be0db44b5" };
+    const base: WorkspaceState = {
+      ...restoredSplitState(),
+      sessions: {
+        ...restoredSplitState().sessions,
+        "session-1": {
+          ...restoredSplitState().sessions["session-1"],
+          agentType: "claude",
+          agentSessionId: claudeProvider.id,
+          providerSession: claudeProvider,
+        },
+      },
+    };
+    // Non-authoritative probe still refuses cross-agent overwrite.
+    const ignored = workspaceReducer(base, {
+      type: "APPLY_PROVIDER_SESSION",
+      sessionId: "session-1",
+      agentType: "antigravity",
+      providerSession: agyProvider,
+    });
+    expect(ignored.sessions["session-1"].agentType).toBe("claude");
+    expect(ignored.sessions["session-1"].providerSession).toEqual(claudeProvider);
+
+    // Authoritative daemon describe replacing claude -> antigravity without a session yet drops claude's id.
+    const replacedWithoutId = workspaceReducer(base, {
+      type: "APPLY_PROVIDER_SESSION",
+      sessionId: "session-1",
+      agentType: "antigravity",
+      providerSession: null,
+      authoritative: true,
+    });
+    expect(replacedWithoutId.sessions["session-1"].agentType).toBe("antigravity");
+    expect(replacedWithoutId.sessions["session-1"].providerSession).toBeNull();
+    expect(replacedWithoutId.sessions["session-1"].agentSessionId).toBeNull();
+
+    // Authoritative daemon describe with agentReleased clears agent identity completely.
+    const released = workspaceReducer(base, {
+      type: "APPLY_PROVIDER_SESSION",
+      sessionId: "session-1",
+      agentType: null,
+      providerSession: null,
+      authoritative: true,
+    });
+    expect(released.sessions["session-1"].agentType).toBeNull();
+    expect(released.sessions["session-1"].providerSession).toBeNull();
+    expect(released.sessions["session-1"].agentSessionId).toBeNull();
+  });
 });
 
 describe("canonicalWorktreeKey and SET_WORKTREES verbatim prefix tolerance", () => {

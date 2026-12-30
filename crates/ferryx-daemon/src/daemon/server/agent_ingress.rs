@@ -161,7 +161,12 @@ pub fn binding_discovery(
     source: ferryx_scope::agent_discovery::DiscoverySource,
 ) -> Option<String> {
     use crate::agent_detect::registry::{discovery, Discovery};
-    let launch_only = source == ferryx_scope::agent_discovery::DiscoverySource::LaunchArgv;
+    use ferryx_scope::agent_discovery::DiscoverySource;
+    // A CWD-based store/cache lookup is never process-bound, so it must never veto a report.
+    if source == DiscoverySource::CwdFallback {
+        return None;
+    }
+    let launch_only = source == DiscoverySource::LaunchArgv;
     // omo and maho switch conversations in the TUI under an unchanged argv too.
     let argv_goes_stale = agent_has_no_process_bound_session(agent)
         || discovery(agent) == Some(Discovery::EnvironmentThenOpenFiles);
@@ -384,15 +389,13 @@ pub const MACHINE_IDENTITY_PROBE_CEILING: Duration = Duration::from_secs(60);
 /// Probes per agent process before the observer gives up on it; a new agent process re-arms it.
 pub const MACHINE_IDENTITY_PROBE_ATTEMPTS: u32 = 40;
 
-/// Should the foreground observer try process discovery for this pane's agent? Only a family the
-/// machine publishes (`MACHINE_RESUME_AGENTS`), and never while the pane already holds an identity
-/// discovery must not replace (`agent_state::holds_live_provider`). Local panes are included: a
-/// daemon started by handover knows no conversation until the agent next reports, and without one
-/// an idle pane has no chat history and no name on a remote client.
+/// Should the foreground observer try process discovery for this pane's agent? Every resumable
+/// agent in the registry is probed while the pane does not yet hold a live provider identity
+/// (`agent_state::holds_live_provider`). Local panes are included: a daemon started by handover
+/// knows no conversation until the agent next reports, and without one an idle pane cannot resume
+/// in place or show history.
 pub fn machine_identity_probe_wanted(agent: &str, holds_provider: bool) -> bool {
-    crate::terminal::resume_cwd::machine_admits_agent(agent)
-        && crate::terminal::resume_cwd::discovery_names_the_pane(agent)
-        && !holds_provider
+    crate::agent_detect::registry::is_resumable(agent) && !holds_provider
 }
 
 /// Wait before probe number `attempts` (0-based), or `None` once the budget is spent. Doubles
@@ -441,6 +444,16 @@ pub fn discovered_machine_report(
     provider_id: &str,
     retained: Option<&AgentState>,
 ) -> AgentStateIngressReport {
+    discovered_machine_report_with_transcript(session_id, agent, provider_id, None, retained)
+}
+
+fn discovered_machine_report_with_transcript(
+    session_id: &str,
+    agent: &str,
+    provider_id: &str,
+    transcript_path: Option<String>,
+    retained: Option<&AgentState>,
+) -> AgentStateIngressReport {
     (
         session_id.to_string(),
         retained.map_or_else(|| "idle".to_string(), |state| state.state.clone()),
@@ -453,7 +466,7 @@ pub fn discovered_machine_report(
                 .and_then(|provider| provider.launcher),
             key: AgentProviderSessionKey::SessionId,
             id: provider_id.to_string(),
-            transcript_path: None,
+            transcript_path,
         }),
         retained.and_then(|state| state.detail.clone()),
     )
@@ -1021,6 +1034,15 @@ impl DaemonServer {
                     ),
                     // Not machine-owned: this pane's local consumer owns its metadata.
                     Err(error) if error == "SESSION_NOT_FOUND" => (IngressOutcome::Local, admitted),
+                    // A local PTY running an agent outside `MACHINE_RESUME_AGENTS` (e.g. `pi`)
+                    // is not a spoofing refusal: the machine journal declines to publish it for
+                    // remote spawns, while this daemon still preserves the conversation locally.
+                    Err(error)
+                        if error == "AGENT_RESUME_UNSUPPORTED"
+                            && self.ingress_pty_pid(&session_id).is_some() =>
+                    {
+                        (IngressOutcome::Local, admitted)
+                    }
                     Err(error) => {
                         tracing::debug!(%error, "Machine agent metadata rejected");
                         (IngressOutcome::Refused, None)
@@ -1075,35 +1097,75 @@ impl DaemonServer {
                         process_start_time(agent_pid),
                         process_start_time(std::process::id()),
                     );
-                (id, source, launched_here)
+                let transcript_path = if agent == "pi" {
+                    ferryx_scope::agent_discovery::pi_transcript_path_for_id(&id)
+                } else {
+                    None
+                };
+                (id, source, launched_here, transcript_path)
             }))
         })
         .await
         .ok()
         .flatten();
-        let Some((id, source, launched_here)) = discovered else {
+        let Some((id, source, launched_here, transcript_path)) = discovered else {
             return false;
         };
+        let cwd_fallback = source == ferryx_scope::agent_discovery::DiscoverySource::CwdFallback;
+        // pi keeps no transcript open on idle and reports its exact transcript path through its
+        // extension (ctx.sessionManager), so never bind a CWD guess for pi.
+        if cwd_fallback && agent == "pi" {
+            return false;
+        }
         // Still the best guess for a pane nothing else names, but it must not replace the
-        // conversation a client already stored.
-        let launch_argv = !launched_here && binding_discovery(agent, id.clone(), source).is_none();
+        // conversation a client already stored. A CWD fallback is never treated as confirmed.
+        let launch_argv = cwd_fallback
+            || (!launched_here && binding_discovery(agent, id.clone(), source).is_none());
+        // Never assign a CWD-guessed conversation that another live pane already owns.
+        if cwd_fallback
+            && self.agent_states.continue_sources().iter().any(|other| {
+                other.session_id != session_id
+                    && other.agent.as_deref().is_some_and(|other_agent| {
+                        crate::terminal::foreground::same_agent_family(other_agent, agent)
+                    })
+                    && other
+                        .provider_session
+                        .as_ref()
+                        .is_some_and(|provider| provider.id == id)
+            })
+        {
+            return false;
+        }
         let retained = self.agent_states.retained_state(session_id);
+        let current = self.agent_states.current(session_id);
         let already_published = retained
             .as_ref()
             .and_then(|state| state.provider_session.as_ref())
             .is_some_and(|provider| provider.id == id);
-        // An id marked as read from an older launch is news once a new launch names it.
+        // An id marked as read from an older launch or CWD fallback is news once a live handle
+        // or new launch names it.
         let confirms = !launch_argv
-            && self
-                .agent_states
-                .current(session_id)
+            && current
+                .as_ref()
                 .is_some_and(|state| state.provider_session.is_none());
-        if (already_published && !confirms)
-            || crate::daemon::agent_state::holds_live_provider(retained.as_ref(), baseline.as_ref())
-        {
-            return true;
+        let holds_live = crate::daemon::agent_state::holds_live_provider(
+            if launch_argv {
+                retained.as_ref()
+            } else {
+                current.as_ref()
+            },
+            baseline.as_ref(),
+        );
+        if (already_published && !confirms) || holds_live {
+            return !cwd_fallback;
         }
-        let report = discovered_machine_report(session_id, agent, &id, retained.as_ref());
+        let report = discovered_machine_report_with_transcript(
+            session_id,
+            agent,
+            &id,
+            transcript_path,
+            retained.as_ref(),
+        );
         let sessions = self.session_service.clone();
         let resolved = self
             .resolve_agent_state_report(
@@ -1132,7 +1194,9 @@ impl DaemonServer {
                     self.agent_states
                         .publish_discovered(state, baseline.as_ref());
                 }
-                true
+                // Keep probing with backoff after a CWD fallback so a live open handle or hook
+                // report can confirm or replace the guess.
+                !cwd_fallback
             }
             Some((outcome, _)) => {
                 tracing::debug!(
@@ -1163,7 +1227,7 @@ impl DaemonServer {
         agent_pid: u32,
         agent: &'static str,
     ) {
-        if !crate::terminal::resume_cwd::machine_admits_agent(agent) {
+        if !crate::agent_detect::registry::is_resumable(agent) {
             probes.remove(session_id);
             return;
         }
@@ -1201,7 +1265,7 @@ impl DaemonServer {
             return;
         }
         if crate::daemon::agent_state::holds_live_provider(
-            self.agent_states.retained_state(session_id).as_ref(),
+            self.agent_states.current(session_id).as_ref(),
             probe.baseline.as_ref(),
         ) {
             // A held identity is normally left alone, but a pane whose retained label contradicts
@@ -1247,7 +1311,7 @@ impl DaemonServer {
         let session_id = session_id.to_string();
         ferryx_foundation::task::spawn(async move {
             let holds = crate::daemon::agent_state::holds_live_provider(
-                server.agent_states.retained_state(&session_id).as_ref(),
+                server.agent_states.current(&session_id).as_ref(),
                 baseline.as_ref(),
             );
             let finished = if machine_identity_probe_wanted(agent, holds) {

@@ -100,6 +100,8 @@ const native = {
   listTerminalSessions: vi.fn().mockResolvedValue([]),
   spawnTerminal: vi.fn().mockResolvedValue("mock-spawn-id"),
   spawnTerminalDetailed: vi.fn().mockImplementation(async (req) => ({ sessionId: "mock-backend-id", daemonEpoch: "mock-epoch", session: { cwd: req.cwd } })),
+  describeTerminal: vi.fn(async () => null as Awaited<ReturnType<typeof import("./lib/tauri").describeTerminal>>),
+  discoverAgentProviderSession: vi.fn(async () => null as string | null),
   detectAgents: vi.fn().mockResolvedValue([]),
   writeTerminal: vi.fn().mockResolvedValue(undefined),
   isTauriRuntime: vi.fn(() => true),
@@ -301,13 +303,13 @@ vi.mock("./lib/tauri", () => ({
   spawnTerminal: native.spawnTerminal,
   spawnTerminalsBatch: vi.fn(async () => []),
   spawnTerminalDetailed: native.spawnTerminalDetailed,
-  describeTerminal: vi.fn(async () => null),
+  describeTerminal: native.describeTerminal,
   closeTerminal: vi.fn(async () => undefined),
   attachTerminal: vi.fn(async () => undefined),
   getTerminalCwd: vi.fn(),
   resizeTerminal: vi.fn(),
   waitForTerminalExit: vi.fn(),
-  discoverAgentProviderSession: vi.fn(async () => null),
+  discoverAgentProviderSession: native.discoverAgentProviderSession,
   detectAgents: native.detectAgents,
   writeTerminal: native.writeTerminal,
   isTauriRuntime: native.isTauriRuntime,
@@ -520,6 +522,7 @@ vi.mock("./components/SettingsDialog", () => ({
 }));
 const reconnectWiring = vi.hoisted(() => ({
   callback: null as ((sessionId: string) => Promise<void>) | null,
+  restartCallback: null as ((sessionId: string) => Promise<void> | void) | null,
 }));
 vi.mock("./components/TerminalSplitView", () => {
   return {
@@ -533,6 +536,7 @@ vi.mock("./components/TerminalSplitView", () => {
       onCloseTab,
       defaultAgentId,
       onReconnectAgentSession,
+      onRestartPane,
     }: {
       searchLeafId?: string | null;
       agents?: Array<{ name: string; command: string; args: string }>;
@@ -543,8 +547,10 @@ vi.mock("./components/TerminalSplitView", () => {
       onCloseTab?: (tabId: string) => void;
       defaultAgentId?: string | null;
       onReconnectAgentSession: (sessionId: string) => Promise<void>;
+      onRestartPane?: (sessionId: string) => Promise<void> | void;
     }) => {
       reconnectWiring.callback = onReconnectAgentSession;
+      reconnectWiring.restartCallback = onRestartPane ?? null;
       return (
         <div
           data-testid="terminal-split-view"
@@ -1275,6 +1281,162 @@ describe("App project workspace flow", () => {
         code: "AGENT_RESUME_INVALID",
       });
     });
+  });
+
+  it("queries daemon describeTerminal before opening RestartPaneDialog so an agent without frontend providerSession can resume", async () => {
+    const provider = { key: "session_id" as const, id: "1908f6de-ef1d-424b-8f89-d66be0db44b5" };
+    native.describeTerminal.mockResolvedValueOnce({
+      sessionId: "backend-agy-1",
+      cols: 80,
+      rows: 24,
+      running: true,
+      agentType: "antigravity",
+      providerSession: provider,
+      agentReleased: false,
+    });
+    workspace.storeState.sessions["sess-1"] = {
+      id: "sess-1",
+      cwd: "/repo/main",
+      workspaceId: "orca-lite",
+      backendSessionId: "backend-agy-1",
+      agentType: "antigravity",
+      providerSession: null,
+    } as any;
+    reconnectWiring.restartCallback = null;
+    await act(async () => { render(<App />); });
+    expect(reconnectWiring.restartCallback).toBeTypeOf("function");
+    await act(async () => {
+      await reconnectWiring.restartCallback!("sess-1");
+    });
+    expect(native.describeTerminal).toHaveBeenCalledWith("backend-agy-1");
+    expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith(expect.objectContaining({
+      type: "APPLY_PROVIDER_SESSION",
+      sessionId: "sess-1",
+      providerSession: provider,
+      agentType: "antigravity",
+    }));
+    expect(screen.getByTestId("restart-pane-resume")).toBeTruthy();
+  });
+
+  it("falls back to discoverAgentProviderSession on restart when daemon describeTerminal has no providerSession yet", async () => {
+    native.describeTerminal.mockResolvedValueOnce({
+      sessionId: "backend-agy-2",
+      cols: 80,
+      rows: 24,
+      running: true,
+      agentType: "antigravity",
+      providerSession: null,
+      agentReleased: false,
+    });
+    native.discoverAgentProviderSession.mockResolvedValueOnce("019ec598-c800-7000-8000-000000000042");
+    workspace.storeState.sessions["sess-1"] = {
+      id: "sess-1",
+      cwd: "/repo/main",
+      workspaceId: "orca-lite",
+      backendSessionId: "backend-agy-2",
+      agentType: "antigravity",
+      providerSession: null,
+    } as any;
+    reconnectWiring.restartCallback = null;
+    await act(async () => { render(<App />); });
+    await act(async () => {
+      await reconnectWiring.restartCallback!("sess-1");
+    });
+    expect(native.discoverAgentProviderSession).toHaveBeenCalledWith("backend-agy-2", "antigravity");
+    expect(screen.getByTestId("restart-pane-resume")).toBeTruthy();
+  });
+
+  it("restarts directly as a plain shell without dialog when daemon reports agentReleased", async () => {
+    native.describeTerminal.mockResolvedValueOnce({
+      sessionId: "backend-agy-3",
+      cols: 80,
+      rows: 24,
+      running: true,
+      agentReleased: true,
+    });
+    workspace.storeState.sessions["sess-1"] = {
+      id: "sess-1",
+      cwd: "/repo/main",
+      workspaceId: "orca-lite",
+      backendSessionId: "backend-agy-3",
+      agentType: "antigravity",
+      providerSession: null,
+    } as any;
+    reconnectWiring.restartCallback = null;
+    await act(async () => { render(<App />); });
+    await act(async () => {
+      await reconnectWiring.restartCallback!("sess-1");
+    });
+    expect(screen.queryByRole("dialog", { name: "Restart pane" })).toBeNull();
+    expect(native.spawnTerminalDetailed).toHaveBeenCalled();
+  });
+
+  it("drops stale providerSession when daemon reports a replaced agent family on restart", async () => {
+    native.describeTerminal.mockResolvedValueOnce({
+      sessionId: "backend-replaced-agy",
+      cols: 80,
+      rows: 24,
+      running: true,
+      agentType: "antigravity",
+      providerSession: null,
+      agentReleased: false,
+    });
+    native.discoverAgentProviderSession.mockResolvedValueOnce(null);
+    workspace.storeState.sessions["sess-1"] = {
+      id: "sess-1",
+      cwd: "/repo/main",
+      workspaceId: "orca-lite",
+      backendSessionId: "backend-replaced-agy",
+      agentType: "claude",
+      providerSession: { key: "session_id", id: "d49fdc31-682a-40b4-811a-eea8a17f6cf9" },
+    } as any;
+    reconnectWiring.restartCallback = null;
+    await act(async () => { render(<App />); });
+    await act(async () => {
+      await reconnectWiring.restartCallback!("sess-1");
+    });
+    expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith(expect.objectContaining({
+      type: "APPLY_PROVIDER_SESSION",
+      sessionId: "sess-1",
+      agentType: "antigravity",
+      providerSession: null,
+      authoritative: true,
+    }));
+    // Dialog names Antigravity and does NOT offer to resume Claude's old conversation id.
+    expect(screen.getByRole("dialog", { name: "Restart pane" }).textContent).toContain("Antigravity");
+    expect(screen.getByTestId("restart-pane-drop-notice").textContent).toContain("Antigravity");
+    expect(screen.queryByTestId("restart-pane-resume")).toBeNull();
+  });
+
+  it("deduplicates concurrent handleRestartPane invocations while describeTerminal is in flight", async () => {
+    let resolveDescribe!: (value: any) => void;
+    native.describeTerminal.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveDescribe = resolve; }),
+    );
+    workspace.storeState.sessions["sess-1"] = {
+      id: "sess-1",
+      cwd: "/repo/main",
+      workspaceId: "orca-lite",
+      backendSessionId: "backend-inflight-1",
+      agentType: "antigravity",
+      providerSession: null,
+    } as any;
+    native.describeTerminal.mockClear();
+    reconnectWiring.restartCallback = null;
+    await act(async () => { render(<App />); });
+    const first = reconnectWiring.restartCallback!("sess-1");
+    const second = reconnectWiring.restartCallback!("sess-1");
+    await act(async () => {
+      resolveDescribe({
+        sessionId: "backend-inflight-1",
+        cols: 80,
+        rows: 24,
+        running: true,
+        agentReleased: true,
+      });
+      await Promise.all([first, second]);
+    });
+    expect(native.describeTerminal).toHaveBeenCalledTimes(1);
   });
 
   it("routes the native Cmd+T menu accelerator through the normal new-terminal callback", async () => {

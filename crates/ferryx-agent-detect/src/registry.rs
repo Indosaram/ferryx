@@ -45,6 +45,8 @@ pub enum SessionIdShape {
     CrushHashOrUuid,
     /// The 16-hex suffix of the agent's store file (gjc).
     Hex16,
+    /// opencode's `ses_...` session id.
+    OpencodeSession,
 }
 
 pub struct AgentSpec {
@@ -272,9 +274,9 @@ pub const AGENTS: &[AgentSpec] = &[
         excluded_args: &[],
         interpreted_entry: false,
         discovery: Discovery::OpencodeStore,
-        resume_flags: &["--session"],
-        session_id_shape: SessionIdShape::Uuid,
-        no_process_bound_session: false,
+        resume_flags: &["--session", "-s"],
+        session_id_shape: SessionIdShape::OpencodeSession,
+        no_process_bound_session: true,
         store_markers: &[],
         resume_program: "opencode",
         resume_args: &["--session"],
@@ -292,7 +294,7 @@ pub const AGENTS: &[AgentSpec] = &[
         interpreted_entry: false,
         discovery: Discovery::PiStore,
         resume_flags: &["--session"],
-        session_id_shape: SessionIdShape::Uuid,
+        session_id_shape: SessionIdShape::OmpPathOrUuid,
         no_process_bound_session: false,
         store_markers: &[],
         resume_program: "pi",
@@ -440,6 +442,11 @@ pub fn resolve(value: &str) -> Option<&'static AgentSpec> {
 /// Whether Ferryx tracks a pane session for this agent at all.
 pub fn is_known(id: &str) -> bool {
     by_id(id).is_some()
+}
+
+/// Whether Ferryx can resume a conversation for this agent (excludes non-resumable tools like aider).
+pub fn is_resumable(id: &str) -> bool {
+    resolve(id).is_some_and(|spec| !spec.resume_args.is_empty())
 }
 
 pub fn discovery(id: &str) -> Option<Discovery> {
@@ -642,7 +649,10 @@ mod tests {
             .filter(|spec| spec.no_process_bound_session)
             .map(|spec| spec.id)
             .collect();
-        assert_eq!(marked, ["claude", "antigravity", "omp", "cline", "crush"]);
+        assert_eq!(
+            marked,
+            ["claude", "antigravity", "opencode", "omp", "cline", "crush"]
+        );
     }
 
     #[test]
@@ -654,6 +664,13 @@ mod tests {
         assert!(!cursor.command_names.contains(&"cursor"));
         assert!(cursor.argv_only_names.contains(&"cursor"));
         assert!(resolve("cursor-agent").is_some_and(|spec| spec.id == "cursor"));
+        assert!(is_resumable("cursor"));
+        assert!(is_resumable("cursor-agent"));
+        assert!(is_resumable("antigravity"));
+        assert!(is_resumable("opencode"));
+        assert!(is_resumable("pi"));
+        assert!(!is_resumable("aider"));
+        assert!(!is_resumable("unknown"));
     }
 
     #[test]

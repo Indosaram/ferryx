@@ -9674,10 +9674,62 @@ impl DaemonSessionService {
         Ok(session_id.to_string())
     }
 
+    /// The daemon's authoritative view of what agent and conversation this session holds, for
+    /// `DescribeSession`. Once the foreground agent has exited back to a plain shell
+    /// (`session_agent_released`), returns `(None, None, Some(true))` so callers do not keep
+    /// treating a shell pane as the exited agent.
+    pub fn describe_session_agent(
+        &self,
+        session_id: &str,
+        meta: Option<&StoredSessionMeta>,
+    ) -> (
+        Option<String>,
+        Option<crate::daemon::protocol::AgentProviderSession>,
+        Option<bool>,
+    ) {
+        if self.session_agent_released(session_id) {
+            return (None, None, Some(true));
+        }
+        let live_agent = self.session_agent_type(session_id);
+        let machine_agent = meta.and_then(|m| {
+            m.machine_session
+                .as_ref()
+                .and_then(|s| s.agent_type.clone())
+        });
+        let agent_type = live_agent
+            .clone()
+            .or_else(|| machine_agent.clone())
+            .or_else(|| meta.and_then(|m| m.spawned_agent.clone()));
+        // Never pair a newer foreground agent with a different agent family's persisted machine
+        // conversation before the new agent's own conversation has been learned.
+        let machine_matches_agent = match (&agent_type, &machine_agent) {
+            (Some(active), Some(stored)) => {
+                crate::terminal::foreground::same_agent_family(active, stored)
+            }
+            (None, _) => true,
+            (Some(_), None) => live_agent.is_none(),
+        };
+        let provider_session = self.session_shown_provider_session(session_id).or_else(|| {
+            machine_matches_agent
+                .then(|| {
+                    meta.and_then(|m| {
+                        m.machine_session
+                            .as_ref()
+                            .and_then(|s| s.provider_session.clone())
+                    })
+                })
+                .flatten()
+        });
+        let agent_released = (agent_type.is_some() || provider_session.is_some()).then_some(false);
+        (agent_type, provider_session, agent_released)
+    }
+
     pub fn handle_describe_session(&self, session_id: &str) -> DaemonResponse {
         if let Some(details) = self.terminal_service.remote().details(session_id) {
             let d = details.descriptor;
             let meta = self.session_metadata.read().get(session_id).cloned();
+            let (agent_type, provider_session, agent_released) =
+                self.describe_session_agent(session_id, meta.as_ref());
             let (start_sequence, end_sequence) = self
                 .terminal_service
                 .output_hub()
@@ -9722,11 +9774,17 @@ impl DaemonSessionService {
                     stream_attachments: None,
                     target_epoch: None,
                     continuity: self.pane_continuity_of(session_id),
+                    agent_type,
+                    provider_session,
+                    agent_released,
                 },
             };
         }
         if super::super::terminal::paired_runtime::Runtime::owns(session_id) {
             if let Some(descriptor) = self.terminal_service.paired().descriptor(session_id) {
+                let meta = self.session_metadata.read().get(session_id).cloned();
+                let (agent_type, provider_session, agent_released) =
+                    self.describe_session_agent(session_id, meta.as_ref());
                 let (start_sequence, end_sequence) = self
                     .terminal_service
                     .output_hub()
@@ -9777,6 +9835,9 @@ impl DaemonSessionService {
                         stream_attachments: None,
                         target_epoch: Some(descriptor.target.daemon_epoch.0.to_string()),
                         continuity: None,
+                        agent_type,
+                        provider_session,
+                        agent_released,
                     },
                 };
             }
@@ -9846,6 +9907,8 @@ impl DaemonSessionService {
             .unwrap_or((None, None));
 
         let meta = self.session_metadata.read().get(session_id).cloned();
+        let (agent_type, provider_session, agent_released) =
+            self.describe_session_agent(session_id, meta.as_ref());
         let worktree_cwd = pty_session
             .worktree_path()
             .map(|p| p.to_string_lossy().to_string());
@@ -9914,6 +9977,9 @@ impl DaemonSessionService {
                 stream_attachments: None,
                 target_epoch: None,
                 continuity: self.pane_continuity_of(session_id),
+                agent_type,
+                provider_session,
+                agent_released,
             },
         }
     }
@@ -9937,6 +10003,8 @@ fn keeper_describe_ok(
     status: &crate::daemon::keeper_session::KeeperSessionStatus,
 ) -> DaemonResponse {
     let meta = service.session_metadata.read().get(session_id).cloned();
+    let (agent_type, provider_session, agent_released) =
+        service.describe_session_agent(session_id, meta.as_ref());
     let (workspace_id, worktree, cwd, cols, rows) = match meta {
         Some(meta) => {
             let fingerprint = meta.spawn_fingerprint;
@@ -9994,6 +10062,9 @@ fn keeper_describe_ok(
             stream_attachments: None,
             target_epoch: None,
             continuity: service.pane_continuity_of(session_id),
+            agent_type,
+            provider_session,
+            agent_released,
         },
     }
 }

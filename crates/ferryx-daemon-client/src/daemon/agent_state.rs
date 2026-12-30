@@ -474,8 +474,16 @@ impl AgentStateHub {
         if launch_argv && self.holds_learned(previous, &state) {
             return false;
         }
+        let previous_confirmed = previous.map(|state| self.without_launch_argv(state));
         let input = AgentStateInput::Discovered {
-            holds_live_provider: holds_live_provider(previous, baseline),
+            holds_live_provider: holds_live_provider(
+                if launch_argv {
+                    previous
+                } else {
+                    previous_confirmed.as_ref()
+                },
+                baseline,
+            ),
         };
         let Some((_, activity)) = self.decide(previous, input, Some(&state)) else {
             return false;
@@ -1076,6 +1084,17 @@ mod tests {
             hub.current("s4").unwrap().provider_session,
             Some(provider("old"))
         );
+
+        // A live discovery for the same process (baseline None) promotes or replaces a provisional
+        // launch-argv / CWD-fallback guess and clears the launch_argv mark.
+        assert!(hub.publish_launch_argv(discovered("s5", "antigravity", "guess"), None));
+        assert_eq!(hub.current("s5").unwrap().provider_session, None);
+        assert!(hub.publish_discovered(discovered("s5", "antigravity", "live-real"), None));
+        assert_eq!(
+            hub.current("s5").unwrap().provider_session,
+            Some(provider("live-real"))
+        );
+        assert_eq!(hub.launch_argv_session("s5"), None);
 
         // A release keeps the identity, and what is known about it.
         hub.release_foreground("s1");

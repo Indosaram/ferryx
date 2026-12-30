@@ -1051,6 +1051,106 @@ describe("useLayoutSync detached-pane enrichment", () => {
     expect(enrichedRestores(calls)).toHaveLength(0);
     unmount();
   });
+
+  it("hydrates agentType and providerSession for local layout-sync panes from describeTerminal", async () => {
+    const provider = { key: "session_id" as const, id: "1908f6de-ef1d-424b-8f89-d66be0db44b5" };
+    mocks.describeTerminal.mockResolvedValueOnce({
+      sessionId: "backend-local-9",
+      cwd: "/host/worktree",
+      cols: 80,
+      rows: 24,
+      running: true,
+      daemonEpoch: "epoch-7",
+      incarnation: "inc-7",
+      agentType: "antigravity",
+      providerSession: provider,
+      agentReleased: false,
+    });
+    parkedRead(doc(2, [terminalTab("local-remote", "backend-local-9")]));
+    const { calls, unmount } = renderSync({
+      project: localProject(),
+      state: stateWith([featureWorktree], featureWorktree.path),
+    });
+    await waitFor(() => expect(enrichedRestores(calls)).toHaveLength(1));
+    expect(mocks.describeTerminal).toHaveBeenCalledWith("backend-local-9");
+    expect(enrichedRestores(calls)[0].state.sessions["layout-sync:backend-local-9"]).toMatchObject({
+      cwd: "/host/worktree",
+      daemonEpoch: "epoch-7",
+      incarnation: "inc-7",
+      agentType: "antigravity",
+      providerSession: provider,
+    });
+    unmount();
+  });
+
+  it("clears stale agent identity on local layout-sync panes when daemon reports agentReleased", async () => {
+    const stale = { key: "session_id" as const, id: "1908f6de-ef1d-424b-8f89-d66be0db44b5" };
+    mocks.describeTerminal.mockResolvedValueOnce({
+      sessionId: "backend-released-1",
+      cwd: "/host/worktree",
+      cols: 80,
+      rows: 24,
+      running: true,
+      agentReleased: true,
+    });
+    const staleTab: SharedTab = {
+      ...terminalTab("released", "backend-released-1"),
+      paneTree: {
+        type: "leaf",
+        leafId: "released-leaf",
+        backendSessionId: "backend-released-1",
+        agentType: "antigravity",
+        providerSession: stale,
+      },
+    };
+    parkedRead(doc(3, [staleTab]));
+    const { calls, unmount } = renderSync({
+      project: localProject(),
+      state: stateWith([featureWorktree], featureWorktree.path),
+    });
+    await waitFor(() => expect(enrichedRestores(calls)).toHaveLength(1));
+    expect(enrichedRestores(calls)[0].state.sessions["layout-sync:backend-released-1"]).toMatchObject({
+      cwd: "/host/worktree",
+      agentType: null,
+      providerSession: null,
+    });
+    unmount();
+  });
+
+  it("drops stale providerSession on local layout-sync panes when daemon reports a different agent family without a session yet", async () => {
+    const staleClaude = { key: "session_id" as const, id: "d49fdc31-682a-40b4-811a-eea8a17f6cf9" };
+    mocks.describeTerminal.mockResolvedValueOnce({
+      sessionId: "backend-replaced-1",
+      cwd: "/host/worktree",
+      cols: 80,
+      rows: 24,
+      running: true,
+      agentType: "antigravity",
+      providerSession: null,
+      agentReleased: false,
+    });
+    const staleTab: SharedTab = {
+      ...terminalTab("replaced", "backend-replaced-1"),
+      paneTree: {
+        type: "leaf",
+        leafId: "replaced-leaf",
+        backendSessionId: "backend-replaced-1",
+        agentType: "claude",
+        providerSession: staleClaude,
+      },
+    };
+    parkedRead(doc(4, [staleTab]));
+    const { calls, unmount } = renderSync({
+      project: localProject(),
+      state: stateWith([featureWorktree], featureWorktree.path),
+    });
+    await waitFor(() => expect(enrichedRestores(calls)).toHaveLength(1));
+    expect(enrichedRestores(calls)[0].state.sessions["layout-sync:backend-replaced-1"]).toMatchObject({
+      agentType: "antigravity",
+      providerSession: null,
+    });
+    unmount();
+  });
 });
 
 describe("useLayoutSync conversation identity", () => {
@@ -1731,9 +1831,12 @@ describe("useLayoutSync panes this computer does not list", () => {
       type: "PANE_CONTINUITY", sessionId: "shell", ended: true,
       continuity: { state: "interrupted", owned: false, reason: "noRecord" },
     }));
-    expect(mocks.describeTerminal).toHaveBeenCalledTimes(2);
+    const shellCalls = () => mocks.describeTerminal.mock.calls.filter(([id]) => id === "shell");
+    expect(shellCalls()).toHaveLength(2);
+    const totalBefore = mocks.describeTerminal.mock.calls.length;
     await wait();
-    expect(mocks.describeTerminal).toHaveBeenCalledTimes(2);
+    expect(shellCalls()).toHaveLength(2);
+    expect(mocks.describeTerminal).toHaveBeenCalledTimes(totalBefore);
   });
 
   it("asks about a few panes at once, and one that never answers holds up no other", async () => {

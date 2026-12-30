@@ -7,6 +7,10 @@ import type { TerminalDescribeResult } from "../lib/tauri";
 import type { TerminalLifecyclePayload, Worktree } from "../lib/types";
 
 const lifecycleListeners = vi.hoisted(() => new Set<(payload: TerminalLifecyclePayload) => void>());
+const agentStateListeners = vi.hoisted(
+  () => new Set<(payload: import("../lib/tauri").NativeTerminalAgentStatePayload) => void>(),
+);
+const discoverAgentProviderSessionMock = vi.hoisted(() => vi.fn(async () => null as string | null));
 
 vi.mock("../lib/tauri", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/tauri")>(),
@@ -17,9 +21,14 @@ vi.mock("../lib/tauri", async (importOriginal) => ({
   },
   onNativeTerminalTitle: async () => () => undefined,
   onNativeTerminalBell: async () => () => undefined,
-  onNativeTerminalAgentState: async () => () => undefined,
+  onNativeTerminalAgentState: async (
+    handler: (payload: import("../lib/tauri").NativeTerminalAgentStatePayload) => void,
+  ) => {
+    agentStateListeners.add(handler);
+    return () => agentStateListeners.delete(handler);
+  },
   onNativeTerminalFocus: async () => () => undefined,
-  discoverAgentProviderSession: async () => null,
+  discoverAgentProviderSession: discoverAgentProviderSessionMock,
 }));
 
 const { terminalEventBus } = await import("../lib/terminalEvents");
@@ -477,6 +486,54 @@ describe("terminal lifecycle reaches a parked workspace", () => {
     expect(updatedParked?.sessions[sessionId]?.lifecycle).toBe("running");
 
     describeSpy.mockRestore();
+    unmount();
+  });
+
+  it("discovers and stores providerSession for a parked workspace when agent state omits it", async () => {
+    discoverAgentProviderSessionMock.mockReset();
+    discoverAgentProviderSessionMock.mockResolvedValueOnce("1908f6de-ef1d-424b-8f89-d66be0db44b5");
+    const { result, rerender, unmount } = renderHook(
+      ({ workspaceId }: { workspaceId: string }) =>
+        useWorkspaceStore({ workspaceId, initialWorktrees: [alpha], services: services() }),
+      { initialProps: { workspaceId: "project-parked-probe" } },
+    );
+    await act(async () => { await result.current.openTab(alpha); });
+    const sessionId = Object.keys(result.current.state.sessions)[0];
+    act(() => result.current.dispatchWorkspaceAction({
+      type: "REBIND_SESSION_BACKEND",
+      sessionId,
+      backendSessionId: "backend-parked-agy",
+      daemonEpoch: "epoch-1",
+      incarnation: "inc-1",
+    }));
+
+    // Park workspace by switching to another workspace.
+    rerender({ workspaceId: "project-other" });
+
+    const settled = onSnapshot(
+      "project-parked-probe",
+      (snap) => snap.sessions[sessionId]?.providerSession?.id === "1908f6de-ef1d-424b-8f89-d66be0db44b5",
+    );
+    await act(async () => {
+      for (const listener of agentStateListeners) {
+        listener({
+          sessionId: "backend-parked-agy",
+          state: "working",
+          agent: "antigravity",
+          manifestId: "antigravity",
+          providerSession: null,
+        });
+      }
+      await settled;
+    });
+
+    expect(discoverAgentProviderSessionMock).toHaveBeenCalledWith("backend-parked-agy", "antigravity");
+    const parked = getWorkspaceSnapshot("project-parked-probe");
+    expect(parked?.sessions[sessionId]?.agentType).toBe("antigravity");
+    expect(parked?.sessions[sessionId]?.providerSession).toEqual({
+      key: "session_id",
+      id: "1908f6de-ef1d-424b-8f89-d66be0db44b5",
+    });
     unmount();
   });
 });

@@ -686,12 +686,34 @@ function reconcileLoadedLocalRecovery(join?: (owner: LocalRecoveryOwner) => void
           const action: WorkspaceAction = { type: "REBIND_SESSION_BACKEND", sessionId: session.id,
             backendSessionId: session.backendSessionId!, daemonEpoch: resolvedDaemonEpoch,
             incarnation: session.incarnation, recoveryKey: formatRecoveryKey(identity), recoveryToken: attempt.token };
-          const next = workspaceReducer(snapshot, action);
+          const hydrateAction: WorkspaceAction | null =
+            details.running && details.agentReleased === true
+              ? {
+                  type: "APPLY_PROVIDER_SESSION",
+                  sessionId: session.id,
+                  providerSession: null,
+                  agentType: null,
+                  authoritative: true,
+                }
+              : (details.providerSession || details.agentType)
+                ? {
+                    type: "APPLY_PROVIDER_SESSION",
+                    sessionId: session.id,
+                    providerSession: details.providerSession ?? null,
+                    ...(details.agentType ? { agentType: details.agentType } : {}),
+                    authoritative: true,
+                  }
+                : null;
+          const afterRebind = workspaceReducer(snapshot, action);
+          const next = hydrateAction ? workspaceReducer(afterRebind, hydrateAction) : afterRebind;
           if (!fresh() || !persistLocalRecovery) return { kind: "cancelled" };
           await persistLocalRecovery(workspaceId, next, fresh);
           if (!fresh()) return { kind: "cancelled" };
           owner.admitting = true;
-          try { applyLocalRecovery(workspaceId, action); }
+          try {
+            applyLocalRecovery(workspaceId, action);
+            if (hydrateAction) applyLocalRecovery(workspaceId, hydrateAction);
+          }
           finally { owner.admitting = false; }
           const admitted = getWorkspaceSnapshot(workspaceId)?.sessions[session.id];
           if (admitted?.backendSessionId !== session.backendSessionId || admitted.incarnation !== session.incarnation ||
@@ -1202,7 +1224,7 @@ export type WorkspaceAction =
       error?: StructuredIpcError | null;
       requestId?: string | null;
     }
-  | { type: "APPLY_PROVIDER_SESSION"; sessionId: string; providerSession: AgentProviderSession; agentType?: string }
+  | { type: "APPLY_PROVIDER_SESSION"; sessionId: string; providerSession: AgentProviderSession | null; agentType?: string | null; authoritative?: boolean }
   | {
       type: "REBIND_SESSION_BACKEND";
       /** Set when a paired pane follows its owner to another session. */
@@ -1911,7 +1933,7 @@ function useWorkspaceStoreCore({
     const dispatchToParkedWorkspace = (
       backendSessionId: string,
       build: (resolved: { sessionId: string; tabId: string }) => WorkspaceAction,
-    ): boolean => {
+    ): { workspaceId: string; sessionId: string; tabId: string } | null => {
       const mountedWorkspaceId = stateRef.current.workspaceId ?? mountedWorkspaceIdRef.current;
       for (const [snapshotWorkspaceId, snapshot] of listWorkspaceSnapshots()) {
         if (snapshotWorkspaceId === mountedWorkspaceId) continue;
@@ -1920,12 +1942,13 @@ function useWorkspaceStoreCore({
         const action = build(resolved);
         const isActivityAction = action.type === "SESSION_TITLE_ACTIVITY" || action.type === "SESSION_SCREEN_ACTIVITY";
         const nextState = workspaceReducer(snapshot, isActivityAction ? { ...action, observed: false } : action);
-        if (nextState === snapshot) return true;
-        setWorkspaceSnapshot(snapshotWorkspaceId, nextState);
-        setHmrWorkspaceState(snapshotWorkspaceId, nextState);
-        return true;
+        if (nextState !== snapshot) {
+          setWorkspaceSnapshot(snapshotWorkspaceId, nextState);
+          setHmrWorkspaceState(snapshotWorkspaceId, nextState);
+        }
+        return { workspaceId: snapshotWorkspaceId, ...resolved };
       }
-      return false;
+      return null;
     };
 
     /**
@@ -1999,11 +2022,12 @@ function useWorkspaceStoreCore({
 
     void onNativeTerminalAgentState((payload) => {
       const resolved = resolveSession(payload.sessionId);
+      let probeTarget: { sessionId: string; ownerWorkspaceId: string; workspaceId: string } | null = null;
       if (!resolved) {
-        dispatchToParkedWorkspace(payload.sessionId, (parked) => ({
+        const parked = dispatchToParkedWorkspace(payload.sessionId, (match) => ({
           type: "SESSION_SCREEN_ACTIVITY",
-          tabId: parked.tabId,
-          sessionId: parked.sessionId,
+          tabId: match.tabId,
+          sessionId: match.sessionId,
           state: payload.state,
           ruleId: payload.ruleId,
           manifestId: payload.manifestId,
@@ -2016,27 +2040,41 @@ function useWorkspaceStoreCore({
           authoritativeIdentity: payload.authoritativeIdentity,
           stateSource: payload.stateSource,
         }));
-        return;
+        if (!parked) return;
+        const parkedSession = getWorkspaceSnapshot(parked.workspaceId)?.sessions[parked.sessionId];
+        probeTarget = {
+          sessionId: parked.sessionId,
+          ownerWorkspaceId: parked.workspaceId,
+          workspaceId: parkedSession?.workspaceId ?? parked.workspaceId,
+        };
+      } else {
+        dispatch({
+          type: "SESSION_SCREEN_ACTIVITY",
+          tabId: resolved.tabId,
+          sessionId: resolved.sessionId,
+          observed: Boolean(getNativeWindowFocused() ?? (typeof document !== "undefined" && typeof document.hasFocus === "function" && document.hasFocus())),
+          state: payload.state,
+          ruleId: payload.ruleId,
+          manifestId: payload.manifestId,
+          agentType: payload.agent ?? undefined,
+          providerSession: payload.providerSession,
+          detail: payload.detail,
+          isSnapshot: payload.isSnapshot,
+          outcome: payload.outcome,
+          kind: payload.kind,
+          authoritativeIdentity: payload.authoritativeIdentity,
+          stateSource: payload.stateSource,
+        });
+        const ownerWorkspaceId = stateRef.current.workspaceId ?? mountedWorkspaceIdRef.current;
+        probeTarget = {
+          sessionId: resolved.sessionId,
+          ownerWorkspaceId,
+          workspaceId: stateRef.current.sessions[resolved.sessionId]?.workspaceId ?? ownerWorkspaceId,
+        };
       }
-      dispatch({
-        type: "SESSION_SCREEN_ACTIVITY",
-        tabId: resolved.tabId,
-        sessionId: resolved.sessionId,
-        observed: Boolean(getNativeWindowFocused() ?? (typeof document !== "undefined" && typeof document.hasFocus === "function" && document.hasFocus())),
-        state: payload.state,
-        ruleId: payload.ruleId,
-        manifestId: payload.manifestId,
-        agentType: payload.agent ?? undefined,
-        providerSession: payload.providerSession,
-        detail: payload.detail,
-        isSnapshot: payload.isSnapshot,
-        outcome: payload.outcome,
-        kind: payload.kind,
-        authoritativeIdentity: payload.authoritativeIdentity,
-        stateSource: payload.stateSource,
-      });
       if (
-        !stateRef.current.sessions[resolved.sessionId]?.workspaceId.startsWith("daemon:")
+        probeTarget
+        && !probeTarget.workspaceId.startsWith("daemon:")
         && !payload.providerSession
         && payload.manifestId
         && PROVIDER_SESSION_PROBE_AGENTS.includes(payload.manifestId)
@@ -2049,20 +2087,21 @@ function useWorkspaceStoreCore({
         // are tracked per agent id: a failed probe under one id must not block a more specific id
         // later. This entry only de-duplicates an in-flight probe and rate-limits repeats, because
         // each probe walks the process tree and its open files.
-        const probeKey = `${resolved.sessionId}\u0000${discoveryAgent}`;
+        const targetSessionId = probeTarget.sessionId;
+        const probeOwner = probeTarget.ownerWorkspaceId;
+        const probeKey = `${targetSessionId}\u0000${discoveryAgent}`;
         const probe = fallbackProbesByAgent.get(probeKey);
         const startedAt = Date.now();
         if (!probe?.inFlight && (!probe || startedAt - probe.startedAt >= PROVIDER_SESSION_PROBE_INTERVAL_MS)) {
           fallbackProbesByAgent.set(probeKey, { inFlight: true, startedAt });
           // The probe can outlive a project switch; its answer belongs to the project that
           // owned the pane when the probe started, not to whichever store is mounted later.
-          const probeOwner = stateRef.current.workspaceId ?? mountedWorkspaceIdRef.current;
           void discoverAgentProviderSession(payload.sessionId, discoveryAgent)
             .then((id) => {
               if (!id) return;
               dispatchToOwner({
                 type: "APPLY_PROVIDER_SESSION",
-                sessionId: resolved.sessionId,
+                sessionId: targetSessionId,
                 providerSession: { key: "session_id", id },
                 agentType: discoveryAgent,
               }, probeOwner);
@@ -6702,6 +6741,63 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "APPLY_PROVIDER_SESSION": {
       const session = state.sessions[action.sessionId];
       if (!session) return state;
+      if (action.authoritative) {
+        if (action.agentType === null && action.providerSession === null) {
+          if (
+            (session.agentType ?? null) === null
+            && (session.agentSessionId ?? null) === null
+            && sameProviderSession(session.providerSession, null)
+          ) {
+            return state;
+          }
+          return {
+            ...state,
+            sessions: {
+              ...state.sessions,
+              [action.sessionId]: {
+                ...session,
+                agentType: null,
+                agentSessionId: null,
+                providerSession: null,
+              },
+            },
+          };
+        }
+        const incomingAgent = action.agentType || null;
+        const replaced = Boolean(
+          session.agentType
+          && incomingAgent
+          && isAgentReplacement(session.agentType, incomingAgent),
+        );
+        const nextAgentType = replaced
+          ? incomingAgent
+          : isIdentityCorrection(session.agentType ?? null, incomingAgent, action.providerSession)
+            ? (incomingAgent ?? session.agentType)
+            : (session.agentType ?? incomingAgent);
+        const nextProviderSession = action.providerSession
+          ?? (replaced ? null : (session.providerSession ?? null));
+        const nextAgentSessionId = replaced && !action.providerSession ? null : session.agentSessionId;
+        if (
+          sameProviderSession(session.providerSession, nextProviderSession)
+          && (session.agentType ?? null) === (nextAgentType ?? null)
+          && session.agentSessionId === nextAgentSessionId
+        ) {
+          return state;
+        }
+        return {
+          ...state,
+          sessions: {
+            ...state.sessions,
+            [action.sessionId]: {
+              ...session,
+              providerSession: nextProviderSession,
+              ...(nextAgentType !== undefined ? { agentType: nextAgentType } : {}),
+              ...(replaced && !action.providerSession ? { agentSessionId: null } : {}),
+            },
+          },
+        };
+      }
+      if (!action.providerSession) return state;
       // The renderer's own probe is keyed off a screen guess. It may fill in a conversation for
       // the pane's agent, but never one that belongs to a different agent: that would bind the
       // pane to a conversation its agent cannot resume. An engine-hosted pane (`omo` running

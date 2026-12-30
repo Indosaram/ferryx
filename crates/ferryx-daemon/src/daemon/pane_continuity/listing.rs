@@ -673,7 +673,17 @@ impl DaemonSessionService {
         daemon_epoch: u64,
     ) -> Option<DaemonResponse> {
         let pending = self.ssh_documents.lock().pending.get(session_id).cloned();
-        let (workspace_id, worktree, cwd, cols, rows, continuity) = match pending {
+        let (
+            workspace_id,
+            worktree,
+            cwd,
+            cols,
+            rows,
+            continuity,
+            agent_type,
+            provider_session,
+            agent_released,
+        ) = match pending {
             Some(pane) => (
                 pane.workspace_id,
                 None,
@@ -681,10 +691,21 @@ impl DaemonSessionService {
                 pane.cols,
                 pane.rows,
                 pane.continuity,
+                None,
+                None,
+                None,
             ),
             None => {
                 let record = self.processless_pane(session_id)?;
                 let continuity = self.processless_continuity(session_id, &record);
+                let (agent_type, provider_session, agent_released) =
+                    if record.agent_ended_at_ms.is_some() {
+                        (None, None, Some(true))
+                    } else if record.agent_type.is_some() || record.provider_session.is_some() {
+                        (record.agent_type, record.provider_session, Some(false))
+                    } else {
+                        (None, None, None)
+                    };
                 (
                     record.workspace_id,
                     record.worktree,
@@ -692,6 +713,9 @@ impl DaemonSessionService {
                     record.cols,
                     record.rows,
                     continuity,
+                    agent_type,
+                    provider_session,
+                    agent_released,
                 )
             }
         };
@@ -720,6 +744,9 @@ impl DaemonSessionService {
                 stream_attachments: None,
                 target_epoch: None,
                 continuity,
+                agent_type,
+                provider_session,
+                agent_released,
             },
         })
     }

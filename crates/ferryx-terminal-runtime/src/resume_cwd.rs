@@ -74,11 +74,11 @@ pub fn resolve_agent_resume_cwd(startup: Option<&TerminalStartup>) -> io::Result
 }
 
 /// The ONE list of agents a machine may publish (`session_metadata_provider`) and resume
-/// (`spawn_machine`). Each has a process-bound discovery adapter: it answers from the pane's own
-/// agent process (its open session file or its resume argv). Providers whose adapter falls back to
-/// newest-transcript/CWD guessing (opencode, pi) stay out. antigravity's adapter guesses too, so
-/// it is never asked (`discovery_names_the_pane`): the pane's own hook names the conversation.
-pub const MACHINE_RESUME_AGENTS: [&str; 15] = [
+/// (`spawn_machine`). Every listed family resumes from its id alone and is proven by a
+/// process-bound adapter, its own per-session store CWD proof (`session_cwd`), or (for
+/// antigravity) its own conversation transcript (`antigravity_transcript`). `pi` stays out
+/// because `pi --session` requires a host transcript path rather than an id alone.
+pub const MACHINE_RESUME_AGENTS: [&str; 16] = [
     "omo",
     "maho",
     "claude",
@@ -94,13 +94,13 @@ pub const MACHINE_RESUME_AGENTS: [&str; 15] = [
     "cline",
     "crush",
     "antigravity",
+    "opencode",
 ];
 
 /// Admitted agents whose store cannot prove, when they report, that the session belongs to the
 /// target cwd. They are still published, but a spawn is refused with `AGENT_RESUME_UNSUPPORTED`.
-/// copilot records none: `.omo-parity/facts/copilot-store-cwd-2026-10-22.md`. antigravity keeps
-/// it in a summary index apart from the conversation it reports.
-pub const MACHINE_RESUME_NO_CWD_PROOF: [&str; 2] = ["copilot", "antigravity"];
+/// copilot records none: `.omo-parity/facts/copilot-store-cwd-2026-10-22.md`.
+pub const MACHINE_RESUME_NO_CWD_PROOF: [&str; 1] = ["copilot"];
 
 pub fn machine_admits_agent(agent: &str) -> bool {
     MACHINE_RESUME_AGENTS.contains(&agent)
@@ -143,10 +143,11 @@ pub fn verify_machine_resume_cwd(
         resolve_agent_resume_cwd(Some(&startup))
             .map_err(|_| "AGENT_TRANSCRIPT_UNVERIFIED")
             .and_then(|cwd| cwd.ok_or("AGENT_TRANSCRIPT_UNVERIFIED"))
+            .map(|cwd| vec![cwd])
     } else {
         let home =
             ferryx_foundation::runtime_paths::home_dir().ok_or("AGENT_TRANSCRIPT_UNVERIFIED")?;
-        resolve_machine_resume_cwd_in(
+        resolve_machine_resume_cwds_in(
             agent,
             provider,
             &ferryx_scope::agent_discovery::provider_history_roots_with_env(&home, |key| {
@@ -157,7 +158,7 @@ pub fn verify_machine_resume_cwd(
             }),
         )
     };
-    matching_cwd(resolved?, requested)
+    matching_any_cwd(resolved?, requested)
 }
 
 /// `verify_machine_resume_cwd` against explicit store roots (the injection seam for tests).
@@ -171,22 +172,22 @@ pub fn verify_machine_resume_cwd_in(
     )],
     requested: &Path,
 ) -> Result<PathBuf, &'static str> {
-    matching_cwd(
-        resolve_machine_resume_cwd_in(agent, provider, roots)?,
+    matching_any_cwd(
+        resolve_machine_resume_cwds_in(agent, provider, roots)?,
         requested,
     )
 }
 
-fn resolve_machine_resume_cwd_in(
+fn resolve_machine_resume_cwds_in(
     agent: &str,
     provider: &AgentProviderSession,
     roots: &[(
         ferryx_foundation::scoped_contracts::CanonicalProvider,
         PathBuf,
     )],
-) -> Result<PathBuf, &'static str> {
+) -> Result<Vec<PathBuf>, &'static str> {
     use ferryx_foundation::scoped_contracts::CanonicalProvider;
-    use ferryx_scope::history::{provider_from_wire, session_cwd as store_session_cwd};
+    use ferryx_scope::history::{provider_from_wire, session_cwds as store_session_cwds};
     if !machine_spawn_admits_agent(agent) || provider.transcript_path.is_some() {
         return Err("AGENT_RESUME_UNSUPPORTED");
     }
@@ -204,18 +205,25 @@ fn resolve_machine_resume_cwd_in(
             .collect();
         return resolve_omo_cwd(provider, &omo_roots)
             .map_err(|_| "AGENT_TRANSCRIPT_UNVERIFIED")?
-            .ok_or("AGENT_TRANSCRIPT_UNVERIFIED");
+            .ok_or("AGENT_TRANSCRIPT_UNVERIFIED")
+            .map(|cwd| vec![cwd]);
     }
-    store_session_cwd(roots, kind, &provider.id).map_err(|_| "AGENT_TRANSCRIPT_UNVERIFIED")
+    store_session_cwds(roots, kind, &provider.id).map_err(|_| "AGENT_TRANSCRIPT_UNVERIFIED")
 }
 
-fn matching_cwd(recorded: PathBuf, requested: &Path) -> Result<PathBuf, &'static str> {
-    let recorded = fs::canonicalize(recorded).map_err(|_| "AGENT_TRANSCRIPT_UNVERIFIED")?;
-    let requested = fs::canonicalize(requested).map_err(|_| "INVALID_PATH")?;
-    if recorded != requested {
-        return Err("AGENT_CWD_MISMATCH");
+fn matching_any_cwd(recorded: Vec<PathBuf>, requested: &Path) -> Result<PathBuf, &'static str> {
+    let canonical_recorded: Vec<PathBuf> = recorded
+        .into_iter()
+        .filter_map(|candidate| fs::canonicalize(candidate).ok())
+        .collect();
+    if canonical_recorded.is_empty() {
+        return Err("AGENT_TRANSCRIPT_UNVERIFIED");
     }
-    Ok(recorded)
+    let requested = fs::canonicalize(requested).map_err(|_| "INVALID_PATH")?;
+    canonical_recorded
+        .into_iter()
+        .find(|canonical| canonical == &requested)
+        .ok_or("AGENT_CWD_MISMATCH")
 }
 
 /// Windows has no `openat`, so the non-Unix containment walk ends by reopening the checked path.
@@ -1297,9 +1305,74 @@ mod tests {
     }
 
     #[test]
-    fn machine_resume_refuses_agents_without_process_bound_discovery() {
+    fn machine_resume_antigravity_requires_its_summary_index_cwd() {
+        let (root, project, secondary) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let id = "76a07aec-16fc-4700-9d83-0726bad9de7f";
+        let conn =
+            rusqlite::Connection::open(root.path().join("conversation_summaries.db")).unwrap();
+        conn.execute_batch("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, parent_conversation_id TEXT);").unwrap();
+        let uri_primary = format!(
+            "file://{}",
+            project.path().to_string_lossy().replace('\\', "/")
+        );
+        let uri_secondary = format!(
+            "file://localhost{}",
+            secondary.path().to_string_lossy().replace('\\', "/")
+        );
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 't', 'p', 1, '2026-10-22T00:00:00Z', ?2, NULL)",
+            rusqlite::params![id, serde_json::json!([uri_primary, uri_secondary]).to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        assert_spawn_contract(
+            "antigravity",
+            CanonicalProvider::Antigravity,
+            root.path(),
+            id,
+            project.path(),
+        );
+        // A multi-workspace conversation also proves its secondary workspace URI.
+        assert_eq!(
+            verify_machine_resume_cwd_in(
+                "antigravity",
+                &stored(id),
+                &[(CanonicalProvider::Antigravity, root.path().to_path_buf())],
+                secondary.path(),
+            ),
+            Ok(fs::canonicalize(secondary.path()).unwrap())
+        );
+    }
+
+    #[test]
+    fn machine_resume_opencode_requires_its_session_db_cwd() {
+        let (root, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let id = "ses_1234567890abcdef";
+        let conn = rusqlite::Connection::open(root.path().join("opencode.db")).unwrap();
+        conn.execute_batch("CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, version TEXT);").unwrap();
+        conn.execute(
+            "INSERT INTO session VALUES (?1, NULL, ?2, '1.18')",
+            rusqlite::params![id, project.path().to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        drop(conn);
+        assert_spawn_contract(
+            "opencode",
+            CanonicalProvider::Opencode,
+            root.path(),
+            id,
+            project.path(),
+        );
+    }
+
+    #[test]
+    fn machine_resume_refuses_agents_without_id_only_machine_resume() {
         let project = tempfile::tempdir().unwrap();
-        for agent in ["antigravity", "opencode", "pi", "aider", ""] {
+        for agent in ["pi", "aider", ""] {
             assert!(!machine_spawn_admits_agent(agent), "{agent}");
             assert_eq!(
                 verify_machine_resume_cwd_in(agent, &stored(SESSION_ID), &[], project.path()),

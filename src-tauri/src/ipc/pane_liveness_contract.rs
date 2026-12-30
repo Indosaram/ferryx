@@ -115,6 +115,9 @@ mod tests {
             stream_attachments: None,
             target_epoch: None,
             continuity: None,
+            agent_type: None,
+            provider_session: None,
+            agent_released: None,
         };
 
         let cases: Vec<SplitOperationResult<String>> = vec![
@@ -265,6 +268,9 @@ mod tests {
             stream_attachments: None,
             target_epoch: None,
             continuity: None,
+            agent_type: None,
+            provider_session: None,
+            agent_released: None,
         };
         assert!(legacy_details.is_recoverable_legacy());
         assert!(!legacy_details.matches_incarnation("any-incarnation"));

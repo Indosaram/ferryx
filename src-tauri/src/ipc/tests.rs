@@ -1126,6 +1126,9 @@ async fn remote_terminal_spawn_forwards_worktree_and_cwd_to_daemon() {
                                     stream_attachments: None,
                                     target_epoch: None,
                                     continuity: None,
+                                    agent_type: None,
+                                    provider_session: None,
+                                    agent_released: None,
                                 },
                             },
                             DaemonRequest::Attach { .. } => DaemonResponse::AttachOk {

@@ -697,6 +697,9 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
                 stream_attachments: None,
                 target_epoch: Some(target_epoch.to_string()),
                 continuity: remote_session.continuity,
+                agent_type: None,
+                provider_session: None,
+                agent_released: None,
             },
         })
     } else {

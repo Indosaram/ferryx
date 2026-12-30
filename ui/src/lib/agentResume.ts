@@ -26,13 +26,13 @@ export type ResumableTuiAgent = (typeof RESUMABLE_TUI_AGENTS)[number];
 /// prove the session belongs to the target cwd. A paired restart closes the live backend before it
 /// spawns, so offering a resume this host would refuse destroys the conversation it meant to keep.
 /// This is the Rust `MACHINE_RESUME_AGENTS` minus `MACHINE_RESUME_NO_CWD_PROOF` in
-/// `src-tauri/src/terminal/resume_cwd.rs`, pinned by test. Not every resumable family is here:
-/// antigravity, opencode and pi resume locally and over SSH, but their discovery falls back to
-/// newest-transcript guessing, so no host admits them. SSH never consults this list: it forwards
+/// `crates/ferryx-terminal-runtime/src/resume_cwd.rs`, pinned by test. Not every resumable family
+/// is here: copilot's store writes no cwd, and pi requires a host transcript path rather than an
+/// id alone; both still resume locally and over SSH. SSH never consults this list: it forwards
 /// the argv plan built from the same family table as a local resume.
 export const MACHINE_SPAWN_ADMITTED_AGENTS = [
   "omo", "maho", "claude", "codex", "cursor", "cursor-agent", "kimi", "gjc", "omp", "grok",
-  "droid", "cline", "crush",
+  "droid", "cline", "crush", "antigravity", "opencode",
 ] as const;
 
 type ResumeArgvBuilder = {

@@ -1489,25 +1489,78 @@ impl DaemonServer {
                     agent_type,
                 }) => {
                     if self.session_router.is_local_session(&session_id) {
+                        // Prefer a conversation this daemon already learned for the same agent
+                        // family before walking the process table; if none is stored yet, fall
+                        // back to launch-argv / CWD discovery so a resumed idle pane is still
+                        // recoverable rather than returning None.
+                        let existing_learned = self
+                            .agent_states
+                            .current(&session_id)
+                            .filter(|state| {
+                                state.origin != crate::daemon::protocol::AgentStateOrigin::ProcessReleased
+                                    && state.agent.as_deref().is_none_or(|known| {
+                                        crate::terminal::foreground::same_agent_family(known, &agent_type)
+                                    })
+                            })
+                            .and_then(|state| state.provider_session.map(|p| p.id));
+                        let existing_launch = self
+                            .agent_states
+                            .retained_state(&session_id)
+                            .filter(|state| {
+                                state.origin != crate::daemon::protocol::AgentStateOrigin::ProcessReleased
+                                    && state.agent.as_deref().is_none_or(|known| {
+                                        crate::terminal::foreground::same_agent_family(known, &agent_type)
+                                    })
+                            })
+                            .and_then(|_| self.agent_states.launch_argv_session(&session_id))
+                            .map(|p| p.id);
                         let maybe_pid = self
                             .terminal_service
                             .get_session(&session_id)
                             .and_then(|session| session.pid());
+                        let claimed_elsewhere: std::collections::HashSet<String> = self
+                            .agent_states
+                            .continue_sources()
+                            .into_iter()
+                            .filter(|other| {
+                                other.session_id != session_id
+                                    && other.agent.as_deref().is_some_and(|other_agent| {
+                                        crate::terminal::foreground::same_agent_family(
+                                            other_agent,
+                                            &agent_type,
+                                        )
+                                    })
+                            })
+                            .filter_map(|other| other.provider_session.map(|p| p.id))
+                            .collect();
                         let provider_session_id = match maybe_pid {
                             Some(pid) => {
                                 let agent_type = agent_type.clone();
+                                let allow_fallback = existing_learned.is_none();
                                 ferryx_foundation::task::spawn_blocking(move || {
                                     let (id, source) =
                                         ferryx_scope::agent_discovery::discover_agent_session(pid, &agent_type)?;
-                                    // The caller stores the answer as the current conversation,
-                                    // which an argv the agent may have left cannot prove.
-                                    binding_discovery(&agent_type, id, source)
+                                    binding_discovery(&agent_type, id.clone(), source).or_else(|| {
+                                        if !allow_fallback {
+                                            return None;
+                                        }
+                                        if source
+                                            == ferryx_scope::agent_discovery::DiscoverySource::CwdFallback
+                                            && (agent_type.trim().eq_ignore_ascii_case("pi")
+                                                || claimed_elsewhere.contains(&id))
+                                        {
+                                            return None;
+                                        }
+                                        Some(id)
+                                    })
                                 })
                                 .await
                                 .ok()
                                 .flatten()
+                                .or(existing_learned)
+                                .or(existing_launch)
                             }
-                            None => None,
+                            None => existing_learned.or(existing_launch),
                         };
                         if let Some(id) = provider_session_id.as_deref() {
                             self.remote_state

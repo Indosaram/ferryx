@@ -516,6 +516,27 @@ describe("in-place restart startup", () => {
     });
   });
 
+  it("offers paired in-place resume for antigravity and opencode now that their stores prove cwd", () => {
+    expect(getInPlaceRestartStartup(createSession({
+      workspaceId: "daemon:9f2c",
+      agentType: "antigravity",
+      providerSession: { key: "session_id", id: "76a07aec-16fc-4700-9d83-0726bad9de7f" },
+    }))).toEqual({
+      kind: "agentResume",
+      agentType: "antigravity",
+      providerSession: { key: "session_id", id: "76a07aec-16fc-4700-9d83-0726bad9de7f" },
+    });
+    expect(getInPlaceRestartStartup(createSession({
+      workspaceId: "daemon:9f2c",
+      agentType: "opencode",
+      providerSession: { key: "session_id", id: "ses_1234567890abcdef" },
+    }))).toEqual({
+      kind: "agentResume",
+      agentType: "opencode",
+      providerSession: { key: "session_id", id: "ses_1234567890abcdef" },
+    });
+  });
+
   it("refuses a paired resume for a family its host will not spawn", () => {
     // The paired spawn closes the live backend first, so a resume the host rejects would destroy
     // the conversation it was meant to keep. Host admission mirrors this list from Rust.
@@ -524,16 +545,15 @@ describe("in-place restart startup", () => {
       agentType: "copilot",
       providerSession: { key: "session_id", id: "copilot-uuid-123" },
     }))).toBeNull();
-    // opencode resumes locally and over SSH but has no process-bound discovery adapter, so no host
-    // admits it. A legacy pane with only an agentSessionId is the way one reaches the desktop.
+    // pi resumes locally and over SSH from its transcript path, which a paired host does not
+    // accept in a remote spawn request.
     expect(getInPlaceRestartStartup(createSession({
       workspaceId: "daemon:9f2c",
-      agentType: "opencode",
-      agentSessionId: "ses_abc",
-      providerSession: null,
+      agentType: "pi",
+      providerSession: { key: "session_id", id: "pi-uuid-123", transcriptPath: "/repo/.pi/sessions/a.jsonl" },
     }))).toBeNull();
     // The same families still resume locally and over SSH, which never consult machine admission.
-    for (const agentType of ["copilot", "opencode"] as const) {
+    for (const agentType of ["copilot", "opencode", "antigravity"] as const) {
       const legacy = { agentSessionId: `${agentType}-session`, providerSession: null };
       expect(getInPlaceRestartStartup(createSession({ agentType, ...legacy }))).not.toBeNull();
       expect(getInPlaceRestartStartup(createSession({ workspaceId: "ssh:host-1", agentType, ...legacy }))).not.toBeNull();

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
+import { isAgentReplacement } from "../lib/agentResume";
 import { extractBrowserErrorCode, navigateBrowser } from "../lib/browserTauri";
 import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
 import { mapLimit } from "../lib/mapLimit";
@@ -451,7 +452,7 @@ export function useLayoutSync({
       synced: WorkspaceState,
       moved: ReadonlyMap<string, string>,
     ) => {
-      if (!adapter || !remoteWorkspaceId || (minted.size === 0 && moved.size === 0)) return;
+      if (minted.size === 0 && moved.size === 0) return;
       // Builds on the dispatched state until React has committed it (see above).
       const currentBase = (): WorkspaceState => {
         const live = stateRef.current;
@@ -460,6 +461,77 @@ export function useLayoutSync({
           ? live
           : { ...live, layout: synced.layout, sessions: { ...synced.sessions, ...live.sessions }, worktreeLayouts: synced.worktreeLayouts };
       };
+      if (!adapter || !remoteWorkspaceId) {
+        if (minted.size === 0) return;
+        // A local host window minting a `layout-sync:` pane (e.g. a pane spawned via mobile,
+        // supervisor, or another window) hydrates its live agent and conversation identity directly
+        // from the local daemon instead of leaving agentType/providerSession empty until the next
+        // agent-state push.
+        if (typeof describeTerminal !== "function") return;
+        const localTargets = [...minted.entries()].filter(([, s]) => Boolean(s.backendSessionId));
+        if (localTargets.length === 0) return;
+        void Promise.all(
+          localTargets.map(async ([id, mintedSession]) => {
+            const described = await describeTerminal(mintedSession.backendSessionId!).catch(() => null);
+            return { id, mintedBackend: mintedSession.backendSessionId, described };
+          }),
+        ).then((results) => {
+          if (!stillCurrent()) return;
+          const base = currentBase();
+          const patched: Record<string, TerminalSession> = {};
+          for (const { id, mintedBackend, described } of results) {
+            if (!described) continue;
+            const session = base.sessions[id] ?? minted.get(id);
+            if (!session || session.backendSessionId !== mintedBackend) continue;
+            const released = described.running && described.agentReleased === true;
+            const replaced = Boolean(
+              !released
+              && described.agentType
+              && session.agentType
+              && isAgentReplacement(session.agentType, described.agentType),
+            );
+            const nextAgentType = released
+              ? null
+              : (replaced ? described.agentType : (described.agentType ?? session.agentType));
+            const nextProviderSession = released
+              ? null
+              : (described.providerSession ?? (replaced ? null : session.providerSession));
+            const clearLegacyAgentSession = released || (replaced && !described.providerSession);
+            const nextAgentSessionId = clearLegacyAgentSession ? null : session.agentSessionId;
+            const nextCwd = described.cwd || session.cwd;
+            const nextEpoch = described.daemonEpoch ?? session.daemonEpoch;
+            const nextIncarnation = described.incarnation ?? session.incarnation;
+            if (
+              nextAgentType === session.agentType
+              && nextProviderSession === session.providerSession
+              && nextAgentSessionId === session.agentSessionId
+              && nextCwd === session.cwd
+              && nextEpoch === session.daemonEpoch
+              && nextIncarnation === session.incarnation
+            ) {
+              continue;
+            }
+            patched[id] = {
+              ...session,
+              cwd: nextCwd,
+              ...(nextEpoch !== undefined ? { daemonEpoch: nextEpoch } : {}),
+              ...(nextIncarnation !== undefined ? { incarnation: nextIncarnation } : {}),
+              ...(nextAgentType !== undefined ? { agentType: nextAgentType } : {}),
+              ...(nextProviderSession !== undefined ? { providerSession: nextProviderSession } : {}),
+              ...(clearLegacyAgentSession ? { agentSessionId: null } : {}),
+            };
+          }
+          if (Object.keys(patched).length === 0) return;
+          dispatchRef.current({
+            type: "RESTORE_WORKSPACE",
+            state: { ...base, sessions: { ...base.sessions, ...patched } },
+          });
+        }).catch((error) => {
+          if (cancelled) return;
+          errorRef.current?.(error);
+        });
+        return;
+      }
       void adapter.sessions(remoteWorkspaceId).then(async (listed) => {
         if (cancelled) return;
         const rows = new Map(listed.sessions.map((row) => [row.target.sessionId, row]));

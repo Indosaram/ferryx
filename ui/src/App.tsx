@@ -306,6 +306,7 @@ import { scheduleAgentAutoResume, startAgentAutoResumeWatcher } from "./lib/agen
 import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON, setSessionRebindHandler, setSessionSleeping } from "./lib/sessionLifecycle";
 import { flashPane } from "./lib/paneFlash";
 import { findSessionByBackendId, localBackendSessionId } from "./components/supervisorPanel/findSession";
+import { isAgentReplacement } from "./lib/agentResume";
 import { extractNormalizedProviderSession, getAgentReconnectAffordance, getContinuationAffordance, getInPlaceRestartStartup, isExitedContinuationSource } from "./lib/agentResumeAffordance";
 import { persistActiveProjectId, persistProjects, persistSidebarOpen } from "./lib/appShellPersistence";
 import { createAppReconnectDependencies } from "./lib/appReconnectDependencies";
@@ -321,7 +322,7 @@ import { owningBackendSessionId, pairedSessionOwnersVersion, resolvePairedSessio
 import { reconnectLocalSession, replaceExitedShellSession, restartPaneSession } from "./lib/shellReplacement";
 import { initialGridFields, measureInitialGeometry } from "./lib/initialPtyGeometry";
 import { enqueueStrictPersistence } from "./lib/persistenceQueue";
-import { canonicalWorktreeKey, workspaceReducer, requestLocalRecoveryAdmission, localRecoveryBlockReason, type LocalRecoveryAdmissionResult, type WorkspaceAction } from "./state/workspaceStore";
+import { canonicalWorktreeKey, PROVIDER_SESSION_PROBE_AGENTS, workspaceReducer, requestLocalRecoveryAdmission, localRecoveryBlockReason, type LocalRecoveryAdmissionResult, type WorkspaceAction } from "./state/workspaceStore";
 import {
   createBrowserPaneContent,
   createMailPaneContent,
@@ -3095,35 +3096,148 @@ function WorkspaceApp({
     [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict, takeoverPresses],
   );
 
+  const restartInFlightRef = useRef<Set<string>>(new Set());
+
   const handleRestartPane = useCallback(
-    (sessionId: string) => {
-      const session = stateRef.current.sessions[sessionId];
-      // Restart replaces this pane's process, so its own conversation is resumable even while it
-      // is live: the exit-state continuation aside only covers opening a *second* pane.
-      const inPlace = session ? getInPlaceRestartStartup(session) : null;
-      // A pane whose backend is already gone (remote or paired included) restarts on the existing
-      // continuation path; resuming that same conversation still beats dropping the agent.
-      const continuation = !inPlace && session
-        ? getContinuationAffordance(session, {
-            sessions: Object.values(stateRef.current.sessions),
-            activityState: stateRef.current.activityBySessionId?.[sessionId]?.state,
-            terminalContinueV1: true,
-          })
-        : null;
-      const resumeMode = continuation?.availableModes.includes("resume")
-        ? "resume"
-        : continuation?.availableModes[0];
-      const resumeStartup = inPlace ?? (resumeMode ? continuation?.startup(resumeMode) ?? null : null);
-      if (!session?.agentType && !resumeStartup) return runPaneRestart(sessionId);
-      setRestartPaneRequest({
-        sessionId,
-        agentName: agentDisplayNameForType(session.agentType ?? undefined) ?? session.agentType ?? "Agent",
-        canResume: resumeStartup !== null,
-        resumeStartup,
-      });
-      return Promise.resolve();
+    async (sessionId: string) => {
+      if (restartInFlightRef.current.has(sessionId)) return;
+      restartInFlightRef.current.add(sessionId);
+      try {
+        const initialSession = stateRef.current.sessions[sessionId];
+        if (!initialSession) return await runPaneRestart(sessionId);
+        let resolvedSession = initialSession;
+        const backendSessionId = initialSession.backendSessionId;
+        if (backendSessionId && !isStandbyBackendSessionId(backendSessionId)) {
+          // Ask the daemon for its live view before deciding whether this pane is running an agent
+          // or can be resumed: frontend React state may have missed a push event or still hold an
+          // agent label after the agent exited back to a plain shell.
+          const described = await tauriApi.describeTerminal(backendSessionId).catch(() => null);
+          const latestAfterDescribe = stateRef.current.sessions[sessionId];
+          if (!latestAfterDescribe || latestAfterDescribe.backendSessionId !== backendSessionId) return;
+          resolvedSession = latestAfterDescribe;
+          if (described) {
+            if (described.running && described.agentReleased === true) {
+              resolvedSession = {
+                ...resolvedSession,
+                agentType: null,
+                agentSessionId: null,
+                providerSession: null,
+              };
+              if (latestAfterDescribe.agentType || latestAfterDescribe.providerSession || latestAfterDescribe.agentSessionId) {
+                dispatchWorkspaceAction({
+                  type: "APPLY_PROVIDER_SESSION",
+                  sessionId,
+                  providerSession: null,
+                  agentType: null,
+                  authoritative: true,
+                });
+              }
+            } else if (described.agentType || described.providerSession) {
+              const agentReplaced = Boolean(
+                described.agentType
+                && resolvedSession.agentType
+                && isAgentReplacement(resolvedSession.agentType, described.agentType),
+              );
+              const nextAgentType = agentReplaced
+                ? described.agentType
+                : (described.agentType ?? resolvedSession.agentType);
+              const nextProviderSession = described.providerSession
+                ?? (agentReplaced ? null : resolvedSession.providerSession);
+              resolvedSession = {
+                ...resolvedSession,
+                ...(nextAgentType !== undefined ? { agentType: nextAgentType } : {}),
+                ...(nextProviderSession !== undefined ? { providerSession: nextProviderSession } : {}),
+                ...(agentReplaced && !described.providerSession ? { agentSessionId: null } : {}),
+              };
+              dispatchWorkspaceAction({
+                type: "APPLY_PROVIDER_SESSION",
+                sessionId,
+                providerSession: nextProviderSession ?? null,
+                ...(nextAgentType !== undefined ? { agentType: nextAgentType } : {}),
+                authoritative: true,
+              });
+            }
+          }
+          // If the pane is running a resumable agent whose conversation has not been recorded yet,
+          // run a live on-demand process discovery before falling back to a destructive-only dialog.
+          if (!extractNormalizedProviderSession(resolvedSession) && !(described?.running && described.agentReleased === true)) {
+            const candidateAgent = (
+              resolvedSession.agentType ?? stateRef.current.activityBySessionId?.[sessionId]?.agentType
+            )?.trim();
+            const normalizedAgent = candidateAgent?.toLowerCase() ?? "";
+            if (
+              candidateAgent
+              && PROVIDER_SESSION_PROBE_AGENTS.includes(normalizedAgent)
+              && !isPairedWorkspaceId(resolvedSession.workspaceId)
+            ) {
+              const discoveryAgent = normalizedAgent === "cursor-agent" ? "cursor" : normalizedAgent;
+              const discoveredId = await tauriApi
+                .discoverAgentProviderSession(backendSessionId, discoveryAgent)
+                .catch(() => null);
+              const latestAfterDiscover = stateRef.current.sessions[sessionId];
+              if (!latestAfterDiscover || latestAfterDiscover.backendSessionId !== backendSessionId) return;
+              // Re-base onto the latest store snapshot while keeping daemon-resolved agent identity
+              // and never inheriting a different agent family's providerSession.
+              const latestDiffersFamily = Boolean(
+                resolvedSession.agentType
+                && latestAfterDiscover.agentType
+                && isAgentReplacement(latestAfterDiscover.agentType, resolvedSession.agentType),
+              );
+              resolvedSession = {
+                ...latestAfterDiscover,
+                agentType: resolvedSession.agentType ?? latestAfterDiscover.agentType,
+                providerSession: resolvedSession.providerSession
+                  ?? (latestDiffersFamily ? null : latestAfterDiscover.providerSession),
+                ...(resolvedSession.agentSessionId === null || latestDiffersFamily ? { agentSessionId: null } : {}),
+              };
+              if (discoveredId) {
+                const discoveredProvider = { key: "session_id" as const, id: discoveredId };
+                resolvedSession = {
+                  ...resolvedSession,
+                  agentType: resolvedSession.agentType ?? candidateAgent,
+                  providerSession: discoveredProvider,
+                };
+                dispatchWorkspaceAction({
+                  type: "APPLY_PROVIDER_SESSION",
+                  sessionId,
+                  providerSession: discoveredProvider,
+                  agentType: resolvedSession.agentType ?? candidateAgent,
+                  ...(latestDiffersFamily ? { authoritative: true } : {}),
+                });
+              }
+            }
+          }
+        }
+        // Restart replaces this pane's process, so its own conversation is resumable even while it
+        // is live: the exit-state continuation aside only covers opening a *second* pane.
+        const inPlace = getInPlaceRestartStartup(resolvedSession);
+        // A pane whose backend is already gone (remote or paired included) restarts on the existing
+        // continuation path; resuming that same conversation still beats dropping the agent.
+        const continuation = !inPlace
+          ? getContinuationAffordance(resolvedSession, {
+              sessions: Object.values(stateRef.current.sessions),
+              activityState: stateRef.current.activityBySessionId?.[sessionId]?.state,
+              terminalContinueV1: true,
+            })
+          : null;
+        const resumeMode = continuation?.availableModes.includes("resume")
+          ? "resume"
+          : continuation?.availableModes[0];
+        const resumeStartup = inPlace ?? (resumeMode ? continuation?.startup(resumeMode) ?? null : null);
+        if (!resolvedSession.agentType && !resumeStartup) {
+          return await runPaneRestart(sessionId, undefined, Boolean(initialSession.agentType));
+        }
+        setRestartPaneRequest({
+          sessionId,
+          agentName: agentDisplayNameForType(resolvedSession.agentType ?? undefined) ?? resolvedSession.agentType ?? "Agent",
+          canResume: resumeStartup !== null,
+          resumeStartup,
+        });
+      } finally {
+        restartInFlightRef.current.delete(sessionId);
+      }
     },
-    [runPaneRestart],
+    [dispatchWorkspaceAction, runPaneRestart],
   );
 
   const restartFocusedPane = useCallback((targetTabId?: string) => {

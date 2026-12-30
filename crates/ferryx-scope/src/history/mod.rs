@@ -309,6 +309,40 @@ fn digest(bytes: &[u8]) -> String {
 /// own project (gap C27). `NotFound` when no record carries `id`; `InvalidIdentity` when the
 /// matching records disagree or carry no cwd (copilot never writes one; kimi and cursor only when
 /// their md5 folder cannot be mapped back to a path).
+/// Every working directory recorded for one session id. Multi-workspace providers (Antigravity)
+/// may attach more than one workspace URI to a conversation; single-CWD providers return one path.
+pub fn session_cwds(
+    roots: &[(CanonicalProvider, PathBuf)],
+    provider: CanonicalProvider,
+    id: &str,
+) -> Result<Vec<PathBuf>> {
+    if provider != CanonicalProvider::Antigravity {
+        return session_cwd(roots, provider, id).map(|cwd| vec![cwd]);
+    }
+    let id = checked_id(id)?;
+    let mut found: Option<Vec<PathBuf>> = None;
+    for (_, root) in roots.iter().filter(|(p, _)| *p == provider) {
+        match fs::symlink_metadata(root) {
+            Ok(meta) if !meta.file_type().is_symlink() => {}
+            _ => continue,
+        }
+        let Ok(root) = root.canonicalize() else {
+            continue;
+        };
+        match readers_sqlite::antigravity_cwds(&root, &id) {
+            Ok(cwds) => {
+                if found.as_ref().is_some_and(|old| old != &cwds) {
+                    return Err(HistoryError::InvalidIdentity);
+                }
+                found = Some(cwds);
+            }
+            Err(HistoryError::InvalidIdentity) => return Err(HistoryError::InvalidIdentity),
+            Err(_) => {}
+        }
+    }
+    found.ok_or(HistoryError::NotFound)
+}
+
 pub fn session_cwd(
     roots: &[(CanonicalProvider, PathBuf)],
     provider: CanonicalProvider,
@@ -317,6 +351,7 @@ pub fn session_cwd(
     let id = checked_id(id)?;
     let mut cands = vec![];
     let mut warnings = vec![];
+    let mut direct_found: Option<PathBuf> = None;
     for (_, root) in roots.iter().filter(|(p, _)| *p == provider) {
         // Same refusal as `search`: a symlinked root would redirect the proof to another tree.
         match fs::symlink_metadata(root) {
@@ -327,12 +362,38 @@ pub fn session_cwd(
             continue;
         };
         match provider {
+            CanonicalProvider::Antigravity => match readers_sqlite::antigravity_cwd(&root, &id) {
+                Ok(cwd) => {
+                    if direct_found.as_ref().is_some_and(|old| old != &cwd) {
+                        return Err(HistoryError::InvalidIdentity);
+                    }
+                    direct_found = Some(cwd);
+                }
+                Err(HistoryError::InvalidIdentity) => return Err(HistoryError::InvalidIdentity),
+                Err(_) => {}
+            },
+            CanonicalProvider::Opencode => match readers_sqlite::opencode_cwd(&root, &id) {
+                Ok(cwd) => {
+                    if direct_found.as_ref().is_some_and(|old| old != &cwd) {
+                        return Err(HistoryError::InvalidIdentity);
+                    }
+                    direct_found = Some(cwd);
+                }
+                Err(HistoryError::InvalidIdentity) => return Err(HistoryError::InvalidIdentity),
+                Err(_) => {}
+            },
             CanonicalProvider::Crush => {
                 let mut visited = 0;
                 collect(provider, &root, &mut cands, &mut visited, &mut warnings);
             }
             _ => walk_named(provider, &root, &root, &id, &mut cands, &mut 0),
         }
+    }
+    if matches!(
+        provider,
+        CanonicalProvider::Antigravity | CanonicalProvider::Opencode
+    ) {
+        return direct_found.ok_or(HistoryError::NotFound);
     }
     let mut found: Option<String> = None;
     for cand in cands

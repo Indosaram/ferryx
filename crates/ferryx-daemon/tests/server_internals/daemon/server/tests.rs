@@ -3244,19 +3244,16 @@ fn test_normalize_process_cwd_windows_verbatim_paths() {
 // from the observer's decision breaks its row.
 #[test]
 fn machine_identity_probe_runs_for_every_published_family() {
-    for agent in crate::terminal::resume_cwd::MACHINE_RESUME_AGENTS
-        .into_iter()
-        .filter(|agent| *agent != "antigravity")
-    {
+    for agent in crate::terminal::resume_cwd::MACHINE_RESUME_AGENTS {
         assert!(machine_identity_probe_wanted(agent, false), "{agent}");
         // An identity already present is never replaced.
         assert!(!machine_identity_probe_wanted(agent, true), "{agent}");
     }
-    for agent in ["kimi", "copilot", "gjc"] {
+    for agent in ["kimi", "copilot", "gjc", "antigravity", "opencode", "pi"] {
         assert!(machine_identity_probe_wanted(agent, false), "{agent}");
     }
-    // Families whose discovery is a cwd guess stay out (C25).
-    for agent in ["pi", "antigravity", "opencode", "aider", "unknown"] {
+    // Non-resumable or unknown tools stay out.
+    for agent in ["aider", "unknown"] {
         assert!(!machine_identity_probe_wanted(agent, false), "{agent}");
     }
 }
@@ -3456,7 +3453,15 @@ fn a_launch_argv_id_never_vetoes_a_switched_claude_or_omp_conversation() {
         let found = binding_discovery(agent, stale.into(), DiscoverySource::LaunchArgv);
         assert_eq!(found, None, "{agent}");
     }
-    for agent in ["claude", "omp", "cline", "crush"] {
+    // A CWD fallback is never process-bound and never vetoes a reported conversation.
+    for agent in ["antigravity", "opencode", "pi", "claude"] {
+        assert_eq!(
+            binding_discovery(agent, stale.into(), DiscoverySource::CwdFallback),
+            None,
+            "{agent}"
+        );
+    }
+    for agent in ["claude", "antigravity", "opencode", "omp", "cline", "crush"] {
         let found = binding_discovery(agent, stale.into(), DiscoverySource::LaunchArgv);
         assert_eq!(found, None, "{agent}");
         assert_eq!(
@@ -3629,7 +3634,15 @@ fn ingress_drops_a_verified_path_for_every_machine_published_family() {
     );
     // Every family the machine publishes can lose a verified path, and loses it only when
     // both proofs hold. Removing a family from the admission breaks its row here.
-    for agent in ["omo", "claude", "codex", "grok", "omp"] {
+    for agent in [
+        "omo",
+        "claude",
+        "codex",
+        "grok",
+        "omp",
+        "antigravity",
+        "opencode",
+    ] {
         assert_eq!(
             ingress_admission_identity(agent, id, true, Some(id), true),
             IngressAdmissionIdentity::WithoutPath,
@@ -3654,7 +3667,7 @@ fn ingress_drops_a_verified_path_for_every_machine_published_family() {
     }
     // A family the machine never publishes keeps its claim exactly as reported, so the
     // daemon's existing pinned-path rule still decides it.
-    for agent in ["pi", "opencode"] {
+    for agent in ["pi"] {
         assert_eq!(
             ingress_admission_identity(agent, id, true, Some(id), true),
             IngressAdmissionIdentity::AsReported,
@@ -3710,8 +3723,8 @@ fn ingress_proves_each_path_reporting_family_against_its_own_store() {
         ),
         (
             "antigravity",
-            "76a07aec-16fc-4700-9d83-0726bad9de7f",
-            ".gemini/antigravity-cli/brain/76a07aec-16fc-4700-9d83-0726bad9de7f/.system_generated/logs/transcript_full.jsonl",
+            "1908f6de-ef1d-424b-8f89-d66be0db44b5",
+            ".gemini/antigravity-cli/brain/1908f6de-ef1d-424b-8f89-d66be0db44b5/.system_generated/logs/transcript_full.jsonl",
         ),
     ];
     for (agent, id, relative) in cases {
@@ -3760,6 +3773,12 @@ fn ingress_proves_each_path_reporting_family_against_its_own_store() {
         "grok",
         "01a16274-a688-7e73-b6fc-434bc7781be4",
         &home.join(".grok/sessions/%2Ftmp%2Fproj/01a16274-a688-7e73-b6fc-434bc7781be4"),
+        &roots
+    ));
+    assert!(!ingress_path_is_agent_store(
+        "antigravity",
+        "1908f6de-ef1d-424b-8f89-d66be0db44b5",
+        &home.join(".gemini/antigravity-cli/brain/1908f6de-ef1d-424b-8f89-d66be0db44b5"),
         &roots
     ));
     // crush keeps every session in one database: no file proves one session.
@@ -3881,6 +3900,104 @@ fn ingress_publishes_local_metadata_and_withholds_refused_identities() {
     assert_eq!(
         ingress_publish_identity(IngressOutcome::Local, None, None),
         None
+    );
+}
+
+#[test]
+fn describe_session_exposes_daemon_agent_identity_and_clears_after_release() {
+    let server = DaemonServer::new();
+    let session_id = "desc-agent-session";
+    let provider = reported_claim("1908f6de-ef1d-424b-8f89-d66be0db44b5", None);
+    server.agent_states.publish_canonical(AgentState {
+        session_id: session_id.to_string(),
+        state: "idle".to_string(),
+        agent: Some("antigravity".to_string()),
+        provider_session: Some(provider.clone()),
+        detail: None,
+        origin: crate::daemon::protocol::AgentStateOrigin::ProcessDiscovered,
+        outcome: None,
+        kind: None,
+    });
+    assert_eq!(
+        server
+            .session_service
+            .describe_session_agent(session_id, None),
+        (Some("antigravity".to_string()), Some(provider), Some(false))
+    );
+
+    server.agent_states.release_foreground(session_id);
+    assert_eq!(
+        server
+            .session_service
+            .describe_session_agent(session_id, None),
+        (None, None, Some(true))
+    );
+
+    // When a new agent family takes over the pane without a conversation yet, never fall back to
+    // a different agent family's persisted machine_session.provider_session.
+    let replaced_id = "desc-replaced-session";
+    server.agent_states.publish_canonical(AgentState {
+        session_id: replaced_id.to_string(),
+        state: "working".to_string(),
+        agent: Some("antigravity".to_string()),
+        provider_session: None,
+        detail: None,
+        origin: crate::daemon::protocol::AgentStateOrigin::ProcessObserved,
+        outcome: None,
+        kind: None,
+    });
+    let stale_claude_meta = crate::daemon::session_service::StoredSessionMeta {
+        lineage: None,
+        spawned_agent: Some("claude".to_string()),
+        launch_profile: None,
+        pane_name: None,
+        created_at_unix_ms: None,
+        continuity_not_saved: false,
+        client_request_id: "req-1".to_string(),
+        machine_session: Some(crate::remote::machine_protocol::Session {
+            title: None,
+            agent_type: Some("claude".to_string()),
+            target: crate::remote::machine_protocol::RemoteTerminalTarget {
+                machine_id: "m1".into(),
+                daemon_epoch: crate::scoped_contracts::Epoch(1),
+                session_id: replaced_id.to_string(),
+            },
+            workspace_id: "ws1".into(),
+            worktree: None,
+            cwd: "/repo".to_string(),
+            cols: 80,
+            rows: 24,
+            running: true,
+            provider_session: Some(reported_claim("d49fdc31-682a-40b4-811a-eea8a17f6cf9", None)),
+            launch_provider_session: None,
+            start_sequence: crate::scoped_contracts::Epoch(0),
+            end_sequence: crate::scoped_contracts::Epoch(0),
+            pid: None,
+            thread_title: None,
+            foreground: None,
+            continuity: None,
+        }),
+        workspace_id: "ws1".to_string(),
+        worktree: None,
+        cwd: PathBuf::from("/repo"),
+        provider_claim: None,
+        spawn_fingerprint: crate::daemon::session_service::SpawnRequestFingerprint {
+            workspace_id: "ws1".to_string(),
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            provider_claim: None,
+            startup: None,
+            requested_session_id: None,
+        },
+    };
+    assert_eq!(
+        server
+            .session_service
+            .describe_session_agent(replaced_id, Some(&stale_claude_meta)),
+        (Some("antigravity".to_string()), None, Some(false))
     );
 }
 

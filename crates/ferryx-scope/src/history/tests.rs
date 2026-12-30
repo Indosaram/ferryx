@@ -59,6 +59,80 @@ fn session_cwd_names_the_store_record_cwd_for_one_id() {
         Err(HistoryError::NotFound)
     ));
 }
+
+#[test]
+fn session_cwd_resolves_antigravity_percent_encoded_and_opencode_sqlite() {
+    // Antigravity: workspace_uris JSON array with UTF-8 percent-encoded file:// URI and a second
+    // file://localhost/ workspace URI (multi-workspace conversation).
+    let agy_root = tempfile::tempdir().unwrap();
+    let agy_workspace = agy_root.path().join("프로젝트 workspace");
+    let agy_workspace_2 = agy_root.path().join("second-workspace");
+    fs::create_dir_all(&agy_workspace).unwrap();
+    fs::create_dir_all(&agy_workspace_2).unwrap();
+    let agy_id = "1908f6de-ef1d-424b-8f89-d66be0db44b5";
+    let encoded_uri = format!(
+        "file://{}/%ED%94%84%EB%A1%9C%EC%A0%9D%ED%8A%B8%20workspace",
+        agy_root.path().to_string_lossy().replace('\\', "/")
+    );
+    let localhost_uri = format!(
+        "file://localhost{}/second-workspace",
+        agy_root.path().to_string_lossy().replace('\\', "/")
+    );
+    let agy_db =
+        rusqlite::Connection::open(agy_root.path().join("conversation_summaries.db")).unwrap();
+    agy_db.execute_batch("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, parent_conversation_id TEXT);").unwrap();
+    agy_db
+        .execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 't', 'p', 1, '2026-10-22', ?2, NULL)",
+            rusqlite::params![agy_id, json!([encoded_uri, localhost_uri]).to_string()],
+        )
+        .unwrap();
+    drop(agy_db);
+    let agy_roots = vec![(
+        CanonicalProvider::Antigravity,
+        agy_root.path().to_path_buf(),
+    )];
+    assert_eq!(
+        session_cwd(&agy_roots, CanonicalProvider::Antigravity, agy_id).unwrap(),
+        agy_workspace
+    );
+    assert_eq!(
+        session_cwds(&agy_roots, CanonicalProvider::Antigravity, agy_id).unwrap(),
+        vec![agy_workspace, agy_workspace_2]
+    );
+    assert!(matches!(
+        session_cwd(
+            &agy_roots,
+            CanonicalProvider::Antigravity,
+            "00000000-0000-0000-0000-000000000000"
+        ),
+        Err(HistoryError::NotFound)
+    ));
+
+    // OpenCode: opencode.db session.directory direct lookup.
+    let oc_root = tempfile::tempdir().unwrap();
+    let oc_workspace = oc_root.path().join("repo");
+    fs::create_dir_all(&oc_workspace).unwrap();
+    let oc_id = "ses_e9d886f2bffeJp9DsEMPfnB25I";
+    let oc_db = rusqlite::Connection::open(oc_root.path().join("opencode.db")).unwrap();
+    oc_db.execute_batch("CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT, title TEXT, version TEXT, time_updated INTEGER);").unwrap();
+    oc_db
+        .execute(
+            "INSERT INTO session VALUES (?1, NULL, NULL, 'slug', ?2, 't', '1.0.0', 1)",
+            rusqlite::params![oc_id, oc_workspace.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    drop(oc_db);
+    let oc_roots = vec![(CanonicalProvider::Opencode, oc_root.path().to_path_buf())];
+    assert_eq!(
+        session_cwd(&oc_roots, CanonicalProvider::Opencode, oc_id).unwrap(),
+        oc_workspace
+    );
+    assert!(matches!(
+        session_cwd(&oc_roots, CanonicalProvider::Opencode, "ses_missing"),
+        Err(HistoryError::NotFound)
+    ));
+}
 #[test]
 fn older_message_search_and_exact_identity() {
     let (_root, mut h, cwd) = fixture();

@@ -219,6 +219,9 @@ pub enum DiscoverySource {
     /// The launch argv only. It cannot follow a conversation the agent switched to after launch
     /// (`/clear`, `/new`, an in-TUI `/resume`), so it must not veto a different reported id.
     LaunchArgv,
+    /// Store or cache lookup by CWD when no process-bound handle or launch argv names a session.
+    /// Useful as a last-resort local fallback, never as a process-bound veto or machine proof.
+    CwdFallback,
 }
 
 /// The provider session id of the agent running under `root_pid`, and where it came from.
@@ -250,6 +253,7 @@ pub fn discover_agent_session(
         resume_id_from_args(normalized, args).map(|id| (id, DiscoverySource::LaunchArgv))
     };
     let live = |id: Option<String>| id.map(|id| (id, DiscoverySource::Live));
+    let cwd_fallback = |id: Option<String>| id.map(|id| (id, DiscoverySource::CwdFallback));
     let strategy = ferryx_agent_detect::registry::discovery(normalized);
     match (strategy, agent_pid) {
         // A native mhc opens its transcript only for each append, so while it idles nothing but the
@@ -259,9 +263,30 @@ pub fn discover_agent_session(
                 .or_else(|| lsof_session_id(pid, normalized)),
         )
         .or_else(|| resumed_id(pid)),
-        (Some(Discovery::AntigravityStore), pid) => live(antigravity_session_id(pid, root_pid)),
-        (Some(Discovery::OpencodeStore), pid) => live(opencode_session_id(pid, root_pid)),
-        (Some(Discovery::PiStore), pid) => live(pi_session_id(pid, root_pid)),
+        // Antigravity keeps `conversations/<uuid>.db` open while active and accepts
+        // `--conversation <uuid>` in argv; check those process-bound sources before falling back
+        // to the shared per-CWD `last_conversations.json` cache.
+        (Some(Discovery::AntigravityStore), pid) => live(
+            pid.and_then(|pid| lsof_session_id(pid, "antigravity"))
+                .or_else(|| lsof_session_id(root_pid, "antigravity")),
+        )
+        .or_else(|| pid.and_then(resumed_id))
+        .or_else(|| cwd_fallback(antigravity_last_conversation_id(pid, root_pid))),
+        // Opencode stores all sessions in one shared SQLite DB, so a resumed process's
+        // `--session`/`-s` argv is process-bound and takes priority over the per-CWD DB query.
+        (Some(Discovery::OpencodeStore), pid) => pid
+            .and_then(resumed_id)
+            .or_else(|| cwd_fallback(opencode_session_id(pid, root_pid))),
+        // Pi exposes PI_SESSION_FILE / open JSONL handle when live, `--session <path|id>` when
+        // resumed, and newest-transcript-by-CWD only as a last resort.
+        (Some(Discovery::PiStore), pid) => live(
+            pid.and_then(|pid| {
+                omo_session_id_from_environment(pid, "pi").or_else(|| lsof_session_id(pid, "pi"))
+            })
+            .or_else(|| lsof_session_id(root_pid, "pi")),
+        )
+        .or_else(|| pid.and_then(resumed_id))
+        .or_else(|| cwd_fallback(pi_session_id_from_cwd(pid, root_pid))),
         (Some(Discovery::OpenFilesThenResumeArgv), Some(pid)) => {
             live(lsof_session_id(pid, normalized)).or_else(|| resumed_id(pid))
         }
@@ -539,7 +564,8 @@ pub fn resume_id_from_tokens(agent_type: &str, tokens: &[&str]) -> Option<String
             return if is_valid_uuid(value) {
                 Some(value.to_string())
             } else {
-                extract_session_id_from_path("omp", value)
+                extract_session_id_from_path(agent_type, value)
+                    .or_else(|| extract_session_id_from_path("omp", value))
             };
         }
         Some(registry::SessionIdShape::ClineSession) => is_cline_session_id(value),
@@ -548,6 +574,7 @@ pub fn resume_id_from_tokens(agent_type: &str, tokens: &[&str]) -> Option<String
         }
         // gjc ids are the 16-hex suffix of its store file (gjc_session_id_from_path).
         Some(registry::SessionIdShape::Hex16) => is_crush_session_hash(value),
+        Some(registry::SessionIdShape::OpencodeSession) => is_valid_opencode_session_id(value),
         Some(registry::SessionIdShape::Uuid) | None => is_valid_uuid(value),
     };
     valid.then(|| value.to_string())
@@ -980,6 +1007,7 @@ pub fn extract_session_id_from_path(agent_type: &str, path: &str) -> Option<Stri
         return gjc_session_id_from_path(&normalized);
     }
     match agent_type {
+        "antigravity" => return antigravity_session_id_from_path(&normalized),
         "grok" => return grok_session_id_from_path(&normalized),
         "droid" => return droid_session_id_from_path(&normalized),
         "codex" => return codex_session_id_from_path(&normalized),
@@ -1241,33 +1269,45 @@ pub fn antigravity_transcript(home: &std::path::Path, id: &str) -> Option<PathBu
     path.is_file().then_some(path)
 }
 
-fn antigravity_session_id(agent_pid: Option<u32>, root_pid: u32) -> Option<String> {
+// antigravity keeps per-conversation SQLite databases at
+// `~/.gemini/antigravity-cli/conversations/<uuid>.db` (plus `-wal`/`-shm` while active) and
+// hook-reported transcripts at
+// `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl`.
+// Matching the exact transcript filename prevents `lsof` (which holds directory handles on many
+// historical `brain/<uuid>` folders) from ever mistaking an unrelated directory for the live id.
+fn antigravity_session_id_from_path(path: &str) -> Option<String> {
+    if let Some(parts) = components_after_marker(path, "/.gemini/antigravity-cli/conversations/") {
+        if let [file] = parts.as_slice() {
+            let id = file
+                .strip_suffix(".db-wal")
+                .or_else(|| file.strip_suffix(".db-shm"))
+                .or_else(|| file.strip_suffix(".db"))?;
+            return is_valid_uuid(id).then(|| id.to_string());
+        }
+        return None;
+    }
+    let parts = components_after_marker(path, "/.gemini/antigravity-cli/brain/")?;
+    match parts.as_slice() {
+        [id, ".system_generated", "logs", "transcript_full.jsonl"] if is_valid_uuid(id) => {
+            Some((*id).to_string())
+        }
+        _ => None,
+    }
+}
+
+fn antigravity_last_conversation_id(agent_pid: Option<u32>, root_pid: u32) -> Option<String> {
     let target_cwd = agent_pid
         .and_then(ferryx_foundation::util::process_cwd)
-        .or_else(|| ferryx_foundation::util::process_cwd(root_pid));
+        .or_else(|| ferryx_foundation::util::process_cwd(root_pid))?;
 
-    if let Some(cwd) = target_cwd {
-        let normalized_cwd = ferryx_foundation::util::normalize_process_cwd(&cwd);
-        let cwd_str = normalized_cwd.to_string_lossy();
-        if let Some(home) = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-        {
-            let cache_path = home.join(".gemini/antigravity-cli/cache/last_conversations.json");
-            if let Ok(contents) = std::fs::read_to_string(&cache_path) {
-                if let Some(id) = find_antigravity_conversation_id(&contents, &cwd_str) {
-                    return Some(id);
-                }
-            }
-        }
-    }
-
-    if let Some(pid) = agent_pid {
-        if let Some(id) = lsof_session_id(pid, "antigravity") {
-            return Some(id);
-        }
-    }
-    lsof_session_id(root_pid, "antigravity")
+    let normalized_cwd = ferryx_foundation::util::normalize_process_cwd(&target_cwd);
+    let cwd_str = normalized_cwd.to_string_lossy();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    let cache_path = home.join(".gemini/antigravity-cli/cache/last_conversations.json");
+    let contents = std::fs::read_to_string(&cache_path).ok()?;
+    find_antigravity_conversation_id(&contents, &cwd_str)
 }
 
 fn opencode_session_id(agent_pid: Option<u32>, root_pid: u32) -> Option<String> {
@@ -1366,25 +1406,48 @@ fn encode_pi_safe_path(cwd: &str) -> String {
     format!("--{}--", clean)
 }
 
-fn pi_session_id(agent_pid: Option<u32>, root_pid: u32) -> Option<String> {
-    if let Some(pid) = agent_pid {
-        if let Some(id) = omo_session_id_from_environment(pid, "pi") {
-            return Some(id);
-        }
-        if let Some(id) = lsof_session_id(pid, "pi") {
-            return Some(id);
-        }
-    }
-
-    if let Some(id) = lsof_session_id(root_pid, "pi") {
-        return Some(id);
-    }
-
+fn pi_session_id_from_cwd(agent_pid: Option<u32>, root_pid: u32) -> Option<String> {
     let cwd = agent_pid
         .and_then(ferryx_foundation::util::process_cwd)
         .or_else(|| ferryx_foundation::util::process_cwd(root_pid))?;
     let cwd_str = cwd.to_string_lossy();
     pi_session_id_from_session_dirs(&pi_session_roots(|key| env::var_os(key)), &cwd_str)
+}
+
+/// Locates the on-disk transcript JSONL for a `pi` session id across all configured pi roots.
+/// `pi --session` requires the transcript file path, so local process discovery attaches it here.
+pub fn pi_transcript_path_for_id(id: &str) -> Option<String> {
+    pi_transcript_path_for_id_in(&pi_session_roots(|key| env::var_os(key)), id)
+}
+
+fn pi_transcript_path_for_id_in(roots: &[PathBuf], id: &str) -> Option<String> {
+    if !is_valid_uuid(id) {
+        return None;
+    }
+    for root in roots {
+        let Ok(dirs) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for dir in dirs.flatten() {
+            if !dir.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(dir.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let path = file.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let path_str = path.to_string_lossy();
+                if uuid_from_session_path(&path_str).as_deref() == Some(id) {
+                    return Some(path_str.into_owned());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The newest transcript for `cwd` across every pi session root.
@@ -2716,6 +2779,81 @@ mod tests {
         assert_eq!(
             find_antigravity_conversation_id(fixture, "/Users/alice/other"),
             None
+        );
+    }
+
+    #[test]
+    fn antigravity_and_opencode_path_and_argv_discovery_match_process_bound_records() {
+        let uuid = "76a07aec-16fc-4700-9d83-0726bad9de7f";
+        // Active conversations DB and hook transcript path both parse cleanly.
+        assert_eq!(
+            extract_session_id_from_path(
+                "antigravity",
+                &format!("/Users/indo/.gemini/antigravity-cli/conversations/{uuid}.db"),
+            ),
+            Some(uuid.to_string())
+        );
+        assert_eq!(
+            extract_session_id_from_path(
+                "antigravity",
+                &format!("/Users/indo/.gemini/antigravity-cli/conversations/{uuid}.db-wal"),
+            ),
+            Some(uuid.to_string())
+        );
+        assert_eq!(
+            extract_session_id_from_path(
+                "antigravity",
+                &format!("/Users/indo/.gemini/antigravity-cli/brain/{uuid}/.system_generated/logs/transcript_full.jsonl"),
+            ),
+            Some(uuid.to_string())
+        );
+        // Historical brain directories held open by agy must NEVER match as the live session.
+        assert_eq!(
+            extract_session_id_from_path(
+                "antigravity",
+                &format!("/Users/indo/.gemini/antigravity-cli/brain/{uuid}"),
+            ),
+            None
+        );
+        assert_eq!(
+            extract_session_id_from_path(
+                "antigravity",
+                "/Users/indo/.gemini/antigravity-cli/conversations/not-a-uuid.db",
+            ),
+            None
+        );
+
+        // Resume argv parsing for antigravity (`--conversation=` and `--conversation `), opencode
+        // (`ses_...`), and pi (`--session <transcript-path>`).
+        assert_eq!(
+            resume_id_from_args("antigravity", &format!("agy --conversation={uuid}")),
+            Some(uuid.to_string())
+        );
+        assert_eq!(
+            resume_id_from_args(
+                "antigravity",
+                &format!("/Users/x/.local/bin/agy --conversation {uuid}")
+            ),
+            Some(uuid.to_string())
+        );
+        assert_eq!(
+            resume_id_from_args("opencode", "opencode --session ses_1234567890abcdef"),
+            Some("ses_1234567890abcdef".to_string())
+        );
+        assert_eq!(
+            resume_id_from_args("opencode", "opencode -s ses_1234567890abcdef"),
+            Some("ses_1234567890abcdef".to_string())
+        );
+        assert_eq!(
+            resume_id_from_args("opencode", "opencode --session not-a-session"),
+            None
+        );
+        assert_eq!(
+            resume_id_from_args(
+                "pi",
+                &format!("pi --session /Users/me/.pi/agent/sessions/--repo--/2026-10-22T07-00-00Z_{uuid}.jsonl"),
+            ),
+            Some(uuid.to_string())
         );
     }
 

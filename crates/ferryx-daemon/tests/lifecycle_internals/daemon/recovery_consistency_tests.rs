@@ -137,6 +137,9 @@ mod tests {
             stream_attachments: None,
             target_epoch: None,
             continuity: None,
+            agent_type: None,
+            provider_session: None,
+            agent_released: None,
         };
 
         assert!(paired_details.is_paired_proxy_actor());
@@ -180,6 +183,9 @@ mod tests {
             stream_attachments: None,
             target_epoch: None,
             continuity: None,
+            agent_type: None,
+            provider_session: None,
+            agent_released: None,
         };
 
         assert!(exited_details.is_affirmative_exit());
@@ -220,6 +226,9 @@ mod tests {
             stream_attachments: None,
             target_epoch: None,
             continuity: None,
+            agent_type: None,
+            provider_session: None,
+            agent_released: None,
         };
 
         assert!(!live_details.matches_incarnation("incarnation-epoch-1"));
