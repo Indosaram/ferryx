@@ -2587,8 +2587,8 @@ mod tests {
         let plain_b64 = "SGVsbG8gZnJvbSBwbGFpbiBwYXJ0"; // "Hello from plain part"
         let html_qp = "<p>Caf=C3=A9 <b>HTML</b></p>";
         let mdn_hdr = "Disposition-Notification-To: boss@example.invalid\r\n\r\n";
-        let bytes_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let bytes_sent_srv = Arc::clone(&bytes_sent);
+        let bytes_sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bytes_sent_srv = std::sync::Arc::clone(&bytes_sent);
 
         let (mut client, commands, server) = loopback_tls_client(move |tag, command| {
             let upper = command.to_uppercase();
@@ -2621,16 +2621,19 @@ mod tests {
             Some(reply)
         });
 
-        let (text, html, mdn) = client
+        let body = client
             .fetch_body_with_mdn_by_uid_hinted("INBOX", 42, Some(2_150_000), true)
             .unwrap()
             .unwrap();
         client.logout().unwrap();
         server.join().unwrap();
 
-        assert_eq!(text.as_deref(), Some("Hello from plain part"));
-        assert_eq!(html.as_deref(), Some("<p>Caf\u{00e9} <b>HTML</b></p>"));
-        assert_eq!(mdn.as_deref(), Some("boss@example.invalid"));
+        assert_eq!(body.body_text.as_deref(), Some("Hello from plain part"));
+        assert_eq!(
+            body.body_html.as_deref(),
+            Some("<p>Caf\u{00e9} <b>HTML</b></p>")
+        );
+        assert_eq!(body.mdn_requested.as_deref(), Some("boss@example.invalid"));
 
         let cmds = commands.lock().unwrap();
         assert!(
@@ -2674,14 +2677,14 @@ mod tests {
             }
         });
 
-        let (text, _html, _mdn) = client
+        let body = client
             .fetch_body_with_mdn_by_uid_hinted("INBOX", 42, Some(200_000), true)
             .unwrap()
             .unwrap();
         client.logout().unwrap();
         server.join().unwrap();
 
-        assert_eq!(text.as_deref(), Some("Signed body\r\n"));
+        assert_eq!(body.body_text.as_deref(), Some("Signed body\r\n"));
         let cmds = commands.lock().unwrap();
         assert!(
             cmds.iter().any(|c| c == "UID FETCH 42 BODY.PEEK[]"),

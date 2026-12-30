@@ -529,9 +529,7 @@ fn batch_set_flag_chunks_over_20_and_handles_out_of_order_404_and_429() {
         ],
     );
 
-    backend
-        .set_flag("INBOX", &messages, MessageFlag::Seen, true)
-        .unwrap();
+    backend.delete_messages("INBOX", &messages).unwrap();
 
     let sent = requests(&backend);
     assert_eq!(
@@ -634,7 +632,7 @@ fn partial_delta_flag_update_for_known_message_avoids_refetch() {
 #[test]
 fn folder_ids_cache_reuses_across_instances_and_invalidates_on_create() {
     let mailbox = "folder-cache-test-account";
-    invalidate_folder_cache(mailbox);
+    folder_id_cache().remove(mailbox);
 
     let wk_responses: Vec<Value> = WELL_KNOWN
         .iter()
