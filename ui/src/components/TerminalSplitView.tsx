@@ -72,7 +72,6 @@ import { RemoteDesktopPane } from "./RemoteDesktopPane";
 import { MailPane } from "./MailPane";
 import { DagGraphView } from "./dag/DagGraphView";
 import { TabBar } from "./TabBar";
-import type { RolePaneMenu } from "../state/useRolePanes";
 import type { TabConnectionState } from "./tab-dnd/SortableTab";
 import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { NativeTerminalVisibilityProvider } from "../lib/nativeTerminalVisibility";
@@ -296,8 +295,6 @@ type TerminalSplitViewProps = {
   ) => string | null | void;
   onRenameTab?: (tabId: string, label: string) => void;
   onToggleTabPin?: (tabId: string, pinned: boolean) => void;
-  /** Hidden role panes and the owner's Stop and start of the supervisor (TabBar menus). */
-  rolePanes?: RolePaneMenu;
   onAddTab?: (shell?: string) => void;
   onAddBrowserTab?: (url?: string, profileId?: string) => void;
   /** Multi-window: omit to hide the "Move to Window" tab menu entries. */
@@ -389,7 +386,6 @@ export function TerminalSplitView({
   onDetachPaneToTab,
   onRenameTab,
   onToggleTabPin,
-  rolePanes,
   onAddTab = NOOP,
   onMoveTabToWindow,
   listOtherWindows,
@@ -720,7 +716,6 @@ export function TerminalSplitView({
     onCloseTabsToLeft,
     onRenameTab,
     onToggleTabPin,
-    rolePanes,
     onAddTab,
     onMoveTabToWindow,
     listOtherWindows,
@@ -829,7 +824,6 @@ export function TerminalSplitView({
             onAddRemoteBrowser={onAddRemoteBrowserTab}
             onDuplicateBrowser={onDuplicateBrowserTab}
             onOpenSettings={onOpenSettings}
-            rolePanes={rolePanes}
             agents={agents}
             onLaunchAgent={onLaunchAgent}
             accountLaunchAvailable={resolvedAccountLaunchAvailable}
@@ -974,8 +968,6 @@ type TabGroupViewProps = {
   onCloseTabsToLeft?: (tabId: string) => void;
   onRenameTab?: (tabId: string, label: string) => void;
   onToggleTabPin?: (tabId: string, pinned: boolean) => void;
-  /** Hidden role panes and the owner's Stop and start of the supervisor (TabBar menus). */
-  rolePanes?: RolePaneMenu;
   onAddTab: (shell?: string) => void;
   onMoveTabToWindow?: (tabId: string, targetLabel: string | null) => void;
   listOtherWindows?: () => Promise<string[]>;
@@ -1062,7 +1054,6 @@ function TabGroupView({
   onCloseTabsToLeft,
   onRenameTab,
   onToggleTabPin,
-  rolePanes,
   onResetAgentState,
   onAddTab,
   onMoveTabToWindow,
@@ -1234,14 +1225,6 @@ function TabGroupView({
         onCloseToLeft={onCloseTabsToLeft}
         onRenameTab={onRenameTab}
         onTogglePin={onToggleTabPin}
-        rolePanes={rolePanes}
-        rolePaneOfTab={(tab) => {
-          if (!isTerminalTab(tab)) return null;
-          const session = sessions[focusedPaneSessionId(layout, tab) ?? tab.sessionId];
-          return session?.rolePane
-            ? { pane: session.rolePane, running: session.lifecycle !== "exited" && session.lifecycle !== "failed" }
-            : null;
-        }}
         onMoveTabToWindow={onMoveTabToWindow}
         listOtherWindows={listOtherWindows}
         onResetAgentState={onResetAgentState}

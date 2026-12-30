@@ -410,11 +410,6 @@ pub struct Session {
     /// hosts and for an agent pane). Read live when the inventory is listed, never journaled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<ForegroundProgram>,
-    /// The supervisor role of a pane its hub launched, with the name it was launched with. Read
-    /// live when the inventory is listed and never journaled; absent for every other pane and
-    /// from older hosts, which a client shows as an ordinary pane.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role_pane: Option<ferryx_agent_control_proto::RolePane>,
 }
 pub use ferryx_terminal::foreground::ForegroundProgram;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

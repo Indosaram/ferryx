@@ -1,7 +1,7 @@
 // The supervisor chat: its pane sessions with their state, and the open one in the ordinary pane
 // chat. The session's agent, model and effort are picked in the header; earlier chats are read
 // under History. The desktop workspace, the sidebar panel and the phone all render it.
-import { Brain, History, Plus } from "lucide-react";
+import { Brain, History, Play, Plus, Square } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
@@ -33,6 +33,7 @@ import {
 } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { setSupervisorChatLink, useSupervisorChatLink } from "../../lib/supervisorChatLink";
+import { confirmStopSupervisor, type SupervisorSessionOutcome, type SupervisorSessionVerb } from "../../lib/supervisorSession";
 import { SUPERVISOR_SERVED_BY } from "../../remote/chat/composer/draftStorage";
 import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
@@ -60,6 +61,7 @@ const LABELS = {
     readOnly: "Read-only view: sending is disabled.",
     via: "from",
     awayEmpty: "Nothing to show until the supervisor's computer answers. What you send now is kept on this device and delivered when it returns.",
+    stop: "Stop supervisor", start: "Start supervisor",
   },
   ko: {
     supervisor: "수퍼바이저", sessions: "세션", newSession: "새 세션", sessionName: "세션",
@@ -67,6 +69,7 @@ const LABELS = {
     readOnly: "읽기 전용입니다. 보낼 수 없습니다.",
     via: "출처",
     awayEmpty: "수퍼바이저 컴퓨터가 응답할 때까지 표시할 내용이 없습니다. 지금 보내는 메시지는 이 기기에 보관했다가 연결되면 전달합니다.",
+    stop: "수퍼바이저 중지", start: "수퍼바이저 시작",
   },
 } as const;
 
@@ -103,6 +106,8 @@ export type SupervisorChatSurfaceProps = {
    * the holder is this computer; the terminal-only card then offers "Open terminal".
    */
   readonly onOpenSession?: (sessionRef: string) => void;
+  /** The owner's Stop and Start of the supervisor's own session; absent where he cannot. */
+  readonly supervisorSession?: (verb: SupervisorSessionVerb) => Promise<SupervisorSessionOutcome>;
   readonly className?: string;
 };
 
@@ -153,6 +158,7 @@ export function SupervisorChatSurface({
   onOpenFile,
   onOpenExternal,
   onOpenSession,
+  supervisorSession,
   className,
 }: SupervisorChatSurfaceProps) {
   const mobile = variant === "mobile";
@@ -468,6 +474,16 @@ export function SupervisorChatSurface({
     </Button>
   );
 
+  // The supervisor's own session: Stop while it runs or starts, Start once it stopped or cannot start.
+  const stopped = current !== null && (current.state === "stopped" || current.state === "failing" || current.state === "refused");
+  const runSupervisorSession = async (verb: SupervisorSessionVerb) => {
+    if (!supervisorSession) return;
+    if (verb === "stop" && !(await confirmStopSupervisor())) return;
+    const outcome = await supervisorSession(verb);
+    if (!outcome.ok) setError(outcome.error.message);
+    setRefresh((value) => value + 1);
+  };
+
   const paneActions = (
     <>
       <span className="relative">
@@ -488,6 +504,11 @@ export function SupervisorChatSurface({
       </span>
       {iconButton("chat-history-button", labels.history, <History aria-hidden className="size-4" />, () => setHistoryOpen(true))}
       {iconButton("chat-memory-button", labels.memory, <Brain aria-hidden className="size-4" />, () => setMemoryOpen(true))}
+      {supervisorSession && selected === DEFAULT_PANE_SESSION && current
+        ? stopped
+          ? iconButton("chat-start-supervisor", labels.start, <Play aria-hidden className="size-4" />, () => void runSupervisorSession("start"))
+          : iconButton("chat-stop-supervisor", labels.stop, <Square aria-hidden className="size-4" />, () => void runSupervisorSession("stop"))
+        : null}
       {headerActions}
     </>
   );

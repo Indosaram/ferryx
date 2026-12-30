@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
@@ -7,6 +7,7 @@ import { DESKTOP_CHAT_STOP_FAILED } from "../../lib/desktopChat";
 import type { ChatAnswer, ChatOp, ChatResult, SupervisorChatTransport } from "../../lib/supervisorChatTypes";
 import { paneAnswer, paneHolder, paneRefusal, paneSession } from "../../lib/supervisorPaneFake";
 import type { VoiceCallPort } from "../../lib/voiceCall";
+import { StopSupervisorDialog } from "../StopSupervisorDialog";
 import { SupervisorChatSurface, resetSupervisorChatPlacesForTest } from "./SupervisorChatSurface";
 
 it("opens a new session and selects it", async () => {
@@ -295,4 +296,47 @@ it("refuses a file while the holder is away and keeps what was typed", async () 
   expect(await input()).toHaveValue("keep me");
   expect(holder.of("fileStage")).toHaveLength(0);
   expect(screen.queryByTestId("chat-composer-attachments")).toBeNull();
+});
+
+it("starts a stopped supervisor from its own screen", async () => {
+  const holder = paneHolder({ sessions: [paneSession({ state: "stopped" })] });
+  const supervisorSession = vi.fn(async () => ({ ok: true as const }));
+  render(<SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="desktop" supervisorSession={supervisorSession} />);
+  fireEvent.click(await screen.findByTestId("chat-start-supervisor"));
+  await waitFor(() => expect(supervisorSession).toHaveBeenCalledWith("start"));
+  expect(screen.queryByTestId("chat-stop-supervisor")).toBeNull();
+});
+
+it("stops a running supervisor only after the owner confirms", async () => {
+  const holder = paneHolder({ sessions: [paneSession({ state: "live" })] });
+  const supervisorSession = vi.fn(async () => ({ ok: true as const }));
+  render(
+    <>
+      <StopSupervisorDialog language="en" />
+      <SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="desktop" supervisorSession={supervisorSession} />
+    </>,
+  );
+  fireEvent.click(await screen.findByTestId("chat-stop-supervisor"));
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(supervisorSession).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByTestId("chat-stop-supervisor"));
+  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Stop supervisor" }));
+  await waitFor(() => expect(supervisorSession).toHaveBeenCalledWith("stop"));
+});
+
+it("offers no Stop or Start where the owner cannot run them, or on another session", async () => {
+  const holder = paneHolder({ sessions: [paneSession(), paneSession({ session: "release", title: "Release" })] });
+  const first = render(<SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="desktop" />);
+  await screen.findAllByTestId("chat-session-row");
+  expect(screen.queryByTestId("chat-stop-supervisor")).toBeNull();
+  first.unmount();
+  render(<SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="desktop" threadId="pane:release/" supervisorSession={vi.fn()} />);
+  await waitFor(() =>
+    expect(screen.getAllByTestId("chat-session-row").find((row) => row.getAttribute("aria-current"))).toHaveAttribute("data-session", "release"),
+  );
+  expect(screen.queryByTestId("chat-stop-supervisor")).toBeNull();
+  expect(screen.queryByTestId("chat-start-supervisor")).toBeNull();
 });

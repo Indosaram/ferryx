@@ -15,6 +15,10 @@ pub const ROLE_PANE_BACKOFF: &str = "ROLE_PANE_BACKOFF";
 /// already since its last completed turn.
 pub const ROLE_PANE_UNKNOWN_EXIT: &str = "ROLE_PANE_UNKNOWN_EXIT";
 
+/// A worktree cannot be deleted while the supervisor's work runs in it. Its panes are in no
+/// listing a person reads, so the refusal says so instead of naming terminals he cannot find.
+pub const WORKTREE_SUPERVISOR_WORK: &str = "WORKTREE_SUPERVISOR_WORK";
+
 /// The conversation is to resume later, so a new one must not be started in its place now: an
 /// earlier pane may still run it, another spawn resumes it, or its backoff runs.
 pub fn resume_later(code: &str) -> bool {

@@ -274,7 +274,7 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
 
 const workspaceStoreModule = await import("./state/workspaceStore");
 const realUseWorkspaceStore = workspaceStoreModule.useWorkspaceStore;
-const { NO_ROLE_PANES, workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
+const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 const { setLaneLifecycleTransport } = await import("./lib/sidebarPersistence");
 const { resetAgentOutcomeAcksForTest } = await import("./lib/agentOutcomeAck");
 const { clearHmrWorkspaceState } = await import("./state/hmrWorkspaceState");
@@ -577,7 +577,6 @@ describe("App notification & attention wiring", () => {
       state: mountedState = getWorkspaceSnapshot(options?.workspaceId ?? "default")
         ?? { ...storeState, workspaceId: options?.workspaceId ?? "default" } as unknown as WorkspaceState,
       activity: storeActivity,
-      rolePaneMenu: NO_ROLE_PANES,
       recoveredFromHmr: false,
       agents: [],
       tabActivity: {},

@@ -158,8 +158,9 @@ import {
 import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
 import { setSupervisorChatLink } from "./lib/supervisorChatLink";
+import { SupervisorTerminalView } from "./components/supervisorChat/SupervisorTerminalView";
 import { spawnFailureReason } from "./lib/recoveryReasonCopy";
-import { LAUNCH_PROFILE_HUB_ONLY, rolePanesKeepWorking } from "./lib/rolePanes";
+import { LAUNCH_PROFILE_HUB_ONLY } from "./lib/rolePanes";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
 import { FeatureTipDialog } from "./components/feature-tips/FeatureTipDialog";
 import { StarNagCard } from "./components/star-nag/StarNagCard";
@@ -799,7 +800,6 @@ function useLaneActionHandler(
   begin: (request: { worktreeKey: string; workspaceId: string; path: string; action: LaneLifecycleAction; until?: string | null }) => void,
   cancel: (worktreeKey: string) => void,
   laneOwners: Readonly<Record<string, LaneOwner>> | undefined,
-  rolePanesIn: (path: string) => readonly string[],
 ): (worktree: Worktree, action: LaneLifecycleAction) => void {
   return useCallback((worktree: Worktree, action: LaneLifecycleAction) => {
     if (!worktree.path) return;
@@ -810,15 +810,12 @@ function useLaneActionHandler(
     // The row's own name, without the sidebar's label helper: App already binds a local
     // `worktreeLabel` (line ~783) and importing that name here would shadow it.
     const name = identity?.slug ?? worktree.branch?.replace(/^refs\/heads\//, "") ?? worktree.path;
-    // Role panes in the row keep running however it is filed; the person is told so.
-    const working = action === "pin" || action === "activate" ? null : rolePanesKeepWorking(rolePanesIn(worktree.path));
     toast(`${LANE_ACTION_LABELS[action]} ${name}`, {
       // Exactly the window the store holds, so the button is gone when the write lands.
       duration: LANE_LIFECYCLE_UNDO_MS,
-      ...(working ? { description: working } : {}),
       action: { label: "Undo", onClick: () => cancel(worktreeKey) },
     });
-  }, [begin, cancel, laneOwners, projectWorkspaceId, rolePanesIn]);
+  }, [begin, cancel, laneOwners, projectWorkspaceId]);
 }
 
 const LANE_ACTION_LABELS: Record<LaneLifecycleAction, string> = {
@@ -1898,7 +1895,6 @@ function WorkspaceApp({
     reorderTab,
     renameTab,
     setTabPinned,
-    rolePaneMenu,
     focusPane,
     setPaneView,
     togglePaneExpanded,
@@ -1950,7 +1946,7 @@ function WorkspaceApp({
     () => sidebarSyncStatus({ account: { status: accountSyncStatus, reason: accountSyncReason }, laneHolderUnreachable, serviceTooOld }),
     [accountSyncReason, accountSyncStatus, laneHolderUnreachable, serviceTooOld],
   );
-  const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle, laneOwners, rolePaneMenu.runningIn);
+  const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle, laneOwners);
   useBrowserSessionHydration(state, activeProject.workspaceId);
 
   // WorkspaceApp renders on structural changes only, so the volatile fields of `state` can be
@@ -4457,68 +4453,86 @@ function WorkspaceApp({
   // runs it through the same path a notification uses (no unmount, no new surface). A session of
   // this computer that no pane shows yet (an agent or the supervisor started it) is attached as an
   // active tab through the window-adoption queue: nothing is spawned or closed.
+  // The supervisor's pane open in its own view over the supervisor screen (`SupervisorTerminalView`).
+  const [viewedSupervisorPane, setViewedSupervisorPane] = useState<string | null>(null);
   const handleFocusSupervisorSession = useCallback((sessionRef: string, cwd: string | null = null) => {
     const target = findSessionByBackendId(sessionRef, [
       [activeProjectRef.current.workspaceId, stateRef.current],
       ...listWorkspaceSnapshots(),
     ]);
+    // A pane a person may see opens as a tab of an open project of this computer.
+    const openInTab = (backendSessionId: string) => {
+      const adopt = (workspaceId?: string) => {
+        setPendingAdoptions((queue) => [
+          ...queue,
+          {
+            backendSessionIds: [backendSessionId],
+            activate: true,
+            ...(workspaceId ? { workspaceId } : {}),
+            attemptGenerations: {},
+            attempts: 0,
+            origin: "supervisor",
+          },
+        ]);
+        selectActivityMode("worktrees");
+        // The adoption runs asynchronously over the daemon, so without this the click looks
+        // like a no-op until the tab appears (or until the miss toast fires).
+        toast.info("Opening this session…");
+      };
+      // A tab needs a worktree of an open project of this computer (an SSH or paired project's
+      // tab runs on that host): otherwise a project of this computer is opened for it, or the
+      // session's folder is added as one.
+      const openable = projectsRef.current.filter((project) => !isAccountPlaceholderWorkspaceId(project.workspaceId));
+      const shown = activeProjectRef.current;
+      const place = placePane({
+        projects: openable,
+        active: openable.some((project) => project.workspaceId === shown.workspaceId) ? shown : null,
+        cwd,
+      });
+      if (place.kind === "none") {
+        toast.info("Open a project on this computer to show this session");
+        return;
+      }
+      if (place.kind === "register") {
+        void registerProject({ workspaceId: deriveWorkspaceId(place.repoPath, projectsRef.current), repoPath: place.repoPath })
+          .then((project) => {
+            handleRegisteredProject(project);
+            adopt(project.workspaceId);
+          })
+          .catch((error: unknown) =>
+            toast.error("Could not open this session's folder as a project", {
+              description: error instanceof Error ? error.message : String(error),
+            }),
+          );
+        return;
+      }
+      if (place.kind === "switch") {
+        adopt(place.workspaceId);
+        return;
+      }
+      // A tab needs a worktree of the open project; without one the adoption would wait forever.
+      if (stateRef.current.worktrees.length === 0) {
+        toast.info("Open a project to show this session");
+        return;
+      }
+      adopt();
+    };
     if (!target) {
       const backendSessionId = localBackendSessionId(sessionRef);
       if (backendSessionId) {
-        const adopt = (workspaceId?: string) => {
-          setPendingAdoptions((queue) => [
-            ...queue,
-            {
-              backendSessionIds: [backendSessionId],
-              activate: true,
-              ...(workspaceId ? { workspaceId } : {}),
-              attemptGenerations: {},
-              attempts: 0,
-              origin: "supervisor",
-            },
-          ]);
-          selectActivityMode("worktrees");
-          // The adoption runs asynchronously over the daemon, so without this the click looks
-          // like a no-op until the tab appears (or until the miss toast fires).
-          toast.info("Opening this session…");
-        };
-        // A tab needs a worktree of an open project of this computer (an SSH or paired project's
-        // tab runs on that host): otherwise a project of this computer is opened for it, or the
-        // session's folder is added as one.
-        const openable = projectsRef.current.filter((project) => !isAccountPlaceholderWorkspaceId(project.workspaceId));
-        const shown = activeProjectRef.current;
-        const place = placePane({
-          projects: openable,
-          active: openable.some((project) => project.workspaceId === shown.workspaceId) ? shown : null,
-          cwd,
-        });
-        if (place.kind === "none") {
-          toast.info("Open a project on this computer to show this session");
-          return;
-        }
-        if (place.kind === "register") {
-          void registerProject({ workspaceId: deriveWorkspaceId(place.repoPath, projectsRef.current), repoPath: place.repoPath })
-            .then((project) => {
-              handleRegisteredProject(project);
-              adopt(project.workspaceId);
-            })
-            .catch((error: unknown) =>
-              toast.error("Could not open this session's folder as a project", {
-                description: error instanceof Error ? error.message : String(error),
-              }),
-            );
-          return;
-        }
-        if (place.kind === "switch") {
-          adopt(place.workspaceId);
-          return;
-        }
-        // A tab needs a worktree of the open project; without one the adoption would wait forever.
-        if (stateRef.current.worktrees.length === 0) {
-          toast.info("Open a project to show this session");
-          return;
-        }
-        adopt();
+        // A pane of the supervisor's work is in no listing a person reads and never becomes a
+        // tab: it opens in the supervisor screen's own terminal view instead.
+        void listTerminalSessions()
+          .then((live) => live.some((summary) => summary.sessionId === backendSessionId))
+          .catch(() => true)
+          .then((listed) => {
+            if (listed) {
+              openInTab(backendSessionId);
+              return;
+            }
+            selectActivityMode("supervisor");
+            setViewedSupervisorPane(backendSessionId);
+          });
         return;
       }
       toast.info("That session is not open on this computer");
@@ -8133,6 +8147,9 @@ function WorkspaceApp({
           trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
         />
       ) : null}
+      {activityMode === "supervisor" && viewedSupervisorPane ? (
+        <SupervisorTerminalView backendSessionId={viewedSupervisorPane} onClose={() => setViewedSupervisorPane(null)} />
+      ) : null}
       {isSidebarOpen && worktreeDrawerMode ? (
         <ActivitySidebar
           activity={activity}
@@ -8314,7 +8331,6 @@ function WorkspaceApp({
             onDetachPaneToTab={detachPaneToTab}
             onRenameTab={renameTab}
             onToggleTabPin={setTabPinned}
-            rolePanes={rolePaneMenu}
             onResetAgentState={handleResetTabAgentState}
             onMoveTabToWindow={isNativeRuntime ? handleMoveTabToWindow : undefined}
             listOtherWindows={isNativeRuntime ? handleListOtherWindows : undefined}
@@ -8688,7 +8704,6 @@ function WorkspaceApp({
           workspaceId={deleteOwnerId ?? activeProject.workspaceId}
           project={deleteOwnerProject}
           worktree={deleteTarget}
-          rolePanes={rolePaneMenu.runningIn(deleteTarget.path)}
           onClose={handleCloseDeleteTarget}
           onDeleted={() => {
             // The deletion is confirmed and done: only now drop this worktree's split references.

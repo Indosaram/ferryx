@@ -772,6 +772,54 @@ fn a_child_a_shell_or_an_unprofiled_spawn_is_no_role_pane() {
     assert_eq!(role(&plain), None);
 }
 
+/// D-A: no listing a person reads shows a pane the hub launched, whatever its role, nor a pane
+/// such a pane started; a pane a person opened, a continued History chat (no role) and that
+/// pane's own children stay listed.
+#[test]
+fn people_listings_leave_out_every_hub_pane_and_only_those() {
+    use ferryx_daemon::daemon::session_service::shown_to_people;
+    let mut records = std::collections::HashMap::new();
+    for role in [
+        LaunchRole::Supervisor,
+        LaunchRole::Channel,
+        LaunchRole::Worker,
+        LaunchRole::Job,
+    ] {
+        let id = format!("{role:?}");
+        records.insert(
+            id.clone(),
+            spawned_meta(Some(role_profile(role)), None, Some("claude"), Some("task")),
+        );
+        assert!(!shown_to_people(&records, &id), "a {role:?} pane is hidden");
+    }
+    records.insert(
+        "helper".into(),
+        spawned_meta(
+            Some(ferryx_daemon::daemon::launch_profiles::vault_off()),
+            Some("Worker"),
+            Some("claude"),
+            Some("helper"),
+        ),
+    );
+    assert!(!shown_to_people(&records, "helper"), "a worker's helper is hidden with it");
+    records.insert("opened".into(), spawned_meta(None, None, Some("claude"), None));
+    assert!(shown_to_people(&records, "opened"));
+    records.insert(
+        "opened-child".into(),
+        spawned_meta(
+            Some(ferryx_daemon::daemon::launch_profiles::vault_off()),
+            Some("opened"),
+            Some("claude"),
+            Some("child"),
+        ),
+    );
+    assert!(shown_to_people(&records, "opened-child"));
+    assert!(
+        shown_to_people(&records, "unknown"),
+        "a pane without a record is an ordinary one"
+    );
+}
+
 #[test]
 fn stored_metadata_without_a_pane_name_still_decodes() {
     let mut value = serde_json::to_value(spawned_meta(

@@ -145,12 +145,15 @@ describe("WorktreeDeleteDialog", () => {
     await act(async () => { resolveRefresh({ ...preview, dirtyState: { isDirty: true, files: [{ statusCode: "??", path: "new-loss.txt" }] } } as typeof preview); await refreshed; });
     expect(screen.getByTestId("dirty-file-preview")).toHaveTextContent("new-loss.txt");
   });
-  it("names the role panes working in the worktree, which keep the daemon from deleting it", async () => {
-    const services = createServices();
-    await act(async () => {
-      render(<WorktreeDeleteDialog worktree={worktree} services={services} rolePanes={["Worker: fix login"]} onClose={vi.fn()} onDeleted={vi.fn()} />);
+  it("says the supervisor's work still runs there when the daemon refuses the delete for it", async () => {
+    const services = createServices({
+      deleteSafe: vi.fn(async () => { throw { code: "WORKTREE_SUPERVISOR_WORK", message: "busy" }; }),
     });
-    expect(screen.getByTestId("worktree-delete-role-panes")).toHaveTextContent("Worker: fix login");
+    const onDeleted = vi.fn();
+    await act(async () => { render(<WorktreeDeleteDialog worktree={worktree} services={services} onClose={vi.fn()} onDeleted={onDeleted} />); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete worktree and branch" })); });
+    expect(screen.getByTestId("worktree-delete-supervisor-work")).toBeInTheDocument();
+    expect(onDeleted).not.toHaveBeenCalled();
   });
 
   it("shows branch safety metadata before safe deletion", async () => {

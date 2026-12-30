@@ -13,8 +13,6 @@ describe("userFacingError", () => {
   it("says to open the supervisor when a role conversation was resumed outside its hub", () => {
     const refused = new Coded("LAUNCH_PROFILE_HUB_ONLY", "this conversation belongs to the supervisor's hub; only the hub resumes it");
     expect(userFacingError(refused, { action: "open this session" })).toBe(hubOnlyResumeText("en"));
-    expect(hubOnlyResumeText("en")).toContain("Open the supervisor");
-    expect(hubOnlyResumeText("ko")).toContain("수퍼바이저를 열거나");
   });
 
   it("never leaks the raw provider message, code or id", () => {

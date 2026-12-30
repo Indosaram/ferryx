@@ -27,8 +27,6 @@ import { isAbsoluteTerminalCwd } from "../lib/terminalCwd";
 import { switchDebug } from "../lib/switchDebug";
 import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
-import { hideRolePane, type RolePane } from "../lib/rolePanes";
-import { useRolePanes } from "./useRolePanes";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
@@ -944,8 +942,6 @@ export type PreSpawnedBackend = {
   /** Attach generation the session last had in another window. The new pane attaches with a
    *  strictly higher one, because the backend rejects an attach older than its resident binding. */
   attemptGeneration?: number;
-  /** A pane the supervisor's hub launched: the session keeps it, so closing only hides it. */
-  rolePane?: RolePane;
 };
 
 export {
@@ -1892,7 +1888,6 @@ function useWorkspaceStoreCore({
         worktree: worktreeIdentity(worktree),
         backendSessionId,
         ...(backendOverride?.agentType ? { agentType: backendOverride.agentType } : {}),
-        ...(backendOverride?.rolePane ? { rolePane: backendOverride.rolePane } : {}),
         ...(setup ? { setupCommand: setup.command } : {}),
         ...(daemonEpoch !== null ? { daemonEpoch } : {}),
         ...(incarnation !== null ? { incarnation } : {}),
@@ -2202,7 +2197,7 @@ function useWorkspaceStoreCore({
    * with the pane's activity and exit routed to whichever one the tab happened to hold.
    */
   const adoptBackendSession = useCallback(
-    async (worktree: Worktree, backend: PreSpawnedBackend, label?: string, options?: { activate?: boolean; pinned?: boolean }) => {
+    async (worktree: Worktree, backend: PreSpawnedBackend, label?: string, options?: { activate?: boolean }) => {
       await services.ensureTerminalEvents();
       const survivor = Object.values(stateRef.current.sessions).find(
         (session) =>
@@ -2213,10 +2208,9 @@ function useWorkspaceStoreCore({
             (candidate) => canonicalWorktreeKey(candidate.path) === canonicalWorktreeKey(sessionWorktreePath(session)),
           ),
       );
-      const created = survivor
+      const binding = survivor
         ? { tab: { id: createId("tab"), label: label ?? nextTabLabel(worktree), sessionId: survivor.id } satisfies TerminalTab }
         : await createSpawnedTab(worktree, label, backend);
-      const binding = options?.pinned ? { ...created, tab: { ...created.tab, pinned: true } } : created;
       if (mountedWorkspaceIdRef.current !== workspaceId) return null;
       // The surviving entry remembers the project its PTY was opened in; the tab follows it there so
       // the pane cannot claim to belong to a worktree the process never ran in.
@@ -2271,17 +2265,6 @@ function useWorkspaceStoreCore({
       unlisten?.();
     };
   }, [dispatch, workspaceId]);
-
-  // Panes the supervisor's hub launched open here once, without a parent and without focus.
-  const rolePaneMenu = useRolePanes({
-    workspaceId,
-    state: renderedState,
-    stateRef,
-    mountedWorkspaceIdRef,
-    adopt: adoptBackendSession,
-    dropTab: (tabId) => dispatch({ type: "CLOSE_TAB", tabId }),
-    list: services.listTerminalSessions,
-  });
 
   const sshRearmsRef = useRef(new Map<string, number>());
   const sshRecoveryRef = useRef<ReturnType<typeof startSshRecovery> | null>(null);
@@ -3106,12 +3089,7 @@ function useWorkspaceStoreCore({
     async (tabId: string) => {
       const snapshot = stateRef.current;
       const closingTab = snapshot.layout.tabs.find((tab) => tab.id === tabId);
-      if (!closingTab) return;
-      // A pinned tab stays, except a role pane's: closing it only hides it, and adoption pins it.
-      if (closingTab.pinned) {
-        const sessions = getDisposableSessionsForTab(snapshot, tabId);
-        if (sessions.length === 0 || !sessions.every((session) => session.rolePane)) return;
-      }
+      if (!closingTab || closingTab.pinned) return;
 
       // A tab owns every browser its pane tree renders, whatever the tab's own kind is: a browser
       // tab can host terminal panes, and a terminal tab can host browser panes. Both sides of the
@@ -4220,7 +4198,6 @@ function useWorkspaceStoreCore({
     openBrowserPane,
     adoptBrowserSession,
     adoptBackendSession,
-    rolePaneMenu,
     duplicateBrowserTab,
     navigateBrowserTab: navigateBrowserTabAction,
     reloadBrowserTab: reloadBrowserTabAction,
@@ -4259,10 +4236,8 @@ function useWorkspaceStoreCore({
     restoreWorkspace,
     resetAgentState,
     resetWorktreeAgentState: async (worktreePath: string) => {
-      // A role pane's agent state is the hub's; its daemon would leave it alone, so it is not
-      // cleared here either.
       const sessions = Object.values(stateRef.current.sessions).filter(
-        (s) => sessionWorktreePath(s) === worktreePath && !s.rolePane,
+        (s) => sessionWorktreePath(s) === worktreePath,
       );
       const results = await Promise.allSettled(sessions.map(async (session) => {
         const backendId = session.backendSessionId || session.id;
@@ -7104,11 +7079,6 @@ function isAmbiguousRendererTransportError(error: unknown): boolean {
 }
 
 async function closeBackendSession(session: TerminalSession | undefined, services: WorkspaceServices) {
-  // A role pane belongs to the supervisor's hub: closing its tab only hides it.
-  if (session?.rolePane) {
-    hideRolePane(session.rolePane);
-    return;
-  }
   if (session && localSplitIntent(session)) {
     await cancelLocalSplit(session.id);
     return;
@@ -7149,10 +7119,6 @@ function warnRejectedCloses(results: PromiseSettledResult<unknown>[], sessions: 
 }
 
 async function closeBackendSessionAndWait(session: TerminalSession | undefined, services: WorkspaceServices) {
-  if (session?.rolePane) {
-    hideRolePane(session.rolePane);
-    return;
-  }
   if (session && localSplitIntent(session)) {
     await cancelLocalSplit(session.id);
     return;

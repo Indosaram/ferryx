@@ -1725,7 +1725,9 @@ impl DaemonServer {
                     use futures_util::stream::{self, StreamExt};
                     let sessions = stream::iter(self.session_router.list_sessions().await)
                         .map(|session_id| async move {
-                            if self.handover_manager.session_not_owned(&session_id) {
+                            if self.handover_manager.session_not_owned(&session_id)
+                                || !self.session_service.shown_to_people(&session_id)
+                            {
                                 return None;
                             }
                             let legacy_guard = if self.session_router.find_legacy_peer_for_session(&session_id).is_some() {
@@ -1739,7 +1741,6 @@ impl DaemonServer {
                             if recovery.is_err() { return None; }
                             match self.describe_session_identity(&session_id).await {
                                 DaemonResponse::DescribeSessionOk { session, daemon_epoch } => {
-                                    let role_pane = self.session_service.role_pane(&session_id);
                                     Some(crate::daemon::protocol::SessionSummaryEntry {
                                         session_id,
                                         cwd: session.cwd,
@@ -1747,7 +1748,6 @@ impl DaemonServer {
                                         daemon_epoch,
                                         incarnation: session.incarnation,
                                         target_epoch: session.target_epoch,
-                                        role_pane,
                                     })
                                 }
                                 _ => None,

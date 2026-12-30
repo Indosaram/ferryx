@@ -13,6 +13,7 @@ import { SupervisorSidePanel, type SupervisorSidePanelTab } from "../../componen
 import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
+import { phoneSupervisorSession, type SupervisorSessionOutcome, type SupervisorSessionVerb } from "../../lib/supervisorSession";
 import { useHeldMessageDelivery } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
@@ -96,7 +97,13 @@ export function PhoneChatPanel(props: PhoneChatPanelProps) {
 
 function RoutedPhoneChat(props: PhoneChatPanelProps & { readonly chat: PhoneChatInputs }) {
   const routing = usePhoneChatTransport(props.chat);
-  return <PhoneChatView {...props} routing={routing} />;
+  const { holderMachineId, fetchFor, botId } = props.chat;
+  // The owner's Stop and Start go to the computer that holds the supervisor, for its bot.
+  const fetchLike = holderMachineId ? fetchFor(holderMachineId) : null;
+  const supervisorSession = fetchLike && botId
+    ? (verb: SupervisorSessionVerb) => phoneSupervisorSession(fetchLike, botId, verb)
+    : undefined;
+  return <PhoneChatView {...props} routing={routing} supervisorSession={supervisorSession} />;
 }
 
 function PhoneChatView({
@@ -113,7 +120,11 @@ function PhoneChatView({
   activityContent,
   nowMs,
   routing,
-}: Omit<PhoneChatPanelProps, "chat"> & { readonly routing: PhoneChatRouting }) {
+  supervisorSession,
+}: Omit<PhoneChatPanelProps, "chat"> & {
+  readonly routing: PhoneChatRouting;
+  readonly supervisorSession?: (verb: SupervisorSessionVerb) => Promise<SupervisorSessionOutcome>;
+}) {
   const { client } = routing;
   // Held messages go out on a timer while any wait, not only when the chat reads the holder.
   const held = useHeldMessageDelivery(client, resolveMailLanguage());
@@ -245,6 +256,7 @@ function PhoneChatView({
       <div className={cn("flex min-h-0 min-w-0 flex-1", !fill && "flex-col")}>
         <SupervisorChatSurface
           client={client}
+          supervisorSession={supervisorSession}
           variant={surfaceVariant}
           // The wide remote draws this in its session column, which has no room for a session column.
           compact={wide}

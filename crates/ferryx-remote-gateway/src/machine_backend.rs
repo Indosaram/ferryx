@@ -384,6 +384,10 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     /// remote connection of its own. A pane it does not hold is one it cannot judge.
     fn session_is_held(&self, session_id: &str) -> bool;
 
+    /// Whether a person may see the pane in a listing; false for every pane the supervisor's hub
+    /// launched and the panes they started (the daemon's `shown_to_people`).
+    fn shown_to_people(&self, session_id: &str) -> bool;
+
     /// The hub hands the supervisor on: no role pane (supervisor, channel or job) starts until
     /// [`Self::resume_role_spawns`], and every running one is closed. Returns the panes that
     /// could not be closed, with why. Ordinary panes and workers keep running.

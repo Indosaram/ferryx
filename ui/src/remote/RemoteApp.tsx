@@ -107,10 +107,7 @@ import {
   type FileReadSendOptions,
   type FileViewerTarget,
 } from "./RemoteFileViewerSheet";
-import { listedWorktreeSessions, rolePaneLabelsIn, type RemoteRolePanes, type RemoteSidebarTarget } from "./RemoteSidebar";
-import { confirmStopSupervisor, phoneSupervisorSession } from "../lib/supervisorSession";
-import { usePhoneHiddenRolePanes, usePhoneStoppedSupervisor } from "./phoneRolePanes";
-import { rolePaneLabel } from "../lib/rolePanes";
+import { listedWorktreeSessions, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useNotificationSettings } from "../lib/notificationSettings";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
@@ -5053,9 +5050,6 @@ export const RemoteHostConnection: React.FC<{
     referenceHostId: string | null;
     decisionReply: boolean;
   } | null>(null);
-  // The supervisor pane of the computer that runs the hub is pinned on the home list; the owner's
-  // Stop supervisor goes to that computer, for the bot it hosts.
-  const phoneSupervisorMachineId = phoneBots.chatHolderId ?? phoneSupervisor.host?.machineId ?? null;
   useEffect(() => {
     if (!supervisorFeedEnabled || !panelHostId || !panelFetch) {
       setPanelReferenceHost(null);
@@ -5587,42 +5581,6 @@ export const RemoteHostConnection: React.FC<{
   );
   const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0);
   const sidebarSections = useRemoteSidebarModel({ machines: sidebarMachines, accountMode: isAccountMode, supervisors: sidebarSupervisors, attention: sidebarAttention, refreshKey: sidebarRefreshKey });
-  // Role panes on the phone: hidden here like a closed desktop tab, and the supervisor's own
-  // session read from its hub while it has no pane (stopped or failing), so Start stays in reach.
-  const phoneHiddenRolePanes = usePhoneHiddenRolePanes();
-  const sidebarSectionsRef = useRef(sidebarSections);
-  sidebarSectionsRef.current = sidebarSections;
-  const [supervisorSessionNonce, setSupervisorSessionNonce] = useState(0);
-  const supervisorPaneListed = sidebarSections.some((section) => section.machineId === phoneSupervisorMachineId
-    && (section.sessions ?? []).some((entry) => entry.running && entry.rolePane?.role === "supervisor"));
-  const phoneStoppedSupervisor = usePhoneStoppedSupervisor(
-    phoneSupervisorMachineId,
-    phoneBots.fetchFor,
-    phoneBots.bot?.id ?? null,
-    `${supervisorPaneListed}:${supervisorSessionNonce}`,
-  );
-  const phoneRolePanes = useMemo<RemoteRolePanes>(() => {
-    const botId = phoneBots.bot?.id ?? null;
-    const fetchLike = phoneSupervisorMachineId ? phoneBots.fetchFor(phoneSupervisorMachineId) : null;
-    const session = (verb: "stop" | "start") => async () => {
-      if (!fetchLike || !botId) return;
-      if (verb === "stop" && !(await confirmStopSupervisor())) return;
-      const outcome = await phoneSupervisorSession(fetchLike, botId, verb);
-      setSupervisorSessionNonce((nonce) => nonce + 1);
-      if (!outcome.ok) toast.error(outcome.error.message);
-    };
-    return {
-      supervisorMachineId: phoneSupervisorMachineId,
-      stoppedSupervisor: phoneStoppedSupervisor,
-      hidden: phoneHiddenRolePanes.hidden,
-      onHide: phoneHiddenRolePanes.hide,
-      onShow: phoneHiddenRolePanes.show,
-      ...(fetchLike && botId ? {
-        onStopSupervisor: () => void session("stop")(),
-        onStartSupervisor: () => void session("start")(),
-      } : {}),
-    };
-  }, [phoneBots, phoneSupervisorMachineId, phoneStoppedSupervisor, phoneHiddenRolePanes]);
 
   /* Pane rows render from the model's tab strip, which is a snapshot taken when the model
      was built. Observations arrive afterwards, so the live inventory wins over the snapshot
@@ -8383,9 +8341,8 @@ export const RemoteHostConnection: React.FC<{
       wsId: wsId || node.workspaceId,
       slug: node.worktreeSlug,
       label: node.label,
-      rolePanes: rolePaneLabelsIn(sidebarSectionsRef.current, machineId, node, phoneSupervisorMachineId),
     });
-  }, [isAccountMode, phoneSupervisorMachineId]);
+  }, [isAccountMode]);
   const retryAccountMachine = accountDiscovery.retryMachine;
   const onSidebarChanged = useCallback((machineId: string | null) => {
     setSidebarRefreshKey((key) => key + 1);
@@ -8399,7 +8356,6 @@ export const RemoteHostConnection: React.FC<{
     send: worktreeRequest,
     onChanged: onSidebarChanged,
     onAddWorktree: openWorktreeDialogFor,
-    supervisorMachineId: phoneSupervisorMachineId,
   });
   const onWorktreeDeleted = useCallback((
     target: WorktreeDeleteTarget,
@@ -9162,7 +9118,7 @@ export const RemoteHostConnection: React.FC<{
     ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),
   }), ...sheetOnlySessions.map((session) => ({
     id: `session:${session.sessionId}`,
-    label: session.rolePane ? rolePaneLabel(session.rolePane) : sessionLabel(session, model.context.worktreeLabel),
+    label: sessionLabel(session, model.context.worktreeLabel),
     sessionId: session.sessionId,
     ...(session.agentType ? { agentType: session.agentType } : {}),
     ...(session.activityState ? { activityState: session.activityState } : {}),
@@ -9716,7 +9672,6 @@ export const RemoteHostConnection: React.FC<{
         onSelectedMachineChange={setWorktreeFilterMachineId}
       />
       <RemoteWorkspaceMirror
-        rolePanes={phoneRolePanes}
         inline
         model={effectiveModel}
         pending={pending}
@@ -10231,7 +10186,6 @@ export const RemoteHostConnection: React.FC<{
         onCancel={(id) => handleBrowserHandoffResolve(id, "cancel")}
       />
       <RemoteWorkspaceMirror
-        rolePanes={phoneRolePanes}
         model={effectiveModel}
         pending={pending}
         selectorOpen={selectorOpen}

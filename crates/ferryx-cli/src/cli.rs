@@ -5893,15 +5893,28 @@ async fn execute_session_cli(
 ) -> Result<String, SessionCliError> {
     match command {
         SessionCliCommand::List { json } => {
-            let sessions = client
-                .list_sessions()
-                .await
-                .map_err(session_error_from_ipc)?;
             if *json {
-                serde_json::to_string(&sessions).map_err(|e| SessionCliError::other(e.to_string()))
-            } else {
-                Ok(sessions.join("\n"))
+                let sessions = client
+                    .list_sessions()
+                    .await
+                    .map_err(session_error_from_ipc)?;
+                return serde_json::to_string(&sessions)
+                    .map_err(|e| SessionCliError::other(e.to_string()));
             }
+            // What a person reads is the daemon's summary listing, which leaves the supervisor's
+            // panes out (`shown_to_people`); a daemon too old to list summaries has none.
+            let sessions: Vec<String> = match client
+                .list_session_summaries()
+                .await
+                .map_err(session_error_from_ipc)?
+            {
+                Some(entries) => entries.into_iter().map(|entry| entry.session_id).collect(),
+                None => client
+                    .list_sessions()
+                    .await
+                    .map_err(session_error_from_ipc)?,
+            };
+            Ok(sessions.join("\n"))
         }
         SessionCliCommand::Send { id, text, json } => {
             let bytes = text.as_bytes().to_vec();

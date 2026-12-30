@@ -1,7 +1,14 @@
 # Talking to your supervisor
 
-The supervisor is one long-lived coding agent running in an ordinary Ferryx terminal pane. You can
-open that pane as a terminal or as a chat. This page explains which conversation a message joins,
+The supervisor is one long-lived coding agent running in a Ferryx terminal pane. Its pane, and every
+pane it starts (channels, people, webhooks, workers, jobs), belongs to the supervisor, not to your
+projects: no tab, sidebar row, phone list or `ferryx-cli session list` shows them, and a saved layout
+that still names one drops that tab without stopping the process. You follow their work in the
+supervisor chat, where progress, questions, results and problems appear. **Open terminal** on the
+supervisor screen shows its pane in a view of its own; closing that view leaves the pane running.
+The header's Stop and Start stop and start the supervisor's own session. A worktree where the
+supervisor's work still runs cannot be deleted until that work ends. Panes you opened yourself stay
+yours, also while the supervisor writes to them. This page explains which conversation a message joins,
 what happens to it while the agent is busy, what keeps working when the machine running the
 supervisor is unreachable, and how to move the supervisor yourself.
 

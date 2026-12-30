@@ -18,7 +18,7 @@
  * prune what the UI already knows.
  */
 
-import { parseRolePane, type RolePane } from "../lib/rolePanes";
+import { isHubPane } from "../lib/rolePanes";
 import type { SessionForeground } from "./sessionLabel";
 
 export type SessionActivityState = "working" | "waiting" | "done";
@@ -46,8 +46,6 @@ export type RemoteSessionInventoryEntry = {
   readonly threadTitle?: string;
   /** The program in the pane's foreground when it is no agent; absent from older hosts. */
   readonly foreground?: SessionForeground;
-  /** A pane the supervisor's hub launched (its own, a channel's, a worker's or a job's); absent from older hosts. */
-  readonly rolePane?: RolePane;
   readonly running: boolean;
   readonly agentType: string | null;
   readonly providerSessionId: string | null;
@@ -298,6 +296,8 @@ export function parseSessionsPayload(
       rejected += 1;
       continue;
     }
+    // A host built before the supervisor's panes left its listings still names them; never shown.
+    if (isHubPane(row.rolePane)) continue;
     const daemonEpoch =
       epochText(target?.daemonEpoch ?? target?.daemon_epoch) ??
       epochText(row.daemonEpoch ?? row.daemon_epoch);
@@ -311,7 +311,6 @@ export function parseSessionsPayload(
     const worktreeSlug = text(worktree?.slug);
     const cwd = text(row.cwd);
     const threadTitle = text(row.threadTitle);
-    const rolePane = parseRolePane(row.rolePane);
     const foregroundRow = record(row.foreground);
     const foregroundName = text(foregroundRow?.name);
     entries.push({
@@ -324,7 +323,6 @@ export function parseSessionsPayload(
       daemonEpoch,
       title: text(row.title),
       ...(threadTitle ? { threadTitle } : {}),
-      ...(rolePane ? { rolePane } : {}),
       ...(foregroundName ? { foreground: { name: foregroundName, shell: foregroundRow?.shell === true } } : {}),
       running: row.running,
       agentType: text(row.agentType ?? row.agent_type),

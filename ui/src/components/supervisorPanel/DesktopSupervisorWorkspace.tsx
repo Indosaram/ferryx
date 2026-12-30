@@ -55,6 +55,7 @@ import type { HubMessenger } from "../../lib/supervisorModel";
 import type { GlyphState } from "./types";
 import { localized, resolveMailLanguage, tr } from "../../mail/app/i18n/language";
 import { CHAT_COPY } from "../../remote/chat/chatCopy";
+import { desktopSupervisorSession } from "../../lib/supervisorSession";
 
 const WORK_GLYPH: Record<SupervisorRunState, GlyphState> = {
   ready: "working",
@@ -796,6 +797,7 @@ export function DesktopSupervisorWorkspace({
             feed={feed}
             decisionItems={decisionItems}
             onOpenSession={readOnly ? undefined : actions.openSession}
+            supervisorSession={readOnly ? undefined : (verb) => desktopSupervisorSession(verb, chat.client.botId)}
             voicePort={chatVoicePort}
             active={visible}
             readOnly={false}

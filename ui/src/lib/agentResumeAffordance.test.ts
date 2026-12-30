@@ -36,17 +36,7 @@ function createSession(overrides: Partial<TerminalSession> = {}): TerminalSessio
 
 describe("agentResumeAffordance", () => {
 describe("getAgentReconnectAffordance", () => {
-  it("offers no resume for an ended supervisor, channel or job pane: only the hub resumes it", () => {
-    for (const rolePane of [{ role: "supervisor" as const }, { role: "channel" as const, name: "slack:#ops" }, { role: "job" as const, name: "nightly" }]) {
-      expect(getAgentReconnectAffordance(createSession({ rolePane }))).toMatchObject({ status: "hub_only", canReconnect: false, canRetry: false });
-    }
-    // A worker pane resumes like any pane.
-    expect(getAgentReconnectAffordance(createSession({ rolePane: { role: "worker", name: "w" } })).canReconnect).toBe(true);
-    // A live role pane is simply running.
-    expect(getAgentReconnectAffordance(createSession({ rolePane: { role: "supervisor" }, lifecycle: "running", backendSessionId: "b1" })).status).toBe("none");
-  });
-
-  it("stops offering a resume the daemon refused as the hub's, also for a pane restored without its role", () => {
+  it("stops offering a resume the daemon refused as the hub's", () => {
     const refused = createSession({
       reconnectLifecycle: "failed",
       reconnectError: { code: "LAUNCH_PROFILE_HUB_ONLY", message: "this conversation belongs to the supervisor's hub; only the hub resumes it" },
