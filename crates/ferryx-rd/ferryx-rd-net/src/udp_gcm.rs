@@ -164,14 +164,20 @@ pub fn send_datagram_batch(
     peer: std::net::SocketAddr,
     datagrams: &[Vec<u8>],
 ) -> std::io::Result<usize> {
+    if datagrams.is_empty() {
+        return Ok(0);
+    }
+    const STACK_BATCH: usize = 16;
     use std::ffi::c_void;
     use std::os::fd::AsRawFd;
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct IoVec {
         base: *const u8,
         len: usize,
     }
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Msg {
         name: *const c_void,
         name_len: u32,
@@ -182,6 +188,7 @@ pub fn send_datagram_batch(
         flags: i32,
     }
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct MultiMsg {
         msg: Msg,
         len: u32,
@@ -208,6 +215,55 @@ pub fn send_datagram_batch(
             28
         }
     };
+    if datagrams.len() <= STACK_BATCH {
+        let mut iov = [IoVec {
+            base: std::ptr::null(),
+            len: 0,
+        }; STACK_BATCH];
+        for (slot, datagram) in iov.iter_mut().zip(datagrams) {
+            *slot = IoVec {
+                base: datagram.as_ptr(),
+                len: datagram.len(),
+            };
+        }
+        let mut messages = [MultiMsg {
+            msg: Msg {
+                name: std::ptr::null(),
+                name_len: 0,
+                iov: std::ptr::null_mut(),
+                iov_len: 0,
+                control: std::ptr::null(),
+                control_len: 0,
+                flags: 0,
+            },
+            len: 0,
+        }; STACK_BATCH];
+        for (slot, iov_entry) in messages
+            .iter_mut()
+            .zip(iov.iter_mut())
+            .take(datagrams.len())
+        {
+            slot.msg = Msg {
+                name: address.0.as_ptr().cast(),
+                name_len: size,
+                iov: iov_entry,
+                iov_len: 1,
+                control: std::ptr::null(),
+                control_len: 0,
+                flags: 0,
+            };
+        }
+        let count = datagrams.len() as u32;
+        // SAFETY: `messages[..count]`, `iov[..count]`, `address`, and every
+        // `datagrams[..count]` buffer live unmoved through this call.
+        // MSG_DONTWAIT prevents kernel-buffer congestion from blocking audio dispatch.
+        let result = unsafe { sendmmsg(socket.as_raw_fd(), messages.as_mut_ptr(), count, 0x40) };
+        return if result < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(result as usize)
+        };
+    }
     let mut iov: Vec<_> = datagrams
         .iter()
         .map(|d| IoVec {
@@ -230,9 +286,6 @@ pub fn send_datagram_batch(
             len: 0,
         })
         .collect();
-    if messages.is_empty() {
-        return Ok(0);
-    }
     let count = u32::try_from(messages.len())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     // SAFETY: all message, address and iovec backing storage lives through this call.
@@ -609,6 +662,71 @@ pub(crate) mod tests {
                 assert_eq!(payload, vec![sequence as u8; 32]);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn send_datagram_batch_handles_empty_stack_boundary_and_heap_fallback() {
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let peer = rx.local_addr().unwrap();
+        assert_eq!(send_datagram_batch(&tx, peer, &[]).unwrap(), 0);
+
+        let (mut cipher, mut decipher) = matching_pair();
+        let mut next_seq = 1_u32;
+        for batch_len in [16_usize, 20_usize] {
+            let start_seq = next_seq;
+            let batch: Vec<_> = (0..batch_len)
+                .map(|_| {
+                    let seq = next_seq;
+                    next_seq += 1;
+                    cipher
+                        .seal_datagram(
+                            &PacketHeader::new(PacketType::FrameChunk, seq, 0, 0),
+                            &[seq as u8; 24],
+                        )
+                        .unwrap()
+                })
+                .collect();
+            let sent = send_datagram_batch(&tx, peer, &batch).unwrap();
+            assert_eq!(sent, batch_len);
+            for offset in 0..batch_len {
+                let expected_seq = start_seq + offset as u32;
+                let mut packet = [0_u8; 1200];
+                let size = rx.recv(&mut packet).unwrap();
+                let (header, payload) = decipher.open_datagram(&packet[..size]).unwrap();
+                assert_eq!(header.sequence, expected_seq);
+                assert_eq!(payload, vec![expected_seq as u8; 24]);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_send_datagram_batch_stack_fast_path() {
+        const BURSTS: usize = 5_000;
+        const BATCH_LEN: usize = 8;
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = rx.local_addr().unwrap();
+        let batch: Vec<Vec<u8>> = (0..BATCH_LEN).map(|i| vec![i as u8; 1200]).collect();
+        let start = std::time::Instant::now();
+        let mut sent_total = 0usize;
+        for _ in 0..BURSTS {
+            if let Ok(sent) = send_datagram_batch(&tx, peer, &batch) {
+                sent_total += sent;
+            }
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "10WH_BENCH send_datagram_batch_stack_fast_path bursts={} sent={} elapsed_ms={:.3}",
+            BURSTS,
+            sent_total,
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 
     #[test]

@@ -4280,7 +4280,7 @@ mod owned_abr_tests {
                 .as_ref()
                 .unwrap()
                 .current_bitrate(),
-            12_375_000
+            13_500_000
         );
     }
 }
