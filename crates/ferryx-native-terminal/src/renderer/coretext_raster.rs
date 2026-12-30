@@ -6,6 +6,7 @@ pub mod macos {
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
 
     use objc2_core_foundation::{
         kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionary, CFRetained,
@@ -75,24 +76,37 @@ pub mod macos {
     const BITMAP_INFO_RGBA: u32 =
         K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_BIG;
 
+    struct SendColorSpace(CFRetained<CGColorSpace>);
+    // SAFETY: CGColorSpace is immutable and thread-safe in CoreGraphics.
+    unsafe impl Send for SendColorSpace {}
+    unsafe impl Sync for SendColorSpace {}
+
+    fn cached_rgb_color_space() -> Option<&'static CGColorSpace> {
+        static COLOR_SPACE: OnceLock<Option<SendColorSpace>> = OnceLock::new();
+        COLOR_SPACE
+            .get_or_init(|| CGColorSpace::new_device_rgb().map(SendColorSpace))
+            .as_ref()
+            .map(|cs| &*cs.0)
+    }
+
     /// Thread-local reusable RGBA bitmap context and backing pixel buffer.
-    /// Avoids recreating `CGColorSpace`, `Vec<u8>`, `CGBitmapContext`, and 9 state setters
-    /// on every glyph atlas miss.
+    /// Avoids recreating `CGColorSpace`, pixel storage, `CGBitmapContext`, and 9 state setters
+    /// on every glyph atlas miss without cross-thread lock contention.
     struct CachedBitmapContext {
         width: u32,
         height: u32,
-        rgba_buffer: Vec<u8>,
-        // Kept alive until after `CGContextRelease` runs in `Drop`.
-        _color_space: CFRetained<CGColorSpace>,
+        // Backing pixel storage pinned in place for the lifetime of `context`.
+        // `Drop` releases `context` before `rgba_buffer` is freed.
+        rgba_buffer: Box<[u8]>,
         context: *mut CGContext,
     }
 
     impl CachedBitmapContext {
         fn new(width: u32, height: u32) -> Option<Self> {
-            let color_space = CGColorSpace::new_device_rgb()?;
-            let bytes_per_row = (width as usize) * 4;
-            let total_bytes = bytes_per_row * (height as usize);
-            let mut rgba_buffer = vec![0u8; total_bytes];
+            let color_space = cached_rgb_color_space()?;
+            let bytes_per_row = (width as usize).checked_mul(4)?;
+            let total_bytes = bytes_per_row.checked_mul(height as usize)?;
+            let mut rgba_buffer = vec![0u8; total_bytes].into_boxed_slice();
 
             let context = unsafe {
                 CGBitmapContextCreate(
@@ -101,7 +115,7 @@ pub mod macos {
                     height as usize,
                     8,
                     bytes_per_row,
-                    CFRetained::as_ptr(&color_space).as_ptr(),
+                    color_space as *const CGColorSpace,
                     BITMAP_INFO_RGBA,
                 )
             };
@@ -123,7 +137,6 @@ pub mod macos {
                 width,
                 height,
                 rgba_buffer,
-                _color_space: color_space,
                 context,
             })
         }

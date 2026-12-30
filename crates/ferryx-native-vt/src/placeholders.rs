@@ -158,8 +158,8 @@ impl Run {
 
 /// Turn placeholder runs in the grid into drawable placements for the images
 /// their foreground color and diacritics identify.
-pub fn resolve_placements(
-    grid: &[Vec<CellSnapshot>],
+pub fn resolve_placements<R: std::borrow::Borrow<Vec<CellSnapshot>>>(
+    grid: &[R],
     virtuals: &[VirtualPlacement],
     cell_width_px: u32,
     cell_height_px: u32,
@@ -170,7 +170,7 @@ pub fn resolve_placements(
     let mut placements = Vec::new();
     for (row_index, cells) in grid.iter().enumerate() {
         let mut run: Option<Run> = None;
-        for (column_index, cell) in cells.iter().enumerate() {
+        for (column_index, cell) in cells.borrow().iter().enumerate() {
             let column_index = column_index as u32;
             let decoded = decode_cell(cell);
             let continues = matches!((decoded, run),

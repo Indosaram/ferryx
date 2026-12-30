@@ -165,6 +165,6 @@ pub fn build_test_snapshot() -> RenderSnapshot {
             wide_tail: false,
             visual_style: CursorVisualStyle::Block,
         },
-        grid,
+        grid: grid.into_iter().map(std::sync::Arc::new).collect(),
     }
 }
