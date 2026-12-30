@@ -437,9 +437,9 @@ impl From<PaneError> for SessionError {
 pub struct Demand {
     /// No turn runs and no message waits in the pane: a restart loses nothing.
     pub idle: bool,
-    /// A restart is wanted even though the pane looks alive: the person who speaks next has
-    /// more rights than the one whose turn ran last in this shared session, so nothing an earlier
-    /// turn left running in the pane may keep running. Only honoured while idle.
+    /// A restart is wanted even though the pane looks alive: in a session whose rights follow the
+    /// speaker, the turn that runs next has more rights than the one this pane's process ran last,
+    /// so nothing that turn left running may keep running. Only honoured while idle.
     pub fresh_process: bool,
     /// The owner asks for the pane (his message): a session he stopped starts again.
     pub start: bool,

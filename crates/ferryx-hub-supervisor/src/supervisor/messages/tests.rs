@@ -549,6 +549,74 @@ async fn the_owners_turn_after_a_hub_event_turn_gets_a_fresh_process() {
     );
 }
 
+/// A restart a message was given is never demanded again for it: the owner's message after a
+/// hub-event turn whose first hand-over the fresh pane refused is handed again into that same
+/// pane. The old rule compared only ranks, so each retry restarted the pane again, for ever.
+#[tokio::test]
+async fn a_fresh_process_once_given_is_not_demanded_again() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(event("e1", None, "lane: the build broke"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "e1", finished("noted")).await;
+    let first = rig.host.state().launches.len();
+    rig.host.state().answers.push_back(Handover::Refused {
+        code: "PANE_BUSY".to_owned(),
+        message: "the pane took no input".to_owned(),
+    });
+
+    route.submit(owner_says("o1", "what now?")).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Accepted);
+    route.tick().await.unwrap();
+
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    let state = rig.host.state();
+    assert_eq!(state.launches.len(), first + 1, "one restart");
+    assert_eq!(state.closed.len(), 1);
+}
+
+/// D-C: in a shared channel everybody, the owner included, has the channel's rights, so the
+/// owner's message after a member's turn is answered once in the same pane. The live defect
+/// restarted the channel's pane every few seconds and the message never ran.
+#[tokio::test]
+async fn the_owners_message_after_a_members_turn_runs_once_in_the_channels_pane() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(member_in("C1", "m1", MEMBER)).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "m1").await, MessageState::Typed);
+    let session = route.message("m1").await.unwrap().unwrap().session;
+    let pane = rig.sessions.load(&session).await.unwrap().pane;
+    settle(&route, &rig.host, "m1", finished("looked")).await;
+    let launches = rig.host.state().launches.len();
+
+    let owner = SenderIn::Person(OWNER.to_owned());
+    let sent = route
+        .submit(from(owner, "o1", "and now this", in_channel("C1")))
+        .await
+        .unwrap();
+    assert_eq!(sent.session, session, "the channel's one session");
+    route.tick().await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    settle(&route, &rig.host, "o1", finished("done")).await;
+
+    assert_eq!(state_of(&route, "o1").await, MessageState::Finished);
+    assert_eq!(rig.sessions.load(&session).await.unwrap().pane, pane);
+    assert_eq!(
+        handed_ids(&rig.host),
+        vec!["m1".to_owned(), "o1".to_owned()],
+        "each message handed over once"
+    );
+    let state = rig.host.state();
+    assert_eq!(state.launches.len(), launches, "never restarted");
+    assert!(state.closed.is_empty(), "{:?}", state.closed);
+}
+
 #[tokio::test]
 async fn after_a_restart_a_running_turn_is_followed_and_settled() {
     let rig = rig(true).await;

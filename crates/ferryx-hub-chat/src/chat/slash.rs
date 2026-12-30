@@ -209,8 +209,8 @@ const SLACK_NOT_RUNNING: (&str, &str) = (
 );
 
 /// `/omo-stop`: stops the running turn of the supervisor session this conversation belongs to
-/// (a channel's one session, the owner's default session, or another person's). Only the owner
-/// and the person whose turn runs may stop it.
+/// (a channel's one session, the owner's default session, or another person's). The owner, the
+/// person whose turn runs and, in a shared channel, anyone who talks there may stop it.
 async fn stop(
     env: &SlashEnv<'_>,
     invocation: &SlashInvocation,

@@ -509,7 +509,10 @@ impl Registry {
             .iter()
             .find(|tool| tool.name == name && grants.allows(name))
             .ok_or_else(|| {
-                RequestFailure::new("FORBIDDEN", "this turn was not granted that tool")
+                RequestFailure::new(
+                    "FORBIDDEN",
+                    "this turn was not granted that tool; the owner does that in the Ferryx app or his direct message",
+                )
             })?;
         let handler = handler.ok_or_else(|| {
             RequestFailure::new(
