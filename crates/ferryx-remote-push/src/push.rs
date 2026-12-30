@@ -889,7 +889,7 @@ impl PushStore {
 
         apns.retain(|_, stored| is_live(&stored.device_id));
         seal_keys.retain(|device_id, _| is_live(device_id));
-        seal_seqs.retain(|device_id, _| is_live(device_id));
+        seal_seqs.retain(|device_id| is_live(device_id));
 
         if *apns != prev_apns || *seal_keys != prev_keys || *seal_seqs != prev_seqs {
             if let Err(error) = self.persist_locked(&apns, &muted, &seal_keys, &seal_seqs) {
