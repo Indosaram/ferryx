@@ -5,7 +5,8 @@ use std::{
 };
 
 use ferryx_rd_proto::{
-    CursorShape, CursorUpdate, FrameChunk, FrameHeader, MAX_CHUNKS_PER_FRAME, MAX_FRAME_BYTES,
+    CursorShape, CursorUpdate, FrameChunk, FrameChunkRef, FrameHeader, MAX_CHUNKS_PER_FRAME,
+    MAX_FRAME_BYTES,
 };
 use thiserror::Error;
 
@@ -39,10 +40,215 @@ pub struct AssembledFrame {
     pub timestamp_ms: u32,
 }
 
+/// Contiguous pre-allocated chunk storage for uniform-stride video frames with
+/// automatic fallback to indexed slots for variable-size synthetic chunks.
+#[derive(Debug)]
+pub(super) enum ChunkStorage {
+    Empty,
+    Flat {
+        buffer: Vec<u8>,
+        chunk_stride: usize,
+        last_chunk_len: usize,
+        total_chunks: u16,
+        received_bits: Vec<u64>,
+        received_chunks: u16,
+    },
+    Slots {
+        slots: Vec<Option<Vec<u8>>>,
+        received_chunks: u16,
+    },
+}
+
+impl ChunkStorage {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Flat {
+                received_chunks, ..
+            }
+            | Self::Slots {
+                received_chunks, ..
+            } => usize::from(*received_chunks),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, index: &u16) -> bool {
+        let idx = *index;
+        match self {
+            Self::Empty => false,
+            Self::Flat {
+                total_chunks,
+                received_bits,
+                ..
+            } => {
+                idx < *total_chunks
+                    && (received_bits[usize::from(idx >> 6)] & (1_u64 << (idx & 63))) != 0
+            }
+            Self::Slots { slots, .. } => slots.get(usize::from(idx)).is_some_and(Option::is_some),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, index: &u16) -> Option<&[u8]> {
+        let idx = *index;
+        match self {
+            Self::Empty => None,
+            Self::Flat {
+                buffer,
+                chunk_stride,
+                last_chunk_len,
+                total_chunks,
+                received_bits,
+                ..
+            } => {
+                if idx >= *total_chunks
+                    || (received_bits[usize::from(idx >> 6)] & (1_u64 << (idx & 63))) == 0
+                {
+                    return None;
+                }
+                let start = usize::from(idx) * *chunk_stride;
+                let len = if idx + 1 == *total_chunks {
+                    *last_chunk_len
+                } else {
+                    *chunk_stride
+                };
+                Some(&buffer[start..start + len])
+            }
+            Self::Slots { slots, .. } => slots.get(usize::from(idx)).and_then(Option::as_deref),
+        }
+    }
+
+    pub(super) fn insert_slice(&mut self, index: u16, data: &[u8], header: &FrameHeader) -> bool {
+        if self.contains_key(&index) {
+            return false;
+        }
+        let total_chunks = header.total_chunks;
+        let total_size = header.total_size as usize;
+        match self {
+            Self::Empty => {
+                if total_chunks == 1 && data.len() == total_size {
+                    *self = Self::Flat {
+                        buffer: data.to_vec(),
+                        chunk_stride: total_size,
+                        last_chunk_len: total_size,
+                        total_chunks: 1,
+                        received_bits: vec![1_u64],
+                        received_chunks: 1,
+                    };
+                    return true;
+                }
+                if total_chunks > 1 && index + 1 < total_chunks && !data.is_empty() {
+                    let stride = data.len();
+                    if let Some(prefix) = (usize::from(total_chunks) - 1).checked_mul(stride) {
+                        if prefix < total_size && total_size - prefix <= stride {
+                            let mut buffer = vec![0_u8; total_size];
+                            let start = usize::from(index) * stride;
+                            buffer[start..start + stride].copy_from_slice(data);
+                            let mut received_bits =
+                                vec![0_u64; usize::from(total_chunks).div_ceil(64)];
+                            received_bits[usize::from(index >> 6)] |= 1_u64 << (index & 63);
+                            *self = Self::Flat {
+                                buffer,
+                                chunk_stride: stride,
+                                last_chunk_len: total_size - prefix,
+                                total_chunks,
+                                received_bits,
+                                received_chunks: 1,
+                            };
+                            return true;
+                        }
+                    }
+                }
+                let mut slots = vec![None; usize::from(total_chunks)];
+                slots[usize::from(index)] = Some(data.to_vec());
+                *self = Self::Slots {
+                    slots,
+                    received_chunks: 1,
+                };
+                true
+            }
+            Self::Flat {
+                buffer,
+                chunk_stride,
+                last_chunk_len,
+                total_chunks,
+                received_bits,
+                received_chunks,
+            } => {
+                let expected_len = if index + 1 == *total_chunks {
+                    *last_chunk_len
+                } else {
+                    *chunk_stride
+                };
+                if data.len() == expected_len {
+                    let start = usize::from(index) * *chunk_stride;
+                    buffer[start..start + expected_len].copy_from_slice(data);
+                    received_bits[usize::from(index >> 6)] |= 1_u64 << (index & 63);
+                    *received_chunks += 1;
+                    return true;
+                }
+                // Demote to variable-length slots when a chunk breaks uniform stride.
+                let mut slots = vec![None; usize::from(*total_chunks)];
+                for i in 0..*total_chunks {
+                    if (received_bits[usize::from(i >> 6)] & (1_u64 << (i & 63))) != 0 {
+                        let s = usize::from(i) * *chunk_stride;
+                        let l = if i + 1 == *total_chunks {
+                            *last_chunk_len
+                        } else {
+                            *chunk_stride
+                        };
+                        slots[usize::from(i)] = Some(buffer[s..s + l].to_vec());
+                    }
+                }
+                slots[usize::from(index)] = Some(data.to_vec());
+                let new_count = *received_chunks + 1;
+                *self = Self::Slots {
+                    slots,
+                    received_chunks: new_count,
+                };
+                true
+            }
+            Self::Slots {
+                slots,
+                received_chunks,
+            } => {
+                slots[usize::from(index)] = Some(data.to_vec());
+                *received_chunks += 1;
+                true
+            }
+        }
+    }
+
+    fn into_vec(self, total_chunks: u16, total_size: usize) -> Result<Vec<u8>, MediaAssemblyError> {
+        match self {
+            Self::Empty => Err(MediaAssemblyError::SizeMismatch),
+            Self::Flat { buffer, .. } => Ok(buffer),
+            Self::Slots { mut slots, .. } => {
+                let mut data = Vec::with_capacity(total_size);
+                for index in 0..usize::from(total_chunks) {
+                    let chunk = slots
+                        .get_mut(index)
+                        .and_then(Option::take)
+                        .ok_or(MediaAssemblyError::SizeMismatch)?;
+                    data.extend_from_slice(&chunk);
+                }
+                Ok(data)
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct FrameAssembly {
     header: FrameHeader,
-    chunks: BTreeMap<u16, Vec<u8>>,
+    chunks: ChunkStorage,
     started: Instant,
     timestamp_ms: u32,
     payload_bytes: usize,
@@ -76,6 +282,7 @@ pub struct FrameAssembler {
     trace: crate::ReceiverTrace,
     frames: HashMap<u32, FrameAssembly>,
     orphans: HashMap<u32, OrphanAssembly>,
+    earliest_expiry: Option<Instant>,
     expected_frame_id: Option<u32>,
     recent_loss: VecDeque<(Instant, u64, u64)>,
     /// (when, missing chunks, declared chunks) per finished or abandoned frame.
@@ -97,23 +304,20 @@ fn serial_not_before(a: u32, b: u32) -> bool {
 /// frame or past the declared payload size: headerless chunks and retransmits
 /// must never push a single assembly past its per-frame bounds.
 fn admit_chunks(
-    chunks: &mut BTreeMap<u16, Vec<u8>>,
+    chunks: &mut ChunkStorage,
     payload_bytes: &mut usize,
     incoming: BTreeMap<u16, Vec<u8>>,
     header: &FrameHeader,
 ) {
-    use std::collections::btree_map::Entry;
     for (index, data) in incoming {
-        if index >= header.total_chunks || *payload_bytes + data.len() > header.total_size as usize
+        if index >= header.total_chunks
+            || chunks.contains_key(&index)
+            || *payload_bytes + data.len() > header.total_size as usize
         {
             continue;
         }
-        match chunks.entry(index) {
-            Entry::Vacant(entry) => {
-                *payload_bytes += data.len();
-                entry.insert(data);
-            }
-            Entry::Occupied(_) => {}
+        if chunks.insert_slice(index, &data, header) {
+            *payload_bytes += data.len();
         }
     }
 }
@@ -142,7 +346,7 @@ impl FrameAssembler {
             );
             return Err(MediaAssemblyError::InvalidHeader);
         }
-        self.expire(now);
+        self.maybe_expire(now);
         self.track_loss(header.frame_id, now);
         if header.is_key_frame {
             let mut abandoned = Vec::new();
@@ -193,12 +397,14 @@ impl FrameAssembler {
                 chunks,
                 &existing.header,
             );
+            let min_started = existing.started;
+            self.note_expiry(min_started);
         } else {
             // Delay is sampled from the header's sender timestamp at header
             // arrival, independent of how the fragment burst is spaced.
             self.record_delay(now, timestamp_ms);
             let mut payload_bytes = 0;
-            let mut admitted = BTreeMap::new();
+            let mut admitted = ChunkStorage::Empty;
             admit_chunks(&mut admitted, &mut payload_bytes, chunks, &header);
             let assembly = FrameAssembly {
                 header,
@@ -213,6 +419,7 @@ impl FrameAssembler {
                 nack_count: 0,
             };
             self.frames.insert(frame_id, assembly);
+            self.note_expiry(started);
         }
         self.repair(frame_id, None);
         let completed = self.finish_if_complete(frame_id, now)?;
@@ -242,8 +449,25 @@ impl FrameAssembler {
         chunk: FrameChunk,
         now: Instant,
     ) -> Result<Option<AssembledFrame>, MediaAssemblyError> {
+        self.push_chunk_ref(
+            FrameChunkRef {
+                frame_id: chunk.frame_id,
+                chunk_index: chunk.chunk_index,
+                data: &chunk.data,
+            },
+            now,
+        )
+    }
+
+    /// Zero-allocation hot path for borrowed [`FrameChunkRef`] slices decoded
+    /// directly from a UDP datagram via [`FrameChunk::decode_ref`].
+    pub fn push_chunk_ref(
+        &mut self,
+        chunk: FrameChunkRef<'_>,
+        now: Instant,
+    ) -> Result<Option<AssembledFrame>, MediaAssemblyError> {
         self.completed_started_at = None;
-        self.expire(now);
+        self.maybe_expire(now);
         if let Some(assembly) = self.frames.get_mut(&chunk.frame_id) {
             if chunk.chunk_index >= assembly.header.total_chunks {
                 Self::trace_frame(
@@ -254,27 +478,26 @@ impl FrameAssembler {
                 );
                 return Err(MediaAssemblyError::InvalidChunkIndex);
             }
-            if !assembly.chunks.contains_key(&chunk.chunk_index)
-                && assembly.payload_bytes + chunk.data.len() > assembly.header.total_size as usize
-            {
-                Self::trace_frame(
-                    &self.trace,
-                    now,
-                    chunk.frame_id,
-                    crate::ReceiverTraceEvent::AssemblyInvalid,
-                );
-                return Ok(None);
-            }
             if !assembly.chunks.contains_key(&chunk.chunk_index) {
-                assembly.payload_bytes += chunk.data.len();
+                if assembly.payload_bytes + chunk.data.len() > assembly.header.total_size as usize {
+                    Self::trace_frame(
+                        &self.trace,
+                        now,
+                        chunk.frame_id,
+                        crate::ReceiverTraceEvent::AssemblyInvalid,
+                    );
+                    return Ok(None);
+                }
+                if assembly
+                    .chunks
+                    .insert_slice(chunk.chunk_index, chunk.data, &assembly.header)
+                {
+                    assembly.payload_bytes += chunk.data.len();
+                }
             }
             // Only this chunk's stripe can have changed; every other stripe
             // was already checked when its own inputs last arrived.
             let stripe = assembly.parity_count.map(|count| chunk.chunk_index % count);
-            assembly
-                .chunks
-                .entry(chunk.chunk_index)
-                .or_insert(chunk.data);
             if let Some(stripe) = stripe {
                 self.repair(chunk.frame_id, Some(stripe));
             }
@@ -299,6 +522,10 @@ impl FrameAssembler {
             );
             return Ok(None);
         }
+        let is_new_orphan = !self.orphans.contains_key(&chunk.frame_id);
+        if is_new_orphan {
+            self.note_expiry(now);
+        }
         let orphan = self
             .orphans
             .entry(chunk.frame_id)
@@ -316,7 +543,10 @@ impl FrameAssembler {
             );
             return Ok(None);
         }
-        orphan.chunks.entry(chunk.chunk_index).or_insert(chunk.data);
+        orphan
+            .chunks
+            .entry(chunk.chunk_index)
+            .or_insert_with(|| chunk.data.to_vec());
         Ok(None)
     }
 
@@ -415,6 +645,7 @@ impl FrameAssembler {
     pub fn clear(&mut self) {
         self.frames.clear();
         self.orphans.clear();
+        self.earliest_expiry = None;
         self.expected_frame_id = None;
         self.recent_loss.clear();
         self.recent_chunk_loss.clear();
@@ -422,6 +653,22 @@ impl FrameAssembler {
         self.delay_base = None;
         self.completed_frames = 0;
         self.completed_started_at = None;
+    }
+
+    #[inline]
+    fn note_expiry(&mut self, started: Instant) {
+        let deadline = started + ASSEMBLY_TIMEOUT;
+        self.earliest_expiry = Some(
+            self.earliest_expiry
+                .map_or(deadline, |current| current.min(deadline)),
+        );
+    }
+
+    #[inline]
+    pub(super) fn maybe_expire(&mut self, now: Instant) {
+        if self.earliest_expiry.is_some_and(|deadline| now >= deadline) {
+            self.expire(now);
+        }
     }
 
     fn finish_if_complete(
@@ -436,15 +683,13 @@ impl FrameAssembler {
             return Ok(None);
         }
         let assembly = self.frames.remove(&frame_id).expect("frame existed above");
-        let mut data = Vec::with_capacity(assembly.header.total_size as usize);
-        for index in 0..assembly.header.total_chunks {
-            data.extend_from_slice(
-                assembly
-                    .chunks
-                    .get(&index)
-                    .ok_or(MediaAssemblyError::SizeMismatch)?,
-            );
+        if self.frames.is_empty() && self.orphans.is_empty() {
+            self.earliest_expiry = None;
         }
+        let data = assembly.chunks.into_vec(
+            assembly.header.total_chunks,
+            assembly.header.total_size as usize,
+        )?;
         if data.len() != assembly.header.total_size as usize {
             Self::trace_frame(
                 &self.trace,
@@ -505,6 +750,16 @@ impl FrameAssembler {
             }
             keep
         });
+        self.earliest_expiry = self
+            .frames
+            .values()
+            .map(|assembly| assembly.started + ASSEMBLY_TIMEOUT)
+            .chain(
+                self.orphans
+                    .values()
+                    .map(|orphan| orphan.started + ASSEMBLY_TIMEOUT),
+            )
+            .min();
     }
 
     fn missing_chunks(assembly: &FrameAssembly) -> (u64, u64) {
@@ -1005,7 +1260,7 @@ mod receiver_timing_tests {
         frames.push_chunk(oversized, now).unwrap();
         frames.push_chunk(oversized_new, now).unwrap();
         assert_eq!(frames.frames[&1].payload_bytes, 1);
-        assert_eq!(frames.frames[&1].chunks[&0], vec![0]);
+        assert_eq!(frames.frames[&1].chunks.get(&0), Some(&[0][..]));
         assert!(!frames.frames[&1].chunks.contains_key(&1));
         // The frame still completes with genuine chunks.
         let completed = frames.push_chunk(chunk(1), now).unwrap().unwrap();
@@ -1302,5 +1557,128 @@ mod transport_signal_tests {
         }
         let last = start + Duration::from_millis(300);
         assert_eq!(frames.delay_gradient_ms_per_s(last), 0.0);
+    }
+
+    #[test]
+    fn flat_assembler_4k60_with_dropped_and_out_of_order_chunks() {
+        let base = Instant::now();
+        let mut frames = FrameAssembler::default();
+        let stride = 1150usize;
+        let total_chunks = 60u16;
+        let tail = 420usize;
+        let total_size = (usize::from(total_chunks) - 1) * stride + tail;
+        let payload: Vec<u8> = (0..total_size)
+            .map(|i| (i.wrapping_mul(31) ^ 0x5a) as u8)
+            .collect();
+
+        // Frame 1: arrives out-of-order via push_chunk_ref (zero-alloc flat path).
+        let h1 = FrameHeader {
+            frame_id: 1,
+            width: 3840,
+            height: 2160,
+            is_key_frame: true,
+            total_chunks,
+            total_size: total_size as u32,
+        };
+        frames.push_header(h1, 0, base).unwrap();
+        let mut assembled = None;
+        for idx in (0..total_chunks).rev() {
+            let start = usize::from(idx) * stride;
+            let end = (start + stride).min(total_size);
+            let res = frames
+                .push_chunk_ref(
+                    FrameChunkRef {
+                        frame_id: 1,
+                        chunk_index: idx,
+                        data: &payload[start..end],
+                    },
+                    base + Duration::from_micros(u64::from(total_chunks - idx) * 50),
+                )
+                .unwrap();
+            if res.is_some() {
+                assembled = res;
+            }
+        }
+        assert_eq!(assembled.unwrap().data, payload);
+
+        // Frame 2: loses a chunk and expires cleanly at ASSEMBLY_TIMEOUT.
+        let h2 = FrameHeader {
+            frame_id: 2,
+            is_key_frame: false,
+            ..h1
+        };
+        let t2 = base + Duration::from_millis(16);
+        frames.push_header(h2, 16, t2).unwrap();
+        frames
+            .push_chunk_ref(
+                FrameChunkRef {
+                    frame_id: 2,
+                    chunk_index: 0,
+                    data: &payload[..stride],
+                },
+                t2,
+            )
+            .unwrap();
+        // Trigger exact timeout boundary on Frame 3 header.
+        let t3 = t2 + ASSEMBLY_TIMEOUT;
+        let h3 = FrameHeader {
+            frame_id: 3,
+            is_key_frame: false,
+            ..h1
+        };
+        frames.push_header(h3, 1016, t3).unwrap();
+        assert!(!frames.frames.contains_key(&2));
+        assert!(frames.frames.contains_key(&3));
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_frame_assembler_4k60() {
+        let base = Instant::now();
+        let mut frames = FrameAssembler::default();
+        let stride = 1150usize;
+        let total_chunks = 60u16;
+        let total_size = usize::from(total_chunks) * stride;
+        let chunk_buf = vec![0xab_u8; stride];
+        let start = Instant::now();
+        let mut completed = 0u64;
+        for frame_id in 0..1200u32 {
+            let at = base + Duration::from_micros(u64::from(frame_id) * 16_667);
+            frames
+                .push_header(
+                    FrameHeader {
+                        frame_id,
+                        width: 3840,
+                        height: 2160,
+                        is_key_frame: frame_id % 60 == 0,
+                        total_chunks,
+                        total_size: total_size as u32,
+                    },
+                    frame_id * 16,
+                    at,
+                )
+                .unwrap();
+            for chunk_index in 0..total_chunks {
+                if frames
+                    .push_chunk_ref(
+                        FrameChunkRef {
+                            frame_id,
+                            chunk_index,
+                            data: &chunk_buf,
+                        },
+                        at,
+                    )
+                    .unwrap()
+                    .is_some()
+                {
+                    completed += 1;
+                }
+            }
+        }
+        let elapsed_us = start.elapsed().as_micros();
+        println!(
+            "10WH_BENCH frame_assembler_4k60 frames={completed} chunks={} total_us={elapsed_us}",
+            completed * u64::from(total_chunks)
+        );
     }
 }
