@@ -8,7 +8,7 @@
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { Bot, CircleAlert, EyeOff, Globe, GripVertical, Minus, Monitor, PanelRight, X } from "lucide-react";
-import { useEffect, useId, useRef } from "react";
+import { memo, useEffect, useId, useMemo, useRef } from "react";
 import { toast } from "sonner";
 import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 import { handleContextMenuKeyDown, type NativeMenuPoint } from "../../../lib/contextMenu";
@@ -45,7 +45,7 @@ export type MahoBrowserTabRowProps = {
   syncedTabActions?: SyncedTabActions;
 };
 
-export function MahoBrowserTabRow({
+export const MahoBrowserTabRow = memo(function MahoBrowserTabRow({
   tab,
   store = browserStore,
   active = false,
@@ -64,7 +64,8 @@ export function MahoBrowserTabRow({
   const menuAbort = useRef<AbortController | null>(null);
   useEffect(() => () => menuAbort.current?.abort(), []);
   const unload = tab.section === "pinned" && !tab.suspended;
-  const label = tab.title.trim() || displayUrl(tab.url);
+  const formattedUrl = useMemo(() => displayUrl(tab.url), [tab.url]);
+  const label = tab.title.trim() || formattedUrl;
   const isPrivate = Boolean(tab.private || isPrivateBrowserProfileId(tab.profileId));
   const worktree = localWorkspaceKeys !== undefined
     ? (() => {
@@ -137,7 +138,7 @@ export function MahoBrowserTabRow({
         aria-label={`${sectionLabel ? `${sectionLabel}: ` : ""}${label}`}
         aria-describedby={errorText ? errorTextId : undefined}
         aria-current={active ? "page" : undefined}
-        title={errorText ? `${displayUrl(tab.url)}\n${errorText}` : displayUrl(tab.url)}
+        title={errorText ? `${formattedUrl}\n${errorText}` : formattedUrl}
         data-browser-id={tab.browserId}
         onClick={() => { void activateMahoTab(store, tab.browserId, onActivate).catch(() => toast.error("Could not restore tab")); }}
       >
@@ -245,4 +246,4 @@ export function MahoBrowserTabRow({
       </span>
     </div>
   );
-}
+});

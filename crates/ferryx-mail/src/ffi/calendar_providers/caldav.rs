@@ -2,35 +2,27 @@
 
 //! RFC 4791 / 6578 CalDAV calendar sync & CRUD (iCloud, Fastmail, Nextcloud, Generic).
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use base64::Engine as _;
 use chrono::{Duration, Utc};
+use futures::stream::{self, StreamExt};
 use regex::Regex;
 use rusqlite::{params, OptionalExtension};
 use uuid::Uuid;
 
 use crate::credentials::{get_encrypted_credential, store_encrypted_credential};
 use crate::error::{MailFfiError, Result};
-use crate::ffi::calendar_api::{CreateEventRequest, GoogleCalendarSyncResult, UpdateEventRequest};
+use crate::ffi::calendar_api::{
+    shared_calendar_http_client, CreateEventRequest, GoogleCalendarSyncResult, UpdateEventRequest,
+};
 use crate::ffi::calendar_providers::{default_caldav_url_for_host, CaldavConfig};
 use crate::state::AppCtx;
 
+const CALDAV_FETCH_CONCURRENCY: usize = 4;
+
 const CALDAV_PASSWORD_CREDENTIAL: &str = "caldav_password";
-
-static CALDAV_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-
-fn caldav_http_client() -> Result<reqwest::Client> {
-    if let Some(client) = CALDAV_HTTP_CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let built = ferryx_mail_core::tls::http_client_builder()
-        .map_err(MailFfiError::Core)?
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| {
-            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
-        })?;
-    Ok(CALDAV_HTTP_CLIENT.get_or_init(|| built).clone())
-}
 
 const PRINCIPAL_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#;
@@ -228,41 +220,81 @@ fn xml_unescape(raw: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn compile_tag_pair_regex(local_name: &str) -> std::result::Result<Regex, regex::Error> {
-    let escaped = regex::escape(local_name);
-    Regex::new(&format!(
-        r"(?is)<(?:[a-z0-9_-]+:)?{escaped}\b[^>]*>(.*?)</(?:[a-z0-9_-]+:)?{escaped}>"
-    ))
+fn compile_tag_regex(local_name: &str) -> Option<Regex> {
+    let pattern = format!(
+        r"(?is)<(?:[a-z0-9_-]+:)?{}\b[^>]*>(.*?)</(?:[a-z0-9_-]+:)?{}>",
+        regex::escape(local_name),
+        regex::escape(local_name)
+    );
+    Regex::new(&pattern).ok()
 }
 
-fn cached_tag_pair_regex(local_name: &str) -> Option<&'static Regex> {
-    static RE_RESPONSE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static RE_HREF: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static RE_CALENDAR_DATA: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static RE_GETETAG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static RE_DISPLAYNAME: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static RE_GETCTAG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static RE_CALENDAR_COLOR: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static RE_RESOURCETYPE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static RE_PRINCIPAL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static RE_HOME_SET: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static RE_COMP_SET: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+fn compile_elem_regex(local_name: &str) -> Option<Regex> {
+    let pattern = format!(r"(?is)<(?:[a-z0-9_-]+:)?{}\b", regex::escape(local_name));
+    Regex::new(&pattern).ok()
+}
 
-    let (slot, tag) = match local_name {
-        "response" => (&RE_RESPONSE, "response"),
-        "href" => (&RE_HREF, "href"),
-        "calendar-data" => (&RE_CALENDAR_DATA, "calendar-data"),
-        "getetag" => (&RE_GETETAG, "getetag"),
-        "displayname" => (&RE_DISPLAYNAME, "displayname"),
-        "getctag" => (&RE_GETCTAG, "getctag"),
-        "calendar-color" => (&RE_CALENDAR_COLOR, "calendar-color"),
-        "resourcetype" => (&RE_RESOURCETYPE, "resourcetype"),
-        "current-user-principal" => (&RE_PRINCIPAL, "current-user-principal"),
-        "calendar-home-set" => (&RE_HOME_SET, "calendar-home-set"),
-        "supported-calendar-component-set" => (&RE_COMP_SET, "supported-calendar-component-set"),
-        _ => return None,
+/// Precompiled `LazyLock<Regex>` instances for every hot CalDAV XML tag, eliminating
+/// per-event `Regex::new()` recompilation storms.
+static RE_TAG_RESPONSE: LazyLock<Regex> =
+    LazyLock::new(|| compile_tag_regex("response").expect("valid response regex"));
+static RE_TAG_HREF: LazyLock<Regex> =
+    LazyLock::new(|| compile_tag_regex("href").expect("valid href regex"));
+static RE_TAG_GETETAG: LazyLock<Regex> =
+    LazyLock::new(|| compile_tag_regex("getetag").expect("valid getetag regex"));
+static RE_TAG_CALENDAR_DATA: LazyLock<Regex> =
+    LazyLock::new(|| compile_tag_regex("calendar-data").expect("valid calendar-data regex"));
+static RE_TAG_DISPLAYNAME: LazyLock<Regex> =
+    LazyLock::new(|| compile_tag_regex("displayname").expect("valid displayname regex"));
+static RE_TAG_GETCTAG: LazyLock<Regex> =
+    LazyLock::new(|| compile_tag_regex("getctag").expect("valid getctag regex"));
+static RE_TAG_RESOURCETYPE: LazyLock<Regex> =
+    LazyLock::new(|| compile_tag_regex("resourcetype").expect("valid resourcetype regex"));
+static RE_TAG_CALENDAR_COLOR: LazyLock<Regex> =
+    LazyLock::new(|| compile_tag_regex("calendar-color").expect("valid calendar-color regex"));
+static RE_TAG_PRINCIPAL: LazyLock<Regex> =
+    LazyLock::new(|| compile_tag_regex("current-user-principal").expect("valid principal regex"));
+static RE_TAG_HOME_SET: LazyLock<Regex> =
+    LazyLock::new(|| compile_tag_regex("calendar-home-set").expect("valid home-set regex"));
+static RE_TAG_SUPPORTED_COMP: LazyLock<Regex> = LazyLock::new(|| {
+    compile_tag_regex("supported-calendar-component-set").expect("valid supported-comp regex")
+});
+static RE_ELEM_CALENDAR: LazyLock<Regex> =
+    LazyLock::new(|| compile_elem_regex("calendar").expect("valid calendar elem regex"));
+
+static DYNAMIC_TAG_REGEXES: LazyLock<Mutex<HashMap<String, Regex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static DYNAMIC_ELEM_REGEXES: LazyLock<Mutex<HashMap<String, Regex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn with_tag_regex<R>(local_name: &str, f: impl FnOnce(&Regex) -> R) -> Option<R> {
+    let static_re = match local_name {
+        "response" => Some(&*RE_TAG_RESPONSE),
+        "href" => Some(&*RE_TAG_HREF),
+        "getetag" => Some(&*RE_TAG_GETETAG),
+        "calendar-data" => Some(&*RE_TAG_CALENDAR_DATA),
+        "displayname" => Some(&*RE_TAG_DISPLAYNAME),
+        "getctag" => Some(&*RE_TAG_GETCTAG),
+        "resourcetype" => Some(&*RE_TAG_RESOURCETYPE),
+        "calendar-color" => Some(&*RE_TAG_CALENDAR_COLOR),
+        "current-user-principal" => Some(&*RE_TAG_PRINCIPAL),
+        "calendar-home-set" => Some(&*RE_TAG_HOME_SET),
+        "supported-calendar-component-set" => Some(&*RE_TAG_SUPPORTED_COMP),
+        _ => None,
     };
-    Some(slot.get_or_init(|| compile_tag_pair_regex(tag).expect("static CalDAV tag regex")))
+    if let Some(re) = static_re {
+        return Some(f(re));
+    }
+    let mut cache = DYNAMIC_TAG_REGEXES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(re) = cache.get(local_name) {
+        return Some(f(re));
+    }
+    let re = compile_tag_regex(local_name)?;
+    let out = f(&re);
+    cache.insert(local_name.to_string(), re);
+    Some(out)
 }
 
 fn xml_node_text(node: roxmltree::Node<'_, '_>) -> String {
@@ -277,87 +309,104 @@ fn xml_node_text(node: roxmltree::Node<'_, '_>) -> String {
     out.trim().to_string()
 }
 
-/// Single-pass parser for CalDAV `REPORT` `<multistatus>` responses returning
-/// `(href, calendar_data, etag)` tuples. Uses `roxmltree` when XML is well-formed and
-/// falls back to cached regex extraction for quirky/non-strict servers.
-pub(crate) fn parse_caldav_report_responses(xml: &str) -> Vec<(String, String, Option<String>)> {
-    if let Ok(doc) = roxmltree::Document::parse(xml) {
-        let mut out = Vec::new();
-        for resp in doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("response"))
-        {
-            let mut href: Option<String> = None;
-            let mut ics: Option<String> = None;
-            let mut etag: Option<String> = None;
-            for child in resp.descendants().filter(|n| n.is_element()) {
-                let name = child.tag_name().name();
-                if href.is_none() && name.eq_ignore_ascii_case("href") {
-                    href = Some(xml_node_text(child));
-                } else if ics.is_none() && name.eq_ignore_ascii_case("calendar-data") {
-                    ics = Some(xml_node_text(child));
-                } else if etag.is_none() && name.eq_ignore_ascii_case("getetag") {
-                    let val = xml_node_text(child);
-                    if !val.is_empty() {
-                        etag = Some(val);
-                    }
-                }
-            }
-            if let (Some(h), Some(c)) = (href, ics) {
-                out.push((h, c, etag));
-            }
-        }
-        return out;
-    }
-
-    extract_xml_blocks(xml, "response")
-        .into_iter()
-        .filter_map(|block| {
-            let href = extract_xml_tag(&block, "href")?;
-            let ics = extract_xml_tag(&block, "calendar-data")?;
-            let etag = extract_xml_tag(&block, "getetag").filter(|s| !s.trim().is_empty());
-            Some((href, ics, etag))
-        })
-        .collect()
-}
-
 /// Extract inner text of the first XML element matching local tag name (ignoring namespace prefixes).
 pub(crate) fn extract_xml_tag(xml: &str, local_name: &str) -> Option<String> {
-    if let Some(re) = cached_tag_pair_regex(local_name) {
+    with_tag_regex(local_name, |re| {
         let caps = re.captures(xml)?;
-        return Some(xml_unescape(caps.get(1)?.as_str()));
-    }
-    let re = compile_tag_pair_regex(local_name).ok()?;
-    let caps = re.captures(xml)?;
-    Some(xml_unescape(caps.get(1)?.as_str()))
+        Some(xml_unescape(caps.get(1)?.as_str()))
+    })
+    .flatten()
 }
 
 /// Extract all `<response>...</response>` blocks (any namespace prefix).
 pub(crate) fn extract_xml_blocks(xml: &str, local_name: &str) -> Vec<String> {
-    if let Some(re) = cached_tag_pair_regex(local_name) {
-        return re
-            .captures_iter(xml)
+    with_tag_regex(local_name, |re| {
+        re.captures_iter(xml)
             .filter_map(|caps| caps.get(1).map(|m| m.as_str().to_string()))
-            .collect();
-    }
-    let Ok(re) = compile_tag_pair_regex(local_name) else {
-        return Vec::new();
-    };
-    re.captures_iter(xml)
-        .filter_map(|caps| caps.get(1).map(|m| m.as_str().to_string()))
-        .collect()
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn has_xml_element(xml: &str, local_name: &str) -> bool {
     if local_name == "calendar" {
-        static RE_CALENDAR_ELEM: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-        let re = RE_CALENDAR_ELEM.get_or_init(|| {
-            Regex::new(r"(?is)<(?:[a-z0-9_-]+:)?calendar\b").expect("static calendar element regex")
-        });
+        return RE_ELEM_CALENDAR.is_match(xml);
+    }
+    let mut cache = DYNAMIC_ELEM_REGEXES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(re) = cache.get(local_name) {
         return re.is_match(xml);
     }
-    let pattern = format!(r"(?is)<(?:[a-z0-9_-]+:)?{}\b", regex::escape(local_name));
-    Regex::new(&pattern).is_ok_and(|re| re.is_match(xml))
+    let Some(re) = compile_elem_regex(local_name) else {
+        return false;
+    };
+    let matched = re.is_match(xml);
+    cache.insert(local_name.to_string(), re);
+    matched
+}
+
+/// Single-pass `roxmltree` extractor for CalDAV multistatus `REPORT` responses, returning
+/// `(href, optional_etag, calendar_data)` tuples with automatic fallback to the cached regex
+/// path if a server emits malformed XML.
+pub(crate) fn parse_caldav_report_xml(xml: &str) -> Vec<(String, Option<String>, String)> {
+    if let Ok(doc) = roxmltree::Document::parse(xml) {
+        let mut items = Vec::new();
+        for node in doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("response"))
+        {
+            let mut href: Option<String> = None;
+            let mut etag: Option<String> = None;
+            let mut ics: Option<String> = None;
+            for desc in node.descendants().filter(|n| n.is_element()) {
+                let name = desc.tag_name().name();
+                if href.is_none() && name.eq_ignore_ascii_case("href") {
+                    let t = xml_node_text(desc);
+                    if !t.is_empty() {
+                        href = Some(t);
+                    }
+                } else if etag.is_none() && name.eq_ignore_ascii_case("getetag") {
+                    let t = xml_node_text(desc);
+                    if !t.is_empty() {
+                        etag = Some(t);
+                    }
+                } else if ics.is_none() && name.eq_ignore_ascii_case("calendar-data") {
+                    let t = xml_node_text(desc);
+                    if !t.is_empty() {
+                        ics = Some(t);
+                    }
+                }
+            }
+            if let (Some(h), Some(data)) = (href, ics) {
+                items.push((h, etag, data));
+            }
+        }
+        return items;
+    }
+
+    // Fallback for malformed XML using cached LazyLock regexes (still zero regex recompiles).
+    let mut items = Vec::new();
+    for block in extract_xml_blocks(xml, "response") {
+        let (Some(href), Some(ics)) = (
+            extract_xml_tag(&block, "href"),
+            extract_xml_tag(&block, "calendar-data"),
+        ) else {
+            continue;
+        };
+        let etag = extract_xml_tag(&block, "getetag").filter(|s| !s.trim().is_empty());
+        items.push((href, etag, ics));
+    }
+    items
+}
+
+/// Thin compatibility adapter returning `(href, calendar_data, optional_etag)` tuples.
+#[cfg(test)]
+pub(crate) fn parse_caldav_report_responses(xml: &str) -> Vec<(String, String, Option<String>)> {
+    parse_caldav_report_xml(xml)
+        .into_iter()
+        .map(|(href, etag, ics)| (href, ics, etag))
+        .collect()
 }
 
 fn resolve_href(base: &str, href: &str) -> Result<String> {
@@ -722,7 +771,7 @@ pub async fn sync_caldav_calendar(
     account_id: &str,
 ) -> Result<GoogleCalendarSyncResult> {
     let auth = resolve_caldav_auth(ctx, account_id)?;
-    let client = caldav_http_client()?;
+    let client = shared_calendar_http_client()?;
 
     let collections = discover_collections(&client, &auth).await?;
     let now = Utc::now();
@@ -745,8 +794,9 @@ pub async fn sync_caldav_calendar(
     let mut calendars_synced = 0u32;
     let mut events_upserted = 0u32;
     let mut events_deleted = 0u32;
+    let mut to_fetch: Vec<DiscoveredCaldavCollection> = Vec::new();
 
-    for (idx, col) in collections.iter().enumerate() {
+    for (idx, col) in collections.into_iter().enumerate() {
         let is_primary = idx == 0;
         let prev_ctag: Option<String> = ctx.with_db(|conn| {
             conn.execute(
@@ -791,25 +841,43 @@ pub async fn sync_caldav_calendar(
                 continue;
             }
         }
+        to_fetch.push(col);
+    }
 
-        let (_, _, xml) = send_dav(
-            &client,
-            &auth,
-            "REPORT",
-            &col.url,
-            Some("1"),
-            Some(("application/xml; charset=utf-8", report_body.clone())),
-            &[],
-        )
-        .await?;
+    // Fetch changed CalDAV collections with bounded concurrency, then commit each calendar
+    // sequentially to SQLite to avoid write lock contention.
+    let mut fetches = stream::iter(to_fetch)
+        .map(|col| {
+            let client = client.clone();
+            let auth = auth.clone();
+            let report_body = report_body.clone();
+            async move {
+                let (_, _, xml) = send_dav(
+                    &client,
+                    &auth,
+                    "REPORT",
+                    &col.url,
+                    Some("1"),
+                    Some(("application/xml; charset=utf-8", report_body)),
+                    &[],
+                )
+                .await?;
 
-        let mut parsed_items: Vec<(String, Option<String>, String, ParsedIcsEvent)> = Vec::new();
-        for (href, ics, etag) in parse_caldav_report_responses(&xml) {
-            let full_href = resolve_href(&col.url, &href)?;
-            if let Some(ev) = parse_caldav_vevent(&ics) {
-                parsed_items.push((full_href, etag, ics, ev));
+                let mut parsed_items: Vec<(String, Option<String>, String, ParsedIcsEvent)> =
+                    Vec::new();
+                for (href, etag, ics) in parse_caldav_report_xml(&xml) {
+                    let full_href = resolve_href(&col.url, &href)?;
+                    if let Some(ev) = parse_caldav_vevent(&ics) {
+                        parsed_items.push((full_href, etag, ics, ev));
+                    }
+                }
+                Ok::<_, MailFfiError>((col, parsed_items))
             }
-        }
+        })
+        .buffer_unordered(CALDAV_FETCH_CONCURRENCY);
+
+    while let Some(fetched) = fetches.next().await {
+        let (col, parsed_items) = fetched?;
 
         let (up, del) = ctx.with_db(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -935,7 +1003,7 @@ pub async fn create_caldav_event(
     req: &CreateEventRequest,
 ) -> Result<CaldavUpsertedEvent> {
     let auth = resolve_caldav_auth(ctx, account_id)?;
-    let client = caldav_http_client()?;
+    let client = shared_calendar_http_client()?;
     let uid = format!("ferryx-{}", Uuid::new_v4());
     let base = if collection_url.ends_with('/') {
         collection_url.to_string()
@@ -979,7 +1047,7 @@ pub async fn update_caldav_event(
     req: &UpdateEventRequest,
 ) -> Result<CaldavUpsertedEvent> {
     let auth = resolve_caldav_auth(ctx, account_id)?;
-    let client = caldav_http_client()?;
+    let client = shared_calendar_http_client()?;
     let ics = render_caldav_ics(
         uid,
         &req.summary,
@@ -1018,7 +1086,7 @@ pub async fn delete_caldav_event(
     existing_etag: Option<&str>,
 ) -> Result<()> {
     let auth = resolve_caldav_auth(ctx, account_id)?;
-    let client = caldav_http_client()?;
+    let client = shared_calendar_http_client()?;
     let headers: Vec<(&str, &str)> = match existing_etag.filter(|s| !s.trim().is_empty()) {
         Some(tag) => vec![("If-Match", tag)],
         None => Vec::new(),
@@ -1158,6 +1226,55 @@ END:VCALENDAR</C:calendar-data>
     }
 
     #[test]
+    fn parse_caldav_report_xml_handles_valid_and_malformed_responses() {
+        let valid_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+          <D:response>
+            <D:href>/dav/cal/ev1.ics</D:href>
+            <D:propstat><D:prop>
+              <D:getetag>"etag-1"</D:getetag>
+              <C:calendar-data>BEGIN:VCALENDAR&#13;&#10;BEGIN:VEVENT&#13;&#10;UID:u1&#13;&#10;SUMMARY:A &amp; B&#13;&#10;DTSTART:20261215T100000Z&#13;&#10;END:VEVENT&#13;&#10;END:VCALENDAR</C:calendar-data>
+            </D:prop></D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/cal/ev2.ics</D:href>
+            <D:propstat><D:prop>
+              <C:calendar-data><![CDATA[BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:u2
+SUMMARY:Second
+DTSTART:20261216T100000Z
+END:VEVENT
+END:VCALENDAR]]></C:calendar-data>
+            </D:prop></D:propstat>
+          </D:response>
+        </D:multistatus>"#;
+
+        let parsed = parse_caldav_report_xml(valid_xml);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "/dav/cal/ev1.ics");
+        assert_eq!(parsed[0].1.as_deref(), Some("\"etag-1\""));
+        assert!(parsed[0].2.contains("SUMMARY:A & B"));
+        assert_eq!(parsed[1].0, "/dav/cal/ev2.ics");
+        assert_eq!(parsed[1].1, None);
+        assert!(parsed[1].2.contains("UID:u2"));
+
+        // Malformed XML (unclosed outer tag + undeclared prefix) triggers regex fallback cleanly.
+        let malformed = r#"<D:multistatus><D:response><D:href>/dav/cal/bad.ics</D:href><D:getetag>"e3"</D:getetag><C:calendar-data>BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:u3
+SUMMARY:Fallback &amp; OK
+DTSTART:20261217T100000Z
+END:VEVENT
+END:VCALENDAR</C:calendar-data></D:response>"#;
+        let fallback = parse_caldav_report_xml(malformed);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].0, "/dav/cal/bad.ics");
+        assert_eq!(fallback[0].1.as_deref(), Some("\"e3\""));
+        assert!(fallback[0].2.contains("SUMMARY:Fallback & OK"));
+    }
+
+    #[test]
     #[ignore = "10WH benchmark"]
     fn bench_10wh_caldav_report_parse_5000_events() {
         let mut xml = String::from(
@@ -1184,6 +1301,34 @@ END:VCALENDAR</C:calendar-data></D:prop></D:propstat></D:response>"#
         assert_eq!(items.len(), 5_000);
         println!(
             "10WH_BENCH caldav_report_parse_5000 items={} bytes={} elapsed_ms={elapsed_ms:.2}",
+            items.len(),
+            xml.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_caldav_report_xml_2000_events() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">"#,
+        );
+        for i in 0..2_000u32 {
+            let _ = write!(
+                xml,
+                "<D:response><D:href>/dav/cal/ev-{i}.ics</D:href><D:propstat><D:prop><D:getetag>\"et-{i}\"</D:getetag><C:calendar-data>BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u-{i}\nSUMMARY:Event {i}\nDTSTART:20261215T100000Z\nEND:VEVENT\nEND:VCALENDAR</C:calendar-data></D:prop></D:propstat></D:response>"
+            );
+        }
+        xml.push_str("</D:multistatus>");
+
+        let t = Instant::now();
+        let items = parse_caldav_report_xml(&xml);
+        let ms = t.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(items.len(), 2_000);
+        println!(
+            "10WH_BENCH caldav_report_parse_2000 fast_ms={ms:.3} items={} xml_bytes={}",
             items.len(),
             xml.len()
         );

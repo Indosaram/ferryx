@@ -7,6 +7,17 @@ use std::path::Path;
 
 const MAX_HISTORY_ROWS: u32 = 100_000;
 
+fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    let found = rows.flatten().any(|name| name.eq_ignore_ascii_case(column));
+    found
+}
+
 pub fn parse_firefox_history(profile_dir: &Path) -> ImportResult<Vec<HistoryEntry>> {
     let db_path = profile_dir.join("places.sqlite");
 
@@ -16,17 +27,29 @@ pub fn parse_firefox_history(profile_dir: &Path) -> ImportResult<Vec<HistoryEntr
 
     let conn = open_readonly(&db_path)?;
 
+    // Real Firefox `moz_places` maintains an indexed `last_visit_date` column, avoiding a full
+    // join + GROUP BY over `moz_historyvisits`. Fall back to the join on minimal schemas.
+    let sql = if has_column(&conn, "moz_places", "last_visit_date") {
+        "SELECT p.url, p.title, p.visit_count, p.last_visit_date \
+         FROM moz_places p \
+         WHERE p.last_visit_date IS NOT NULL \
+           AND p.url NOT LIKE 'place:%' \
+           AND p.url NOT LIKE 'about:%' \
+         ORDER BY p.last_visit_date DESC \
+         LIMIT ?1"
+    } else {
+        "SELECT p.url, p.title, p.visit_count, MAX(h.visit_date) \
+         FROM moz_places p \
+         JOIN moz_historyvisits h ON p.id = h.place_id \
+         WHERE p.url NOT LIKE 'place:%' \
+           AND p.url NOT LIKE 'about:%' \
+         GROUP BY p.id \
+         ORDER BY MAX(h.visit_date) DESC \
+         LIMIT ?1"
+    };
+
     let mut stmt = conn
-        .prepare(
-            "SELECT p.url, p.title, p.visit_count, MAX(h.visit_date) \
-             FROM moz_places p \
-             JOIN moz_historyvisits h ON p.id = h.place_id \
-             WHERE p.url NOT LIKE 'place:%' \
-               AND p.url NOT LIKE 'about:%' \
-             GROUP BY p.id \
-             ORDER BY MAX(h.visit_date) DESC \
-             LIMIT ?1",
-        )
+        .prepare(sql)
         .map_err(|e| ImportError::Parse(format!("prepare: {e}")))?;
 
     let rows = stmt
@@ -145,5 +168,71 @@ mod tests {
             assert!(!e.url.starts_with("place:"));
             assert!(!e.url.starts_with("about:"));
         }
+    }
+
+    #[test]
+    fn uses_indexed_last_visit_date_and_skips_unvisited_bookmarks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("places.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE moz_places (
+                 id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_date INTEGER
+             );
+             CREATE INDEX moz_places_lastvisitdateindex ON moz_places(last_visit_date);
+             INSERT INTO moz_places VALUES (1, 'https://example.com', 'Example', 3, 1718100000000000);
+             INSERT INTO moz_places VALUES (2, 'https://rust-lang.org', 'Rust', 1, 1717000000000000);
+             INSERT INTO moz_places VALUES (3, 'https://unvisited-bookmark.org', 'Bookmark', 0, NULL);
+             INSERT INTO moz_places VALUES (4, 'place:sort=8', NULL, 1, 1719000000000000);
+             INSERT INTO moz_places VALUES (5, 'about:config', NULL, 1, 1719000000000000);",
+        )
+        .unwrap();
+
+        let entries = parse_firefox_history(tmp.path()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].url, "https://example.com");
+        assert!((entries[0].visit_time - 1_718_100_000.0).abs() < 1.0);
+        assert_eq!(entries[1].url, "https://rust-lang.org");
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_firefox_history_indexed_50k() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("places.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA synchronous = OFF;
+             PRAGMA journal_mode = MEMORY;
+             CREATE TABLE moz_places (
+                 id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_date INTEGER
+             );
+             CREATE INDEX moz_places_lastvisitdateindex ON moz_places(last_visit_date);",
+        )
+        .unwrap();
+        let count = 50_000i64;
+        conn.execute_batch("BEGIN").unwrap();
+        {
+            let mut stmt = conn
+                .prepare("INSERT INTO moz_places VALUES (?1, ?2, ?3, 5, ?4)")
+                .unwrap();
+            for i in 1..=count {
+                stmt.execute(rusqlite::params![
+                    i,
+                    format!("https://site-{i:05}.example/"),
+                    format!("Site {i}"),
+                    1_700_000_000_000_000i64 + i * 1_000_000
+                ])
+                .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        drop(conn);
+
+        let t0 = std::time::Instant::now();
+        let entries = parse_firefox_history(tmp.path()).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(entries.len(), count as usize);
+        println!("10WH_BENCH firefox_history_parse places={count} elapsed_ms={elapsed_ms:.2}");
     }
 }

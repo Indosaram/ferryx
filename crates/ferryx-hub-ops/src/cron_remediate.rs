@@ -121,20 +121,20 @@ async fn spend_attempt(
     prior: &str,
     next: &str,
 ) -> Result<bool> {
+    let id_str = id.to_string();
     let mut tx = pool.begin_write().await?;
-    let stored: Option<String> = sqlx::query_scalar(
-        "SELECT detail FROM cron_problems WHERE CAST(id AS INTEGER) = ? AND status = ?",
-    )
-    .bind(id)
-    .bind(status)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT detail FROM cron_problems WHERE id = ? AND status = ?")
+            .bind(&id_str)
+            .bind(status)
+            .fetch_optional(&mut *tx)
+            .await?;
     let mut spent = 0;
     if stored.as_deref() == Some(prior) {
-        spent = sqlx::query("UPDATE cron_problems SET detail = ?, updated_at = ? WHERE CAST(id AS INTEGER) = ? AND status = ? AND detail IS ?")
+        spent = sqlx::query("UPDATE cron_problems SET detail = ?, updated_at = ? WHERE id = ? AND status = ? AND detail IS ?")
             .bind(next)
             .bind(update_stamp())
-            .bind(id)
+            .bind(&id_str)
             .bind(status)
             .bind(prior)
             .execute(&mut *tx)
@@ -156,12 +156,12 @@ async fn record_attempt_outcome(
     status: &str,
 ) -> Result<bool> {
     let written = sqlx::query(
-        "UPDATE cron_problems SET detail = json_remove(?, '$.attempt'), status = ?, updated_at = ? WHERE CAST(id AS INTEGER) = ? AND status NOT IN ('needs_owner', 'ignored') AND json_valid(detail) AND json_extract(detail, '$.attempt') = ?",
+        "UPDATE cron_problems SET detail = json_remove(?, '$.attempt'), status = ?, updated_at = ? WHERE id = ? AND status NOT IN ('needs_owner', 'ignored') AND json_valid(detail) AND json_extract(detail, '$.attempt') = ?",
     )
     .bind(detail)
     .bind(status)
     .bind(update_stamp())
-    .bind(id)
+    .bind(id.to_string())
     .bind(attempt)
     .execute(pool)
     .await?;
@@ -1193,12 +1193,10 @@ fn problem_from(row: ProblemRow) -> Problem {
 }
 
 pub async fn problem(pool: &SqlitePool, id: i64) -> Result<Option<Problem>> {
-    let row: Option<ProblemRow> = sqlx::query_as(&format!(
-        "SELECT {PROBLEM_COLUMNS} WHERE CAST(id AS INTEGER) = ?"
-    ))
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
+    let row: Option<ProblemRow> = sqlx::query_as(&format!("SELECT {PROBLEM_COLUMNS} WHERE id = ?"))
+        .bind(id.to_string())
+        .fetch_optional(pool)
+        .await?;
     Ok(row.map(problem_from))
 }
 
@@ -1276,26 +1274,27 @@ async fn claim_problem(
     detail: &str,
     lane: Option<&str>,
 ) -> Result<u64> {
+    let id_str = id.to_string();
     let mut tx = pool.begin_write().await?;
     // A claim that opens or joins a lane may sit beside a sibling of the same job: the lane is
     // shared, so a repeated failure updates it instead of waiting for it to settle. A claim that
     // reruns straight away has no lane to share, so only one sibling may run at a time.
     let guarded = lane.is_none();
     let sql = if guarded {
-        "UPDATE cron_problems SET status = 'remediating', detail = ?, lane_key = ?, updated_at = ? WHERE CAST(id AS INTEGER) = ? AND status = 'open' AND NOT EXISTS (SELECT 1 FROM cron_problems AS other WHERE other.job_id = cron_problems.job_id AND other.id != cron_problems.id AND other.status = 'remediating')"
+        "UPDATE cron_problems SET status = 'remediating', detail = ?, lane_key = ?, updated_at = ? WHERE id = ? AND status = 'open' AND NOT EXISTS (SELECT 1 FROM cron_problems AS other WHERE other.job_id = cron_problems.job_id AND other.id != cron_problems.id AND other.status = 'remediating')"
     } else {
-        "UPDATE cron_problems SET status = 'remediating', detail = ?, lane_key = ?, updated_at = ? WHERE CAST(id AS INTEGER) = ? AND status = 'open'"
+        "UPDATE cron_problems SET status = 'remediating', detail = ?, lane_key = ?, updated_at = ? WHERE id = ? AND status = 'open'"
     };
     let claimed = sqlx::query(sql)
         .bind(detail)
         .bind(lane)
         .bind(update_stamp())
-        .bind(id)
+        .bind(&id_str)
         .execute(&mut *tx)
         .await?;
     if guarded && claimed.rows_affected() == 0 {
-        let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cron_problems AS p JOIN cron_problems AS sibling ON sibling.job_id = p.job_id AND sibling.id != p.id WHERE CAST(p.id AS INTEGER) = ? AND p.status = 'open' AND sibling.status = 'remediating')")
-            .bind(id)
+        let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cron_problems AS p JOIN cron_problems AS sibling ON sibling.job_id = p.job_id AND sibling.id != p.id WHERE p.id = ? AND p.status = 'open' AND sibling.status = 'remediating')")
+            .bind(&id_str)
             .fetch_one(&mut *tx)
             .await?;
         if blocked {
@@ -1313,9 +1312,9 @@ async fn claim_problem(
 /// Hands a claimed problem back so a later tick retries it, fenced on the detail this attempt
 /// wrote: a problem another verifier already moved on is left alone.
 async fn release_claim(pool: &SqlitePool, id: i64, detail: &str) -> Result<()> {
-    sqlx::query("UPDATE cron_problems SET status = 'open', lane_key = NULL, updated_at = ? WHERE CAST(id AS INTEGER) = ? AND status = 'remediating' AND detail IS ?")
+    sqlx::query("UPDATE cron_problems SET status = 'open', lane_key = NULL, updated_at = ? WHERE id = ? AND status = 'remediating' AND detail IS ?")
         .bind(update_stamp())
-        .bind(id)
+        .bind(id.to_string())
         .bind(detail)
         .execute(pool)
         .await?;
@@ -1570,18 +1569,16 @@ impl Remediator {
                     Opened::Goal { lane_key, .. } => {
                         // The goal's verifier, not an immediate owner ask, decides a publishing
                         // fix: its goal waits for the owner once the fix is staged.
-                        sqlx::query(
-                            "UPDATE cron_problems SET lane_key = ? WHERE CAST(id AS INTEGER) = ?",
-                        )
-                        .bind(&lane_key)
-                        .bind(id)
-                        .execute(&self.pool)
-                        .await?;
+                        sqlx::query("UPDATE cron_problems SET lane_key = ? WHERE id = ?")
+                            .bind(&lane_key)
+                            .bind(id.to_string())
+                            .execute(&self.pool)
+                            .await?;
                         return Ok(());
                     }
                     Opened::NeedsOwner { code, detail } => {
-                        sqlx::query("UPDATE cron_problems SET lane_key = NULL WHERE CAST(id AS INTEGER) = ?")
-                            .bind(id)
+                        sqlx::query("UPDATE cron_problems SET lane_key = NULL WHERE id = ?")
+                            .bind(id.to_string())
                             .execute(&self.pool)
                             .await?;
                         problem.lane_key = None;
@@ -1657,10 +1654,10 @@ impl Remediator {
         let mut detail = Detail::parse(&problem.detail);
         detail.environment = Some(fault.message());
         let mut tx = self.pool.begin_write().await?;
-        let claimed = sqlx::query("UPDATE cron_problems SET status = 'needs_owner', detail = ?, lane_key = NULL, updated_at = ? WHERE CAST(id AS INTEGER) = ? AND status = 'open'")
+        let claimed = sqlx::query("UPDATE cron_problems SET status = 'needs_owner', detail = ?, lane_key = NULL, updated_at = ? WHERE id = ? AND status = 'open'")
             .bind(detail.encode()?)
             .bind(&now)
-            .bind(problem.id)
+            .bind(problem.id.to_string())
             .execute(&mut *tx)
             .await?;
         if claimed.rows_affected() == 0 {
@@ -1729,17 +1726,18 @@ impl Remediator {
             ),
             None => title.clone(),
         };
+        let problem_id_str = problem.id.to_string();
         let mut tx = self.pool.begin_write().await?;
         let escalated = match failure {
-            None => sqlx::query("UPDATE cron_problems SET status = 'needs_owner', updated_at = ? WHERE CAST(id AS INTEGER) = ? AND status != 'fixed'")
+            None => sqlx::query("UPDATE cron_problems SET status = 'needs_owner', updated_at = ? WHERE id = ? AND status != 'fixed'")
                 .bind(&now)
-                .bind(problem.id)
+                .bind(&problem_id_str)
                 .execute(&mut *tx)
                 .await?,
-            Some((detail, attempt)) => sqlx::query("UPDATE cron_problems SET detail = ?, status = 'needs_owner', lane_key = CASE WHEN EXISTS(SELECT 1 FROM lanes WHERE key = cron_problems.lane_key) THEN lane_key ELSE NULL END, updated_at = ? WHERE CAST(id AS INTEGER) = ? AND status != 'fixed' AND (? IS NULL OR (json_valid(detail) AND json_extract(detail, '$.attempt') = ?))")
+            Some((detail, attempt)) => sqlx::query("UPDATE cron_problems SET detail = ?, status = 'needs_owner', lane_key = CASE WHEN EXISTS(SELECT 1 FROM lanes WHERE key = cron_problems.lane_key) THEN lane_key ELSE NULL END, updated_at = ? WHERE id = ? AND status != 'fixed' AND (? IS NULL OR (json_valid(detail) AND json_extract(detail, '$.attempt') = ?))")
                 .bind(detail)
                 .bind(&now)
-                .bind(problem.id)
+                .bind(&problem_id_str)
                 .bind(attempt)
                 .bind(attempt)
                 .execute(&mut *tx)
@@ -1751,27 +1749,23 @@ impl Remediator {
             return Ok(false);
         }
         if failure.is_some() {
-            problem.lane_key = sqlx::query_scalar(
-                "SELECT lane_key FROM cron_problems WHERE CAST(id AS INTEGER) = ?",
-            )
-            .bind(problem.id)
+            problem.lane_key =
+                sqlx::query_scalar("SELECT lane_key FROM cron_problems WHERE id = ?")
+                    .bind(&problem_id_str)
+                    .fetch_one(&mut *tx)
+                    .await?;
+        }
+        let stored: String = sqlx::query_scalar("SELECT detail FROM cron_problems WHERE id = ?")
+            .bind(&problem_id_str)
             .fetch_one(&mut *tx)
             .await?;
-        }
-        let stored: String =
-            sqlx::query_scalar("SELECT detail FROM cron_problems WHERE CAST(id AS INTEGER) = ?")
-                .bind(problem.id)
-                .fetch_one(&mut *tx)
-                .await?;
         let mut detail = Detail::parse(&stored);
         detail.approval_hash = None;
-        sqlx::query(
-            "UPDATE cron_problems SET detail = ?, owner_token = NULL WHERE CAST(id AS INTEGER) = ?",
-        )
-        .bind(detail.encode()?)
-        .bind(problem.id)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("UPDATE cron_problems SET detail = ?, owner_token = NULL WHERE id = ?")
+            .bind(detail.encode()?)
+            .bind(&problem_id_str)
+            .execute(&mut *tx)
+            .await?;
         crate::schedule::upsert_cron_owner_item(
             &mut tx,
             &crate::schedule::CronOwnerItem {
@@ -2078,9 +2072,9 @@ impl Remediator {
         owner_token: &str,
     ) -> Result<Option<RunReceipt>> {
         let stored: Option<String> = sqlx::query_scalar(
-            "SELECT detail FROM cron_problems WHERE CAST(id AS INTEGER) = ? AND status = 'needs_owner'",
+            "SELECT detail FROM cron_problems WHERE id = ? AND status = 'needs_owner'",
         )
-        .bind(id)
+        .bind(id.to_string())
         .fetch_optional(&self.pool)
         .await?;
         let stored = stored
@@ -2107,10 +2101,11 @@ impl Remediator {
     /// Records the owner's approval: `needs_owner` becomes `remediating` with one more attempt.
     /// False when the problem is not awaiting the owner.
     pub async fn claim_owner_approval(&self, id: i64) -> Result<bool> {
+        let id_str = id.to_string();
         let text: Option<String> = sqlx::query_scalar(
-            "SELECT detail FROM cron_problems WHERE CAST(id AS INTEGER) = ? AND status = 'needs_owner'",
+            "SELECT detail FROM cron_problems WHERE id = ? AND status = 'needs_owner'",
         )
-        .bind(id)
+        .bind(&id_str)
         .fetch_optional(&self.pool)
         .await?;
         let Some(text) = text else {
@@ -2121,10 +2116,10 @@ impl Remediator {
         // Approval after an exhausted budget grants exactly one more attempt.
         detail.reruns = detail.reruns.min(MAX_RERUNS.saturating_sub(1));
         detail.approval_hash = None;
-        let taken = sqlx::query("UPDATE cron_problems SET detail = ?, status = 'remediating', updated_at = ? WHERE CAST(id AS INTEGER) = ? AND status = 'needs_owner'")
+        let taken = sqlx::query("UPDATE cron_problems SET detail = ?, status = 'remediating', updated_at = ? WHERE id = ? AND status = 'needs_owner'")
             .bind(detail.encode()?)
             .bind(update_stamp())
-            .bind(id)
+            .bind(&id_str)
             .execute(&self.pool)
             .await?;
         Ok(taken.rows_affected() > 0)
@@ -2389,7 +2384,9 @@ impl Runtime for HubRuntime {
         };
         #[cfg(any(feature = "hub-slack", feature = "hub-voice"))]
         {
-            let response = reqwest::Client::new()
+            static QUOTA_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+            let client = QUOTA_CLIENT.get_or_init(reqwest::Client::new);
+            let response = client
                 .get(url)
                 .timeout(std::time::Duration::from_secs(10))
                 .send()
@@ -2965,12 +2962,12 @@ pub async fn follow_goals(pool: &SqlitePool) -> Result<usize> {
         }
         let written = sqlx::query(
             "UPDATE cron_problems SET status = ?, detail = ?, updated_at = ?
-              WHERE CAST(id AS INTEGER) = ? AND status = ? AND detail IS ?",
+              WHERE id = ? AND status = ? AND detail IS ?",
         )
         .bind(next)
         .bind(detail.encode()?)
         .bind(update_stamp())
-        .bind(id)
+        .bind(id.to_string())
         .bind(&status)
         .bind(&stored)
         .execute(pool)

@@ -23,7 +23,7 @@ import { cn } from "../lib/cn";
 import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
-import { isAbsoluteRemotePath, isListedPane, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
+import { isListedPane, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { sessionLabels } from "./sessionLabel";
 import { HOST_UNKNOWN, userFacingError } from "./userFacingError";
 import { useBoundedRead } from "./useBoundedRead";
@@ -239,24 +239,71 @@ export function assignSessionsToWorktrees(
   nodes: readonly SidebarWorktreeNode[],
 ): Map<string, RemoteSessionInventoryEntry[]> {
   const owned = new Map<string, RemoteSessionInventoryEntry[]>();
-  const rows = nodes.map((node) => ({ node, path: normalizeRemotePath(node.path) }));
-  const ownRow = (entry: RemoteSessionInventoryEntry) =>
-    rows.find(({ node }) => node.workspaceId === entry.workspaceId && node.worktreeSlug === (entry.worktreeSlug ?? null));
-  for (const entry of sessions ?? []) {
-    if (!isListedPane(entry)) continue;
-    let owner = entry.worktreeSlug !== null ? ownRow(entry) : undefined;
-    if (!owner && isAbsoluteRemotePath(entry.cwd)) {
-      for (const row of rows) {
-        if (row.path && isPathWithinWorktree(entry.cwd, row.path) && (!owner?.path || row.path.length > owner.path.length)) {
-          owner = row;
+  if (!sessions || sessions.length === 0 || nodes.length === 0) return owned;
+
+  type IndexedRow = { readonly node: SidebarWorktreeNode; readonly path: string | null };
+  const byWsSlug = new Map<string, IndexedRow>();
+  const byPath = new Map<string, IndexedRow>();
+  const wsSlugKey = (workspaceId: string, worktreeSlug: string | null) =>
+    worktreeSlug === null ? `${workspaceId}\u0000` : `${workspaceId}\u0001${worktreeSlug}`;
+
+  for (const node of nodes) {
+    const path = normalizeRemotePath(node.path);
+    const row: IndexedRow = { node, path };
+    const slugKey = wsSlugKey(node.workspaceId, node.worktreeSlug);
+    if (!byWsSlug.has(slugKey)) byWsSlug.set(slugKey, row);
+    if (path && !byPath.has(path)) byPath.set(path, row);
+  }
+
+  const findDeepestAncestor = (normCwd: string): IndexedRow | undefined => {
+    let candidate: string | null = normCwd;
+    while (candidate !== null) {
+      const hit = byPath.get(candidate);
+      if (hit) return hit;
+      if (candidate === "/" || /^[a-z]:\/$/.test(candidate)) break;
+      const slash = candidate.lastIndexOf("/");
+      if (slash < 0) break;
+      if (slash === 0) {
+        candidate = "/";
+      } else if (slash === 2 && candidate[1] === ":") {
+        candidate = candidate.slice(0, 3);
+      } else if (candidate.startsWith("//") && slash === 1) {
+        candidate = "/";
+      } else {
+        const parent = candidate.slice(0, slash);
+        if (parent.startsWith("//")) {
+          const shareSlash = parent.indexOf("/", 2);
+          if (shareSlash > 2 && parent.lastIndexOf("/") === shareSlash) {
+            const uncRoot = byPath.get(`${parent}/`);
+            if (uncRoot) return uncRoot;
+          }
         }
+        candidate = parent;
       }
     }
-    owner ??= ownRow(entry);
+    return undefined;
+  };
+
+  for (const entry of sessions) {
+    if (!isListedPane(entry)) continue;
+    let owner =
+      entry.worktreeSlug !== null
+        ? byWsSlug.get(wsSlugKey(entry.workspaceId, entry.worktreeSlug))
+        : undefined;
+    if (!owner && byPath.size > 0 && entry.cwd) {
+      const normCwd = normalizeRemotePath(entry.cwd);
+      if (normCwd !== null && (normCwd.startsWith("/") || /^[a-z]:\//.test(normCwd))) {
+        owner = findDeepestAncestor(normCwd);
+      }
+    }
+    owner ??= byWsSlug.get(wsSlugKey(entry.workspaceId, entry.worktreeSlug ?? null));
     if (!owner) continue;
-    const list = owned.get(owner.node.key) ?? [];
+    let list = owned.get(owner.node.key);
+    if (!list) {
+      list = [];
+      owned.set(owner.node.key, list);
+    }
     list.push(entry);
-    owned.set(owner.node.key, list);
   }
   const rank = (entry: RemoteSessionInventoryEntry) => {
     if (entry.activityState === "waiting") return 0;
@@ -264,7 +311,9 @@ export function assignSessionsToWorktrees(
     if (isAgentSession(entry)) return 2;
     return 3;
   };
-  for (const list of owned.values()) list.sort((a, b) => rank(a) - rank(b));
+  for (const list of owned.values()) {
+    if (list.length > 1) list.sort((a, b) => rank(a) - rank(b));
+  }
   return owned;
 }
 
@@ -653,7 +702,8 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
             const status = sessionStatus(session);
             const logo = resolveAgentLogo(session.agentType);
             const rowTitle = labels[index]!;
-            const showNodeLabel = Boolean(nodeLabel) && nodeLabel !== projectLabel && nodeLabel !== rowTitle;
+            // Its threads are listed together: the first one names the worktree for all of them.
+            const showNodeLabel = index === 0 && Boolean(nodeLabel) && nodeLabel !== projectLabel && nodeLabel !== rowTitle;
             return (
               <Fragment key={session.sessionId}>
                 {index > 0 ? <Hairline /> : null}

@@ -29,6 +29,15 @@ const HOME_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 const CALENDARS_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:resourcetype/><d:displayname/><c:supported-calendar-component-set/></d:prop></d:propfind>"#;
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+type DiscoveryCacheKey = (String, String, String);
+static DISCOVERY_CACHE: LazyLock<Mutex<HashMap<DiscoveryCacheKey, (Instant, Vec<String>)>>> =
+    LazyLock::new(Default::default);
+
 pub struct CaldavCalendar {
     connection_id: String,
     base: String,
@@ -119,10 +128,104 @@ impl CaldavCalendar {
             .map_err(|error| CalendarError::Invalid(format!("bad CalDAV URL: {error}")))
     }
 
+    fn discovery_cache_key(&self) -> DiscoveryCacheKey {
+        (
+            self.connection_id.clone(),
+            self.base.clone(),
+            self.username.clone(),
+        )
+    }
+
+    pub(crate) fn invalidate_discovery_cache(&self) {
+        let key = self.discovery_cache_key();
+        DISCOVERY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    async fn list_collection_events(
+        &self,
+        collection: &str,
+        body: &str,
+        window: &TimeWindow,
+    ) -> Result<Vec<CalendarEvent>> {
+        let response = match self
+            .send(
+                "REPORT",
+                collection,
+                Some("1"),
+                Some(("application/xml; charset=utf-8", body.as_bytes().to_vec())),
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err(
+                err @ CalendarError::Http {
+                    status: 404 | 410, ..
+                },
+            ) => {
+                self.invalidate_discovery_cache();
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        let tree = xml::parse(&response.text())?;
+        let mut out = Vec::new();
+        for item in tree.all("response") {
+            let (Some(href), Some(data)) = (item.text_of("href"), item.text_of("calendar-data"))
+            else {
+                continue;
+            };
+            let href = self.join(collection, &href)?;
+            for mut event in parse_events(
+                &data,
+                window,
+                ProviderKind::Caldav,
+                &self.connection_id,
+                collection,
+            )? {
+                event.event_id = match event
+                    .event_id
+                    .rsplit_once('@')
+                    .filter(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+                {
+                    Some((_, at)) => format!("{href}#{at}"),
+                    None => href.clone(),
+                };
+                out.push(event);
+            }
+        }
+        Ok(out)
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self {
+            connection_id: self.connection_id.clone(),
+            base: self.base.clone(),
+            username: self.username.clone(),
+            calendars: self.calendars.clone(),
+            secrets: self.secrets.clone(),
+            http: self.http.clone(),
+        }
+    }
+
     /// The calendar collections to read: the connection's own, or the discovered ones.
+    /// Discovery results are cached in-memory for 15 minutes and invalidated on HTTP 404/410.
     pub async fn collections(&self) -> Result<Vec<String>> {
         if !self.calendars.is_empty() {
             return Ok(self.calendars.clone());
+        }
+        let cache_key = self.discovery_cache_key();
+        if let Some((cached_at, cached)) = DISCOVERY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            if cached_at.elapsed() < DISCOVERY_CACHE_TTL {
+                return Ok(cached);
+            }
         }
         let principal = self.propfind(&self.base, "0", PRINCIPAL_BODY).await?;
         let principal = principal
@@ -163,6 +266,10 @@ impl CaldavCalendar {
                 found.push(self.join(&home, &href)?);
             }
         }
+        DISCOVERY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, (Instant::now(), found.clone()));
         Ok(found)
     }
 
@@ -191,6 +298,7 @@ impl CalendarProvider for CaldavCalendar {
     }
 
     async fn list_events(&self, window: &TimeWindow) -> Result<Vec<CalendarEvent>> {
+        const MAX_CONCURRENT_COLLECTIONS: usize = 6;
         let body = format!(
             r#"<?xml version="1.0" encoding="utf-8"?>
 <c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
@@ -201,41 +309,35 @@ impl CalendarProvider for CaldavCalendar {
             window.start.format("%Y%m%dT%H%M%SZ"),
             window.end.format("%Y%m%dT%H%M%SZ")
         );
+        let collections = self.collections().await?;
         let mut out = Vec::new();
-        for collection in self.collections().await? {
-            let response = self
-                .send(
-                    "REPORT",
-                    &collection,
-                    Some("1"),
-                    Some(("application/xml; charset=utf-8", body.clone().into_bytes())),
-                )
-                .await?;
-            let tree = xml::parse(&response.text())?;
-            for item in tree.all("response") {
-                let (Some(href), Some(data)) =
-                    (item.text_of("href"), item.text_of("calendar-data"))
-                else {
-                    continue;
-                };
-                let href = self.join(&collection, &href)?;
-                for mut event in parse_events(
-                    &data,
-                    window,
-                    ProviderKind::Caldav,
-                    &self.connection_id,
-                    &collection,
-                )? {
-                    event.event_id = match event
-                        .event_id
-                        .rsplit_once('@')
-                        .filter(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).is_ok())
-                    {
-                        Some((_, at)) => format!("{href}#{at}"),
-                        None => href.clone(),
-                    };
-                    out.push(event);
-                }
+        if collections.len() <= 1 {
+            for collection in collections {
+                out.extend(
+                    self.list_collection_events(&collection, &body, window)
+                        .await?,
+                );
+            }
+        } else {
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_COLLECTIONS));
+            let mut join_set = tokio::task::JoinSet::new();
+            for collection in collections {
+                let handle = self.clone_handle();
+                let body = body.clone();
+                let window = window.clone();
+                let permit_sem = Arc::clone(&semaphore);
+                join_set.spawn(async move {
+                    let _permit = permit_sem.acquire_owned().await;
+                    handle
+                        .list_collection_events(&collection, &body, &window)
+                        .await
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                let events = joined.map_err(|error| {
+                    CalendarError::Invalid(format!("calendar task failed: {error}"))
+                })??;
+                out.extend(events);
             }
         }
         out.sort_by_key(|event| event.start);
@@ -472,5 +574,75 @@ mod tests {
             missing.list_events(&window()).await,
             Err(CalendarError::NotConnected(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn discovery_cache_reuses_collections_and_invalidates_on_404() {
+        let http = Arc::new(
+            discovering()
+                .once(
+                    "PROPFIND",
+                    BASE,
+                    207,
+                    include_str!("../../tests/fixtures/caldav_principal.xml"),
+                )
+                .once(
+                    "PROPFIND",
+                    "https://caldav.example.com/123/principal/",
+                    207,
+                    include_str!("../../tests/fixtures/caldav_home.xml"),
+                )
+                .once(
+                    "PROPFIND",
+                    "https://caldav.example.com/123/calendars/",
+                    207,
+                    include_str!("../../tests/fixtures/caldav_calendars.xml"),
+                )
+                .on(
+                    "REPORT",
+                    "https://caldav.example.com/123/calendars/work/",
+                    404,
+                    "not found",
+                ),
+        );
+        let store = secrets();
+        store
+            .store(&secret_account("caldav-cache-test"), b"app-specific-pw")
+            .unwrap();
+        let caldav = CaldavCalendar::new(
+            "caldav-cache-test",
+            BASE,
+            "u",
+            Vec::new(),
+            store,
+            http.clone(),
+        );
+        caldav.invalidate_discovery_cache();
+
+        let first = caldav.collections().await.unwrap();
+        let second = caldav.collections().await.unwrap();
+        assert_eq!(first, second);
+        let propfinds_before = http
+            .requests()
+            .iter()
+            .filter(|r| r.method == "PROPFIND")
+            .count();
+        assert_eq!(propfinds_before, 3, "second collections() must hit cache");
+
+        // HTTP 404 on REPORT invalidates the cached discovery entry.
+        let err = caldav.list_events(&window()).await;
+        assert!(matches!(err, Err(CalendarError::Http { status: 404, .. })));
+
+        let _ = caldav.collections().await.unwrap();
+        let propfinds_after = http
+            .requests()
+            .iter()
+            .filter(|r| r.method == "PROPFIND")
+            .count();
+        assert_eq!(
+            propfinds_after, 6,
+            "404 on REPORT must invalidate discovery cache"
+        );
+        caldav.invalidate_discovery_cache();
     }
 }

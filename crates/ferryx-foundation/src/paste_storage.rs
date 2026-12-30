@@ -165,6 +165,10 @@ pub fn save_paste_chunk(
     save_paste_chunk_in_dir(&dir, upload_id, file_name, chunk_index, total_chunks, data)
 }
 
+const MAX_CACHED_UPLOAD_FDS: usize = 16;
+const PRUNE_THROTTLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+const MAX_PRUNE_TRACKED_DIRS: usize = 64;
+
 #[derive(Debug)]
 struct DropUploadPending {
     created_at: std::time::Instant,
@@ -173,11 +177,64 @@ struct DropUploadPending {
     total_bytes: u64,
     received_chunks: std::collections::HashSet<u32>,
     received_bytes: u64,
+    file: Option<std::sync::Arc<std::fs::File>>,
 }
 
 static DROP_UPLOAD_STORE: parking_lot::Mutex<
     Option<std::collections::HashMap<(std::path::PathBuf, String), DropUploadPending>>,
 > = parking_lot::Mutex::new(None);
+
+static LAST_PRUNE_BY_DIR: parking_lot::Mutex<
+    Option<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
+> = parking_lot::Mutex::new(None);
+
+fn should_prune_dir(dir: &std::path::Path, now: std::time::Instant) -> bool {
+    let mut guard = LAST_PRUNE_BY_DIR.lock();
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if let Some(&last) = map.get(dir) {
+        if now.saturating_duration_since(last) < PRUNE_THROTTLE_INTERVAL {
+            return false;
+        }
+    }
+    if !map.contains_key(dir) && map.len() >= MAX_PRUNE_TRACKED_DIRS {
+        if let Some(oldest) = map.iter().min_by_key(|(_, &ts)| ts).map(|(k, _)| k.clone()) {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(dir.to_path_buf(), now);
+    true
+}
+
+fn write_all_at_offset(file: &std::fs::File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(data, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut written = 0usize;
+        while written < data.len() {
+            let n = file.seek_write(&data[written..], offset + written as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole paste chunk",
+                ));
+            }
+            written += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Seek, Write};
+        let mut cloned = file.try_clone()?;
+        cloned.seek(std::io::SeekFrom::Start(offset))?;
+        cloned.write_all(data)
+    }
+}
 
 pub struct PasteUploadDestination<'a> {
     pub dir: &'a std::path::Path,
@@ -215,105 +272,147 @@ pub fn save_paste_chunk_v2_in_dir(
         ));
     }
 
-    std::fs::create_dir_all(dir)
-        .map_err(|e| IpcError::internal(format!("Failed to create paste directory: {e}")))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-
     let staging_dir = dir.join(upload_id);
-    std::fs::create_dir_all(&staging_dir)
-        .map_err(|e| IpcError::internal(format!("Failed to create staging directory: {e}")))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(0o700));
-    }
-
     let staging_path = staging_dir.join(".upload.staging");
     let final_path = staging_dir.join(file_name);
-
-    if final_path.is_file() {
-        if let Ok(meta) = final_path.metadata() {
-            if meta.len() == total_bytes {
-                return Ok(Some(final_path));
-            }
-        }
-    }
-
-    // Write chunk at exact offset
-    {
-        use std::io::Seek;
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&staging_path)
-            .map_err(|e| IpcError::internal(format!("Failed to open staging file: {e}")))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
-
-        file.seek(std::io::SeekFrom::Start(offset))
-            .map_err(|e| IpcError::internal(format!("Failed to seek staging file: {e}")))?;
-        file.write_all(data)
-            .map_err(|e| IpcError::internal(format!("Failed to write chunk: {e}")))?;
-        file.flush()
-            .map_err(|e| IpcError::internal(format!("Failed to flush chunk: {e}")))?;
-    }
-
-    // Register receipt in assembly store
     let key = (dir.to_path_buf(), upload_id.to_string());
-    let mut guard = DROP_UPLOAD_STORE.lock();
-    let map = guard.get_or_insert_with(std::collections::HashMap::new);
-
-    // Evict entries older than 30 minutes
     let now = std::time::Instant::now();
     let thirty_mins = std::time::Duration::from_secs(30 * 60);
-    map.retain(|_, v| now.duration_since(v.created_at) < thirty_mins);
 
-    let entry = map.entry(key.clone()).or_insert_with(|| {
-        prune_old_paste_files(dir);
-        DropUploadPending {
-            created_at: now,
-            file_name: file_name.to_string(),
-            total_chunks,
-            total_bytes,
-            received_chunks: std::collections::HashSet::new(),
-            received_bytes: 0,
+    // Fast lookup: reuse cached open FD for active uploads without redundant mkdir/chmod/open.
+    let (is_known_upload, cached_file) = {
+        let mut guard = DROP_UPLOAD_STORE.lock();
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        map.retain(|_, v| now.duration_since(v.created_at) < thirty_mins);
+        if let Some(entry) = map.get(&key) {
+            if entry.file_name != file_name
+                || entry.total_chunks != total_chunks
+                || entry.total_bytes != total_bytes
+            {
+                map.remove(&key);
+                drop(guard);
+                let _ = std::fs::remove_file(&staging_path);
+                return Err(invalid_arg(
+                    "Inconsistent metadata across chunks for upload ID",
+                ));
+            }
+            (true, entry.file.clone())
+        } else {
+            (false, None)
         }
-    });
+    };
 
-    if entry.file_name != file_name
-        || entry.total_chunks != total_chunks
-        || entry.total_bytes != total_bytes
-    {
-        map.remove(&key);
-        let _ = std::fs::remove_file(&staging_path);
-        return Err(invalid_arg(
-            "Inconsistent metadata across chunks for upload ID",
-        ));
+    let file = match cached_file {
+        Some(file) => file,
+        None => {
+            if !is_known_upload {
+                if final_path.is_file() {
+                    if let Ok(meta) = final_path.metadata() {
+                        if meta.len() == total_bytes {
+                            return Ok(Some(final_path));
+                        }
+                    }
+                }
+                std::fs::create_dir_all(dir).map_err(|e| {
+                    IpcError::internal(format!("Failed to create paste directory: {e}"))
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+                std::fs::create_dir_all(&staging_dir).map_err(|e| {
+                    IpcError::internal(format!("Failed to create staging directory: {e}"))
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &staging_dir,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).truncate(false).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let opened = options
+                .open(&staging_path)
+                .map_err(|e| IpcError::internal(format!("Failed to open staging file: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = opened.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            std::sync::Arc::new(opened)
+        }
+    };
+
+    // Positional write completely off the DROP_UPLOAD_STORE mutex (safe for out-of-order chunks).
+    write_all_at_offset(&file, data, offset)
+        .map_err(|e| IpcError::internal(format!("Failed to write chunk: {e}")))?;
+
+    // Register receipt in assembly store.
+    let (inserted_new, is_complete) = {
+        let mut guard = DROP_UPLOAD_STORE.lock();
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        map.retain(|_, v| now.duration_since(v.created_at) < thirty_mins);
+
+        let cached_fd_count = map.values().filter(|v| v.file.is_some()).count();
+        let mut inserted = false;
+        let entry = map.entry(key.clone()).or_insert_with(|| {
+            inserted = true;
+            DropUploadPending {
+                created_at: now,
+                file_name: file_name.to_string(),
+                total_chunks,
+                total_bytes,
+                received_chunks: std::collections::HashSet::new(),
+                received_bytes: 0,
+                file: (cached_fd_count < MAX_CACHED_UPLOAD_FDS)
+                    .then(|| std::sync::Arc::clone(&file)),
+            }
+        });
+
+        if entry.file_name != file_name
+            || entry.total_chunks != total_chunks
+            || entry.total_bytes != total_bytes
+        {
+            map.remove(&key);
+            drop(guard);
+            drop(file);
+            let _ = std::fs::remove_file(&staging_path);
+            return Err(invalid_arg(
+                "Inconsistent metadata across chunks for upload ID",
+            ));
+        }
+
+        if entry.received_chunks.insert(chunk_index) {
+            entry.received_bytes = entry.received_bytes.saturating_add(data.len() as u64);
+        }
+
+        let complete = entry.received_chunks.len() == entry.total_chunks as usize
+            && entry.received_bytes == entry.total_bytes;
+
+        if complete {
+            map.remove(&key);
+        }
+        (inserted, complete)
+    };
+
+    // Release our handle before pruning or renaming (required on Windows before rename).
+    drop(file);
+
+    // Throttled stale-file pruning runs completely outside DROP_UPLOAD_STORE.
+    if inserted_new && should_prune_dir(dir, now) {
+        prune_old_paste_files(dir);
     }
-
-    if entry.received_chunks.insert(chunk_index) {
-        entry.received_bytes = entry.received_bytes.saturating_add(data.len() as u64);
-    }
-
-    let is_complete = entry.received_chunks.len() == entry.total_chunks as usize
-        && entry.received_bytes == entry.total_bytes;
 
     if is_complete {
-        map.remove(&key);
-        drop(guard);
-
         let actual_len = std::fs::metadata(&staging_path)
             .map_err(|e| IpcError::internal(format!("Failed to read staging metadata: {e}")))?
             .len();
@@ -618,5 +717,137 @@ mod tests {
         assert!(legacy.starts_with("u1234567_"));
         assert!(legacy.ends_with(".pdf"));
         assert!(validate_paste_file_name(&legacy).is_ok());
+    }
+
+    #[test]
+    fn save_paste_chunk_v2_caps_cached_fds_and_handles_many_concurrent_uploads() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("ferryx-paste-fd-cap");
+        let upload_count = MAX_CACHED_UPLOAD_FDS + 6;
+
+        // Open chunk 0 for more simultaneous uploads than MAX_CACHED_UPLOAD_FDS.
+        for i in 0..upload_count {
+            let upload_id = format!("cap-upload-{i:03}");
+            let res = save_paste_chunk_v2_in_dir(
+                PasteUploadDestination {
+                    dir: &dir,
+                    upload_id: &upload_id,
+                },
+                "blob.bin",
+                0,
+                2,
+                0,
+                8,
+                b"abcd",
+            )
+            .expect("chunk 0 ok");
+            assert_eq!(res, None);
+        }
+
+        // Verify cached FD count stays strictly bounded.
+        let cached_fds = {
+            let guard = DROP_UPLOAD_STORE.lock();
+            guard
+                .as_ref()
+                .map(|m| m.values().filter(|v| v.file.is_some()).count())
+                .unwrap_or(0)
+        };
+        assert!(
+            cached_fds <= MAX_CACHED_UPLOAD_FDS,
+            "cached FDs ({cached_fds}) must not exceed cap ({MAX_CACHED_UPLOAD_FDS})"
+        );
+
+        // Finalize all uploads (including uncached ones) and verify exact payload bytes.
+        for i in 0..upload_count {
+            let upload_id = format!("cap-upload-{i:03}");
+            let final_path = save_paste_chunk_v2_in_dir(
+                PasteUploadDestination {
+                    dir: &dir,
+                    upload_id: &upload_id,
+                },
+                "blob.bin",
+                1,
+                2,
+                4,
+                8,
+                b"efgh",
+            )
+            .expect("chunk 1 ok")
+            .expect("finalized");
+            assert_eq!(std::fs::read(&final_path).unwrap(), b"abcdefgh");
+        }
+    }
+
+    #[test]
+    fn save_paste_chunk_v2_prunes_stale_entries_off_lock_and_throttles() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("ferryx-paste-prune");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let stale = dir.join("ancient.bin");
+        std::fs::write(&stale, b"stale").expect("write stale");
+        let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+
+        let finalized = save_paste_chunk_v2_in_dir(
+            PasteUploadDestination {
+                dir: &dir,
+                upload_id: "prune-u1",
+            },
+            "fresh.bin",
+            0,
+            1,
+            0,
+            5,
+            b"hello",
+        )
+        .expect("upload succeeds")
+        .expect("finalized");
+        assert_eq!(std::fs::read(&finalized).unwrap(), b"hello");
+        assert!(!stale.exists(), "first upload in dir prunes stale files");
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_save_paste_chunk_v2_30mb() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("ferryx-paste-bench");
+        let chunk_size = 64 * 1024usize;
+        let total_chunks = 480u32;
+        let total_bytes = (chunk_size as u64) * (total_chunks as u64);
+        let chunk = vec![0x5Au8; chunk_size];
+
+        let t0 = std::time::Instant::now();
+        let mut final_path = None;
+        for idx in 0..total_chunks {
+            let offset = (idx as u64) * (chunk_size as u64);
+            let res = save_paste_chunk_v2_in_dir(
+                PasteUploadDestination {
+                    dir: &dir,
+                    upload_id: "bench-30mb-upload",
+                },
+                "payload.bin",
+                idx,
+                total_chunks,
+                offset,
+                total_bytes,
+                &chunk,
+            )
+            .expect("chunk ok");
+            if let Some(p) = res {
+                final_path = Some(p);
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let final_path = final_path.expect("finalized 30 MiB upload");
+        assert_eq!(std::fs::metadata(&final_path).unwrap().len(), total_bytes);
+
+        println!(
+            "10WH_BENCH paste_storage_v2_30mb chunks={total_chunks} bytes={total_bytes} elapsed_ms={elapsed_ms:.2}"
+        );
     }
 }

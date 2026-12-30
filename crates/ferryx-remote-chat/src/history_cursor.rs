@@ -17,6 +17,7 @@
 //! calls were never observed (the only local chat has none); see the parity report's UNSETTLED
 //! list.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::Value;
@@ -43,6 +44,11 @@ pub fn parse_reference_cursor_history(
 /// Compile-time proof that the lane satisfies the frozen signature.
 const _: ReferenceHistoryParser = parse_reference_cursor_history;
 
+/// Maximum number of blob IDs queried in a single `WHERE id IN (?, ...)` batch.
+/// Safely below SQLite's `SQLITE_MAX_VARIABLE_NUMBER` default (999).
+const BLOB_QUERY_CHUNK: usize = 500;
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
 /// One chat's messages, in the root tree's order, one JSON line each. Synchronous: the caller
 /// runs it off the reactor.
 pub fn cursor_store_projection(db: &Path) -> Result<String, String> {
@@ -60,13 +66,42 @@ pub fn cursor_store_projection(db: &Path) -> Result<String, String> {
         })
         .map_err(|error| format!("the chat has no meta row: {error}"))?;
     let root = cursor_meta_root(&meta).ok_or("the meta row names no latestRootBlobId")?;
-    cursor_projection(&root, |id| {
-        connection
-            .query_row("SELECT data FROM blobs WHERE id = ?1", [id], |row| {
-                row.get::<_, Vec<u8>>(0)
-            })
-            .ok()
-    })
+    let node: Vec<u8> = connection
+        .query_row("SELECT data FROM blobs WHERE id = ?1", [&root], |row| {
+            row.get(0)
+        })
+        .map_err(|_| format!("the root blob {root} is missing"))?;
+    let children = tree_children(&node).ok_or("the root blob is not a tree node")?;
+    let mut projection = String::new();
+    let mut fetched: HashMap<String, Vec<u8>> = HashMap::new();
+    for chunk in children.chunks(BLOB_QUERY_CHUNK) {
+        let mut sql = String::with_capacity(38 + chunk.len() * 2);
+        sql.push_str("SELECT id, data FROM blobs WHERE id IN (");
+        for idx in 0..chunk.len() {
+            if idx > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+        }
+        sql.push(')');
+        fetched.clear();
+        if let Ok(mut stmt) = connection.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    fetched.insert(row.0, row.1);
+                }
+            }
+        }
+        for child in chunk {
+            let Some(data) = fetched.get(child) else {
+                continue;
+            };
+            append_cursor_message(&mut projection, data);
+        }
+    }
+    Ok(projection)
 }
 
 /// The `latestRootBlobId` of the hex-encoded JSON in `meta` key `0`.
@@ -89,16 +124,29 @@ pub fn cursor_projection(
         let Some(data) = blob(&child) else {
             continue;
         };
-        let Ok(message) = serde_json::from_slice::<Value>(&data) else {
-            continue;
-        };
-        if message.get("role").and_then(Value::as_str).is_none() {
-            continue;
-        }
-        projection.push_str(&message.to_string());
-        projection.push('\n');
+        append_cursor_message(&mut projection, &data);
     }
     Ok(projection)
+}
+
+fn append_cursor_message(projection: &mut String, data: &[u8]) {
+    let Ok(message) = serde_json::from_slice::<Value>(data) else {
+        return;
+    };
+    if message.get("role").and_then(Value::as_str).is_none() {
+        return;
+    }
+    projection.push_str(&message.to_string());
+    projection.push('\n');
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX_LOWER[(byte >> 4) as usize] as char);
+        out.push(HEX_LOWER[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// A tree node's field-1 entries that are 32-byte ids, as lowercase hex, in order. `None` when
@@ -108,7 +156,7 @@ fn tree_children(node: &[u8]) -> Option<Vec<String>> {
         length_delimited_fields(node)?
             .into_iter()
             .filter(|(field, value)| *field == 1 && value.len() == 32)
-            .map(|(_, value)| value.iter().map(|byte| format!("{byte:02x}")).collect())
+            .map(|(_, value)| encode_hex_lower(value))
             .collect(),
     )
 }
@@ -280,8 +328,6 @@ pub fn user_query(message: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::types::ReferenceTurnRole;
 
@@ -456,5 +502,148 @@ mod tests {
                 .output_tokens,
             Some(3)
         );
+    }
+
+    fn encode_tree_node(child_hashes: &[[u8; 32]]) -> Vec<u8> {
+        let mut node = Vec::with_capacity(child_hashes.len() * 34);
+        for hash in child_hashes {
+            // Field 1, wire type 2 (length-delimited): tag = (1 << 3) | 2 = 0x0a, length = 32.
+            node.push(0x0a);
+            node.push(32);
+            node.extend_from_slice(hash);
+        }
+        node
+    }
+
+    #[test]
+    fn encode_hex_lower_matches_format_all_byte_values() {
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let expected: String = all_bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(encode_hex_lower(&all_bytes), expected);
+        assert_eq!(encode_hex_lower(&[]), "");
+    }
+
+    #[test]
+    fn cursor_store_projection_chunked_preserves_order_duplicates_and_skips_missing_or_corrupt() {
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-cursor-chunked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db = dir.join("store.db");
+
+        // Build >2 chunks (1,250 children) including duplicates, missing blobs, invalid JSON,
+        // and JSON objects missing `role`.
+        let total_children = 1_250usize;
+        let mut child_hashes = Vec::with_capacity(total_children);
+        let mut blobs = HashMap::<String, Vec<u8>>::new();
+        for i in 0..total_children {
+            // Repeat index 7 at index 600 to verify duplicate child IDs across chunk boundaries.
+            let effective = if i == 600 { 7 } else { i };
+            let mut hash = [0u8; 32];
+            hash[0..8].copy_from_slice(&(effective as u64).to_be_bytes());
+            hash[31] = (effective & 0xff) as u8;
+            let hex = encode_hex_lower(&hash);
+            child_hashes.push(hash);
+
+            if effective % 11 == 0 {
+                // Missing blob: intentionally not inserted.
+                continue;
+            }
+            let payload = if effective % 13 == 0 {
+                b"not-valid-json".to_vec()
+            } else if effective % 17 == 0 {
+                br#"{"content":"no role field"}"#.to_vec()
+            } else {
+                format!(r#"{{"role":"assistant","content":"msg-{effective}"}}"#).into_bytes()
+            };
+            blobs.insert(hex, payload);
+        }
+
+        let root_hash = [0xab; 32];
+        let root_id = encode_hex_lower(&root_hash);
+        let root_node = encode_tree_node(&child_hashes);
+        blobs.insert(root_id.clone(), root_node);
+        let meta_json = format!(r#"{{"latestRootBlobId":"{root_id}"}}"#);
+        let meta_hex = encode_hex_lower(meta_json.as_bytes());
+
+        {
+            let connection = rusqlite::Connection::open(&db).expect("open db");
+            connection
+                .execute_batch(
+                    "CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);
+                     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);",
+                )
+                .expect("schema");
+            connection
+                .execute("INSERT INTO meta VALUES ('0', ?1)", [&meta_hex])
+                .expect("meta");
+            let mut stmt = connection
+                .prepare("INSERT INTO blobs VALUES (?1, ?2)")
+                .expect("prepare");
+            for (id, data) in &blobs {
+                stmt.execute(rusqlite::params![id, data]).expect("insert");
+            }
+        }
+
+        let expected =
+            cursor_projection(&root_id, |id| blobs.get(id).cloned()).expect("reference projection");
+        let actual = cursor_store_projection(&db).expect("chunked projection");
+        assert_eq!(actual, expected);
+        assert!(actual.lines().count() > 900);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_cursor_store_projection() {
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-cursor-bench-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db = dir.join("store.db");
+        let count = 2_500usize;
+        let mut child_hashes = Vec::with_capacity(count);
+        let root_id = encode_hex_lower(&[0xcd; 32]);
+        let meta_hex =
+            encode_hex_lower(format!(r#"{{"latestRootBlobId":"{root_id}"}}"#).as_bytes());
+        {
+            let mut connection = rusqlite::Connection::open(&db).expect("open db");
+            connection
+                .execute_batch(
+                    "CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);
+                     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);",
+                )
+                .expect("schema");
+            let tx = connection.transaction().expect("tx");
+            tx.execute("INSERT INTO meta VALUES ('0', ?1)", [&meta_hex])
+                .expect("meta");
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO blobs VALUES (?1, ?2)")
+                    .expect("prepare");
+                for i in 0..count {
+                    let mut hash = [0u8; 32];
+                    hash[0..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    let id = encode_hex_lower(&hash);
+                    child_hashes.push(hash);
+                    let payload = format!(r#"{{"role":"assistant","content":"message {i}"}}"#);
+                    stmt.execute(rusqlite::params![id, payload.as_bytes()])
+                        .expect("blob");
+                }
+                let root_node = encode_tree_node(&child_hashes);
+                stmt.execute(rusqlite::params![&root_id, root_node])
+                    .expect("root");
+            }
+            tx.commit().expect("commit");
+        }
+        let start = std::time::Instant::now();
+        let out = cursor_store_projection(&db).expect("projection");
+        let elapsed = start.elapsed();
+        assert_eq!(out.lines().count(), count);
+        println!(
+            "10WH_BENCH cursor_store_projection blobs={} chunks={} elapsed_ms={:.3}",
+            count,
+            count.div_ceil(BLOB_QUERY_CHUNK),
+            elapsed.as_secs_f64() * 1000.0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

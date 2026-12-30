@@ -1022,7 +1022,7 @@ pub async fn recent_identical_in(
     let since = (Utc::now() - window).to_rfc3339();
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM chat_outbox WHERE session_key = ? AND text = ?
-           AND cancelled_at IS NULL AND julianday(created_at) >= julianday(?))",
+           AND cancelled_at IS NULL AND created_at >= ?)",
     )
     .bind(session_key)
     .bind(crate::outbound_redact::redact(text))

@@ -1,7 +1,12 @@
 //! GDI draws white text into a zeroed 32-bit DIB; each pixel's green channel is the
 //! 8-bit coverage value wgpu needs.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
+
+const MAX_CACHED_HFONTS: usize = 64;
+const MAX_INSTALLED_FAMILIES: usize = 256;
 
 type Hdc = *mut c_void;
 type Hbitmap = *mut c_void;
@@ -259,47 +264,196 @@ fn cmap_format12_covers(cmap: &[u8], codepoint: u32) -> bool {
 /// Codepoint-aware coverage check for the font currently selected into `dc`.
 ///
 /// SAFETY: `dc` must be a valid device context with a font selected.
-unsafe fn selected_font_covers_codepoints(dc: Hdc, text: &[u16]) -> bool {
+unsafe fn selected_font_covers_codepoints(
+    dc: Hdc,
+    text: &[u16],
+    cmap_scratch: &mut Vec<u8>,
+) -> bool {
     let size = GetFontData(dc, CMAP_TAG, 0, std::ptr::null_mut(), 0);
     if size == GDI_ERROR || size == 0 {
         return false;
     }
-    let mut cmap = vec![0u8; size as usize];
-    if GetFontData(dc, CMAP_TAG, 0, cmap.as_mut_ptr().cast(), size) != size {
+    cmap_scratch.resize(size as usize, 0);
+    if GetFontData(dc, CMAP_TAG, 0, cmap_scratch.as_mut_ptr().cast(), size) != size {
         return false;
     }
     char::decode_utf16(text.iter().copied())
-        .all(|decoded| matches!(decoded, Ok(ch) if cmap_format12_covers(&cmap, ch as u32)))
+        .all(|decoded| matches!(decoded, Ok(ch) if cmap_format12_covers(cmap_scratch, ch as u32)))
 }
 
-/// Finds the first family in `family_stack` (or Windows system fallbacks) that actually exists
-/// and has glyphs for every character of text in `glyphs`, leaving it selected into `dc`
-/// and returning `(font, old_font)`.
-///
-/// SAFETY: `dc` must be a valid device context handle. If `Some((font, old_font))` is returned,
-/// the caller must restore `old_font` via `SelectObject` and delete `font` with `DeleteObject`.
-/// Any rejected candidate fonts created during enumeration are deselected and deleted before proceeding.
-unsafe fn select_covering_font(
-    dc: Hdc,
-    family_stack: &str,
-    glyphs: &[u16],
-    glyph_len: i32,
-    font_size: f32,
-    bold: bool,
-    italic: bool,
-) -> Option<(Hfont, Hgdiobj)> {
-    let effective_size = if font_size.is_finite() && font_size > 0.0 {
-        font_size
-    } else {
-        14.0
-    };
+struct CachedHfont {
+    font: Hfont,
+    last_used: u64,
+}
 
-    for resolved_family in candidate_families(family_stack) {
-        let face = wide(resolved_family);
-        if !family_exists(dc, &face) {
-            continue;
+/// Reusable per-process GDI rasterization state: caches the compatible DC,
+/// scratch DIBSection keyed by `(width, height)`, installed-family probes,
+/// and a bounded LRU of `HFONT` handles so glyph rasterization avoids
+/// creating/destroying GDI handles on every character.
+struct GdiRasterCache {
+    dc: Hdc,
+    bitmap: Hbitmap,
+    old_bitmap: Hgdiobj,
+    bits: *mut u32,
+    width: u32,
+    height: u32,
+    installed_families: HashMap<String, bool>,
+    fonts: HashMap<(String, i32, bool, bool), CachedHfont>,
+    tick: u64,
+    cmap_scratch: Vec<u8>,
+    glyph_indices_scratch: Vec<u16>,
+}
+
+// SAFETY: Accessed exclusively while holding `GDI_CACHE` mutex; all GDI handles
+// belong to this cache and are deselected/deleted in `Drop`.
+unsafe impl Send for GdiRasterCache {}
+
+impl Drop for GdiRasterCache {
+    fn drop(&mut self) {
+        // SAFETY: All handles were created by this cache and are not selected
+        // outside of a locked rasterize call (except `self.bitmap` which is
+        // deselected here before deletion).
+        unsafe {
+            if !self.dc.is_null() && !self.bitmap.is_null() {
+                SelectObject(self.dc, self.old_bitmap);
+                DeleteObject(self.bitmap);
+                self.bitmap = std::ptr::null_mut();
+                self.old_bitmap = std::ptr::null_mut();
+                self.bits = std::ptr::null_mut();
+            }
+            for (_, entry) in self.fonts.drain() {
+                if !entry.font.is_null() {
+                    DeleteObject(entry.font);
+                }
+            }
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+                self.dc = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl GdiRasterCache {
+    fn new() -> Option<Self> {
+        // SAFETY: `CreateCompatibleDC(null)` creates a memory DC compatible with the screen.
+        let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+        if dc.is_null() {
+            return None;
+        }
+        // SAFETY: `dc` is a valid memory DC.
+        unsafe {
+            SetBkMode(dc, TRANSPARENT_MODE);
+            SetTextColor(dc, 0x00FF_FFFF);
+        }
+        Some(Self {
+            dc,
+            bitmap: std::ptr::null_mut(),
+            old_bitmap: std::ptr::null_mut(),
+            bits: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+            installed_families: HashMap::new(),
+            fonts: HashMap::new(),
+            tick: 0,
+            cmap_scratch: Vec::new(),
+            glyph_indices_scratch: Vec::new(),
+        })
+    }
+
+    unsafe fn ensure_dib(&mut self, width: u32, height: u32) -> bool {
+        if !self.bitmap.is_null()
+            && !self.bits.is_null()
+            && self.width == width
+            && self.height == height
+        {
+            std::ptr::write_bytes(self.bits, 0, (width as usize) * (height as usize));
+            return true;
         }
 
+        if !self.bitmap.is_null() {
+            SelectObject(self.dc, self.old_bitmap);
+            DeleteObject(self.bitmap);
+            self.bitmap = std::ptr::null_mut();
+            self.old_bitmap = std::ptr::null_mut();
+            self.bits = std::ptr::null_mut();
+            self.width = 0;
+            self.height = 0;
+        }
+
+        let info = BitmapInfo {
+            header: BitmapInfoHeader {
+                size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                width: width as i32,
+                // Negative height selects a top-down DIB so row 0 is the top scanline.
+                height: -(height as i32),
+                planes: 1,
+                bit_count: 32,
+                compression: BI_RGB,
+                size_image: 0,
+                x_pels_per_meter: 0,
+                y_pels_per_meter: 0,
+                clr_used: 0,
+                clr_important: 0,
+            },
+            colors: [0; 3],
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(
+            self.dc,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if bitmap.is_null() || bits.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            return false;
+        }
+        let old_bitmap = SelectObject(self.dc, bitmap);
+        self.bitmap = bitmap;
+        self.old_bitmap = old_bitmap;
+        self.bits = bits as *mut u32;
+        self.width = width;
+        self.height = height;
+        std::ptr::write_bytes(self.bits, 0, (width as usize) * (height as usize));
+        true
+    }
+
+    unsafe fn family_exists_cached(&mut self, family: &str) -> bool {
+        let key = family.to_ascii_lowercase();
+        if let Some(&exists) = self.installed_families.get(&key) {
+            return exists;
+        }
+        let exists = family_exists(self.dc, &wide(family));
+        if self.installed_families.len() >= MAX_INSTALLED_FAMILIES {
+            self.installed_families.clear();
+        }
+        self.installed_families.insert(key, exists);
+        exists
+    }
+
+    unsafe fn get_or_create_font(
+        &mut self,
+        family: &str,
+        effective_size: f32,
+        bold: bool,
+        italic: bool,
+    ) -> Option<Hfont> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let size_tenths = (effective_size * 10.0).round() as i32;
+        let key = (family.to_ascii_lowercase(), size_tenths, bold, italic);
+        if let Some(entry) = self.fonts.get_mut(&key) {
+            entry.last_used = tick;
+            return Some(entry.font);
+        }
+
+        let face = wide(family);
         let font = CreateFontW(
             -(effective_size.round() as i32),
             0,
@@ -317,42 +471,97 @@ unsafe fn select_covering_font(
             face.as_ptr(),
         );
         if font.is_null() {
-            continue;
+            return None;
         }
 
-        let old_font = SelectObject(dc, font);
-
-        let text_units = &glyphs[..glyph_len as usize];
-        let all_covered = if text_units
-            .iter()
-            .any(|unit| (0xD800..=0xDFFF).contains(unit))
-        {
-            // Supplementary-plane text: GetGlyphIndicesW cannot see surrogate pairs.
-            selected_font_covers_codepoints(dc, text_units)
-        } else {
-            // GetGlyphIndicesW with GGI_MARK_NONEXISTING_GLYPHS returns 0xFFFF for any
-            // unsupported glyph in the string.
-            let mut glyph_indices = vec![0u16; glyph_len as usize];
-            let ret = GetGlyphIndicesW(
-                dc,
-                glyphs.as_ptr(),
-                glyph_len,
-                glyph_indices.as_mut_ptr(),
-                GGI_MARK_NONEXISTING_GLYPHS,
-            );
-            ret != GDI_ERROR && !glyph_indices.contains(&0xFFFF)
-        };
-
-        if !all_covered {
-            SelectObject(dc, old_font);
-            DeleteObject(font);
-            continue;
+        if self.fonts.len() >= MAX_CACHED_HFONTS {
+            if let Some(lru_key) = self
+                .fonts
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(evicted) = self.fonts.remove(&lru_key) {
+                    if !evicted.font.is_null() {
+                        DeleteObject(evicted.font);
+                    }
+                }
+            }
         }
 
-        return Some((font, old_font));
+        self.fonts.insert(
+            key,
+            CachedHfont {
+                font,
+                last_used: tick,
+            },
+        );
+        Some(font)
     }
 
-    None
+    /// Finds the first installed family in `family_stack` (or Windows system fallbacks)
+    /// that covers every character in `glyphs`, leaves its cached `HFONT` selected into
+    /// `self.dc`, and returns the `old_font` handle to restore after drawing.
+    unsafe fn select_covering_font(
+        &mut self,
+        family_stack: &str,
+        glyphs: &[u16],
+        glyph_len: i32,
+        font_size: f32,
+        bold: bool,
+        italic: bool,
+    ) -> Option<Hgdiobj> {
+        let effective_size = if font_size.is_finite() && font_size > 0.0 {
+            font_size
+        } else {
+            14.0
+        };
+        let text_units = &glyphs[..glyph_len as usize];
+        let has_surrogate = text_units
+            .iter()
+            .any(|unit| (0xD800..=0xDFFF).contains(unit));
+
+        for resolved_family in candidate_families(family_stack) {
+            if !self.family_exists_cached(resolved_family) {
+                continue;
+            }
+            let Some(font) = self.get_or_create_font(resolved_family, effective_size, bold, italic)
+            else {
+                continue;
+            };
+
+            let old_font = SelectObject(self.dc, font);
+            let all_covered = if has_surrogate {
+                selected_font_covers_codepoints(self.dc, text_units, &mut self.cmap_scratch)
+            } else {
+                self.glyph_indices_scratch.resize(glyph_len as usize, 0);
+                let ret = GetGlyphIndicesW(
+                    self.dc,
+                    glyphs.as_ptr(),
+                    glyph_len,
+                    self.glyph_indices_scratch.as_mut_ptr(),
+                    GGI_MARK_NONEXISTING_GLYPHS,
+                );
+                ret != GDI_ERROR && !self.glyph_indices_scratch.contains(&0xFFFF)
+            };
+
+            if !all_covered {
+                SelectObject(self.dc, old_font);
+                continue;
+            }
+
+            return Some(old_font);
+        }
+
+        None
+    }
+}
+
+fn gdi_cache() -> Option<&'static Mutex<GdiRasterCache>> {
+    static CACHE: OnceLock<Option<Mutex<GdiRasterCache>>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| GdiRasterCache::new().map(Mutex::new))
+        .as_ref()
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -362,21 +571,20 @@ pub fn any_family_covers(stack: &str, text: &str) -> bool {
     if glyph_len == 0 {
         return false;
     }
-
-    // SAFETY: DC and any created fonts are selected out and deleted before returning.
+    let Some(cache) = gdi_cache() else {
+        return false;
+    };
+    let Ok(mut guard) = cache.lock() else {
+        return false;
+    };
+    // SAFETY: `guard.dc` is valid and `old_font` is restored before releasing the lock.
     unsafe {
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        if dc.is_null() {
-            return false;
-        }
-        let covering = select_covering_font(dc, stack, &glyphs, glyph_len, 14.0, false, false);
-        if let Some((font, old_font)) = covering {
-            SelectObject(dc, old_font);
-            DeleteObject(font);
-            DeleteDC(dc);
+        if let Some(old_font) =
+            guard.select_covering_font(stack, &glyphs, glyph_len, 14.0, false, false)
+        {
+            SelectObject(guard.dc, old_font);
             true
         } else {
-            DeleteDC(dc);
             false
         }
     }
@@ -432,65 +640,36 @@ pub fn rasterize_to_alpha_buffer(
         return false;
     }
 
-    let info = BitmapInfo {
-        header: BitmapInfoHeader {
-            size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-            width: width as i32,
-            // Negative height selects a top-down DIB so row 0 is the top scanline.
-            height: -(height as i32),
-            planes: 1,
-            bit_count: 32,
-            compression: BI_RGB,
-            size_image: 0,
-            x_pels_per_meter: 0,
-            y_pels_per_meter: 0,
-            clr_used: 0,
-            clr_important: 0,
-        },
-        colors: [0; 3],
+    let Some(cache) = gdi_cache() else {
+        buffer.fill(0);
+        return false;
+    };
+    let Ok(mut guard) = cache.lock() else {
+        buffer.fill(0);
+        return false;
     };
 
-    // SAFETY: every GDI object created below is selected out and deleted before returning,
-    // and the DIB pixel pointer is only read for `width * height` 32-bit pixels.
+    // SAFETY: `guard` serializes all GDI calls on `guard.dc`, ensures the DIB
+    // matches `(width, height)`, and restores `old_font` before returning.
     unsafe {
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        if dc.is_null() {
+        if !guard.ensure_dib(width, height) {
             buffer.fill(0);
             return false;
         }
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(
-            dc,
-            &info,
-            DIB_RGB_COLORS,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
-        if bitmap.is_null() || bits.is_null() {
-            DeleteDC(dc);
-            buffer.fill(0);
-            return false;
-        }
-        let old_bitmap = SelectObject(dc, bitmap);
 
-        let covering =
-            select_covering_font(dc, family, &glyphs, glyph_len, font_size, bold, italic);
-
-        let Some((font, old_font)) = covering else {
-            SelectObject(dc, old_bitmap);
-            DeleteObject(bitmap);
-            DeleteDC(dc);
+        let Some(old_font) =
+            guard.select_covering_font(family, &glyphs, glyph_len, font_size, bold, italic)
+        else {
             buffer.fill(0);
             return false;
         };
 
-        SetBkMode(dc, TRANSPARENT_MODE);
-        SetTextColor(dc, 0x00FF_FFFF);
-        TextOutW(dc, 0, 0, glyphs.as_ptr(), glyph_len);
+        TextOutW(guard.dc, 0, 0, glyphs.as_ptr(), glyph_len);
         GdiFlush();
+        SelectObject(guard.dc, old_font);
 
-        let pixels = std::slice::from_raw_parts(bits as *const u32, (width * height) as usize);
+        let pixels =
+            std::slice::from_raw_parts(guard.bits as *const u32, (width * height) as usize);
         let mut inked = false;
         for (dst, px) in buffer.iter_mut().zip(pixels.iter()) {
             let coverage = ((px >> 8) & 0xFF) as u8;
@@ -499,12 +678,6 @@ pub fn rasterize_to_alpha_buffer(
             }
             *dst = (*dst).max(coverage);
         }
-
-        SelectObject(dc, old_font);
-        DeleteObject(font);
-        SelectObject(dc, old_bitmap);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
         inked
     }
 }

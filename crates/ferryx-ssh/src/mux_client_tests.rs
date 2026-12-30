@@ -455,3 +455,321 @@ async fn invalidate_key_evicts_live_mux_and_preserves_legacy() {
         .unwrap_or_else(|p| p.into_inner())
         .remove(&legacy_key);
 }
+
+struct FlushCountingWriter<W> {
+    inner: W,
+    flushes: Arc<std::sync::atomic::AtomicUsize>,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for FlushCountingWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.flushes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Clone, Default)]
+struct CountingWriterState {
+    bytes: Vec<u8>,
+    writes: usize,
+    flushes: usize,
+}
+
+#[derive(Clone)]
+struct CountingWriter {
+    state: Arc<std::sync::Mutex<CountingWriterState>>,
+    flushed: Arc<tokio::sync::Notify>,
+}
+
+impl CountingWriter {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(std::sync::Mutex::new(CountingWriterState::default())),
+            flushed: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for CountingWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.writes += 1;
+        guard.bytes.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.flushes += 1;
+        }
+        self.flushed.notify_one();
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn write_task_batches_queued_frames_into_far_fewer_flushes_and_handles_truncated_header() {
+    let (wire_out, mut wire_in) = tokio::io::duplex(256 * 1024);
+    let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = FlushCountingWriter {
+        inner: wire_out,
+        flushes: Arc::clone(&flushes),
+        writes: Arc::clone(&writes),
+    };
+    let buffered = tokio::io::BufWriter::with_capacity(64 * 1024, counting);
+
+    let (high_tx, high_rx) = mpsc::channel(256);
+    let (bg_tx, bg_rx) = mpsc::channel(256);
+    let mux = idle_mux(high_tx.clone(), bg_tx.clone());
+
+    // Pre-fill 64 small frames before spawning write_task so they are immediately ready to batch.
+    for i in 0..64u32 {
+        bg_tx
+            .send(MuxFrame {
+                channel: 1,
+                kind: MuxKind::Data,
+                payload: format!("frame-{i:03}").into_bytes(),
+            })
+            .await
+            .unwrap();
+    }
+    drop(high_tx);
+    drop(bg_tx);
+
+    let writer_handle = tokio::spawn(write_task(buffered, high_rx, bg_rx, Arc::downgrade(&mux)));
+    drop(mux);
+    for i in 0..64u32 {
+        let frame = read_frame_async(&mut wire_in)
+            .await
+            .unwrap()
+            .expect("mux frame");
+        assert_eq!(frame.channel, 1);
+        assert_eq!(frame.kind, MuxKind::Data);
+        assert_eq!(frame.payload, format!("frame-{i:03}").into_bytes());
+    }
+    writer_handle.await.unwrap();
+
+    let flush_count = flushes.load(std::sync::atomic::Ordering::Relaxed);
+    let write_count = writes.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        flush_count <= 4,
+        "64 pre-queued small frames should coalesce into <=4 flushes, got {flush_count}"
+    );
+    assert!(
+        write_count <= 4,
+        "64 pre-queued small frames through 64 KiB BufWriter should coalesce into <=4 underlying writes, got {write_count}"
+    );
+
+    // Bad condition: truncated 2-byte frame header must return UnexpectedEof (not Ok(None)).
+    let mut truncated: &[u8] = &[0x00, 0x01];
+    let err = read_frame_async(&mut truncated).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    let mut empty: &[u8] = &[];
+    assert!(read_frame_async(&mut empty).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn write_task_coalesces_queued_burst_and_flushes_single_keystroke_immediately() {
+    // 1. Single interactive keystroke flushes immediately with 1 write + 1 flush.
+    let writer = CountingWriter::new();
+    let (high_tx, high_rx) = mpsc::channel(64);
+    let (bg_tx, bg_rx) = mpsc::channel(64);
+    let task = tokio::spawn(write_task(writer.clone(), high_rx, bg_rx, Weak::new()));
+
+    let keystroke = MuxFrame {
+        channel: 1,
+        kind: MuxKind::Data,
+        payload: b"a".to_vec(),
+    };
+    let notified = writer.flushed.notified();
+    high_tx.send(keystroke.clone()).await.unwrap();
+    tokio::time::timeout(BOUND, notified).await.unwrap();
+    {
+        let guard = writer.state.lock().unwrap();
+        assert_eq!(guard.writes, 1);
+        assert_eq!(guard.flushes, 1);
+        assert_eq!(guard.bytes, encode_mux_frame(&keystroke));
+    }
+    drop(high_tx);
+    drop(bg_tx);
+    tokio::time::timeout(BOUND, task).await.unwrap().unwrap();
+
+    // 2. Queued burst across high + background coalesces into one write_all + flush while
+    //    preserving strict high-over-background priority.
+    let writer = CountingWriter::new();
+    let (high_tx, high_rx) = mpsc::channel(64);
+    let (bg_tx, bg_rx) = mpsc::channel(64);
+    for i in 0..12u32 {
+        bg_tx
+            .try_send(MuxFrame {
+                channel: 100 + i,
+                kind: MuxKind::Data,
+                payload: vec![0xBB; 64],
+            })
+            .unwrap();
+    }
+    for i in 0..12u32 {
+        high_tx
+            .try_send(MuxFrame {
+                channel: i,
+                kind: MuxKind::Data,
+                payload: vec![0xAA; 64],
+            })
+            .unwrap();
+    }
+    drop(high_tx);
+    drop(bg_tx);
+    tokio::time::timeout(
+        BOUND,
+        write_task(writer.clone(), high_rx, bg_rx, Weak::new()),
+    )
+    .await
+    .unwrap();
+
+    let guard = writer.state.lock().unwrap();
+    assert_eq!(
+        guard.flushes, 1,
+        "24 queued 64B frames must coalesce into a single write_all + flush"
+    );
+    assert_eq!(guard.writes, 1);
+    let mut slice = guard.bytes.as_slice();
+    let mut decoded = Vec::new();
+    while let Some(frame) = read_frame_async(&mut slice).await.unwrap() {
+        decoded.push(frame);
+    }
+    assert_eq!(decoded.len(), 24);
+    for i in 0..12usize {
+        assert_eq!(decoded[i].channel, i as u32);
+    }
+    for i in 0..12usize {
+        assert_eq!(decoded[12 + i].channel, 100 + i as u32);
+    }
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_mux_write_task_batching_10wh() {
+    const FRAMES: usize = 4_096;
+    let (wire_out, mut wire_in) = tokio::io::duplex(512 * 1024);
+    let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = FlushCountingWriter {
+        inner: wire_out,
+        flushes: Arc::clone(&flushes),
+        writes: Arc::clone(&writes),
+    };
+    let buffered = tokio::io::BufWriter::with_capacity(64 * 1024, counting);
+
+    let (high_tx, high_rx) = mpsc::channel(256);
+    let (bg_tx, bg_rx) = mpsc::channel(256);
+    let mux = idle_mux(high_tx.clone(), bg_tx.clone());
+
+    let writer_handle = tokio::spawn(write_task(buffered, high_rx, bg_rx, Arc::downgrade(&mux)));
+    let reader_handle = tokio::spawn(async move {
+        let mut count = 0usize;
+        while let Some(_frame) = read_frame_async(&mut wire_in).await.unwrap() {
+            count += 1;
+        }
+        count
+    });
+
+    let start = std::time::Instant::now();
+    let payload = vec![b'x'; 256];
+    for _ in 0..FRAMES {
+        bg_tx
+            .send(MuxFrame {
+                channel: 1,
+                kind: MuxKind::Data,
+                payload: payload.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    drop(high_tx);
+    drop(bg_tx);
+    drop(mux);
+    writer_handle.await.unwrap();
+    let received = reader_handle.await.unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(received, FRAMES);
+    println!(
+        "10WH_BENCH ferryx_ssh::mux_write_task frames={FRAMES} elapsed_ms={:.2} underlying_writes={} flushes={}",
+        elapsed.as_secs_f64() * 1_000.0,
+        writes.load(std::sync::atomic::Ordering::Relaxed),
+        flushes.load(std::sync::atomic::Ordering::Relaxed),
+    );
+}
+
+#[tokio::test]
+#[ignore = "10WH benchmark"]
+async fn bench_write_task_coalesced_burst_64b() {
+    const FRAMES: usize = 20_000;
+    let writer = CountingWriter::new();
+    let (high_tx, high_rx) = mpsc::channel(1024);
+    let (bg_tx, bg_rx) = mpsc::channel(1024);
+    let task = tokio::spawn(write_task(writer.clone(), high_rx, bg_rx, Weak::new()));
+
+    let start = Instant::now();
+    for i in 0..FRAMES {
+        high_tx
+            .send(MuxFrame {
+                channel: 1,
+                kind: MuxKind::Data,
+                payload: vec![(i & 0xFF) as u8; 64],
+            })
+            .await
+            .unwrap();
+    }
+    drop(high_tx);
+    drop(bg_tx);
+    task.await.unwrap();
+    let elapsed = start.elapsed();
+    let guard = writer.state.lock().unwrap();
+    assert_eq!(guard.bytes.len(), FRAMES * (9 + 64));
+    println!(
+        "10WH_BENCH ssh_mux_write_task_64b frames={} writes={} flushes={} elapsed_ms={:.3}",
+        FRAMES,
+        guard.writes,
+        guard.flushes,
+        elapsed.as_secs_f64() * 1000.0
+    );
+}

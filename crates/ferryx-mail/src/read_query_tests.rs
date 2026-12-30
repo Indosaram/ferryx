@@ -613,6 +613,44 @@ fn hydrate_remote_search_envelopes_batches_dedupes_and_tolerates_outer_tx() {
 }
 
 #[test]
+fn list_all_inboxes_uses_date_index_and_normalizes_offset_cursor() {
+    let ctx = fixture();
+    // 2024-01-15T19:00:00+09:00 == 2024-01-15T10:00:00Z (em1), so only em2 (11:00Z) is strictly after.
+    let later = list_all_inboxes(&ctx, Some("2024-01-15T19:00:00+09:00"), false, 10, 0).unwrap();
+    assert_eq!(
+        later.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["em2"]
+    );
+
+    ctx.with_db(|conn| {
+        let mut stmt = conn.prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT e.id FROM emails e
+             JOIN folders f ON f.id = e.folder_id
+             JOIN accounts a ON a.id = e.account_id
+             WHERE f.folder_type = 'inbox' AND e.is_draft = 0
+               AND (e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))
+               AND (?1 IS NULL OR e.date > ?1)
+             ORDER BY e.date DESC, e.id DESC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let plan = stmt
+            .query_map(
+                rusqlite::params![Option::<String>::None, 50_i64, 0_i64],
+                |r| r.get::<_, String>(3),
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .join("\n");
+        assert!(
+            plan.contains("idx_emails_date"),
+            "expected idx_emails_date in list_all_inboxes plan:\n{plan}"
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 #[ignore = "10WH benchmark"]
 fn bench_10wh_hydrate_remote_search_200_envelopes() {
     let ctx = fixture();
@@ -648,4 +686,38 @@ fn bench_10wh_hydrate_remote_search_200_envelopes() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_list_all_inboxes_50k() {
+    let ctx = fixture();
+    ctx.with_db(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
+                 VALUES (?1, 'acc1', 'fold1', ?2, ?3, 'Inbox msg', 'a@example.com', '[]', ?4, 's', 0, 0, 0, 0, 100)",
+            )?;
+            for i in 10..=50_009_i64 {
+                let day = (i % 28) + 1;
+                let sec = i % 60;
+                stmt.execute(rusqlite::params![
+                    format!("inb-{i}"),
+                    i,
+                    format!("<inb-{i}@x>"),
+                    format!("2025-02-{day:02}T12:00:{sec:02}Z"),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .unwrap();
+
+    let t0 = std::time::Instant::now();
+    let rows = list_all_inboxes(&ctx, None, false, 50, 0).unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(rows.len(), 50);
+    eprintln!("10WH_BENCH list_all_inboxes_50k: limit_50={elapsed_ms:.2}ms");
 }

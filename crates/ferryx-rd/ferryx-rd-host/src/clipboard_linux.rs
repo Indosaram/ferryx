@@ -83,8 +83,13 @@ pub enum ClipboardError {
 
 /// Stable FNV-1a content hash used by the polling state machine.
 pub fn content_hash(text: &str) -> u64 {
+    content_hash_bytes(text.as_bytes())
+}
+
+/// Stable FNV-1a hash over raw clipboard bytes.
+fn content_hash_bytes(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in text.as_bytes() {
+    for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -137,6 +142,7 @@ impl ClipboardEchoSuppressor {
 
 pub struct LinuxClipboard {
     image: Option<Vec<u8>>,
+    image_hash: Option<u64>,
     backend: ClipboardBackend,
     suppressor: ClipboardEchoSuppressor,
 }
@@ -151,6 +157,7 @@ impl LinuxClipboard {
     ) -> Result<Self, ClipboardError> {
         Ok(Self {
             image: None,
+            image_hash: None,
             backend: backend?,
             suppressor: ClipboardEchoSuppressor::new(DEFAULT_ECHO_PERIOD),
         })
@@ -175,6 +182,7 @@ impl LinuxClipboard {
             }
         };
         write_command_bounded(&mut command, bytes, WRITE_COMMAND_TIMEOUT)?;
+        self.image_hash = Some(content_hash_bytes(bytes));
         self.image = Some(bytes.to_vec());
         Ok(())
     }
@@ -182,15 +190,17 @@ impl LinuxClipboard {
     pub fn poll_image(&mut self) -> Result<Option<Vec<u8>>, ClipboardError> {
         let bytes = match self.backend {
             ClipboardBackend::Wayland => {
-                if self.wayland_selection_is_concealed()? {
-                    return Ok(None);
-                }
+                // Single `--list-types` call covers both concealed and PNG checks.
                 let types = read_command_bounded(
                     Command::new("wl-paste").arg("--list-types"),
                     MAX_TYPE_LIST_BYTES,
                 )?;
+                if types_contain_concealed(&types)? {
+                    return Ok(None);
+                }
                 if !mime_list_contains_png(&types) {
                     self.image = None;
+                    self.image_hash = None;
                     return Ok(None);
                 }
                 read_command_bounded(
@@ -205,6 +215,7 @@ impl LinuxClipboard {
                 )?;
                 if !mime_list_contains_png(&targets) {
                     self.image = None;
+                    self.image_hash = None;
                     return Ok(None);
                 }
                 read_command_bounded(
@@ -219,10 +230,13 @@ impl LinuxClipboard {
                 )?
             }
         };
-        crate::clipboard_image::validate_png(&bytes)?;
-        if self.image.as_ref() == Some(&bytes) {
+        // Skip full PNG validation when the raw bytes match the last observed image.
+        let hash = content_hash_bytes(&bytes);
+        if self.image_hash == Some(hash) && self.image.as_ref() == Some(&bytes) {
             return Ok(None);
         }
+        crate::clipboard_image::validate_png(&bytes)?;
+        self.image_hash = Some(hash);
         self.image = Some(bytes.clone());
         Ok(Some(bytes))
     }
@@ -293,11 +307,15 @@ impl LinuxClipboard {
             Command::new("wl-paste").arg("--list-types"),
             MAX_TYPE_LIST_BYTES,
         )?;
-        let types = String::from_utf8(types).map_err(|_| ClipboardError::InvalidUtf8)?;
-        Ok(types
-            .lines()
-            .any(|mime| CONCEALED_TYPES.contains(&mime.trim())))
+        types_contain_concealed(&types)
     }
+}
+
+fn types_contain_concealed(list: &[u8]) -> Result<bool, ClipboardError> {
+    let types = std::str::from_utf8(list).map_err(|_| ClipboardError::InvalidUtf8)?;
+    Ok(types
+        .lines()
+        .any(|mime| CONCEALED_TYPES.contains(&mime.trim())))
 }
 
 fn mime_list_contains_png(list: &[u8]) -> bool {
@@ -650,6 +668,25 @@ mod tests {
         assert!(mime_list_contains_png(b"TIMESTAMP\nTARGETS\nimage/png\n"));
         assert!(mime_list_contains_png(b"text/plain\r\nimage/png \r\n"));
         assert!(!mime_list_contains_png(b"UTF8_STRING\ntext/plain\n"));
+    }
+
+    #[test]
+    fn types_contain_concealed_matches_concealed_and_transient_markers() {
+        assert!(types_contain_concealed(b"text/plain\norg.nspasteboard.ConcealedType\n").unwrap());
+        assert!(
+            types_contain_concealed(b"image/png\r\norg.nspasteboard.TransientType \r\n").unwrap()
+        );
+        assert!(!types_contain_concealed(b"image/png\ntext/plain\n").unwrap());
+        assert!(matches!(
+            types_contain_concealed(&[0xff, 0xfe]),
+            Err(ClipboardError::InvalidUtf8)
+        ));
+    }
+
+    #[test]
+    fn content_hash_bytes_matches_text_hash() {
+        assert_eq!(content_hash_bytes(b"hello"), content_hash("hello"));
+        assert_ne!(content_hash_bytes(b"hello"), content_hash_bytes(b"world"));
     }
 
     #[test]

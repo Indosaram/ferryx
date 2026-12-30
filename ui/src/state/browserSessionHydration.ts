@@ -121,16 +121,19 @@ type DeferredLayoutRestore = {
 };
 
 const deferredLayoutRestores = new Map<string, DeferredLayoutRestore>();
+let deferredLayoutRevision = 0;
 // Told when the set of deferred layout browsers changes (they are reported to the host).
 const deferredRestoreListeners = new Set<() => void>();
 
 function setDeferredLayoutRestore(browserId: string, deferred: DeferredLayoutRestore): void {
   deferredLayoutRestores.set(browserId, deferred);
+  deferredLayoutRevision += 1;
   for (const listener of deferredRestoreListeners) listener();
 }
 
 function dropDeferredLayoutRestore(browserId: string): void {
   if (!deferredLayoutRestores.delete(browserId)) return;
+  deferredLayoutRevision += 1;
   for (const listener of deferredRestoreListeners) listener();
 }
 
@@ -691,6 +694,50 @@ let suspendedReport: Promise<void> | null = null;
 let suspendedReportStale = false;
 let suspendedReportStore: BrowserStore = browserStore;
 let reportedSuspended: string | null = null;
+let lastSuspendedStore: BrowserStore | null = null;
+let lastSuspendedTabsSnapshot: Readonly<Record<string, BrowserStoreTab>> | null = null;
+let lastSuspendedDeferredRevision = -1;
+
+function suspendedTabFieldsDiffer(prev: BrowserStoreTab, next: BrowserStoreTab): boolean {
+  return (
+    Boolean(prev.suspended) !== Boolean(next.suspended) ||
+    Boolean(prev.private) !== Boolean(next.private) ||
+    prev.profileId !== next.profileId ||
+    prev.url !== next.url ||
+    prev.title !== next.title ||
+    prev.worktreeTag?.workspaceId !== next.worktreeTag?.workspaceId ||
+    prev.worktreeTag?.worktreePath !== next.worktreeTag?.worktreePath
+  );
+}
+
+function hasSuspendedTabsChanged(
+  prevTabs: Readonly<Record<string, BrowserStoreTab>>,
+  nextTabs: Readonly<Record<string, BrowserStoreTab>>,
+): boolean {
+  if (prevTabs === nextTabs) return false;
+  let nextCount = 0;
+  for (const id in nextTabs) {
+    nextCount += 1;
+    const nextTab = nextTabs[id];
+    const prevTab = prevTabs[id];
+    if (nextTab === prevTab) continue;
+    if (!prevTab) {
+      if (nextTab.suspended && !nextTab.private && !isPrivateBrowserProfileId(nextTab.profileId)) return true;
+      continue;
+    }
+    if (!prevTab.suspended && !nextTab.suspended) continue;
+    if (suspendedTabFieldsDiffer(prevTab, nextTab)) return true;
+  }
+  if (Object.keys(prevTabs).length !== nextCount) {
+    for (const id in prevTabs) {
+      const prevTab = prevTabs[id];
+      if (!(id in nextTabs) && prevTab.suspended && !prevTab.private && !isPrivateBrowserProfileId(prevTab.profileId)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * Tells the host which tabs have no session, with the create each would get on its first show,
@@ -699,6 +746,18 @@ let reportedSuspended: string | null = null;
  * not sent again.
  */
 export function reportSuspendedBrowsers(store: BrowserStore = browserStore): Promise<void> {
+  const currentTabs = store.getState().tabs;
+  if (
+    suspendedReport === null &&
+    reportedSuspended !== null &&
+    lastSuspendedStore === store &&
+    lastSuspendedDeferredRevision === deferredLayoutRevision &&
+    lastSuspendedTabsSnapshot !== null &&
+    !hasSuspendedTabsChanged(lastSuspendedTabsSnapshot, currentTabs)
+  ) {
+    lastSuspendedTabsSnapshot = currentTabs;
+    return Promise.resolve();
+  }
   suspendedReportStale = true;
   suspendedReportStore = store;
   suspendedReport ??= sendSuspendedReports();
@@ -711,10 +770,28 @@ async function sendSuspendedReports(): Promise<void> {
   try {
     while (suspendedReportStale) {
       suspendedReportStale = false;
-      const tabs = suspendedBrowsers(suspendedReportStore);
+      const store = suspendedReportStore;
+      const state = store.getState();
+      const deferredRev = deferredLayoutRevision;
+      if (
+        reportedSuspended !== null &&
+        lastSuspendedStore === store &&
+        lastSuspendedDeferredRevision === deferredRev &&
+        lastSuspendedTabsSnapshot !== null &&
+        !hasSuspendedTabsChanged(lastSuspendedTabsSnapshot, state.tabs)
+      ) {
+        lastSuspendedTabsSnapshot = state.tabs;
+        continue;
+      }
+      const tabs = suspendedBrowsers(store);
       const report = JSON.stringify(tabs);
+      lastSuspendedStore = store;
+      lastSuspendedTabsSnapshot = state.tabs;
+      lastSuspendedDeferredRevision = deferredRev;
       if (report === reportedSuspended) continue;
-      await setSuspendedBrowsers(await Promise.all(tabs.map((tab) => resolveCreateRequest(tab))));
+      const settings = loadBrowserSettings();
+      const context = { settings, state };
+      await setSuspendedBrowsers(await Promise.all(tabs.map((tab) => resolveCreateRequest(tab, context))));
       reportedSuspended = report;
     }
   } finally {
@@ -947,6 +1024,10 @@ export function useGlobalBrowserStoreSync(store: BrowserStore = browserStore, en
 /** Test seam: forget startup hydration so a test can hydrate a fresh store. */
 export function resetGlobalBrowserHydration(): void {
   reportedSuspended = null;
+  lastSuspendedStore = null;
+  lastSuspendedTabsSnapshot = null;
+  lastSuspendedDeferredRevision = -1;
+  deferredLayoutRevision = 0;
   hydratedGlobalBrowserIds.clear();
   ensuredSessionIds.clear();
   deferredLayoutRestores.clear();

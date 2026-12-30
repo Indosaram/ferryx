@@ -164,8 +164,68 @@ struct OpenEncoder {
     codec: VideoCodec,
     scaler: ScaleContext,
     software: frame::Video,
-    source: frame::Video,
     vaapi: Option<VaapiResources>,
+}
+
+/// Returns true when the active FFmpeg encoder honors live `AVCodecContext`
+/// rate-control updates on subsequent `avcodec_send_frame` calls without
+/// tearing down the hardware context or forcing an IDR spike.
+pub(crate) fn supports_live_bitrate_retarget(backend: EncoderBackend) -> bool {
+    matches!(backend, EncoderBackend::Nvenc)
+}
+
+fn apply_live_bitrate(
+    encoder: &mut ffmpeg::codec::encoder::video::Encoder,
+    bitrate: usize,
+) -> Result<(), EncodeError> {
+    let bit_rate = i64::try_from(bitrate).map_err(|_| EncodeError::InvalidConfig)?;
+    let rc_buffer_size = i32::try_from(bitrate).unwrap_or(i32::MAX);
+    // SAFETY: `encoder` owns a live `AVCodecContext`. NVENC inspects these
+    // fields on the next `avcodec_send_frame` and reconfigures its rate
+    // controller in place without destroying the CUDA/NVENC session.
+    unsafe {
+        let ptr = encoder.as_mut_ptr();
+        (*ptr).bit_rate = bit_rate;
+        (*ptr).rc_max_rate = bit_rate;
+        (*ptr).rc_buffer_size = rc_buffer_size;
+    }
+    Ok(())
+}
+
+/// Converts strided BGRA pixels directly into `dst` via `sws_scale` without
+/// staging through an intermediate BGRA `AVFrame`.
+fn scale_strided_bgra(
+    scaler: &mut ScaleContext,
+    bgra: &[u8],
+    stride: usize,
+    height: u32,
+    dst: &mut frame::Video,
+) -> Result<(), EncodeError> {
+    let src_stride_i32 = i32::try_from(stride).map_err(|_| EncodeError::InvalidFrame)?;
+    let src_height = i32::try_from(height).map_err(|_| EncodeError::InvalidFrame)?;
+    let src_slices: [*const u8; 4] = [bgra.as_ptr(), ptr::null(), ptr::null(), ptr::null()];
+    let src_strides: [std::ffi::c_int; 4] = [src_stride_i32, 0, 0, 0];
+    // SAFETY: Caller verified `stride >= width * 4` and `bgra.len() >= stride * height`,
+    // and made `dst` writable with matching dimensions/format for `scaler`.
+    let scaled = unsafe {
+        let dst_ptr = dst.as_mut_ptr();
+        ffmpeg::ffi::sws_scale(
+            scaler.as_mut_ptr(),
+            src_slices.as_ptr(),
+            src_strides.as_ptr(),
+            0,
+            src_height,
+            (*dst_ptr).data.as_ptr(),
+            (*dst_ptr).linesize.as_ptr(),
+        )
+    };
+    if scaled < 0 {
+        return Err(EncodeError::Ffmpeg(ffmpeg::Error::from(scaled)));
+    }
+    if scaled == 0 {
+        return Err(EncodeError::InvalidFrame);
+    }
+    Ok(())
 }
 
 pub struct LinuxVideoEncoder {
@@ -374,6 +434,13 @@ impl LinuxVideoEncoder {
             self.pending_bitrate = None;
             return Ok(Vec::new());
         }
+        if supports_live_bitrate_retarget(self.open.backend) {
+            apply_live_bitrate(&mut self.open.encoder, bitrate)?;
+            self.config = config;
+            self.pending_bitrate = None;
+            self.last_bitrate_pts = Some(self.next_pts);
+            return Ok(Vec::new());
+        }
         self.pending_bitrate = Some(bitrate);
         // Bound reopen frequency to one GOP and ignore small feedback noise.
         if self.last_bitrate_pts.is_some_and(|pts| {
@@ -446,35 +513,37 @@ impl LinuxVideoEncoder {
             let parallel = height >= NV12_PARALLEL_MIN_ROWS;
             let y_stride = software.stride(0);
             let uv_stride = software.stride(1);
-            bgra_to_luma(
-                bgra,
-                stride,
-                width,
-                height,
-                software.data_mut(0),
-                y_stride,
-                parallel,
-            );
-            bgra_to_chroma(
-                bgra,
-                stride,
-                width,
-                height,
-                software.data_mut(1),
-                uv_stride,
-                parallel,
+            if y_stride < width || uv_stride < width {
+                return Err(EncodeError::InvalidFrame);
+            }
+            // SAFETY: `make_frame_writable` guaranteed exclusive ownership of
+            // the NV12 AVFrame planes (`data[0]` = Y, `data[1]` = UV), which
+            // are strictly disjoint memory regions.
+            let (dst_y, dst_uv) = unsafe {
+                let av = software.as_mut_ptr();
+                let y_ptr = (*av).data[0];
+                let uv_ptr = (*av).data[1];
+                if y_ptr.is_null() || uv_ptr.is_null() {
+                    return Err(EncodeError::InvalidFrame);
+                }
+                (
+                    std::slice::from_raw_parts_mut(y_ptr, y_stride * height),
+                    std::slice::from_raw_parts_mut(uv_ptr, uv_stride * (height / 2)),
+                )
+            };
+            bgra_to_nv12_single_pass(
+                bgra, stride, width, height, dst_y, y_stride, dst_uv, uv_stride, parallel,
             );
         } else {
-            // For the OpenH264 software fallback (YUV420P)
-            let source = &mut self.open.source;
-            let source_stride = source.stride(0);
-            for row in 0..self.config.height as usize {
-                let input_start = row * stride;
-                let output_start = row * source_stride;
-                source.data_mut(0)[output_start..output_start + row_bytes]
-                    .copy_from_slice(&bgra[input_start..input_start + row_bytes]);
-            }
-            self.open.scaler.run(source, software)?;
+            // Software fallback (OpenH264 YUV420P / MJPEG YUVJ420P): pass the
+            // caller's strided BGRA buffer directly to sws_scale with zero copy.
+            scale_strided_bgra(
+                &mut self.open.scaler,
+                bgra,
+                stride,
+                self.config.height,
+                software,
+            )?;
         }
         software.set_pts(Some(pts));
         if self.force_keyframe {
@@ -624,9 +693,280 @@ impl LinuxVideoEncoder {
 /// Frames at least this tall convert BGRA->NV12 in row bands on several threads.
 const NV12_PARALLEL_MIN_ROWS: usize = 540;
 
+#[derive(Clone, Copy)]
+struct Nv12BandTask {
+    bgra: *const u8,
+    stride: usize,
+    width: usize,
+    dst_y: *mut u8,
+    y_stride: usize,
+    dst_uv: *mut u8,
+    uv_stride: usize,
+    pair_start: usize,
+    pair_end: usize,
+}
+
+// SAFETY: Each task reads immutable `bgra` and writes strictly disjoint row
+// pairs `[pair_start..pair_end)` in `dst_y` and `dst_uv` while the caller
+// blocks until all workers signal completion.
+unsafe impl Send for Nv12BandTask {}
+
+struct Nv12PoolState {
+    generation: u64,
+    tasks: Vec<Nv12BandTask>,
+    remaining: usize,
+}
+
+/// Persistent worker pool for single-pass BGRA->NV12 conversion. Spawns at
+/// most 3 daemon threads once per process instead of 6 OS thread spawns per
+/// frame (360/s at 60 fps).
+struct Nv12WorkerPool {
+    dispatch_lock: std::sync::Mutex<()>,
+    state: std::sync::Arc<(
+        std::sync::Mutex<Nv12PoolState>,
+        std::sync::Condvar,
+        std::sync::Condvar,
+    )>,
+    worker_count: usize,
+}
+
+impl Nv12WorkerPool {
+    fn new() -> Self {
+        let total_threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let worker_count = total_threads.saturating_sub(1);
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(Nv12PoolState {
+                generation: 0,
+                tasks: Vec::new(),
+                remaining: 0,
+            }),
+            std::sync::Condvar::new(),
+            std::sync::Condvar::new(),
+        ));
+        for worker_id in 0..worker_count {
+            let shared = std::sync::Arc::clone(&state);
+            let _ = std::thread::Builder::new()
+                .name(format!("maho-nv12-{worker_id}"))
+                .spawn(move || {
+                    let mut seen_gen = 0_u64;
+                    loop {
+                        let task = {
+                            let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.generation == seen_gen {
+                                guard = shared.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen_gen = guard.generation;
+                            guard.tasks.get(worker_id).copied()
+                        };
+                        if let Some(task) = task {
+                            struct DoneGuard<'a>(
+                                &'a (
+                                    std::sync::Mutex<Nv12PoolState>,
+                                    std::sync::Condvar,
+                                    std::sync::Condvar,
+                                ),
+                            );
+                            impl Drop for DoneGuard<'_> {
+                                fn drop(&mut self) {
+                                    let mut guard =
+                                        self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.remaining = guard.remaining.saturating_sub(1);
+                                    if guard.remaining == 0 {
+                                        self.0 .2.notify_one();
+                                    }
+                                }
+                            }
+                            let _done = DoneGuard(&shared);
+                            // SAFETY: caller guarantees `task` pointers remain valid and disjoint
+                            // until `remaining` reaches 0.
+                            unsafe { convert_nv12_band(task) };
+                        }
+                    }
+                });
+        }
+        Self {
+            dispatch_lock: std::sync::Mutex::new(()),
+            state,
+            worker_count,
+        }
+    }
+
+    fn dispatch(&self, worker_tasks: Vec<Nv12BandTask>, caller_task: Nv12BandTask) {
+        let _serial = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let expected = worker_tasks.len();
+        if expected > 0 {
+            let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.tasks = worker_tasks;
+            guard.remaining = expected;
+            guard.generation = guard.generation.wrapping_add(1);
+            self.state.1.notify_all();
+        }
+        // SAFETY: caller_task covers a disjoint row-pair band owned by caller.
+        unsafe { convert_nv12_band(caller_task) };
+        if expected > 0 {
+            let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.remaining > 0 {
+                guard = self.state.2.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            guard.tasks.clear();
+        }
+    }
+}
+
+fn nv12_worker_pool() -> &'static Nv12WorkerPool {
+    static POOL: std::sync::OnceLock<Nv12WorkerPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(Nv12WorkerPool::new)
+}
+
+/// Converts a contiguous band of 2-row pairs (`pair_start..pair_end`) from
+/// BGRA8 to full-range BT.601 NV12 in a single pass, reading each BGRA byte
+/// exactly once and writing both luma rows and the 2x2-averaged chroma row.
+unsafe fn convert_nv12_band(task: Nv12BandTask) {
+    let w_even = task.width & !1;
+    for pair in task.pair_start..task.pair_end {
+        let y0 = pair * 2;
+        let s0 = std::slice::from_raw_parts(task.bgra.add(y0 * task.stride), task.width * 4);
+        let s1 = std::slice::from_raw_parts(task.bgra.add((y0 + 1) * task.stride), task.width * 4);
+        let dy0 = std::slice::from_raw_parts_mut(task.dst_y.add(y0 * task.y_stride), task.width);
+        let dy1 =
+            std::slice::from_raw_parts_mut(task.dst_y.add((y0 + 1) * task.y_stride), task.width);
+        let duv = std::slice::from_raw_parts_mut(task.dst_uv.add(pair * task.uv_stride), w_even);
+        let mut x = 0;
+        while x < w_even {
+            let p0 = x * 4;
+            let b00 = i32::from(s0[p0]);
+            let g00 = i32::from(s0[p0 + 1]);
+            let r00 = i32::from(s0[p0 + 2]);
+            let b01 = i32::from(s0[p0 + 4]);
+            let g01 = i32::from(s0[p0 + 5]);
+            let r01 = i32::from(s0[p0 + 6]);
+
+            let b10 = i32::from(s1[p0]);
+            let g10 = i32::from(s1[p0 + 1]);
+            let r10 = i32::from(s1[p0 + 2]);
+            let b11 = i32::from(s1[p0 + 4]);
+            let g11 = i32::from(s1[p0 + 5]);
+            let r11 = i32::from(s1[p0 + 6]);
+
+            dy0[x] = ((77 * r00 + 150 * g00 + 29 * b00 + 128) >> 8).clamp(0, 255) as u8;
+            dy0[x + 1] = ((77 * r01 + 150 * g01 + 29 * b01 + 128) >> 8).clamp(0, 255) as u8;
+            dy1[x] = ((77 * r10 + 150 * g10 + 29 * b10 + 128) >> 8).clamp(0, 255) as u8;
+            dy1[x + 1] = ((77 * r11 + 150 * g11 + 29 * b11 + 128) >> 8).clamp(0, 255) as u8;
+
+            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+            duv[x] =
+                (128 + ((-43 * r_avg - 85 * g_avg + 128 * b_avg + 128) >> 8)).clamp(0, 255) as u8;
+            duv[x + 1] =
+                (128 + ((128 * r_avg - 107 * g_avg - 21 * b_avg + 128) >> 8)).clamp(0, 255) as u8;
+            x += 2;
+        }
+        if w_even < task.width {
+            let p = w_even * 4;
+            let (b0, g0, r0) = (i32::from(s0[p]), i32::from(s0[p + 1]), i32::from(s0[p + 2]));
+            let (b1, g1, r1) = (i32::from(s1[p]), i32::from(s1[p + 1]), i32::from(s1[p + 2]));
+            dy0[w_even] = ((77 * r0 + 150 * g0 + 29 * b0 + 128) >> 8).clamp(0, 255) as u8;
+            dy1[w_even] = ((77 * r1 + 150 * g1 + 29 * b1 + 128) >> 8).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Single-pass BGRA8 -> full-range BT.601 NV12 converter backed by the
+/// persistent [`Nv12WorkerPool`]. Produces byte-identical output to running
+/// `bgra_to_luma` followed by `bgra_to_chroma`, while halving BGRA DRAM reads
+/// and eliminating per-frame OS thread spawns.
+#[allow(clippy::too_many_arguments)]
+fn bgra_to_nv12_single_pass(
+    bgra: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    dst_y: &mut [u8],
+    y_stride: usize,
+    dst_uv: &mut [u8],
+    uv_stride: usize,
+    parallel: bool,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let pairs = height / 2;
+    assert!(stride >= width * 4 && bgra.len() >= stride * height);
+    assert!(y_stride >= width && dst_y.len() >= y_stride * height);
+    assert!(uv_stride >= (width & !1) && dst_uv.len() >= uv_stride * pairs);
+
+    if pairs > 0 {
+        let pool = nv12_worker_pool();
+        let threads = if parallel && pool.worker_count > 0 && pairs >= 2 {
+            (pool.worker_count + 1).min(pairs)
+        } else {
+            1
+        };
+        if threads == 1 {
+            let task = Nv12BandTask {
+                bgra: bgra.as_ptr(),
+                stride,
+                width,
+                dst_y: dst_y.as_mut_ptr(),
+                y_stride,
+                dst_uv: dst_uv.as_mut_ptr(),
+                uv_stride,
+                pair_start: 0,
+                pair_end: pairs,
+            };
+            // SAFETY: slices validated above.
+            unsafe { convert_nv12_band(task) };
+        } else {
+            let band = pairs.div_ceil(threads).max(1);
+            let mut worker_tasks = Vec::with_capacity(threads - 1);
+            let mut first = 0;
+            while first < pairs {
+                let end = (first + band).min(pairs);
+                let task = Nv12BandTask {
+                    bgra: bgra.as_ptr(),
+                    stride,
+                    width,
+                    dst_y: dst_y.as_mut_ptr(),
+                    y_stride,
+                    dst_uv: dst_uv.as_mut_ptr(),
+                    uv_stride,
+                    pair_start: first,
+                    pair_end: end,
+                };
+                if end >= pairs || worker_tasks.len() == pool.worker_count {
+                    let caller_task = Nv12BandTask {
+                        pair_end: pairs,
+                        ..task
+                    };
+                    pool.dispatch(worker_tasks, caller_task);
+                    break;
+                }
+                worker_tasks.push(task);
+                first = end;
+            }
+        }
+    }
+
+    if height % 2 != 0 {
+        let y = height - 1;
+        let s_row = &bgra[y * stride..y * stride + width * 4];
+        let dy_row = &mut dst_y[y * y_stride..y * y_stride + width];
+        for (x, dst_pixel) in dy_row.iter_mut().enumerate() {
+            let p = x * 4;
+            let b = i32::from(s_row[p]);
+            let g = i32::from(s_row[p + 1]);
+            let r = i32::from(s_row[p + 2]);
+            *dst_pixel = ((77 * r + 150 * g + 29 * b + 128) >> 8).clamp(0, 255) as u8;
+        }
+    }
+}
+
 /// Splits `dst` into contiguous bands of whole `dst_stride` rows and runs
 /// `convert(band, first_row, row_count)` on up to four threads. Every row is
 /// computed exactly as on one thread, so the output is byte-identical.
+#[cfg(test)]
 fn for_row_bands(
     dst: &mut [u8],
     dst_stride: usize,
@@ -659,6 +999,7 @@ fn for_row_bands(
     });
 }
 
+#[cfg(test)]
 fn bgra_to_luma(
     bgra: &[u8],
     stride: usize,
@@ -684,6 +1025,7 @@ fn bgra_to_luma(
     });
 }
 
+#[cfg(test)]
 fn bgra_to_chroma(
     bgra: &[u8],
     stride: usize,
@@ -716,6 +1058,7 @@ fn bgra_to_chroma(
     );
 }
 
+#[cfg(test)]
 fn chroma_2x2(top: &[u8], bottom: &[u8]) -> [u8; 2] {
     let average = |channel| {
         (i32::from(top[channel])
@@ -827,7 +1170,6 @@ fn open_nvenc_frames(
         codec: video_codec,
         scaler,
         software: allocate_software_frame(Pixel::NV12, config.width, config.height),
-        source: frame::Video::empty(),
         vaapi: None,
     })
 }
@@ -911,7 +1253,6 @@ fn open_vaapi(config: EncoderConfig, video_codec: VideoCodec) -> Result<OpenEnco
         codec: video_codec,
         scaler,
         software: allocate_software_frame(Pixel::NV12, config.width, config.height),
-        source: frame::Video::empty(),
         vaapi: Some(VaapiResources { device, frames }),
     })
 }
@@ -939,7 +1280,6 @@ fn open_openh264(config: EncoderConfig) -> Result<OpenEncoder, EncodeError> {
         codec: VideoCodec::H264,
         scaler,
         software: allocate_software_frame(Pixel::YUV420P, config.width, config.height),
-        source: allocate_software_frame(Pixel::BGRA, config.width, config.height),
         vaapi: None,
     })
 }
@@ -969,7 +1309,6 @@ fn open_mjpeg(config: EncoderConfig) -> Result<OpenEncoder, EncodeError> {
         codec: VideoCodec::Mjpeg,
         scaler,
         software: allocate_software_frame(Pixel::YUVJ420P, config.width, config.height),
-        source: allocate_software_frame(Pixel::BGRA, config.width, config.height),
         vaapi: None,
     })
 }
@@ -1344,19 +1683,31 @@ mod tests {
         let old_context = unsafe { encoder.open.encoder.as_ptr() };
         encoder.config.keyframe_interval = 1;
         encoder.update_bitrate(200_000).unwrap();
-        assert_ne!(
-            unsafe { encoder.open.encoder.as_ptr() },
-            old_context,
-            "post-open setters do not reconfigure every backend"
-        );
-        assert_eq!(encoder.config.bitrate, 200_000);
-        let output = encoder.encode_bgra(&pixels, 128).unwrap();
-        assert_eq!(output[0].pts, 1);
-        assert!(output[0].is_key_frame);
-        assert!(parse_nal_units(&output[0].data)
-            .unwrap()
-            .iter()
-            .any(|n| n[0] & 31 == 5));
+        if supports_live_bitrate_retarget(encoder.backend()) {
+            assert_eq!(
+                unsafe { encoder.open.encoder.as_ptr() },
+                old_context,
+                "live-retarget backends must update bitrate without tearing down the context"
+            );
+            assert_eq!(encoder.config.bitrate, 200_000);
+            let output = encoder.encode_bgra(&pixels, 128).unwrap();
+            assert_eq!(output[0].pts, 1);
+            assert!(!output[0].is_key_frame);
+        } else {
+            assert_ne!(
+                unsafe { encoder.open.encoder.as_ptr() },
+                old_context,
+                "post-open setters do not reconfigure every backend"
+            );
+            assert_eq!(encoder.config.bitrate, 200_000);
+            let output = encoder.encode_bgra(&pixels, 128).unwrap();
+            assert_eq!(output[0].pts, 1);
+            assert!(output[0].is_key_frame);
+            assert!(parse_nal_units(&output[0].data)
+                .unwrap()
+                .iter()
+                .any(|n| n[0] & 31 == 5));
+        }
         assert!(encoder.update_bitrate(0).is_err());
         assert_eq!(encoder.config.bitrate, 200_000);
     }
@@ -1381,11 +1732,15 @@ mod tests {
         assert_eq!(encoder.config.bitrate, 200_000);
         let output = encoder.encode_bgra(&pixels, 128).unwrap();
         assert_eq!(output[0].pts, 1);
-        assert!(output[0].is_key_frame);
-        assert!(parse_nal_units(&output[0].data)
-            .unwrap()
-            .iter()
-            .any(|n| n[0] & 31 == 5));
+        if supports_live_bitrate_retarget(encoder.backend()) {
+            assert!(!output[0].is_key_frame);
+        } else {
+            assert!(output[0].is_key_frame);
+            assert!(parse_nal_units(&output[0].data)
+                .unwrap()
+                .iter()
+                .any(|n| n[0] & 31 == 5));
+        }
     }
 
     #[test]
@@ -1406,6 +1761,14 @@ mod tests {
         encoder.encode_bgra(&pixels, 128).unwrap();
         encoder.update_bitrate(200_000).unwrap();
         encoder.update_bitrate(300_000).unwrap();
+        if supports_live_bitrate_retarget(encoder.backend()) {
+            assert_eq!(encoder.config.bitrate, 300_000);
+            for pts in [1, 2, 3] {
+                let packets = encoder.encode_bgra(&pixels, 128).unwrap();
+                assert_eq!(packets[0].pts, pts);
+            }
+            return;
+        }
         assert_eq!(encoder.config.bitrate, 100_000);
         for pts in [1, 2] {
             let packets = encoder.encode_bgra(&pixels, 128).unwrap();
@@ -1477,5 +1840,242 @@ mod tests {
         assert!(packets[0].is_key_frame);
         assert_eq!(packets[0].codec, VideoCodec::Mjpeg);
         assert!(packets[0].data.starts_with(&[0xFF, 0xD8, 0xFF]));
+    }
+
+    #[test]
+    fn strided_direct_sws_scale_matches_row_packed_output_and_rejects_bad_strides() {
+        ffmpeg::init().unwrap();
+        let (width, height) = (32_u32, 32_u32);
+        let packed_stride = width as usize * 4;
+        let padded_stride = packed_stride + 64;
+        let mut packed = vec![0_u8; packed_stride * height as usize];
+        let mut padded = vec![0xAA_u8; padded_stride * height as usize];
+        for row in 0..height as usize {
+            for col in 0..packed_stride {
+                let value = ((row * 17 + col * 13) % 251) as u8;
+                packed[row * packed_stride + col] = value;
+                padded[row * padded_stride + col] = value;
+            }
+        }
+
+        let mut scaler_direct = ScaleContext::get(
+            Pixel::BGRA,
+            width,
+            height,
+            Pixel::YUV420P,
+            width,
+            height,
+            ScaleFlags::FAST_BILINEAR,
+        )
+        .unwrap();
+        let mut dst_direct = frame::Video::new(Pixel::YUV420P, width, height);
+        scale_strided_bgra(
+            &mut scaler_direct,
+            &padded,
+            padded_stride,
+            height,
+            &mut dst_direct,
+        )
+        .unwrap();
+
+        let mut scaler_ref = ScaleContext::get(
+            Pixel::BGRA,
+            width,
+            height,
+            Pixel::YUV420P,
+            width,
+            height,
+            ScaleFlags::FAST_BILINEAR,
+        )
+        .unwrap();
+        let mut src_ref = frame::Video::new(Pixel::BGRA, width, height);
+        let ref_stride = src_ref.stride(0);
+        for row in 0..height as usize {
+            src_ref.data_mut(0)[row * ref_stride..row * ref_stride + packed_stride]
+                .copy_from_slice(&packed[row * packed_stride..(row + 1) * packed_stride]);
+        }
+        let mut dst_ref = frame::Video::new(Pixel::YUV420P, width, height);
+        scaler_ref.run(&src_ref, &mut dst_ref).unwrap();
+
+        for plane in 0..3 {
+            assert_eq!(dst_direct.data(plane), dst_ref.data(plane));
+        }
+
+        // Bad condition: undersized stride or truncated buffer must be rejected cleanly.
+        let config = EncoderConfig {
+            width,
+            height,
+            bitrate: 400_000,
+            fps: 30,
+            keyframe_interval: 0,
+            preferred_codec: VideoCodec::Mjpeg,
+        };
+        let mut encoder = LinuxVideoEncoder::new(config).expect("mjpeg encoder should open");
+        assert!(matches!(
+            encoder.encode_bgra(&padded, packed_stride - 4),
+            Err(EncodeError::InvalidFrame)
+        ));
+        assert!(matches!(
+            encoder.encode_bgra(
+                &padded[..padded_stride * (height as usize - 1)],
+                padded_stride
+            ),
+            Err(EncodeError::InvalidFrame)
+        ));
+        let packets = encoder.encode_bgra(&padded, padded_stride).unwrap();
+        assert!(packets[0].data.starts_with(&[0xFF, 0xD8, 0xFF]));
+    }
+
+    #[test]
+    fn live_bitrate_retarget_policy_and_in_place_context_update() {
+        ffmpeg::init().unwrap();
+        assert!(supports_live_bitrate_retarget(EncoderBackend::Nvenc));
+        assert!(!supports_live_bitrate_retarget(EncoderBackend::Vaapi));
+        assert!(!supports_live_bitrate_retarget(EncoderBackend::OpenH264));
+        assert!(!supports_live_bitrate_retarget(EncoderBackend::Mjpeg));
+
+        let config = EncoderConfig {
+            width: 32,
+            height: 32,
+            bitrate: 500_000,
+            fps: 30,
+            keyframe_interval: 0,
+            preferred_codec: VideoCodec::Mjpeg,
+        };
+        let mut encoder = LinuxVideoEncoder::new(config).expect("mjpeg encoder should open");
+        let ptr_before = unsafe { encoder.open.encoder.as_ptr() };
+        apply_live_bitrate(&mut encoder.open.encoder, 2_500_000).unwrap();
+        let ptr_after = unsafe { encoder.open.encoder.as_ptr() };
+        assert_eq!(ptr_before, ptr_after);
+        unsafe {
+            assert_eq!((*ptr_after).bit_rate, 2_500_000);
+            assert_eq!((*ptr_after).rc_max_rate, 2_500_000);
+            assert_eq!((*ptr_after).rc_buffer_size, 2_500_000);
+        }
+    }
+
+    #[test]
+    fn single_pass_nv12_matches_two_pass_reference_byte_for_byte() {
+        for (width, height, extra_stride, parallel) in [
+            (16, 16, 0, false),
+            (64, 543, 12, false),
+            (64, 543, 12, true),
+            (192, 600, 16, true),
+            (2, 2, 4, true),
+        ] {
+            let stride = width * 4 + extra_stride;
+            let bgra: Vec<u8> = (0..stride * height)
+                .map(|i| ((i * 37 + 13) % 256) as u8)
+                .collect();
+            let (y_stride, uv_stride) = (width + 8, width + 8);
+
+            let mut ref_y = vec![0xAA_u8; y_stride * height];
+            let mut ref_uv = vec![0x55_u8; uv_stride * (height / 2)];
+            bgra_to_luma(&bgra, stride, width, height, &mut ref_y, y_stride, false);
+            bgra_to_chroma(&bgra, stride, width, height, &mut ref_uv, uv_stride, false);
+
+            let mut fast_y = vec![0xAA_u8; y_stride * height];
+            let mut fast_uv = vec![0x55_u8; uv_stride * (height / 2)];
+            bgra_to_nv12_single_pass(
+                &bgra,
+                stride,
+                width,
+                height,
+                &mut fast_y,
+                y_stride,
+                &mut fast_uv,
+                uv_stride,
+                parallel,
+            );
+            assert_eq!(
+                fast_y, ref_y,
+                "Y mismatch for {width}x{height} parallel={parallel}"
+            );
+            assert_eq!(
+                fast_uv, ref_uv,
+                "UV mismatch for {width}x{height} parallel={parallel}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_strided_direct_sws_scale() {
+        ffmpeg::init().unwrap();
+        let (width, height) = (1920_u32, 1080_u32);
+        let row_bytes = width as usize * 4;
+        let stride = row_bytes + 64;
+        let bgra = vec![0x5A_u8; stride * height as usize];
+        let mut scaler = ScaleContext::get(
+            Pixel::BGRA,
+            width,
+            height,
+            Pixel::YUV420P,
+            width,
+            height,
+            ScaleFlags::FAST_BILINEAR,
+        )
+        .unwrap();
+        let mut dst = frame::Video::new(Pixel::YUV420P, width, height);
+        let mut staging = frame::Video::new(Pixel::BGRA, width, height);
+        let staging_stride = staging.stride(0);
+
+        let iterations = 60_u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iterations {
+            for row in 0..height as usize {
+                let src_start = row * stride;
+                let dst_start = row * staging_stride;
+                staging.data_mut(0)[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&bgra[src_start..src_start + row_bytes]);
+            }
+            scaler.run(&staging, &mut dst).unwrap();
+        }
+        let staged_us = t0.elapsed().as_micros() as f64 / f64::from(iterations);
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iterations {
+            scale_strided_bgra(&mut scaler, &bgra, stride, height, &mut dst).unwrap();
+        }
+        let direct_us = t1.elapsed().as_micros() as f64 / f64::from(iterations);
+        eprintln!(
+            "10WH_BENCH linux_strided_sws_scale staged_us={staged_us:.1} direct_us={direct_us:.1} speedup={:.2}x",
+            staged_us / direct_us.max(0.1)
+        );
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_linux_bgra_to_nv12_4k() {
+        let (w, h) = (3840usize, 2160usize);
+        let stride = w * 4;
+        let bgra: Vec<u8> = (0..stride * h)
+            .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+            .collect();
+        let mut y = vec![0_u8; w * h];
+        let mut uv = vec![0_u8; w * (h / 2)];
+        let iters = 20;
+
+        // Warm up persistent worker pool.
+        bgra_to_nv12_single_pass(&bgra, stride, w, h, &mut y, w, &mut uv, w, true);
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            bgra_to_luma(&bgra, stride, w, h, &mut y, w, true);
+            bgra_to_chroma(&bgra, stride, w, h, &mut uv, w, true);
+            std::hint::black_box((&y, &uv));
+        }
+        let two_pass_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            bgra_to_nv12_single_pass(&bgra, stride, w, h, &mut y, w, &mut uv, w, true);
+            std::hint::black_box((&y, &uv));
+        }
+        let single_pass_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        eprintln!(
+            "10WH_BENCH linux_bgra_to_nv12_4k two_pass_ms={two_pass_ms:.3} single_pass_ms={single_pass_ms:.3} speedup={:.2}x",
+            two_pass_ms / single_pass_ms
+        );
     }
 }

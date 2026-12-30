@@ -246,6 +246,16 @@ fn inbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxMessage> {
     })
 }
 
+fn normalize_utc_rfc3339(value: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .or_else(|_| chrono::DateTime::parse_from_rfc2822(value))
+        .map(|dt| {
+            dt.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        })
+        .unwrap_or_else(|_| value.to_string())
+}
+
 /// Inbox messages the assistant may read that this store inserted after `after_seq` (see
 /// [`InboxMessage::seq`]), in insert order, at most `limit`. Only messages dated within
 /// [`HUB_RECENT_DAYS`] are returned, so a backfill of old mail does not flood the hub; a
@@ -258,6 +268,9 @@ pub fn inbox_after_seq(
     not_before: Option<&str>,
     limit: i64,
 ) -> Result<Vec<InboxMessage>> {
+    let recent_cutoff = (chrono::Utc::now() - chrono::Duration::days(HUB_RECENT_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let not_before_norm = not_before.map(normalize_utc_rfc3339);
     ctx.with_db(|conn| {
         let sql = format!(
             "SELECT {INBOX_COLUMNS}
@@ -269,13 +282,16 @@ pub fn inbox_after_seq(
                AND e.account_id NOT IN (SELECT value FROM json_each(COALESCE(
                    (SELECT value FROM app_settings WHERE key = '{AI_EXCLUDED_KEY}'), '[]')))
                AND (e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))
-               AND julianday(e.date) >= julianday('now', '-{HUB_RECENT_DAYS} days')
-               AND (?2 IS NULL OR julianday(e.date) > julianday(?2))
+               AND e.date >= ?2
+               AND (?3 IS NULL OR e.date > ?3)
              ORDER BY e.rowid ASC
-             LIMIT ?3"
+             LIMIT ?4"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params![after_seq, not_before, limit], inbox_row)?;
+        let rows = stmt.query_map(
+            rusqlite::params![after_seq, recent_cutoff, not_before_norm, limit],
+            inbox_row,
+        )?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     })
 }
@@ -290,6 +306,7 @@ pub fn list_all_inboxes(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<InboxMessage>> {
+    let after_norm = after.map(normalize_utc_rfc3339);
     ctx.with_db(|conn| {
         let order = if oldest_first { "ASC" } else { "DESC" };
         let sql = format!(
@@ -301,12 +318,12 @@ pub fn list_all_inboxes(
                AND e.account_id NOT IN (SELECT value FROM json_each(COALESCE(
                    (SELECT value FROM app_settings WHERE key = '{AI_EXCLUDED_KEY}'), '[]')))
                AND (e.snoozed_until IS NULL OR julianday(e.snoozed_until) <= julianday('now'))
-               AND (?1 IS NULL OR julianday(e.date) > julianday(?1))
-             ORDER BY julianday(e.date) {order}, e.id {order}
+               AND (?1 IS NULL OR e.date > ?1)
+             ORDER BY e.date {order}, e.id {order}
              LIMIT ?2 OFFSET ?3"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params![after, limit, offset], inbox_row)?;
+        let rows = stmt.query_map(rusqlite::params![after_norm, limit, offset], inbox_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     })
 }

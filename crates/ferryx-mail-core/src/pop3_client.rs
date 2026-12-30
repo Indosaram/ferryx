@@ -326,6 +326,15 @@ impl Pop3Client {
         }
     }
 
+    /// Returns true if the server's `CAPA` response advertises RFC 2449 `PIPELINING`.
+    pub fn has_pipelining(caps: &[String]) -> bool {
+        caps.iter().any(|line| {
+            line.split_ascii_whitespace()
+                .next()
+                .is_some_and(|tok| tok.eq_ignore_ascii_case("PIPELINING"))
+        })
+    }
+
     /// `(message number, unique id)` for every message. Numbers hold for this session only.
     pub fn uidl(&mut self) -> Result<Vec<(u32, String)>, AppError> {
         self.command("UIDL", "UIDL")?;
@@ -354,9 +363,115 @@ impl Pop3Client {
         self.multiline(MAX_MESSAGE_BYTES)
     }
 
+    /// Retrieves multiple messages, using RFC 2449 `PIPELINING` (in bounded batches) when
+    /// `pipelining` is true and falling back to sequential `RETR` otherwise.
+    pub fn retr_batch(
+        &mut self,
+        numbers: &[u32],
+        pipelining: bool,
+    ) -> Result<Vec<Vec<u8>>, AppError> {
+        const RETR_PIPELINE_BATCH: usize = 8;
+        let mut results = Vec::with_capacity(numbers.len());
+        if !pipelining || numbers.len() <= 1 {
+            for &number in numbers {
+                results.push(self.retr(number)?);
+            }
+            return Ok(results);
+        }
+        for chunk in numbers.chunks(RETR_PIPELINE_BATCH) {
+            if self.broken {
+                return Err(AppError::Network("POP3 connection closed".to_string()));
+            }
+            let mut wire = String::with_capacity(chunk.len() * 14);
+            for &number in chunk {
+                use std::fmt::Write as _;
+                let _ = write!(wire, "RETR {number}\r\n");
+            }
+            let sent = self
+                .stream
+                .write_all(wire.as_bytes())
+                .and_then(|()| self.stream.flush());
+            self.broken |= sent.is_err();
+            sent.map_err(io_error)?;
+
+            let mut first_err: Option<AppError> = None;
+            for _ in chunk {
+                match self.read_status("RETR") {
+                    Ok(_) => match self.multiline(MAX_MESSAGE_BYTES) {
+                        Ok(body) => {
+                            if first_err.is_none() {
+                                results.push(body);
+                            }
+                        }
+                        Err(e) => {
+                            // `multiline` already sets `self.broken = true` on size limit / IO err.
+                            return Err(first_err.unwrap_or(e));
+                        }
+                    },
+                    Err(e) => {
+                        if self.broken {
+                            return Err(first_err.unwrap_or(e));
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+        Ok(results)
+    }
+
     /// Marks a message deleted. The server removes it only when `quit` succeeds.
     pub fn dele(&mut self, number: u32) -> Result<(), AppError> {
         self.command("DELE", &format!("DELE {number}")).map(drop)
+    }
+
+    /// Marks multiple messages deleted, using RFC 2449 `PIPELINING` (up to 64 commands per flush)
+    /// when `pipelining` is true and falling back to sequential `DELE` otherwise.
+    pub fn dele_batch(&mut self, numbers: &[u32], pipelining: bool) -> Result<(), AppError> {
+        const DELE_PIPELINE_BATCH: usize = 64;
+        if !pipelining || numbers.len() <= 1 {
+            for &number in numbers {
+                self.dele(number)?;
+            }
+            return Ok(());
+        }
+        for chunk in numbers.chunks(DELE_PIPELINE_BATCH) {
+            if self.broken {
+                return Err(AppError::Network("POP3 connection closed".to_string()));
+            }
+            let mut wire = String::with_capacity(chunk.len() * 14);
+            for &number in chunk {
+                use std::fmt::Write as _;
+                let _ = write!(wire, "DELE {number}\r\n");
+            }
+            let sent = self
+                .stream
+                .write_all(wire.as_bytes())
+                .and_then(|()| self.stream.flush());
+            self.broken |= sent.is_err();
+            sent.map_err(io_error)?;
+
+            let mut first_err: Option<AppError> = None;
+            for _ in chunk {
+                if let Err(e) = self.read_status("DELE") {
+                    if self.broken {
+                        return Err(first_err.unwrap_or(e));
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     /// Ends the session, committing deletions.

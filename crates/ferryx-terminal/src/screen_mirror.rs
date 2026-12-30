@@ -160,7 +160,7 @@ impl MirrorTitle {
             // Plain output never leaves Ground (CAN and SUB return to it), so the run up to
             // the next ESC needs no per-byte step.
             if matches!(self.state, TitleScan::Ground) {
-                match bytes[index..].iter().position(|&byte| byte == 0x1b) {
+                match memchr::memchr(0x1b, &bytes[index..]) {
                     Some(offset) => {
                         index += offset;
                         touched = true;
