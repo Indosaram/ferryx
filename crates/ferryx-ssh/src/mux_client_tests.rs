@@ -521,6 +521,7 @@ async fn write_task_batches_queued_frames_into_far_fewer_flushes_and_handles_tru
     drop(bg_tx);
 
     let writer_handle = tokio::spawn(write_task(buffered, high_rx, bg_rx, Arc::downgrade(&mux)));
+    drop(mux);
     for i in 0..64u32 {
         let frame = read_frame_async(&mut wire_in)
             .await
@@ -592,6 +593,7 @@ async fn bench_mux_write_task_batching_10wh() {
     }
     drop(high_tx);
     drop(bg_tx);
+    drop(mux);
     writer_handle.await.unwrap();
     let received = reader_handle.await.unwrap();
     let elapsed = start.elapsed();
