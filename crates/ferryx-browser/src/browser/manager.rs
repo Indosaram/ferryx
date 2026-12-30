@@ -666,7 +666,7 @@ impl BrowserManager {
             map_revision: 0,
             creation_sequence,
             trusted_bridge: TrustedBridgeKind::Unavailable,
-            engine: BrowserEngine::System,
+            engine: BrowserEngine::Chromium,
             history: vec![valid_url],
             history_index: 0,
             native_history_flags: false,
@@ -2291,17 +2291,18 @@ mod tests {
 
     #[test]
     fn list_sessions_reports_each_tab_engine() {
-        // Given a webview tab and a tab the Chromium engine draws, when the sessions are
-        // listed, then each summary carries its own engine (what `ferryx browser list` prints).
+        // Given a tab explicitly moved to the legacy System variant and a default Chromium tab,
+        // when the sessions are listed, then each summary carries its own engine (what
+        // `ferryx browser list` prints).
         let manager = BrowserManager::new();
         manager
             .register_session(create_request("engine-system"))
             .unwrap();
         manager
-            .register_session(create_request("engine-chromium"))
+            .set_engine("engine-system", BrowserEngine::System)
             .unwrap();
         manager
-            .set_engine("engine-chromium", BrowserEngine::Chromium)
+            .register_session(create_request("engine-chromium"))
             .unwrap();
         let engines: Vec<(String, BrowserEngine)> = manager
             .list_sessions()
@@ -3216,7 +3217,7 @@ mod tests {
         let refused = certificate_ask("cert-asker", "refused.cert-manager.test");
         manager.note_challenge_answer(&refused, &BrowserChallengeAnswer::Cancel);
         assert!(!crate::browser::certificate_overrides::covers(
-            BrowserEngine::System,
+            BrowserEngine::Chromium,
             &BrowserProfileId::Default,
             "https://refused.cert-manager.test/",
         ));
@@ -3364,11 +3365,20 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let manager = watchdog_manager("cert-ending-normal");
         manager
+            .set_engine("cert-ending-normal", BrowserEngine::System)
+            .expect("set system engine");
+        manager
             .register_session(private_request("cert-ending-a"))
             .expect("register");
         manager
+            .set_engine("cert-ending-a", BrowserEngine::System)
+            .expect("set system engine");
+        manager
             .register_session(private_request("cert-ending-b"))
             .expect("register");
+        manager
+            .set_engine("cert-ending-b", BrowserEngine::System)
+            .expect("set system engine");
         manager.accept_certificate("cert-ending-a", "ending.cert-manager.test");
         manager.accept_certificate("cert-ending-normal", "ending.cert-manager.test");
 
@@ -3382,6 +3392,9 @@ mod tests {
         manager
             .register_session(private_request("cert-ending-c"))
             .expect("register");
+        manager
+            .set_engine("cert-ending-c", BrowserEngine::System)
+            .expect("set system engine");
         // Only the macOS bridge answers from this record; other engines keep theirs.
         assert_eq!(
             manager.accepts_certificate("cert-ending-c", "ending.cert-manager.test"),

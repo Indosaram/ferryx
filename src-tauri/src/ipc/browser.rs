@@ -539,6 +539,17 @@ pub async fn cmd_browser_set_suspended(
 }
 
 #[tauri::command]
+pub async fn cmd_browser_profile_delete_data<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    profile_id: String,
+) -> Result<ferryx_browser_desktop::ipc_browser::BrowserProfileDeleteResult, IpcError> {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser::cmd_browser_profile_delete_data(app, manager, profile_id)
+        .await
+}
+
+#[tauri::command]
 pub async fn cmd_browser_engine_status<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<crate::browser::engine_install::EngineStatus, IpcError> {
@@ -574,6 +585,15 @@ pub async fn cmd_browser_engine_remove<R: tauri::Runtime>(
 pub fn cmd_browser_engine_offscreen<R: tauri::Runtime>(app: AppHandle<R>) -> bool {
     crate::browser::desktop_hooks::ensure_installed();
     ferryx_browser_desktop::ipc_browser::cmd_browser_engine_offscreen(app)
+}
+
+#[tauri::command]
+pub fn cmd_browser_engine_draws_chrome<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    browser_id: Option<String>,
+) -> bool {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser::cmd_browser_engine_draws_chrome(app, browser_id)
 }
 
 #[tauri::command]

@@ -57,8 +57,6 @@ pub use ferryx_browser_desktop::browser::cef_engine;
 mod cef_engine_print_tests;
 pub use ferryx_browser::browser::certificate_overrides;
 pub use ferryx_browser::browser::cookies;
-#[cfg(feature = "desktop")]
-pub use ferryx_browser_desktop::browser::codec_fallback;
 pub mod data_paths {
     pub use ferryx_browser_host::browser::data_paths::*;
 

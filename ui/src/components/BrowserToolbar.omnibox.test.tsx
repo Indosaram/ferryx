@@ -31,6 +31,7 @@ const host = vi.hoisted(() => ({
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
+  isTauri: () => false,
   invoke: vi.fn(async (command: string, args: Record<string, unknown> = {}) => {
     switch (command) {
       case "cmd_browser_history_list": {

@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { isBrowserReaderOpen, setBrowserReaderOpen } from "../lib/browserReader";
@@ -6,6 +6,16 @@ import type { BrowserTab } from "../lib/types";
 import { browserStore } from "../state/browserStore";
 import type { BrowserPaneOverflowItem } from "./browser/BrowserPaneOverflow";
 import { BrowserPane } from "./BrowserPane";
+
+const coreMocks = vi.hoisted(() => ({
+  legacyEngineDrawsChrome: true,
+  invoke: vi.fn(async (cmd: string) => {
+    if (cmd === "cmd_browser_engine_offscreen") return false;
+    if (cmd === "cmd_browser_engine_draws_chrome") return coreMocks.legacyEngineDrawsChrome;
+    if (cmd === "cmd_browser_downloads_list") return [];
+    throw new Error(`unmocked command ${cmd}`);
+  }),
+}));
 
 const browserMocks = vi.hoisted(() => ({
   setBrowserBounds: vi.fn(async () => undefined),
@@ -16,6 +26,7 @@ const browserMocks = vi.hoisted(() => ({
   BROWSER_SHORTCUT_EVENT: "ferryx:browser-shortcut",
 }));
 
+vi.mock("@tauri-apps/api/core", () => ({ invoke: coreMocks.invoke, isTauri: () => true }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 vi.mock("./BrowserPermissionPrompt", () => ({ BrowserPermissionPrompts: () => null, BrowserMediaCaptureIndicator: () => null }));
 vi.mock("./BrowserChallengeBar", () => ({ BrowserChallengeBar: () => null }));
@@ -62,16 +73,17 @@ afterEach(() => {
 beforeEach(() => {
   window.localStorage.clear();
   browserStore.reset();
+  coreMocks.legacyEngineDrawsChrome = true;
+  coreMocks.invoke.mockClear();
 });
 
 describe("BrowserPane reader entry in the Chromium overflow", () => {
-  it("offers Reader view on a Chromium tab, toggles this tab's reader and shows it pressed while open", () => {
+  it("offers Reader view in overflow on a legacy Chromium engine that draws its own chrome", async () => {
     render(<BrowserPane tab={{ ...tab, engine: "chromium" }} onNavigate={() => undefined} onReload={() => undefined} />);
-    const item = readerItem();
-    expect(item).not.toBeNull();
-    expect(item).toHaveAttribute("aria-pressed", "false");
+    await waitFor(() => expect(readerItem()).not.toBeNull());
+    expect(readerItem()).toHaveAttribute("aria-pressed", "false");
 
-    act(() => fireEvent.click(item!));
+    act(() => fireEvent.click(readerItem()!));
     expect(isBrowserReaderOpen("browser-1")).toBe(true);
     expect(readerItem()).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByTestId("browser-reader-view")).toBeInTheDocument();
@@ -81,15 +93,17 @@ describe("BrowserPane reader entry in the Chromium overflow", () => {
     expect(readerItem()).toHaveAttribute("aria-pressed", "false");
   });
 
-  it("reflects a reader opened from another entry point (the shortcut)", () => {
+  it("reflects a reader opened from another entry point (the shortcut)", async () => {
     render(<BrowserPane tab={{ ...tab, engine: "chromium" }} onNavigate={() => undefined} onReload={() => undefined} />);
+    await waitFor(() => expect(readerItem()).not.toBeNull());
     act(() => setBrowserReaderOpen("browser-1", true));
     expect(readerItem()).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("adds no overflow entry on a system-webview tab, whose toolbar already has Reader view", () => {
-    render(<BrowserPane tab={{ ...tab, engine: "system" }} onNavigate={() => undefined} onReload={() => undefined} />);
-    expect(screen.getByTestId("browser-toolbar")).toBeInTheDocument();
+  it("adds no overflow entry on a modern Chromium (CEF) tab, whose Ferryx toolbar already has Reader view", async () => {
+    coreMocks.legacyEngineDrawsChrome = false;
+    render(<BrowserPane tab={{ ...tab, engine: "chromium" }} onNavigate={() => undefined} onReload={() => undefined} />);
+    await waitFor(() => expect(screen.getByTestId("browser-toolbar")).toBeInTheDocument());
     expect(screen.queryByTestId("browser-engine-chrome-tools")).toBeNull();
     expect(readerItem()).toBeNull();
   });

@@ -561,6 +561,62 @@ pub fn tab_engine_supports(browser_id: &str, feature: &str) -> bool {
         .is_some_and(|features| features.contains(feature))
 }
 
+/// Whether the running Chromium engine for `browser_id` still draws Chromium's own top toolbar.
+///
+/// Engines built with [`ferryx_browser_engine_protocol::FEATURE_NO_CHROME_TOOLBAR`] render with
+/// `ChromeToolbarType::NONE` so Ferryx draws a single unified top bar across both engines.
+/// Returns `false` for off-screen tabs and modern engines, and `true` when:
+/// - the tab's engine announced a feature set without `no-chrome-toolbar`, OR
+/// - the tab's window was already created (`tab.created`) by a pre-`Event::Features` legacy engine.
+pub fn tab_draws_chrome(browser_id: &str) -> bool {
+    if is_offscreen(browser_id) {
+        return false;
+    }
+    let Some((profile, created)) = TABS
+        .lock()
+        .get(browser_id)
+        .map(|tab| (tab.profile.clone(), tab.created))
+    else {
+        return false;
+    };
+    let features = ENGINE_FEATURES.lock();
+    match features.get(&profile) {
+        Some(announced) => {
+            !announced.contains(ferryx_browser_engine_protocol::FEATURE_NO_CHROME_TOOLBAR)
+        }
+        None => created,
+    }
+}
+
+/// Whether any currently running non-offscreen Chromium engine draws Chromium's own top toolbar
+/// (a legacy engine binary that has not announced `no-chrome-toolbar`).
+pub fn any_engine_draws_chrome() -> bool {
+    let windowed_profiles: HashSet<String> = ENGINES
+        .lock()
+        .iter()
+        .filter(|(_, engine)| !is_offscreen_parent(engine.parent))
+        .map(|(profile, _)| profile.clone())
+        .collect();
+    if windowed_profiles.is_empty() {
+        return false;
+    }
+    let created_profiles: HashSet<String> = TABS
+        .lock()
+        .values()
+        .filter(|tab| tab.created)
+        .map(|tab| tab.profile.clone())
+        .collect();
+    let features = ENGINE_FEATURES.lock();
+    windowed_profiles
+        .iter()
+        .any(|profile| match features.get(profile) {
+            Some(announced) => {
+                !announced.contains(ferryx_browser_engine_protocol::FEATURE_NO_CHROME_TOOLBAR)
+            }
+            None => created_profiles.contains(profile),
+        })
+}
+
 /// Ids at and above this belong to the engine's own vault DevTools calls on the same browser
 /// (`engine/vault.rs`), so Ferryx's calls stay below it and never collide with them.
 const ENGINE_OWN_DEVTOOLS_IDS: u32 = 1_000_000;
@@ -1575,6 +1631,9 @@ fn read_events(
                 ENGINE_FEATURES
                     .lock()
                     .insert(profile.to_string(), names.iter().cloned().collect());
+                // Forward to the event sink so desktop UI can re-check engine capabilities (such
+                // as `no-chrome-toolbar`) once a cold-started or restarted engine announces them.
+                sink(profile, event);
                 continue;
             }
             // The media probe's binding call goes to the tab's event sink, which offers the
@@ -4450,6 +4509,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tab_draws_chrome_distinguishes_modern_legacy_and_offscreen_engines() {
+        let modern_profile = "draws-chrome-modern-profile";
+        let modern_tab = "draws-chrome-modern-tab";
+        fake::install(modern_profile, &[modern_tab], Arc::new(|_| Some(vec![])));
+        assert!(!tab_draws_chrome(modern_tab));
+        fake::remove(modern_profile);
+
+        // Legacy engine that announced features predating `no-chrome-toolbar`.
+        let legacy_features_profile = "draws-chrome-legacy-features-profile";
+        let legacy_features_tab = "draws-chrome-legacy-features-tab";
+        fake::install(
+            legacy_features_profile,
+            &[legacy_features_tab],
+            Arc::new(|_| Some(vec![])),
+        );
+        fake::set_features(
+            legacy_features_profile,
+            &[ferryx_browser_engine_protocol::FEATURE_CDP_SESSIONS],
+        );
+        assert!(tab_draws_chrome(legacy_features_tab));
+        fake::remove(legacy_features_profile);
+
+        // Legacy engine predating `Event::Features`: false before `Created`, true once created.
+        let legacy_pre_profile = "draws-chrome-legacy-pre-profile";
+        let legacy_pre_tab = "draws-chrome-legacy-pre-tab";
+        insert_tab(legacy_pre_tab, Tab::new(legacy_pre_profile));
+        ENGINE_FEATURES.lock().remove(legacy_pre_profile);
+        assert!(!tab_draws_chrome(legacy_pre_tab));
+        if let Some(entry) = TABS.lock().get_mut(legacy_pre_tab) {
+            entry.created = true;
+        }
+        assert!(tab_draws_chrome(legacy_pre_tab));
+        TABS.lock().remove(legacy_pre_tab);
+
+        // Off-screen (HEADLESS_PARENT) engine never draws Chrome's native toolbar.
+        let offscreen_profile = "draws-chrome-offscreen-profile";
+        let offscreen_tab = "draws-chrome-offscreen-tab";
+        let child = Command::new("sort")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("stand-in offscreen process starts");
+        let process =
+            EngineProcess::spawn_detached(child).expect("watch stand-in offscreen process");
+        let input = EngineInput::spawn(std::io::sink(), offscreen_profile, process.pid())
+            .expect("offscreen input writer");
+        ENGINES.lock().insert(
+            offscreen_profile.to_string(),
+            Engine {
+                process: process.clone(),
+                input,
+                parent: HEADLESS_PARENT,
+                sink: Arc::new(|_: &str, _: Event| {}),
+                relaunch: None,
+            },
+        );
+        insert_tab(
+            offscreen_tab,
+            Tab {
+                created: true,
+                ..Tab::new(offscreen_profile)
+            },
+        );
+        fake::set_features(
+            offscreen_profile,
+            &[ferryx_browser_engine_protocol::FEATURE_CDP_SESSIONS],
+        );
+        assert!(!tab_draws_chrome(offscreen_tab));
+        TABS.lock().remove(offscreen_tab);
+        ENGINE_FEATURES.lock().remove(offscreen_profile);
+        let removed = ENGINES.lock().remove(offscreen_profile);
+        drop(removed);
+        process.wait();
     }
 
     /// Engine integration test on Linux: proves that a cookie written by the daemon engine

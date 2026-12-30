@@ -15,7 +15,6 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 }));
 
 vi.mock("./SiteSettingsGroup", () => ({ SiteSettingsGroup: () => null }));
-vi.mock("./CodecPinnedSitesGroup", () => ({ CodecPinnedSitesGroup: () => null }));
 vi.mock("./BrowserSyncGroup", () => ({ BrowserSyncGroup: () => null }));
 // The agent access group has its own tests and talks to the backend on mount.
 vi.mock("./BrowserAgentAccessGroup", () => ({ BrowserAgentAccessGroup: () => null }));
@@ -31,6 +30,7 @@ vi.mock("../../lib/browserTauri", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/browserTauri")>();
   return {
     ...actual,
+    deleteBrowserProfileData: vi.fn(async () => ({ removedUnified: false, removedLegacy: false })),
     focusBrowser: vi.fn(async () => undefined),
     importBrowserCookies: vi.fn(async () => 10),
     importInstalledBrowserCookies: vi.fn(async () => ({ importedCount: 15, skippedCount: 0 })),
@@ -281,13 +281,30 @@ describe("BrowserSection review fixes", () => {
     expect(input.getAttribute("aria-describedby")).toBe(alert.id);
   });
 
-  it("requires confirmation before deleting a profile", () => {
+  it("requires confirmation before deleting a profile", async () => {
     localStorage.setItem(BROWSER_SETTINGS_STORAGE_KEY, JSON.stringify({ profiles: [{ id: "work", name: "Work" }] }));
     render(<BrowserSection />);
     fireEvent.click(screen.getByRole("button", { name: "Delete profile Work" }));
     expect(screen.getByLabelText("Profile name work")).toBeInTheDocument();
+    expect(browserTauri.deleteBrowserProfileData).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Confirm delete profile Work" }));
-    expect(screen.queryByLabelText("Profile name work")).toBeNull();
+    await waitFor(() => {
+      expect(browserTauri.deleteBrowserProfileData).toHaveBeenCalledTimes(1);
+      expect(browserTauri.deleteBrowserProfileData).toHaveBeenCalledWith("work");
+      expect(screen.queryByLabelText("Profile name work")).toBeNull();
+    });
+  });
+
+  it("restores the profile in settings when disk cleanup fails so the user can retry", async () => {
+    localStorage.setItem(BROWSER_SETTINGS_STORAGE_KEY, JSON.stringify({ profiles: [{ id: "work", name: "Work" }] }));
+    vi.mocked(browserTauri.deleteBrowserProfileData).mockRejectedValueOnce(new Error("profile in use"));
+    render(<BrowserSection />);
+    fireEvent.click(screen.getByRole("button", { name: "Delete profile Work" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete profile Work" }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Profile name work")).toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent(/Delete profile data \(work\) failed/i);
+    });
   });
 
   it("restores the visible name when a rename is blanked", () => {

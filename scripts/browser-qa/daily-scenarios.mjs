@@ -2659,10 +2659,14 @@ export async function dailyChromium(ctx) {
       g11.checks.work_cookie_not_in_default = defaultTab.profileId !== "work" && Boolean(defaultCookies) && !defaultCookies.includes("qa_work");
       ctx.cli("close", "--browser-id", defaultTab.browserId);
     }
-    const cef = join(ctx.dirs.data, "browser-cef");
-    g11.cef_dirs = existsSync(cef) ? readdirSync(cef) : [];
-    g11.checks.work_profile_dir = existsSync(join(cef, "work"));
-    g11.checks.no_private_profile_dir = !existsSync(join(cef, "private"));
+    const profilesRoot = join(ctx.dirs.data, "browser-profiles");
+    const legacyCefRoot = join(ctx.dirs.data, "browser-cef");
+    g11.cef_dirs = [
+      ...(existsSync(profilesRoot) ? readdirSync(profilesRoot) : []),
+      ...(existsSync(legacyCefRoot) ? readdirSync(legacyCefRoot) : []),
+    ];
+    g11.checks.work_profile_dir = existsSync(join(profilesRoot, "work", "chromium")) || existsSync(join(legacyCefRoot, "work"));
+    g11.checks.no_private_profile_dir = !existsSync(join(profilesRoot, "private")) && !existsSync(join(legacyCefRoot, "private"));
     ctx.cli("close", "--browser-id", workTab.browserId);
     if (g8.chromium_tab) ctx.cli("close", "--browser-id", g8.chromium_tab);
     return { ok: Object.values(g11.checks).every(Boolean) };

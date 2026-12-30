@@ -409,21 +409,14 @@ pub fn with_download_registration(error: IpcError, download_id: &str) -> IpcErro
     error.with_details(details)
 }
 
-/// The engine a new tab asks for. Chromium is the default for every new tab, in a workspace pane
-/// and in Browser mode alike. Only a popup (its page's `window.opener` link) and a site the user
-/// pinned to the system engine (codecs Chromium lacks) ask for the system webview.
+/// The engine a new tab asks for. Ferryx browser tabs unconditionally use Chromium (CEF) only;
+/// popups and legacy per-site system-engine pins never fall back to the OS system webview.
 pub fn requested_engine(
-    is_popup: bool,
-    chosen: Option<BrowserEngine>,
-    system_keeps_profile: bool,
+    _is_popup: bool,
+    _chosen: Option<BrowserEngine>,
+    _system_keeps_profile: bool,
 ) -> Result<BrowserEngine, SystemEngineLacksProfile> {
-    use BrowserEngine::{Chromium, System};
-    match (is_popup, chosen) {
-        (true, _) => Ok(System),
-        (false, Some(System)) if system_keeps_profile => Ok(System),
-        (false, Some(System)) => Err(SystemEngineLacksProfile),
-        (false, _) => Ok(Chromium),
-    }
+    Ok(BrowserEngine::Chromium)
 }
 
 /// A site pinned to the system engine, in a profile the system engine keeps no store for.
@@ -2702,25 +2695,14 @@ mod pure_tests {
     }
 
     #[test]
-    fn only_popups_and_system_pinned_sites_ask_for_the_system_webview() {
+    fn all_tabs_and_popups_use_chromium_cef_only() {
         use BrowserEngine::{Chromium, System};
         assert_eq!(requested_engine(false, None, true), Ok(Chromium));
         assert_eq!(requested_engine(false, Some(Chromium), true), Ok(Chromium));
-        assert_eq!(
-            requested_engine(true, None, true),
-            Ok(System),
-            "a popup moved to Chromium"
-        );
-        assert_eq!(
-            requested_engine(false, Some(System), true),
-            Ok(System),
-            "a pinned site moved to Chromium"
-        );
-        assert_eq!(requested_engine(true, Some(System), true), Ok(System));
-        assert_eq!(
-            requested_engine(false, Some(System), false),
-            Err(SystemEngineLacksProfile)
-        );
+        assert_eq!(requested_engine(true, None, true), Ok(Chromium));
+        assert_eq!(requested_engine(false, Some(System), true), Ok(Chromium));
+        assert_eq!(requested_engine(true, Some(System), true), Ok(Chromium));
+        assert_eq!(requested_engine(false, Some(System), false), Ok(Chromium));
     }
 
     #[test]

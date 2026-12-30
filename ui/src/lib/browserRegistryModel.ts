@@ -1017,7 +1017,7 @@ export function prepareLocalRegistryImport(
       : undefined;
     const rawFavicon = asNonEmptyString(record.faviconUrl);
     const faviconUrl = rawFavicon && isSafeFaviconUrl(rawFavicon) ? rawFavicon : undefined;
-    const engineHint = record.engine === "system" || record.engine === "chromium" ? record.engine : undefined;
+    const engineHint = record.engine === "system" || record.engine === "chromium" ? "chromium" : undefined;
 
     importTabs.push({
       tabId: newTabId,

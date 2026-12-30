@@ -27,6 +27,20 @@ pub use model::*;
 pub use registry::*;
 pub use rescan::*;
 
+/// Dedicated internal workspace ID for Ferryx's Browser-mode agent chat sessions.
+///
+/// Uses a dot-prefixed namespace (`app.`) that `derive_workspace_id` never produces (dots are
+/// normalized to hyphens) while remaining valid under `WorkspaceRegistry::validate_workspace_id`
+/// and filename-safe across macOS, Linux, and Windows.
+pub const BROWSER_SESSION_WORKSPACE_ID: &str = "app.ferryx-browser";
+
+/// Returns true when `workspace_id` is an app-managed internal workspace (such as Browser-mode
+/// chat) that must remain isolated from user coding project catalogs and git repo walks.
+#[must_use]
+pub fn is_internal_workspace_id(workspace_id: &str) -> bool {
+    workspace_id == BROWSER_SESSION_WORKSPACE_ID
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use crate::{git, WorktreeManager};

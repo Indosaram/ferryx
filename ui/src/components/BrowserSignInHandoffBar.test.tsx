@@ -242,7 +242,7 @@ describe("BrowserSignInHandoffBar", () => {
     expect(openExternal).not.toHaveBeenCalled();
   });
 
-  it("stays hidden for pages that are not blocked, other hosts and Chromium tabs", async () => {
+  it("stays hidden for pages that are not blocked, other hosts, undefined engine and Chromium tabs", async () => {
     getPlan.mockResolvedValue(null);
     const { rerender } = render(<BrowserSignInHandoffBar tab={tab({ url: "https://accounts.google.com/v3/signin/identifier" })} />);
     await waitFor(() => expect(getPlan).toHaveBeenCalledOnce());
@@ -251,6 +251,7 @@ describe("BrowserSignInHandoffBar", () => {
     getPlan.mockResolvedValue(plan());
     rerender(<BrowserSignInHandoffBar tab={tab({ url: "https://example.com/" })} />);
     rerender(<BrowserSignInHandoffBar tab={tab({ url: "https://appleid.apple.com.evil.test/" })} />);
+    rerender(<BrowserSignInHandoffBar tab={tab({ engine: undefined })} />);
     rerender(<BrowserSignInHandoffBar tab={tab({ engine: "chromium" })} />);
     expect(getPlan).toHaveBeenCalledOnce();
     expect(bar()).toBeNull();

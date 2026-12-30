@@ -2398,7 +2398,9 @@ await section("import", async (record) => {
   const vaultOrigins = () => JSON.stringify(readJson(join(dirs.data, "browser-vault", "vault.json")) ?? "");
   record.checks.passwords_imported = vaultOrigins().includes(ORIGIN);
   // Cookies: staged for the engine, or already applied to the running engine's cookie store.
-  const staged = join(dirs.data, "browser-cef", "default", "ferryx-import-cookies.tsv");
+  const unifiedStaged = join(dirs.data, "browser-profiles", "default", "chromium", "ferryx-import-cookies.tsv");
+  const legacyStaged = join(dirs.data, "browser-cef", "default", "ferryx-import-cookies.tsv");
+  const staged = existsSync(unifiedStaged) ? unifiedStaged : legacyStaged;
   record.cookie_tsv = existsSync(staged) && readFileSync(staged, "utf8").includes(COOKIE_VALUE);
   const { tab } = await openTab(`${base}/cookie-echo`, "chromium");
   let echo = null;

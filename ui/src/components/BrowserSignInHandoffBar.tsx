@@ -92,7 +92,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
   // The page an action finishes on; results for an earlier page are ignored.
   const currentUrl = useRef(tab.url);
   currentUrl.current = tab.url;
-  const systemEngine = tab.engine !== "chromium";
+  const systemEngine = tab.engine === "system";
   const idpHost = systemEngine ? idpHostOf(tab.url) : null;
 
   useEffect(() => {

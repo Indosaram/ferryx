@@ -38,6 +38,7 @@ import {
 import { listen } from "@tauri-apps/api/event";
 
 import { copyTextToClipboard } from "../../../lib/clipboard";
+import { isMacHost } from "../../../lib/platform";
 import { openBrowserExtensionPage, openSettingsSection } from "../../../lib/browserExtensions";
 import { getBrowserScroll, recordBrowserScroll } from "../../../lib/browserHistory";
 import {
@@ -111,7 +112,9 @@ import {
   useGlobalBrowserStoreSync,
 } from "../../../state/browserSessionHydration";
 import { remoteHostStore, selectHostList } from "../../../state/remoteHostStore";
+import { dispatchBrowserPaneTool } from "../../BrowserPane";
 import { RemoteBrowserPane } from "../../RemoteBrowserPane";
+import { MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
 import { toast } from "../../ui/sonner";
 import { BrowserModeCanvas } from "./BrowserModeCanvas";
 import {
@@ -127,7 +130,7 @@ import { MahoCommandBar, type MahoCommandBarMode, type MahoCommandBarTarget } fr
 import { MahoLibraryMode } from "./MahoLibraryMode";
 import { MahoMiniPane } from "./MahoMiniPane";
 import { MahoNowPlayingCard } from "./MahoNowPlayingCard";
-import { MahoPageAgentPanel } from "./MahoPageAgentPanel";
+import { MahoBrowserChatPanel } from "./MahoBrowserChatPanel";
 import {
   browserAgentAttachments,
   detachAgentFromBrowserTab,
@@ -152,8 +155,8 @@ export { BROWSER_MODE_SHORTCUT_EVENT, type BrowserModeShortcutDetail };
 const KEYBOARD_STEP = 16;
 
 const RANGE = SIDEBAR_RANGE_BY_MODE.browser;
-/** Single source of truth for the right-hand Page Agent panel width (px). */
-export const MAHO_AGENT_PANEL_WIDTH = 320;
+/** Single source of truth for the right-hand Browser Worktree Chat panel width (px). */
+export const MAHO_AGENT_PANEL_WIDTH = 420;
 
 /**
  * Watches, from now on, for the person moving the keyboard themselves: the window losing focus
@@ -590,12 +593,23 @@ export function useMahoBrowserShell({
 
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [agentPanelOpen, setAgentPanelOpen] = useState(false);
+  const [agentPanelEverOpened, setAgentPanelEverOpened] = useState(false);
   const [agentPanelEl, setAgentPanelEl] = useState<HTMLDivElement | null>(null);
   const [agentPanelWidth, setAgentPanelWidth] = useState(0);
+  useEffect(() => {
+    if (agentPanelOpen) setAgentPanelEverOpened(true);
+  }, [agentPanelOpen]);
   const [snapshotCapability, setSnapshotCapability] = useState<BrowserSnapshotCapability | null>(null);
   const [domBlocksPageActions, setDomBlocksPageActions] = useState(false);
   const [pendingAgentPrompt, setPendingAgentPrompt] = useState<{ id: number; text: string; mentions?: string[] } | null>(null);
   const [agentPrefill, setAgentPrefill] = useState<{ id: number; text: string } | null>(null);
+  const handlePendingPromptHandled = useCallback(() => setPendingAgentPrompt(null), []);
+  const handlePrefillHandled = useCallback(() => setAgentPrefill(null), []);
+  const handleCloseAgentPanel = useCallback(() => {
+    setAgentPanelOpen(false);
+    setPendingAgentPrompt(null);
+    setAgentPrefill(null);
+  }, []);
   const agentPromptSeqRef = useRef(0);
   const handleAskPage = useCallback((prompt: string, mentions?: string[]) => {
     const trimmed = prompt.trim();
@@ -1310,7 +1324,6 @@ export function useMahoBrowserShell({
         maxWidth: `${RANGE.max}px`,
       }}
     >
-      <div data-tauri-drag-region className="h-titlebar shrink-0" />
       <div className="flex min-h-0 flex-1 flex-col">
         <MahoBrowserSidebar
           store={store}
@@ -1341,8 +1354,6 @@ export function useMahoBrowserShell({
           syncedTabActions={effectiveSyncedTabActions}
           onSelectAgentTab={handleSelectAgentTab}
           onKeepAgentTab={handleKeepAgentTab}
-          agentPanelOpen={agentPanelOpen}
-          onToggleAgentPanel={() => setAgentPanelOpen((open) => !open)}
           controlActivity={(
             <MahoControlActivityChip
               activity={activity}
@@ -1413,24 +1424,26 @@ export function useMahoBrowserShell({
           ) : null
         }
         rightOverlayPane={
-          agentPanelOpen || miniBrowserId ? (
+          agentPanelOpen || agentPanelEverOpened || miniBrowserId ? (
             <>
-              {agentPanelOpen ? (
+              {agentPanelOpen || agentPanelEverOpened ? (
                 <div
                   ref={setAgentPanelEl}
                   data-testid="maho-agent-panel-slot"
-                  className="maho-agent-panel-slot"
-                  style={{ "--maho-agent-panel-width": `${MAHO_AGENT_PANEL_WIDTH}px` } as CSSProperties}
+                  className={agentPanelOpen ? "maho-agent-panel-slot" : "hidden"}
+                  aria-hidden={!agentPanelOpen || undefined}
+                  style={agentPanelOpen ? ({ "--maho-agent-panel-width": `${MAHO_AGENT_PANEL_WIDTH}px` } as CSSProperties) : undefined}
                 >
-                  <MahoPageAgentPanel
+                  <MahoBrowserChatPanel
                     tab={focusedTab}
                     activity={activity}
                     tabs={openTabs}
+                    visible={agentPanelOpen}
                     pendingPrompt={pendingAgentPrompt}
-                    onPendingPromptHandled={() => setPendingAgentPrompt(null)}
+                    onPendingPromptHandled={handlePendingPromptHandled}
                     prefill={agentPrefill}
-                    onPrefillHandled={() => setAgentPrefill(null)}
-                    onClose={() => setAgentPanelOpen(false)}
+                    onPrefillHandled={handlePrefillHandled}
+                    onClose={handleCloseAgentPanel}
                   />
                 </div>
               ) : null}
@@ -1458,6 +1471,10 @@ export function useMahoBrowserShell({
           openCommandBar(browserId ? "navigate" : "new-tab", browserId ?? undefined);
         }}
         onCopyUrl={copyUrl}
+        onOpenVault={() => openSettingsSection("browser", "browser-passwords")}
+        agentPanelOpen={agentPanelOpen}
+        onToggleAgentPanel={() => setAgentPanelOpen((open) => !open)}
+        trafficLightClearancePx={!drawerOpen && isMacHost() ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
         scheme={scheme}
         remoteLiveTabsByTabId={remoteLiveTabsByTabId}
         pairedHosts={pairedHosts}
@@ -1521,17 +1538,19 @@ export function useMahoBrowserShell({
           { id: "zoom-reset", title: "Reset zoom", run: () => { if (commandTargetId) void stepBrowserZoom(commandTargetId, "reset").catch(reportMahoActionFailure("Reset zoom")); }, disabled: !commandPageReady },
           { id: "print", title: "Print page", run: () => { if (commandTargetId) void printBrowser(commandTargetId).catch(reportMahoActionFailure("Print")); }, disabled: !commandPageReady },
           { id: "bookmark-page", title: "Bookmark page", run: () => { if (commandTargetId) dispatchPaneShortcut(commandTargetId, "bookmark-page"); }, disabled: !commandPageReady || !commandNavigable },
+          { id: "translate-page", title: "Translate page", run: () => { if (commandTargetTab) dispatchBrowserPaneTool({ browserId: commandTargetTab.browserId, action: "toggle-translate" }); }, disabled: !commandPageReady || !commandNavigable },
           { id: "pick-element", title: "Pick element", run: () => { if (commandTargetId) dispatchPaneShortcut(commandTargetId, "pick-element"); }, disabled: !canPickElement, movesFocus: true },
           { id: "devtools", title: "Developer Tools", run: () => { if (commandTargetId) void openBrowserDevtools(commandTargetId).catch(reportMahoActionFailure("DevTools")); }, disabled: !commandPageReady },
           {
             id: "extensions",
             title: "Manage extensions",
+            disabled: Boolean(commandTargetTab && (commandTargetTab.private || isPrivateBrowserProfileId(commandTargetTab.profileId))),
             run: () => {
-              if (commandTargetTab?.engine === "chromium" && !commandTargetTab.private && !isPrivateBrowserProfileId(commandTargetTab.profileId)) {
+              if (commandTargetTab && (!commandTargetTab.engine || commandTargetTab.engine === "chromium") && !commandTargetTab.private && !isPrivateBrowserProfileId(commandTargetTab.profileId)) {
                 void openBrowserExtensionPage({ kind: "manage" }, commandTargetTab.profileId ?? undefined).catch(reportMahoActionFailure("Extensions"));
                 return;
               }
-              openSettingsSection("browser", "browser-engine");
+              openSettingsSection("browser", "browser-extensions");
             },
           },
           { id: "open-external", title: "Open in system browser", run: () => { if (commandTargetTab) void openExternalUrl(commandTargetTab.url).catch(reportMahoActionFailure("Open in system browser")); }, disabled: !commandNavigable },

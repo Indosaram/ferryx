@@ -118,6 +118,20 @@ mockIPC((command) => {
   if (command === "cmd_browser_bookmarks_get") return MOCK_BOOKMARKS;
   if (command === "cmd_browser_history_list" || command === "cmd_browser_history_suggest") return MOCK_HISTORY;
   if (command === "cmd_browser_capture_thumbnail") return "";
+  if (command === "cmd_browser_workspace_ensure") {
+    return { workspaceId: "app.ferryx-browser", cwd: "/tmp/ferryx-browser-qa" };
+  }
+  if (command === "cmd_terminal_list") return [];
+  if (command === "cmd_agents_detect") {
+    return [{ name: "claude", available: true, version: "1.0.0", path: "/usr/local/bin/claude" }];
+  }
+  if (command === "cmd_terminal_spawn") {
+    return {
+      sessionId: "qa-browser-chat-session-1",
+      daemonEpoch: "qa-epoch-1",
+      session: { cwd: "/tmp/ferryx-browser-qa" },
+    };
+  }
   if (command === "cmd_supervisor_converse") {
     return {
       reply: {
@@ -491,17 +505,13 @@ function Harness() {
       });
     } else if (params.get("open") === "agent" || view === "agent-surfaces") {
       schedule(() => {
-        document.querySelector<HTMLButtonElement>('button[aria-label="Ask agent on this page"]')?.click();
+        document.querySelector<HTMLButtonElement>('[data-testid="maho-contents-header-ask-agent"]')?.click();
       });
     } else if (view === "agent-chat") {
       schedule(() => {
-        document.querySelector<HTMLButtonElement>('button[aria-label="Ask agent on this page"]')?.click();
+        document.querySelector<HTMLButtonElement>('[data-testid="maho-contents-header-ask-agent"]')?.click();
         schedule(() => {
-          const chips = Array.from(document.querySelectorAll<HTMLButtonElement>(".maho-page-agent__starter"));
-          chips[0]?.click();
-          schedule(() => {
-            document.querySelector<HTMLButtonElement>('button[aria-label="Send to page agent"]')?.click();
-          }, 80);
+          document.querySelector<HTMLElement>('[data-testid="maho-browser-chat-panel"]')?.focus();
         }, 120);
       });
     } else if (view === "mini-compact") {

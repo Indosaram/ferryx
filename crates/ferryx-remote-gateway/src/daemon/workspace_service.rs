@@ -624,7 +624,11 @@ impl DaemonWorkspaceService {
                 return Ok(manager);
             }
         }
-        let manager = WorktreeManager::try_new(&row.repo_root).map_err(|_| "INVALID_PATH")?;
+        let manager = if crate::worktree::is_internal_workspace_id(workspace) {
+            WorktreeManager::try_new_plain_dir(&row.repo_root).map_err(|_| "INVALID_PATH")?
+        } else {
+            WorktreeManager::try_new(&row.repo_root).map_err(|_| "INVALID_PATH")?
+        };
         if manager.repo_root() != row.repo_root {
             return Err("INVALID_PATH".into());
         }
@@ -638,6 +642,16 @@ impl DaemonWorkspaceService {
     /// The catalog guard is held across the registry read because `register` and
     /// `unregister` publish both under it, so the answer is one consistent state.
     fn registered_unchanged(&self, workspace_id: &str, canonical: &Path) -> bool {
+        if crate::worktree::is_internal_workspace_id(workspace_id) {
+            let state = self.catalog_state();
+            let Ok(catalog) = state.as_ref() else {
+                return false;
+            };
+            return catalog
+                .workspaces
+                .get(workspace_id)
+                .is_some_and(|row| row.repo_root == canonical && !row.mirror_exposed);
+        }
         let top_level = canonical.join(".git").exists()
             || !canonical
                 .ancestors()
@@ -688,6 +702,33 @@ impl DaemonWorkspaceService {
         let workspace_gate = self.worktree_gate(gate_key);
         let _workspace_gate = workspace_gate.write();
         let _gate = self.mutation_gate.lock();
+        if crate::worktree::is_internal_workspace_id(workspace_id) {
+            let _manager =
+                WorktreeManager::try_new_plain_dir(&canonical).map_err(|e| e.to_string())?;
+            let mut state = self.catalog_state();
+            let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
+            candidate.workspaces.insert(
+                workspace_id.to_string(),
+                CatalogRow {
+                    repo_root: canonical,
+                    mirror_exposed: false,
+                    availability: Availability::Ready,
+                },
+            );
+            candidate.revision.0 = candidate
+                .revision
+                .0
+                .checked_add(1)
+                .ok_or("Catalog revision exhausted")?;
+            if let Err(error) = workspace_catalog::persist(&self.catalog_path, &candidate) {
+                *state = Err(format!(
+                    "Catalog mutations disabled after persistence failure: {error}"
+                ));
+                return Err(error);
+            }
+            *state = Ok(candidate);
+            return Ok(());
+        }
         let manager = WorktreeManager::try_new(&canonical).map_err(|e| e.to_string())?;
         if manager.repo_root() != canonical {
             return Err(format!(

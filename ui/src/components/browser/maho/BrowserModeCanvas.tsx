@@ -2,10 +2,9 @@
 //
 // One Maho canvas draws the active tab of the active Space through the real
 // `BrowserPane` in `maho-minimal` chrome mode: the Ferryx toolbar and bookmark bar
-// stay out of the way because the Maho sidebar owns navigation, while the functional
-// rows (find bar, downloads shelf, password vault bar, engine fallback notice,
-// load-error retry) remain reachable. A Chromium (`engine === "chromium"`) tab keeps its own
-// engine toolbar and still gets no Ferryx toolbar on top of it.
+// stay out of the way because the Maho contents header owns navigation, while the functional
+// rows (find bar, downloads shelf, password vault bar, load-error retry) remain reachable.
+// All tabs run on Chromium (CEF) with `ChromeToolbarType::NONE`.
 //
 // The canvas also carries a 2-way in-browser split. Both panes are `BrowserPane`s
 // with distinct `browserId`s, so each claims its own native surface from
@@ -30,7 +29,9 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { ArrowLeftRight, CircleAlert, Columns2, RefreshCw, Search, X } from "lucide-react";
+import { ArrowLeftRight, CircleAlert, Columns2, Download, RefreshCw, Search, X } from "lucide-react";
+import { isTauri } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import {
   browserStore,
@@ -55,8 +56,12 @@ import {
   type LiveViewOffer,
   type RemoteLiveTabsLookup,
 } from "../../../lib/syncedTabBehavior";
-import { onBrowserPageFocused, type BrowserReloadOptions } from "../../../lib/browserTauri";
-import type { UnlistenFn } from "@tauri-apps/api/event";
+import { BROWSER_ENGINE_CHANGED_EVENT, openSettingsSection } from "../../../lib/browserExtensions";
+import {
+  installBrowserEngineBundledFirst,
+  onBrowserPageFocused,
+  type BrowserReloadOptions,
+} from "../../../lib/browserTauri";
 import { NativeTerminalVisibilityProvider } from "../../../lib/nativeTerminalVisibility";
 import type { BrowserTab } from "../../../lib/types";
 import { BrowserPane } from "../../BrowserPane";
@@ -180,6 +185,12 @@ export type BrowserModeCanvasProps = {
   onForward?: (browserId: string) => void;
   onOpenAddress?: (browserId: string | null) => void;
   onCopyUrl?: (url: string) => void;
+  onOpenVault?: (browserId: string | null) => void;
+  onOpenExtensions?: (browserId: string | null) => void;
+  agentPanelOpen?: boolean;
+  onToggleAgentPanel?: () => void;
+  /** Left padding in pixels for the left-most pane header when the sidebar is collapsed on macOS. */
+  trafficLightClearancePx?: number;
   scheme?: MahoScheme;
   /** Live tabs running on other online paired machines, indexed by shared `tabId`. */
   remoteLiveTabsByTabId?: RemoteLiveTabsLookup;
@@ -224,6 +235,11 @@ export function BrowserModeCanvas({
   onForward,
   onOpenAddress,
   onCopyUrl,
+  onOpenVault,
+  onOpenExtensions,
+  agentPanelOpen = false,
+  onToggleAgentPanel,
+  trafficLightClearancePx = 0,
   scheme = "dark",
   remoteLiveTabsByTabId,
   pairedHosts,
@@ -385,6 +401,84 @@ export function BrowserModeCanvas({
     store.closeSplit(targetSpaceId);
   };
 
+  const [installingCefForTabId, setInstallingCefForTabId] = useState<string | null>(null);
+  const [cefInstallError, setCefInstallError] = useState<string | null>(null);
+  const [cefInstallProgress, setCefInstallProgress] = useState<{
+    receivedBytes: number;
+    totalBytes: number | null;
+  } | null>(null);
+  const canvasMountedRef = useRef(true);
+  useEffect(() => {
+    canvasMountedRef.current = true;
+    return () => {
+      canvasMountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!installingCefForTabId) {
+      setCefInstallProgress(null);
+      return;
+    }
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    void listen<{ receivedBytes: number; totalBytes: number | null }>(
+      "browser_engine_install_progress",
+      (event) => {
+        if (disposed || !event.payload) return;
+        setCefInstallProgress({
+          receivedBytes: event.payload.receivedBytes,
+          totalBytes: event.payload.totalBytes ?? null,
+        });
+      },
+    )
+      .then((cleanup) => {
+        if (disposed) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [installingCefForTabId]);
+
+  const handleInstallCefAndRetry = useCallback(
+    (browserId: string) => {
+      if (installingCefForTabId) return;
+      setInstallingCefForTabId(browserId);
+      setCefInstallError(null);
+      void installBrowserEngineBundledFirst()
+        .then((status) => {
+          if (status.state === "installed") {
+            window.dispatchEvent(new CustomEvent(BROWSER_ENGINE_CHANGED_EVENT));
+          }
+          if (!canvasMountedRef.current) return;
+          if (status.state !== "installed") {
+            setCefInstallError("The Chromium (CEF) browser engine could not be installed.");
+            return;
+          }
+          if (status.inactive) {
+            setCefInstallError("Chromium (CEF) is installed but unavailable in this session. Check Settings > Browser.");
+            return;
+          }
+          onRetrySession?.(browserId);
+        })
+        .catch((error: unknown) => {
+          if (!canvasMountedRef.current) return;
+          setCefInstallError(
+            error instanceof Error && error.message
+              ? error.message
+              : "Could not install the Chromium (CEF) browser engine.",
+          );
+        })
+        .finally(() => {
+          if (canvasMountedRef.current) setInstallingCefForTabId(null);
+        });
+    },
+    [installingCefForTabId, onRetrySession],
+  );
+
   const banner = bannerSlot ? (
     <div className="shrink-0" data-testid="browser-canvas-banner">
       {bannerSlot}
@@ -424,7 +518,16 @@ export function BrowserModeCanvas({
         {banner}
         <div className="flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <MahoContentsHeader tab={null} active onOpenAddress={() => onOpenAddress?.(null)} />
+            <MahoContentsHeader
+              tab={null}
+              active
+              onOpenAddress={() => onOpenAddress?.(null)}
+              onOpenVault={onOpenVault ? () => onOpenVault(null) : undefined}
+              onOpenExtensions={onOpenExtensions ? () => onOpenExtensions(null) : undefined}
+              agentPanelOpen={agentPanelOpen}
+              onToggleAgentPanel={onToggleAgentPanel}
+              trafficLightClearancePx={trafficLightClearancePx}
+            />
             <div className="maho-canvas__empty">
               <div className="maho-canvas__empty-stage">
                 {activeSpace?.name ? (
@@ -604,7 +707,7 @@ export function BrowserModeCanvas({
                 data-role={pane.role}
                 data-browser-id={pane.tab.browserId}
                 data-focused={isFocused ? "true" : "false"}
-                data-engine={pane.tab.engine ?? "system"}
+                data-engine={pane.tab.engine ?? "chromium"}
                 data-visible="true"
                 className="maho-canvas__pane"
                 style={paneStyle(index)}
@@ -620,6 +723,11 @@ export function BrowserModeCanvas({
                   onReload={() => onReload?.(pane.tab.browserId)}
                   onOpenAddress={() => onOpenAddress?.(pane.tab.browserId)}
                   onCopyUrl={onCopyUrl}
+                  onOpenVault={onOpenVault ? () => onOpenVault(pane.tab.browserId) : undefined}
+                  onOpenExtensions={onOpenExtensions ? () => onOpenExtensions(pane.tab.browserId) : undefined}
+                  agentPanelOpen={agentPanelOpen}
+                  onToggleAgentPanel={index === panes.length - 1 ? onToggleAgentPanel : undefined}
+                  trafficLightClearancePx={index === 0 ? trafficLightClearancePx : 0}
                   trailing={
                     pane.role === "primary"
                       ? (
@@ -703,31 +811,108 @@ export function BrowserModeCanvas({
                       <div className="relative min-h-0 flex-1">
                         {hydrationError && errorDetail !== null ? (
                           // No live session backs this tab, so a mounted BrowserPane would claim a surface
-                          // nothing draws; offer the same recreate a click on its row performs instead.
-                          <div
-                            className="maho-canvas__empty maho-canvas__empty--error"
-                            role="alert"
-                            data-testid="browser-canvas-session-error"
-                            data-error-code={hydrationError}
-                          >
-                            <div className="maho-canvas__session-error">
-                              <div className="maho-canvas__session-error-icon" aria-hidden="true">
-                                <CircleAlert aria-hidden="true" />
-                              </div>
-                              <div className="maho-canvas__session-error-copy">
-                                <h2 className="maho-canvas__session-error-title">Tab session unavailable</h2>
-                                <p className="maho-canvas__session-error-description">{errorDetail}</p>
-                              </div>
-                              <button
-                                type="button"
-                                className="maho-search-pill maho-canvas__session-error-action"
-                                onClick={() => onRetrySession?.(pane.tab.browserId)}
+                          // nothing draws; offer CEF install (escaping auto-download cooldown) and reopen.
+                          (() => {
+                            const canInstallCef =
+                              hydrationError === "BROWSER_HOST_UNAVAILABLE" ||
+                              hydrationError === "BROWSER_UNAVAILABLE" ||
+                              hydrationError === "BROWSER_ENGINE_INSTALL_FAILED" ||
+                              hydrationError === "BROWSER_PROFILE_ENGINE_UNAVAILABLE";
+                            const showEngineSettings =
+                              canInstallCef || hydrationError === "UNSUPPORTED_CAPABILITY";
+                            const isInstallingThisPane = installingCefForTabId === pane.tab.browserId;
+                            const receivedBytes = cefInstallProgress?.receivedBytes ?? 0;
+                            const totalBytes = cefInstallProgress?.totalBytes ?? null;
+                            const hasTotal = Boolean(totalBytes && totalBytes > 0);
+                            const unpacking = Boolean(hasTotal && totalBytes && receivedBytes >= totalBytes);
+                            const pct =
+                              !unpacking && hasTotal && totalBytes
+                                ? Math.max(0, Math.min(100, Math.floor((receivedBytes / totalBytes) * 100)))
+                                : null;
+                            const progressText = unpacking
+                              ? "Installing Chromium (CEF) browser engine…"
+                              : pct !== null
+                                ? `Downloading Chromium (CEF) browser engine… ${pct}%`
+                                : "Preparing Chromium (CEF) browser engine…";
+                            return (
+                              <div
+                                className="maho-canvas__empty maho-canvas__empty--error"
+                                role="alert"
+                                data-testid="browser-canvas-session-error"
+                                data-error-code={hydrationError}
                               >
-                                <RefreshCw aria-hidden="true" />
-                                <span>Reopen tab</span>
-                              </button>
-                            </div>
-                          </div>
+                                <div className="maho-canvas__session-error">
+                                  <div className="maho-canvas__session-error-icon" aria-hidden="true">
+                                    <CircleAlert aria-hidden="true" />
+                                  </div>
+                                  <div className="maho-canvas__session-error-copy">
+                                    <h2 className="maho-canvas__session-error-title">
+                                      {isInstallingThisPane ? progressText : "Tab session unavailable"}
+                                    </h2>
+                                    <p className="maho-canvas__session-error-description">
+                                      {cefInstallError ?? errorDetail}
+                                    </p>
+                                  </div>
+                                  {isInstallingThisPane ? (
+                                    <div
+                                      role="progressbar"
+                                      aria-valuemin={0}
+                                      aria-valuemax={100}
+                                      aria-valuenow={pct ?? undefined}
+                                      aria-label={progressText}
+                                      className="h-1.5 w-60 overflow-hidden rounded-full bg-muted"
+                                    >
+                                      <div
+                                        className={
+                                          pct !== null
+                                            ? "h-full rounded-full bg-primary transition-[width] duration-150"
+                                            : "h-full w-1/3 animate-pulse rounded-full bg-primary"
+                                        }
+                                        style={pct !== null ? { width: `${pct}%` } : undefined}
+                                      />
+                                    </div>
+                                  ) : (
+                                    <div className="flex flex-wrap items-center justify-center gap-2">
+                                      {canInstallCef ? (
+                                        <button
+                                          type="button"
+                                          data-testid="browser-canvas-install-cef"
+                                          disabled={installingCefForTabId !== null}
+                                          className="maho-search-pill maho-canvas__session-error-action"
+                                          onClick={() => handleInstallCefAndRetry(pane.tab.browserId)}
+                                        >
+                                          <Download aria-hidden="true" />
+                                          <span>Install Chromium (CEF)</span>
+                                        </button>
+                                      ) : null}
+                                      {showEngineSettings ? (
+                                        <button
+                                          type="button"
+                                          className="maho-search-pill"
+                                          onClick={() => openSettingsSection("browser", "browser-engine")}
+                                        >
+                                          <span>Engine Settings</span>
+                                        </button>
+                                      ) : null}
+                                      <button
+                                        type="button"
+                                        disabled={installingCefForTabId !== null}
+                                        className={
+                                          canInstallCef
+                                            ? "maho-search-pill"
+                                            : "maho-search-pill maho-canvas__session-error-action"
+                                        }
+                                        onClick={() => onRetrySession?.(pane.tab.browserId)}
+                                      >
+                                        <RefreshCw aria-hidden="true" />
+                                        <span>Reopen tab</span>
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })()
                         ) : (
                           <NativeTerminalVisibilityProvider visible occluded={dividerDragging}>
                             <BrowserPane

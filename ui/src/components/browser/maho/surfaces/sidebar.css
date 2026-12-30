@@ -105,10 +105,16 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 /* ---- Top bar ------------------------------------------------------------ */
 
+/* Inside the Browser drawer, the sidebar's own top bar occupies the 36px h-titlebar band so the
+   collapse toggle sits directly right of macOS traffic lights without an empty strip above it. */
+.maho-drawer .maho-sidebar {
+  padding-top: 0;
+}
+
 .maho-sidebar .maho-top-bar {
-  min-height: 24px;
-  height: 24px;
-  gap: 2px;
+  min-height: 36px;
+  height: auto;
+  gap: 4px;
   padding-top: 0;
   padding-bottom: 0;
   padding-right: 2px;
@@ -116,8 +122,8 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-top-bar__button {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: 7px;
   color: var(--maho-space-muted-foreground);
   transition:
@@ -165,7 +171,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-favorites[data-empty="true"] {
-  padding-top: 12px;
+  padding-top: 4px;
 }
 
 .maho-sidebar .maho-favorites[data-empty="true"][data-hint-dismissed="true"] {
@@ -351,8 +357,8 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 .maho-sidebar .maho-favorites__empty {
   height: auto;
-  min-height: 102px;
-  padding: 26px 18px 14px;
+  min-height: 98px;
+  padding: 14px 16px;
   border-radius: 14px;
   background-color: color-mix(in srgb, var(--maho-space-surface-hover) 62%, transparent);
   border: 1px dashed color-mix(in srgb, var(--maho-space-outline) 26%, transparent);
@@ -378,17 +384,21 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-favorites__empty p {
-  margin: 5px 0 0;
+  margin: 4px 0 0;
   font-size: 11px;
   line-height: 1.45;
   color: var(--maho-space-muted-foreground);
 }
 
 .maho-sidebar .maho-favorites__empty-badge {
+  position: static;
+  margin: 0 auto 8px;
+  width: 26px;
+  height: 26px;
   border: 1px solid var(--maho-sidebar-hairline);
   background-color: var(--maho-space-surface);
   color: var(--maho-space-muted-foreground);
-  box-shadow: 0 2px 6px rgb(0 0 0 / 16%);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-favorites__empty-badge {
@@ -1038,8 +1048,10 @@ aside.maho-sidebar[data-maho-scheme="light"],
   color: var(--maho-space-foreground);
 }
 
-/* Match `.maho-drawer`'s fixed viewport gradient so there is no titlebar seam above the pane. */
+/* Match `.maho-drawer`'s fixed viewport gradient so there is no titlebar seam above the pane,
+   and keep Create Space clear of macOS window traffic lights at the top edge. */
 .maho-drawer .maho-sidebar .maho-create-space-pane {
+  padding-top: calc(18px + var(--maho-traffic-light-top-clearance, 0px));
   background-size: 100vw 100vh;
   background-attachment: fixed;
 }

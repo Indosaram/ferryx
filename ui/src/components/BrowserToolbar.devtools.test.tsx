@@ -7,6 +7,7 @@ const { invoke } = vi.hoisted(() => ({
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke,
+  isTauri: () => false,
 }));
 
 const stateEvents = vi.hoisted(() => ({

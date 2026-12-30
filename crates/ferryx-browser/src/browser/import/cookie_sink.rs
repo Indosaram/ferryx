@@ -93,12 +93,59 @@ fn staged(cookie: &ImportedCookie) -> StagedCookie {
         secure: cookie.secure,
         http_only: cookie.http_only,
         same_site: match cookie.same_site.as_deref() {
-            Some("none") => SameSite::NoRestriction,
+            Some("none" | "no_restriction" | "no-restriction") => SameSite::NoRestriction,
             Some("lax") => SameSite::Lax,
             Some("strict") => SameSite::Strict,
             _ => SameSite::Unspecified,
         },
     }
+}
+
+/// Stages `cookies` into `dir`'s Chromium staged-cookies file (`0o700` dir / `0o600` file on Unix)
+/// so a running CEF engine can apply them immediately via `cef_engine::import_cookies`, or on next
+/// launch. Returns `(path, staged_count)`; if no cookies are representable as TSV lines, returns
+/// `staged_count == 0` without creating an empty file.
+pub fn stage_imported_cookies_for_engine(
+    dir: &std::path::Path,
+    cookies: &[ImportedCookie],
+) -> Result<(PathBuf, usize), SinkError> {
+    let lines: Vec<String> = cookies
+        .iter()
+        .filter_map(|cookie| staged(cookie).to_line())
+        .collect();
+    let path = dir.join(STAGED_COOKIES_FILE);
+    if lines.is_empty() {
+        return Ok((path, 0));
+    }
+    let mut dir_builder = std::fs::DirBuilder::new();
+    dir_builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir_builder.mode(0o700);
+    }
+    dir_builder
+        .create(dir)
+        .map_err(|error| SinkError::Failed(format!("{}: {error}", dir.display())))?;
+    // Append: a file from an earlier import that the engine has not applied yet stays valid.
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|error| SinkError::Failed(format!("{}: {error}", path.display())))?;
+    let mut writer = std::io::BufWriter::new(file);
+    for line in &lines {
+        writeln!(writer, "{line}").map_err(|error| SinkError::Failed(error.to_string()))?;
+    }
+    writer
+        .flush()
+        .map_err(|error| SinkError::Failed(error.to_string()))?;
+    Ok((path, lines.len()))
 }
 
 impl CookieSink {
@@ -139,28 +186,7 @@ impl CookieSink {
         dir: &std::path::Path,
         cookies: &[ImportedCookie],
     ) -> Result<PathBuf, SinkError> {
-        std::fs::create_dir_all(dir)
-            .map_err(|error| SinkError::Failed(format!("{}: {error}", dir.display())))?;
-        let path = dir.join(STAGED_COOKIES_FILE);
-        // Append: a file from an earlier import that the engine has not applied yet stays valid.
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options
-            .open(&path)
-            .map_err(|error| SinkError::Failed(format!("{}: {error}", path.display())))?;
-        let mut writer = std::io::BufWriter::new(file);
-        for line in cookies.iter().filter_map(|cookie| staged(cookie).to_line()) {
-            writeln!(writer, "{line}").map_err(|error| SinkError::Failed(error.to_string()))?;
-        }
-        writer
-            .flush()
-            .map_err(|error| SinkError::Failed(error.to_string()))?;
-        Ok(path)
+        stage_imported_cookies_for_engine(dir, cookies).map(|(path, _)| path)
     }
 
     /// Delivers the collected cookies to both engines.

@@ -21,10 +21,9 @@ pub const OFFSCREEN_PARENT: isize = 0;
 /// Why an installed engine cannot run in this session, shown in Settings.
 pub const WAYLAND_REASON: &str = "wayland-session";
 
-/// What the pane says when a tab falls back to the system webview because of Wayland. The UI
-/// prefixes it with "Chromium could not open this tab, so it uses the system browser engine: ".
+/// Shown when the current Linux Wayland compositor cannot host off-screen Chromium (CEF) tabs.
 pub const WAYLAND_FALLBACK_MESSAGE: &str =
-    "this Wayland compositor cannot show off-screen Chromium tabs (see Settings > Browser). Start Ferryx with GDK_BACKEND=x11 to use Chromium.";
+    "This Wayland compositor cannot show off-screen Chromium tabs (see Settings > Browser). Start Ferryx with GDK_BACKEND=x11 to use Chromium.";
 
 pub fn configure(command: &mut std::process::Command, parent: isize) {
     if parent == OFFSCREEN_PARENT {

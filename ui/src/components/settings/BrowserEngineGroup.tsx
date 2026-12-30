@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { AlertCircle, Check, Download, HardDrive, Loader2, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { AlertCircle, Check, Download, HardDrive, Loader2, RefreshCw, RotateCcw } from "lucide-react";
 
 import {
   checkBrowserEngineUpdate,
@@ -9,7 +9,6 @@ import {
   installBrowserEngine,
   installBrowserEngineBundledFirst,
   parseBrowserEngineFailure,
-  removeBrowserEngine,
   rollbackBrowserEngine,
   type BrowserEngineStatus,
   type BrowserEngineUpdateCheck,
@@ -29,7 +28,7 @@ export const BROWSER_ENGINE_INSTALL_PROGRESS_EVENT = "browser_engine_install_pro
 
 type InstallProgress = { receivedBytes: number; totalBytes: number | null };
 /** `install` restores the engine bundled with Ferryx; `update` downloads the published one (the upgrade channel). */
-type EngineAction = "install" | "update" | "check" | "remove" | "rollback";
+type EngineAction = "install" | "update" | "check" | "rollback";
 type EngineFailure = { code: string; reason: string | null; message: string; retry: EngineAction | "status" };
 
 /** What the user can do about each install failure reason the backend reports. */
@@ -57,8 +56,6 @@ const INSTALL_ERROR_MESSAGES: Record<string, string> = {
 
 function fallbackMessage(retry: EngineFailure["retry"]): string {
   switch (retry) {
-    case "remove":
-      return "The engine could not be removed";
     case "rollback":
       return "The earlier engine could not be restored";
     case "status":
@@ -96,11 +93,12 @@ const PLATFORM_LABEL: Record<ReturnType<typeof getHostPlatform>, string> = {
   unknown: "This system",
 };
 
-/** Whether new tabs on this OS use the engine; the reason it is unused is shown below. */
-function platformStatus(status: BrowserEngineStatus | null): string {
+/** Whether browser tabs on this OS use the Chromium (CEF) engine; any session restriction is shown below. */
+function platformStatus(status: BrowserEngineStatus | null, failed: boolean): string {
   const os = PLATFORM_LABEL[getHostPlatform()];
-  if (status?.state !== "installed") return `${os}: not installed`;
-  return status.inactive ? `${os}: not used in this session` : `${os}: new tabs use it`;
+  if (status == null) return failed ? `${os}: unavailable` : `${os}: checking...`;
+  if (status.state !== "installed") return `${os}: not installed`;
+  return status.inactive ? `${os}: not used in this session` : `${os}: active for all browser tabs`;
 }
 
 function updateText(update: BrowserEngineUpdateCheck | null, checking: boolean): string {
@@ -134,21 +132,20 @@ function inactiveText(status: BrowserEngineStatus | null): string | null {
   if (status?.state !== "installed" || !status.inactive) return null;
   if (status.inactive === "wayland-session") {
     const cause = status.inactiveDetail ? WAYLAND_DETAIL_TEXT[status.inactiveDetail] ?? status.inactiveDetail : null;
-    return `Not used in this Wayland session${cause ? `: ${cause}` : ""}. Start Ferryx with GDK_BACKEND=x11 to use Chromium; until then browser tabs use the system webview.`;
+    return `Not available in this Wayland session${cause ? `: ${cause}` : ""}. Start Ferryx with GDK_BACKEND=x11 to run Chromium (CEF) browser tabs.`;
   }
-  return "Not used in this session; browser tabs use the system webview.";
+  return "Chromium (CEF) engine is not available in this session.";
 }
 
 /**
  * The Chromium engine ships with Ferryx: this panel shows the bundled version, checks the
  * on-demand manifest for an update only when asked, rolls back to the kept earlier engine, and
- * removes or restores it.
+ * restores it if missing.
  */
 export function BrowserEngineGroup() {
   const [status, setStatus] = useState<BrowserEngineStatus | null>(null);
   const [busyAction, setBusyAction] = useState<EngineAction | null>(null);
   const [failure, setFailure] = useState<EngineFailure | null>(null);
-  const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
   const [paths, setPaths] = useState<BrowserEnginePaths | null>(null);
   const [update, setUpdate] = useState<BrowserEngineUpdateCheck | null>(null);
@@ -207,7 +204,9 @@ export function BrowserEngineGroup() {
     let unlisten: (() => void) | null = null;
     // Progress events are optional: when the subscription fails the bar stays indeterminate,
     // which is still an accurate picture of an install in flight.
-    void listen<InstallProgress>(BROWSER_ENGINE_INSTALL_PROGRESS_EVENT, (event) => setProgress(event.payload)).then(
+    void listen<InstallProgress>(BROWSER_ENGINE_INSTALL_PROGRESS_EVENT, (event) => {
+      if (!cancelled) setProgress(event.payload);
+    }).then(
       (stop) => {
         if (cancelled) stop();
         else unlisten = stop;
@@ -228,8 +227,6 @@ export function BrowserEngineGroup() {
         return installBrowserEngineBundledFirst();
       case "update":
         return installBrowserEngine();
-      case "remove":
-        return removeBrowserEngine();
       case "rollback":
         return rollbackBrowserEngine();
     }
@@ -238,7 +235,6 @@ export function BrowserEngineGroup() {
   const run = (action: EngineAction) => {
     setBusyAction(action);
     setFailure(null);
-    setConfirmingRemove(false);
     const done = action === "check"
       ? checkBrowserEngineUpdate().then(setUpdate)
       : changeEngine(action).then((next) => {
@@ -268,24 +264,24 @@ export function BrowserEngineGroup() {
     ? unpacking || !downloading
       ? "installing"
       : "downloading"
-    : busyAction === "remove"
-      ? "removing"
-      : busyAction === "rollback"
-        ? "switching"
-        : status == null
-          ? "checking"
-          : status.state;
+    : busyAction === "rollback"
+      ? "switching"
+      : status == null
+        ? failure
+          ? "error"
+          : "checking"
+        : status.state;
   const stateLabel =
     stateKey === "downloading"
       ? "Downloading..."
       : stateKey === "installing"
         ? "Installing..."
-        : stateKey === "removing"
-          ? "Removing..."
-          : stateKey === "switching"
-            ? "Switching..."
-            : stateKey === "installed" && status?.state === "installed"
-              ? `Version ${status.version}`
+        : stateKey === "switching"
+          ? "Switching..."
+          : stateKey === "installed" && status?.state === "installed"
+            ? `Version ${status.version}`
+            : stateKey === "error"
+              ? "Unavailable"
               : stateKey === "checking"
                 ? "Checking..."
                 : "Not installed";
@@ -299,8 +295,8 @@ export function BrowserEngineGroup() {
     <div id="browser-engine" className="scroll-mt-4">
       <SettingsGroup title="Chromium Engine">
         <SettingRow
-          label="Full browser engine"
-          description="Ships with Ferryx. Adds Chrome Web Store extensions, Chrome's own menus and password manager, and shared logins across a profile's tabs. New tabs use it; tabs that are already open keep their engine."
+          label="Chromium (CEF) engine"
+          description="Powers all Ferryx browser tabs with Chromium (CEF). Includes Chrome Web Store extensions, app-managed profiles, password manager, and developer tools."
         >
           <div className="flex items-center gap-2">
             <Badge
@@ -329,29 +325,30 @@ export function BrowserEngineGroup() {
                 {busyAction === "rollback" ? "Switching..." : `Use ${previous}`}
               </MicroButton>
             ) : null}
-            <MicroButton
-              type="button"
-              variant="outline"
-              disabled={busy || status == null}
-              onClick={() => (installed ? setConfirmingRemove(true) : run("install"))}
-              className="gap-1.5"
-              data-testid="browser-engine-action"
-            >
-              {installed ? <Trash2 className="size-3.5" aria-hidden="true" /> : null}
-              {installed ? "Remove" : "Restore"}
-            </MicroButton>
+            {status?.state === "notInstalled" ? (
+              <MicroButton
+                type="button"
+                variant="outline"
+                disabled={busy}
+                onClick={() => run("install")}
+                className="gap-1.5"
+                data-testid="browser-engine-action"
+              >
+                {busyAction === "install" ? "Installing..." : "Install"}
+              </MicroButton>
+            ) : null}
           </div>
         </SettingRow>
 
         {inactive ? (
-          <p className="border-b border-border/40 py-2 text-[13px] text-muted-foreground" data-testid="browser-engine-inactive">
+          <p className="border-b border-border/40 px-4 py-2 text-[13px] text-muted-foreground" data-testid="browser-engine-inactive">
             {inactive}
           </p>
         ) : null}
 
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1 border-b border-border/40 py-3 text-[13px]">
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1 border-b border-border/40 px-4 py-3 text-[13px] last:border-b-0">
           <dt className="text-muted-foreground">Status</dt>
-          <dd className="text-foreground" data-testid="browser-engine-platform">{platformStatus(status)}</dd>
+          <dd className="text-foreground" data-testid="browser-engine-platform">{platformStatus(status, failure != null)}</dd>
           {installed ? (
             <>
               <dt className="text-muted-foreground">Updates</dt>
@@ -406,7 +403,7 @@ export function BrowserEngineGroup() {
         </dl>
 
         {installing ? (
-          <div className="space-y-1 py-3" data-testid="browser-engine-progress">
+          <div className="space-y-1 px-4 py-3" data-testid="browser-engine-progress">
             <div
               role="progressbar"
               aria-label={downloading ? "Engine download progress" : "Engine install progress"}
@@ -426,41 +423,12 @@ export function BrowserEngineGroup() {
           </div>
         ) : null}
 
-        {confirmingRemove ? (
-          <div
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2"
-            data-testid="browser-engine-remove-confirm"
-          >
-            <p className="min-w-0 text-[13px] text-foreground">
-              Remove engine? Open Chromium tabs keep running until closed.
-            </p>
-            <div className="flex items-center gap-2">
-              <MicroButton
-                type="button"
-                variant="destructive"
-                onClick={() => run("remove")}
-                data-testid="browser-engine-remove-confirm-yes"
-              >
-                Remove
-              </MicroButton>
-              <MicroButton
-                type="button"
-                variant="outline"
-                onClick={() => setConfirmingRemove(false)}
-                data-testid="browser-engine-remove-confirm-cancel"
-              >
-                Cancel
-              </MicroButton>
-            </div>
-          </div>
-        ) : null}
-
         {failure ? (
           <div
             role="alert"
             data-testid="browser-engine-failure"
             data-reason={failure.reason ?? undefined}
-            className="mt-3 flex items-start justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2"
+            className="mx-4 my-3 flex items-start justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2"
           >
             <div className="flex min-w-0 items-start gap-2">
               <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />

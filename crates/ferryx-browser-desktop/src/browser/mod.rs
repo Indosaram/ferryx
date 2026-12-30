@@ -10,7 +10,6 @@ pub mod bridge;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub mod cef_engine;
 pub use ferryx_browser::browser::certificate_overrides;
-pub mod codec_fallback;
 pub use ferryx_browser::browser::cookies;
 pub mod data_paths;
 pub use ferryx_browser_host::browser::default_browser;

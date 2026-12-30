@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { notePageFocused } from "./browserPageFocus";
 import { loadBrowserSettings, resolveSupportedBrowserProfileId, setChromiumEngineAvailable, type BrowserSettingsState } from "./browserSettings";
@@ -306,14 +306,10 @@ export function isSupersededBrowserClose(payload: BrowserCloseRequestedPayload):
 }
 
 /**
- * The profile a new tab opens with. A named profile on macOS needs the Chromium engine, which a
- * release build installs from its bundle on the first status read: a create that would drop the
- * profile first reads that status, so a tab restored before the startup sync keeps its profile.
+ * The profile a new tab opens with. Named profiles are supported unconditionally across all
+ * desktop platforms under Chromium (CEF).
  */
 async function resolveCreateProfileId(requested: string | null | undefined, settings: BrowserSettingsState): Promise<string> {
-  const profile = resolveSupportedBrowserProfileId(requested, settings);
-  if (profile === (requested?.trim() || settings.defaultProfileId)) return profile;
-  await syncChromiumEngineAvailability();
   return resolveSupportedBrowserProfileId(requested, settings);
 }
 
@@ -837,13 +833,13 @@ export async function getBrowserEngineStatus(): Promise<BrowserEngineStatus> {
   return invoke<BrowserEngineStatus>("cmd_browser_engine_status");
 }
 
-/** Feeds the installed-engine flag that gates named profiles on macOS; errors leave it unchanged. */
+/** Triggers startup bundled-engine warmup via `cmd_browser_engine_status`; errors are ignored. */
 export async function syncChromiumEngineAvailability(): Promise<void> {
   try {
     const status = await getBrowserEngineStatus();
     setChromiumEngineAvailable(status?.state === "installed");
   } catch {
-    // Status unavailable: keep the current flag (false until an engine is seen).
+    // Status unavailable; tab creation still auto-provisions CEF on demand.
   }
 }
 
@@ -1305,4 +1301,20 @@ export type BrowserChallengeClosed = {
 
 export function onBrowserChallengeClosed(listener: (closed: BrowserChallengeClosed) => void): Promise<UnlistenFn> {
   return listen<BrowserChallengeClosed>(BROWSER_CHALLENGE_CLOSED_EVENT, (event) => listener(event.payload));
+}
+
+export type BrowserProfileDeleteResult = {
+  removedUnified: boolean;
+  removedLegacy: boolean;
+};
+
+export async function deleteBrowserProfileData(
+  profileId: string,
+): Promise<BrowserProfileDeleteResult> {
+  if (!isTauri()) {
+    return { removedUnified: false, removedLegacy: false };
+  }
+  return invoke<BrowserProfileDeleteResult>("cmd_browser_profile_delete_data", {
+    profileId,
+  });
 }

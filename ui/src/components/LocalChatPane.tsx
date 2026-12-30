@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { DesktopChatPane } from "./DesktopChatPane";
 import type { RenderChatPaneArgs } from "./TerminalSplitView";
 import type { DesktopChatIdentity } from "../lib/desktopChat";
@@ -28,7 +28,8 @@ export function LocalChatPane({
   onContinueInNewPane,
   continuationHeld,
   harnessChoices,
-}: RenderChatPaneArgs) {
+  headerActions,
+}: RenderChatPaneArgs & { headerActions?: ReactNode }) {
   const chatSession = useMemo(() => (session.agentType || !agentType ? session : { ...session, agentType }), [session, agentType]);
   const { toolCallVisibility, announceLevel } = usePaneChatPreferences();
   const [identity, setIdentity] = useState<DesktopChatIdentity | null>(null);
@@ -129,6 +130,7 @@ export function LocalChatPane({
         onOpenExternal={handleOpenExternal}
         toolCallVisibility={toolCallVisibility}
         announceLevel={announceLevel}
+        headerActions={headerActions}
       />
     </ChatDensityProvider>
   );

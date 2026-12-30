@@ -29,6 +29,8 @@ pub struct InstalledExtension {
     pub enabled: bool,
     pub icon_data_url: Option<String>,
     pub options_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub popup_url: Option<String>,
     pub homepage_url: Option<String>,
     pub from_web_store: bool,
     /// Whether the toolbar button is pinned; `None` when unknown (read from files).
@@ -44,6 +46,7 @@ pub enum ExtensionPage {
     Manage,
     Details(String),
     Options(String),
+    Popup(String),
 }
 
 /// Chromium extension ids are 32 letters from `a` to `p`.
@@ -51,8 +54,18 @@ pub fn is_valid_extension_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| (b'a'..=b'p').contains(&byte))
 }
 
-/// The URL that opens `page`. `options_url` is the extension's own options page, if it has one.
-pub fn page_url(page: &ExtensionPage, options_url: Option<&str>) -> Result<String, String> {
+fn has_own_extension_page(url: &str, own_prefix: &str) -> bool {
+    url.strip_prefix(own_prefix)
+        .is_some_and(|rest| !rest.is_empty())
+}
+
+/// The URL that opens `page`. `options_url` and `popup_url` are the extension's own options and
+/// action popup pages, if it has them.
+pub fn page_url(
+    page: &ExtensionPage,
+    options_url: Option<&str>,
+    popup_url: Option<&str>,
+) -> Result<String, String> {
     let checked = |id: &str| {
         if is_valid_extension_id(id) {
             Ok(())
@@ -70,8 +83,19 @@ pub fn page_url(page: &ExtensionPage, options_url: Option<&str>) -> Result<Strin
             checked(id)?;
             let own_prefix = format!("chrome-extension://{id}/");
             Ok(match options_url {
-                Some(url) if url.starts_with(&own_prefix) => url.to_string(),
+                Some(url) if has_own_extension_page(url, &own_prefix) => url.to_string(),
                 _ => format!("chrome://extensions/?options={id}"),
+            })
+        }
+        ExtensionPage::Popup(id) => {
+            checked(id)?;
+            let own_prefix = format!("chrome-extension://{id}/");
+            Ok(match popup_url {
+                Some(url) if has_own_extension_page(url, &own_prefix) => url.to_string(),
+                _ => match options_url {
+                    Some(url) if has_own_extension_page(url, &own_prefix) => url.to_string(),
+                    _ => format!("chrome://extensions/?id={id}"),
+                },
             })
         }
     }
@@ -141,7 +165,8 @@ fn from_engine_entry(entry: &Value) -> Option<InstalledExtension> {
         enabled: flag("enabled").unwrap_or(false),
         icon_data_url: text("iconDataUrl")
             .filter(|url| url.starts_with("data:image/") && url.len() <= MAX_ICON_DATA_URL_LEN),
-        options_url: text("optionsUrl").filter(|url| url.starts_with(&own_prefix)),
+        options_url: text("optionsUrl").filter(|url| has_own_extension_page(url, &own_prefix)),
+        popup_url: text("popupUrl").filter(|url| has_own_extension_page(url, &own_prefix)),
         homepage_url: text("homepageUrl")
             .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
         from_web_store: flag("fromWebStore").unwrap_or(false),
@@ -318,6 +343,21 @@ fn describe(
         .or_else(|| text("options_page"))
         .map(|page| page.trim_start_matches('/'))
         .filter(|page| !page.is_empty());
+    let popup_page = manifest
+        .pointer("/action/default_popup")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            manifest
+                .pointer("/browser_action/default_popup")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            manifest
+                .pointer("/page_action/default_popup")
+                .and_then(Value::as_str)
+        })
+        .map(|page| page.trim().trim_start_matches('/'))
+        .filter(|page| !page.is_empty() && !page.contains("://"));
     InstalledExtension {
         id: id.to_string(),
         name,
@@ -326,6 +366,7 @@ fn describe(
         enabled,
         icon_data_url: icon_data_url(dir, manifest),
         options_url: options_page.map(|page| format!("chrome-extension://{id}/{page}")),
+        popup_url: popup_page.map(|page| format!("chrome-extension://{id}/{page}")),
         homepage_url: text("homepage_url").map(str::to_string),
         from_web_store,
         // The files do not say whether the button is pinned. Chrome refuses removing a
@@ -573,34 +614,98 @@ mod tests {
         assert!(!is_valid_extension_id("qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"));
         assert!(!is_valid_extension_id("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
         assert!(!is_valid_extension_id(&STORE_ID[..31]));
-        assert!(page_url(&ExtensionPage::Details("../x".into()), None).is_err());
-        assert!(page_url(&ExtensionPage::Options("zz".into()), None).is_err());
+        assert!(page_url(&ExtensionPage::Details("../x".into()), None, None).is_err());
+        assert!(page_url(&ExtensionPage::Options("zz".into()), None, None).is_err());
+        assert!(page_url(&ExtensionPage::Popup("zz".into()), None, None).is_err());
     }
 
     #[test]
     fn page_urls_for_each_page() {
         assert_eq!(
-            page_url(&ExtensionPage::Manage, None).unwrap(),
+            page_url(&ExtensionPage::Manage, None, None).unwrap(),
             "chrome://extensions/"
         );
         assert_eq!(
-            page_url(&ExtensionPage::Details(STORE_ID.into()), None).unwrap(),
+            page_url(&ExtensionPage::Details(STORE_ID.into()), None, None).unwrap(),
             format!("chrome://extensions/?id={STORE_ID}")
         );
         let own = format!("chrome-extension://{STORE_ID}/options.html");
         assert_eq!(
-            page_url(&ExtensionPage::Options(STORE_ID.into()), Some(&own)).unwrap(),
+            page_url(&ExtensionPage::Options(STORE_ID.into()), Some(&own), None).unwrap(),
             own
         );
         let foreign = format!("chrome-extension://{DISABLED_ID}/options.html");
         let fallback = format!("chrome://extensions/?options={STORE_ID}");
         assert_eq!(
-            page_url(&ExtensionPage::Options(STORE_ID.into()), Some(&foreign)).unwrap(),
+            page_url(
+                &ExtensionPage::Options(STORE_ID.into()),
+                Some(&foreign),
+                None
+            )
+            .unwrap(),
             fallback
         );
         assert_eq!(
-            page_url(&ExtensionPage::Options(STORE_ID.into()), None).unwrap(),
+            page_url(&ExtensionPage::Options(STORE_ID.into()), None, None).unwrap(),
             fallback
+        );
+
+        let own_popup = format!("chrome-extension://{STORE_ID}/popup.html");
+        let foreign_popup = format!("chrome-extension://{DISABLED_ID}/popup.html");
+        let details_fallback = format!("chrome://extensions/?id={STORE_ID}");
+        assert_eq!(
+            page_url(
+                &ExtensionPage::Popup(STORE_ID.into()),
+                Some(&own),
+                Some(&own_popup)
+            )
+            .unwrap(),
+            own_popup
+        );
+        assert_eq!(
+            page_url(&ExtensionPage::Popup(STORE_ID.into()), Some(&own), None).unwrap(),
+            own
+        );
+        assert_eq!(
+            page_url(
+                &ExtensionPage::Popup(STORE_ID.into()),
+                Some(&own),
+                Some(&foreign_popup)
+            )
+            .unwrap(),
+            own
+        );
+        let bare_prefix = format!("chrome-extension://{STORE_ID}/");
+        assert_eq!(
+            page_url(
+                &ExtensionPage::Popup(STORE_ID.into()),
+                Some(&own),
+                Some(&bare_prefix)
+            )
+            .unwrap(),
+            own
+        );
+        assert_eq!(
+            page_url(
+                &ExtensionPage::Options(STORE_ID.into()),
+                Some(&bare_prefix),
+                None
+            )
+            .unwrap(),
+            fallback
+        );
+        assert_eq!(
+            page_url(
+                &ExtensionPage::Popup(STORE_ID.into()),
+                Some(&foreign),
+                Some(&foreign_popup)
+            )
+            .unwrap(),
+            details_fallback
+        );
+        assert_eq!(
+            page_url(&ExtensionPage::Popup(STORE_ID.into()), None, None).unwrap(),
+            details_fallback
         );
     }
 
@@ -611,6 +716,57 @@ mod tests {
         let options: ExtensionPage =
             serde_json::from_value(json!({ "kind": "options", "id": STORE_ID })).unwrap();
         assert_eq!(options, ExtensionPage::Options(STORE_ID.into()));
+        let popup: ExtensionPage =
+            serde_json::from_value(json!({ "kind": "popup", "id": STORE_ID })).unwrap();
+        assert_eq!(popup, ExtensionPage::Popup(STORE_ID.into()));
+    }
+
+    #[test]
+    fn parses_popup_urls_from_mv3_and_mv2_manifests() {
+        let root = tempfile::tempdir().unwrap();
+        let extensions = root.path().join("Extensions");
+        write_manifest(
+            &extensions,
+            STORE_ID,
+            "1.0.0_0",
+            &json!({
+                "name": "Alpha MV3",
+                "version": "1.0.0",
+                "action": { "default_popup": "/popup/index.html" },
+            }),
+        );
+        write_manifest(
+            &extensions,
+            DISABLED_ID,
+            "1.0.0_0",
+            &json!({
+                "name": "Beta MV2",
+                "version": "1.0.0",
+                "browser_action": { "default_popup": "  popup.html  " },
+            }),
+        );
+        write_manifest(
+            &extensions,
+            COMPONENT_ID,
+            "1.0.0_0",
+            &json!({
+                "name": "Gamma External",
+                "version": "1.0.0",
+                "action": { "default_popup": "https://example.com/popup.html" },
+            }),
+        );
+
+        let listed = list_installed(root.path()).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(
+            listed[0].popup_url.as_deref(),
+            Some(format!("chrome-extension://{STORE_ID}/popup/index.html").as_str())
+        );
+        assert_eq!(
+            listed[1].popup_url.as_deref(),
+            Some(format!("chrome-extension://{DISABLED_ID}/popup.html").as_str())
+        );
+        assert_eq!(listed[2].popup_url, None);
     }
 
     #[test]
@@ -626,6 +782,7 @@ mod tests {
                 "iconDataUrl": icon.clone(),
                 "pinnedToToolbar": true,
                 "optionsUrl": format!("chrome-extension://{STORE_ID}/options.html"),
+                "popupUrl": format!("chrome-extension://{STORE_ID}/popup.html"),
                 "homepageUrl": "https://example.com",
                 "fromWebStore": true,
                 "removable": true,
@@ -655,6 +812,7 @@ mod tests {
                     enabled: false,
                     icon_data_url: None,
                     options_url: None,
+                    popup_url: None,
                     homepage_url: None,
                     from_web_store: false,
                     pinned: Some(false),
@@ -668,6 +826,7 @@ mod tests {
                     enabled: true,
                     icon_data_url: Some(icon),
                     options_url: Some(format!("chrome-extension://{STORE_ID}/options.html")),
+                    popup_url: Some(format!("chrome-extension://{STORE_ID}/popup.html")),
                     homepage_url: Some("https://example.com".into()),
                     from_web_store: true,
                     pinned: Some(true),
@@ -708,6 +867,7 @@ mod tests {
                 "name": "Kept",
                 "iconDataUrl": "chrome://extension-icon/x/128/0",
                 "optionsUrl": format!("chrome-extension://{DISABLED_ID}/options.html"),
+                "popupUrl": format!("chrome-extension://{DISABLED_ID}/popup.html"),
                 "homepageUrl": "javascript:alert(1)",
             },
         ]));
@@ -715,6 +875,7 @@ mod tests {
         assert_eq!(listed[0].id, STORE_ID);
         assert_eq!(listed[0].icon_data_url, None);
         assert_eq!(listed[0].options_url, None);
+        assert_eq!(listed[0].popup_url, None);
         assert_eq!(listed[0].homepage_url, None);
     }
 

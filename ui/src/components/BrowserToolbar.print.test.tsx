@@ -7,7 +7,7 @@ const host = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: unknown) => Promise<unknown>>(async () => undefined),
 }));
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: host.invoke }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: host.invoke, isTauri: () => false }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 
 const { cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");

@@ -6,12 +6,13 @@
 //! roots stay at the app data dir, and the webviews keep the platform default folder
 //! (`%LOCALAPPDATA%\<identifier>` for WebView2, the identifier's dir for WebKitGTK).
 //!
-//! A named profile on the system engine is a profile of its own on Windows and Linux: its own
-//! data folder ([`named_profile_dir`]), so its cookies and storage are apart from the default
-//! profile's and from its Chromium engine profile ([`cef_profile_dir`]). On Windows that folder
-//! is its own WebView2 environment, so its browser arguments (gesture-gated autoplay) never meet
-//! the app environment's. macOS has no named WebKit store, so a named profile opens on Chromium
-//! there (`ipc::browser::requested_engine`).
+//! Every named profile lives under Ferryx's unified app-managed profile directory
+//! ([`app_profile_dir`], `<data>/browser-profiles/<id>`). On Windows and Linux a system-webview
+//! named profile keeps its files under that folder (separate WebView2 environment so browser
+//! arguments never meet the app environment's), while its Chromium engine user data lives in
+//! `<data>/browser-profiles/<id>/chromium` ([`cef_profile_dir`], keeping pre-existing
+//! `<data>/browser-cef/<id>` directories intact non-destructively). macOS has no named WebKit
+//! store, so a named profile opens on Chromium there (`ipc::browser::requested_engine`).
 //!
 //! WebView2 lets `WEBVIEW2_USER_DATA_FOLDER` replace the folder of every environment the process
 //! creates. Left in place it puts every profile in one folder, where the first environment with
@@ -58,9 +59,14 @@ pub fn data_root(
     isolated_root(env).or_else(app_data_dir)
 }
 
-/// A named profile's system-webview data folder.
-pub fn named_profile_dir(root: &Path, profile_id: &str) -> PathBuf {
+/// Canonical app-managed profile directory (`<root>/browser-profiles/<profile_id>`).
+pub fn app_profile_dir(root: &Path, profile_id: &str) -> PathBuf {
     root.join("browser-profiles").join(profile_id)
+}
+
+/// A named profile's system-webview data folder (same app-managed profile directory).
+pub fn named_profile_dir(root: &Path, profile_id: &str) -> PathBuf {
+    app_profile_dir(root, profile_id)
 }
 
 /// The WebView2 data folder of private system-webview tabs on Windows. InPrivate stores no site
@@ -74,9 +80,28 @@ pub fn private_webview_dir(root: &Path) -> PathBuf {
 #[cfg(any(test, feature = "test-support"))]
 pub static WEBVIEW2_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A profile's Chromium engine user data.
-pub fn cef_profile_dir(root: &Path, profile_id: &str) -> PathBuf {
+/// Legacy pre-unification Chromium profile directory (`<root>/browser-cef/<profile_id>`).
+pub fn legacy_cef_profile_dir(root: &Path, profile_id: &str) -> PathBuf {
     root.join("browser-cef").join(profile_id)
+}
+
+/// A profile's Chromium engine user data under Ferryx's app-managed profile tree
+/// (`<root>/browser-profiles/<profile_id>/chromium`).
+///
+/// Non-destructive compatibility: if an existing install already stored profile data in the
+/// legacy `<root>/browser-cef/<profile_id>` directory and has no unified `chromium` directory
+/// yet, keep using the legacy path in place so existing cookies, logins and extensions survive
+/// untouched without moving or deleting profile directories.
+pub fn cef_profile_dir(root: &Path, profile_id: &str) -> PathBuf {
+    let unified = app_profile_dir(root, profile_id).join("chromium");
+    if unified.is_dir() {
+        return unified;
+    }
+    let legacy = legacy_cef_profile_dir(root, profile_id);
+    if legacy.is_dir() {
+        return legacy;
+    }
+    unified
 }
 
 /// The data folder of the app webview and of the default page webviews (and of private ones
@@ -189,7 +214,9 @@ mod tests {
         );
         assert_eq!(
             cef_profile_dir(&resolved, "default"),
-            root.join("browser-cef").join("default")
+            root.join("browser-profiles")
+                .join("default")
+                .join("chromium")
         );
         assert_eq!(
             private_webview_dir(&resolved),
@@ -239,8 +266,29 @@ mod tests {
         );
         assert_eq!(
             cef_profile_dir(&app_data, "work"),
-            app_data.join("browser-cef").join("work")
+            app_data
+                .join("browser-profiles")
+                .join("work")
+                .join("chromium")
         );
+    }
+
+    #[test]
+    fn cef_profile_dir_keeps_existing_legacy_profile_and_prefers_app_managed_dir_for_new_profiles()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Fresh app-managed profile lives under browser-profiles/<id>/chromium.
+        assert_eq!(
+            cef_profile_dir(dir.path(), "work"),
+            dir.path()
+                .join("browser-profiles")
+                .join("work")
+                .join("chromium")
+        );
+        // Existing legacy browser-cef/<id> directory is preserved non-destructively.
+        let legacy = legacy_cef_profile_dir(dir.path(), "default");
+        std::fs::create_dir_all(&legacy).expect("create legacy dir");
+        assert_eq!(cef_profile_dir(dir.path(), "default"), legacy);
     }
 
     #[test]

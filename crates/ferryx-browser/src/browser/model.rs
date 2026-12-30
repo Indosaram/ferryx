@@ -120,16 +120,14 @@ pub struct ImportBrowserCookiesResult {
     pub imported_count: usize,
 }
 
-/// Which engine draws a browser tab. New tabs ask for Chromium (`ipc::browser::requested_engine`);
-/// `System` stays the `Default` because it is what a record written before this field existed
-/// was drawn by, and what a session is registered with until its engine opens it.
+/// Which engine draws a browser tab. Ferryx desktop tabs run exclusively on Chromium (CEF).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BrowserEngine {
-    /// The platform webview (WKWebView, WebView2, WebKitGTK).
-    #[default]
+    /// Legacy retired platform webview variant kept only for deserializing older persisted records.
     System,
-    /// A Chromium engine process that draws its own toolbar, menus and extension buttons.
+    /// Chromium (CEF) engine — the sole browser engine used by Ferryx desktop tabs.
+    #[default]
     Chromium,
 }
 

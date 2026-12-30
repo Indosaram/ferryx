@@ -1,25 +1,21 @@
 use crate::browser::{
-    browser_find_script, browser_guest_bridge_script, browser_media_control_script_at,
-    cookie_from_imported, download_url_to_path, parse_browser_find_callback,
-    parse_browser_guest_action, parse_cookie_file, BrowserAutomationAction,
+    browser_find_script, browser_media_control_script_at, cookie_from_imported,
+    download_url_to_path, parse_browser_find_callback, parse_cookie_file, BrowserAutomationAction,
     BrowserAutomationRequest, BrowserAutomationSnapshot, BrowserDialogEntry,
     BrowserDialogHandleRequest, BrowserDialogPolicyRequest, BrowserDownloadRequest,
     BrowserDownloadRequestedPayload, BrowserElementPickedPayload, BrowserError, BrowserFindResult,
-    BrowserGuestAction, BrowserLinkClickedPayload, BrowserManager, BrowserMediaControlResult,
+    BrowserLinkClickedPayload, BrowserManager, BrowserMediaControlResult,
     BrowserOpenRequestedPayload, BrowserPageFocusedPayload, BrowserProfileId,
-    BrowserSessionSummary, BrowserShortcutRequestedPayload, BrowserState,
-    BrowserStateChangedPayload, CreateBrowserRequest, ImportBrowserCookiesRequest,
-    ImportBrowserCookiesResult, ImportInstalledBrowserCookiesRequest,
+    BrowserSessionSummary, BrowserState, BrowserStateChangedPayload, CreateBrowserRequest,
+    ImportBrowserCookiesRequest, ImportBrowserCookiesResult, ImportInstalledBrowserCookiesRequest,
     ImportInstalledBrowserCookiesResult, LogicalRect, MediaControlAction, SnapshotOptions,
     BROWSER_CLEAR_FIND_SCRIPT, BROWSER_DOWNLOAD_REQUESTED_EVENT, BROWSER_ELEMENT_PICKED_EVENT,
     BROWSER_LINK_CLICKED_EVENT, BROWSER_OPEN_REQUESTED_EVENT, BROWSER_PAGE_FOCUSED_EVENT,
-    BROWSER_SHORTCUT_REQUESTED_EVENT,
 };
 use base64::Engine;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use parking_lot::Mutex;
 use std::sync::Arc;
-use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 pub use ferryx_browser_host::browser_input::*;
@@ -74,102 +70,6 @@ pub fn install_browser_state_emitter<R: tauri::Runtime>(
             BrowserStateChangedPayload::from(state),
         );
     }));
-}
-
-fn update_webview_state<R: tauri::Runtime>(
-    webview: &tauri::Webview<R>,
-    manager: Arc<BrowserManager>,
-    browser_id: String,
-    url: Option<String>,
-    title: Option<String>,
-    loading: Option<bool>,
-    error: Option<String>,
-) {
-    if let Ok(state) =
-        manager.update_navigation_state(&browser_id, url, title, loading, None, None, error)
-    {
-        emit_browser_state(webview, &state);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let manager = Arc::clone(&manager);
-        let browser_id = browser_id.clone();
-        let webview_for_emit = webview.clone();
-        // A finished load also re-reads the document title: the title observer can miss the
-        // change on a same-tab navigation, which left the previous page's title on the tab.
-        let load_finished = loading == Some(false);
-        let _ = webview.with_webview(move |platform_webview| unsafe {
-            let native: &objc2_web_kit::WKWebView = &*platform_webview.inner().cast();
-            let title = load_finished
-                .then(|| native.title().map(|title| title.to_string()))
-                .flatten()
-                .filter(|title| !title.trim().is_empty());
-            if let Ok(state) = manager.update_navigation_state(
-                &browser_id,
-                None,
-                title,
-                None,
-                Some(native.canGoBack()),
-                Some(native.canGoForward()),
-                None,
-            ) {
-                emit_browser_state(&webview_for_emit, &state);
-            }
-        });
-    }
-}
-
-/// Drops a session whose webview creation failed once the main-thread creation step was
-/// queued, which may already have installed the platform bridge for its webview label.
-fn discard_failed_creation<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    manager: &BrowserManager,
-    browser_id: &str,
-) {
-    discard_failed_creation_with(manager, browser_id, |label| {
-        crate::browser::bridge::forget_webview(app, label)
-    });
-}
-
-fn discard_timed_out_creation<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    manager: &BrowserManager,
-    state: &BrowserState,
-) {
-    discard_timed_out_creation_with(
-        &state.webview_label,
-        &state.browser_id,
-        || discard_failed_creation(app, manager, &state.browser_id),
-        |webview_label, browser_id| {
-            let handle = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                close_abandoned_webview(&handle, &webview_label, &browser_id);
-            });
-        },
-    );
-}
-
-/// Main thread only. Closes a webview whose session is already gone and releases its
-/// Linux overlay entry and Windows bridge world; each step is a no-op when nothing is
-/// left. The Windows world can outlive `remove_session` when a stale creation closure
-/// installs it after the session was dropped.
-fn close_abandoned_webview<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    webview_label: &str,
-    browser_id: &str,
-) {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = crate::browser::linux::implementation::detach_child(browser_id);
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = browser_id;
-    #[cfg(target_os = "windows")]
-    crate::browser::bridge::windows::forget_webview(webview_label);
-    if let Some(webview) = app.get_webview(webview_label) {
-        let _ = webview.close();
-    }
 }
 
 pub async fn create_browser_session<R: tauri::Runtime>(
@@ -245,654 +145,140 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
         .filter(|window| crate::hooks::is_app_window_label(window.label()))
         .or_else(|| crate::hooks::focused_window(app));
 
+    // Desktop browser tabs unconditionally run on Chromium (CEF) only — never fall back to
+    // OS system WebViews (WKWebView / WebView2 / WebKitGTK).
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let cef_engine_dir = match create_engine(app, &request, is_popup).await? {
-        crate::browser::BrowserEngine::Chromium => default_engine_dir(app).await,
-        crate::browser::BrowserEngine::System => None,
-    };
-    // An X11 window hosts the engine's windows; a native Wayland window shows its tabs painted
-    // off screen. A Wayland compositor without what that needs keeps tabs on the system
-    // webview: Settings > Browser says why, and so does the pane once it is registered.
-    #[cfg(target_os = "linux")]
-    let has_engine_parent = host_window
-        .as_ref()
-        .is_some_and(|window| crate::browser::cef_engine::engine_parent(window).is_ok());
-    #[cfg(target_os = "linux")]
-    let wayland_notice = wayland_engine_notice(cef_engine_dir.is_some(), has_engine_parent);
-    #[cfg(target_os = "linux")]
-    let cef_engine_dir = cef_engine_dir.filter(|_| has_engine_parent);
-    // The Chromium engine keeps a named profile in its own directory; WebKit cannot.
-    #[cfg(target_os = "macos")]
-    if cef_engine_dir.is_none()
-        && request
-            .profile
-            .as_ref()
-            .is_some_and(BrowserProfileId::is_named)
     {
-        return Err(BrowserError::UnsupportedProfile(
-            "named persistent browser profiles are unavailable on macOS WebKit".into(),
-        )
-        .into());
-    }
-    let state = manager.register_session(request.clone())?;
-    record_session_created(&state.browser_id);
-    // Without this the tab would quietly open on the system webview, leaving the user to guess
-    // why the Chromium engine they installed is not used.
-    #[cfg(target_os = "linux")]
-    if let Some(message) = wayland_notice {
-        let notice = crate::browser::engine_install::record_fallback(&state.browser_id, message);
-        let _ = app.emit(
-            crate::ipc_browser_engine::BROWSER_ENGINE_FALLBACK_EVENT,
-            notice,
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    let autoplay_gated = crate::browser::gestures::system_autoplay_gated(
-        request
-            .profile
-            .as_ref()
-            .unwrap_or(&BrowserProfileId::Default),
-    )
-    .is_ok();
-    #[cfg(not(target_os = "macos"))]
-    let profile_data_dir = match request.profile.as_ref() {
-        Some(BrowserProfileId::Named(profile_id)) => {
-            let root = discard_session_on_error(
-                manager,
-                &state.browser_id,
-                crate::browser::data_paths::app_data_root(app).map_err(BrowserError::CreateFailed),
-            )?;
-            let data_dir = crate::browser::data_paths::named_profile_dir(&root, profile_id);
-            discard_session_on_error(
-                manager,
-                &state.browser_id,
-                tokio::fs::create_dir_all(&data_dir)
-                    .await
-                    .map_err(|error| BrowserError::CreateFailed(error.to_string())),
-            )?;
-            Some(data_dir)
-        }
-        // InPrivate keeps no site data, so a private tab loses nothing by leaving the app's
-        // folder, and its own WebView2 environment can gate autoplay.
-        #[cfg(target_os = "windows")]
-        Some(BrowserProfileId::Private) => {
-            let root = discard_session_on_error(
-                manager,
-                &state.browser_id,
-                crate::browser::data_paths::app_data_root(app).map_err(BrowserError::CreateFailed),
-            )?;
-            let data_dir = crate::browser::data_paths::private_webview_dir(&root);
-            discard_session_on_error(
-                manager,
-                &state.browser_id,
-                tokio::fs::create_dir_all(&data_dir)
-                    .await
-                    .map_err(|error| BrowserError::CreateFailed(error.to_string())),
-            )?;
-            Some(data_dir)
-        }
-        // The default profile (and the private one off Windows) shares the app webview's folder,
-        // which an isolated run moves under FERRYX_DATA_DIR (WebView2 would otherwise use
-        // %LOCALAPPDATA%).
-        _ => crate::browser::data_paths::shared_webview_dir(
-            std::env::var_os("FERRYX_DATA_DIR").as_deref(),
-        ),
-    };
-    // WebKit has no data folder; an isolated run gets its own website data store instead.
-    #[cfg(target_os = "macos")]
-    let isolated_store = crate::browser::data_paths::shared_webview_dir(
-        std::env::var_os("FERRYX_DATA_DIR").as_deref(),
-    )
-    .map(|dir| crate::browser::data_paths::data_store_identifier(&dir));
-
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let state = match cef_engine_dir {
-        Some(engine_dir) => {
-            let browser_id = state.browser_id.clone();
-            match create_cef_browser_session(
-                app,
-                manager,
-                state,
-                engine_dir,
-                None,
-                host_window.clone(),
-            )
-            .await
-            {
-                Ok(state) => return Ok(state),
-                // The engine could not open the tab: it opens on the system webview instead,
-                // and its pane says why.
-                Err(error) => crate::ipc_browser_engine::fall_back_to_system_webview(
-                    app,
-                    manager,
-                    &request,
-                    &browser_id,
-                    error,
-                )?,
-            }
-        }
-        None => state,
-    };
-
-    if let Some(host_window) = host_window {
-        let label = state.webview_label.clone();
-        let target_url = state.url.clone();
-        let bounds = request.bounds.clone();
-        let visible = state.visible;
-        let browser_id = state.browser_id.clone();
-        let incognito = state.profile_id.is_private();
-        let zoom_factor = state.zoom_factor;
-        let bridge_app = app.clone();
-        let bridge_browser_id = browser_id.clone();
-        let page_manager = Arc::clone(manager);
-        let title_manager = Arc::clone(manager);
-        let creation_manager = Arc::clone(manager);
-        let bridge_manager = Arc::clone(manager);
-        let new_window_manager = Arc::clone(manager);
-        let new_window_app = app.clone();
-        let new_window_browser_id = browser_id.clone();
-        let page_browser_id = browser_id.clone();
-        let title_browser_id = browser_id.clone();
-        let download_browser_id = browser_id.clone();
-
-        let guest_bridge_nonce = uuid::Uuid::new_v4().to_string();
-        let nonce = guest_bridge_nonce.clone();
-        let eval_bridge_script = browser_guest_bridge_script(&guest_bridge_nonce, is_popup);
-        let page_load_bridge_script = eval_bridge_script.clone();
-        // The guest starts at about:blank so the platform bridge install (which only takes
-        // effect from the next document on WebKit) is in place before the first real page.
-        // Until the target navigation starts, the bootstrap about:blank load events are
-        // not a load failure of the target URL, so they are ignored.
-        let bootstrapping_blank = Arc::new(std::sync::atomic::AtomicBool::new(
-            target_url != "about:blank",
-        ));
-        let page_bootstrapping_blank = Arc::clone(&bootstrapping_blank);
-        let install_ctx = crate::browser::bridge::BridgeInstallCtx {
-            browser_id: browser_id.clone(),
-            manager: Arc::clone(manager),
-            sink: trusted_bridge_sink(app.clone(), Arc::clone(manager)),
+        let Some(host_window) = host_window else {
+            return Err(BrowserError::CreateFailed("no app window available".into()).into());
         };
-        let (creation_sender, creation_receiver) =
-            tokio::sync::oneshot::channel::<Result<(), String>>();
-        crate::browser::webview_ready::expect(&label);
-
-        // Tauri documents that `incognito` needs the WebView2 runtime
-        // 101.0.1210.39 or newer on Windows and silently does nothing on older
-        // runtimes, so a "Private" tab would still keep cookies and history.
-        // Warn instead of letting the profile lie; the profile selection itself
-        // is unchanged.
-        #[cfg(target_os = "windows")]
-        if incognito {
-            match tauri::webview_version() {
-                Ok(version) => {
-                    if webview2_version_is_below_private_profile_minimum(&version) {
-                        let _ = manager.set_private_profile_degraded(&state.browser_id, true);
-                        tracing::warn!(
-                            version = %version,
-                            "WebView2 runtime is older than 101.0.1210.39; the private browser profile will keep cookies and history"
-                        );
-                    }
-                }
-                Err(error) => {
-                    let _ = manager.set_private_profile_degraded(&state.browser_id, true);
-                    tracing::warn!(
-                        %error,
-                        "could not read the WebView2 runtime version; the private browser profile may keep cookies and history"
+        let _ = create_engine(app, &request, is_popup).await?;
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(reason) = crate::browser::cef_engine::engine_parent(&host_window) {
+                // Fail fast before auto-downloading CEF when the compositor itself cannot host
+                // off-screen Chromium tabs (`EngineTooOld` and `NoWaylandSurface` are checked
+                // after `default_engine_dir` so missing-engine / mock-window paths report
+                // `BrowserHostUnavailable` first).
+                if !matches!(
+                    reason,
+                    crate::browser::cef_engine::OffscreenUnavailable::EngineTooOld
+                        | crate::browser::cef_engine::OffscreenUnavailable::NoWaylandSurface
+                ) {
+                    return Err(IpcError::new(
+                        IpcErrorCode::UnsupportedCapability,
+                        crate::browser::cef_engine::WAYLAND_FALLBACK_MESSAGE,
                     )
+                    .with_details(serde_json::json!({
+                        "reason": "waylandUnsupported",
+                        "detail": reason.token(),
+                    })));
                 }
             }
         }
-
-        let window_clone = host_window.clone();
-        let run_result = host_window.run_on_main_thread(move || {
-            let host_minimized = window_clone.is_minimized().unwrap_or(false);
-            let target_parsed: Option<tauri::Url> = target_url.parse().ok();
-            let parsed_url: tauri::WebviewUrl = match "about:blank".parse() {
-                Ok(blank) => tauri::WebviewUrl::External(blank),
-                Err(_) => tauri::WebviewUrl::App("about:blank".into()),
-            };
-
-            let focused_on_create = focus_new_webview(host_minimized);
-            if focused_on_create {
-                new_window_manager.begin_programmatic_page_focus_for(
-                    Some(window_clone.label()),
-                    &new_window_browser_id,
-                    std::time::Duration::from_millis(500),
-                    false,
-                );
-            }
-            let builder = tauri::WebviewBuilder::new(label, parsed_url)
-                // OS file drops go to the page (drop zones, <input type=file>), not to Tauri's DragDrop event.
-                .disable_drag_drop_handler()
-                .focused(focused_on_create)
-                .user_agent(crate::browser::default_desktop_user_agent())
-                .incognito(incognito)
-                .devtools(true)
-                .initialization_script(browser_guest_bridge_script(&guest_bridge_nonce, is_popup))
-                // Native downloads (WKDownload / WebView2 / WebKitDownload) feed the shelf.
-                .on_download(crate::ipc_browser_system::webview_download_handler(download_browser_id))
-                // Native new windows never open. In an Isolated tab the broker owns
-                // window.open; in an Unavailable tab nothing can attest the request, so it is
-                // denied visibly instead of vanishing (design 3.5, "as implemented").
-                .on_new_window(move |url, _features| {
-                    handle_native_new_window(&new_window_app, &new_window_manager, &new_window_browser_id, &url);
-                    tauri::webview::NewWindowResponse::Deny
-                })
-                .on_navigation(
-                    move |target| match parse_browser_guest_action(target, &nonce) {
-                        // Class (b) only: self-scoped shortcuts and popup-handle traffic.
-                        // Class (a) actions arrive through the trusted bridge sink.
-                        Some(BrowserGuestAction::Shortcut(action)) => {
-                            let _ = bridge_app.emit(
-                                BROWSER_SHORTCUT_REQUESTED_EVENT,
-                                BrowserShortcutRequestedPayload {
-                                    browser_id: bridge_browser_id.clone(),
-                                    action,
-                                },
-                            );
-                            false
-                        }
-                        Some(BrowserGuestAction::PopupNavigate { url, handle }) => {
-                            let app = bridge_app.clone();
-                            let manager = Arc::clone(&bridge_manager);
-                            let opener_browser_id = bridge_browser_id.clone();
-                            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
-                                if let Err(error) = navigate_linked_popup(
-                                    &app,
-                                    &manager,
-                                    &opener_browser_id,
-                                    &handle,
-                                    &url,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(%error, opener = %opener_browser_id, "popup navigation refused");
-                                }
-                            }));
-                            false
-                        }
-                        Some(BrowserGuestAction::OpenerMessage { message }) => {
-                            let app = bridge_app.clone();
-                            let manager = Arc::clone(&bridge_manager);
-                            let popup_browser_id = bridge_browser_id.clone();
-                            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
-                                deliver_popup_opener_message(
-                                    &app,
-                                    &manager,
-                                    &popup_browser_id,
-                                    &message,
-                                )
-                                .await;
-                            }));
-                            false
-                        }
-                        Some(BrowserGuestAction::PopupCloseHandle { handle }) => {
-                            let app = bridge_app.clone();
-                            let manager = Arc::clone(&bridge_manager);
-                            let opener_browser_id = bridge_browser_id.clone();
-                            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
-                                close_linked_popup(&app, &manager, &opener_browser_id, &handle).await;
-                            }));
-                            false
-                        }
-                        Some(BrowserGuestAction::PopupMessage { handle, message }) => {
-                            let app = bridge_app.clone();
-                            let manager = Arc::clone(&bridge_manager);
-                            let opener_browser_id = bridge_browser_id.clone();
-                            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
-                                deliver_popup_handle_message(
-                                    &app,
-                                    &manager,
-                                    &opener_browser_id,
-                                    &handle,
-                                    &message,
-                                )
-                                .await;
-                            }));
-                            false
-                        }
-                        Some(BrowserGuestAction::PageNotification { message }) => {
-                            let page_url = bridge_manager
-                                .get_state(&bridge_browser_id)
-                                .map(|state| state.url)
-                                .unwrap_or_default();
-                            crate::ipc_browser_system::handle_page_notification(
-                                &bridge_app,
-                                &bridge_manager,
-                                &bridge_browser_id,
-                                &page_url,
-                                &message,
-                            );
-                            false
-                        }
-                        // A page navigating to another app's scheme (mailto:, zoommtg:...) asks first.
-                        None if is_external_scheme_target(target.as_str()) => {
-                            offer_new_window(
-                                &bridge_app,
-                                &bridge_manager,
-                                &bridge_browser_id,
-                                target.as_str(),
-                                crate::browser::model::BrowserSchemeKind::External,
-                            );
-                            false
-                        }
-                        None => true,
-                    },
-                )
-                .on_page_load(move |webview, payload| {
-                    // Any commit, the bootstrap about:blank included, lets wry run evaluations.
-                    crate::browser::webview_ready::mark_ready(webview.label());
-                    let loading = matches!(payload.event(), PageLoadEvent::Started);
-                    let page_url = payload.url().to_string();
-                    if page_bootstrapping_blank.load(std::sync::atomic::Ordering::SeqCst) {
-                        if page_url == "about:blank" {
-                            return;
-                        }
-                        page_bootstrapping_blank.store(false, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    if !loading {
-                        let _ = webview.eval(&page_load_bridge_script);
-                    } else {
-                        // The old document and any dialog it showed are going away.
-                        clear_webview_open_dialog(webview.label());
-                    }
-                    let current_state = page_manager.get_state(&page_browser_id).ok();
-                    // A failed load that lands on about:blank keeps the tab's real URL. The
-                    // failure itself comes from the native delegates with a typed code (macOS,
-                    // WebView2 NavigationCompleted, WebKitGTK load-failed); the generic message
-                    // is only for a failure no native source reported.
-                    let fallback_to_blank = !cfg!(target_os = "macos")
-                        && page_url == "about:blank"
-                        && current_state
-                            .as_ref()
-                            .is_some_and(|state| state.url != "about:blank");
-                    let natively_reported = current_state
-                        .as_ref()
-                        .is_some_and(|state| state.load_error_code.is_some());
-                    let error = (!loading && fallback_to_blank && !natively_reported).then(|| {
-                        format!(
-                            "Failed to load {}",
-                            current_state
-                                .as_ref()
-                                .map_or("page", |state| state.url.as_str())
+        let Some(engine_dir) = default_engine_dir(app).await else {
+            return Err(IpcError::new(
+                IpcErrorCode::BrowserHostUnavailable,
+                "The Chromium (CEF) browser engine is not installed. Install it in Settings > Browser.",
+            )
+            .with_details(serde_json::json!({ "reason": "engineNotInstalled" })));
+        };
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(reason) = crate::browser::cef_engine::engine_parent(&host_window) {
+                let (code_reason, message) = if reason
+                    == crate::browser::cef_engine::OffscreenUnavailable::EngineTooOld
+                {
+                    (
+                            "engineTooOld",
+                            "The installed Chromium (CEF) engine predates Wayland support. Update it in Settings > Browser.",
                         )
-                    });
-                    let navigation_url = (!fallback_to_blank).then_some(page_url);
-                    let loaded_url = navigation_url.clone().filter(|_| !loading);
-                    update_webview_state(
-                        &webview,
-                        Arc::clone(&page_manager),
-                        page_browser_id.clone(),
-                        navigation_url,
-                        None,
-                        Some(loading),
-                        error,
-                    );
-                    if let Some(url) = loaded_url {
-                        crate::ipc_browser_system::on_webview_page_loaded(
-                            webview.app_handle(),
-                            &page_manager,
-                            &page_browser_id,
-                            &url,
-                        );
-                    }
-                })
-                .on_document_title_changed(move |webview, title| {
-                    update_webview_state(
-                        &webview,
-                        Arc::clone(&title_manager),
-                        title_browser_id.clone(),
-                        None,
-                        Some(title),
-                        None,
-                        None,
-                    );
-                });
-
-            #[cfg(not(target_os = "macos"))]
-            let builder = if let Some(data_dir) = profile_data_dir {
-                // A named or (Windows) private profile owns its WebView2 environment, so its
-                // own browser args cannot clash with the shared one; media there waits for a
-                // user gesture.
-                #[cfg(target_os = "windows")]
-                let builder = if autoplay_gated {
-                    builder.additional_browser_args(crate::browser::gestures::WEBVIEW2_AUTOPLAY_ARG)
                 } else {
-                    builder
+                    (
+                        "waylandUnsupported",
+                        crate::browser::cef_engine::WAYLAND_FALLBACK_MESSAGE,
+                    )
                 };
-                builder.data_directory(data_dir)
-            } else {
-                builder
-            };
-            #[cfg(target_os = "macos")]
-            let builder = match isolated_store {
-                Some(identifier) if !incognito => builder.data_store_identifier(identifier),
-                _ => builder,
-            };
-
-            let pos = if let Some(ref b) = bounds {
-                tauri::LogicalPosition { x: b.x, y: b.y }
-            } else {
-                tauri::LogicalPosition { x: 0.0, y: 0.0 }
-            };
-
-            let size = if let Some(ref b) = bounds {
-                tauri::LogicalSize {
-                    width: b.width,
-                    height: b.height,
-                }
-            } else {
-                tauri::LogicalSize {
-                    width: 800.0,
-                    height: 600.0,
-                }
-            };
-
-            #[cfg(target_os = "windows")]
-            let host_hwnd = window_clone.hwnd().ok().map(|hwnd| hwnd.0 as isize);
-            #[cfg(target_os = "windows")]
-            let containers_before = host_hwnd
-                .map(crate::browser::webview2_host::containers)
-                .unwrap_or_default();
-            let creation_outcome = match window_clone.add_child(
-                builder,
-                tauri::LogicalPosition { x: pos.x, y: pos.y },
-                tauri::LogicalSize {
-                    width: size.width,
-                    height: size.height,
-                },
-            ) {
-                Ok(child) => {
-                    match check_created_webview(child.bounds()).and_then(|()| {
-                        keep_or_discard_fresh_webview(
-                            creation_manager.get_state(&browser_id).is_ok(),
-                        )
-                    }) {
-                        Ok(()) => 'kept: {
-                            let _ = child.eval(&eval_bridge_script);
-                            let _ = child.set_zoom(zoom_factor);
-                            // Camera, microphone and other site permissions ask the user
-                            // instead of the engine's default (wry grants media on macOS).
-                            crate::browser::site_permissions::install_webview(&child, &browser_id);
-                            // Swipe back/forward and pinch zoom like the platform browser.
-                            crate::browser::gestures::install(&child, &browser_id);
-                            // Dark/light and the under-page colour before the first paint.
-                            if let Some(appearance) = creation_manager.appearance() {
-                                apply_webview_appearance(&child, &appearance);
-                            }
-                            // Cancel, Pause and Resume for the downloads this tab's engine runs.
-                            crate::browser::webview_download::install(&child);
-                            let bridge_kind =
-                                crate::browser::bridge::install(&child, &install_ctx);
-                            if let Err(error) =
-                                creation_manager.set_trusted_bridge(&browser_id, bridge_kind)
-                            {
-                                tracing::warn!(browser_id = %browser_id, %error, "could not record the trusted bridge kind");
-                            }
-                            if let Err(message) = discard_if_abandoned_after_install(
-                                || creation_manager.get_state(&browser_id).is_ok(),
-                                || {
-                                    let label = child.label().to_string();
-                                    let _ = child.close();
-                                    crate::browser::bridge::forget_webview(child.app_handle(), &label);
-                                    // remove_session may have run before install inserted the world.
-                                    #[cfg(target_os = "windows")]
-                                    crate::browser::bridge::windows::forget_webview(&label);
-                                },
-                            ) {
-                                break 'kept Err(message);
-                            }
-                            match target_parsed.filter(|url| url.as_str() != "about:blank") {
-                                Some(url) => {
-                                    if let Err(error) = child.navigate(url) {
-                                        bootstrapping_blank
-                                            .store(false, std::sync::atomic::Ordering::SeqCst);
-                                        tracing::warn!(browser_id = %browser_id, %error, "initial navigation after the bridge install failed");
-                                        let _ = creation_manager.update_navigation_state(
-                                            &browser_id,
-                                            None,
-                                            None,
-                                            Some(false),
-                                            None,
-                                            None,
-                                            Some(error.to_string()),
-                                        );
-                                    }
-                                }
-                                None => {
-                                    bootstrapping_blank
-                                        .store(false, std::sync::atomic::Ordering::SeqCst);
-                                }
-                            }
-                            #[cfg(target_os = "linux")]
-                            let initial_bounds = creation_manager
-                                .get_bounds(&browser_id)
-                                .ok()
-                                .flatten()
-                                .unwrap_or(LogicalRect {
-                                    x: pos.x,
-                                    y: pos.y,
-                                    width: size.width,
-                                    height: size.height,
-                                });
-
-                            #[cfg(target_os = "linux")]
-                            {
-                                if let Err(e) = crate::browser::linux::implementation::attach_child_to_overlay(
-                                    &window_clone,
-                                    &browser_id,
-                                    &child,
-                                    &initial_bounds,
-                                ) {
-                                    tracing::warn!(browser_id = %browser_id, error = %e, "Failed to attach child webview to Linux GTK overlay");
-                                }
-                            }
-
-                            if let Ok(Some(current_bounds)) =
-                                creation_manager.get_bounds(&browser_id)
-                            {
-                                let _ = child.set_bounds(tauri::Rect {
-                                    position: tauri::Position::Logical(tauri::LogicalPosition {
-                                        x: current_bounds.x,
-                                        y: current_bounds.y,
-                                    }),
-                                    size: tauri::Size::Logical(tauri::LogicalSize {
-                                        width: current_bounds.width,
-                                        height: current_bounds.height,
-                                    }),
-                                });
-                            }
-                            let is_visible =
-                                creation_manager.is_visible(&browser_id).unwrap_or(visible);
-                            if !is_visible {
-                                let _ = child.hide();
-                                #[cfg(target_os = "linux")]
-                                {
-                                    let _ = crate::browser::linux::implementation::set_child_visible(
-                                        &browser_id,
-                                        false,
-                                    );
-                                }
-                            } else {
-                                let _ = child.show();
-                                #[cfg(target_os = "linux")]
-                                {
-                                    let _ = crate::browser::linux::implementation::set_child_visible(
-                                        &browser_id,
-                                        true,
-                                    );
-                                }
-                            }
-                            Ok(())
-                        }
-                        Err(message) => {
-                            // The engine failed to create the webview, or the async side
-                            // already gave up and removed the session; never leave a shown
-                            // webview behind.
-                            let _ = child.close();
-                            Err(message)
-                        }
-                    }
-                }
-                Err(error) => Err(error.to_string()),
-            };
-            // A failed WebView2 create keeps the empty window wry made for it over the app.
-            #[cfg(target_os = "windows")]
-            if let (Err(_), Some(parent)) = (&creation_outcome, host_hwnd) {
-                let destroyed = crate::browser::webview2_host::destroy_leaked_containers(
-                    parent,
-                    &containers_before,
-                );
-                if destroyed > 0 {
-                    tracing::warn!(browser_id = %browser_id, destroyed, "destroyed the empty webview windows of a failed create");
-                }
-            }
-            let _ = creation_sender.send(creation_outcome);
-        });
-
-        match run_result {
-            Ok(()) => {
-                let creation_result =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), creation_receiver)
-                        .await;
-                match creation_result {
-                    Ok(Ok(Ok(()))) => {}
-                    Ok(Ok(Err(error))) => {
-                        discard_failed_creation(app, manager, &state.browser_id);
-                        return Err(BrowserError::CreateFailed(error).into());
-                    }
-                    Ok(Err(_)) | Err(_) => {
-                        discard_timed_out_creation(app, manager, &state);
-                        return Err(BrowserError::CreateFailed(
-                            "browser webview creation did not complete on the main thread".into(),
-                        )
-                        .into());
-                    }
-                }
-            }
-            Err(error) => {
-                discard_failed_creation(app, manager, &state.browser_id);
-                return Err(BrowserError::CreateFailed(error.to_string()).into());
+                return Err(IpcError::new(IpcErrorCode::UnsupportedCapability, message)
+                    .with_details(serde_json::json!({
+                        "reason": code_reason,
+                        "detail": reason.token(),
+                    })));
             }
         }
-    } else {
-        // No host window to attach to: a session without a webview would be picked as the
-        // active tab and fail every later command with WEBVIEW_NOT_FOUND.
-        discard_failed_session(manager, &state.browser_id);
-        return Err(BrowserError::CreateFailed("no host window available".into()).into());
-    }
-
-    if let Some(link) = opener.as_ref() {
-        if !crate::browser::popup::link(&state.browser_id, &link.browser_id, &link.handle) {
-            let _ = close_browser_session(app, manager, &state.browser_id, None).await;
+        // Re-check after `default_engine_dir().await`: the popup may have closed while waiting on
+        // engine provisioning, or a concurrent create for the same browserId may already exist.
+        if request
+            .browser_id
+            .as_deref()
+            .is_some_and(|id| manager.take_closed_before_create(id))
+        {
             return Err(
                 BrowserError::CreateFailed("popup closed while creation pending".into()).into(),
             );
         }
+        if let Some(restored_browser_id) = request.browser_id.as_deref() {
+            if let Ok(existing) = manager.get_state(restored_browser_id) {
+                record_session_created(&existing.browser_id);
+                if let Some(link) = opener.as_ref() {
+                    if !crate::browser::popup::link(
+                        &existing.browser_id,
+                        &link.browser_id,
+                        &link.handle,
+                    ) {
+                        let _ =
+                            close_browser_session(app, manager, &existing.browser_id, None).await;
+                        return Err(BrowserError::CreateFailed(
+                            "popup closed while creation pending".into(),
+                        )
+                        .into());
+                    }
+                }
+                return Ok(existing);
+            }
+        }
+        let state = match manager.register_session(request.clone()) {
+            Ok(state) => state,
+            Err(error) => {
+                if let Some(existing) = request
+                    .browser_id
+                    .as_deref()
+                    .and_then(|id| manager.get_state(id).ok())
+                {
+                    record_session_created(&existing.browser_id);
+                    return Ok(existing);
+                }
+                return Err(error.into());
+            }
+        };
+        record_session_created(&state.browser_id);
+        let state =
+            create_cef_browser_session(app, manager, state, engine_dir, None, Some(host_window))
+                .await?;
+        if let Some(opener_link) = opener.as_ref() {
+            if !crate::browser::popup::link(
+                &state.browser_id,
+                &opener_link.browser_id,
+                &opener_link.handle,
+            ) {
+                let _ = close_browser_session(app, manager, &state.browser_id, None).await;
+                return Err(BrowserError::CreateFailed(
+                    "popup closed while creation pending".into(),
+                )
+                .into());
+            }
+        }
+        return Ok(state);
     }
-    // Report the bridge kind the platform install recorded.
-    Ok(manager.get_state(&state.browser_id).unwrap_or(state))
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (is_popup, host_window);
+        Err(IpcError::new(
+            IpcErrorCode::UnsupportedCapability,
+            "Chromium (CEF) browser tabs are only supported on desktop platforms",
+        ))
+    }
 }
 
 /// Publishes a session state change without a webview in scope (CEF tabs have none).
@@ -926,6 +312,7 @@ pub async fn create_cef_browser_session<R: tauri::Runtime>(
     let state = match manager.set_engine(&browser_id, crate::browser::BrowserEngine::Chromium) {
         Ok(state) => state,
         Err(error) => {
+            crate::browser::popup::unlink(&browser_id);
             discard_failed_session(manager, &browser_id);
             return Err(BrowserError::CreateFailed(error.to_string()).into());
         }
@@ -934,6 +321,7 @@ pub async fn create_cef_browser_session<R: tauri::Runtime>(
     if let Err(error) =
         open_cef_tab(app, manager, &state, engine_dir, url.clone(), host_window).await
     {
+        crate::browser::popup::unlink(&browser_id);
         discard_failed_session(manager, &browser_id);
         return Err(error);
     }
@@ -1100,14 +488,16 @@ async fn resolve_desktop_cef_profile_dir<R: tauri::Runtime>(
             }
         }
     }
-    ferryx_browser_host::browser::profile_lock::resolve_profile_storage_dir(&root, &dir_id).map_err(
-        |error| {
-            IpcError::new(
-                ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument,
-                error.to_string(),
-            )
-        },
-    )
+    ferryx_foundation::blocking::run_blocking(move || {
+        ferryx_browser_host::browser::profile_lock::resolve_profile_storage_dir(&root, &dir_id)
+            .map_err(|error| {
+                IpcError::new(
+                    ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument,
+                    error.to_string(),
+                )
+            })
+    })
+    .await
 }
 
 /// Acquires `<cache_dir>/ferryx-owner.lock` for the desktop app, requesting safe handover from
@@ -1124,29 +514,30 @@ async fn acquire_desktop_profile_lock<R: tauri::Runtime>(
     };
     use ferryx_daemon_client::daemon::protocol::ProfileHandoverResult;
 
-    if DESKTOP_PROFILE_LOCKS.lock().contains_key(profile) {
-        return Ok(());
-    }
-
-    let try_lock = |dir: std::path::PathBuf| async move {
+    // Serialize lock check/acquire/insert with `DESKTOP_PROFILE_LOCK_OPS` so a concurrent
+    // `cmd_browser_profile_delete_data` cannot race an in-flight tab open.
+    let try_lock_and_store = |profile_key: String, dir: std::path::PathBuf| async move {
         ferryx_foundation::blocking::run_blocking(move || {
-            Ok(ProfileOwnerLock::try_acquire(
-                &dir,
-                ProfileOwnerKind::Desktop,
-                None,
-            ))
+            let _ops = DESKTOP_PROFILE_LOCK_OPS.lock();
+            if DESKTOP_PROFILE_LOCKS.lock().contains_key(&profile_key) {
+                return Ok(Ok(()));
+            }
+            match ProfileOwnerLock::try_acquire(&dir, ProfileOwnerKind::Desktop, None) {
+                Ok(lock) => {
+                    DESKTOP_PROFILE_LOCKS
+                        .lock()
+                        .insert(profile_key, Arc::new(parking_lot::Mutex::new(lock)));
+                    Ok(Ok(()))
+                }
+                Err(error) => Ok(Err(error)),
+            }
         })
         .await
         .unwrap_or_else(|error| Err(ProfileLockError::Io(error.message)))
     };
 
-    match try_lock(cache_dir.to_path_buf()).await {
-        Ok(lock) => {
-            DESKTOP_PROFILE_LOCKS
-                .lock()
-                .insert(profile.to_string(), Arc::new(parking_lot::Mutex::new(lock)));
-            Ok(())
-        }
+    match try_lock_and_store(profile.to_string(), cache_dir.to_path_buf()).await {
+        Ok(()) => Ok(()),
         Err(ProfileLockError::Held { holder }) => {
             let owned_by_daemon = holder
                 .as_ref()
@@ -1155,11 +546,10 @@ async fn acquire_desktop_profile_lock<R: tauri::Runtime>(
                 if let Some(daemon) = crate::hooks::daemon_client(app) {
                     match daemon.browser_profile_handover(profile).await {
                         Ok(ProfileHandoverResult::HandedOver { .. }) => {
-                            if let Ok(lock) = try_lock(cache_dir.to_path_buf()).await {
-                                DESKTOP_PROFILE_LOCKS.lock().insert(
-                                    profile.to_string(),
-                                    Arc::new(parking_lot::Mutex::new(lock)),
-                                );
+                            if try_lock_and_store(profile.to_string(), cache_dir.to_path_buf())
+                                .await
+                                .is_ok()
+                            {
                                 return Ok(());
                             }
                         }
@@ -1205,6 +595,12 @@ async fn acquire_desktop_profile_lock<R: tauri::Runtime>(
     }
 }
 
+/// Serializes blocking desktop profile lock teardown/updates with profile directory deletion so
+/// an in-flight background lock release cannot race `cmd_browser_profile_delete_data`.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+static DESKTOP_PROFILE_LOCK_OPS: std::sync::LazyLock<parking_lot::Mutex<()>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Records the desktop Chromium engine's PID inside `<profile dir>/ferryx-owner.lock`.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn update_desktop_profile_lock_engine_pid(profile: &str) {
@@ -1215,6 +611,7 @@ async fn update_desktop_profile_lock_engine_pid(profile: &str) {
         return;
     };
     let _ = ferryx_foundation::blocking::run_blocking(move || {
+        let _ops = DESKTOP_PROFILE_LOCK_OPS.lock();
         let _ = lock.lock().update_engine_pid(Some(pid));
         Ok(())
     })
@@ -1238,6 +635,7 @@ fn release_desktop_profile_lock_if_idle(profile: &str) {
             &profile,
             crate::browser::cef_engine::PREVIOUS_ENGINE_EXIT_TIMEOUT,
         );
+        let _ops = DESKTOP_PROFILE_LOCK_OPS.lock();
         if !crate::browser::cef_engine::is_running(&profile) {
             let removed = DESKTOP_PROFILE_LOCKS.lock().remove(&profile);
             drop(removed);
@@ -1543,13 +941,23 @@ fn cef_event_sink<R: tauri::Runtime>(
             return;
         };
         let (browser_id, update) = match event {
+            Event::Features { .. } => {
+                let _ = app.emit(
+                    "browser_engine_features_changed",
+                    serde_json::json!({ "profile": profile }),
+                );
+                return;
+            }
             Event::Created { tab, .. } => {
                 cef_engine::repaint(&tab);
-                // Every new engine browser (an open, a reopen, a restarted engine) gets the probe
-                // that offers the system engine when its media cannot play.
-                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
-                    crate::browser::codec_fallback::arm_engine_tab(&tab).await
-                }));
+                // Notify the UI once a tab's window is created so pre-`Features` legacy engines
+                // (which never emit `Event::Features`) still trigger a chrome capability re-check.
+                if cef_engine::tab_draws_chrome(&tab) {
+                    let _ = app.emit(
+                        "browser_engine_features_changed",
+                        serde_json::json!({ "profile": profile, "browserId": tab }),
+                    );
+                }
                 return;
             }
             Event::Address { tab, url } => {
@@ -1833,18 +1241,6 @@ fn cef_event_sink<R: tauri::Runtime>(
                         );
                     }
                     return;
-                }
-                let kind = params
-                    .as_ref()
-                    .and_then(crate::browser::codec_fallback::parse_binding_call);
-                if let Some(kind) = kind {
-                    let _ = app.emit(
-                        crate::browser::codec_fallback::BROWSER_MEDIA_UNSUPPORTED_EVENT,
-                        crate::browser::codec_fallback::BrowserMediaUnsupported {
-                            browser_id: tab,
-                            kind,
-                        },
-                    );
                 }
                 return;
             }
@@ -3484,6 +2880,54 @@ pub async fn cmd_browser_go_forward<R: tauri::Runtime>(
     history_navigation(&app, manager.inner(), &browser_id, true)
 }
 
+/// Resolves the Chromium (CEF) profile cache directory for cookie import when either a live CEF
+/// tab is open in `profile_id` or (in production) the CEF engine is installed on disk. Uses
+/// `resolve_desktop_cef_profile_dir` (which handles daemon `profileDirs` mappings,
+/// `"remote-headless"`, and `run_blocking`). Private profiles never stage cookies to disk.
+async fn resolve_cef_cookie_import_dir<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    profile_id: &BrowserProfileId,
+) -> Option<std::path::PathBuf> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        if profile_id.is_private() {
+            return None;
+        }
+        let has_live_cef_tab = manager.list_sessions().into_iter().any(|s| {
+            s.profile_id == *profile_id && crate::browser::cef_engine::is_cef_tab(&s.browser_id)
+        });
+        if has_live_cef_tab {
+            return resolve_desktop_cef_profile_dir(app, profile_id.as_str())
+                .await
+                .ok();
+        }
+        if !cfg!(any(test, feature = "test-support")) {
+            let data_dir = engine_data_dir(app).ok()?;
+            let has_engine = resolve_engine_dir_blocking(data_dir).await.is_some();
+            if has_engine {
+                return resolve_desktop_cef_profile_dir(app, profile_id.as_str())
+                    .await
+                    .ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (app, manager, profile_id);
+        None
+    }
+}
+
+fn private_cookie_import_refusal() -> IpcError {
+    IpcError::new(
+        IpcErrorCode::BrowserCookieImportFailed,
+        "cookies cannot be imported into a Private browser profile",
+    )
+    .with_details(serde_json::json!({ "reason": "private-profile" }))
+}
+
 pub async fn cmd_browser_import_cookies<R: tauri::Runtime>(
     app: AppHandle<R>,
     manager: State<'_, Arc<BrowserManager>>,
@@ -3491,32 +2935,59 @@ pub async fn cmd_browser_import_cookies<R: tauri::Runtime>(
 ) -> Result<ImportBrowserCookiesResult, IpcError> {
     let profile_id = BrowserProfileId::from_id(&request.profile_id)
         .ok_or_else(|| unsupported_cookie_import_profile(&request.profile_id))?;
+    if profile_id.is_private() {
+        return Err(private_cookie_import_refusal());
+    }
     let source = tokio::fs::read_to_string(&request.file_path)
         .await
         .map_err(|error| {
             BrowserError::CookieImport(format!("failed to read cookie file: {error}"))
         })?;
-    let cookies = parse_cookie_file(&source)?
-        .into_iter()
+    let imported = parse_cookie_file(&source)?;
+    let cookies = imported
+        .iter()
+        .cloned()
         .map(cookie_from_imported)
         .collect::<Result<Vec<_>, _>>()?;
 
+    let cef_cache_dir = resolve_cef_cookie_import_dir(&app, manager.inner(), &profile_id).await;
     let targets = manager
         .webview_labels_for_profile(&profile_id)
         .into_iter()
         .filter_map(|label| app.get_webview(&label))
         .collect::<Vec<_>>();
 
-    // No fallback to the app's own "main" webview. The user asked to import into a
-    // BROWSER profile; with no matching tab open (the common case, since import
-    // lives in Settings) falling back would inject every cookie from an arbitrary
-    // third-party export file -- unrestricted by domain -- into Ferryx's own
-    // privileged webview context, while still reporting success. The empty-target
-    // error below is the correct outcome for every profile, Default included.
-    if targets.is_empty() {
+    if cef_cache_dir.is_none() && targets.is_empty() {
         return Err(no_cookie_import_tab(&profile_id));
     }
 
+    let mut cef_staged_count = 0usize;
+    if let Some(cache_dir) = cef_cache_dir {
+        if !imported.is_empty() {
+            let imported_for_cef = imported;
+            let (staged_path, staged_count) =
+                ferryx_foundation::blocking::run_blocking(move || {
+                    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+                    let _ops = DESKTOP_PROFILE_LOCK_OPS.lock();
+                    crate::browser::import::cookie_sink::stage_imported_cookies_for_engine(
+                        &cache_dir,
+                        &imported_for_cef,
+                    )
+                    .map_err(|error| BrowserError::CookieImport(error.to_string()).into())
+                })
+                .await?;
+            cef_staged_count = staged_count;
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+            if staged_count > 0 {
+                let _ =
+                    crate::browser::cef_engine::import_cookies(profile_id.as_str(), &staged_path);
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+            let _ = staged_path;
+        }
+    }
+
+    let has_webview_targets = !targets.is_empty();
     for target in targets {
         for cookie in &cookies {
             target
@@ -3526,7 +2997,11 @@ pub async fn cmd_browser_import_cookies<R: tauri::Runtime>(
     }
 
     Ok(ImportBrowserCookiesResult {
-        imported_count: cookies.len(),
+        imported_count: if has_webview_targets {
+            cookies.len()
+        } else {
+            cef_staged_count
+        },
     })
 }
 
@@ -3537,14 +3012,18 @@ pub async fn cmd_browser_import_installed_cookies<R: tauri::Runtime>(
 ) -> Result<ImportInstalledBrowserCookiesResult, IpcError> {
     let profile_id = BrowserProfileId::from_id(&request.profile_id)
         .ok_or_else(|| unsupported_cookie_import_profile(&request.profile_id))?;
+    if profile_id.is_private() {
+        return Err(private_cookie_import_refusal());
+    }
 
+    let cef_cache_dir = resolve_cef_cookie_import_dir(&app, manager.inner(), &profile_id).await;
     let targets = manager
         .webview_labels_for_profile(&profile_id)
         .into_iter()
         .filter_map(|label| app.get_webview(&label))
         .collect::<Vec<_>>();
 
-    if targets.is_empty() {
+    if cef_cache_dir.is_none() && targets.is_empty() {
         return Err(no_cookie_import_tab(&profile_id));
     }
 
@@ -3576,9 +3055,10 @@ pub async fn cmd_browser_import_installed_cookies<R: tauri::Runtime>(
     })
     .await?;
 
-    let cookies = read_result
-        .cookies
-        .into_iter()
+    let imported = read_result.cookies;
+    let cookies = imported
+        .iter()
+        .cloned()
         .map(cookie_from_imported)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| {
@@ -3589,6 +3069,36 @@ pub async fn cmd_browser_import_installed_cookies<R: tauri::Runtime>(
             .with_details(serde_json::json!({ "reason": "cookie-import-failed" }))
         })?;
 
+    let mut cef_staged_count = 0usize;
+    if let Some(cache_dir) = cef_cache_dir {
+        if !imported.is_empty() {
+            let imported_for_cef = imported;
+            let (staged_path, staged_count) =
+                ferryx_foundation::blocking::run_blocking(move || {
+                    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+                    let _ops = DESKTOP_PROFILE_LOCK_OPS.lock();
+                    crate::browser::import::cookie_sink::stage_imported_cookies_for_engine(
+                        &cache_dir,
+                        &imported_for_cef,
+                    )
+                    .map_err(|error| {
+                        IpcError::new(IpcErrorCode::BrowserCookieImportFailed, error.to_string())
+                            .with_details(serde_json::json!({ "reason": "cookie-import-failed" }))
+                    })
+                })
+                .await?;
+            cef_staged_count = staged_count;
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+            if staged_count > 0 {
+                let _ =
+                    crate::browser::cef_engine::import_cookies(profile_id.as_str(), &staged_path);
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+            let _ = staged_path;
+        }
+    }
+
+    let has_webview_targets = !targets.is_empty();
     for target in targets {
         for cookie in &cookies {
             let cookie_to_set: cookie::Cookie<'static> = cookie.clone();
@@ -3605,7 +3115,11 @@ pub async fn cmd_browser_import_installed_cookies<R: tauri::Runtime>(
     let blocked = installed_cookie_import_block(read_result.blocked);
 
     Ok(ImportInstalledBrowserCookiesResult {
-        imported_count: cookies.len(),
+        imported_count: if has_webview_targets {
+            cookies.len()
+        } else {
+            cef_staged_count
+        },
         skipped_count,
         blocked,
     })
@@ -4892,29 +4406,6 @@ mod webview_dialog_tests {
             !loaded.contains("clear_webview_open_dialog"),
             "a finished load must keep a dialog opened during load"
         );
-        let page_load = &browser[browser
-            .find(".on_page_load(move |webview, payload| {")
-            .unwrap()..];
-        let page_load = &page_load[..page_load.find(".on_document_title_changed(").unwrap()];
-        assert_eq!(
-            page_load.matches("clear_webview_open_dialog(").count(),
-            1,
-            "one clear, on Started only"
-        );
-        let started = &page_load[page_load
-            .find("if !loading {")
-            .expect("the finished-load branch")..];
-        let (finished, started) =
-            started.split_at(started.find("} else {").expect("the Started branch"));
-        assert!(
-            !finished.contains("clear_webview_open_dialog("),
-            "not on a finished load"
-        );
-        assert!(
-            started.contains("clear_webview_open_dialog(webview.label());"),
-            "a starting navigation drops the dialog"
-        );
-        assert!(page_load.contains("crate::ipc_browser_system::on_webview_page_loaded("));
         let close = fn_body(&browser, "pub async fn close_browser_session<");
         assert!(close.contains("forget_webview_dialogs(browser_id, &session.webview_label);"));
     }
@@ -5289,6 +4780,7 @@ async fn await_postcondition<R: tauri::Runtime>(
 ///
 /// The URL is page-originated, so it is validated under the Remote context (http(s) and
 /// about:blank only): a page must not load local file:// HTML into its popup.
+#[cfg(test)]
 async fn navigate_linked_popup<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &Arc<BrowserManager>,
@@ -5323,6 +4815,7 @@ async fn navigate_linked_popup<R: tauri::Runtime>(
 /// If the popup tab has not completed creation yet, it records a pending close so that
 /// creation immediately discards the popup when ready, and marks the opener's handle closed
 /// immediately without dropping or losing the request.
+#[cfg(test)]
 async fn close_linked_popup<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &Arc<BrowserManager>,
@@ -5374,177 +4867,6 @@ async fn close_linked_popup<R: tauri::Runtime>(
     }
 }
 
-/// Delivers an opener's `popupHandle.postMessage(...)` into the child popup tab.
-async fn deliver_popup_handle_message<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    manager: &Arc<BrowserManager>,
-    opener_browser_id: &str,
-    handle: &str,
-    raw_message: &str,
-) {
-    let Some(popup_browser_id) = crate::browser::popup::popup_for_handle(opener_browser_id, handle)
-    else {
-        warn_popup_page(
-            app,
-            manager,
-            opener_browser_id,
-            "this popup handle is not linked to an open popup, so its message was not delivered",
-        )
-        .await;
-        return;
-    };
-    let Some(message) = crate::browser::popup::parse_opener_message(raw_message) else {
-        warn_popup_page(
-            app,
-            manager,
-            opener_browser_id,
-            "the popup handle postMessage payload was not valid JSON, so it was not delivered",
-        )
-        .await;
-        return;
-    };
-    let Some(opener_origin) = manager
-        .get_state(opener_browser_id)
-        .ok()
-        .and_then(|state| crate::browser::popup::origin_of(&state.url))
-    else {
-        warn_popup_page(
-            app,
-            manager,
-            opener_browser_id,
-            "this opener has no http origin, so its message was not delivered",
-        )
-        .await;
-        return;
-    };
-    let popup_origin = manager
-        .get_state(&popup_browser_id)
-        .ok()
-        .and_then(|state| crate::browser::popup::origin_of(&state.url));
-    let (script, target_dest) = match message.target_origin.as_deref() {
-        Some(target_origin)
-            if !crate::browser::popup::target_origin_permits(
-                popup_origin.as_deref(),
-                Some(target_origin),
-            ) =>
-        {
-            (
-                crate::browser::popup::popup_message_rejected_script(
-                    target_origin,
-                    popup_origin.as_deref().unwrap_or(UNKNOWN_ORIGIN),
-                    &opener_origin,
-                ),
-                opener_browser_id,
-            )
-        }
-        _ => (
-            crate::browser::popup::popup_message_script(&opener_origin, &message.data),
-            popup_browser_id.as_str(),
-        ),
-    };
-    if let Err(error) = eval_browser_session(app, manager, target_dest, &script).await {
-        tracing::warn!(
-            %error,
-            popup = %popup_browser_id,
-            "delivering an opener message to the popup failed"
-        );
-    }
-}
-
-/// Delivers a popup's `window.opener.postMessage(...)` into the opener tab.
-///
-/// The origin the opener sees is the popup's recorded URL origin, never the message's own
-/// claim, and a `targetOrigin` that does not match the opener is refused with a console
-/// warning in the opener rather than dropped in silence.
-async fn deliver_popup_opener_message<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    manager: &Arc<BrowserManager>,
-    popup_browser_id: &str,
-    raw_message: &str,
-) {
-    let Some(link) = crate::browser::popup::lookup(popup_browser_id) else {
-        warn_popup_page(
-            app,
-            manager,
-            popup_browser_id,
-            "this popup is not linked to an opener, so its message was not delivered",
-        )
-        .await;
-        return;
-    };
-    let Some(message) = crate::browser::popup::parse_opener_message(raw_message) else {
-        warn_popup_page(
-            app,
-            manager,
-            popup_browser_id,
-            "the window.opener.postMessage payload was not valid JSON, so it was not delivered",
-        )
-        .await;
-        return;
-    };
-    let Some(popup_origin) = manager
-        .get_state(popup_browser_id)
-        .ok()
-        .and_then(|state| crate::browser::popup::origin_of(&state.url))
-    else {
-        warn_popup_page(
-            app,
-            manager,
-            popup_browser_id,
-            "this popup has no http origin, so its message was not delivered",
-        )
-        .await;
-        return;
-    };
-    let opener_origin = manager
-        .get_state(&link.opener_browser_id)
-        .ok()
-        .and_then(|state| crate::browser::popup::origin_of(&state.url));
-    let script = match message.target_origin.as_deref() {
-        Some(target_origin)
-            if !crate::browser::popup::target_origin_permits(
-                opener_origin.as_deref(),
-                Some(target_origin),
-            ) =>
-        {
-            crate::browser::popup::opener_message_rejected_script(
-                target_origin,
-                opener_origin.as_deref().unwrap_or(UNKNOWN_ORIGIN),
-                &popup_origin,
-            )
-        }
-        _ => {
-            crate::browser::popup::opener_message_script(&link.handle, &popup_origin, &message.data)
-        }
-    };
-    if let Err(error) = eval_browser_session(app, manager, &link.opener_browser_id, &script).await {
-        tracing::warn!(
-            %error,
-            opener = %link.opener_browser_id,
-            "delivering a popup message to the opener failed"
-        );
-    }
-}
-
-/// Reports a routing failure inside the page that produced it, so it is visible in that
-/// page's console and to `ferryx browser console` instead of vanishing.
-async fn warn_popup_page<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    manager: &Arc<BrowserManager>,
-    popup_browser_id: &str,
-    reason: &str,
-) {
-    tracing::warn!(popup = %popup_browser_id, reason = %reason, "popup message not delivered");
-    let script = crate::browser::popup::page_warning_script(reason);
-    if let Err(error) = eval_browser_session(app, manager, popup_browser_id, &script).await {
-        tracing::debug!(
-            %error,
-            popup = %popup_browser_id,
-            "could not report the routing failure in the popup page"
-        );
-    }
-}
-
 /// Ends `browser_id`'s session. With `session_sequence`, a session registered after that one
 /// (the same id created again while the close was on its way) is left running and the call
 /// fails with [`BROWSER_SESSION_SUPERSEDED`].
@@ -5583,8 +4905,21 @@ pub async fn close_browser_session<R: tauri::Runtime>(
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::close(browser_id) {
         crate::browser::popup::forget_opener(browser_id);
+        let popup_link = crate::browser::popup::unlink(browser_id);
         if !session.profile_id.is_private() {
             release_desktop_profile_lock_if_idle(session.profile_id.as_str());
+        }
+        if let Some(link) = popup_link {
+            let script = crate::browser::popup::popup_closed_script(&link.handle);
+            if let Err(error) =
+                eval_browser_session(app, manager, &link.opener_browser_id, &script).await
+            {
+                tracing::warn!(
+                    %error,
+                    opener = %link.opener_browser_id,
+                    "notifying the opener that its CEF popup closed failed"
+                );
+            }
         }
         return Ok(());
     }
@@ -5670,21 +5005,14 @@ pub async fn cmd_browser_list(
 /// pinned or unpinned since, or a changed profile, moves it. A tab whose create would be refused
 /// ([`SystemEngineLacksProfile`]) is listed on the system engine its pin asks for.
 pub async fn list_tabs<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+    _app: &AppHandle<R>,
     manager: &BrowserManager,
 ) -> Vec<BrowserSessionSummary> {
     let mut tabs = manager.list_sessions_with_suspended();
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     for summary in tabs.iter_mut().filter(|summary| summary.suspended) {
-        if let Some(tab) = manager.suspended_tab(&summary.browser_id) {
-            let request = tab.create_request();
-            summary.engine = create_engine(app, &request, creation_is_popup(&request, None))
-                .await
-                .unwrap_or(crate::browser::BrowserEngine::System);
-        }
+        summary.engine = crate::browser::BrowserEngine::Chromium;
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    let _ = app;
     tabs
 }
 
@@ -5699,6 +5027,217 @@ pub async fn cmd_browser_set_suspended(
     Ok(())
 }
 
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserProfileDeleteResult {
+    pub removed_unified: bool,
+    pub removed_legacy: bool,
+}
+
+fn validate_deletable_profile_id(profile_id: &str) -> Result<&str, IpcError> {
+    let trimmed = profile_id.trim();
+    if trimmed.is_empty()
+        || trimmed.ends_with('.')
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("private")
+        || trimmed.eq_ignore_ascii_case(
+            ferryx_browser_host::browser::profile_lock::LEGACY_HEADLESS_PROFILE_ID,
+        )
+        || !ferryx_browser_host::browser::profile_lock::is_safe_profile_dir_segment(trimmed)
+    {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            format!("browser profile '{trimmed}' cannot be deleted"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn inspect_deletable_dir(dir: &std::path::Path) -> Result<bool, IpcError> {
+    match dir.symlink_metadata() {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(IpcError::new(
+                    IpcErrorCode::IoError,
+                    format!(
+                        "refusing to delete symlinked profile path: {}",
+                        dir.display()
+                    ),
+                ));
+            }
+            Ok(meta.is_dir())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(IpcError::new(IpcErrorCode::IoError, error.to_string())),
+    }
+}
+
+fn acquire_dir_lock_for_delete(
+    dir: &std::path::Path,
+) -> Result<Option<ferryx_browser_host::browser::profile_lock::ProfileOwnerLock>, IpcError> {
+    use ferryx_browser_host::browser::profile_lock::{
+        ProfileLockError, ProfileOwnerKind, ProfileOwnerLock,
+    };
+    if !inspect_deletable_dir(dir)? {
+        return Ok(None);
+    }
+    match ProfileOwnerLock::try_acquire(dir, ProfileOwnerKind::Desktop, None) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(ProfileLockError::Held { .. }) => Err(IpcError::new(
+            IpcErrorCode::Custom("BROWSER_PROFILE_IN_USE".into()),
+            "browser profile is currently in use by another process",
+        )),
+        Err(error) => Err(IpcError::new(IpcErrorCode::IoError, error.to_string())),
+    }
+}
+
+fn stage_dir_for_removal(
+    dir: &std::path::Path,
+    profile_id: &str,
+) -> Result<Option<std::path::PathBuf>, IpcError> {
+    if !inspect_deletable_dir(dir)? {
+        return Ok(None);
+    }
+    let Some(parent) = dir.parent() else {
+        return Err(IpcError::new(
+            IpcErrorCode::IoError,
+            format!("profile directory has no parent: {}", dir.display()),
+        ));
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tombstone = parent.join(format!(
+        ".{profile_id}.deleting-{}-{nanos}",
+        std::process::id()
+    ));
+    match std::fs::rename(dir, &tombstone) {
+        Ok(()) => Ok(Some(tombstone)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(IpcError::new(IpcErrorCode::IoError, error.to_string())),
+    }
+}
+
+fn remove_staged_dir(tombstone: Option<std::path::PathBuf>) -> Result<bool, IpcError> {
+    let Some(path) = tombstone else {
+        return Ok(false);
+    };
+    match std::fs::remove_dir_all(&path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(IpcError::new(IpcErrorCode::IoError, error.to_string())),
+    }
+}
+
+fn delete_profile_dirs_at(
+    root: &std::path::Path,
+    profile_id: &str,
+) -> Result<BrowserProfileDeleteResult, IpcError> {
+    let trimmed = validate_deletable_profile_id(profile_id)?;
+    let unified = crate::browser::data_paths::app_profile_dir(root, trimmed);
+    let unified_chromium = unified.join("chromium");
+    let legacy = crate::browser::data_paths::legacy_cef_profile_dir(root, trimmed);
+
+    // Acquire exclusive owner locks across active CEF layout roots before mutating anything.
+    // Only lock `&unified` if an existing lock file is already present there so Windows never
+    // creates a stray `browser-profiles/<id>/ferryx-owner.lock` on an aborted delete.
+    let mut held_locks = Vec::new();
+    for candidate in [&unified_chromium, &legacy] {
+        if let Some(lock) = acquire_dir_lock_for_delete(candidate)? {
+            held_locks.push(lock);
+        }
+    }
+    if ferryx_browser_host::browser::profile_lock::profile_owner_lock_path(&unified)
+        .symlink_metadata()
+        .is_ok()
+    {
+        if let Some(lock) = acquire_dir_lock_for_delete(&unified)? {
+            held_locks.push(lock);
+        }
+    }
+
+    // On Windows an open handle to `ferryx-owner.lock` inside the directory blocks rename, so
+    // release right before atomic rename (a racing holder causes rename to fail atomically
+    // without partial deletion). On Unix keep locks held across the atomic rename.
+    #[cfg(windows)]
+    drop(held_locks);
+
+    let staged_unified = stage_dir_for_removal(&unified, trimmed)?;
+    let staged_legacy = match stage_dir_for_removal(&legacy, trimmed) {
+        Ok(staged) => staged,
+        Err(error) => {
+            if let Some(ref unified_tombstone) = staged_unified {
+                let _ = std::fs::rename(unified_tombstone, &unified);
+            }
+            return Err(error);
+        }
+    };
+
+    #[cfg(not(windows))]
+    drop(held_locks);
+
+    let removed_unified = remove_staged_dir(staged_unified)?;
+    let removed_legacy = remove_staged_dir(staged_legacy)?;
+    Ok(BrowserProfileDeleteResult {
+        removed_unified,
+        removed_legacy,
+    })
+}
+
+pub async fn cmd_browser_profile_delete_data<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    profile_id: String,
+) -> Result<BrowserProfileDeleteResult, IpcError> {
+    let profile = validate_deletable_profile_id(&profile_id)?.to_string();
+    let sessions_to_close: Vec<String> = manager
+        .list_sessions()
+        .into_iter()
+        .filter(|session| session.profile_id.as_str() == profile)
+        .map(|session| session.browser_id)
+        .collect();
+    for browser_id in sessions_to_close {
+        let _ = close_browser_session(&app, manager.inner(), &browser_id, None).await;
+    }
+
+    // Consult the daemon's browser registry profileDirs mapping (matching
+    // `resolve_desktop_cef_profile_dir`) so synced/disambiguated profile directories are cleaned
+    // up rather than silently orphaned.
+    let mut dir_id = profile.clone();
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if let Some(daemon) = crate::hooks::daemon_client(&app) {
+        if let Ok(snapshot) = daemon.browser_registry_get(None).await {
+            if let Some(mapped) = snapshot.profile_dirs.get(&profile) {
+                dir_id = validate_deletable_profile_id(mapped)?.to_string();
+            }
+        }
+    }
+
+    let root = engine_data_dir(&app)?;
+    ferryx_foundation::blocking::run_blocking(move || {
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        let _ops = DESKTOP_PROFILE_LOCK_OPS.lock();
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        {
+            crate::browser::cef_engine::stop_profile_engine(
+                &profile,
+                crate::browser::cef_engine::PREVIOUS_ENGINE_EXIT_TIMEOUT,
+            );
+            drop(DESKTOP_PROFILE_LOCKS.lock().remove(&profile));
+            if dir_id != profile {
+                crate::browser::cef_engine::stop_profile_engine(
+                    &dir_id,
+                    crate::browser::cef_engine::PREVIOUS_ENGINE_EXIT_TIMEOUT,
+                );
+                drop(DESKTOP_PROFILE_LOCKS.lock().remove(&dir_id));
+            }
+        }
+        delete_profile_dirs_at(&root, &dir_id)
+    })
+    .await
+}
+
 /// Where the engine and its per-tab caches live: the app data dir, or `FERRYX_DATA_DIR` when an
 /// isolated (QA or test) instance set it, so such a run never touches the real install.
 pub fn engine_data_dir<R: tauri::Runtime>(
@@ -5708,78 +5247,159 @@ pub fn engine_data_dir<R: tauri::Runtime>(
         .map_err(|error| IpcError::new(ferryx_foundation::ipc_error::IpcErrorCode::IoError, error))
 }
 
-/// The engine a create of `request` asks for ([`requested_engine`]), with the user's choice for
-/// the tab or its site read now. Every create resolves its engine here, and so does the list
-/// for a suspended tab ([`list_tabs`]). A refusal is `BROWSER_PROFILE_ENGINE_UNAVAILABLE`, with
-/// the profile, site and engine in its details.
+/// Every desktop browser tab runs on Chromium (CEF) only; legacy per-site or per-tab
+/// system-webview pins are ignored.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn create_engine<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    request: &CreateBrowserRequest,
-    is_popup: bool,
+    _app: &AppHandle<R>,
+    _request: &CreateBrowserRequest,
+    _is_popup: bool,
 ) -> Result<crate::browser::BrowserEngine, IpcError> {
-    let chosen = crate::browser::codec_fallback::chosen_engine(
-        app,
-        request.browser_id.as_deref(),
-        &request.url,
-    )
-    .await;
-    requested_engine(
-        is_popup,
-        chosen,
-        system_engine_keeps_profile(request.profile.as_ref()),
-    )
-    .map_err(|SystemEngineLacksProfile| {
-        let profile = request
-            .profile
-            .as_ref()
-            .map(BrowserProfileId::as_str)
-            .unwrap_or("default");
-        let site = url::Url::parse(&request.url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_else(|| request.url.clone());
-        IpcError::new(
-            IpcErrorCode::BrowserProfileEngineUnavailable,
-            format!(
-                "{site} is set to open in the system engine, which has no store for the browser profile \"{profile}\" here; open it in the default profile or let the site use Chromium"
-            ),
-        )
-        .with_details(serde_json::json!({ "profile": profile, "site": site, "engine": "system" }))
-    })
+    Ok(crate::browser::BrowserEngine::Chromium)
 }
 
-/// The engine a Chromium tab opens with. A release build carries the engine in its resources, so
-/// the first tab that asks for it installs that copy instead of opening on the system webview.
+/// Serializes on-demand Chromium (CEF) engine provisioning across concurrent tab opens,
+/// startup status warmup, Settings installs, rollback, and removal so callers wait on one
+/// operation instead of failing with `InstallError::Busy`.
+pub(crate) static ENGINE_PROVISION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Backoff after a failed automatic CEF download so multiple restored tabs queued on
+/// `ENGINE_PROVISION_LOCK` fail fast while offline instead of retrying N × 30s sequentially.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+static AUTO_DOWNLOAD_COOLDOWN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const AUTO_DOWNLOAD_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn resolve_engine_dir_blocking(data_dir: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok(crate::browser::cef_engine::engine_dir(&data_dir))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// The engine a Chromium tab opens with. Automatically provisions CEF in order:
+/// existing install -> bundled release payload -> signed published auto-download (skipped in
+/// unit/integration tests or when `FERRYX_BROWSER_NO_AUTO_DOWNLOAD` is set).
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn default_engine_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<std::path::PathBuf> {
     let data_dir = engine_data_dir(app).ok()?;
-    if let Some(dir) = crate::browser::cef_engine::engine_dir(&data_dir) {
+    if let Some(dir) = resolve_engine_dir_blocking(data_dir.clone()).await {
         return Some(dir);
     }
-    ensure_bundled_engine(app).await;
-    crate::browser::cef_engine::engine_dir(&data_dir)
-}
 
-/// Installs the bundled engine at most once per run, the first time a tab or Settings needs it, so
-/// new tabs open on Chromium with no user step. A user's Remove holds across runs (see
-/// `engine_install::auto_install_bundled`) until Settings' Restore. A failure is logged and
-/// leaves tabs on the system webview; Settings still offers the install.
-async fn ensure_bundled_engine<R: tauri::Runtime>(app: &AppHandle<R>) {
-    static ENSURED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-    ENSURED
-        .get_or_init(|| async {
-            if let Err(error) =
-                install_bundled_engine(app, crate::browser::engine_install::auto_install_bundled)
+    let _guard = ENGINE_PROVISION_LOCK.lock().await;
+    if let Some(dir) = resolve_engine_dir_blocking(data_dir.clone()).await {
+        return Some(dir);
+    }
+
+    if let Err(error) =
+        install_bundled_engine(app, crate::browser::engine_install::install_bundled).await
+    {
+        tracing::warn!(
+            "could not install the bundled Chromium engine: {}",
+            error.message
+        );
+    }
+    if let Some(dir) = resolve_engine_dir_blocking(data_dir.clone()).await {
+        return Some(dir);
+    }
+
+    let in_cooldown = AUTO_DOWNLOAD_COOLDOWN
+        .lock()
+        .is_some_and(|at| at.elapsed() < AUTO_DOWNLOAD_RETRY_COOLDOWN);
+    if !in_cooldown
+        && !cfg!(any(test, feature = "test-support"))
+        && std::env::var_os("FERRYX_BROWSER_NO_AUTO_DOWNLOAD").is_none()
+    {
+        let _ = app.emit(
+            BROWSER_ENGINE_INSTALL_PROGRESS_EVENT,
+            EngineInstallProgress {
+                received_bytes: 0,
+                total_bytes: None,
+            },
+        );
+        let progress_app = app.clone();
+        let mut on_progress = move |received: u64, total: u64| {
+            let _ = progress_app.emit(
+                BROWSER_ENGINE_INSTALL_PROGRESS_EVENT,
+                EngineInstallProgress {
+                    received_bytes: received,
+                    total_bytes: Some(total),
+                },
+            );
+        };
+        match crate::browser::engine_install::install_published(
+            &data_dir,
+            ENGINE_EXECUTABLE,
+            &mut on_progress,
+        )
+        .await
+        {
+            Ok(dir) => {
+                *AUTO_DOWNLOAD_COOLDOWN.lock() = None;
+                #[cfg(target_os = "windows")]
+                {
+                    let sandbox_dir = dir.clone();
+                    if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
+                        crate::browser::cef_engine::grant_sandbox_read(&sandbox_dir)
+                            .map_err(IpcError::from)
+                    })
                     .await
-            {
+                    {
+                        tracing::warn!(
+                            "could not grant Windows sandbox read to auto-downloaded Chromium engine: {}",
+                            error.message
+                        );
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = dir;
+            }
+            Err(error) => {
+                *AUTO_DOWNLOAD_COOLDOWN.lock() = Some(std::time::Instant::now());
                 tracing::warn!(
-                    "could not install the bundled Chromium engine: {}",
-                    error.message
+                    "could not auto-download the published Chromium engine: {}",
+                    error
                 );
             }
-        })
-        .await;
+        }
+    }
+
+    resolve_engine_dir_blocking(data_dir).await
+}
+
+/// Best-effort passive bundled-engine warmup called by `cmd_browser_engine_status`.
+/// Never blocks behind an active CEF download (`try_lock`) and respects `REMOVED_MARKER`
+/// (`auto_install_bundled`); explicit tab opens still provision unconditionally via
+/// `default_engine_dir`.
+async fn ensure_bundled_engine<R: tauri::Runtime>(app: &AppHandle<R>) {
+    static WARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARMED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if let Ok(data_dir) = engine_data_dir(app) {
+        if resolve_engine_dir_blocking(data_dir).await.is_some() {
+            WARMED.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+    }
+    let Ok(_guard) = ENGINE_PROVISION_LOCK.try_lock() else {
+        // Another caller is already provisioning CEF; don't block passive status reads or latch.
+        return;
+    };
+    if let Err(error) =
+        install_bundled_engine(app, crate::browser::engine_install::auto_install_bundled).await
+    {
+        tracing::warn!(
+            "could not install the bundled Chromium engine: {}",
+            error.message
+        );
+    }
+    WARMED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Installs the engine staged in the app's resources with `install` (the run's own
@@ -5837,8 +5457,19 @@ pub async fn cmd_browser_engine_install<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<crate::browser::engine_install::EngineStatus, IpcError> {
     use crate::browser::engine_install;
+    let _guard = ENGINE_PROVISION_LOCK.lock().await;
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        *AUTO_DOWNLOAD_COOLDOWN.lock() = None;
+    }
     let data_dir = engine_data_dir(&app)?;
-    let inactive = engine_inactive_reason(&app);
+    let _ = app.emit(
+        BROWSER_ENGINE_INSTALL_PROGRESS_EVENT,
+        EngineInstallProgress {
+            received_bytes: 0,
+            total_bytes: None,
+        },
+    );
     let progress_app = app.clone();
     let mut on_progress = move |received: u64, total: u64| {
         let _ = progress_app.emit(
@@ -5852,17 +5483,17 @@ pub async fn cmd_browser_engine_install<R: tauri::Runtime>(
     let dir = engine_install::install_published(&data_dir, ENGINE_EXECUTABLE, &mut on_progress)
         .await
         .map_err(engine_install_error)?;
-    ferryx_foundation::blocking::run_blocking(move || {
+    let status = ferryx_foundation::blocking::run_blocking(move || {
         #[cfg(target_os = "windows")]
         crate::browser::cef_engine::grant_sandbox_read(&dir).map_err(IpcError::from)?;
         #[cfg(not(target_os = "windows"))]
         let _ = dir;
-        Ok(engine_install::mark_inactive(
-            engine_install::status(&data_dir, ENGINE_EXECUTABLE),
-            inactive,
-        ))
+        Ok(engine_install::status(&data_dir, ENGINE_EXECUTABLE))
     })
-    .await
+    .await?;
+    // Recompute inactive reason *after* the new engine is active on disk.
+    let inactive = engine_inactive_reason(&app);
+    Ok(engine_install::mark_inactive(status, inactive))
 }
 
 /// Installs the Chromium engine staged inside the app's resources (a release bundle), without a
@@ -5874,22 +5505,23 @@ pub async fn cmd_browser_engine_install_bundled<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<crate::browser::engine_install::EngineStatus, IpcError> {
     use crate::browser::engine_install;
-    let inactive = engine_inactive_reason(&app);
+    let _guard = ENGINE_PROVISION_LOCK.lock().await;
     install_bundled_engine(&app, engine_install::install_bundled).await?;
     let data_dir = engine_data_dir(&app)?;
-    ferryx_foundation::blocking::run_blocking(move || {
-        Ok(engine_install::mark_inactive(
-            engine_install::status(&data_dir, ENGINE_EXECUTABLE),
-            inactive,
-        ))
+    let status = ferryx_foundation::blocking::run_blocking(move || {
+        Ok(engine_install::status(&data_dir, ENGINE_EXECUTABLE))
     })
-    .await
+    .await?;
+    // Recompute inactive reason *after* bundled install activates the engine on disk.
+    let inactive = engine_inactive_reason(&app);
+    Ok(engine_install::mark_inactive(status, inactive))
 }
 /// Removes every installed engine; open Chromium tabs keep running until closed.
 pub async fn cmd_browser_engine_remove<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<crate::browser::engine_install::EngineStatus, IpcError> {
     use crate::browser::engine_install;
+    let _guard = ENGINE_PROVISION_LOCK.lock().await;
     let data_dir = engine_data_dir(&app)?;
     ferryx_foundation::blocking::run_blocking(move || {
         engine_install::remove_all(&data_dir).map_err(engine_install_error)?;
@@ -5944,10 +5576,34 @@ pub fn cmd_browser_engine_offscreen<R: tauri::Runtime>(app: AppHandle<R>) -> boo
     }
 }
 
+/// Whether the Chromium engine draws its own top toolbar for `browser_id` (or any running engine
+/// when omitted). Returns `false` for off-screen sessions and for engines announcing
+/// `no-chrome-toolbar` (`ChromeToolbarType::NONE`), so Ferryx draws its unified top bar.
+pub fn cmd_browser_engine_draws_chrome<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    browser_id: Option<String>,
+) -> bool {
+    if cmd_browser_engine_offscreen(app) {
+        return false;
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        match browser_id.as_deref() {
+            Some(id) if !id.is_empty() => crate::browser::cef_engine::tab_draws_chrome(id),
+            _ => crate::browser::cef_engine::any_engine_draws_chrome(),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = browser_id;
+        false
+    }
+}
+
 /// The pane notice for a tab that would have used the installed engine but cannot, because the
 /// session has neither an X window nor off-screen support to put it in. Nothing to say when
 /// the engine is not installed.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn wayland_engine_notice(engine_installed: bool, has_engine_parent: bool) -> Option<&'static str> {
     (engine_installed && !has_engine_parent)
         .then_some(crate::browser::cef_engine::WAYLAND_FALLBACK_MESSAGE)
@@ -6300,6 +5956,7 @@ mod tests {
         assert!(!frame_holds_focus(0, 0));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn wayland_notice_only_when_installed_engine_has_no_x_parent() {
         assert_eq!(
@@ -6311,92 +5968,98 @@ mod tests {
         assert_eq!(wayland_engine_notice(false, true), None);
     }
 
-    // The seam tests above cannot reach the main-thread creation path, so pin its wiring
-    // in source: every error exit after the queue discards the installed bridge, the
-    // timeout exit also closes the webview, and the closure re-checks the session after
-    // install and, when it is gone, closes the child and forgets its bridge state.
     #[test]
-    fn creation_error_exits_discard_the_installed_bridge() {
+    fn delete_profile_dirs_removes_unified_and_legacy_and_rejects_builtins() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let unified_file = root
+            .path()
+            .join("browser-profiles")
+            .join("work")
+            .join("chromium")
+            .join("file");
+        let legacy_file = root.path().join("browser-cef").join("work").join("file");
+        std::fs::create_dir_all(unified_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+        std::fs::write(&unified_file, b"unified").unwrap();
+        std::fs::write(&legacy_file, b"legacy").unwrap();
+
+        let removed = delete_profile_dirs_at(root.path(), "work").unwrap();
+        assert_eq!(
+            removed,
+            BrowserProfileDeleteResult {
+                removed_unified: true,
+                removed_legacy: true,
+            }
+        );
+        assert!(!root.path().join("browser-profiles").join("work").exists());
+        assert!(!root.path().join("browser-cef").join("work").exists());
+
+        let second = delete_profile_dirs_at(root.path(), "work").unwrap();
+        assert_eq!(
+            second,
+            BrowserProfileDeleteResult {
+                removed_unified: false,
+                removed_legacy: false,
+            }
+        );
+
+        for rejected in [
+            "default",
+            "default.",
+            "default..",
+            "private",
+            "private.",
+            "remote-headless",
+            "remote-headless.",
+            "../escape",
+            "",
+        ] {
+            let error = delete_profile_dirs_at(root.path(), rejected).unwrap_err();
+            assert_eq!(error.code, IpcErrorCode::InvalidArgument, "{rejected}");
+        }
+
+        #[cfg(unix)]
+        {
+            let target = tempfile::tempdir().expect("external target");
+            std::fs::create_dir_all(root.path().join("browser-profiles")).unwrap();
+            let link = root.path().join("browser-profiles").join("linked");
+            std::os::unix::fs::symlink(target.path(), &link).unwrap();
+            let error = delete_profile_dirs_at(root.path(), "linked").unwrap_err();
+            assert_eq!(error.code, IpcErrorCode::IoError);
+            assert!(
+                target.path().exists(),
+                "external symlink target must remain untouched"
+            );
+        }
+    }
+
+    /// Desktop browser tab creation must stay CEF-only: `create_browser_session_in_window`
+    /// always delegates to `create_cef_browser_session` and never constructs a platform
+    /// `WebviewBuilder` or falls back to the system webview.
+    #[test]
+    fn create_browser_session_uses_cef_only_never_webview_builder() {
         // Normalise line endings: a Windows checkout with core.autocrlf has CRLF sources.
         let source = include_str!("ipc_browser.rs").replace("\r\n", "\n");
         let source = source.as_str();
         let tests_at = source.find(&["mod ", "tests {"].concat()).unwrap();
-        let start = source.find("match run_result {").unwrap();
-        let end = start
-            + source[start..]
-                .find("if let Some(link) = opener.as_ref()")
-                .unwrap();
-        assert!(end < tests_at);
-        let exits: Vec<&str> = source[start..end]
-            .split("return Err(BrowserError::CreateFailed(")
-            .collect();
-        assert_eq!(
-            exits.len(),
-            5,
-            "expected three CreateFailed exits after the queue and one for a missing main window"
-        );
-        let discards = [
-            "discard_failed_creation(app, manager, &state.browser_id);",
-            "discard_timed_out_creation(app, manager, &state);",
-            "discard_failed_creation(app, manager, &state.browser_id);",
-            "discard_failed_session(manager, &state.browser_id);",
-        ];
-        for (before, discard) in exits[..4].iter().zip(discards) {
-            assert!(
-                before.trim_end().ends_with(discard),
-                "a creation error exit must call {discard} first"
-            );
-        }
-        let closure = &source[source.find("let bridge_kind =").unwrap()..start];
-        let install = closure
-            .find("set_trusted_bridge(&browser_id, bridge_kind)")
+        let fn_start = source
+            .find("pub async fn create_browser_session_in_window")
             .unwrap();
-        let recheck = closure.find("discard_if_abandoned_after_install(").unwrap();
+        assert!(fn_start < tests_at);
+        let fn_end = fn_start + source[fn_start..tests_at].find("\n}\n").unwrap();
+        let fn_body = &source[fn_start..fn_end];
         assert!(
-            install < recheck,
-            "the session must be re-checked after the bridge install"
+            fn_body.contains("create_cef_browser_session("),
+            "create_browser_session_in_window must delegate to create_cef_browser_session"
         );
-        let discard_body = &closure[recheck..];
-        let discard_body = &discard_body[..discard_body.find("break 'kept Err(message);").unwrap()];
-        for call in [
-            "let _ = child.close();",
-            "crate::browser::bridge::forget_webview(child.app_handle(), &label);",
-            "#[cfg(target_os = \"windows\")]\n                                    crate::browser::bridge::windows::forget_webview(&label);",
-        ] {
-            assert!(
-                discard_body.contains(call),
-                "the post-install discard must run: {call}"
-            );
-        }
-        // The timeout exit hands the close to the main thread, and the close releases the
-        // Linux overlay entry and Windows bridge world before closing the webview.
-        let fn_body = |name: &str| {
-            let at = source
-                .find(&["fn ", name, "<R: tauri::Runtime>("].concat())
-                .unwrap();
-            assert!(at < tests_at);
-            let body = &source[at..];
-            &body[..body.find("\n}\n").unwrap()]
-        };
-        let timed_out = fn_body("discard_timed_out_creation");
-        let hop = timed_out.find("app.run_on_main_thread(move || {").unwrap();
-        let hop_body = &timed_out[hop..];
-        let hop_body = &hop_body[..hop_body.find("});").unwrap()];
         assert!(
-            hop_body.contains("close_abandoned_webview(&handle, &webview_label, &browser_id);"),
-            "the timed-out close must run close_abandoned_webview inside run_on_main_thread"
+            !fn_body.contains("WebviewBuilder"),
+            "create_browser_session_in_window must not construct a system WebviewBuilder"
         );
-        let close = fn_body("close_abandoned_webview");
-        let mut last = 0;
-        for call in [
-            "#[cfg(target_os = \"linux\")]\n    {\n        let _ = crate::browser::linux::implementation::detach_child(browser_id);",
-            "#[cfg(target_os = \"windows\")]\n    crate::browser::bridge::windows::forget_webview(webview_label);",
-            "if let Some(webview) = app.get_webview(webview_label) {\n        let _ = webview.close();",
-        ] {
-            let at = close.find(call).unwrap_or_else(|| panic!("close_abandoned_webview must run: {call}"));
-            assert!(at >= last, "close_abandoned_webview must release before it closes: {call}");
-            last = at;
-        }
+        assert!(
+            !fn_body.contains("fall_back_to_system_webview"),
+            "create_browser_session_in_window must not fall back to the system webview"
+        );
     }
 
     #[test]
@@ -8128,6 +7791,9 @@ mod r6_fill_tests {
                 visible: Some(true),
             })
             .unwrap();
+        manager
+            .set_engine(&popup.browser_id, crate::browser::BrowserEngine::System)
+            .unwrap();
         assert!(crate::browser::popup::link(
             &popup.browser_id,
             "b-popup-nav-opener",
@@ -8187,6 +7853,9 @@ mod r6_fill_tests {
                 visible: Some(true),
             })
             .unwrap();
+        manager
+            .set_engine(&state.browser_id, crate::browser::BrowserEngine::System)
+            .unwrap();
         let _webview = open_mock_webview(&app, &state.webview_label);
         let executor = GuiBrowserCommandExecutor::new(app.handle().clone(), Arc::clone(&manager));
         let res = executor
@@ -8243,6 +7912,9 @@ mod r6_fill_tests {
                 bounds: None,
                 visible: Some(true),
             })
+            .unwrap();
+        manager
+            .set_engine(&state.browser_id, crate::browser::BrowserEngine::System)
             .unwrap();
         let before = manager.get_state(&state.browser_id).unwrap();
         let err = navigate_browser_session(
@@ -8430,6 +8102,9 @@ mod r6_fill_tests {
                 bounds: None,
                 visible: Some(true),
             })
+            .unwrap();
+        manager
+            .set_engine(&state.browser_id, crate::browser::BrowserEngine::System)
             .unwrap();
         manager
             .update_navigation_state(&state.browser_id, None, None, Some(false), None, None, None)
@@ -9078,14 +8753,11 @@ mod engine_reload_tests {
             .expect("engine");
     }
 
-    /// Todo 66: a new tab in a named profile on a site pinned to the system engine opens on the
-    /// system engine where that engine keeps the profile (Windows, Linux) and is refused with a
-    /// typed error where it cannot (macOS), on the same resolver every create uses.
+    /// Ferryx browser tabs unconditionally use Chromium (CEF).
     #[test]
     fn a_pinned_site_in_a_named_profile_opens_on_the_system_engine_or_is_refused() {
-        use crate::browser::BrowserEngine::System;
+        use crate::browser::BrowserEngine::Chromium;
         let app = tauri::test::mock_app();
-        crate::browser::codec_fallback::set_tab_engine("pin-named-new", Some(System));
         let request = CreateBrowserRequest {
             browser_id: Some("pin-named-new".into()),
             workspace_id: None,
@@ -9097,34 +8769,56 @@ mod engine_reload_tests {
             visible: Some(false),
         };
         let resolved = tauri::async_runtime::block_on(create_engine(app.handle(), &request, false));
-        crate::browser::codec_fallback::set_tab_engine("pin-named-new", None);
-        if cfg!(target_os = "macos") {
-            let error = resolved.expect_err("WebKit has no store for a named profile");
-            assert_eq!(error.code, IpcErrorCode::BrowserProfileEngineUnavailable);
-            let details = error.details.expect("typed details");
-            assert_eq!(details["profile"], "qa");
-            assert_eq!(details["site"], "127.0.0.1");
-            assert_eq!(details["engine"], "system");
-        } else {
-            assert_eq!(resolved.expect("the pin wins"), System);
-        }
+        assert_eq!(resolved.expect("CEF-only"), Chromium);
     }
 
-    /// Todo 66 on macOS: the create itself (GUI new tab, restore, lease, pipe) is refused before
-    /// any session or webview exists.
-    #[cfg(target_os = "macos")]
+    /// When Chromium (CEF) is not installed, create fails with a structured error and leaves no
+    /// session behind instead of falling back to an OS system webview.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_refused_create_leaves_no_session_behind() {
-        use crate::browser::BrowserEngine::System;
+        struct EnvRestore {
+            data: Option<std::ffi::OsString>,
+            cef: Option<std::ffi::OsString>,
+            osr: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (key, val) in [
+                    ("FERRYX_DATA_DIR", &self.data),
+                    ("FERRYX_CEF_ENGINE_DIR", &self.cef),
+                    ("FERRYX_DISABLE_BROWSER_OSR", &self.osr),
+                ] {
+                    match val {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _env_guard = crate::browser::data_paths::WEBVIEW2_ENV_TEST_LOCK
+            .lock()
+            .unwrap();
+        let empty = tempfile::tempdir().expect("tempdir");
+        let _restore = EnvRestore {
+            data: std::env::var_os("FERRYX_DATA_DIR"),
+            cef: std::env::var_os("FERRYX_CEF_ENGINE_DIR"),
+            osr: std::env::var_os("FERRYX_DISABLE_BROWSER_OSR"),
+        };
+        std::env::set_var("FERRYX_DATA_DIR", empty.path());
+        std::env::remove_var("FERRYX_CEF_ENGINE_DIR");
+        std::env::remove_var("FERRYX_DISABLE_BROWSER_OSR");
         let app = tauri::test::mock_app();
+        let main = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("main window");
         let manager = Arc::new(BrowserManager::new());
-        crate::browser::codec_fallback::set_tab_engine("pin-named-create", Some(System));
         let request = CreateBrowserRequest {
-            browser_id: Some("pin-named-create".into()),
+            browser_id: Some("cef-missing-create".into()),
             workspace_id: None,
             worktree_path: None,
-            url: "http://127.0.0.1:18777/h264".into(),
-            profile: Some(BrowserProfileId::Named("qa".into())),
+            url: "https://example.com/".into(),
+            profile: Some(BrowserProfileId::Default),
             zoom_factor: None,
             bounds: None,
             visible: Some(false),
@@ -9134,19 +8828,17 @@ mod engine_reload_tests {
             &manager,
             request,
             None,
-            None,
+            Some(main.as_ref().window()),
         ));
-        crate::browser::codec_fallback::set_tab_engine("pin-named-create", None);
-        let error = created.expect_err("refused, not opened on Chromium");
-        assert_eq!(error.code, IpcErrorCode::BrowserProfileEngineUnavailable);
-        assert!(manager.get_state("pin-named-create").is_err());
+        let error = created.expect_err("must refuse instead of opening a system webview");
+        assert_eq!(error.code, IpcErrorCode::BrowserHostUnavailable);
+        assert!(manager.get_state("cef-missing-create").is_err());
     }
 
-    /// Todo 54: a suspended tab is listed on the engine its restore would open it on, resolved
-    /// from the tab's and its site's engine choice now, not on the engine it last ran on.
+    /// Suspended tabs always list on Chromium (CEF).
     #[test]
     fn a_suspended_tab_is_listed_on_the_engine_its_restore_opens() {
-        use crate::browser::BrowserEngine::{Chromium, System};
+        use crate::browser::BrowserEngine::Chromium;
         use crate::browser::SuspendedBrowser;
         let app = tauri::test::mock_app();
         let manager = BrowserManager::new();
@@ -9164,8 +8856,6 @@ mod engine_reload_tests {
             suspended("list-engine-plain", BrowserProfileId::Default),
             suspended("list-engine-named", BrowserProfileId::Named("qa".into())),
         ]);
-        crate::browser::codec_fallback::set_tab_engine("list-engine-pinned", Some(System));
-        crate::browser::codec_fallback::set_tab_engine("list-engine-named", Some(System));
 
         let listed = tauri::async_runtime::block_on(list_tabs(app.handle(), &manager));
         let engine_of = |id: &str| {
@@ -9174,13 +8864,9 @@ mod engine_reload_tests {
                 .find(|tab| tab.browser_id == id)
                 .map(|tab| (tab.engine, tab.suspended))
         };
-        assert_eq!(engine_of("list-engine-pinned"), Some((System, true)));
+        assert_eq!(engine_of("list-engine-pinned"), Some((Chromium, true)));
         assert_eq!(engine_of("list-engine-plain"), Some((Chromium, true)));
-        // On macOS its wake is refused (todo 66); the list still names the pinned engine.
-        assert_eq!(engine_of("list-engine-named"), Some((System, true)));
-        for id in ["list-engine-pinned", "list-engine-named"] {
-            crate::browser::codec_fallback::set_tab_engine(id, None);
-        }
+        assert_eq!(engine_of("list-engine-named"), Some((Chromium, true)));
     }
 
     /// A Chromium close names the session its window was opened for, so the UI can tell a late
@@ -9317,7 +9003,7 @@ mod engine_reload_tests {
         assert!(!is_engine_tab_gone(&state, true, false));
         assert!(!is_engine_tab_gone(&state, false, true));
         let webkit = BrowserState {
-            engine: crate::browser::BrowserEngine::default(),
+            engine: crate::browser::BrowserEngine::System,
             ..state
         };
         assert!(!is_engine_tab_gone(&webkit, false, false));
@@ -9855,16 +9541,7 @@ mod engine_reload_tests {
                 };
                 let params: serde_json::Value =
                     serde_json::from_str(&params).expect("CDP params are JSON");
-                // Tab creation also arms the media probe (`codec_fallback::arm_engine_tab`) from
-                // a task of its own; it is no dialog capture, so it is left out here.
-                let probe = crate::browser::codec_fallback::MEDIA_PROBE_SCRIPT;
-                let media_probe = params["name"]
-                    == crate::browser::codec_fallback::MEDIA_FALLBACK_BINDING
-                    || params["source"] == probe
-                    || params["expression"] == probe;
-                if !media_probe {
-                    recorded.lock().unwrap().push((method, params));
-                }
+                recorded.lock().unwrap().push((method, params));
                 let result =
                     serde_json::json!({ "identifier": "1", "result": { "type": "undefined" } })
                         .to_string();

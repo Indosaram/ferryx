@@ -15,7 +15,10 @@ const extensions = vi.hoisted(() => ({
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
-vi.mock("../lib/browserExtensions", () => ({ openSettingsSection: extensions.openSettingsSection }));
+vi.mock("../lib/browserExtensions", () => ({
+  openSettingsSection: extensions.openSettingsSection,
+  openBrowserExtensionPage: vi.fn(async () => undefined),
+}));
 vi.mock(import("../lib/browserTauri"), async (importOriginal) => {
   const actual = await importOriginal();
   return {
@@ -90,6 +93,26 @@ describe("BrowserToolbar responsive layout", () => {
     for (const label of [...ALWAYS_VISIBLE_LABELS, ...SECONDARY_LABELS]) {
       expect(screen.getByLabelText(label)).toBeInTheDocument();
     }
+  });
+
+  it("shows More on wide panes when extraMoreControls (Translate / Engine) are provided", async () => {
+    await act(async () => {
+      toolbarWidth = BROWSER_TOOLBAR_COMPACT_WIDTH + 200;
+      render(
+        <BrowserToolbar
+          tab={tab}
+          onNavigate={vi.fn()}
+          onReload={vi.fn()}
+          extraMoreControls={<button type="button">Translate</button>}
+        />,
+      );
+    });
+
+    expect(screen.getByTestId("browser-toolbar-root")).toHaveAttribute("data-compact", "false");
+    const more = screen.getByTestId("browser-toolbar-more");
+    fireEvent.click(more);
+    const row = screen.getByTestId("browser-toolbar-more-row");
+    expect(within(row).getByRole("button", { name: "Translate" })).toBeInTheDocument();
   });
 
   it("collapses zoom, devtools and picker into More below the compact width", async () => {
@@ -197,21 +220,23 @@ describe("BrowserToolbar extensions row", () => {
     expect(screen.queryByTestId("browser-extensions-row")).toBeNull();
   });
 
-  it("opens the current URL in a new Chromium tab when the engine is installed", async () => {
+  it("opens Extensions settings when the engine is installed", async () => {
     native.getBrowserEngineStatus.mockResolvedValue({ state: "installed", version: "1" });
-    const opened = vi.fn();
-    window.addEventListener("ferryx:open-browser-url", opened);
-    try {
-      await act(async () => { renderToolbar(1000); });
-      fireEvent.click(screen.getByTestId("browser-toolbar-extensions"));
-      fireEvent.click(await screen.findByRole("button", { name: "Open new Chromium tab" }));
+    await act(async () => { renderToolbar(1000); });
+    fireEvent.click(screen.getByTestId("browser-toolbar-extensions"));
+    fireEvent.click(await screen.findByRole("button", { name: "Open Extensions" }));
 
-      expect(opened).toHaveBeenCalledTimes(1);
-      expect((opened.mock.calls[0][0] as CustomEvent).detail).toEqual({ url: tab.url, profileId: "default" });
-      expect(extensions.openSettingsSection).not.toHaveBeenCalled();
-    } finally {
-      window.removeEventListener("ferryx:open-browser-url", opened);
-    }
+    expect(extensions.openSettingsSection).toHaveBeenCalledWith("browser", "browser-extensions");
+  });
+
+  it("explains that extensions are disabled in Private tabs without fetching engine status", async () => {
+    await act(async () => { renderToolbar(1000, { profileId: "private" }); });
+    fireEvent.click(screen.getByTestId("browser-toolbar-extensions"));
+
+    const row = screen.getByTestId("browser-extensions-row");
+    expect(row).toHaveTextContent("Extensions are disabled in Private tabs.");
+    expect(within(row).queryByRole("button")).toBeNull();
+    expect(native.getBrowserEngineStatus).not.toHaveBeenCalled();
   });
 
   it("offers no action where the Chromium engine is unsupported", async () => {

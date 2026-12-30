@@ -87,7 +87,7 @@ export function MahoSpaceHeader({ store = browserStore, space }: { store?: Brows
 
   return (
     <div className="maho-space-header">
-      <MahoSpaceIdentity icon={space.icon} />
+      <MahoSpaceIdentity icon={space.icon} fallback="Globe" />
       {editing ? (
         <form
           className="maho-space-header__rename"

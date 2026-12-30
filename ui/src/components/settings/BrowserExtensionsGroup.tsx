@@ -349,7 +349,8 @@ export function BrowserExtensionsGroup() {
   ) : undefined;
 
   return (
-    <SettingsGroup title="Extensions" action={actions}>
+    <div id="browser-extensions" className="scroll-mt-4">
+      <SettingsGroup title="Extensions" action={actions}>
       {profiles.length > 1 ? (
         <SettingRow label="Profile" description="Extensions are installed per browser profile.">
           <Select value={activeProfileId} onValueChange={setProfileId}>
@@ -439,6 +440,7 @@ export function BrowserExtensionsGroup() {
           {openError}
         </AlertText>
       ) : null}
-    </SettingsGroup>
+      </SettingsGroup>
+    </div>
   );
 }

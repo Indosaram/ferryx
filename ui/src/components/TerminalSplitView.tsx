@@ -23,7 +23,7 @@ import { continuationOutcomeUnknown, continuationUnknownHeld } from "../lib/agen
 import { getContinuationAffordance } from "../lib/agentResumeAffordance";
 import type { AgentContinueMode, SpawnTerminalRequest } from "../lib/tauri";
 import { ContinueInNewPaneButtons } from "./ContinueInNewPaneButtons";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { clearPaneFlash, usePaneFlashToken } from "../lib/paneFlash";
 
 import type { ActivitySummary, TerminalActivity, TerminalActivityState } from "../lib/activity";
@@ -44,6 +44,7 @@ import { paneBroadcastStore, usePaneBroadcastSelection } from "../state/paneBroa
 import { computeTerminalTabDisplay, type TerminalTabDisplay } from "../state/tabDisplay";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isOpenElsewhere, paneHolder } from "../lib/recoveryReasonCopy";
+import { isLaunchableChatAgent } from "../lib/chatLaunchTypes";
 import { toast } from "./ui/sonner";
 import { accountProviderOf, useAgentAccountProfiles, type AgentAccountProfile } from "../lib/agentAccounts";
 import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatBinding } from "../lib/sessionLifecycle";
@@ -67,6 +68,7 @@ import {
   type ResolvedSeam,
 } from "../state/paneTree";
 import { BrowserPane } from "./BrowserPane";
+import type { BrowserPaneDragHandleProps } from "./BrowserToolbar";
 import { FilePreviewPane } from "./FilePreviewPane";
 import { RemoteBrowserPane } from "./RemoteBrowserPane";
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
@@ -260,6 +262,8 @@ type PaneChatProps = {
   onSetPaneView?: (tabId: string, leafId: string, view: PaneView) => void;
   /** Supplied by the owner of the chat pane. Without it no pane enters chat view. */
   renderChatPane?: RenderChatPane;
+  /** Opens/splits an agent chat pane beside a browser pane ("Ask Agent" in unified browser header). */
+  onAskBrowserAgent?: (tabId: string, browserTab?: BrowserTab) => void;
 };
 
 type TerminalSplitViewProps = {
@@ -410,6 +414,7 @@ export function TerminalSplitView({
   onOpenChatExternal,
   onSetPaneView,
   renderChatPane,
+  onAskBrowserAgent,
   defaultAgentId,
   onNavigateBrowserTab = NOOP,
   onReloadBrowserTab = NOOP,
@@ -740,6 +745,7 @@ export function TerminalSplitView({
     onOpenChatExternal,
     onSetPaneView,
     renderChatPane,
+    onAskBrowserAgent,
     defaultAgentId,
     onNavigateBrowserTab,
     onReloadBrowserTab,
@@ -1079,6 +1085,7 @@ function TabGroupView({
   onOpenChatExternal,
   onSetPaneView,
   renderChatPane,
+  onAskBrowserAgent,
   defaultAgentId,
   onNavigateBrowserTab,
   onReloadBrowserTab,
@@ -1140,6 +1147,21 @@ function TabGroupView({
         reveal: revealPath,
       }),
     [tabs, fileTabWorktreePath],
+  );
+  const defaultAskAgent = useMemo(
+    () =>
+      agents?.find((a) => a.name === defaultAgentId && a.enabled && a.available && isLaunchableChatAgent(a.name))
+      ?? agents?.find((a) => a.enabled && a.available && isLaunchableChatAgent(a.name))
+      ?? null,
+    [agents, defaultAgentId],
+  );
+  const handleAskBrowserAgent = useCallback(
+    (targetTabId: string, _browserTab?: BrowserTab) => {
+      if (defaultAskAgent && onSplitChat) {
+        onSplitChat(targetTabId, "horizontal", defaultAskAgent);
+      }
+    },
+    [defaultAskAgent, onSplitChat],
   );
 
   if (!group) return null;
@@ -1368,6 +1390,12 @@ function TabGroupView({
                     renderChatPane={renderChatPane}
                     agents={agents}
                     onSplitChat={onSplitChat}
+                    onAskBrowserAgent={
+                      onAskBrowserAgent
+                      ?? (chatViewAvailable && onSplitChat && defaultAskAgent
+                        ? handleAskBrowserAgent
+                        : undefined)
+                    }
                   />
                 </div>
               );
@@ -1674,6 +1702,7 @@ const PaneRenderer = React.memo(function PaneBranch(props: PaneRendererProps) {
         renderChatPane={props.renderChatPane}
         agents={props.agents}
         onSplitChat={props.onSplitChat}
+        onAskBrowserAgent={props.onAskBrowserAgent}
       />
     );
   }
@@ -1812,6 +1841,7 @@ function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps)
     Boolean(prev.onOpenChatExternal) === Boolean(next.onOpenChatExternal) &&
     Boolean(prev.onCloseSearch) === Boolean(next.onCloseSearch) &&
     Boolean(prev.renderChatPane) === Boolean(next.renderChatPane) &&
+    Boolean(prev.onAskBrowserAgent) === Boolean(next.onAskBrowserAgent) &&
     Boolean(prev.onSetPaneView) === Boolean(next.onSetPaneView) &&
     prev.agents === next.agents &&
     Boolean(prev.onSplitChat) === Boolean(next.onSplitChat) &&
@@ -1880,6 +1910,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   renderChatPane,
   agents,
   onSplitChat,
+  onAskBrowserAgent,
 }: PaneLeafViewProps) {
   const [isHoveredTop, setIsHoveredTop] = React.useState(false);
   const broadcastSelection = usePaneBroadcastSelection();
@@ -2114,7 +2145,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const flashToken = usePaneFlashToken(flashSessionId);
   // Every non-terminal pane (browser, file, mail, remote desktop/browser, DAG) draws its own
   // top controls, so keep the pane toolbar as a permanent strip above it instead of an overlay.
-  const hasPermanentToolbar = content.kind !== "terminal";
+  // Browser panes merge the pane drag handle and pane controls into their single unified
+  // Aside-style top header instead of stacking a separate 20px strip above the address bar.
+  const usesUnifiedBrowserHeader = content.kind === "browser";
+  const hasPermanentToolbar = content.kind !== "terminal" && !usesUnifiedBrowserHeader;
   const toolbarInset = hasPermanentToolbar ? PANE_TOOLBAR_PX : 0;
   const continuation = content.kind === "terminal"
     ? getContinuationAffordance(session, {
@@ -2383,57 +2417,62 @@ const PaneLeafView = React.memo(function PaneLeafView({
           />
         </>
       ) : null}
-      <div
-        className="absolute inset-x-0 top-0 z-20 h-5 pointer-events-none"
-        data-testid="pane-toolbar-hotspot"
-        onMouseEnter={() => setIsHoveredTop(true)}
-        onMouseLeave={(event) => {
-          const related = event.relatedTarget;
-          if (!(related instanceof Element) || !related.closest('[data-testid="pane-toolbar"]')) setIsHoveredTop(false);
-        }}
-      />
+      {!usesUnifiedBrowserHeader ? (
+        <>
+          <div
+            className="absolute inset-x-0 top-0 z-20 h-5 pointer-events-none"
+            data-testid="pane-toolbar-hotspot"
+            onMouseEnter={() => setIsHoveredTop(true)}
+            onMouseLeave={(event) => {
+              const related = event.relatedTarget;
+              if (!(related instanceof Element) || !related.closest('[data-testid="pane-toolbar"]')) setIsHoveredTop(false);
+            }}
+          />
 
-      <div
-        ref={draggable.setNodeRef}
-        {...draggable.attributes}
-        {...draggable.listeners}
-        className={`absolute inset-x-0 top-0 z-30 flex h-5 items-center justify-between overflow-visible border-b border-border/30 bg-background/85 px-2 text-[11px] text-muted-foreground transition-opacity duration-150 select-none cursor-grab touch-none active:cursor-grabbing ${
-          hasPermanentToolbar || isHoveredTop || isFocusedWithin
-            ? "pointer-events-auto opacity-100"
-            : "pointer-events-none opacity-0"
-        } ${draggable.isDragging ? "opacity-30" : ""}`}
-        data-testid="pane-toolbar"
-        data-dnd-type="pane"
-        onPointerDown={(event) => {
-          if (event.button !== 0) return;
-          if (isInteractiveTarget(event.target as HTMLElement | null)) return;
-          handleFocusedByPointerRef.current = true;
-          focusPaneInput();
-          draggable.listeners?.onPointerDown?.(event);
-        }}
-        onKeyDown={(event) => {
-          const isActivationKey =
-            event.key === "Enter" || event.key === " " || event.code === "Enter" || event.code === "Space";
-          if (handleFocusedByPointerRef.current && isActivationKey) return;
-          draggable.listeners?.onKeyDown?.(event);
-        }}
-        onClick={(event) => {
-          if (isInteractiveTarget(event.target as HTMLElement | null)) return;
-          focusPaneInput();
-        }}
-        onContextMenu={(event) => openPaneContextMenu(event, false)}
-        onMouseEnter={() => setIsHoveredTop(true)}
-        onMouseLeave={() => setIsHoveredTop(false)}
-        onFocusCapture={() => setIsFocusedWithin(true)}
-        onBlurCapture={(event) => {
-          if (event.target === event.currentTarget) handleFocusedByPointerRef.current = false;
-          const nextTarget = event.relatedTarget;
-          if (!(nextTarget instanceof Element) || !event.currentTarget.contains(nextTarget)) {
-            setIsFocusedWithin(false);
-          }
-        }}
-      >
-      <div className="flex items-center gap-0.5">
+          <div
+            ref={draggable.setNodeRef}
+            {...draggable.attributes}
+            {...draggable.listeners}
+            className={`absolute inset-x-0 top-0 z-30 flex h-5 items-center justify-between overflow-visible border-b border-border/30 bg-background/85 px-2 text-[11px] text-muted-foreground transition-opacity duration-150 select-none cursor-grab touch-none active:cursor-grabbing ${
+              hasPermanentToolbar || isHoveredTop || isFocusedWithin
+                ? "pointer-events-auto opacity-100"
+                : "pointer-events-none opacity-0"
+            } ${draggable.isDragging ? "opacity-30" : ""}`}
+            data-testid="pane-toolbar"
+            data-dnd-type="pane"
+            onPointerDown={(event) => {
+              if (event.button !== 0) return;
+              if (isInteractiveTarget(event.target as HTMLElement | null)) return;
+              handleFocusedByPointerRef.current = true;
+              focusPaneInput();
+              draggable.listeners?.onPointerDown?.(event);
+            }}
+            onKeyDown={(event) => {
+              if (event.target !== event.currentTarget || isInteractiveTarget(event.target as HTMLElement | null)) {
+                return;
+              }
+              const isActivationKey =
+                event.key === "Enter" || event.key === " " || event.code === "Enter" || event.code === "Space";
+              if (handleFocusedByPointerRef.current && isActivationKey) return;
+              draggable.listeners?.onKeyDown?.(event);
+            }}
+            onClick={(event) => {
+              if (isInteractiveTarget(event.target as HTMLElement | null)) return;
+              focusPaneInput();
+            }}
+            onContextMenu={(event) => openPaneContextMenu(event, false)}
+            onMouseEnter={() => setIsHoveredTop(true)}
+            onMouseLeave={() => setIsHoveredTop(false)}
+            onFocusCapture={() => setIsFocusedWithin(true)}
+            onBlurCapture={(event) => {
+              if (event.target === event.currentTarget) handleFocusedByPointerRef.current = false;
+              const nextTarget = event.relatedTarget;
+              if (!(nextTarget instanceof Element) || !event.currentTarget.contains(nextTarget)) {
+                setIsFocusedWithin(false);
+              }
+            }}
+          >
+          <div className="flex items-center gap-0.5">
           {content.kind === "terminal" ? (
             <IconButton
               label="Copy Debug Info"
@@ -2617,6 +2656,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
           ) : null}
         </div>
       </div>
+        </>
+      ) : null}
 
       {/* Non-terminal panes keep their own controls at the top; clear the h-5 toolbar strip off them. */}
       <div
@@ -2744,6 +2785,156 @@ const PaneLeafView = React.memo(function PaneLeafView({
                 worktreeLabel: browserState.worktreeLabel,
                 pinned: tab.pinned,
               };
+              const browserPaneDragHandle: BrowserPaneDragHandleProps = {
+                setNodeRef: (node) => {
+                  draggable.setNodeRef(node);
+                  draggable.setActivatorNodeRef?.(node);
+                },
+                attributes: draggable.attributes,
+                listeners: draggable.listeners,
+                isDragging: draggable.isDragging,
+                onPointerDown: (event) => {
+                  if (event.button !== 0) return;
+                  if (isInteractiveTarget(event.target as HTMLElement | null)) return;
+                  handleFocusedByPointerRef.current = true;
+                  focusPaneInput();
+                  draggable.listeners?.onPointerDown?.(event);
+                },
+                onKeyDown: (event) => {
+                  if (event.target !== event.currentTarget || isInteractiveTarget(event.target as HTMLElement | null)) {
+                    return;
+                  }
+                  const isActivationKey =
+                    event.key === "Enter" || event.key === " " || event.code === "Enter" || event.code === "Space";
+                  if (handleFocusedByPointerRef.current && isActivationKey) return;
+                  draggable.listeners?.onKeyDown?.(event);
+                },
+                onClick: (event) => {
+                  if (isInteractiveTarget(event.target as HTMLElement | null)) return;
+                  focusPaneInput();
+                },
+                onContextMenu: (event) => openPaneContextMenu(event, false),
+                onFocusCapture: () => setIsFocusedWithin(true),
+                onBlurCapture: (event) => {
+                  if (event.target === event.currentTarget) handleFocusedByPointerRef.current = false;
+                  const nextTarget = event.relatedTarget;
+                  if (!(nextTarget instanceof Element) || !event.currentTarget.contains(nextTarget)) {
+                    setIsFocusedWithin(false);
+                  }
+                },
+                trailingActions: (
+                  <>
+                    {onTogglePaneExpanded && !isOnlyLeaf ? (
+                      <IconButton
+                        label={isExpanded ? "Restore split view" : "Maximize pane"}
+                        data-testid="pane-toggle-expanded"
+                        data-pane-expanded={isExpanded ? "true" : undefined}
+                        size="sm"
+                        className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onTogglePaneExpanded(tab.id, leafId);
+                        }}
+                      >
+                        {isExpanded ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
+                      </IconButton>
+                    ) : null}
+                    {!isOnlyLeaf ? (
+                      <IconButton
+                        label="Detach browser pane"
+                        data-testid="pane-browser-detach"
+                        data-shortcut="tab.close"
+                        size="sm"
+                        className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          closePaneOrDetachBrowser();
+                        }}
+                        onContextMenu={(event) => {
+                          openPaneContextMenu(event, true);
+                        }}
+                      >
+                        <X className="size-3.5" />
+                      </IconButton>
+                    ) : null}
+                  </>
+                ),
+                moreActions: (
+                  <>
+                    <IconButton
+                      label="Split pane right"
+                      size="sm"
+                      className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onSplitPane(tab.id, leafId, "horizontal");
+                      }}
+                    >
+                      <Columns2 className="size-3.5" />
+                    </IconButton>
+                    <IconButton
+                      label="Split pane down"
+                      size="sm"
+                      className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onSplitPane(tab.id, leafId, "vertical");
+                      }}
+                    >
+                      <Rows2 className="size-3.5" />
+                    </IconButton>
+                    {advancedFeatures && onSplitWithBrowser ? (
+                      <IconButton
+                        label="Split pane right with browser"
+                        data-testid="pane-split-browser"
+                        size="sm"
+                        className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onSplitWithBrowser(tab.id, leafId, "horizontal");
+                        }}
+                      >
+                        <Globe className="size-3.5" />
+                      </IconButton>
+                    ) : null}
+                    {onSplitWithRemoteDesktop ? (
+                      <IconButton
+                        label="Split pane right with remote desktop"
+                        data-testid="pane-split-remote-desktop"
+                        size="sm"
+                        className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onSplitWithRemoteDesktop(tab.id, leafId, "horizontal");
+                        }}
+                      >
+                        <Monitor className="size-3.5" />
+                      </IconButton>
+                    ) : null}
+                    {onSplitWithMail ? (
+                      <IconButton
+                        label="Split pane right with mail"
+                        data-testid="pane-split-mail"
+                        size="sm"
+                        className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onSplitWithMail(tab.id, leafId, "horizontal");
+                        }}
+                      >
+                        <Mail className="size-3.5" />
+                      </IconButton>
+                    ) : null}
+                  </>
+                ),
+              };
               return (
                 <BrowserPane
                   tab={browserTab}
@@ -2752,6 +2943,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
                   onNavigate={(url) => onNavigateBrowserTab(tab.id, url, browserTab.browserId)}
                   onReload={(options) => onReloadBrowserTab(tab.id, browserTab.browserId, options)}
                   designFeedbackTargets={designFeedbackTargetsForTab}
+                  paneDragHandle={browserPaneDragHandle}
+                  onAskAgent={onAskBrowserAgent ? () => onAskBrowserAgent(tab.id, browserTab) : undefined}
                 />
               );
             }

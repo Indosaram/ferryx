@@ -9,7 +9,7 @@ import { lastFocusedPageId, trackPageFocus } from "../lib/browserPageFocus";
 import { BrowserOffscreenInput } from "./browser/BrowserOffscreenInput";
 import { BrowserReaderView } from "./browser/BrowserReaderView";
 import { setBrowserReaderOpen, toggleBrowserReader, useBrowserReaderOpen } from "../lib/browserReader";
-import { useEngineDrawsChrome } from "./browser/useEngineDrawsChrome";
+import { useEngineDrawsChrome, useOffscreenSession } from "./browser/useEngineDrawsChrome";
 
 import {
   BROWSER_SHORTCUT_EVENT,
@@ -23,6 +23,7 @@ import {
   findBrowser,
   focusBrowser,
   focusAppWebview,
+  installBrowserEngineBundledFirst,
   listBrowsers,
   onBrowserDownloadRequested,
   onBrowserDownloadUpdated,
@@ -36,6 +37,7 @@ import {
   type BrowserReloadOptions,
   type DesignFeedbackTarget,
 } from "../lib/browserTauri";
+import { BROWSER_ENGINE_CHANGED_EVENT } from "../lib/browserExtensions";
 import {
   BROWSER_LIBRARY_OPEN_EVENT,
   addBookmark,
@@ -57,17 +59,14 @@ import {
   useNativeSurfaceUnobstructed,
   usePersistentToastPadding,
 } from "../lib/nativeTerminalVisibility";
-import { BrowserToolbar } from "./BrowserToolbar";
+import { BrowserToolbar, type BrowserPaneDragHandleProps } from "./BrowserToolbar";
 import { BrowserEngineChromeTools } from "./browser/BrowserEngineChromeTools";
 import { BrowserBookmarkBar } from "./BrowserBookmarkBar";
 import { BrowserLibraryPanel, type BrowserLibraryOpenRequest, type BrowserLibraryView } from "./BrowserLibraryPanel";
 import { BrowserSignInHandoffBar } from "./BrowserSignInHandoffBar";
 import { BrowserDownloadsShelf } from "./BrowserDownloadsShelf";
-import { BrowserEngineFallbackNotice } from "./BrowserEngineFallbackNotice";
-import { BrowserCodecFallbackBar } from "./BrowserCodecFallbackBar";
 import { BrowserTranslateBar, BrowserTranslateToggle } from "./BrowserTranslateBar";
-import { BrowserEngineSwitcher } from "./BrowserEngineSwitcher";
-import { openInSystemEngine, switchTabEngine, type EngineSwitchScope, type SiteEngine } from "../lib/browserEngineFallback";
+import { openSettingsSection } from "../lib/browserExtensions";
 import { BrowserMediaCaptureIndicator, BrowserPermissionPrompts } from "./BrowserPermissionPrompt";
 import { BrowserChallengeBar } from "./BrowserChallengeBar";
 import { onBrowserFindResult } from "../lib/browserSystem";
@@ -77,6 +76,14 @@ import { recoverBrowserSession, useBrowserSessionFailure } from "../state/browse
 import { browserSessionPendingOnShow, ensureBrowserSessionOnShow } from "../state/browserSessionHydration";
 import { browserStore, useBrowserStore } from "../state/browserStore";
 import type { BrowserLoadErrorCode, BrowserTab } from "../lib/types";
+
+export const BROWSER_PANE_TOOL_EVENT = "ferryx:browser-pane-tool";
+export type BrowserPaneToolDetail =
+  | { browserId: string; action: "toggle-translate" };
+
+export function dispatchBrowserPaneTool(detail: BrowserPaneToolDetail): void {
+  window.dispatchEvent(new CustomEvent<BrowserPaneToolDetail>(BROWSER_PANE_TOOL_EVENT, { detail }));
+}
 
 interface BrowserPaneProps {
   tab: BrowserTab;
@@ -96,6 +103,10 @@ interface BrowserPaneProps {
   /** Where the host places this pane, for a host that can move it without resizing it: only a size
    * change is observed here, so the page is measured again whenever this value changes. */
   layoutKey?: string;
+  /** Unified pane drag handle and compact pane controls when hosted inside `TerminalSplitView`. */
+  paneDragHandle?: BrowserPaneDragHandleProps;
+  /** Optional "Ask Agent" action for the unified Aside-style top bar. */
+  onAskAgent?: () => void;
 }
 
 type BrowserStateChangedPayload = {
@@ -225,6 +236,8 @@ export function BrowserPane({
   surfacePriority = 0,
   chromeMode = "default",
   layoutKey,
+  paneDragHandle,
+  onAskAgent,
 }: BrowserPaneProps) {
   const paneRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -256,16 +269,22 @@ export function BrowserPane({
   const [loadErrorCode, setLoadErrorCode] = useState<BrowserLoadErrorCode | null>(null);
   // The address Retry loads again; the panel names it instead of the page still on screen.
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  const [privateProfileDegraded, setPrivateProfileDegraded] = useState(false);
+  const [installingEngine, setInstallingEngine] = useState(false);
+  const [engineInstallProgress, setEngineInstallProgress] = useState<{
+    receivedBytes: number;
+    totalBytes: number | null;
+  } | null>(null);
   const [engineCrash, setEngineCrash] = useState<{ willRetry: boolean } | null>(null);
   // The host ended this session because it never came up or lost its engine; the pane keeps its
   // place in the layout and offers to recreate the session instead of driving a dead surface.
   const sessionFailure = useBrowserSessionFailure(tab.browserId);
   const pageFailed = Boolean(liveTab.loadError || loadErrorCode || sessionFailure);
-  // A Chromium tab painted off screen (a native Wayland session) has no toolbar of Chrome's:
-  // the pane draws Ferryx's and forwards input to the page, as for the system webview.
-  const chromiumDrawsChrome = useEngineDrawsChrome(liveTab.engine);
-  const offscreen = liveTab.engine === "chromium" && !chromiumDrawsChrome;
+  // Only legacy Chromium engine binaries draw Chromium's own top toolbar; modern engines render
+  // with ChromeToolbarType::NONE so Ferryx owns the unified header. Off-screen input forwarding
+  // depends strictly on whether the Chromium session is running windowless (Wayland OSR).
+  const isChromiumTab = liveTab.engine !== "system";
+  const chromiumDrawsChrome = useEngineDrawsChrome(liveTab.engine, tab.browserId);
+  const offscreen = useOffscreenSession(isChromiumTab);
   // Mod+L reaches Ferryx while Ferryx has keyboard focus; a Chromium tab draws its own address
   // bar, so the engine focuses that one.
   const isChromiumRef = useRef(chromiumDrawsChrome);
@@ -300,8 +319,17 @@ export function BrowserPane({
     const message = describeBrowserError(error, { context: action, privateTab: isPrivatePaneRef.current });
     setPaneAlert((current) => (current && current.seq > effectiveSeq ? current : { seq: effectiveSeq, action, message }));
   }, []);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     setPaneAlert(null);
+    setInstallingEngine(false);
+    setEngineInstallProgress(null);
     paneLastSuccessSeqRef.current = {};
     paneActionFloorRef.current = paneActionSeqRef.current;
   }, [tab.browserId]);
@@ -351,7 +379,7 @@ export function BrowserPane({
   const storeHydrationError = useBrowserStore((state) => state.tabs[tab.browserId]?.hydrationError ?? null);
   // Bumped by "Reopen tab": a failed restore is not retried on its own. Its failure is recorded
   // for `useBrowserSessionFailure`; this pane also keeps which attempt failed.
-  const [restoreAttempt, setRestoreAttempt] = useState(0);
+  const [restoreAttempt] = useState(0);
   const retryRequestedRef = useRef(false);
   const failedRestoreAttemptRef = useRef<{ browserId: string; attempt: number } | null>(null);
   // The reader view, like the Library, replaces the page view while open (per tab).
@@ -365,8 +393,15 @@ export function BrowserPane({
     !readerOpen &&
     libraryView === null &&
     !sessionPending &&
+    !installingEngine &&
     !storeSuspended;
-  const maskAwareVisible = visible && surfaceVisible && libraryView === null && !readerOpen && !sessionPending;
+  const maskAwareVisible =
+    visible &&
+    surfaceVisible &&
+    libraryView === null &&
+    !readerOpen &&
+    !sessionPending &&
+    !installingEngine;
   // Local-only still frame captured right before an overlay hides the native surface; never
   // written to shared stores or disk so private tabs stay in this pane's memory alone.
   const [maskFrame, setMaskFrame] = useState<{ browserId: string; url: string; dataUrl: string } | null>(null);
@@ -397,10 +432,10 @@ export function BrowserPane({
   }, [tab.browserId, liveTab.url]);
 
   useEffect(() => {
-    if (!shown || pageFailed || sessionFailure || readerOpen || libraryView !== null || sessionPending || storeSuspended) {
+    if (!shown || pageFailed || sessionFailure || readerOpen || libraryView !== null || sessionPending || installingEngine || storeSuspended) {
       setMaskFrame(null);
     }
-  }, [shown, pageFailed, sessionFailure, readerOpen, libraryView, sessionPending, storeSuspended]);
+  }, [shown, pageFailed, sessionFailure, readerOpen, libraryView, sessionPending, installingEngine, storeSuspended]);
 
   useEffect(() => {
     if (liveTab.loadError && isRawBrowserErrorCode(liveTab.loadError)) {
@@ -532,7 +567,6 @@ export function BrowserPane({
       setLiveTab(tab);
       setLoadErrorCode(null);
       setFailedUrl(null);
-      setPrivateProfileDegraded(false);
       setEngineCrash(null);
       return;
     }
@@ -548,10 +582,10 @@ export function BrowserPane({
 
   useEffect(() => {
     if (!findOpen) return;
-    // The page view (a native child webview or the Chromium engine window) keeps OS keyboard
-    // focus after Ctrl+F, so focusing the DOM input alone sends typed keys to the page. The app
-    // webview is asked to take the keyboard back first, then the input is focused, and focused
-    // again once the native focus moved (also when that call fails).
+    // The Chromium (CEF) page view keeps OS keyboard focus after Ctrl+F, so focusing the DOM
+    // input alone sends typed keys to the page. The app webview is asked to take the keyboard back
+    // first, then the input is focused, and focused again once the native focus moved (also when
+    // that call fails).
     let cancelled = false;
     const nativeFocus = focusAppWebview();
     findInputRef.current?.focus();
@@ -614,7 +648,6 @@ export function BrowserPane({
       }));
       setLoadErrorCode(payload.loadErrorCode ?? null);
       setFailedUrl(payload.failedUrl || null);
-      setPrivateProfileDegraded(Boolean(payload.privateProfileDegraded));
       // A restarted engine reports its reopened tab, which ends the crash notice.
       setEngineCrash(null);
       // History is recorded host-side from the same state change (both engines), and never for
@@ -800,7 +833,7 @@ export function BrowserPane({
   // A file dropped from the OS lands on the window, not on this page: Windows and Linux
   // consume the drop at app level, so the browser tab never hears about it and the files are
   // discarded. Take the app-level drop when it is inside this pane and let the backend hand it
-  // to the tab (Chromium through DevTools, the platform webview through a replayed DragEvent).
+  // to the Chromium (CEF) tab through DevTools.
   useEffect(() => {
     // macOS hands the drop to the child webview natively (lib.rs unregisters the window as a
     // dragged type so the WKWebView is the destination), so replaying it there would deliver the
@@ -1111,17 +1144,29 @@ export function BrowserPane({
 
   // `ensureBrowser`, not a plain create: the host refuses to create an id it still has, and a
   // failure can outlive the session it described.
-  const reopenSession = () => {
-    // A tab still waiting for its first-show restore retries on that path, which keeps one create
-    // per browserId and clears its launch suspension.
-    if (browserSessionPendingOnShow(tab.browserId)) {
-      retryRequestedRef.current = true;
-      setRestoreAttempt((current) => current + 1);
-      return;
+  const reopenSession = (): Promise<void> => {
+    const targetBrowserId = tab.browserId;
+    // A tab still waiting for its first-show restore retries directly on `ensureBrowserSessionOnShow`
+    // (which deduplicates in-flight tasks) so callers such as `handleInstallChromiumEngine` can await
+    // session settlement without flashing `browser-session-error` prematurely.
+    if (browserSessionPendingOnShow(targetBrowserId)) {
+      retryRequestedRef.current = false;
+      setSessionPending(true);
+      return ensureBrowserSessionOnShow(targetBrowserId).then(
+        () => {
+          failedRestoreAttemptRef.current = null;
+          if (mountedRef.current && liveBrowserIdRef.current === targetBrowserId) {
+            setSessionPending(false);
+          }
+        },
+        () => {
+          failedRestoreAttemptRef.current = { browserId: targetBrowserId, attempt: restoreAttempt };
+        },
+      );
     }
     const seq = beginPaneAction();
-    void recoverBrowserSession(browserStore, tab.browserId, () => ensureBrowser({
-      browserId: tab.browserId,
+    return recoverBrowserSession(browserStore, targetBrowserId, () => ensureBrowser({
+      browserId: targetBrowserId,
       url: liveTab.url || tab.url,
       profile: tab.profileId,
       ...(workspaceId ? { workspaceId } : {}),
@@ -1132,27 +1177,85 @@ export function BrowserPane({
       .catch((error: unknown) => failPaneAction("Reopen tab", error, seq));
   };
 
-  // An engine change (the codec fallback bar, the engine menu): the host keeps the choice and
-  // closes the session, then the same tab id opens again, now on the chosen engine. The new
-  // engine's webview starts hidden at no frame while the pane's geometry is unchanged, so the
-  // viewport must forget the old surface's acknowledged frame and push it again; otherwise the
-  // reveal is skipped as a no-op and the pane stays blank.
-  const reopenOnEngine = async (switchEngine: () => Promise<string>) => {
-    const url = await switchEngine();
-    await recoverBrowserSession(browserStore, tab.browserId, () => ensureBrowser({
-      browserId: tab.browserId,
-      url,
-      profile: tab.profileId,
-      ...(workspaceId ? { workspaceId } : {}),
-      worktreePath: tab.worktreePath,
-      visible: false,
-    }));
-    viewportRef.current?.surfaceReplaced();
-    updateBoundsRef.current();
+  useEffect(() => {
+    const handleToolEvent = (event: Event) => {
+      if (!ownsChords()) return;
+      const detail = (event as CustomEvent<BrowserPaneToolDetail>).detail;
+      if (!detail || detail.browserId !== tab.browserId) return;
+      if (detail.action === "toggle-translate") {
+        setTranslateOpen((open) => !open);
+      }
+    };
+    window.addEventListener(BROWSER_PANE_TOOL_EVENT, handleToolEvent);
+    return () => window.removeEventListener(BROWSER_PANE_TOOL_EVENT, handleToolEvent);
+  }, [ownsChords, tab.browserId]);
+
+  const handleInstallChromiumEngine = () => {
+    if (installingEngine) return;
+    const targetBrowserId = tab.browserId;
+    setInstallingEngine(true);
+    void installBrowserEngineBundledFirst()
+      .then((status) => {
+        if (status.state === "installed") {
+          window.dispatchEvent(new CustomEvent(BROWSER_ENGINE_CHANGED_EVENT));
+        }
+        if (!mountedRef.current || liveBrowserIdRef.current !== targetBrowserId) return;
+        if (status.state !== "installed") {
+          failPaneAction(
+            "Install Chromium engine",
+            new Error("The Chromium (CEF) browser engine could not be installed."),
+          );
+          return;
+        }
+        if (status.inactive) {
+          failPaneAction(
+            "Install Chromium engine",
+            new Error("Chromium (CEF) is installed but unavailable in this session. Check Settings > Browser."),
+          );
+          return;
+        }
+        return reopenSession();
+      })
+      .catch((error: unknown) => {
+        if (!mountedRef.current || liveBrowserIdRef.current !== targetBrowserId) return;
+        failPaneAction("Install Chromium engine", error);
+      })
+      .finally(() => {
+        if (mountedRef.current && liveBrowserIdRef.current === targetBrowserId) {
+          setInstallingEngine(false);
+        }
+      });
   };
-  const reopenInSystemEngine = () => reopenOnEngine(() => openInSystemEngine(tab.browserId));
-  const reopenOnChosenEngine = (engine: SiteEngine, scope: EngineSwitchScope) =>
-    reopenOnEngine(() => switchTabEngine(tab.browserId, engine, scope));
+
+  const trackInstallProgress = (sessionPending && !sessionFailure) || installingEngine;
+  useEffect(() => {
+    if (!trackInstallProgress) {
+      setEngineInstallProgress(null);
+      return;
+    }
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    void listen<{ receivedBytes: number; totalBytes: number | null }>(
+      "browser_engine_install_progress",
+      (event) => {
+        if (disposed || !event.payload) return;
+        setEngineInstallProgress({
+          receivedBytes: event.payload.receivedBytes,
+          totalBytes: event.payload.totalBytes ?? null,
+        });
+      },
+    )
+      .then((cleanup) => {
+        if (disposed) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [trackInstallProgress]);
 
   const retryBoundsAndVisibility = () => {
     setDisplayError(null);
@@ -1300,10 +1403,41 @@ export function BrowserPane({
             <div className="h-full w-1/3 animate-pulse rounded-full bg-primary" />
           </div>
         ) : null}
-        {/* A Chromium tab draws its own toolbar (address bar, extensions, menu) inside the pane;
-            a minimal-chrome host draws its own chrome around it. */}
+        {/* Unified Aside-style top bar (merges address bar, navigation, actions and pane drag handle).
+            Falls back to a slim pane drag strip only if a legacy engine binary still draws Chrome's toolbar. */}
         {hasFerryxToolbar ? (
-          <BrowserToolbar tab={liveTab} onNavigate={onNavigate} onReload={onReload} designFeedbackTargets={designFeedbackTargets} openTabs={openTabs} ownsChords={ownsChords} />
+          <BrowserToolbar
+            tab={liveTab}
+            onNavigate={onNavigate}
+            onReload={onReload}
+            designFeedbackTargets={designFeedbackTargets}
+            openTabs={openTabs}
+            ownsChords={ownsChords}
+            paneDragHandle={paneDragHandle}
+            onAskAgent={onAskAgent}
+            extraMoreControls={(
+              <BrowserTranslateToggle open={translateOpen} onToggle={() => setTranslateOpen((open) => !open)} />
+            )}
+          />
+        ) : paneDragHandle ? (
+          <div
+            ref={paneDragHandle.setNodeRef}
+            {...(paneDragHandle.attributes ?? {})}
+            {...(paneDragHandle.listeners ?? {})}
+            data-testid="pane-toolbar"
+            data-dnd-type="pane"
+            onPointerDown={paneDragHandle.onPointerDown}
+            onKeyDown={paneDragHandle.onKeyDown}
+            onClick={paneDragHandle.onClick}
+            onContextMenu={paneDragHandle.onContextMenu}
+            onMouseEnter={paneDragHandle.onMouseEnter}
+            onMouseLeave={paneDragHandle.onMouseLeave}
+            onFocusCapture={paneDragHandle.onFocusCapture}
+            onBlurCapture={paneDragHandle.onBlurCapture}
+            className={`flex h-6 items-center justify-end gap-1 border-b border-border/50 bg-card px-2 text-[11px] text-muted-foreground select-none cursor-grab touch-none active:cursor-grabbing ${paneDragHandle.isDragging ? "opacity-30" : ""}`}
+          >
+            {paneDragHandle.trailingActions}
+          </div>
         ) : null}
         {chromiumDrawsChrome || !showBrandedChrome || !browserSettings.showBookmarkBar ? null : (
           <BrowserBookmarkBar tree={bookmarkTree} onOpen={onNavigate} />
@@ -1335,14 +1469,11 @@ export function BrowserPane({
             ) : null}
           </div>
         ) : null}
-        {/* Shown for both engines: the Chromium tab hides the Ferryx toolbar. */}
+        {/* Keep active media indicators visible without inserting an extra permanent sub-bar under the unified header. */}
         <div className="flex items-center justify-end gap-1 px-3 empty:hidden">
-          <BrowserTranslateToggle open={translateOpen} onToggle={() => setTranslateOpen((open) => !open)} />
-          <BrowserEngineSwitcher
-            browserId={tab.browserId}
-            engine={liveTab.engine === "chromium" ? "chromium" : "system"}
-            onSwitch={reopenOnChosenEngine}
-          />
+          {chromiumDrawsChrome ? (
+            <BrowserTranslateToggle open={translateOpen} onToggle={() => setTranslateOpen((open) => !open)} />
+          ) : null}
           <BrowserMediaCaptureIndicator browserId={tab.browserId} privateTab={isPrivatePane} />
         </div>
         {/* The Chromium tab's own toolbar has no entry for Ferryx's history, element pick and
@@ -1465,13 +1596,6 @@ export function BrowserPane({
             <button type="button" aria-label="Dismiss download" onClick={dismissDownload} className="rounded p-1 hover:bg-accent"><X className="size-3.5" /></button>
           </div>
         ) : null}
-        <BrowserEngineFallbackNotice browserId={tab.browserId} />
-        <BrowserCodecFallbackBar
-          browserId={tab.browserId}
-          url={liveTab.url}
-          chromium={liveTab.engine === "chromium"}
-          onOpenInSystemEngine={reopenInSystemEngine}
-        />
         {engineCrash ? (
           <div
             role="alert"
@@ -1495,19 +1619,6 @@ export function BrowserPane({
                 <RefreshCw className="size-3" /> Reload
               </button>
             )}
-          </div>
-        ) : null}
-        {privateProfileDegraded ? (
-          <div
-            role="status"
-            data-testid="browser-private-degraded"
-            className="flex items-center gap-2 border-b border-border bg-muted px-3 py-1.5 text-xs text-status-warning"
-          >
-            <CircleAlert className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1">
-              This private tab shares cookies and site data with your normal tabs, because the installed WebView2
-              runtime is too old for a separate private store. Update Microsoft Edge WebView2 to fix this.
-            </span>
           </div>
         ) : null}
         <BrowserVaultBar browserId={liveTab.browserId} url={liveTab.url} loading={Boolean(liveTab.loading)} />
@@ -1627,7 +1738,54 @@ export function BrowserPane({
             onClose={() => setLibraryView(null)}
           />
         ) : null}
-        {sessionFailure ? (
+        {installingEngine || (sessionPending && !sessionFailure && engineInstallProgress) ? (
+          (() => {
+            const receivedBytes = engineInstallProgress?.receivedBytes ?? 0;
+            const totalBytes = engineInstallProgress?.totalBytes ?? null;
+            const hasTotal = Boolean(totalBytes && totalBytes > 0);
+            const unpacking = Boolean(hasTotal && totalBytes && receivedBytes >= totalBytes);
+            // While unpacking after download finishes, switch back to an indeterminate bar
+            // instead of freezing at 100% during archive verification and extraction.
+            const pct =
+              !unpacking && hasTotal && totalBytes
+                ? Math.max(0, Math.min(100, Math.floor((receivedBytes / totalBytes) * 100)))
+                : null;
+            const statusText = unpacking
+              ? "Installing Chromium (CEF) browser engine…"
+              : pct !== null
+                ? `Downloading Chromium (CEF) browser engine… ${pct}%`
+                : "Preparing Chromium (CEF) browser engine…";
+            return (
+              <div
+                role="status"
+                aria-live="polite"
+                className="absolute inset-0 z-20 flex items-center justify-center bg-background p-8"
+                data-testid="browser-engine-bootstrapping"
+              >
+                <div className="flex max-w-sm flex-col items-center gap-3 text-center text-xs text-muted-foreground">
+                  <span>{statusText}</span>
+                  <div
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={pct ?? undefined}
+                    aria-label={statusText}
+                    className="h-1.5 w-60 overflow-hidden rounded-full bg-muted"
+                  >
+                    <div
+                      className={
+                        pct !== null
+                          ? "h-full rounded-full bg-primary transition-[width] duration-150"
+                          : "h-full w-1/3 animate-pulse rounded-full bg-primary"
+                      }
+                      style={pct !== null ? { width: `${pct}%` } : undefined}
+                    />
+                  </div>
+                </div>
+              </div>
+            );
+          })()
+        ) : sessionFailure ? (
           <div
             role="alert"
             className="absolute inset-0 z-20 flex items-center justify-center bg-background p-8"
@@ -1639,13 +1797,54 @@ export function BrowserPane({
                 <CircleAlert className="size-4 shrink-0 text-destructive" />
                 {browserErrorText(sessionFailure)}
               </span>
-              <button
-                type="button"
-                onClick={reopenSession}
-                className="flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <RefreshCw className="size-3.5" /> Reopen tab
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {(() => {
+                  const canInstallCef =
+                    sessionFailure === "BROWSER_HOST_UNAVAILABLE" ||
+                    sessionFailure === "BROWSER_UNAVAILABLE" ||
+                    sessionFailure === "BROWSER_ENGINE_INSTALL_FAILED" ||
+                    sessionFailure === "BROWSER_PROFILE_ENGINE_UNAVAILABLE";
+                  const showEngineSettings =
+                    canInstallCef || sessionFailure === "UNSUPPORTED_CAPABILITY";
+                  return (
+                    <>
+                      {canInstallCef ? (
+                        <button
+                          type="button"
+                          disabled={installingEngine}
+                          onClick={handleInstallChromiumEngine}
+                          data-testid="browser-session-install-cef"
+                          className="flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          <Download className="size-3.5" />
+                          {installingEngine ? "Installing Chromium (CEF)…" : "Install Chromium (CEF)"}
+                        </button>
+                      ) : null}
+                      {showEngineSettings ? (
+                        <button
+                          type="button"
+                          onClick={() => openSettingsSection("browser", "browser-engine")}
+                          className="flex items-center gap-1.5 rounded border border-border px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          Engine Settings
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        disabled={installingEngine}
+                        onClick={() => void reopenSession()}
+                        className={
+                          canInstallCef
+                            ? "flex items-center gap-1.5 rounded border border-border px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            : "flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        }
+                      >
+                        <RefreshCw className="size-3.5" /> Reopen tab
+                      </button>
+                    </>
+                  );
+                })()}
+              </div>
             </div>
           </div>
         ) : pageFailed ? (

@@ -307,11 +307,8 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
         RemoteBrowserOperation::Eval {
             browser_id, script, ..
         } => {
-            let state = manager.get_state(&browser_id)?;
-            let webview = app
-                .get_webview(&state.webview_label)
-                .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
-            let raw = crate::ipc_browser::eval_webview(webview, script).await?;
+            let _state = manager.get_state(&browser_id)?;
+            let raw = crate::browser::agent::page::eval(app, manager, &browser_id, script).await?;
             let (truncated, was_truncated) =
                 crate::browser::remote_input::truncate_eval_result(&raw);
             Ok(serde_json::json!({
@@ -2943,7 +2940,7 @@ mod tests {
             url: registered_session.url,
             title: None,
             visible: true,
-            engine: crate::browser::BrowserEngine::System,
+            engine: crate::browser::BrowserEngine::Chromium,
             zoom_factor: 1.0,
             suspended: false,
         };
@@ -3106,7 +3103,7 @@ mod tests {
             url: registered_session.url,
             title: None,
             visible: true,
-            engine: crate::browser::BrowserEngine::System,
+            engine: crate::browser::BrowserEngine::Chromium,
             zoom_factor: 1.0,
             suspended: false,
         };
@@ -3506,7 +3503,7 @@ mod tests {
             url: registered_session.url,
             title: None,
             visible: true,
-            engine: crate::browser::BrowserEngine::System,
+            engine: crate::browser::BrowserEngine::Chromium,
             zoom_factor: 1.0,
             suspended: false,
         };
@@ -3730,6 +3727,12 @@ mod tests {
                 visible: Some(true),
             })
             .expect("register session");
+        manager
+            .set_engine(
+                &registered.browser_id,
+                crate::browser::BrowserEngine::System,
+            )
+            .expect("set mock webview engine");
         // Navigation needs the session's webview to exist.
         let _webview =
             tauri::WebviewWindowBuilder::new(&app, &registered.webview_label, Default::default())
@@ -5448,6 +5451,9 @@ mod tests {
 
         // Without a webview the session's generation and loading flag stay as they were.
         let orphan = register_remote_session(&manager, "b-reload-orphan");
+        manager
+            .set_engine(&orphan.browser_id, crate::browser::BrowserEngine::System)
+            .expect("set mock webview engine");
         let resp = execute_request(
             app.handle(),
             &manager,
@@ -5466,6 +5472,9 @@ mod tests {
 
         // With a webview the GUI is told about the reload.
         let live = register_remote_session(&manager, "b-reload-live");
+        manager
+            .set_engine(&live.browser_id, crate::browser::BrowserEngine::System)
+            .expect("set mock webview engine");
         let _webview =
             tauri::WebviewWindowBuilder::new(&app, &live.webview_label, Default::default())
                 .build()

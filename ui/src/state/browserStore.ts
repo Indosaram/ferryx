@@ -465,8 +465,11 @@ function isArchiveReason(value: unknown): value is BrowserArchiveReason {
   return typeof value === "string" && (ARCHIVE_REASON_VALUES as readonly string[]).includes(value);
 }
 
-function isEngine(value: unknown): value is BrowserEngine {
-  return value === "system" || value === "chromium";
+function normalizePersistedEngine(value: unknown): BrowserEngine | undefined {
+  // Upgrade persisted tabs from pre-CEF-only builds so they never render under retired
+  // system-webview assumptions before their live CEF session reports state.
+  if (value === "chromium" || value === "system") return "chromium";
+  return undefined;
 }
 
 function sortSpaces(spaces: Readonly<Record<string, BrowserSpace>>): BrowserSpace[] {
@@ -909,7 +912,8 @@ function normalizeTab(
   if (faviconUrl) tab.faviconUrl = faviconUrl;
   const folderId = readString(record.folderId);
   if (folderId && folders[folderId]?.spaceId === tab.spaceId && tab.section === "pinned") tab.folderId = folderId;
-  if (isEngine(record.engine)) tab.engine = record.engine;
+  const persistedEngine = normalizePersistedEngine(record.engine);
+  if (persistedEngine) tab.engine = persistedEngine;
   const worktreeTag = asRecord(record.worktreeTag);
   const workspaceId = readString(worktreeTag?.workspaceId);
   const worktreePath = readString(worktreeTag?.worktreePath);
@@ -1315,7 +1319,7 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
         url: isRemoteNavOnLiveTab ? prevTab.url : ptab.url,
         title: isRemoteNavOnLiveTab ? prevTab.title : ptab.title,
         ...(ptab.faviconUrl ? { faviconUrl: ptab.faviconUrl } : {}),
-        ...(ptab.engineHint === "system" || ptab.engineHint === "chromium" ? { engine: ptab.engineHint } : {}),
+        ...(ptab.engineHint === "system" || ptab.engineHint === "chromium" ? { engine: "chromium" as const } : {}),
         ...(ptab.originMachineId ? { originMachineId: ptab.originMachineId } : {}),
         ...(ptab.originWorkspaceKey ? { originWorkspaceKey: ptab.originWorkspaceKey } : {}),
         ...(ptab.pageState
@@ -3168,7 +3172,7 @@ function readLegacyBrowser(raw: Record<string, unknown>): LegacyBrowserRecord | 
   if (!browserId) return null;
   // Private profiles are never persisted; a legacy row that still carries one must not surface.
   if (isPrivateBrowserProfileId(readString(nested.profileId))) return null;
-  const engine = isEngine(nested.engine) ? nested.engine : undefined;
+  const engine = normalizePersistedEngine(nested.engine);
   const worktreePath = readString(raw.worktreePath) ?? readString(nested.worktreePath);
   const worktreeLabel = readString(nested.worktreeLabel) ?? readString(raw.worktreeLabel);
   return {

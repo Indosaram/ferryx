@@ -254,6 +254,23 @@ wrap_request_handler! {
     pub struct EngineRequestHandler;
 
     impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: ::std::os::raw::c_int,
+            _is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            if let Some(request) = request {
+                let url = CefString::from(&request.url()).to_string();
+                if super::is_blocked_chrome_profile_url(&url) {
+                    return 1;
+                }
+            }
+            0
+        }
+
         fn auth_credentials(
             &self,
             browser: Option<&mut Browser>,

@@ -32,7 +32,7 @@ import type {
   LocalWorkspaceKeysLookup,
   RemoteLiveTabsLookup,
 } from "../../../lib/syncedTabBehavior";
-import { MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
+import { MAC_TRAFFIC_LIGHT_CLEARANCE, MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
 import { MahoCreateSpace } from "./MahoCreateSpace";
 import { MahoActionRow } from "./MahoActionRow";
 import { MahoFavoritesGrid } from "./MahoFavoritesGrid";
@@ -184,7 +184,11 @@ export function MahoBrowserSidebar({
         data-maho-space={space.id}
         data-maho-scheme={scheme}
         data-creating-space={creatingSpace ? "true" : undefined}
-        style={{ ...paletteStyle, "--maho-traffic-light-clearance": `${isMacHost() ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}px` } as CSSProperties}
+        style={{
+          ...paletteStyle,
+          "--maho-traffic-light-clearance": `${isMacHost() ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}px`,
+          "--maho-traffic-light-top-clearance": `${isMacHost() ? MAC_TRAFFIC_LIGHT_CLEARANCE : 0}px`,
+        } as CSSProperties}
       >
         <MahoSidebarTopBar
           showNavigation={false}

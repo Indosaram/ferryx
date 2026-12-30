@@ -9,6 +9,7 @@ import {
   DEFAULT_BROWSER_PROFILE,
   browserNamedProfilesSupported,
   isBuiltInBrowserProfileId,
+  loadBrowserSettings,
   makeBrowserProfileId,
   normalizeHomePageInput,
   supportedBrowserProfiles,
@@ -18,6 +19,7 @@ import {
 } from "../../lib/browserSettings";
 import { clearAllBrowserHistory } from "../../lib/browserLibrary";
 import {
+  deleteBrowserProfileData,
   describeInstalledCookieImportBlock,
   focusBrowser,
   formatBrowserCookieImportError,
@@ -46,7 +48,6 @@ import {
 import { Switch } from "../ui/switch";
 import { BrowserEngineGroup } from "./BrowserEngineGroup";
 import { SiteSettingsGroup } from "./SiteSettingsGroup";
-import { CodecPinnedSitesGroup } from "./CodecPinnedSitesGroup";
 import { BrowserExtensionsGroup } from "./BrowserExtensionsGroup";
 import { BrowserAgentAccessGroup } from "./BrowserAgentAccessGroup";
 import { DefaultBrowserGroup } from "./DefaultBrowserGroup";
@@ -147,13 +148,39 @@ export function BrowserSection() {
     });
   };
 
+  const [deletingProfiles, setDeletingProfiles] = useState<Set<string>>(() => new Set());
+
   const deleteProfile = (profileId: string) => {
-    if (isBuiltInBrowserProfileId(profileId)) return;
+    if (isBuiltInBrowserProfileId(profileId) || deletingProfiles.has(profileId)) return;
     setPendingDeleteProfileId(null);
-    const profiles = settings.profiles.filter((profile) => profile.id !== profileId);
-    void update({
-      profiles,
-      defaultProfileId: settings.defaultProfileId === profileId ? DEFAULT_BROWSER_PROFILE.id : settings.defaultProfileId,
+    setDeletingProfiles((prev) => {
+      const next = new Set(prev);
+      next.add(profileId);
+      return next;
+    });
+    void trackAction(`Delete profile data (${profileId})`, async () => {
+      try {
+        // Delete disk data FIRST so a failure never prematurely tombstones the profile in the
+        // daemon registry (or mints a mismatched UUID on rollback).
+        await deleteBrowserProfileData(profileId);
+        const current = loadBrowserSettings();
+        const profiles = current.profiles.filter((profile) => profile.id !== profileId);
+        await update({
+          profiles,
+          defaultProfileId:
+            current.defaultProfileId === profileId
+              ? DEFAULT_BROWSER_PROFILE.id
+              : current.defaultProfileId,
+        });
+        void listBrowsers().then(setActiveBrowsers).catch(() => undefined);
+      } finally {
+        setDeletingProfiles((prev) => {
+          if (!prev.has(profileId)) return prev;
+          const next = new Set(prev);
+          next.delete(profileId);
+          return next;
+        });
+      }
     });
   };
 
@@ -401,7 +428,6 @@ export function BrowserSection() {
       <BrowserExtensionsGroup />
 
       <SiteSettingsGroup />
-      <CodecPinnedSitesGroup />
 
       <BrowserAgentAccessGroup />
       <BrowserPasswordsGroup />
@@ -555,11 +581,7 @@ export function BrowserSection() {
 
       <SettingsGroup
         title="Session & Cookies"
-        description={`Default uses the normal browser store. Private is ephemeral. ${
-          namedProfilesSupported
-            ? "Named profiles use separate persistent data directories."
-            : "macOS WebKit does not expose persistent named data stores, so only Default and Private are available. Install the Chromium engine to use named profiles."
-        }`}
+        description="Ferryx manages all browser profiles at the app level without separate Chromium profiles. Default persists cookies and logins, Private is ephemeral, and custom app-managed profiles keep separate persistent data directories under Ferryx."
         action={
           namedProfilesSupported ? (
             <div className="flex items-center gap-1.5">

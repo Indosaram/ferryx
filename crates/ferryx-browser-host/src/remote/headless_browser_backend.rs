@@ -721,11 +721,21 @@ impl Shared {
             }
         };
 
-        let profile_dir = match self.data_root.as_deref() {
-            Some(root) => Some(
-                resolve_profile_storage_dir(root, &dir_id)
-                    .map_err(|error| RemoteBrowserError::InvalidRequest(error.to_string()))?,
-            ),
+        let profile_dir = match self.data_root.clone() {
+            Some(root) => {
+                let dir_id_clone = dir_id.clone();
+                let resolved = ferryx_foundation::blocking::run_blocking(move || {
+                    resolve_profile_storage_dir(&root, &dir_id_clone).map_err(|error| {
+                        IpcError::new(
+                            ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument,
+                            error.to_string(),
+                        )
+                    })
+                })
+                .await
+                .map_err(|error| RemoteBrowserError::InvalidRequest(error.message))?;
+                Some(resolved)
+            }
             None => None,
         };
 

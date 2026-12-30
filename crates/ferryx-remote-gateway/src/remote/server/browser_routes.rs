@@ -458,11 +458,13 @@ pub async fn open_headless_browser_session(
     );
     let origin_engine = match body.engine_hint.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some(hint) if hint.eq_ignore_ascii_case("system") => {
-            Some(crate::browser::model::BrowserEngine::System)
-        }
         Some(hint) if hint.eq_ignore_ascii_case("chromium") => {
             Some(crate::browser::model::BrowserEngine::Chromium)
+        }
+        Some(hint) if hint.eq_ignore_ascii_case("system") => {
+            // Headless tabs always launch CEF; `origin_engine` only tells profile-lock access
+            // whether a legacy synced tab originated outside Chromium (`loginState: "separate"`).
+            Some(crate::browser::model::BrowserEngine::System)
         }
         Some(other) => {
             return Err(headless_route_refusal(

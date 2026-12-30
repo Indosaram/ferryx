@@ -220,7 +220,10 @@ impl WorkspaceWatch {
                 .catalog()
                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             let mut paths = BTreeMap::new();
-            for row in catalog.workspaces.values() {
+            for (workspace_id, row) in &catalog.workspaces {
+                if crate::worktree::is_internal_workspace_id(workspace_id) {
+                    continue;
+                }
                 // A registration can outlive its directories (temp or removed worktrees).
                 // The native backend refuses to watch a missing path, and one refusal fails
                 // the whole inventory snapshot, so only existing directories are watched.

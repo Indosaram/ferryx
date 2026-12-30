@@ -737,9 +737,9 @@ describe("createBrowser named profiles on macOS", () => {
     expect(createdProfile()).toBe("work");
   });
 
-  it("opens a named profile on the default profile when no Chromium engine is installed", async () => {
+  it("preserves a named profile on macOS even when the Chromium engine is not yet installed", async () => {
     engineStatus("notInstalled");
     await createBrowser({ url: "https://example.com/", profile: "work" });
-    expect(createdProfile()).toBe("default");
+    expect(createdProfile()).toBe("work");
   });
 });

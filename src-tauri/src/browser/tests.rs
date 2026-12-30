@@ -560,6 +560,12 @@ async fn test_cmd_browser_set_bounds_returns_webview_not_found_when_webview_miss
             visible: Some(true),
         })
         .expect("register");
+    manager
+        .set_engine(
+            &state.browser_id,
+            crate::browser::model::BrowserEngine::System,
+        )
+        .expect("set legacy webview engine for missing-webview contract test");
     app.manage(std::sync::Arc::clone(&manager));
     let state_handle = app.state::<std::sync::Arc<BrowserManager>>();
 
@@ -603,6 +609,12 @@ async fn test_cmd_browser_set_visible_returns_webview_not_found_when_webview_mis
             visible: Some(false),
         })
         .expect("register");
+    manager
+        .set_engine(
+            &state.browser_id,
+            crate::browser::model::BrowserEngine::System,
+        )
+        .expect("set legacy webview engine for missing-webview contract test");
     app.manage(std::sync::Arc::clone(&manager));
 
     for visible in [true, false] {
@@ -640,6 +652,12 @@ async fn test_cmd_browser_navigate_returns_webview_not_found_when_webview_missin
             visible: Some(true),
         })
         .expect("register");
+    manager
+        .set_engine(
+            &state.browser_id,
+            crate::browser::model::BrowserEngine::System,
+        )
+        .expect("set legacy webview engine for missing-webview contract test");
     app.manage(std::sync::Arc::clone(&manager));
 
     let err = crate::ipc::browser::cmd_browser_navigate(

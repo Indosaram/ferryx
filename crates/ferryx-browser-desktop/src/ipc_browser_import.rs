@@ -93,14 +93,14 @@ fn library_changed(results: &[ImportTypeResult]) -> bool {
     })
 }
 
-/// The sink for `profile`: staging under the data dir, cookies into its Chromium cache (when
-/// `engine_installed`, checked by the caller off the async thread) and its open system webviews.
+/// The sink for `profile`: staging under the data dir, cookies into its Chromium cache (resolved
+/// off the async thread by the caller) and its open system webviews.
 fn profile_sink<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &Arc<BrowserManager>,
     profile: &BrowserProfileId,
     source_name: &str,
-    engine_installed: bool,
+    cef_cache_dir: Option<PathBuf>,
 ) -> Result<ProfileSink, IpcError> {
     let data_dir = crate::ipc_browser::engine_data_dir(app)
         .map_err(|error| import_failed("no-data-dir", error.message))?;
@@ -111,11 +111,9 @@ fn profile_sink<R: tauri::Runtime>(
         Option<PathBuf>,
         crate::browser::import::cookie_sink::EngineNotify,
     ) = {
-        let dir = engine_installed
-            .then(|| crate::browser::data_paths::cef_profile_dir(&data_dir, profile.as_str()));
         let name = profile.as_str().to_string();
         (
-            dir,
+            cef_cache_dir,
             Box::new(move |path: &std::path::Path| {
                 crate::browser::cef_engine::import_cookies(&name, path)
             }),
@@ -126,7 +124,7 @@ fn profile_sink<R: tauri::Runtime>(
         Option<PathBuf>,
         crate::browser::import::cookie_sink::EngineNotify,
     ) = {
-        let _ = engine_installed;
+        let _ = cef_cache_dir;
         (None, Box::new(|_: &std::path::Path| false))
     };
 
@@ -203,7 +201,8 @@ pub async fn cmd_browser_import_run<R: tauri::Runtime>(
     let manager = Arc::clone(manager.inner());
     let source_id = request.source_id.clone();
     let blocking_app = app.clone();
-    let (browser, engine_installed) = ferryx_foundation::blocking::run_blocking(move || {
+    let blocking_profile = profile.clone();
+    let (browser, cef_cache_dir) = ferryx_foundation::blocking::run_blocking(move || {
         let browser = detect_sources()
             .into_iter()
             .find(|(source, _)| source.id == source_id)
@@ -215,14 +214,22 @@ pub async fn cmd_browser_import_run<R: tauri::Runtime>(
                 )
             })?;
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        let engine_installed = crate::ipc_browser::engine_data_dir(&blocking_app)
-            .is_ok_and(|data_dir| crate::browser::cef_engine::engine_dir(&data_dir).is_some());
+        let cef_cache_dir = crate::ipc_browser::engine_data_dir(&blocking_app)
+            .ok()
+            .and_then(|data_dir| {
+                crate::browser::cef_engine::engine_dir(&data_dir).map(|_| {
+                    crate::browser::data_paths::cef_profile_dir(
+                        &data_dir,
+                        blocking_profile.as_str(),
+                    )
+                })
+            });
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-        let engine_installed = {
-            let _ = blocking_app;
-            false
+        let cef_cache_dir: Option<PathBuf> = {
+            let _ = (&blocking_app, &blocking_profile);
+            None
         };
-        Ok((browser, engine_installed))
+        Ok((browser, cef_cache_dir))
     })
     .await?;
 
@@ -231,7 +238,7 @@ pub async fn cmd_browser_import_run<R: tauri::Runtime>(
         &manager,
         &profile,
         &browser.display_name,
-        engine_installed,
+        cef_cache_dir,
     )?;
     let stores = Stores::of(&app, &profile)?;
     let password_file = request.password_csv_path.map(PathBuf::from);
@@ -282,7 +289,7 @@ pub async fn cmd_browser_import_password_file<R: tauri::Runtime>(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "password export".to_string());
     // A password export has no cookies, so the Chromium engine is never needed.
-    let sink = profile_sink(&app, manager.inner(), &profile, &source_name, false)?;
+    let sink = profile_sink(&app, manager.inner(), &profile, &source_name, None)?;
     let stores = Stores::of(&app, &profile)?;
     let guard = ActiveGuard::claim(Active::PasswordFile)?;
     let mut results = ferryx_foundation::blocking::run_blocking(move || {

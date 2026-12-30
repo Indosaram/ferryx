@@ -54,6 +54,7 @@ export type SettingsDialogProps = {
   open: boolean;
   onClose: () => void;
   initialSection?: SectionId;
+  initialAnchor?: string;
   hasActiveWorkspaceBrowser?: boolean;
   remoteContext?: RemoteContext;
   onOpenMachineProject?: (target: MachineProjectTarget, context: RemoteContext) => void;
@@ -127,7 +128,7 @@ function hasWorktreeBrowserSession(): boolean {
   return false;
 }
 
-function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser = false, onOpenSshProject, onOpenMachineProject, onOpenRemoteDesktop, remoteContext, accountOrigin, globalHotkeyStatus }: SettingsDialogBodyProps) {
+function SettingsDialogBody({ onClose, initialSection, initialAnchor, hasActiveWorkspaceBrowser = false, onOpenSshProject, onOpenMachineProject, onOpenRemoteDesktop, remoteContext, accountOrigin, globalHotkeyStatus }: SettingsDialogBodyProps) {
   const { settings, localSettings, nativePreferences, updateSettings, refreshNativePreferences } = useTerminalSettings();
   const [planAuth, setPlanAuth] = useState<PlanAuth>(() => resolvePlanAuth(accountOrigin));
   const [planUnavailable, setPlanUnavailable] = useState(false);
@@ -153,6 +154,13 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
       setSection(resolveInitialSection(initialSection));
     }
   }, [initialSection]);
+  useEffect(() => {
+    if (!initialAnchor) return;
+    const raf = window.requestAnimationFrame(() => {
+      document.getElementById(initialAnchor)?.scrollIntoView({ block: "start" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [initialAnchor, section]);
   const isMac = isMacShortcutPlatform();
   const advancedFeatures = useAdvancedFeatures();
   const hasStoreBrowser = useBrowserStore(

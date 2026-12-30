@@ -372,6 +372,29 @@ impl WorktreeManager {
         }
     }
 
+    /// Creates a plain-directory (non-Git) `WorktreeManager` pinned to `dir` without walking up
+    /// to any enclosing Git repository (such as `$HOME/.git` or an enclosing dev checkout).
+    pub fn try_new_plain_dir(dir: impl Into<PathBuf>) -> Result<Self, WorktreeError> {
+        let requested = dir.into();
+        let canonical =
+            fs::canonicalize(&requested).map_err(|_| WorktreeError::InvalidRepoRoot {
+                path: requested.clone(),
+            })?;
+        if !canonical.is_dir() || canonical.parent().is_none() {
+            return Err(WorktreeError::InvalidRepoRoot { path: canonical });
+        }
+        Ok(Self {
+            repo_root: canonical,
+            git_backing: Arc::new(GitBacking::new(false, false)),
+            settings_path: naming::settings_path(),
+            writer_leases: WriterLeaseRegistry::default(),
+            delete_lock: Arc::new(Mutex::new(())),
+            dirty_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            hydration_summaries: Arc::new(Mutex::new(HashMap::new())),
+            revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        })
+    }
+
     pub fn try_new(repo_root: impl Into<PathBuf>) -> Result<Self, WorktreeError> {
         let requested = repo_root.into();
         let canonical =

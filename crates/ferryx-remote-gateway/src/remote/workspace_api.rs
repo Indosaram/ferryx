@@ -1640,6 +1640,9 @@ fn project_inventory(
     // is preserved by iterating `rows` (a `BTreeMap`) after probing completes.
     let mut roots: Vec<(&String, &std::path::PathBuf)> = Vec::new();
     for (id, row) in rows {
+        if crate::worktree::is_internal_workspace_id(id) {
+            continue;
+        }
         if !roots.iter().any(|(_, root)| *root == &row.repo_root) {
             roots.push((id, &row.repo_root));
         }
@@ -1669,6 +1672,9 @@ fn project_inventory(
         probed.extend(results.into_inner().unwrap_or_else(|e| e.into_inner()));
     }
     for (id, row) in rows {
+        if crate::worktree::is_internal_workspace_id(id) {
+            continue;
+        }
         let probe = match probed.get(&row.repo_root) {
             Some(cached) => cached.clone(),
             None => {

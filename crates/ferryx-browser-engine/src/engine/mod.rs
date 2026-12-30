@@ -1,10 +1,11 @@
 //! The engine: one CEF browser process serving every tab of one Ferryx browser profile.
 //!
 //! Ferryx drives it over stdin and stdout with the line protocol in
-//! `ferryx-browser-engine-protocol`. Each tab is a Chrome-style browser (toolbar, extension
-//! buttons, menus) in a frameless window the platform module keeps over the tab's pane. Windows
-//! the browser opens on its own (a new tab, a sign-in popup) are reported to Ferryx, which makes
-//! a tab for them and adopts them.
+//! `ferryx-browser-engine-protocol`. Each tab is a Chrome-style browser rendered without
+//! Chromium's native toolbar (`ChromeToolbarType::NONE`) in a frameless window the platform
+//! module keeps over the tab's pane, while Ferryx draws the unified top bar. Windows the browser
+//! opens on its own (a new tab, a sign-in popup) are reported to Ferryx, which makes a tab for
+//! them and adopts them.
 //! A hidden `chrome://extensions` browser, never a tab, manages extensions (`extensions.rs`).
 
 use cef::*;
@@ -456,12 +457,49 @@ fn hold_popup(view: BrowserView, url: &str, disposition: Option<&str>, opener: O
     window_create_top_level(Some(&mut window_delegate));
 }
 
+/// Returns true when `url` is Chromium's own profile-picker or account/profile management UI.
+/// Ferryx manages browser profiles at the app level, so Chromium's built-in profile chrome
+/// must never be opened, navigated to, or adopted as a tab.
+pub(crate) fn is_blocked_chrome_profile_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("chrome://settings/") {
+        let subpath = rest.trim_start_matches('/');
+        return subpath.starts_with("manageprofile")
+            || subpath.starts_with("people")
+            || subpath.starts_with("sync")
+            || subpath.starts_with("googleservices")
+            || subpath.starts_with("account")
+            || subpath.starts_with("signout");
+    }
+    lower.starts_with("chrome://profile-picker")
+        || lower.starts_with("chrome://profile-customization")
+        || lower.starts_with("chrome://profile-internals")
+        || lower.starts_with("chrome://chrome-signin")
+        || lower.starts_with("chrome://sign-in")
+        || lower.starts_with("chrome://signin-dice-web-intercept")
+        || lower.starts_with("chrome://signin-email-confirmation")
+        || lower.starts_with("chrome://signin-reauth")
+        || lower.starts_with("chrome://signin-error")
+        || lower.starts_with("chrome://signout-confirmation")
+        || lower.starts_with("chrome://sync-confirmation")
+        || lower.starts_with("chrome://history-sync-optin")
+        || lower.starts_with("chrome://batch-upload")
+        || lower.starts_with("chrome://managed-user-profile-notice")
+        || lower.starts_with("chrome://enterprise-profile-welcome")
+        || lower.starts_with("chrome://intro")
+        || lower.starts_with("chrome://welcome")
+        || lower.starts_with("chrome://whats-new")
+}
+
 /// Chrome's own UI (a new tab after an extension install, "Open link in new tab", the menu)
 /// creates browsers in Chrome windows of their own, outside every pane. The page moves into a
 /// browser of the engine's, which Ferryx adopts as a tab, and the Chrome window closes.
 fn rehome(browser: &mut Browser, url: &str) {
     if let Some(host) = browser.host() {
         host.close_browser(1);
+    }
+    if is_blocked_chrome_profile_url(url) {
+        return;
     }
     let mut client = EngineClient::new();
     let mut delegate = EngineBrowserViewDelegate::new(RuntimeStyle::CHROME);
@@ -497,6 +535,13 @@ fn browser_of(tab: &str) -> Option<Browser> {
 
 fn open(tab: String, rect: PaneRect, visible: bool, url: &str) {
     if TABS.with_borrow(|tabs| tabs.contains_key(&tab)) {
+        return;
+    }
+    if is_blocked_chrome_profile_url(url) {
+        emit(Event::Closed {
+            tab,
+            reason: ClosedReason::CreateFailed,
+        });
         return;
     }
     if osr::enabled() {
@@ -721,6 +766,9 @@ fn execute(command: Command) {
         }),
         Command::Close { tab } => close(&tab),
         Command::Navigate { tab, url } => {
+            if is_blocked_chrome_profile_url(&url) {
+                return;
+            }
             if let Some(frame) = browser_of(&tab).and_then(|browser| browser.main_frame()) {
                 frame.load_url(Some(&CefString::from(url.as_str())));
             }
@@ -805,9 +853,9 @@ fn execute(command: Command) {
                 FOCUS_ON_SHOW.with_borrow_mut(|pending| pending.insert(tab, address));
                 return;
             }
-            // Linux: Chrome's location bar takes no programmatic focus inside the embedded
-            // window (IDC_FOCUS_LOCATION and Ctrl+L leave the page focused), only a click. The
-            // engine clicks it through the X server and selects its text.
+            // When the engine renders without Chromium's own toolbar (`ChromeToolbarType::NONE`),
+            // Ferryx owns the unified address bar. Focusing the page falls through below; an
+            // address-bar click hack is only used if a native Chrome toolbar actually exists.
             #[cfg(target_os = "linux")]
             if address && let Some((x, y)) = omnibox_point(&tab) {
                 let clicked = platform::click_and_select_all(&window, x, y);
@@ -818,10 +866,6 @@ fn execute(command: Command) {
                     return;
                 }
             }
-            // Windows: the same holds for the embedded child window (maho-win G16: after
-            // IDC_FOCUS_LOCATION and Ctrl+L the page's BrowserView stays focused and typed text
-            // is lost). The window takes Win32 focus, then a click is posted to its location bar;
-            // a first click into the omnibox selects its text.
             #[cfg(target_os = "windows")]
             if address && let Some((x, y)) = omnibox_point(&tab) {
                 platform::focus(&window);
@@ -936,19 +980,29 @@ fn focus_step(active: bool, native_focus: Option<bool>) -> FocusStep {
     }
 }
 
-/// Focuses Chrome's address bar (`address`) or the page of a tab whose window is active.
+/// Focuses Chrome's address bar (`address`, when a native toolbar exists) or the page of a tab
+/// whose window is active. With `ChromeToolbarType::NONE`, Ferryx draws the address bar itself,
+/// so focusing always lands on the page host without sending stray Ctrl+L chords to the page.
 fn focus_tab(tab: &str, address: bool) {
     let Some(host) = browser_of(tab).and_then(|browser| browser.host()) else {
         return;
     };
-    let window = TABS.with_borrow(|tabs| tabs.get(tab).and_then(|pane| pane.window.clone()));
+    let (window, has_chrome_toolbar) = TABS.with_borrow(|tabs| {
+        let pane = tabs.get(tab);
+        let window = pane.and_then(|p| p.window.clone());
+        let has_toolbar = pane
+            .and_then(|p| p.surface.view())
+            .and_then(|view| view.chrome_toolbar())
+            .is_some_and(|toolbar| toolbar.is_visible() != 0 && toolbar.bounds().height > 0);
+        (window, has_toolbar)
+    });
     let focused_view = || {
         window
             .as_ref()
             .and_then(|window| window.focused_view())
             .map(|view| CefString::from(&view.type_string()).to_string())
     };
-    if !address {
+    if !address || !has_chrome_toolbar {
         host.set_focus(1);
         eprintln!(
             "ferryx-engine: focus {tab}: focused view now {:?}",
@@ -991,7 +1045,7 @@ fn omnibox_point(tab: &str) -> Option<(i32, i32)> {
         Some((pane.surface.view()?.chrome_toolbar()?, scale))
     })?;
     let bounds = toolbar.bounds();
-    if bounds.height <= 0 {
+    if toolbar.is_visible() == 0 || bounds.height <= 0 {
         return None;
     }
     let x = bounds.x + omnibox_offset(bounds.width)?;
@@ -1044,8 +1098,8 @@ fn macos_bundle_paths(exe: &std::path::Path) -> Option<(std::path::PathBuf, std:
 #[cfg(test)]
 mod tests {
     use super::{
-        FocusStep, PopupDecision, browser_switches, focus_step, macos_bundle_paths, omnibox_offset,
-        parse_css_color, popup_decision,
+        FocusStep, PopupDecision, browser_switches, focus_step, is_blocked_chrome_profile_url,
+        macos_bundle_paths, omnibox_offset, parse_css_color, popup_decision,
     };
     use cef::WindowOpenDisposition;
     use std::path::{Path, PathBuf};
@@ -1158,7 +1212,50 @@ mod tests {
             let switches = browser_switches(remote_debugging);
             assert!(switches.contains(&"disable-session-crashed-bubble"));
             assert!(switches.contains(&"hide-crash-restore-bubble"));
+            assert!(switches.contains(&"no-first-run"));
+            assert!(switches.contains(&"no-default-browser-check"));
+            assert!(switches.contains(&"disable-sync"));
         }
+    }
+
+    #[test]
+    fn blocks_chromium_own_profile_management_urls() {
+        for blocked in [
+            "chrome://profile-picker",
+            "chrome://profile-picker/",
+            "chrome://profile-customization",
+            "chrome://profile-internals",
+            "chrome://chrome-signin/?access_point=0",
+            "chrome://signin-dice-web-intercept/",
+            "chrome://signin-email-confirmation/",
+            "chrome://signin-reauth/",
+            "chrome://signin-error",
+            "chrome://signout-confirmation",
+            "chrome://sync-confirmation",
+            "chrome://history-sync-optin",
+            "chrome://batch-upload",
+            "chrome://managed-user-profile-notice",
+            "chrome://enterprise-profile-welcome",
+            "chrome://settings/manageProfile",
+            "chrome://settings/people",
+            "chrome://settings//people",
+            "chrome://settings/syncSetup",
+            "chrome://settings/sync",
+            "chrome://settings/googleServices",
+            "chrome://settings/account",
+            "chrome://settings/signOut",
+            "chrome://sign-in",
+            "chrome://intro",
+            "chrome://welcome",
+            "chrome://whats-new",
+        ] {
+            assert!(is_blocked_chrome_profile_url(blocked), "{blocked}");
+        }
+        assert!(!is_blocked_chrome_profile_url("chrome://extensions"));
+        assert!(!is_blocked_chrome_profile_url(
+            "chrome://settings/appearance"
+        ));
+        assert!(!is_blocked_chrome_profile_url("https://example.com/"));
     }
 
     #[test]
@@ -1296,17 +1393,26 @@ const MAC_MOCK_KEYCHAIN_SWITCH: &str = "use-mock-keychain";
 /// that only a DevTools `Browser.close` releases, and CEF's quit waits for every keep-alive, so
 /// the engine outlived its last tab. CEF never runs Chrome's startup browser creator, so no
 /// startup window opens either way.
+///
+/// Profiles are managed by Ferryx at the app level, so Chromium's own first-run wizard,
+/// default-browser prompt, and Google Account Sync stay disabled.
 fn browser_switches(remote_debugging: bool) -> &'static [&'static str] {
     if remote_debugging {
         &[
             "disable-session-crashed-bubble",
             "hide-crash-restore-bubble",
+            "no-first-run",
+            "no-default-browser-check",
+            "disable-sync",
         ]
     } else {
         &[
             "no-startup-window",
             "disable-session-crashed-bubble",
             "hide-crash-restore-bubble",
+            "no-first-run",
+            "no-default-browser-check",
+            "disable-sync",
         ]
     }
 }
@@ -1406,17 +1512,14 @@ wrap_window_delegate! {
             let (Some(window), Some(view)) = (window, view.as_ref()) else {
                 return;
             };
-            // Chrome style hands its toolbar (address bar, extension buttons, menu) to the
-            // window: stack it above the page.
+            // Ferryx renders the unified top bar (navigation, address/title, vault, extensions,
+            // ask agent, drag handle) above the page viewport, so the CEF window carries only the
+            // page view without Chromium's native toolbar or profile chrome.
             let layout = window.set_to_box_layout(Some(&BoxLayoutSettings { horizontal: 0, ..Default::default() }));
             let mut page = View::from(view);
             window.add_child_view(Some(&mut page));
             if let Some(layout) = layout {
                 layout.set_flex_for_view(Some(&mut page), 1);
-            }
-            if let Some(mut toolbar) = view.chrome_toolbar() {
-                window.add_child_view_at(Some(&mut toolbar), 0);
-                toolbar.set_visible(1);
             }
             window.layout();
 
@@ -1497,7 +1600,20 @@ wrap_browser_view_delegate! {
 
     impl BrowserViewDelegate {
         fn chrome_toolbar_type(&self, _browser_view: Option<&mut BrowserView>) -> ChromeToolbarType {
-            ChromeToolbarType::NORMAL
+            ChromeToolbarType::NONE
+        }
+
+        fn delegate_for_popup_browser_view(
+            &self,
+            _browser_view: Option<&mut BrowserView>,
+            _settings: Option<&BrowserSettings>,
+            _client: Option<&mut Client>,
+            is_devtools: ::std::os::raw::c_int,
+        ) -> Option<BrowserViewDelegate> {
+            if is_devtools != 0 {
+                return None;
+            }
+            Some(EngineBrowserViewDelegate::new(self.runtime_style))
         }
 
         fn on_popup_browser_view_created(
@@ -1818,6 +1934,13 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            if target_url
+                .map(CefString::to_string)
+                .as_deref()
+                .is_some_and(is_blocked_chrome_profile_url)
+            {
+                return 1;
+            }
             match popup_decision(target_disposition, user_gesture != 0) {
                 PopupDecision::Cancel => {
                     let url = target_url.map(CefString::to_string).unwrap_or_default();

@@ -37,22 +37,28 @@ export function MahoSidebarTopBar({
   onToggleAgentPanel,
 }: MahoSidebarTopBarProps) {
   return (
-    <div className="maho-top-bar" role="toolbar" aria-label="Browser navigation">
+    <div
+      className="maho-top-bar"
+      role="toolbar"
+      aria-label="Browser navigation"
+      data-tauri-drag-region
+    >
       <button
         type="button"
-        className="maho-top-bar__button"
+        className="maho-top-bar__button no-drag"
         aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
         aria-expanded={!collapsed}
+        title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
         onClick={onToggleSidebar}
       >
         <PanelLeft aria-hidden="true" />
       </button>
-      <span className="maho-top-bar__spacer" aria-hidden="true" />
+      <span className="maho-top-bar__spacer" data-tauri-drag-region aria-hidden="true" />
       {showNavigation ? (
         <>
           <button
             type="button"
-            className="maho-top-bar__button"
+            className="maho-top-bar__button no-drag"
             aria-label="Back"
             disabled={!canGoBack}
             onClick={onBack}
@@ -61,23 +67,28 @@ export function MahoSidebarTopBar({
           </button>
           <button
             type="button"
-            className="maho-top-bar__button"
+            className="maho-top-bar__button no-drag"
             aria-label="Forward"
             disabled={!canGoForward}
             onClick={onForward}
           >
             <ChevronRight aria-hidden="true" />
           </button>
-          <button type="button" className="maho-top-bar__button" aria-label="Reload" onClick={onReload}>
+          <button
+            type="button"
+            className="maho-top-bar__button no-drag"
+            aria-label="Reload"
+            onClick={onReload}
+          >
             <RotateCw aria-hidden="true" />
           </button>
         </>
       ) : null}
-      {controlActivity ? <div className="maho-top-bar__chip">{controlActivity}</div> : null}
+      {controlActivity ? <div className="maho-top-bar__chip no-drag">{controlActivity}</div> : null}
       {onToggleAgentPanel ? (
         <button
           type="button"
-          className="maho-top-bar__button"
+          className="maho-top-bar__button no-drag"
           aria-label="Ask agent on this page"
           aria-pressed={agentPanelOpen}
           title="Ask agent on this page"

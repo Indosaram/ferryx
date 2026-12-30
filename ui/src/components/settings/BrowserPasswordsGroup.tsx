@@ -338,13 +338,15 @@ export function BrowserPasswordsGroup() {
   );
 
   return (
-    <SettingsGroup
-      title="Passwords"
-      description="Logins saved by the built-in browser for this machine."
-    >
-      <div className="flex flex-col gap-3">
-        {status.available ? loginsBody : unavailableNotice}
-      </div>
-    </SettingsGroup>
+    <div id="browser-passwords" className="scroll-mt-4">
+      <SettingsGroup
+        title="Passwords"
+        description="Logins saved by the built-in browser for this machine."
+      >
+        <div className="flex flex-col gap-3">
+          {status.available ? loginsBody : unavailableNotice}
+        </div>
+      </SettingsGroup>
+    </div>
   );
 }

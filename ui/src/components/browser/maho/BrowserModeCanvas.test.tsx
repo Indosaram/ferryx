@@ -32,7 +32,7 @@ import {
   readStoredSplitRatio,
   toBrowserPaneTab,
 } from "./BrowserModeCanvas";
-import { BrowserPane } from "../../BrowserPane";
+import { BROWSER_PANE_TOOL_EVENT, BrowserPane, type BrowserPaneToolDetail } from "../../BrowserPane";
 
 type RecordedPaneProps = {
   browserId: string;
@@ -96,6 +96,7 @@ vi.mock("../../../lib/browserTauri", async (importOriginal) => {
 vi.mock("../../BrowserPane", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../BrowserPane")>();
   return {
+    ...actual,
     BrowserPane: (props: Parameters<typeof actual.BrowserPane>[0]) => {
       paneProps.calls.push({
         browserId: props.tab.browserId,
@@ -258,27 +259,36 @@ describe("BrowserModeCanvas chrome", () => {
     }
   });
 
-  it("keeps a Chromium tab on its own engine chrome and passes the engine through", () => {
+  it("draws the unified Aside-style header for a Chromium tab (ChromeToolbarType::NONE) and passes the engine through", () => {
     const store = makeStore();
-    addTab(store, "cef", { title: "CEF", engine: "chromium" });
+    addTab(store, "cef", { title: "CEF Docs", engine: "chromium" });
     store.touch("cef");
+
+    const { container } = render(canvas(store, { onToggleAgentPanel: vi.fn() }));
+
+    const pane = panes(container)[0];
+    expect(pane.dataset.engine).toBe("chromium");
+    expect(paneProps.calls[0].engine).toBe("chromium");
+    // Browser mode uses MahoContentsHeader and never mounts BrowserToolbar inside the canvas.
+    expect(screen.queryByTestId("ferryx-toolbar")).toBeNull();
+    const header = within(pane).getByTestId("maho-contents-header");
+    expect(header.dataset.engineChrome).toBe("false");
+    for (const name of ["Back", "Forward", "Reload", "Copy URL", "Passwords", "Extensions", "Ask Agent"]) {
+      expect(within(header).getByRole("button", { name })).toBeInTheDocument();
+    }
+    expect(within(header).getByRole("button", { name: /^Address:/ })).toBeInTheDocument();
+    expect(within(header).getByTestId("maho-contents-header-title")).toHaveTextContent("CEF Docs");
+  });
+
+  it("defaults data-engine to chromium when a tab has not reported its engine yet", () => {
+    const store = makeStore();
+    addTab(store, "fresh", { title: "Fresh Tab" });
+    store.touch("fresh");
 
     const { container } = render(canvas(store));
 
     const pane = panes(container)[0];
     expect(pane.dataset.engine).toBe("chromium");
-    expect(paneProps.calls[0].engine).toBe("chromium");
-    // The engine draws its own toolbar, so Ferryx must not stack a second one on it.
-    expect(screen.queryByTestId("ferryx-toolbar")).toBeNull();
-    // Nor a second back/forward/reload and address row in the contents header (todo 61: two
-    // address bars, Maho's strip above Chrome's toolbar); the strip keeps its own controls.
-    const header = within(pane).getByTestId("maho-contents-header");
-    expect(header.dataset.engineChrome).toBe("true");
-    for (const name of ["Back", "Forward", "Reload"]) {
-      expect(within(header).queryByRole("button", { name })).toBeNull();
-    }
-    expect(within(header).queryByRole("button", { name: /^Address:/ })).toBeNull();
-    expect(within(header).getByRole("button", { name: "Copy URL" })).toBeInTheDocument();
   });
 
   it("keeps the contents header's navigation and address on a system-engine tab", () => {
@@ -766,5 +776,55 @@ describe("toBrowserPaneTab", () => {
     expect(back).toBeEnabled();
     expect(within(header).getByRole("button", { name: "Forward" })).toBeDisabled();
     browserTabNavigation.clear();
+  });
+
+  it("applies trafficLightClearancePx only to the left-most contents header", () => {
+    const store = makeStore();
+    addTab(store, "browser-a");
+    addTab(store, "browser-b");
+    store.touch("browser-b");
+    store.touch("browser-a");
+
+    const { container } = render(canvas(store, { trafficLightClearancePx: 24 }));
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+
+    const allPanes = panes(container);
+    const primaryHeader = within(allPanes[0]).getByTestId("maho-contents-header");
+    const secondaryHeader = within(allPanes[1]).getByTestId("maho-contents-header");
+    expect(primaryHeader.style.paddingLeft).toBe("24px");
+    expect(secondaryHeader.style.paddingLeft).toBe("");
+  });
+
+  it("opens the More page tools menu with native occlusion and dispatches BrowserPane tool events", () => {
+    const store = makeStore();
+    addTab(store, "cef", { title: "CEF Docs", engine: "chromium" });
+    store.touch("cef");
+
+    const dispatched: BrowserPaneToolDetail[] = [];
+    const listener = (event: Event) => {
+      dispatched.push((event as CustomEvent<BrowserPaneToolDetail>).detail);
+    };
+    window.addEventListener(BROWSER_PANE_TOOL_EVENT, listener);
+    onTestFinished(() => window.removeEventListener(BROWSER_PANE_TOOL_EVENT, listener));
+
+    render(canvas(store));
+
+    const moreButton = screen.getByTestId("maho-contents-header-more");
+    fireEvent.click(moreButton);
+
+    const menu = screen.getByTestId("maho-contents-header-more-menu");
+    expect(menu).toHaveAttribute("role", "dialog");
+    expect(menu).toHaveAttribute("data-native-terminal-occlusion", "rect");
+
+    fireEvent.click(within(menu).getByRole("button", { name: "Translate page" }));
+    expect(screen.queryByTestId("maho-contents-header-more-menu")).toBeNull();
+    expect(dispatched).toEqual([{ browserId: "cef", action: "toggle-translate" }]);
+
+    fireEvent.click(moreButton);
+    const reopenedMenu = screen.getByTestId("maho-contents-header-more-menu");
+    expect(within(reopenedMenu).queryByRole("button", { name: /Switch to System WebView/i })).toBeNull();
+    expect(within(reopenedMenu).getByRole("button", { name: "Find in page" })).toBeInTheDocument();
+    expect(within(reopenedMenu).getByRole("button", { name: "Print page" })).toBeInTheDocument();
+    expect(within(reopenedMenu).getByRole("button", { name: "Developer Tools" })).toBeInTheDocument();
   });
 });

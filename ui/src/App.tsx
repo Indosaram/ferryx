@@ -67,7 +67,7 @@ import { copyTextToClipboard } from "./lib/clipboard";
 import { cycleAppearanceTheme, openAppearanceSurface } from "./lib/appearanceCommands";
 import { useAppearanceSettings, useApplyAppearanceSettings } from "./lib/appearanceSettings";
 import { collectDagWatchRoots, isLocalDagProject, remoteProjectsWatchKey } from "./lib/dagWatchRoots";
-import { loadBrowserSettings, newBrowserTabUrl } from "./lib/browserSettings";
+import { isPrivateBrowserProfileId, loadBrowserSettings, newBrowserTabUrl } from "./lib/browserSettings";
 import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, declineNativePopup, isSupersededBrowserClose, pendingBrowserCreate, navigateBrowser, onBrowserLinkClicked, onBrowserNewWindowOffer, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, syncChromiumEngineAvailability, dismissNewWindowOffer, openExternalScheme, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserCloseRequestedPayload, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
 import { startInboundUrlDelivery } from "./lib/inboundUrls";
 import { openMailtoCompose } from "./mail/shellTransport";
@@ -97,7 +97,16 @@ import {
   type BrowserModeShortcutDetail,
 } from "./components/browser/maho/MahoBrowserShell";
 import { useBrowserAgentActivity } from "./components/browser/maho/MahoAgentControl";
-import { registerBrowserAgentAttachHost } from "./lib/browserAgentAttach";
+import { attachBrowserAgentController, getBrowserPageContext } from "./lib/browserAgent";
+import {
+  buildPageAgentInstruction,
+  collectPageContexts,
+  registerBrowserAgentAttachHost,
+  type AttachTabInfo,
+} from "./lib/browserAgentAttach";
+import { desktopChatTargetFor } from "./lib/desktopChat";
+import { desktopChatIdentity } from "./lib/desktopChatIpc";
+import { referenceDrafts } from "./remote/chat/referenceDraft";
 import { findBrowserLeaf, planAttachedAgentSplit } from "./state/browserAgentPlacement";
 import { safeRandomUUID } from "./lib/uuid";
 import { activateMahoTab, closeMahoTab, landOnMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
@@ -334,6 +343,7 @@ import { laneOwnerLookup } from "./lib/accountProjectIdentity";
 import {
   isTerminalTab,
   worktreeIdentity,
+  type BrowserTab,
   type DirtyState,
   type TerminalSession,
   type WorkspaceTab,
@@ -2039,7 +2049,7 @@ function WorkspaceApp({
   });
 
   const reportRuntimeErrorRef = useRef<(err: unknown) => void>(() => {});
-  const handleOpenSettingsRef = useRef<(section?: SectionId) => void>(() => {});
+  const handleOpenSettingsRef = useRef<(section?: SectionId, remoteContext?: RemoteContext, anchor?: string) => void>(() => {});
 
   const handleResetTabAgentState = useCallback(
     async (tabId: string) => {
@@ -4111,6 +4121,7 @@ function WorkspaceApp({
   const [onboardingPermissions, setOnboardingPermissions] = useState<SystemPermissionsStatus | null>(null);
   const [whatsNew, setWhatsNew] = useState<WhatsNewEntry | null>(null);
   const [settingsInitialSection, setSettingsInitialSection] = useState<SectionId | undefined>(undefined);
+  const [settingsInitialAnchor, setSettingsInitialAnchor] = useState<string | undefined>(undefined);
   const [settingsRemoteContext, setSettingsRemoteContext] = useState<RemoteContext | undefined>(undefined);
   const [searchLeafId, setSearchLeafId] = useState<string | null>(null);
   // A pane restart that needs the user to pick between resuming its agent and a plain shell.
@@ -6260,7 +6271,7 @@ function WorkspaceApp({
     async () => (await listAppWindows()).filter((label) => label !== currentWindowLabel()),
     [],
   );
-  const handleOpenSettings = useCallback((section?: SectionId, remoteContext?: RemoteContext) => {
+  const handleOpenSettings = useCallback((section?: SectionId, remoteContext?: RemoteContext, anchor?: string) => {
     preloadSettingsDialog();
     const validSection =
       typeof section === "string" &&
@@ -6268,6 +6279,7 @@ function WorkspaceApp({
         ? (section as SectionId)
         : undefined;
     setSettingsInitialSection(validSection);
+    setSettingsInitialAnchor(anchor);
     setSettingsRemoteContext(validSection === "remote" ? remoteContext : undefined);
     setIsSettingsOpen(true);
   }, []);
@@ -6838,31 +6850,159 @@ function WorkspaceApp({
   }, [openBrowserBesideLeaf]);
 
   const handleSplitChat = useCallback(
-    (tabId: string, direction: PaneDirection, agent: { name: string; command: string; args: string }) => {
+    (tabId: string, direction: PaneDirection, agent: { name: string; command: string; args: string }): Promise<string | null> => {
       dropQueuedSelection();
-      if (!chatLaunchAvailableRef.current) return;
+      if (!chatLaunchAvailableRef.current) return Promise.resolve(null);
       const command = agent.command.trim();
-      if (!command) return;
+      if (!command) return Promise.resolve(null);
       const tabLayout = stateRef.current.layout.layoutsByTabId?.[tabId];
-      if (!tabLayout) return;
+      if (!tabLayout) return Promise.resolve(null);
       const leafId = tabLayout.activeLeafId ?? collectLeafIds(tabLayout.root)[0];
-      if (!leafId) return;
+      if (!leafId) return Promise.resolve(null);
       saveLastChatAgentId(agent.name);
       const pending = handleSplitPane(tabId, leafId, direction, {
         startup: { kind: "agentLaunch", command, args: splitAgentArgs(agent.args) },
         view: "chat",
         agentType: agent.name,
       });
-      if (!pending) return;
-      void pending.catch((error: unknown) => {
+      if (!pending) return Promise.resolve(null);
+      return pending.catch((error: unknown) => {
         if (toIpcError(error).code === "UNSUPPORTED") {
           toast.warning("This remote host does not support launching a chat split pane.");
-          return;
+          return null;
         }
         reportRuntimeError(error);
+        return null;
       });
     },
     [dropQueuedSelection, handleSplitPane, reportRuntimeError],
+  );
+
+  const handleAskBrowserAgent = useCallback(
+    async (tabId: string, browserTab?: BrowserTab) => {
+      const agent = pickChatAgent(
+        chatSupportedAgents(getLaunchableAgents(resolvedAgentsRef.current)),
+        loadLastChatAgentId(),
+        agentSettingsRef.current.defaultAgentId,
+      );
+      if (!agent) {
+        toast.warning("No chat-capable agent is enabled. Enable one in Agent settings.");
+        return;
+      }
+
+      const browserTarget = browserTab
+        ? findBrowserLeaf(stateRef.current.layout, browserTab.browserId)
+        : null;
+      const effectiveTabId = browserTarget?.tabId ?? tabId;
+      let newLeafId: string | null = null;
+
+      if (browserTarget && chatLaunchAvailableRef.current && agent.command.trim()) {
+        saveLastChatAgentId(agent.name);
+        const pending = handleSplitPane(effectiveTabId, browserTarget.leafId, "horizontal", {
+          startup: { kind: "agentLaunch", command: agent.command.trim(), args: splitAgentArgs(agent.args) },
+          view: "chat",
+          agentType: agent.name,
+        });
+        if (pending) {
+          newLeafId = await pending.catch((error: unknown) => {
+            if (toIpcError(error).code === "UNSUPPORTED") {
+              toast.warning("This remote host does not support launching a chat split pane.");
+              return null;
+            }
+            reportRuntimeError(error);
+            return null;
+          });
+        }
+      } else {
+        newLeafId = await handleSplitChat(effectiveTabId, "horizontal", agent);
+      }
+
+      if (!newLeafId && browserTab) {
+        // Standalone or browser-focused tabs have no source terminal session to clone in
+        // `splitPane`; spawn the chat agent in the active worktree and place it beside the
+        // browser leaf (matching `registerBrowserAgentAttachHost`).
+        const current = stateRef.current;
+        const target = findBrowserLeaf(current.layout, browserTab.browserId);
+        const workspaceId = current.workspaceId ?? activeProjectRef.current.workspaceId;
+        const cwd = current.activeWorktreePath ?? current.worktrees[0]?.path ?? null;
+        if (target && workspaceId && cwd && agent.command.trim()) {
+          try {
+            saveLastChatAgentId(agent.name);
+            const spawned = await tauriApi.spawnTerminalDetailed({
+              workspaceId,
+              worktree: null,
+              cwd,
+              cols: 120,
+              rows: 36,
+              startup: {
+                kind: "agentLaunch",
+                command: agent.command.trim(),
+                args: splitAgentArgs(agent.args),
+              },
+            });
+            const described = await tauriApi.describeTerminal(spawned.sessionId).catch(() => null);
+            const candidateLeafId = `pane:${safeRandomUUID()}`;
+            const action = planAttachedAgentSplit(
+              stateRef.current,
+              target,
+              {
+                backendSessionId: spawned.sessionId,
+                agent: agent.name,
+                cwd: spawned.session?.cwd ?? cwd,
+                workspaceId,
+                incarnation: described?.incarnation ?? null,
+                targetEpoch: described?.targetEpoch ?? spawned.daemonEpoch ?? null,
+                worktree: described?.worktree ?? null,
+              },
+              { frontendSessionId: `session:${safeRandomUUID()}`, newLeafId: candidateLeafId },
+            );
+            if (action) {
+              dispatchWorkspaceAction({ ...action, view: "chat" });
+              newLeafId = candidateLeafId;
+            }
+          } catch (error: unknown) {
+            reportRuntimeError(error);
+            return;
+          }
+        }
+      }
+
+      if (!browserTab || !newLeafId) return;
+      try {
+        const isPrivate = isPrivateBrowserProfileId(browserTab.profileId);
+        const pageTab: AttachTabInfo = {
+          browserId: browserTab.browserId,
+          url: browserTab.url,
+          title: browserTab.title ?? browserTab.label ?? "",
+          private: isPrivate,
+        };
+        if (!isPrivate && isTauriRuntime()) {
+          void attachBrowserAgentController(browserTab.browserId, "Worktree chat").catch(() => undefined);
+        }
+        const contexts = await collectPageContexts(
+          pageTab,
+          [],
+          { includePrivateActive: isPrivate },
+          getBrowserPageContext,
+        );
+        const snippet = buildPageAgentInstruction(pageTab, "", contexts).trim();
+        const tabLayout = stateRef.current.layout.layoutsByTabId?.[effectiveTabId];
+        const sessionId = tabLayout?.sessionIdsByLeafId?.[newLeafId];
+        const session = sessionId ? stateRef.current.sessions[sessionId] : null;
+        if (session && snippet) {
+          const identity = await desktopChatIdentity();
+          const target = desktopChatTargetFor(session, identity);
+          if (target) {
+            referenceDrafts.set(target, (prev) =>
+              prev.trim() ? `${prev.trimEnd()}\n\n${snippet}\n` : `${snippet}\n`,
+            );
+          }
+        }
+      } catch {
+        // Best-effort; the split chat pane is already open.
+      }
+    },
+    [handleSplitChat, handleSplitPane, reportRuntimeError],
   );
 
   const handleSetPaneView = useCallback(
@@ -7234,8 +7374,8 @@ function WorkspaceApp({
 
   useEffect(() => {
     const onOpenSettings = (event: Event) => {
-      const section = (event as CustomEvent<OpenSettingsDetail>).detail?.section;
-      handleOpenSettingsRef.current(section);
+      const detail = (event as CustomEvent<OpenSettingsDetail>).detail;
+      handleOpenSettingsRef.current(detail?.section, undefined, detail?.anchor);
     };
     window.addEventListener(OPEN_SETTINGS_EVENT, onOpenSettings);
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpenSettings);
@@ -8850,6 +8990,7 @@ function WorkspaceApp({
             accountLaunchAvailable={!isRemoteProject(activeProject)}
             onNewChat={chatLaunchAvailable ? handleNewChat : undefined}
             onSplitChat={chatLaunchAvailable ? handleSplitChat : undefined}
+            onAskBrowserAgent={chatLaunchAvailable ? handleAskBrowserAgent : undefined}
             onSetPaneView={handleSetPaneView}
             chatViewAvailable={chatLaunchAvailable}
             chatRemoteProject={isRemoteProject(activeProject)}
@@ -9019,7 +9160,7 @@ function WorkspaceApp({
             </div>
           }
         >
-          <SettingsDialog open initialSection={settingsInitialSection} onClose={handleCloseSettings}
+          <SettingsDialog open initialSection={settingsInitialSection} initialAnchor={settingsInitialAnchor} onClose={handleCloseSettings}
             hasActiveWorkspaceBrowser={hasActiveWorkspaceBrowser}
             onOpenSshProject={handleOpenSshProject} onOpenMachineProject={handleOpenMachineProject}
             onOpenRemoteDesktop={handleOpenRemoteDesktop}

@@ -20,7 +20,11 @@ vi.mock("./TerminalPane", () => ({
 }));
 
 vi.mock("./BrowserPane", () => ({
-  BrowserPane: () => <div data-testid="browser-pane" />,
+  BrowserPane: ({ paneDragHandle }: { paneDragHandle?: { trailingActions?: React.ReactNode } }) => (
+    <div data-testid="browser-pane">
+      {paneDragHandle?.trailingActions}
+    </div>
+  ),
 }));
 
 vi.mock("./MailPane", () => ({

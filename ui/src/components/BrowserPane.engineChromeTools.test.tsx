@@ -14,7 +14,10 @@ type ElementPicked = (payload: { browserId: string }) => void;
 const picks = vi.hoisted(() => ({ listeners: new Set<ElementPicked>() }));
 
 const coreMocks = vi.hoisted(() => ({
+  legacyEngineDrawsChrome: true,
   invoke: vi.fn(async (cmd: string) => {
+    if (cmd === "cmd_browser_engine_offscreen") return false;
+    if (cmd === "cmd_browser_engine_draws_chrome") return coreMocks.legacyEngineDrawsChrome;
     if (cmd === "cmd_browser_history_list") {
       return [{ url: "https://history.test/a", title: "History A", visitCount: 3, lastVisitedAt: 1, frecency: 10 }];
     }
@@ -48,7 +51,7 @@ const browserMocks = vi.hoisted(() => ({
   focusAppWebview: vi.fn(async () => undefined),
 }));
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: coreMocks.invoke, isTauri: () => false }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: coreMocks.invoke, isTauri: () => true }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 vi.mock("./BrowserPermissionPrompt", () => ({ BrowserPermissionPrompts: () => null, BrowserMediaCaptureIndicator: () => null }));
 vi.mock("./BrowserChallengeBar", () => ({ BrowserChallengeBar: () => null }));
@@ -65,6 +68,7 @@ const systemTab: BrowserTab = {
   label: "Browser",
   browserId: "browser-1",
   url: "https://example.test/",
+  engine: "system",
   loading: false,
   canGoBack: false,
   canGoForward: false,
@@ -98,15 +102,29 @@ beforeEach(() => {
   browserStore.reset();
   browserMocks.injectBrowserElementPicker.mockClear();
   browserMocks.focusBrowser.mockClear();
+  coreMocks.legacyEngineDrawsChrome = true;
   coreMocks.invoke.mockClear();
 });
 
-describe("BrowserPane entry points for toolbar features on a Chromium tab", () => {
-  it("offers history, element pick and search suggestions from the pane overflow, each with its shortcut", () => {
+describe("BrowserPane on a modern Chromium tab (ChromeToolbarType::NONE)", () => {
+  it("renders the unified Ferryx toolbar without a separate overflow row or false offscreen input when the engine hides Chrome chrome", async () => {
+    coreMocks.legacyEngineDrawsChrome = false;
     renderPane(chromiumTab);
+
+    await waitFor(() => expect(screen.getByTestId("browser-toolbar")).toBeInTheDocument());
+    expect(screen.queryByTestId("browser-pane-overflow")).toBeNull();
+    expect(screen.queryByTestId("browser-engine-chrome-tools")).toBeNull();
+    expect(screen.queryByTestId("browser-offscreen-input")).toBeNull();
+  });
+});
+
+describe("BrowserPane entry points for toolbar features on a legacy Chromium tab", () => {
+  it("offers history, element pick and search suggestions from the pane overflow, each with its shortcut", async () => {
+    renderPane(chromiumTab);
+    const overflow = await screen.findByTestId("browser-pane-overflow");
     expect(screen.queryByTestId("browser-toolbar")).toBeNull();
 
-    fireEvent.click(screen.getByTestId("browser-pane-overflow"));
+    fireEvent.click(overflow);
 
     expect(overflowItem("history")).toHaveAttribute("data-shortcut", "browser.showHistory");
     expect(overflowItem("pick-element")).toHaveAttribute("data-shortcut", "browser.pickElement");
@@ -115,7 +133,7 @@ describe("BrowserPane entry points for toolbar features on a Chromium tab", () =
 
   it("opens the recent history menu from the overflow and navigates to the chosen entry", async () => {
     const onNavigate = renderPane(chromiumTab);
-    fireEvent.click(screen.getByTestId("browser-pane-overflow"));
+    fireEvent.click(await screen.findByTestId("browser-pane-overflow"));
 
     fireEvent.click(overflowItem("history"));
 
@@ -127,6 +145,7 @@ describe("BrowserPane entry points for toolbar features on a Chromium tab", () =
 
   it("opens the history menu when the page-focused engine forwards the history chord", async () => {
     renderPane(chromiumTab);
+    await screen.findByTestId("browser-pane-overflow");
 
     await sendNativeShortcut("show-history");
 
@@ -145,6 +164,7 @@ describe("BrowserPane entry points for toolbar features on a Chromium tab", () =
     });
     try {
       renderPane(chromiumTab);
+      await screen.findByTestId("browser-pane-overflow");
       const lastVisible = () => browserMocks.setBrowserVisible.mock.calls.at(-1)?.[1];
       await waitFor(() => expect(lastVisible()).toBe(true));
 
@@ -164,8 +184,9 @@ describe("BrowserPane entry points for toolbar features on a Chromium tab", () =
     }
   });
 
-  it("arms the element picker for this tab from the app-focused pick chord", () => {
+  it("arms the element picker for this tab from the app-focused pick chord", async () => {
     renderPane(chromiumTab);
+    await screen.findByTestId("browser-pane-overflow");
 
     act(() => {
       window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "pick-element" } }));
@@ -178,7 +199,7 @@ describe("BrowserPane entry points for toolbar features on a Chromium tab", () =
   // engine focus, which on macOS cannot activate the engine app and only moved the keyboard.
   it("arms the Chromium picker from the overflow without moving focus into the page", async () => {
     renderPane(chromiumTab);
-    fireEvent.click(screen.getByTestId("browser-pane-overflow"));
+    fireEvent.click(await screen.findByTestId("browser-pane-overflow"));
 
     fireEvent.click(overflowItem("pick-element"));
 
@@ -199,6 +220,7 @@ describe("BrowserPane entry points for toolbar features on a Chromium tab", () =
     });
     try {
       renderPane(chromiumTab);
+      await screen.findByTestId("browser-pane-overflow");
       const lastVisible = () => browserMocks.setBrowserVisible.mock.calls.at(-1)?.[1];
       await waitFor(() => expect(lastVisible()).toBe(true));
       browserMocks.focusAppWebview.mockClear();
@@ -237,6 +259,7 @@ describe("BrowserPane entry points for toolbar features on a Chromium tab", () =
   it("offers Ferryx's search suggestions from the suggestions chord and navigates to the chosen one", async () => {
     saveBrowserSettings({ searchSuggestions: true, searchEngine: "duckduckgo" });
     const onNavigate = renderPane(chromiumTab);
+    await screen.findByTestId("browser-pane-overflow");
     await sendNativeShortcut("search-suggestions");
 
     fireEvent.change(screen.getByRole("combobox", { name: "Search with suggestions" }), { target: { value: "ferr" } });
@@ -381,6 +404,7 @@ describe("BrowserPane when the Browser-mode pane of a shared tab goes away", () 
     view.rerender(<Panes browserMode={false} />);
 
     await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith("browser-1", true));
+    await within(screen.getByTestId("worktree-pane")).findByTestId("browser-pane-overflow");
     expect(browserMocks.setBrowserBounds).toHaveBeenCalled();
     await sendNativeShortcut("show-history");
     expect(within(screen.getByTestId("worktree-pane")).getByRole("menu", { name: "Recent browsing history" })).toBeInTheDocument();

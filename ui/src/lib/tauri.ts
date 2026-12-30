@@ -322,6 +322,18 @@ export async function registerProject(request: { workspaceId: string; repoPath: 
   return invokeCommand<RegisteredProject>("cmd_project_register", { request });
 }
 
+export const BROWSER_SESSION_WORKSPACE_ID = "app.ferryx-browser";
+
+export interface BrowserWorkspaceInfo {
+  workspaceId: string;
+  cwd: string;
+}
+
+/** Ensures Ferryx's dedicated browser-session workspace exists without adding it to Projects. */
+export async function ensureBrowserWorkspace(): Promise<BrowserWorkspaceInfo> {
+  return invokeCommand<BrowserWorkspaceInfo>("cmd_browser_workspace_ensure");
+}
+
 export async function syncDesktopLocalProjects(projects: readonly { workspaceId: string; repoRoot: string }[]): Promise<void> {
   return invokeCommand<void>("cmd_sync_desktop_local_projects", { projects });
 }

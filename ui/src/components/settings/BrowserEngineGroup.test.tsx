@@ -8,7 +8,6 @@ const engine = vi.hoisted(() => ({
   checkBrowserEngineUpdate: vi.fn(),
   installBrowserEngine: vi.fn(),
   installBrowserEngineBundledFirst: vi.fn(),
-  removeBrowserEngine: vi.fn(),
   rollbackBrowserEngine: vi.fn(),
 }));
 const paths = vi.hoisted(() => ({ getBrowserEnginePaths: vi.fn() }));
@@ -46,23 +45,24 @@ describe("BrowserEngineGroup", () => {
     await vi.waitFor(() => expect(container).toBeEmptyDOMElement());
   });
 
-  it("shows the bundled version with no download prompt and reaches no network on load", async () => {
+  it("shows the bundled version with no download prompt, no remove button, and reaches no network on load", async () => {
     engine.getBrowserEngineStatus.mockResolvedValue({ state: "installed", version: PINNED, previous: null });
     const { container } = render(<BrowserEngineGroup />);
     expect(container.querySelector("#browser-engine")).not.toBeNull();
     await vi.waitFor(() => expect(state()).toBe("installed"));
     expect(screen.getByTestId("browser-engine-state")).toHaveTextContent(PINNED);
-    expect(screen.getByTestId("browser-engine-action")).toHaveTextContent("Remove");
+    expect(screen.queryByRole("button", { name: /Remove/i })).toBeNull();
+    expect(screen.queryByTestId("browser-engine-action")).toBeNull();
     expect(screen.queryByText(/^Download$/)).toBeNull();
     expect(screen.getByTestId("browser-engine-update-state")).toHaveTextContent("Not checked");
-    expect(screen.getByTestId("browser-engine-platform")).toHaveTextContent("new tabs use it");
+    expect(screen.getByTestId("browser-engine-platform")).toHaveTextContent("active for all browser tabs");
     expect(await screen.findByTestId("browser-engine-location")).toHaveTextContent("/data/engine");
     expect(engine.checkBrowserEngineUpdate).not.toHaveBeenCalled();
     expect(engine.installBrowserEngine).not.toHaveBeenCalled();
     expect(engine.installBrowserEngineBundledFirst).not.toHaveBeenCalled();
   });
 
-  it("restores the bundled engine after a removal without a download label", async () => {
+  it("restores the bundled engine when missing and hides the action button once installed", async () => {
     engine.getBrowserEngineStatus.mockResolvedValue({ state: "notInstalled" });
     let finish: (value: unknown) => void = () => undefined;
     engine.installBrowserEngineBundledFirst.mockReturnValue(
@@ -73,11 +73,13 @@ describe("BrowserEngineGroup", () => {
     render(<BrowserEngineGroup />);
     const action = await screen.findByTestId("browser-engine-action");
     await vi.waitFor(() => expect(action).toBeEnabled());
-    expect(action).toHaveTextContent("Restore");
+    expect(action).toHaveTextContent("Install");
     fireEvent.click(action);
     await vi.waitFor(() => expect(state()).toBe("installing"));
     await act(async () => finish({ state: "installed", version: PINNED }));
     await vi.waitFor(() => expect(state()).toBe("installed"));
+    expect(screen.queryByTestId("browser-engine-action")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Remove/i })).toBeNull();
     expect(engine.installBrowserEngineBundledFirst).toHaveBeenCalledTimes(1);
     expect(engine.installBrowserEngine).not.toHaveBeenCalled();
   });
@@ -212,22 +214,6 @@ describe("BrowserEngineGroup", () => {
     expect(screen.getByTestId("browser-engine-error-code")).toHaveTextContent("UNSUPPORTED_CAPABILITY");
   });
 
-  it("asks for confirmation before removing, and cancel keeps the engine", async () => {
-    engine.getBrowserEngineStatus.mockResolvedValue({ state: "installed", version: "1.0.0" });
-    engine.removeBrowserEngine.mockResolvedValue({ state: "notInstalled" });
-    render(<BrowserEngineGroup />);
-    const action = await screen.findByTestId("browser-engine-action");
-    await vi.waitFor(() => expect(action).toBeEnabled());
-    fireEvent.click(action);
-    expect(engine.removeBrowserEngine).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByTestId("browser-engine-remove-confirm-cancel"));
-    expect(screen.queryByTestId("browser-engine-remove-confirm")).toBeNull();
-    fireEvent.click(action);
-    fireEvent.click(screen.getByTestId("browser-engine-remove-confirm-yes"));
-    await vi.waitFor(() => expect(state()).toBe("notInstalled"));
-    expect(engine.removeBrowserEngine).toHaveBeenCalledTimes(1);
-  });
-
   it("names a typed install failure and retries it", async () => {
     engine.getBrowserEngineStatus.mockResolvedValue({ state: "notInstalled" });
     engine.installBrowserEngineBundledFirst
@@ -244,7 +230,8 @@ describe("BrowserEngineGroup", () => {
     const failure = await screen.findByTestId("browser-engine-failure");
     expect(failure).toHaveAttribute("data-reason", "badSignature");
     fireEvent.click(screen.getByTestId("browser-engine-retry"));
-    await vi.waitFor(() => expect(action).toHaveTextContent("Remove"));
+    await vi.waitFor(() => expect(state()).toBe("installed"));
+    expect(screen.queryByTestId("browser-engine-action")).toBeNull();
     expect(engine.installBrowserEngineBundledFirst).toHaveBeenCalledTimes(2);
     expect(screen.queryByTestId("browser-engine-failure")).toBeNull();
   });
@@ -263,20 +250,20 @@ describe("BrowserEngineGroup", () => {
   it("offers no rollback without a kept engine", async () => {
     engine.getBrowserEngineStatus.mockResolvedValue({ state: "installed", version: "156.2.0-ferryx.1", previous: null });
     render(<BrowserEngineGroup />);
-    const action = await screen.findByTestId("browser-engine-action");
-    await vi.waitFor(() => expect(action).toHaveTextContent("Remove"));
+    await vi.waitFor(() => expect(state()).toBe("installed"));
+    expect(screen.queryByRole("button", { name: /Remove/i })).toBeNull();
     expect(screen.queryByTestId("browser-engine-rollback")).toBeNull();
   });
 
-  it("keeps offering removal when the installed engine cannot run in this session", async () => {
+  it("shows Wayland status and keeps update check when the installed engine cannot run in this session", async () => {
     engine.getBrowserEngineStatus.mockResolvedValue({
       state: "installed",
       version: "156.2.0-ferryx.1",
       inactive: "wayland-session",
     });
     render(<BrowserEngineGroup />);
-    const action = await screen.findByTestId("browser-engine-action");
-    await vi.waitFor(() => expect(action).toHaveTextContent("Remove"));
+    await vi.waitFor(() => expect(state()).toBe("installed"));
+    expect(screen.queryByRole("button", { name: /Remove/i })).toBeNull();
     expect(screen.getByText(/GDK_BACKEND=x11/)).toBeInTheDocument();
     expect(screen.getByTestId("browser-engine-platform")).toHaveTextContent("not used in this session");
     expect(screen.getByTestId("browser-engine-check-update")).toBeEnabled();
@@ -291,5 +278,14 @@ describe("BrowserEngineGroup", () => {
     });
     render(<BrowserEngineGroup />);
     expect(await screen.findByText(/does not offer wp_viewporter/)).toBeInTheDocument();
+  });
+
+  it("shows Unavailable instead of staying stuck on Checking when initial status load fails", async () => {
+    engine.getBrowserEngineStatus.mockRejectedValueOnce({ code: "IO_ERROR", message: "status read failed" });
+    render(<BrowserEngineGroup />);
+    expect(await screen.findByTestId("browser-engine-failure")).toBeInTheDocument();
+    expect(state()).toBe("error");
+    expect(screen.getByTestId("browser-engine-state")).toHaveTextContent("Unavailable");
+    expect(screen.getByTestId("browser-engine-platform")).toHaveTextContent("unavailable");
   });
 });

@@ -2859,7 +2859,8 @@ const UBOL_URL = `https://chromewebstore.google.com/detail/ublock-origin-lite/${
  * that describes an install (a manifest, path or state): after an uninstall Chromium leaves an
  * empty `{}` husk under the id (run 41670774160, all 3 OSes), reported as `prefs_husk`. */
 function ubolOnDisk() {
-  const root = join(dirs.data, "browser-cef", "default");
+  const unified = join(dirs.data, "browser-profiles", "default", "chromium");
+  const root = existsSync(unified) ? unified : join(dirs.data, "browser-cef", "default");
   const result = { dir: false, prefs: false, prefs_husk: false, prefs_read: [] };
   for (const profile of [join(root, "Default"), root]) {
     if (existsSync(join(profile, "Extensions", UBOL_ID))) result.dir = true;

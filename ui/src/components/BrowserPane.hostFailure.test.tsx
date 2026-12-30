@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { BROWSER_ENGINE_CHANGED_EVENT } from "../lib/browserExtensions";
 import type { BrowserTab } from "../lib/types";
 import { markBrowserSessionFailure } from "../state/browserSessionFailures";
 import { browserStore } from "../state/browserStore";
@@ -9,6 +10,15 @@ import { BrowserPane } from "./BrowserPane";
 type Handler = (event: { payload: unknown }) => void;
 const events = vi.hoisted(() => ({ handlers: new Map<string, Handler>() }));
 
+const coreMocks = vi.hoisted(() => ({
+  invoke: vi.fn(async (cmd: string) => {
+    if (cmd === "cmd_browser_engine_offscreen") return false;
+    if (cmd === "cmd_browser_engine_draws_chrome") return false;
+    if (cmd === "cmd_browser_downloads_list") return [];
+    throw new Error(`unmocked command ${cmd}`);
+  }),
+}));
+
 const browserMocks = vi.hoisted(() => ({
   setBrowserBounds: vi.fn(async () => undefined),
   setBrowserVisible: vi.fn(async (_browserId: string, _visible: boolean) => undefined),
@@ -16,9 +26,11 @@ const browserMocks = vi.hoisted(() => ({
   onBrowserDownloadRequested: vi.fn(async () => () => undefined),
   openExternalUrl: vi.fn(async () => undefined),
   ensureBrowser: vi.fn(async (request: { browserId: string }) => ({ browserId: request.browserId })),
+  installBrowserEngineBundledFirst: vi.fn(async () => ({ state: "installed" as const, version: "156.2.0-ferryx.3" })),
   BROWSER_SHORTCUT_EVENT: "ferryx:browser-shortcut",
 }));
 
+vi.mock("@tauri-apps/api/core", () => ({ invoke: coreMocks.invoke, isTauri: () => true }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (name: string, handler: Handler) => {
     events.handlers.set(name, handler);
@@ -74,6 +86,8 @@ beforeEach(() => {
   window.localStorage.clear();
   browserStore.reset();
   browserMocks.ensureBrowser.mockClear();
+  browserMocks.installBrowserEngineBundledFirst.mockReset();
+  browserMocks.installBrowserEngineBundledFirst.mockResolvedValue({ state: "installed", version: "156.2.0-ferryx.3" });
 });
 
 describe("BrowserPane host failure states", () => {
@@ -125,13 +139,57 @@ describe("BrowserPane host failure states", () => {
     expect(screen.queryByTestId("browser-load-error")).toBeNull();
   });
 
-  it("shows the degraded-private banner only while the host flags it", async () => {
-    render(<BrowserPane tab={{ ...tab, profileId: "private" }} onNavigate={() => undefined} onReload={() => undefined} />);
-    expect(screen.queryByTestId("browser-private-degraded")).toBeNull();
-    await fire("browser_state_changed", state({ privateProfileDegraded: true }));
-    expect(await screen.findByTestId("browser-private-degraded")).toHaveTextContent("shares cookies");
-    await fire("browser_state_changed", state({ privateProfileDegraded: false }));
-    expect(screen.queryByTestId("browser-private-degraded")).toBeNull();
+  it("shows CEF auto-provisioning progress overlay during manual recovery and reopens after install", async () => {
+    let finishInstall: (value: { state: "installed"; version: string }) => void = () => undefined;
+    browserMocks.installBrowserEngineBundledFirst.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishInstall = resolve;
+        }),
+    );
+    const engineChanged = vi.fn();
+    window.addEventListener(BROWSER_ENGINE_CHANGED_EVENT, engineChanged);
+    try {
+      render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
+      act(() => markBrowserSessionFailure(browserStore, "browser-1", "BROWSER_HOST_UNAVAILABLE"));
+
+      fireEvent.click(await screen.findByTestId("browser-session-install-cef"));
+      // Bootstrapping progress renders ahead of the error overlay immediately.
+      const bootstrapping = await screen.findByTestId("browser-engine-bootstrapping");
+      expect(bootstrapping).toHaveTextContent("Preparing Chromium (CEF) browser engine…");
+      expect(screen.getByRole("progressbar")).not.toHaveAttribute("aria-valuenow");
+
+      await fire("browser_engine_install_progress", { receivedBytes: 50, totalBytes: 200 });
+      expect(screen.getByTestId("browser-engine-bootstrapping")).toHaveTextContent("Downloading Chromium (CEF) browser engine… 25%");
+      expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "25");
+
+      // Download complete switches back to indeterminate while verifying and unpacking.
+      await fire("browser_engine_install_progress", { receivedBytes: 200, totalBytes: 200 });
+      expect(screen.getByTestId("browser-engine-bootstrapping")).toHaveTextContent("Installing Chromium (CEF) browser engine…");
+      expect(screen.getByRole("progressbar")).not.toHaveAttribute("aria-valuenow");
+
+      await act(async () => finishInstall({ state: "installed", version: "156.2.0-ferryx.3" }));
+      await waitFor(() => expect(screen.queryByTestId("browser-engine-bootstrapping")).toBeNull());
+      expect(engineChanged).toHaveBeenCalledTimes(1);
+      expect(browserMocks.ensureBrowser).toHaveBeenCalledWith(expect.objectContaining({ browserId: "browser-1" }));
+      expect(screen.queryByTestId("browser-session-error")).toBeNull();
+    } finally {
+      window.removeEventListener(BROWSER_ENGINE_CHANGED_EVENT, engineChanged);
+    }
+  });
+
+  it("reports an error without reopening when Chromium (CEF) install resolves as notInstalled", async () => {
+    browserMocks.installBrowserEngineBundledFirst.mockResolvedValueOnce({ state: "notInstalled" } as never);
+    render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
+    act(() => markBrowserSessionFailure(browserStore, "browser-1", "BROWSER_HOST_UNAVAILABLE"));
+
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId("browser-session-install-cef"));
+    });
+
+    expect(await screen.findByTestId("browser-pane-alert")).toHaveTextContent("Install Chromium engine failed");
+    expect(browserMocks.ensureBrowser).not.toHaveBeenCalled();
+    expect(screen.getByTestId("browser-session-error")).toBeInTheDocument();
   });
 
   it("reports a Chromium crash, then offers Reload once restarts gave up", async () => {

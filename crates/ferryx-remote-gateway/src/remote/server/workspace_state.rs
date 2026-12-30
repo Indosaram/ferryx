@@ -138,7 +138,11 @@ impl WorkspaceSnapshotCache {
                 worktrees,
             }
         };
-        let mut entries = registry.list();
+        let mut entries: Vec<_> = registry
+            .list()
+            .into_iter()
+            .filter(|(id, _)| !crate::worktree::is_internal_workspace_id(id))
+            .collect();
         // Deterministic order: `WorkspaceRegistry::list` iterates a `HashMap`, whose
         // order is unspecified and can vary between calls.
         entries.sort_by(|(a, _), (b, _)| a.cmp(b));

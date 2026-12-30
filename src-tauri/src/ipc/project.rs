@@ -18,6 +18,67 @@ use std::sync::Arc;
 #[cfg(feature = "desktop")]
 use tauri::State;
 
+pub use ferryx_worktree::BROWSER_SESSION_WORKSPACE_ID;
+
+/// Metadata returned when ensuring the dedicated browser-session workspace.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserWorkspaceInfo {
+    pub workspace_id: String,
+    pub cwd: String,
+}
+
+#[cfg(feature = "desktop")]
+fn ensure_browser_workspace_dir(
+    registry: &WorkspaceRegistry,
+    data_root: &std::path::Path,
+) -> Result<BrowserWorkspaceInfo, IpcError> {
+    let dir = data_root.join("browser-workspace");
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        IpcError::new(
+            crate::ipc::IpcErrorCode::IoError,
+            format!(
+                "Failed to create browser workspace directory '{}': {error}",
+                dir.display()
+            ),
+        )
+    })?;
+    // Pin as a plain directory so an ancestor `$HOME/.git` or enclosing checkout never hijacks
+    // the dedicated browser-session workspace.
+    registry
+        .register_plain_dir(BROWSER_SESSION_WORKSPACE_ID, &dir)
+        .map_err(IpcError::from)?;
+    let canonical = registry
+        .repo_root(BROWSER_SESSION_WORKSPACE_ID)
+        .map_err(IpcError::from)?;
+    Ok(BrowserWorkspaceInfo {
+        workspace_id: BROWSER_SESSION_WORKSPACE_ID.to_string(),
+        cwd: canonical.to_string_lossy().to_string(),
+    })
+}
+
+#[cfg(feature = "desktop")]
+/// Ensures Ferryx's dedicated browser-session workspace exists and is registered with both the
+/// local `WorkspaceRegistry` and the PTY daemon, without adding it to the user's coding Projects
+/// list. Browser-mode Worktree Chat sessions run here so agent chat works without borrowing an
+/// unrelated coding repository.
+#[tauri::command]
+pub async fn cmd_browser_workspace_ensure<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    registry: State<'_, WorkspaceRegistry>,
+) -> Result<BrowserWorkspaceInfo, IpcError> {
+    let data_root = crate::browser::data_paths::app_data_root(&app)
+        .map_err(|error| IpcError::new(crate::ipc::IpcErrorCode::IoError, error))?;
+    let registry = (*registry).clone();
+    let client = daemon_client.inner().clone();
+    let info = run_blocking(move || ensure_browser_workspace_dir(&registry, &data_root)).await?;
+    client
+        .register_workspace(&info.workspace_id, &info.cwd)
+        .await?;
+    Ok(info)
+}
+
 #[cfg(feature = "desktop")]
 /// Registers a project, enforcing one workspace ID per canonical repository
 /// root. Requesting a new ID for an already-registered root is not an error:
@@ -359,5 +420,34 @@ mod project_refs_tests {
         .unwrap_err();
 
         assert_eq!(error.code, crate::ipc::IpcErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn ensure_browser_workspace_dir_creates_and_registers_dedicated_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Simulate a user tracking `$HOME/.git` above `data_root`: browser-workspace must stay
+        // pinned to `<data_root>/browser-workspace`, never hijacked to the ancestor repo.
+        let _ = std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .current_dir(dir.path())
+            .status();
+        let data_root = dir.path().join("app-data");
+        std::fs::create_dir_all(&data_root).expect("data_root");
+        let registry = WorkspaceRegistry::new();
+
+        let first = ensure_browser_workspace_dir(&registry, &data_root).expect("first ensure");
+        assert_eq!(first.workspace_id, BROWSER_SESSION_WORKSPACE_ID);
+        let expected_canonical =
+            std::fs::canonicalize(data_root.join("browser-workspace")).expect("canonical");
+        assert_eq!(
+            std::path::Path::new(&first.cwd),
+            expected_canonical.as_path()
+        );
+        assert!(registry.contains(BROWSER_SESSION_WORKSPACE_ID));
+
+        // Idempotent on repeat calls.
+        let second = ensure_browser_workspace_dir(&registry, &data_root).expect("second ensure");
+        assert_eq!(second, first);
     }
 }

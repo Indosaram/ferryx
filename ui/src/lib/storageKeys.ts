@@ -31,6 +31,8 @@ export const BROWSER_STORE_PRE_SYNC_STORAGE_KEY = "ferryx.browser.store:v1.pre-s
 export const BROWSER_STORE_MIGRATION_KEY = "ferryx.browser.store.migrated:v1";
 /** Browser mode's 2-way split ratio (0.25-0.75), persisted so the divider keeps its place. */
 export const BROWSER_SPLIT_RATIO_STORAGE_KEY = "ferryx.browser.splitRatio";
+/** Session id -> agent type map for Browser Worktree Chat sessions, persisted across restarts. */
+export const BROWSER_CHAT_SESSION_AGENTS_STORAGE_KEY = "ferryx.browserChat.sessionAgentTypes";
 export const GENERAL_SETTINGS_STORAGE_KEY = "ferryx.settings.general";
 /** MCP settings UI preferences (selected client snippet tab: "claude" | "codex" | "cursor"). */
 export const MCP_UI_SETTINGS_STORAGE_KEY = "ferryx.settings.mcp";

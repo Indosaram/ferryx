@@ -121,6 +121,42 @@ async fn files_listing(
     .await
 }
 
+/// Populates missing `popup_url` metadata from on-disk extension manifests when the running
+/// engine listing did not include it.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn enrich_with_disk_metadata(
+    data: PathBuf,
+    profile: BrowserProfileId,
+    mut extensions: Vec<InstalledExtension>,
+) -> Vec<InstalledExtension> {
+    if profile.is_private() || extensions.iter().all(|ext| ext.popup_url.is_some()) {
+        return extensions;
+    }
+    let profile_label = profile.as_str().to_string();
+    let disk =
+        match ferryx_foundation::blocking::run_blocking(move || installed(&data, &profile)).await {
+            Ok(disk) => disk,
+            Err(error) => {
+                tracing::debug!(
+                    profile = %profile_label,
+                    error = %error.message,
+                    "failed to read on-disk extension metadata for popup enrichment"
+                );
+                return extensions;
+            }
+        };
+    let mut popups: std::collections::HashMap<String, String> = disk
+        .into_iter()
+        .filter_map(|ext| ext.popup_url.map(|url| (ext.id, url)))
+        .collect();
+    for ext in &mut extensions {
+        if ext.popup_url.is_none() {
+            ext.popup_url = popups.remove(&ext.id);
+        }
+    }
+    extensions
+}
+
 /// The extensions installed in a browser profile: from its running engine when there is one,
 /// else from its Chromium data on disk.
 pub async fn cmd_browser_extensions_list<R: tauri::Runtime>(
@@ -135,7 +171,11 @@ pub async fn cmd_browser_extensions_list<R: tauri::Runtime>(
             // An engine that cannot answer (it is quitting, its page failed) leaves the file
             // listing.
             match engine_listing(&profile).await {
-                Ok(extensions) => return Ok(engine_running_listing(&profile, extensions)),
+                Ok(extensions) => {
+                    let extensions =
+                        enrich_with_disk_metadata(data.clone(), profile.clone(), extensions).await;
+                    return Ok(engine_running_listing(&profile, extensions));
+                }
                 Err(error) => tracing::warn!(
                     profile = profile.as_str(),
                     error = %error.message,
@@ -227,8 +267,9 @@ async fn change_extension<R: tauri::Runtime>(
         use crate::browser::cef_engine;
         use tauri::Emitter;
         let data = engine_data_dir(&app)?;
+        let engine_data = data.clone();
         let engine_dir = ferryx_foundation::blocking::run_blocking(move || {
-            cef_engine::engine_dir(&data).ok_or_else(engine_not_installed)
+            cef_engine::engine_dir(&engine_data).ok_or_else(engine_not_installed)
         })
         .await?;
         crate::ipc_browser::ensure_cef_engine(&app, manager, &profile, engine_dir).await?;
@@ -247,6 +288,7 @@ async fn change_extension<R: tauri::Runtime>(
             },
         );
         let extensions = engine_listing(&profile).await?;
+        let extensions = enrich_with_disk_metadata(data, profile.clone(), extensions).await;
         Ok(engine_running_listing(&profile, extensions))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -380,14 +422,17 @@ async fn open_page<R: tauri::Runtime>(
         let Some(engine_dir) = crate::browser::cef_engine::engine_dir(&lookup_data) else {
             return Err(engine_not_installed());
         };
-        let options_url = match &page {
-            ExtensionPage::Options(id) => installed(&lookup_data, &lookup_profile)?
-                .into_iter()
-                .find(|extension| &extension.id == id)
-                .and_then(|extension| extension.options_url),
-            _ => None,
+        let (options_url, popup_url) = match &page {
+            ExtensionPage::Options(id) | ExtensionPage::Popup(id) => {
+                installed(&lookup_data, &lookup_profile)?
+                    .into_iter()
+                    .find(|extension| &extension.id == id)
+                    .map(|extension| (extension.options_url, extension.popup_url))
+                    .unwrap_or((None, None))
+            }
+            _ => (None, None),
         };
-        let url = extensions::page_url(&page, options_url.as_deref())
+        let url = extensions::page_url(&page, options_url.as_deref(), popup_url.as_deref())
             .map_err(|message| IpcError::new(IpcErrorCode::InvalidArgument, message))?;
         Ok((engine_dir, url))
     })
@@ -426,7 +471,7 @@ async fn open_page<R: tauri::Runtime>(
     Ok(state)
 }
 
-/// Where the engine is installed and where its profiles keep their Chromium data.
+/// Where the engine is installed and where Ferryx keeps its app-managed browser profiles.
 pub async fn cmd_browser_engine_paths<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<EnginePaths, IpcError> {
@@ -435,7 +480,7 @@ pub async fn cmd_browser_engine_paths<R: tauri::Runtime>(
         install_dir: engine_install::install_dir(&data)
             .to_string_lossy()
             .into_owned(),
-        profiles_dir: data.join("browser-cef").to_string_lossy().into_owned(),
+        profiles_dir: data.join("browser-profiles").to_string_lossy().into_owned(),
     })
 }
 

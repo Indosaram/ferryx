@@ -19,6 +19,7 @@ impl Catalog {
     pub fn projects(&self) -> Vec<CatalogProject> {
         self.workspaces
             .iter()
+            .filter(|(workspace_id, _)| !crate::worktree::is_internal_workspace_id(workspace_id))
             .map(|(workspace_id, row)| CatalogProject {
                 workspace_id: workspace_id.clone(),
                 repo_root: row.repo_root.clone(),

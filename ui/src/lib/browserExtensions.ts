@@ -17,6 +17,7 @@ export type InstalledExtension = {
   description: string | null;
   enabled: boolean;
   iconDataUrl: string | null;
+  popupUrl?: string | null;
   optionsUrl: string | null;
   homepageUrl: string | null;
   fromWebStore: boolean;
@@ -38,14 +39,15 @@ export type BrowserExtensionListing = {
 export type BrowserExtensionPage =
   | { kind: "manage" }
   | { kind: "details"; id: string }
-  | { kind: "options"; id: string };
+  | { kind: "options"; id: string }
+  | { kind: "popup"; id: string };
 
 export type BrowserEnginePaths = {
   installDir: string;
   profilesDir: string;
 };
 
-export type OpenSettingsDetail = { section: "account" | "browser" | "remote"; anchor?: string };
+export type OpenSettingsDetail = { section: "account" | "agents" | "browser" | "remote"; anchor?: string };
 export type OpenBrowserUrlDetail = { url: string; profileId?: string };
 
 export async function listBrowserExtensions(profile?: string): Promise<BrowserExtensionListing> {

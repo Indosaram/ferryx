@@ -15,8 +15,15 @@ pub const EVENT_PREFIX: &str = "@ferryx ";
 pub const FEATURE_CDP_SESSIONS: &str = "cdp-sessions";
 /// [`Event::Features`]: the engine forwards [`FORWARDED_CDP_EVENTS`] as [`Event::DevtoolsEvent`].
 pub const FEATURE_CDP_EVENTS: &str = "cdp-events";
+/// [`Event::Features`]: the engine renders page views without Chromium's own top toolbar
+/// (`ChromeToolbarType::NONE`), leaving navigation, address bar, and profile UI to Ferryx.
+pub const FEATURE_NO_CHROME_TOOLBAR: &str = "no-chrome-toolbar";
 /// Every feature this protocol version defines, in the order an engine announces them.
-pub const ENGINE_FEATURES: &[&str] = &[FEATURE_CDP_SESSIONS, FEATURE_CDP_EVENTS];
+pub const ENGINE_FEATURES: &[&str] = &[
+    FEATURE_CDP_SESSIONS,
+    FEATURE_CDP_EVENTS,
+    FEATURE_NO_CHROME_TOOLBAR,
+];
 
 /// The CDP events the engine forwards: child-session attach and detach (frames in other
 /// processes), the request lifecycle the agent's network log keeps, the drag data an agent drag

@@ -27,11 +27,13 @@ vi.mock("./BrowserPane", () => ({
     visible,
     onNavigate,
     onReload,
+    paneDragHandle,
   }: {
     tab: BrowserTab;
     visible?: boolean;
     onNavigate: (url: string) => void;
     onReload: () => void;
+    paneDragHandle?: { trailingActions?: React.ReactNode };
   }) => (
     <div
       data-testid="browser-pane"
@@ -39,6 +41,11 @@ vi.mock("./BrowserPane", () => ({
       data-url={tab.url}
       data-visible={String(Boolean(visible))}
     >
+      {paneDragHandle ? (
+        <div data-testid="pane-toolbar" data-dnd-type="pane">
+          {paneDragHandle.trailingActions}
+        </div>
+      ) : null}
       <span data-testid="browser-title">{tab.title}</span>
       <button
         type="button"
@@ -249,13 +256,13 @@ describe("TerminalSplitView mixed terminal and browser pane layout", () => {
     expect(within(termToolbar).getByRole("button", { name: "Copy Debug Info" })).toBeInTheDocument();
     expect(within(browserToolbar).queryByRole("button", { name: "Copy Debug Info" })).not.toBeInTheDocument();
 
-    // 7. Revealing the hover pane toolbar must not cover the browser's own navigation toolbar.
+    // 7. Browser panes unify the pane drag handle into their header without a separate 20px strip.
     fireEvent.mouseMove(paneLeaves[1], { clientY: 0 });
-    expect(browserToolbar).toHaveClass("pointer-events-auto", "h-5");
     const browserContent = within(paneLeaves[1]).getByTestId("pane-content");
     expect(browserContent).toContainElement(browserPane);
-    expect(browserContent).toHaveAttribute("data-pane-toolbar-inset", "20");
-    expect(browserContent.style.paddingTop).toBe("20px");
+    expect(browserContent).toContainElement(browserToolbar);
+    expect(browserContent).toHaveAttribute("data-pane-toolbar-inset", "0");
+    expect(browserContent.style.paddingTop).toBe("");
     expect(within(paneLeaves[0]).getByTestId("pane-content")).toHaveAttribute("data-pane-toolbar-inset", "0");
   });
 
@@ -495,12 +502,20 @@ describe("TerminalSplitView mixed terminal and browser pane layout", () => {
 
     const otherToolbar = within(paneLeaves[1]).getByTestId("pane-toolbar");
     const otherContent = within(paneLeaves[1]).getByTestId("pane-content");
-    expect(otherToolbar).toHaveClass("pointer-events-auto", "opacity-100", "h-5");
     expect(otherContent).toHaveAttribute("data-pane-content-kind", label);
-    expect(otherContent).toHaveAttribute("data-pane-toolbar-inset", "20");
-    expect(otherContent).toHaveClass("pt-5");
-    expect(otherContent.style.paddingTop).toBe("20px");
-    expect(otherContent.contains(otherToolbar)).toBe(false);
+    if (label === "browser") {
+      // Browser panes merge the pane drag handle into their unified top bar (zero separate inset).
+      expect(otherContent).toHaveAttribute("data-pane-toolbar-inset", "0");
+      expect(otherContent).not.toHaveClass("pt-5");
+      expect(otherContent.style.paddingTop).toBe("");
+      expect(otherContent.contains(otherToolbar)).toBe(true);
+    } else {
+      expect(otherToolbar).toHaveClass("pointer-events-auto", "opacity-100", "h-5");
+      expect(otherContent).toHaveAttribute("data-pane-toolbar-inset", "20");
+      expect(otherContent).toHaveClass("pt-5");
+      expect(otherContent.style.paddingTop).toBe("20px");
+      expect(otherContent.contains(otherToolbar)).toBe(false);
+    }
   });
 
   it("marks only the active file tab's preview pane visible", () => {

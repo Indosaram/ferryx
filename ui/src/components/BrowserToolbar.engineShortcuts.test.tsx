@@ -10,7 +10,7 @@ const { invoke } = vi.hoisted(() => ({
   }),
 }));
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => false }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 vi.mock("../lib/browserTauri", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/browserTauri")>()),

@@ -484,9 +484,21 @@ impl ProfileOwnerLock {
         let _ = file.flush();
         #[cfg(unix)]
         {
-            // Remove while holding `flock`; acquirers verify `(dev, ino)` after `flock` so
-            // unlink-while-locked cannot race with a concurrent opener.
-            let _ = fs::remove_file(&self.lock_path);
+            use std::os::unix::fs::MetadataExt;
+            // Remove while holding `flock`, ONLY if the path still points to this exact
+            // non-symlink inode. If the directory was renamed (e.g. during profile deletion) and
+            // a new owner created a fresh lock file at the same path, we must never unlink it.
+            let same_inode = match (file.metadata(), fs::symlink_metadata(&self.lock_path)) {
+                (Ok(held), Ok(on_disk)) => {
+                    !on_disk.file_type().is_symlink()
+                        && held.dev() == on_disk.dev()
+                        && held.ino() == on_disk.ino()
+                }
+                _ => false,
+            };
+            if same_inode {
+                let _ = fs::remove_file(&self.lock_path);
+            }
             unlock_file(&file);
             drop(file);
         }
@@ -707,8 +719,10 @@ pub fn is_safe_profile_dir_segment(segment: &str) -> bool {
 ///
 /// - `"remote-headless"` stays in its existing `<data>/browser-profiles/remote-headless` path
 ///   (never moved or renamed).
-/// - Every other profile uses `cef_profile_dir(data_root, dir_id)` (`<data>/browser-cef/<dir_id>`),
-///   the exact directory the desktop Chromium engine uses.
+/// - Every other profile uses `cef_profile_dir(data_root, dir_id)`
+///   (`<data>/browser-profiles/<dir_id>/chromium`, or `<data>/browser-cef/<dir_id>` when a
+///   pre-existing legacy profile already lives there), the exact directory the desktop Chromium
+///   engine uses.
 pub fn resolve_profile_storage_dir(
     data_root: &Path,
     dir_id: &str,
@@ -777,20 +791,45 @@ pub fn detect_legacy_desktop_browser_data(
             return true;
         }
     }
+    let known_dirs: BTreeSet<&str> = known_profile_dirs.values().map(String::as_str).collect();
     if let Ok(entries) = fs::read_dir(data_root.join("browser-profiles")) {
         for entry in entries.filter_map(Result::ok) {
-            if entry.file_name().to_str() != Some(LEGACY_HEADLESS_PROFILE_ID) {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                return true;
+            };
+            if name_str == LEGACY_HEADLESS_PROFILE_ID
+                || (name_str.starts_with('.') && name_str.contains(".deleting-"))
+            {
+                continue;
+            }
+            if !known_dirs.contains(name_str) {
+                return true;
+            }
+            // A known profile created by the daemon only holds `<id>/chromium` (and possibly an
+            // empty Windows `ferryx-owner.lock` file); any other child entry (such as WebView2
+            // `EBWebView` or WebKitGTK files) indicates pre-existing desktop system-webview data.
+            let Ok(children) = fs::read_dir(entry.path()) else {
+                return true;
+            };
+            if children.filter_map(Result::ok).any(|child| {
+                let child_name = child.file_name();
+                let child_str = child_name.to_str();
+                child_str != Some("chromium") && child_str != Some(PROFILE_OWNER_LOCK_FILE)
+            }) {
                 return true;
             }
         }
     }
-    let known_dirs: BTreeSet<&str> = known_profile_dirs.values().map(String::as_str).collect();
     if let Ok(entries) = fs::read_dir(data_root.join("browser-cef")) {
         for entry in entries.filter_map(Result::ok) {
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 return true;
             };
+            if name_str.starts_with('.') && name_str.contains(".deleting-") {
+                continue;
+            }
             if !known_dirs.contains(name_str) {
                 return true;
             }
@@ -1109,11 +1148,13 @@ mod tests {
         let root = Path::new("/data");
         assert_eq!(
             resolve_profile_storage_dir(root, "default").unwrap(),
-            root.join("browser-cef").join("default")
+            root.join("browser-profiles")
+                .join("default")
+                .join("chromium")
         );
         assert_eq!(
             resolve_profile_storage_dir(root, "work").unwrap(),
-            root.join("browser-cef").join("work")
+            root.join("browser-profiles").join("work").join("chromium")
         );
         assert_eq!(
             resolve_profile_storage_dir(root, LEGACY_HEADLESS_PROFILE_ID).unwrap(),
@@ -1248,5 +1289,38 @@ mod tests {
                 login_state: LoginState::Shared,
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_does_not_unlink_replacement_lock_inode_after_rename() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let profile = root.path().join("work");
+        let staged = root.path().join(".work.deleting-1");
+        let old_lock = ProfileOwnerLock::try_acquire(&profile, ProfileOwnerKind::Desktop, None)
+            .expect("acquire initial lock");
+
+        // Simulate atomic directory rename during delete while old_lock is still held.
+        fs::rename(&profile, &staged).expect("rename profile dir");
+
+        // A concurrent owner recreates the directory and acquires a fresh lock inode at the same path.
+        let new_lock = ProfileOwnerLock::try_acquire(&profile, ProfileOwnerKind::Daemon, None)
+            .expect("acquire replacement lock");
+        let new_lock_path = new_lock.lock_path().to_path_buf();
+        assert!(new_lock_path.exists());
+
+        // Dropping the old lock must NOT unlink the new owner's live lock file.
+        drop(old_lock);
+        assert!(
+            new_lock_path.exists(),
+            "dropping renamed lock must not remove racing owner's lock file"
+        );
+
+        // And a third acquirer must still see the profile as held by new_lock.
+        assert!(matches!(
+            ProfileOwnerLock::try_acquire(&profile, ProfileOwnerKind::Desktop, None),
+            Err(ProfileLockError::Held { .. })
+        ));
+        drop(new_lock);
     }
 }

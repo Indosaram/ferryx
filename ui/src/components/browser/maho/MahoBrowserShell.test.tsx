@@ -30,7 +30,10 @@ vi.mock("./BrowserModeCanvas", () => ({
 }));
 // The mini card mounts a real `BrowserPane` otherwise; these cases are about the shell around it,
 // and the pane's own suite covers the native page surface.
-vi.mock("../../BrowserPane", () => ({ BrowserPane: () => null }));
+vi.mock("../../BrowserPane", () => ({
+  BrowserPane: () => null,
+  dispatchBrowserPaneTool: vi.fn(),
+}));
 vi.mock("./MahoBrowserSidebar", () => ({
   MahoBrowserSidebar: (props: Record<string, unknown>) => {
     shellCaptured.sidebarProps = props;
@@ -837,7 +840,11 @@ describe("Maho browser shell parity wiring", () => {
       expect(host.invoke).toHaveBeenCalledWith("cmd_browser_print", { browserId: "tab-0" });
       expect(host.invoke).toHaveBeenCalledWith("cmd_browser_open_devtools", { browserId: "tab-0" });
       expect(host.invoke).toHaveBeenCalledWith("cmd_browser_open_external", { url: "https://page-0.test" });
-      expect(settingsEvents).toEqual([{ section: "browser", anchor: "browser-engine" }]);
+      expect(host.invoke).toHaveBeenCalledWith("cmd_browser_extensions_open_page", {
+        profile: undefined,
+        page: { kind: "manage" },
+      });
+      expect(settingsEvents).toEqual([]);
     } finally {
       window.removeEventListener(BROWSER_SHORTCUT_EVENT, onShortcut);
       window.removeEventListener(OPEN_SETTINGS_EVENT, onSettings);
@@ -1046,5 +1053,47 @@ describe("Maho browser shell parity wiring", () => {
     canvasOnReload?.("tab-0");
     await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
     expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "Something went wrong." });
+  });
+
+  it("keeps MahoBrowserChatPanel mounted (hidden, visible=false) after closing once opened without taking rightOffset", async () => {
+    const store = seed(1);
+    store.touch("tab-0");
+    store.upsertTab({ browserId: "mini:1", title: "Mini", url: "https://mini.test/" });
+    store.setMini("mini:1");
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    // Before first open, sidebar no longer receives duplicate agent toggle and only mini renders.
+    expect(shellCaptured.sidebarProps?.onToggleAgentPanel).toBeUndefined();
+    expect(shellCaptured.canvasProps?.onOpenExtensions).toBeUndefined();
+    const initialOverlay = shellCaptured.canvasProps?.rightOverlayPane as ReactElement<{ children?: unknown[] }> | null;
+    const initialChildren = Array.isArray(initialOverlay?.props.children)
+      ? (initialOverlay.props.children.filter(Boolean) as ReactElement<Record<string, unknown>>[])
+      : [];
+    expect(initialChildren).toHaveLength(1);
+
+    // Open agent panel via canvas toggle.
+    const onToggleAgentPanel = shellCaptured.canvasProps?.onToggleAgentPanel as (() => void) | undefined;
+    act(() => { onToggleAgentPanel?.(); });
+
+    const openOverlay = shellCaptured.canvasProps?.rightOverlayPane as ReactElement<{ children?: unknown[] }>;
+    const openChildren = (openOverlay.props.children ?? []).filter(Boolean) as ReactElement<Record<string, unknown>>[];
+    expect(openChildren).toHaveLength(2);
+    expect(openChildren[0].props["data-testid"]).toBe("maho-agent-panel-slot");
+    expect(openChildren[0].props.className).toBe("maho-agent-panel-slot");
+    expect((openChildren[0].props.children as ReactElement<{ visible?: boolean }>).props.visible).toBe(true);
+    expect(openChildren[1].props.rightOffset).toBe(MAHO_AGENT_PANEL_WIDTH);
+
+    // Close agent panel: slot stays mounted with `hidden` class, visible=false, and rightOffset=0.
+    act(() => { onToggleAgentPanel?.(); });
+
+    const closedOverlay = shellCaptured.canvasProps?.rightOverlayPane as ReactElement<{ children?: unknown[] }>;
+    const closedChildren = (closedOverlay.props.children ?? []).filter(Boolean) as ReactElement<Record<string, unknown>>[];
+    expect(closedChildren).toHaveLength(2);
+    expect(closedChildren[0].props["data-testid"]).toBe("maho-agent-panel-slot");
+    expect(closedChildren[0].props.className).toBe("hidden");
+    expect(closedChildren[0].props["aria-hidden"]).toBe(true);
+    expect((closedChildren[0].props.children as ReactElement<{ visible?: boolean }>).props.visible).toBe(false);
+    expect(closedChildren[1].props.rightOffset).toBe(0);
   });
 });

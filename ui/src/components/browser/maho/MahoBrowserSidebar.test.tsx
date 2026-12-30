@@ -439,6 +439,16 @@ describe("Pinned and folders", () => {
     expect(screen.queryByTestId("maho-tab-error-fav")).toBeNull();
   });
 
+  it("renders a default fallback icon in the Space header and marks the sidebar top bar as drag region", () => {
+    const store = makeStore();
+    const { container } = sidebar(store);
+
+    expect(container.querySelector(".maho-space-header .maho-space-identity")).not.toBeNull();
+    const topBar = screen.getByRole("toolbar", { name: "Browser navigation" });
+    expect(topBar).toHaveAttribute("data-tauri-drag-region");
+    expect(within(topBar).getByRole("button", { name: "Collapse sidebar" })).toHaveClass("no-drag");
+  });
+
   it("renders the Space icon in the footer dots and the Space header, and retints it from the popover", () => {
     const store = makeStore();
     store.setSpaceIcon(DEFAULT_SPACE_ID, "Rocket");

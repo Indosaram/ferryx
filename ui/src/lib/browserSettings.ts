@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { classifyNavigatorPlatform } from "./platform";
 import { BROWSER_HISTORY_ENABLED_STORAGE_KEY, BROWSER_SETTINGS_STORAGE_KEY } from "./storageKeys";
 
 export type BrowserSearchEngine = "duckduckgo" | "google" | "bing" | "brave";
@@ -182,10 +181,10 @@ export function isBuiltInBrowserProfileId(profileId: string): boolean {
   return BUILT_IN_BROWSER_PROFILE_IDS.has(profileId);
 }
 
-// macOS WebKit has no persistent named data stores; named profiles there need the Chromium engine.
+// Ferryx browser tabs always use Chromium (CEF) across macOS, Windows, and Linux, so named
+// profiles are unconditionally supported on every platform.
 let chromiumEngineAvailable = false;
 
-/** Records whether the Chromium engine is installed; re-renders settings consumers on change. */
 export function setChromiumEngineAvailable(available: boolean): void {
   if (chromiumEngineAvailable === available) return;
   chromiumEngineAvailable = available;
@@ -195,15 +194,13 @@ export function setChromiumEngineAvailable(available: boolean): void {
 }
 
 export function browserNamedProfilesSupported(): boolean {
-  if (typeof navigator === "undefined") return true;
-  return classifyNavigatorPlatform(navigator) !== "macos" || chromiumEngineAvailable;
+  return true;
 }
 
 export function supportedBrowserProfiles(
   settings: BrowserSettingsState = loadBrowserSettings(),
 ): BrowserProfile[] {
-  if (browserNamedProfilesSupported()) return settings.profiles;
-  return settings.profiles.filter((profile) => isBuiltInBrowserProfileId(profile.id));
+  return settings.profiles;
 }
 
 export function resolveSupportedBrowserProfileId(

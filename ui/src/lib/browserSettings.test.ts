@@ -48,15 +48,15 @@ describe("named browser profiles on macOS", () => {
     else delete (navigator as unknown as Record<string, unknown>).userAgent;
   });
 
-  it("hides named profiles until the Chromium engine is installed", () => {
+  it("supports named profiles unconditionally on macOS even before engine availability is reported", () => {
     const settings = normalizeBrowserSettings({
       ...DEFAULT_BROWSER_SETTINGS,
       profiles: [...DEFAULT_BROWSER_SETTINGS.profiles, { id: "work", name: "Work" }],
       defaultProfileId: "work",
     });
-    expect(browserNamedProfilesSupported()).toBe(false);
-    expect(supportedBrowserProfiles(settings).map((profile) => profile.id)).toEqual(["default", "private"]);
-    expect(resolveSupportedBrowserProfileId("work", settings)).toBe("default");
+    expect(browserNamedProfilesSupported()).toBe(true);
+    expect(supportedBrowserProfiles(settings).map((profile) => profile.id)).toEqual(["default", "private", "work"]);
+    expect(resolveSupportedBrowserProfileId("work", settings)).toBe("work");
 
     setChromiumEngineAvailable(true);
 

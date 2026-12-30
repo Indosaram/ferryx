@@ -18,10 +18,10 @@ const READABLE: Record<string, string> = {
   BROWSER_TAB_NOT_FOUND: "This tab is no longer open.",
   WEBVIEW_NOT_FOUND: "This tab is no longer open.",
   BROWSER_CREATE_FAILED: "This tab's page could not be started.",
-  BROWSER_HOST_UNAVAILABLE: "The browser engine for this tab stopped.",
-  BROWSER_UNAVAILABLE: "The browser engine isn't available.",
+  BROWSER_HOST_UNAVAILABLE: "The Chromium (CEF) browser engine is not running or installed yet.",
+  BROWSER_UNAVAILABLE: "The Chromium (CEF) browser engine isn't available.",
   BROWSER_PROFILE_ENGINE_UNAVAILABLE:
-    "This site is set to open in the system engine, which can't use this browser profile here. Open it in the Default profile, or let the site use Chromium.",
+    "Ferryx browser tabs use Chromium (CEF) only. Install or restore the Chromium engine in Settings > Browser.",
   BROWSER_NAVIGATION_FAILED: "This page couldn't complete that action.",
   BROWSER_HISTORY_FAILED: "This tab's history could not be updated.",
   BROWSER_COOKIE_IMPORT_FAILED: "Cookies could not be imported.",
