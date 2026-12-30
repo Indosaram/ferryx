@@ -76,6 +76,8 @@ export function EmailBodyView({
   const [htmlDarkOverride, setHtmlDarkOverride] = useState<boolean | null>(null);
   const htmlDarkMode = htmlDarkOverride ?? appDark;
   const setHtmlDarkMode = (next: boolean) => setHtmlDarkOverride(next === appDark ? null : next);
+  const htmlDarkModeRef = useRef(htmlDarkMode);
+  htmlDarkModeRef.current = htmlDarkMode;
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [iframeHeight, setIframeHeight] = useState(400);
 
@@ -98,6 +100,10 @@ export function EmailBodyView({
     });
   }, [htmlToRender, shouldBlockImages, blockTrackers]);
 
+  // Decouple dark-mode toggles from HTML sanitization/parsing and srcDoc rebuilds:
+  // seed the initial `dark` class from `htmlDarkModeRef.current` so first paint
+  // matches, then flip `documentElement.classList` in-place via the effect below
+  // (and on iframe load) without re-running DOMPurify/DOMParser or reloading `srcDoc`.
   const processedHtmlInfo = useMemo(() => {
     if (!sanitizedHtmlInfo.html) {
       return sanitizedHtmlInfo;
@@ -105,12 +111,12 @@ export function EmailBodyView({
     return {
       ...sanitizedHtmlInfo,
       html: applyIframeThemeAndFont(sanitizedHtmlInfo.html, {
-        isDark: htmlDarkMode,
+        isDark: htmlDarkModeRef.current,
         fontFamily: emailBodyFontFamily,
         fontSize: emailBodyFontSize,
       }),
     };
-  }, [sanitizedHtmlInfo, htmlDarkMode, emailBodyFontFamily, emailBodyFontSize]);
+  }, [sanitizedHtmlInfo, emailBodyFontFamily, emailBodyFontSize]);
 
   // Toggle theme class on the iframe HTML element when htmlDarkMode changes
   useEffect(() => {
@@ -153,6 +159,9 @@ export function EmailBodyView({
     };
 
     const handleLoad = () => {
+      if (iframe.contentDocument && iframe.contentDocument.documentElement) {
+        iframe.contentDocument.documentElement.classList.toggle("dark", htmlDarkModeRef.current);
+      }
       updateHeight();
       if (iframe.contentDocument && iframe.contentDocument.body) {
         if (observer) {

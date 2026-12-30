@@ -29,8 +29,41 @@ pub fn init_database(db_path: &Path) -> Result<Connection, AppError> {
     migrations::run_migrations(&conn)?;
     ensure_filtered_emails_au_trigger(&conn)?;
     ensure_performance_indexes(&conn)?;
+    ensure_email_perf_indexes(&conn)?;
 
     Ok(conn)
+}
+
+fn emails_has_columns(conn: &Connection, columns: &[&str]) -> bool {
+    if !table_exists(conn, "emails") {
+        return false;
+    }
+    columns
+        .iter()
+        .all(|column| column_exists(conn, "emails", column))
+}
+
+/// Idempotently installs covering and partial performance indexes for email
+/// folder counts and body-fetch backfill without colliding with schema
+/// migration version numbers.
+pub fn ensure_email_perf_indexes(conn: &Connection) -> Result<(), AppError> {
+    if emails_has_columns(conn, &["folder_id", "is_read"]) {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_emails_folder_unread_count
+                ON emails(folder_id, is_read);",
+        )?;
+    }
+    if emails_has_columns(
+        conn,
+        &["account_id", "date", "uid", "body_fetched_at", "is_draft"],
+    ) {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_emails_acc_unfetched_date
+                ON emails(account_id, date DESC, uid)
+                WHERE body_fetched_at IS NULL AND is_draft = 0;",
+        )?;
+    }
+    Ok(())
 }
 
 /// Upgrades the legacy unfiltered `emails_au` FTS5 trigger idempotently so
@@ -417,6 +450,7 @@ fn finish_pool_setup(conn: Connection, db_path: &Path) -> Result<SqlitePool, App
     migrations::run_migrations(&conn)?;
     ensure_filtered_emails_au_trigger(&conn)?;
     ensure_performance_indexes(&conn)?;
+    ensure_email_perf_indexes(&conn)?;
 
     // Fold the schema the migrations just wrote into the database file itself.
     // With one long-lived connection nothing else would ever checkpoint, so the

@@ -1522,6 +1522,7 @@ pub extern "C" fn MahoMailDownloadAttachment(
                     move || {
                         std::fs::create_dir_all(&temp_dir)
                             .map_err(|e| MailFfiError::Internal(e.to_string()))?;
+                        crate::host::restrict_to_owner(&temp_dir);
                         Ok::<_, MailFfiError>(file_path.exists())
                     }
                 })
@@ -1602,7 +1603,11 @@ pub extern "C" fn MahoMailDownloadAttachment(
 
                 tokio::task::spawn_blocking({
                     let file_path = file_path.clone();
-                    move || std::fs::write(file_path, raw_data)
+                    move || {
+                        std::fs::write(&file_path, raw_data)?;
+                        crate::host::restrict_to_owner(&file_path);
+                        Ok::<_, std::io::Error>(())
+                    }
                 })
                 .await
                 .map_err(|e| MailFfiError::Internal(e.to_string()))?
