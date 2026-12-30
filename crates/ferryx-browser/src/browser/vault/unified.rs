@@ -186,28 +186,28 @@ impl UnifiedStore {
             .map_or(SaveKind::New, |login| SaveKind::Update { id: login.id }))
     }
 
-    /// Classifies many candidate logins against one broker `items.list` snapshot so bulk
-    /// password imports never issue per-login broker IPC round-trips.
-    pub(crate) fn classify_batch(
+    /// Batch version of [`Self::classify`]: fetches broker metadata once and matches every
+    /// candidate in O(1) via a hash map.
+    pub(crate) fn classify_many(
         &self,
-        items: &[(&CredentialOrigin, &str, &str)],
+        logins: &[NewLogin<'_>],
     ) -> Result<Vec<SaveKind>, VaultError> {
-        if items.is_empty() {
+        if logins.is_empty() {
             return Ok(Vec::new());
         }
         let saved = self.logins()?;
         let mut by_key: HashMap<(&CredentialOrigin, &str), &str> =
             HashMap::with_capacity(saved.len());
-        for login in &saved {
+        for item in &saved {
             by_key
-                .entry((&login.origin, login.username.as_str()))
-                .or_insert(login.id.as_str());
+                .entry((&item.origin, item.username.as_str()))
+                .or_insert(item.id.as_str());
         }
-        Ok(items
+        Ok(logins
             .iter()
-            .map(|(origin, username, _)| {
+            .map(|login| {
                 by_key
-                    .get(&(*origin, *username))
+                    .get(&(login.origin, login.username))
                     .map_or(SaveKind::New, |id| SaveKind::Update {
                         id: (*id).to_owned(),
                     })

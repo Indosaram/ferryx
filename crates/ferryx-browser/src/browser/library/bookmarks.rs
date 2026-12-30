@@ -319,16 +319,28 @@ impl BookmarkStore {
     /// actually changes are stamped, so a move syncs as the few records it touched.
     fn renumber(&mut self, parent_id: &str, order: &[String]) {
         let now = now_ms();
+        let mut folder_idx: HashMap<String, usize> =
+            HashMap::with_capacity(self.tree.folders.len());
+        for (i, folder) in self.tree.folders.iter().enumerate() {
+            folder_idx.entry(folder.id.clone()).or_insert(i);
+        }
+        let mut bookmark_idx: HashMap<String, usize> =
+            HashMap::with_capacity(self.tree.bookmarks.len());
+        for (i, mark) in self.tree.bookmarks.iter().enumerate() {
+            bookmark_idx.entry(mark.id.clone()).or_insert(i);
+        }
         for (index, id) in order.iter().enumerate() {
             let position = u32::try_from(index).unwrap_or(u32::MAX);
-            if let Some(folder) = self.tree.folders.iter_mut().find(|f| &f.id == id) {
+            if let Some(&idx) = folder_idx.get(id) {
+                let folder = &mut self.tree.folders[idx];
                 if folder.parent_id != parent_id || folder.position != position {
                     folder.parent_id = parent_id.to_string();
                     folder.position = position;
                     folder.updated_at = now;
                     folder.device_id.clear();
                 }
-            } else if let Some(mark) = self.tree.bookmarks.iter_mut().find(|b| &b.id == id) {
+            } else if let Some(&idx) = bookmark_idx.get(id) {
+                let mark = &mut self.tree.bookmarks[idx];
                 if mark.parent_id != parent_id || mark.position != position {
                     mark.parent_id = parent_id.to_string();
                     mark.position = position;
@@ -604,6 +616,7 @@ impl BookmarkStore {
         }
         self.tree.bookmarks.reserve(entries.len());
 
+        let now = now_ms();
         let mut added = 0;
         for entry in entries {
             let mut parent = root.to_string();
@@ -617,7 +630,6 @@ impl BookmarkStore {
                 if let Some(existing_id) = folder_by_parent_name.get(&key) {
                     parent = existing_id.clone();
                 } else {
-                    let now = now_ms();
                     let pos_entry = next_pos.entry(parent.clone()).or_insert(0);
                     let position = *pos_entry;
                     *pos_entry = pos_entry.saturating_add(1);
@@ -642,7 +654,6 @@ impl BookmarkStore {
                 continue;
             }
             let title = entry.title.trim();
-            let now = now_ms();
             let pos_entry = next_pos.entry(parent.clone()).or_insert(0);
             let position = *pos_entry;
             *pos_entry = pos_entry.saturating_add(1);

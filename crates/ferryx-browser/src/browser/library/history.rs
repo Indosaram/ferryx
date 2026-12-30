@@ -233,6 +233,11 @@ impl HistoryStore {
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         let mut store = Self { conn };
         store.migrate()?;
+        store.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS tombstones_by_guid ON tombstones(guid);
+             CREATE INDEX IF NOT EXISTS tombstones_by_deleted ON tombstones(deleted_at);
+             CREATE INDEX IF NOT EXISTS visits_by_url_time ON visits(url_id, visited_at DESC);",
+        )?;
         Ok(store)
     }
 
@@ -676,22 +681,33 @@ impl HistoryStore {
 
     /// The live state of one URL by GUID, or its tombstone.
     pub fn sync_get(&self, guid: &str) -> Result<Option<HistoryUrlState>, HistoryError> {
-        let row: Option<(i64, String, Option<String>, u32, i64, String)> = self
-            .conn
-            .query_row(
+        let row: Option<(i64, String, Option<String>, u32, i64, String)> = {
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT id, url, title, visit_count, updated_at, device_id FROM urls WHERE guid = ?1",
-                [guid],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-            )
-            .optional()?;
-        let tombstone: Option<(String, i64, String)> = self
-            .conn
-            .query_row(
+            )?;
+            let found = stmt
+                .query_row([guid], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })
+                .optional()?;
+            found
+        };
+        let tombstone: Option<(String, i64, String)> = {
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT url, deleted_at, device_id FROM tombstones WHERE guid = ?1",
-                [guid],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
+            )?;
+            let found = stmt
+                .query_row([guid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .optional()?;
+            found
+        };
         let Some((id, url, title, visit_count, updated_at, device_id)) = row else {
             return Ok(
                 tombstone.map(|(url, deleted_at, device_id)| HistoryUrlState {
@@ -706,13 +722,14 @@ impl HistoryStore {
                 }),
             );
         };
-        let visits: Vec<i64> = self
-            .conn
-            .prepare(
+        let visits: Vec<i64> = {
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT visited_at FROM visits WHERE url_id = ?1 ORDER BY visited_at DESC LIMIT ?2",
-            )?
-            .query_map(params![id, VISITS_PER_URL], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
+            )?;
+            let rows = stmt.query_map(params![id, VISITS_PER_URL], |row| row.get(0))?;
+            let collected = rows.collect::<Result<Vec<_>, _>>()?;
+            collected
+        };
         Ok(Some(HistoryUrlState {
             guid: guid.to_string(),
             url,
@@ -839,6 +856,9 @@ impl HistoryStore {
 
     /// Bulk insert for importers and the one-time localStorage migration. Returns rows inserted.
     pub fn import(&mut self, visits: &[ImportedVisit]) -> Result<usize, HistoryError> {
+        if visits.is_empty() {
+            return Ok(0);
+        }
         let mut inserted = 0;
         for chunk in visits.chunks(IMPORT_CHUNK_SIZE) {
             let tx = self
@@ -916,6 +936,9 @@ impl HistoryStore {
     /// [`Self::import`] for another browser's history: a visit whose url already has a visit at
     /// the same time is a duplicate and is not added again. Returns (inserted, duplicates).
     pub fn import_new(&mut self, visits: &[ImportedVisit]) -> Result<(usize, usize), HistoryError> {
+        if visits.is_empty() {
+            return Ok((0, 0));
+        }
         let (mut inserted, mut duplicates) = (0, 0);
         for chunk in visits.chunks(IMPORT_CHUNK_SIZE) {
             let tx = self

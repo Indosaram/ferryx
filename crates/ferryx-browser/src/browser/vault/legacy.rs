@@ -207,43 +207,46 @@ impl LegacyStore {
         Ok(SaveKind::New)
     }
 
-    pub(crate) fn classify_batch(
+    /// Batch version of [`Self::classify`]: indexes readable `(origin, username)` entries once
+    /// and decrypts only matching candidates.
+    pub(crate) fn classify_many(
         &self,
-        items: &[(&CredentialOrigin, &str, &str)],
+        logins: &[NewLogin<'_>],
     ) -> Result<Vec<SaveKind>, VaultError> {
-        if items.is_empty() {
+        if logins.is_empty() {
             return Ok(Vec::new());
         }
         let mut by_key: HashMap<(&CredentialOrigin, &str), &StoredItem> =
             HashMap::with_capacity(self.file.items.len());
-        for item in &self.file.items {
-            if !self.is_readable(item) {
-                continue;
-            }
+        for item in self.file.items.iter().filter(|i| self.is_readable(i)) {
             if let Some(username) = self.usernames.get(&item.id) {
                 by_key
                     .entry((&item.origin, username.as_str()))
                     .or_insert(item);
             }
         }
-        let mut results = Vec::with_capacity(items.len());
-        for &(origin, username, password) in items {
-            let Some(&item) = by_key.get(&(origin, username)) else {
-                results.push(SaveKind::New);
-                continue;
+        let mut kinds = Vec::with_capacity(logins.len());
+        for login in logins {
+            let kind = match by_key.get(&(login.origin, login.username)) {
+                None => SaveKind::New,
+                Some(item) => {
+                    let payload = decrypt_item(item, &self.key)?;
+                    if payload.password == login.password {
+                        SaveKind::Unchanged
+                    } else {
+                        SaveKind::Update {
+                            id: item.id.clone(),
+                        }
+                    }
+                }
             };
-            let payload = decrypt_item(item, &self.key)?;
-            if payload.password == password {
-                results.push(SaveKind::Unchanged);
-            } else {
-                results.push(SaveKind::Update {
-                    id: item.id.clone(),
-                });
-            }
+            kinds.push(kind);
         }
-        Ok(results)
+        Ok(kinds)
     }
 
+    /// Seals and appends all new logins in memory and persists once at the end (rolling back all
+    /// in-memory mutations on any seal or persist error).
     pub(crate) fn save_new_batch(
         &mut self,
         logins: &[NewLogin<'_>],
@@ -264,17 +267,15 @@ impl LegacyStore {
         }
         let mut existing: HashSet<(CredentialOrigin, String)> =
             HashSet::with_capacity(self.file.items.len() + logins.len());
-        for item in &self.file.items {
+        for item in self.file.items.iter().filter(|i| self.is_readable(i)) {
             if let Some(username) = self.usernames.get(&item.id) {
                 existing.insert((item.origin.clone(), username.clone()));
             }
         }
-        let prev_len = self.file.items.len();
+        let initial_len = self.file.items.len();
         let mut added_ids: Vec<String> = Vec::with_capacity(logins.len());
-        let mut imported = 0usize;
         let mut skipped_duplicates = 0usize;
         let now = now_ms();
-
         for login in logins {
             if !existing.insert((login.origin.clone(), login.username.to_string())) {
                 skipped_duplicates += 1;
@@ -288,7 +289,7 @@ impl LegacyStore {
             let record = match seal_item(&self.key, (&id, login.origin), &payload) {
                 Ok(record) => record,
                 Err(error) => {
-                    self.file.items.truncate(prev_len);
+                    self.file.items.truncate(initial_len);
                     for added_id in added_ids {
                         self.usernames.remove(&added_id);
                     }
@@ -305,21 +306,18 @@ impl LegacyStore {
             self.usernames
                 .insert(id.clone(), login.username.to_string());
             added_ids.push(id);
-            imported += 1;
         }
-
-        if imported > 0 {
+        if !added_ids.is_empty() {
             if let Err(error) = self.persist() {
-                self.file.items.truncate(prev_len);
+                self.file.items.truncate(initial_len);
                 for added_id in added_ids {
                     self.usernames.remove(&added_id);
                 }
                 return Err(error);
             }
         }
-
         Ok(ImportCounts {
-            imported,
+            imported: added_ids.len(),
             skipped_duplicates,
         })
     }
