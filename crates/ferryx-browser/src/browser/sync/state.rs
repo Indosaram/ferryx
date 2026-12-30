@@ -210,7 +210,6 @@ impl SyncState {
         }
         Ok(map)
     }
-
     /// Persists a batch of `(collection, id, version, hash)` mirror updates and optionally
     /// advances `config.cursor` (when `cursor > config.cursor`) atomically in one `IMMEDIATE`
     /// transaction.
@@ -500,5 +499,103 @@ impl SyncState {
     pub fn set_hlc_clock(&self, clock: &HlcClock) -> Result<(), SyncError> {
         let text = serde_json::to_string(clock).map_err(SyncError::local)?;
         self.set_meta("hlc", &text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_synchronous_normal_and_batched_mirrors_update_cursor_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SyncState::open(&SyncState::default_path(dir.path())).unwrap();
+
+        let sync_mode: i64 = state
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync_mode, 1, "expected PRAGMA synchronous = NORMAL (1)");
+
+        let batch: Vec<(String, String, i64, String)> = (0..1_000)
+            .map(|i| {
+                (
+                    "history".to_string(),
+                    format!("rec-{i}"),
+                    i + 1,
+                    format!("hash-{i}"),
+                )
+            })
+            .collect();
+        state.set_mirrors_batch(&batch, Some(500)).unwrap();
+
+        assert_eq!(state.config().unwrap().cursor, 500);
+        assert_eq!(
+            state.mirror("history", "rec-0").unwrap(),
+            Some((1, "hash-0".to_string()))
+        );
+        assert_eq!(
+            state.mirror("history", "rec-999").unwrap(),
+            Some((1_000, "hash-999".to_string()))
+        );
+
+        // Upserting existing mirrors with a lower cursor must not regress cursor.
+        state
+            .set_mirrors_batch(
+                &[("history".into(), "rec-0".into(), 2, "hash-0-v2".into())],
+                Some(250),
+            )
+            .unwrap();
+        assert_eq!(state.config().unwrap().cursor, 500);
+        assert_eq!(
+            state.mirror("history", "rec-0").unwrap(),
+            Some((2, "hash-0-v2".to_string()))
+        );
+
+        // Single-item API remains compatible.
+        state.set_mirror("bookmarks", "bm-1", 7, "bm-hash").unwrap();
+        assert_eq!(
+            state.mirror("bookmarks", "bm-1").unwrap(),
+            Some((7, "bm-hash".to_string()))
+        );
+    }
+
+    #[test]
+    fn set_mirrors_batch_empty_entries_only_advances_cursor_when_higher() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SyncState::open(&SyncState::default_path(dir.path())).unwrap();
+        state.set_mirrors_batch(&[], None).unwrap();
+        assert_eq!(state.config().unwrap().cursor, 0);
+        state.set_mirrors_batch(&[], Some(42)).unwrap();
+        assert_eq!(state.config().unwrap().cursor, 42);
+        state.set_mirrors_batch(&[], Some(10)).unwrap();
+        assert_eq!(state.config().unwrap().cursor, 42);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_sync_state_set_mirrors_batch_2k() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SyncState::open(&SyncState::default_path(dir.path())).unwrap();
+        let batch: Vec<(String, String, i64, String)> = (0..2_000)
+            .map(|i| {
+                (
+                    "history".to_string(),
+                    format!("rec-{i}"),
+                    i + 1,
+                    format!("sha256-{i:064x}"),
+                )
+            })
+            .collect();
+
+        let start = std::time::Instant::now();
+        state.set_mirrors_batch(&batch, Some(2_000)).unwrap();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(state.config().unwrap().cursor, 2_000);
+        println!(
+            "10WH_BENCH sync_state_set_mirrors_batch_2k records={} elapsed_ms={:.2}",
+            batch.len(),
+            elapsed_ms
+        );
     }
 }
