@@ -642,6 +642,9 @@ pub fn init_encrypted_database_pool(db_path: &Path, key: &str) -> Result<Encrypt
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        ensure_performance_indexes, init_database, init_database_pool, remove_database_files,
+    };
     use rusqlite::Connection;
 
     fn setup_test_db() -> Connection {
