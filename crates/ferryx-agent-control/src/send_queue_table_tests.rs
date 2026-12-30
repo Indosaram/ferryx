@@ -459,7 +459,12 @@ enum Want {
     Failed(&'static str),
     /// Typed exactly once, or not typed and failed with a reason the sender sees.
     TypedOrFailed,
+    /// Not typed: by the bound the row waits naming a reason, and by the turn deadline it fails.
+    HeldThenFailed,
 }
+
+/// The hub's turn deadline: the longest any hold may last before the row fails with its reason.
+const DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Copy)]
 enum Case {
@@ -615,7 +620,7 @@ async fn play(rig: &Rig, case: Case) -> Want {
             rig.unreported("maho");
             pane.show(Screen::Unknown);
             rig.submit("next").await;
-            Want::TypedOrFailed
+            Want::HeldThenFailed
         }
         // sps-fix3 live run 4 (ebb6782e4, 7 min): a /reload typed by hand into the idle pane; the
         // reloaded agent has not named its conversation to the bus, its reporter is silent, and the
@@ -626,14 +631,14 @@ async fn play(rig: &Rig, case: Case) -> Want {
             pane.bus.set_provider_session_id(PANE, None);
             pane.show(Screen::Idle);
             rig.submit("next").await;
-            Want::TypedOrFailed
+            Want::Typed
         }
         // A trust, login or update screen at start: never typed into.
         Case::BootAsksFirst(screen) => {
             rig.unreported("claude");
             pane.show(screen);
             rig.submit("next").await;
-            Want::TypedOrFailed
+            Want::HeldThenFailed
         }
         // A question or approval is open: never typed into.
         Case::PromptOpen(screen) => {
@@ -693,7 +698,7 @@ async fn play(rig: &Rig, case: Case) -> Want {
             *pane.transcript.lock() = Transcript::Unreadable;
             pane.show(Screen::Unknown);
             rig.submit("next").await;
-            Want::TypedOrFailed
+            Want::HeldThenFailed
         }
         // A turn runs ten minutes with its transcript unreadable, shown by the screen streaming
         // (silent reporter) or by a fresh working report (screen unknown), then ends: the row
@@ -798,6 +803,12 @@ fn verdict(rig: &Rig, want: Want) -> Option<String> {
             SendStatus::Queued { reason } if typed == 0 && reasons.contains(&reason) => {}
             other => problems.push(format!("want held {reasons:?}: typed {typed}x, row {other:?}")),
         },
+        Want::HeldThenFailed => match &status {
+            SendStatus::Failed { .. } if typed == 0 => {}
+            other => problems.push(format!(
+                "not failed by the deadline: typed {typed}x, row {other:?}"
+            )),
+        },
         Want::TypedOrFailed => match &status {
             SendStatus::Sent { .. } if typed == 1 => {}
             SendStatus::Failed { .. } if typed == 0 => {}
@@ -818,6 +829,15 @@ async fn run_case(case: Case) -> Option<String> {
     let want = play(&rig, case).await;
     pass(BOUND).await;
     settle().await;
+    if matches!(want, Want::HeldThenFailed) {
+        let status = rig.status("next");
+        rig.expect(
+            rig.typed("next").is_empty() && matches!(status, SendStatus::Queued { .. }),
+            &format!("by the bound the row must wait naming its reason: {status:?}"),
+        );
+        pass(DEADLINE).await;
+        settle().await;
+    }
     verdict(&rig, want).map(|problem| format!("{case:?}: {problem}"))
 }
 
@@ -945,29 +965,74 @@ async fn play_state(rig: &Rig, evidence: Evidence, shown: Shown, reporter: Repor
     });
 }
 
-/// By the bound the row is typed once, or failed with its reason; it may only still wait while a
-/// turn is proven running (the screen shows it streaming), and then it says AGENT_BUSY.
-fn state_verdict(rig: &Rig, evidence: Evidence, shown: Shown, reporter: Reporter) -> Option<String> {
-    let mut problems = rig.problems.lock().clone();
-    problems.extend(typing_violations(rig));
-    let typed = rig.typed("next").len();
-    let proven_running = matches!(shown, Shown::Busy);
-    match rig.status("next") {
-        SendStatus::Sent { .. } if typed == 1 => {}
-        SendStatus::Failed { .. } if typed == 0 => {}
-        SendStatus::Queued {
-            reason: QueueReason::AgentBusy,
-        } if typed == 0 && proven_running => {}
-        other => problems.push(format!(
-            "survived the bound neither typed nor failed (no proven running turn): typed {typed}x, row {other:?}"
-        )),
+/// The coordinator's ruling for every state, judged by the bound after the state played:
+/// - the screen reads idle: the screen wins, typed once;
+/// - the screen reads busy: held AGENT_BUSY; once the turn ends, typed once within a bound;
+/// - the screen is unknown with no readable transcript and no fresh report: held naming its
+///   reason, failed by the turn deadline, never typed;
+/// - the screen is unknown with a readable transcript or a fresh report: typed once or failed.
+async fn judge_state(rig: &Rig, evidence: Evidence, shown: Shown, reporter: Reporter) -> Vec<String> {
+    let pane = &rig.pane;
+    let mut problems = Vec::new();
+    let typed = |rig: &Rig| rig.typed("next").len();
+    match shown {
+        Shown::Idle => {
+            if typed(rig) != 1 || !matches!(rig.status("next"), SendStatus::Sent { .. }) {
+                problems.push(format!("idle screen: not typed once: {:?}", rig.status("next")));
+            }
+        }
+        Shown::Busy => {
+            let status = rig.status("next");
+            if typed(rig) != 0
+                || !matches!(status, SendStatus::Queued { reason: QueueReason::AgentBusy })
+            {
+                problems.push(format!("busy screen: must wait AGENT_BUSY: {status:?}"));
+            }
+            if !matches!(evidence, Evidence::Unreadable) {
+                *pane.transcript.lock() = Transcript::Over;
+            }
+            pane.show(Screen::Idle);
+            if matches!(reporter, Reporter::Fresh) {
+                pane.provider(AgentControlState::Idle);
+            }
+            pass(BOUND).await;
+            settle().await;
+            if typed(rig) != 1 || !matches!(rig.status("next"), SendStatus::Sent { .. }) {
+                problems.push(format!(
+                    "turn ended: not typed once within a bound: {:?}",
+                    rig.status("next")
+                ));
+            }
+        }
+        Shown::Unknown
+            if matches!(evidence, Evidence::Readable) || matches!(reporter, Reporter::Fresh) =>
+        {
+            match rig.status("next") {
+                SendStatus::Sent { .. } if typed(rig) == 1 => {}
+                SendStatus::Failed { .. } if typed(rig) == 0 => {}
+                other => problems.push(format!("neither typed nor failed: {other:?}")),
+            }
+        }
+        Shown::Unknown => {
+            let status = rig.status("next");
+            if typed(rig) != 0 || !matches!(status, SendStatus::Queued { .. }) {
+                problems.push(format!("unknown screen: must wait naming its reason: {status:?}"));
+            }
+            pass(DEADLINE).await;
+            settle().await;
+            if typed(rig) != 0 || !matches!(rig.status("next"), SendStatus::Failed { .. }) {
+                problems.push(format!(
+                    "unknown screen: not failed by the deadline: {:?}",
+                    rig.status("next")
+                ));
+            }
+        }
     }
-    (!problems.is_empty())
-        .then(|| format!("{evidence:?} x {shown:?} x {reporter:?}: {}", problems.join("; ")))
+    problems
 }
 
-/// Every evidence state, not only the rows above: no accepted message outlives the bound without
-/// being typed or failed with its reason, except while a proven running turn holds it.
+/// Every evidence state, not only the rows above, judged by the coordinator's ruling
+/// ([`judge_state`]): no accepted message waits for ever.
 #[test]
 fn no_accepted_message_outlives_the_bound_in_any_evidence_state() {
     let mut failures = Vec::new();
@@ -986,7 +1051,12 @@ fn no_accepted_message_outlives_the_bound_in_any_evidence_state() {
                     play_state(&rig, evidence, shown, reporter).await;
                     pass(BOUND).await;
                     settle().await;
-                    state_verdict(&rig, evidence, shown, reporter)
+                    let mut problems = rig.problems.lock().clone();
+                    problems.extend(judge_state(&rig, evidence, shown, reporter).await);
+                    problems.extend(typing_violations(&rig));
+                    (!problems.is_empty()).then(|| {
+                        format!("{evidence:?} x {shown:?} x {reporter:?}: {}", problems.join("; "))
+                    })
                 });
                 failures.extend(failure);
             }
