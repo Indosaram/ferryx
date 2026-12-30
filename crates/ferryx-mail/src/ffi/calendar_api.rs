@@ -4614,7 +4614,8 @@ pub(crate) fn ensure_calendar_perf_indexes(db: &rusqlite::Connection) -> rusqlit
 
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_calendar_events_conflict
-             ON calendar_events(account_id, all_day, dtend, dtstart);
+             ON calendar_events(account_id, dtend, dtstart)
+             WHERE all_day = 0;
          CREATE INDEX IF NOT EXISTS idx_calendar_events_account_dtstart
              ON calendar_events(account_id, dtstart);",
     )?;
