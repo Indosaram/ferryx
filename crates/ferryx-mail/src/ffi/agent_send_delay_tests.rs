@@ -20,6 +20,7 @@ fn request(subject: &str) -> ComposeEmailRequest {
         body_html: None,
         read_receipt: None,
         attachments: None,
+        preserve_attachments: false,
         in_reply_to: None,
         references: None,
     }

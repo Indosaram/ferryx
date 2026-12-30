@@ -75,12 +75,12 @@ function readFileAsBase64(file: File): Promise<string> {
         reject(new Error(i18next.t("compose.attachmentReadFailed", { name: file.name })));
         return;
       }
-      const encoded = reader.result.split(",")[1];
-      if (encoded === undefined) {
+      const commaIdx = reader.result.indexOf(",");
+      if (commaIdx === -1) {
         reject(new Error(i18next.t("compose.attachmentEncodeFailed", { name: file.name })));
         return;
       }
-      resolve(encoded);
+      resolve(reader.result.slice(commaIdx + 1));
     };
 
     reader.onerror = () => {

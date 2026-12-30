@@ -378,6 +378,67 @@ pub extern "C" fn MahoMailImportEmlContent(
     })
 }
 
+fn insert_email_cached(
+    db: &rusqlite::Connection,
+    email: &Email,
+) -> std::result::Result<(), ferryx_mail_core::error::AppError> {
+    let mut stmt = db.prepare_cached(
+        "INSERT INTO emails
+            (id, account_id, folder_id, uid, message_id, in_reply_to, subject,
+             from_address, from_name, to_addresses, cc_addresses, bcc_addresses,
+             date, snippet, is_read, is_starred, is_draft, has_attachments,
+             body_text, body_html, raw_size, created_at, body_fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+    )?;
+    stmt.execute(rusqlite::params![
+        email.id,
+        email.account_id,
+        email.folder_id,
+        email.uid,
+        email.message_id,
+        email.in_reply_to,
+        email.subject,
+        email.from_address,
+        email.from_name,
+        email.to_addresses,
+        email.cc_addresses,
+        email.bcc_addresses,
+        email.date,
+        email.snippet,
+        email.is_read,
+        email.is_starred,
+        email.is_draft,
+        email.has_attachments,
+        email.body_text,
+        email.body_html,
+        email.raw_size,
+        email.created_at,
+        email.body_fetched_at,
+    ])?;
+    Ok(())
+}
+
+fn load_existing_message_ids(
+    db: &rusqlite::Connection,
+    account_id: &str,
+    folder_id: &str,
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT message_id FROM emails WHERE account_id = ?1 AND folder_id = ?2 AND message_id != ''",
+    ) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![account_id, folder_id], |row| {
+            row.get::<_, String>(0)
+        }) {
+            for id in rows.flatten() {
+                ids.insert(id);
+            }
+        }
+    }
+    ids
+}
+
 #[no_mangle]
 pub extern "C" fn MahoMailImportMboxContent(
     content_base64: *const c_char,
@@ -399,26 +460,35 @@ pub extern "C" fn MahoMailImportMboxContent(
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
                 use base64::Engine;
+                const MBOX_TX_BATCH_SIZE: u32 = 250;
+
                 let raw = base64::prelude::BASE64_STANDARD.decode(&b64).map_err(|e| {
                     MailFfiError::Internal(format!("Failed to decode base64 MBOX: {}", e))
                 })?;
-                let reader = BufReader::new(raw.as_slice());
+                let mut reader = BufReader::new(raw.as_slice());
 
                 let mut imported = 0u32;
                 let mut skipped = 0u32;
                 let mut failed = 0u32;
                 let mut errors: Vec<String> = Vec::new();
                 let mut current_message: Vec<u8> = Vec::new();
+                let mut line_buf: Vec<u8> = Vec::new();
                 let mut message_index = 0u32;
+                let mut tx_open = false;
+                let mut tx_count = 0u32;
 
                 let db = ctx
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                let mut seen_message_ids = load_existing_message_ids(&db, &account_id, &folder_id);
 
                 let process_message = |msg_bytes: &[u8],
                                        idx: u32,
                                        db: &rusqlite::Connection,
+                                       seen_ids: &mut std::collections::HashSet<String>,
+                                       tx_open: &mut bool,
+                                       tx_count: &mut u32,
                                        errors: &mut Vec<String>,
                                        imported: &mut u32,
                                        skipped: &mut u32,
@@ -428,12 +498,33 @@ pub extern "C" fn MahoMailImportMboxContent(
                     }
                     match parse_eml_bytes(msg_bytes, &account_id, &folder_id) {
                         Ok(email) => {
-                            if message_id_exists(db, &email.message_id, &account_id, &folder_id) {
+                            if !email.message_id.is_empty() && seen_ids.contains(&email.message_id)
+                            {
                                 *skipped += 1;
                                 return;
                             }
-                            match insert_email(db, &email) {
-                                Ok(()) => *imported += 1,
+                            if !*tx_open {
+                                if db.execute_batch("BEGIN IMMEDIATE;").is_ok() {
+                                    *tx_open = true;
+                                    *tx_count = 0;
+                                }
+                            }
+                            match insert_email_cached(db, &email) {
+                                Ok(()) => {
+                                    if !email.message_id.is_empty() {
+                                        seen_ids.insert(email.message_id);
+                                    }
+                                    *imported += 1;
+                                    if *tx_open {
+                                        *tx_count += 1;
+                                        if *tx_count >= MBOX_TX_BATCH_SIZE {
+                                            if db.execute_batch("COMMIT;").is_ok() {
+                                                *tx_open = false;
+                                                *tx_count = 0;
+                                            }
+                                        }
+                                    }
+                                }
                                 Err(e) => {
                                     *failed += 1;
                                     let msg =
@@ -453,8 +544,12 @@ pub extern "C" fn MahoMailImportMboxContent(
                 };
 
                 crate::ffi::emit_import_progress_event(&account_id, "started", 0, 0, 0, None);
-                for line_result in reader.lines() {
-                    let line = line_result.map_err(|e| {
+                loop {
+                    line_buf.clear();
+                    let bytes_read = reader.read_until(b'\n', &mut line_buf).map_err(|e| {
+                        if tx_open {
+                            let _ = db.execute_batch("COMMIT;");
+                        }
                         crate::ffi::emit_import_progress_event(
                             &account_id,
                             "error",
@@ -465,11 +560,22 @@ pub extern "C" fn MahoMailImportMboxContent(
                         );
                         MailFfiError::Internal(format!("Failed to read line: {}", e))
                     })?;
-                    if line.starts_with("From ") && !current_message.is_empty() {
+                    if bytes_read == 0 {
+                        break;
+                    }
+                    // Strip trailing LF and optional CR without allocating a String.
+                    let mut line = line_buf.as_slice();
+                    if let Some(rest) = line.strip_suffix(b"\n") {
+                        line = rest.strip_suffix(b"\r").unwrap_or(rest);
+                    }
+                    if line.starts_with(b"From ") && !current_message.is_empty() {
                         process_message(
                             &current_message,
                             message_index,
                             &db,
+                            &mut seen_message_ids,
+                            &mut tx_open,
+                            &mut tx_count,
                             &mut errors,
                             &mut imported,
                             &mut skipped,
@@ -488,12 +594,12 @@ pub extern "C" fn MahoMailImportMboxContent(
                         }
                         current_message.clear();
                     } else {
-                        let unescaped = if line.starts_with(">From ") {
+                        let unescaped = if line.starts_with(b">From ") {
                             &line[1..]
                         } else {
-                            &line
+                            line
                         };
-                        current_message.extend_from_slice(unescaped.as_bytes());
+                        current_message.extend_from_slice(unescaped);
                         current_message.push(b'\n');
                     }
                 }
@@ -503,12 +609,20 @@ pub extern "C" fn MahoMailImportMboxContent(
                         &current_message,
                         message_index,
                         &db,
+                        &mut seen_message_ids,
+                        &mut tx_open,
+                        &mut tx_count,
                         &mut errors,
                         &mut imported,
                         &mut skipped,
                         &mut failed,
                     );
                     message_index += 1;
+                }
+
+                if tx_open {
+                    db.execute_batch("COMMIT;")
+                        .map_err(|e| MailFfiError::Core(e.into()))?;
                 }
 
                 crate::ffi::emit_import_progress_event(
@@ -882,5 +996,117 @@ mod ulw_t11b_tests {
     fn multibyte_id_is_char_boundary_safe() {
         let s = safe_id_prefix("日本語ですよかね", 8);
         assert_eq!(s.chars().count(), 8);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod w3_mbox_perf_tests {
+    use super::*;
+    use base64::Engine as _;
+    use std::ffi::{CStr, CString};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    struct Capture(Arc<(Mutex<Option<(bool, String)>>, Condvar)>);
+    impl Capture {
+        fn new() -> Self {
+            Self(Arc::new((Mutex::new(None), Condvar::new())))
+        }
+        fn as_user_data(&self) -> *mut c_void {
+            Arc::into_raw(self.0.clone()) as *mut c_void
+        }
+        fn wait(&self, timeout_ms: u64) -> Option<(bool, String)> {
+            let (lock, cvar) = &*self.0;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_millis(timeout_ms), |v| v.is_none())
+                .unwrap();
+            guard.clone()
+        }
+    }
+    unsafe extern "C" fn capture_cb(user_data: *mut c_void, ok: bool, payload: *const c_char) {
+        let pair = Arc::from_raw(user_data as *const (Mutex<Option<(bool, String)>>, Condvar));
+        let text = if payload.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(payload).to_string_lossy().into_owned()
+        };
+        let (lock, cvar) = &*pair;
+        *lock.lock().unwrap() = Some((ok, text));
+        cvar.notify_all();
+    }
+
+    #[test]
+    fn mbox_import_batches_dedupes_and_handles_non_utf8() {
+        let _ctx_guard = crate::test_support::global_ctx_guard();
+        let _rt = crate::runtime::runtime().expect("runtime");
+        let pool = crate::test_support::pool_with_seeded_data();
+        let ctx = crate::test_support::ctx_arc(pool);
+        let _ = crate::state::set_ctx(ctx.clone());
+
+        let mut mbox = Vec::new();
+        mbox.extend_from_slice(
+            b"From sender@example.test Mon Dec 30 00:00:00 2026\r\nMessage-ID: <dup1@test>\r\nSubject: First\r\nFrom: a@example.test\r\n\r\n>From quoted line\r\nCafe ",
+        );
+        // Invalid UTF-8 byte (ISO-8859-1 'é') must not abort import.
+        mbox.push(0xE9);
+        mbox.extend_from_slice(
+            b"\r\nFrom sender@example.test Mon Dec 30 00:00:01 2026\r\nMessage-ID: <dup1@test>\r\nSubject: Duplicate\r\nFrom: a@example.test\r\n\r\nDup body\r\nFrom sender@example.test Mon Dec 30 00:00:02 2026\r\nMessage-ID: <uniq2@test>\r\nSubject: Second\r\nFrom: b@example.test\r\n\r\nSecond body\r\n",
+        );
+
+        let b64 = CString::new(base64::prelude::BASE64_STANDARD.encode(&mbox)).unwrap();
+        let acc = CString::new("acc1").unwrap();
+        let folder = CString::new("fold1").unwrap();
+        let c = Capture::new();
+        assert!(MahoMailImportMboxContent(
+            b64.as_ptr(),
+            acc.as_ptr(),
+            folder.as_ptr(),
+            Some(capture_cb),
+            c.as_user_data(),
+        ));
+        let (ok, payload) = c.wait(10_000).unwrap();
+        assert!(ok, "{payload}");
+        let res: ImportResult = serde_json::from_str(&payload).unwrap();
+        assert_eq!(res.imported, 2);
+        assert_eq!(res.skipped, 1);
+        assert_eq!(res.failed, 0);
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_w3_mbox_import_1000() {
+        let _ctx_guard = crate::test_support::global_ctx_guard();
+        let _rt = crate::runtime::runtime().expect("runtime");
+        let pool = crate::test_support::pool_with_seeded_data();
+        let ctx = crate::test_support::ctx_arc(pool);
+        let _ = crate::state::set_ctx(ctx);
+
+        let mut mbox = Vec::new();
+        for i in 0..1000 {
+            mbox.extend_from_slice(
+                format!(
+                    "From s@example.test Mon Dec 30 00:00:00 2026\nMessage-ID: <m{i}@test>\nSubject: Msg {i}\nFrom: s@example.test\n\nBody text for message {i}\n"
+                )
+                .as_bytes(),
+            );
+        }
+        let b64 = CString::new(base64::prelude::BASE64_STANDARD.encode(&mbox)).unwrap();
+        let acc = CString::new("acc1").unwrap();
+        let folder = CString::new("fold1").unwrap();
+        let start = std::time::Instant::now();
+        let c = Capture::new();
+        assert!(MahoMailImportMboxContent(
+            b64.as_ptr(),
+            acc.as_ptr(),
+            folder.as_ptr(),
+            Some(capture_cb),
+            c.as_user_data(),
+        ));
+        let (ok, payload) = c.wait(30_000).unwrap();
+        assert!(ok, "{payload}");
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("10WH_BENCH mbox_import_1000 elapsed_ms={elapsed_ms:.3}");
     }
 }

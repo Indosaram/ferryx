@@ -12,7 +12,7 @@ use crate::error::{MailFfiError, Result};
 use crate::state::{AppCtx, SyncRegistry, WorkerHandle};
 use ferryx_mail_core::mailbox::{MailboxBackend, MessageRef};
 
-const BACKFILL_BATCH_SIZE: i64 = 10;
+const BACKFILL_BATCH_SIZE: i64 = 50;
 const BACKFILL_DELAY: Duration = Duration::from_millis(100);
 const SUPERVISOR_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
@@ -195,7 +195,7 @@ fn backfill_batch_with_connector<B: Into<Box<dyn MailboxBackend>>>(
     if emails.is_empty() {
         return Ok(0);
     }
-    let identities = ctx.with_db(|conn| {
+    let mut identities = ctx.with_db(|conn| {
         emails
             .into_iter()
             .map(|(email_id, folder_path, uid)| -> Result<_> {
@@ -224,19 +224,29 @@ fn backfill_batch_with_connector<B: Into<Box<dyn MailboxBackend>>>(
             })
             .collect::<Result<Vec<_>>>()
     })?;
+    // Group by folder so `folder_epoch()` (which sends IMAP `SELECT`) runs once per folder
+    // transition instead of once per email.
+    identities.sort_by(|a, b| a.2.cmp(&b.2));
     // Outside the lease: an OAuth2 refresh is an HTTP round trip (B6).
     let resolved = resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, worker.account_id)?;
     let mut client: Box<dyn MailboxBackend> = connect(&resolved)?.into();
     let result = (|| -> Result<usize> {
         let mut fetched = 0usize;
+        let mut checked_folder_epoch: Option<(String, u32)> = None;
         for (email_id, folder_id, folder_path, message, epoch) in identities {
             if worker.stop.load(Ordering::SeqCst) {
                 break;
             }
-            if client.folder_epoch(&folder_path)? != epoch {
-                return Err(MailFfiError::Internal(
-                    "mailbox epoch changed before body fetch".into(),
-                ));
+            let epoch_already_verified = checked_folder_epoch
+                .as_ref()
+                .is_some_and(|(f, e)| f == &folder_path && *e == epoch);
+            if !epoch_already_verified {
+                if client.folder_epoch(&folder_path)? != epoch {
+                    return Err(MailFfiError::Internal(
+                        "mailbox epoch changed before body fetch".into(),
+                    ));
+                }
+                checked_folder_epoch = Some((folder_path.clone(), epoch));
             }
             let body = client.fetch_body(&folder_path, &message)?;
             let uid = message.uid;

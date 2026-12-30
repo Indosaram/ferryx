@@ -22,6 +22,23 @@ fn attachment_cache_dir(ctx: &crate::state::AppCtx) -> Result<PathBuf> {
     Ok(mail_root.join("AttachmentCache"))
 }
 
+fn attachment_cache_path(
+    cache_dir: &std::path::Path,
+    account_id: &str,
+    folder_id: &str,
+    folder_path: &str,
+    epoch: i64,
+    uid: u32,
+    part_id: &str,
+    filename: &str,
+) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let safe_filename = filename.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let identity = serde_json::to_vec(&(account_id, folder_id, folder_path, epoch, uid, part_id))?;
+    let cache_key = format!("{:x}_{}", Sha256::digest(identity), safe_filename);
+    Ok(cache_dir.join(cache_key))
+}
+
 /// Runs one synchronous SQLite step on Tokio's blocking pool so async compose
 /// and outbox tasks never acquire the global pool mutex or perform disk I/O on
 /// a runtime worker thread.
@@ -47,6 +64,10 @@ pub struct ComposeEmailRequest {
     pub body_html: Option<String>,
     pub read_receipt: Option<bool>,
     pub attachments: Option<Vec<ferryx_mail_core::smtp_client::ComposeAttachment>>,
+    /// When true on `MahoMailUpdateDraft`, preserve stored `has_attachments` and
+    /// `draft_attachments_json` without re-sending or re-serializing multi-MB payloads.
+    #[serde(default)]
+    pub preserve_attachments: bool,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
 }
@@ -657,7 +678,6 @@ pub(crate) async fn send_now(
     let body_html = request.body_html.clone();
     let from = creds.email.clone();
     let use_xoauth2 = matches!(&creds.auth, ImapAuth::OAuth2 { .. });
-    let attachments = request.attachments.clone().unwrap_or_default();
     let read_receipt_to = if request.read_receipt.unwrap_or(false) {
         Some(creds.email.clone())
     } else {
@@ -677,7 +697,7 @@ pub(crate) async fn send_now(
         request.in_reply_to.clone(),
         request.references.clone(),
         read_receipt_to.clone(),
-        attachments.clone(),
+        request.attachments.clone().unwrap_or_default(),
         None,
     )
     .await
@@ -721,7 +741,7 @@ pub(crate) async fn send_now(
                     request.in_reply_to.clone(),
                     request.references.clone(),
                     read_receipt_to,
-                    attachments,
+                    request.attachments.clone().unwrap_or_default(),
                     None,
                 )
                 .await
@@ -786,11 +806,9 @@ pub extern "C" fn MahoMailSaveDraft(
         let Ok(raw) = c_string(request_json, "request_json") else {
             return false;
         };
-        let Ok(request) = serde_json::from_str::<ComposeEmailRequest>(&raw) else {
-            return false;
-        };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
+                let request: ComposeEmailRequest = serde_json::from_str(&raw)?;
                 let conn = ctx
                     .pool
                     .get()
@@ -873,11 +891,9 @@ pub extern "C" fn MahoMailUpdateDraft(
         let Ok(raw) = c_string(request_json, "request_json") else {
             return false;
         };
-        let Ok(request) = serde_json::from_str::<ComposeEmailRequest>(&raw) else {
-            return false;
-        };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
+                let request: ComposeEmailRequest = serde_json::from_str(&raw)?;
                 let conn = ctx
                     .pool
                     .get()
@@ -888,48 +904,76 @@ pub extern "C" fn MahoMailUpdateDraft(
                     .cc
                     .as_ref()
                     .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()));
-                let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-                let has_attachments: i32 =
-                    if request.attachments.as_ref().is_some_and(|a| !a.is_empty()) {
-                        1
-                    } else {
-                        0
-                    };
-                let draft_attachments_json: Option<String> = request
-                    .attachments
+                let bcc_json = request
+                    .bcc
                     .as_ref()
-                    .filter(|a| !a.is_empty())
-                    .and_then(|a| serde_json::to_string(a).ok());
+                    .map(serde_json::to_string)
+                    .transpose()?;
+                let snippet: String = request.subject.chars().take(100).collect();
+                let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-                conn.execute(
-                    "UPDATE emails SET subject = ?1, to_addresses = ?2, cc_addresses = ?3,
-                     body_text = ?4, body_html = ?5, snippet = ?6, date = ?7,
-                     has_attachments = ?8, draft_attachments_json = ?9,
-                     bcc_addresses = ?12, in_reply_to = ?13, email_references = ?14,
-                     read_receipt = ?15, body_fetched_at = ?7
-                     WHERE id = ?10 AND is_draft = 1 AND account_id = ?11",
-                    rusqlite::params![
-                        request.subject,
-                        to_json,
-                        cc_json,
-                        request.body_text,
-                        request.body_html,
-                        request.subject.chars().take(100).collect::<String>(),
-                        now,
-                        has_attachments,
-                        draft_attachments_json,
-                        draft_id,
-                        request.account_id,
-                        request
-                            .bcc
-                            .as_ref()
-                            .map(serde_json::to_string)
-                            .transpose()?,
-                        request.in_reply_to,
-                        request.references,
-                        request.read_receipt,
-                    ],
-                )?;
+                if request.preserve_attachments {
+                    conn.execute(
+                        "UPDATE emails SET subject = ?1, to_addresses = ?2, cc_addresses = ?3,
+                         body_text = ?4, body_html = ?5, snippet = ?6, date = ?7,
+                         bcc_addresses = ?10, in_reply_to = ?11, email_references = ?12,
+                         read_receipt = ?13, body_fetched_at = ?7
+                         WHERE id = ?8 AND is_draft = 1 AND account_id = ?9",
+                        rusqlite::params![
+                            request.subject,
+                            to_json,
+                            cc_json,
+                            request.body_text,
+                            request.body_html,
+                            snippet,
+                            now,
+                            draft_id,
+                            request.account_id,
+                            bcc_json,
+                            request.in_reply_to,
+                            request.references,
+                            request.read_receipt,
+                        ],
+                    )?;
+                } else {
+                    let has_attachments: i32 =
+                        if request.attachments.as_ref().is_some_and(|a| !a.is_empty()) {
+                            1
+                        } else {
+                            0
+                        };
+                    let draft_attachments_json: Option<String> = request
+                        .attachments
+                        .as_ref()
+                        .filter(|a| !a.is_empty())
+                        .and_then(|a| serde_json::to_string(a).ok());
+
+                    conn.execute(
+                        "UPDATE emails SET subject = ?1, to_addresses = ?2, cc_addresses = ?3,
+                         body_text = ?4, body_html = ?5, snippet = ?6, date = ?7,
+                         has_attachments = ?8, draft_attachments_json = ?9,
+                         bcc_addresses = ?12, in_reply_to = ?13, email_references = ?14,
+                         read_receipt = ?15, body_fetched_at = ?7
+                         WHERE id = ?10 AND is_draft = 1 AND account_id = ?11",
+                        rusqlite::params![
+                            request.subject,
+                            to_json,
+                            cc_json,
+                            request.body_text,
+                            request.body_html,
+                            snippet,
+                            now,
+                            has_attachments,
+                            draft_attachments_json,
+                            draft_id,
+                            request.account_id,
+                            bcc_json,
+                            request.in_reply_to,
+                            request.references,
+                            request.read_receipt,
+                        ],
+                    )?;
+                }
                 Ok("{}".to_string())
             })
         })
@@ -1461,19 +1505,16 @@ pub extern "C" fn MahoMailDownloadAttachment(
                 })
                 .await?;
                 let message = MessageRef { uid, remote_id };
-                let safe_filename =
-                    filename.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-                use sha2::{Digest, Sha256};
-                let identity = serde_json::to_vec(&(
+                let file_path = attachment_cache_path(
+                    &temp_dir,
                     &account_id,
                     &folder_id,
                     &folder_path,
                     epoch,
                     uid,
                     &part_id,
-                ))?;
-                let cache_key = format!("{:x}_{}", Sha256::digest(identity), safe_filename);
-                let file_path = temp_dir.join(&cache_key);
+                    &filename,
+                )?;
 
                 let cached = tokio::task::spawn_blocking({
                     let temp_dir = temp_dir.clone();
@@ -1691,6 +1732,7 @@ mod tests {
             body_html: Some("<p>Draft body html</p>".to_string()),
             read_receipt: None,
             attachments: None,
+            preserve_attachments: false,
             in_reply_to: Some("<msg1@example.com>".to_string()),
             references: None,
         };
@@ -1760,6 +1802,7 @@ mod tests {
             body_html: None,
             read_receipt: None,
             attachments: None,
+            preserve_attachments: false,
             in_reply_to: None,
             references: None,
         };
@@ -2072,52 +2115,132 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
             Box::pin(async move {
                 // The connection guard is `!Send`: taken per database step so it
                 // is never held across the IMAP fetches below.
-                let (folder_path, remote_id, attachment_metas) = with_db_blocking(&ctx, {
-                    let folder_id = request.folder_id.clone();
-                    let account_id = request.account_id.clone();
-                    let email_uid = request.email_uid;
-                    move |conn| {
-                        let folder_path: String = conn
-                            .query_row(
-                                "SELECT path FROM folders WHERE id = ?1",
-                                [&folder_id],
-                                |row| row.get(0),
-                            )
-                            .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                let (folder_path, folder_epoch, remote_id, attachment_metas) = with_db_blocking(
+                    &ctx,
+                    {
+                        let folder_id = request.folder_id.clone();
+                        let account_id = request.account_id.clone();
+                        let email_uid = request.email_uid;
+                        move |conn| {
+                            let (folder_path, folder_epoch): (String, Option<i64>) = conn
+                                .query_row(
+                                    "SELECT path, uid_validity FROM folders WHERE id = ?1",
+                                    [&folder_id],
+                                    |row| Ok((row.get(0)?, row.get(1)?)),
+                                )
+                                .map_err(|e| {
+                                    MailFfiError::Core(ferryx_mail_core::error::AppError::Database(
+                                        e,
+                                    ))
+                                })?;
 
-                        let (email_id, remote_id): (String, Option<String>) = conn.query_row(
-                            "SELECT id, remote_id FROM emails WHERE account_id = ?1 AND uid = ?2 AND folder_id = ?3",
-                            rusqlite::params![account_id, email_uid, folder_id],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                            let (email_id, remote_id): (String, Option<String>) = conn
+                                .query_row(
+                                    "SELECT id, remote_id FROM emails WHERE account_id = ?1 AND uid = ?2 AND folder_id = ?3",
+                                    rusqlite::params![account_id, email_uid, folder_id],
+                                    |row| Ok((row.get(0)?, row.get(1)?)),
+                                )
+                                .map_err(|e| {
+                                    MailFfiError::Core(ferryx_mail_core::error::AppError::Database(
+                                        e,
+                                    ))
+                                })?;
 
-                        let mut stmt = conn
-                            .prepare(
-                                "SELECT id, filename, mime_type FROM attachments WHERE email_id = ?1",
-                            )
-                            .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
-                        let metas: Vec<AttachmentMeta> = stmt
-                            .query_map([&email_id], |row| {
-                                Ok(AttachmentMeta {
-                                    part_id: row.get("id")?,
-                                    filename: row
-                                        .get::<_, Option<String>>("filename")?
-                                        .unwrap_or_else(|| "attachment".to_string()),
-                                    mime_type: row.get("mime_type")?,
+                            let mut stmt = conn
+                                .prepare(
+                                    "SELECT id, filename, mime_type FROM attachments WHERE email_id = ?1",
+                                )
+                                .map_err(|e| {
+                                    MailFfiError::Core(ferryx_mail_core::error::AppError::Database(
+                                        e,
+                                    ))
+                                })?;
+                            let metas: Vec<AttachmentMeta> = stmt
+                                .query_map([&email_id], |row| {
+                                    Ok(AttachmentMeta {
+                                        part_id: row.get("id")?,
+                                        filename: row
+                                            .get::<_, Option<String>>("filename")?
+                                            .unwrap_or_else(|| "attachment".to_string()),
+                                        mime_type: row.get("mime_type")?,
+                                    })
                                 })
-                            })
-                            .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?
-                            .filter_map(|r| r.ok())
-                            .collect();
+                                .map_err(|e| {
+                                    MailFfiError::Core(ferryx_mail_core::error::AppError::Database(
+                                        e,
+                                    ))
+                                })?
+                                .filter_map(|r| r.ok())
+                                .collect();
 
-                        Ok((folder_path, remote_id, metas))
-                    }
-                })
+                            Ok((folder_path, folder_epoch, remote_id, metas))
+                        }
+                    },
+                )
                 .await?;
 
                 if attachment_metas.is_empty() {
                     return Ok("[]".to_string());
+                }
+
+                let cache_dir = attachment_cache_dir(&ctx).ok();
+                let uid_u32 = request.email_uid as u32;
+                let cache_paths: Vec<Option<PathBuf>> = attachment_metas
+                    .iter()
+                    .map(|meta| {
+                        let (Some(dir), Some(epoch)) = (&cache_dir, folder_epoch) else {
+                            return None;
+                        };
+                        attachment_cache_path(
+                            dir,
+                            &request.account_id,
+                            &request.folder_id,
+                            &folder_path,
+                            epoch,
+                            uid_u32,
+                            &meta.part_id,
+                            &meta.filename,
+                        )
+                        .ok()
+                    })
+                    .collect();
+
+                let (cached_results, missing_indices): (
+                    Vec<Option<ferryx_mail_core::smtp_client::ComposeAttachment>>,
+                    Vec<usize>,
+                ) = tokio::task::spawn_blocking({
+                    let metas = attachment_metas.clone();
+                    let cache_paths = cache_paths.clone();
+                    move || {
+                        let engine = base64::engine::general_purpose::STANDARD;
+                        let mut slots = Vec::with_capacity(metas.len());
+                        let mut missing = Vec::new();
+                        for (idx, meta) in metas.iter().enumerate() {
+                            if let Some(ref path) = cache_paths[idx] {
+                                if let Ok(data) = std::fs::read(path) {
+                                    slots.push(Some(
+                                        ferryx_mail_core::smtp_client::ComposeAttachment {
+                                            filename: meta.filename.clone(),
+                                            mime_type: meta.mime_type.clone(),
+                                            data: engine.encode(&data),
+                                        },
+                                    ));
+                                    continue;
+                                }
+                            }
+                            slots.push(None);
+                            missing.push(idx);
+                        }
+                        (slots, missing)
+                    }
+                })
+                .await
+                .map_err(|e| MailFfiError::Internal(e.to_string()))?;
+
+                if missing_indices.is_empty() {
+                    let all: Vec<ferryx_mail_core::smtp_client::ComposeAttachment> =
+                        cached_results.into_iter().flatten().collect();
+                    return serde_json::to_string(&all).map_err(MailFfiError::from);
                 }
 
                 let resolved = tokio::task::spawn_blocking({
@@ -2129,7 +2252,7 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                 .await
                 .map_err(|e| MailFfiError::Internal(e.to_string()))??;
                 let message = MessageRef {
-                    uid: request.email_uid as u32,
+                    uid: uid_u32,
                     remote_id,
                 };
                 let folder_path_clone = folder_path.clone();
@@ -2140,22 +2263,30 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                     let folder_path = folder_path_clone.clone();
                     let metas = metas_clone.clone();
                     let message = message.clone();
+                    let cache_paths = cache_paths.clone();
+                    let cache_dir = cache_dir.clone();
+                    let missing_indices = missing_indices.clone();
+                    let mut slots = cached_results.clone();
                     move || {
                         let mut client = crate::account::connect_mailbox(&resolved)?;
                         let engine = base64::engine::general_purpose::STANDARD;
-                        let mut compose_attachments = Vec::with_capacity(metas.len());
-                        for meta in &metas {
+                        if let Some(ref dir) = cache_dir {
+                            let _ = std::fs::create_dir_all(dir);
+                        }
+                        for idx in missing_indices {
+                            let meta = &metas[idx];
                             let data =
                                 client.fetch_attachment(&folder_path, &message, &meta.part_id)?;
-                            compose_attachments.push(
-                                ferryx_mail_core::smtp_client::ComposeAttachment {
-                                    filename: meta.filename.clone(),
-                                    mime_type: meta.mime_type.clone(),
-                                    data: engine.encode(&data),
-                                },
-                            );
+                            if let Some(ref path) = cache_paths[idx] {
+                                let _ = std::fs::write(path, &data);
+                            }
+                            slots[idx] = Some(ferryx_mail_core::smtp_client::ComposeAttachment {
+                                filename: meta.filename.clone(),
+                                mime_type: meta.mime_type.clone(),
+                                data: engine.encode(&data),
+                            });
                         }
-                        Ok(compose_attachments)
+                        Ok(slots.into_iter().flatten().collect::<Vec<_>>())
                     }
                 })
                 .await
@@ -2193,22 +2324,28 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                         tokio::task::spawn_blocking(move || {
                             let mut client = crate::account::connect_mailbox(&refreshed)?;
                             let engine = base64::engine::general_purpose::STANDARD;
-                            let mut compose_attachments = Vec::with_capacity(metas_clone.len());
-                            for meta in &metas_clone {
+                            if let Some(ref dir) = cache_dir {
+                                let _ = std::fs::create_dir_all(dir);
+                            }
+                            let mut slots = cached_results;
+                            for idx in missing_indices {
+                                let meta = &metas_clone[idx];
                                 let data = client.fetch_attachment(
                                     &folder_path_clone,
                                     &message,
                                     &meta.part_id,
                                 )?;
-                                compose_attachments.push(
-                                    ferryx_mail_core::smtp_client::ComposeAttachment {
+                                if let Some(ref path) = cache_paths[idx] {
+                                    let _ = std::fs::write(path, &data);
+                                }
+                                slots[idx] =
+                                    Some(ferryx_mail_core::smtp_client::ComposeAttachment {
                                         filename: meta.filename.clone(),
                                         mime_type: meta.mime_type.clone(),
                                         data: engine.encode(&data),
-                                    },
-                                );
+                                    });
                             }
-                            Ok::<_, MailFfiError>(compose_attachments)
+                            Ok::<_, MailFfiError>(slots.into_iter().flatten().collect::<Vec<_>>())
                         })
                         .await
                         .map_err(|e| MailFfiError::Internal(e.to_string()))??
@@ -2354,5 +2491,227 @@ mod sent_filing_tests {
             !append_to_sent(&ctx, "acc1", b"Subject: x\r\n\r\nbody").unwrap(),
             "no Sent folder: nothing to file into"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod w3_compose_perf_tests {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    struct Capture(Arc<(Mutex<Option<(bool, String)>>, Condvar)>);
+
+    impl Capture {
+        fn new() -> Self {
+            Self(Arc::new((Mutex::new(None), Condvar::new())))
+        }
+        fn as_user_data(&self) -> *mut c_void {
+            Arc::into_raw(self.0.clone()) as *mut c_void
+        }
+        fn wait(&self, timeout_ms: u64) -> Option<(bool, String)> {
+            let (lock, cvar) = &*self.0;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_millis(timeout_ms), |v| v.is_none())
+                .unwrap();
+            guard.clone()
+        }
+    }
+
+    unsafe extern "C" fn capture_cb(user_data: *mut c_void, ok: bool, payload: *const c_char) {
+        let pair = Arc::from_raw(user_data as *const (Mutex<Option<(bool, String)>>, Condvar));
+        let text = if payload.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(payload).to_string_lossy().into_owned()
+        };
+        let (lock, cvar) = &*pair;
+        *lock.lock().unwrap() = Some((ok, text));
+        cvar.notify_all();
+    }
+
+    #[test]
+    fn update_draft_preserve_attachments_keeps_stored_attachments() {
+        let _ctx_guard = crate::test_support::global_ctx_guard();
+        let _rt = crate::runtime::runtime().expect("runtime");
+        let pool = crate::test_support::pool_with_seeded_data();
+        let ctx = crate::test_support::ctx_arc(pool);
+        let _ = crate::state::set_ctx(ctx.clone());
+        {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO folders (id, account_id, name, path, folder_type) VALUES ('drafts1', 'acc1', 'Drafts', 'Drafts', 'drafts')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let initial_att = ferryx_mail_core::smtp_client::ComposeAttachment {
+            filename: "report.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            data: "UERGX0RBVEE=".to_string(),
+        };
+        let save_req = ComposeEmailRequest {
+            account_id: "acc1".to_string(),
+            to: vec!["bob@example.com".to_string()],
+            cc: None,
+            bcc: None,
+            subject: "Initial".to_string(),
+            body_text: Some("Body 1".to_string()),
+            body_html: None,
+            read_receipt: None,
+            attachments: Some(vec![initial_att.clone()]),
+            preserve_attachments: false,
+            in_reply_to: None,
+            references: None,
+        };
+        let save_json = CString::new(serde_json::to_string(&save_req).unwrap()).unwrap();
+        let c1 = Capture::new();
+        assert!(MahoMailSaveDraft(
+            save_json.as_ptr(),
+            Some(capture_cb),
+            c1.as_user_data()
+        ));
+        let (ok, id_json) = c1.wait(10_000).unwrap();
+        assert!(ok, "{id_json}");
+        let draft_id: String = serde_json::from_str(&id_json).unwrap();
+        let draft_id_c = CString::new(draft_id.clone()).unwrap();
+
+        // Autosave with preserve_attachments=true and omitted attachments
+        let autosave_req = ComposeEmailRequest {
+            subject: "Autosaved Subject".to_string(),
+            body_text: Some("Body 2".to_string()),
+            attachments: None,
+            preserve_attachments: true,
+            ..save_req.clone()
+        };
+        let autosave_json = CString::new(serde_json::to_string(&autosave_req).unwrap()).unwrap();
+        let c2 = Capture::new();
+        assert!(MahoMailUpdateDraft(
+            draft_id_c.as_ptr(),
+            autosave_json.as_ptr(),
+            Some(capture_cb),
+            c2.as_user_data()
+        ));
+        let (ok2, res2) = c2.wait(10_000).unwrap();
+        assert!(ok2, "{res2}");
+
+        {
+            let conn = ctx.pool.get().unwrap();
+            let (subj, has_att, att_json): (String, i32, Option<String>) = conn
+                .query_row(
+                    "SELECT subject, has_attachments, draft_attachments_json FROM emails WHERE id = ?1",
+                    [&draft_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(subj, "Autosaved Subject");
+            assert_eq!(has_att, 1);
+            let stored: Vec<ferryx_mail_core::smtp_client::ComposeAttachment> =
+                serde_json::from_str(&att_json.unwrap()).unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].filename, "report.pdf");
+            assert_eq!(stored[0].data, "UERGX0RBVEE=");
+        }
+
+        // Explicit removal (preserve_attachments=false, attachments=None) clears stored attachments
+        let clear_req = ComposeEmailRequest {
+            subject: "Cleared".to_string(),
+            attachments: None,
+            preserve_attachments: false,
+            ..save_req
+        };
+        let clear_json = CString::new(serde_json::to_string(&clear_req).unwrap()).unwrap();
+        let c3 = Capture::new();
+        assert!(MahoMailUpdateDraft(
+            draft_id_c.as_ptr(),
+            clear_json.as_ptr(),
+            Some(capture_cb),
+            c3.as_user_data()
+        ));
+        let (ok3, res3) = c3.wait(10_000).unwrap();
+        assert!(ok3, "{res3}");
+
+        let conn = ctx.pool.get().unwrap();
+        let (has_att, att_json): (i32, Option<String>) = conn
+            .query_row(
+                "SELECT has_attachments, draft_attachments_json FROM emails WHERE id = ?1",
+                [&draft_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(has_att, 0);
+        assert!(att_json.is_none());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_w3_draft_update_preserve_attachments() {
+        let _ctx_guard = crate::test_support::global_ctx_guard();
+        let _rt = crate::runtime::runtime().expect("runtime");
+        let pool = crate::test_support::pool_with_seeded_data();
+        let ctx = crate::test_support::ctx_arc(pool);
+        let _ = crate::state::set_ctx(ctx.clone());
+        {
+            let conn = ctx.pool.get().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO folders (id, account_id, name, path, folder_type) VALUES ('drafts1', 'acc1', 'Drafts', 'Drafts', 'drafts')",
+                [],
+            )
+            .unwrap();
+        }
+        let payload = "A".repeat(4 * 1024 * 1024);
+        let req = ComposeEmailRequest {
+            account_id: "acc1".to_string(),
+            to: vec!["bob@example.com".to_string()],
+            cc: None,
+            bcc: None,
+            subject: "Big Draft".to_string(),
+            body_text: Some("body".to_string()),
+            body_html: None,
+            read_receipt: None,
+            attachments: Some(vec![ferryx_mail_core::smtp_client::ComposeAttachment {
+                filename: "big.bin".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                data: payload,
+            }]),
+            preserve_attachments: false,
+            in_reply_to: None,
+            references: None,
+        };
+        let save_json = CString::new(serde_json::to_string(&req).unwrap()).unwrap();
+        let c1 = Capture::new();
+        assert!(MahoMailSaveDraft(
+            save_json.as_ptr(),
+            Some(capture_cb),
+            c1.as_user_data()
+        ));
+        let (_, id_json) = c1.wait(30_000).unwrap();
+        let draft_id: String = serde_json::from_str(&id_json).unwrap();
+        let draft_id_c = CString::new(draft_id).unwrap();
+
+        let delta = ComposeEmailRequest {
+            attachments: None,
+            preserve_attachments: true,
+            subject: "Delta Update".to_string(),
+            ..req
+        };
+        let delta_json = CString::new(serde_json::to_string(&delta).unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            let c = Capture::new();
+            assert!(MahoMailUpdateDraft(
+                draft_id_c.as_ptr(),
+                delta_json.as_ptr(),
+                Some(capture_cb),
+                c.as_user_data()
+            ));
+            assert!(c.wait(10_000).unwrap().0);
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("10WH_BENCH draft_update_preserve_attachments iters=10 elapsed_ms={elapsed_ms:.3} payload_bytes={}", delta_json.as_bytes().len());
     }
 }
