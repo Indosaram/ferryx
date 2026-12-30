@@ -288,6 +288,9 @@ async fn a_request_conflict_handover_settles_uncertain_without_blocking_later_me
 
     route.tick().await.unwrap();
     assert_eq!(state_of(&route, "o1").await, MessageState::Uncertain);
+    assert_eq!(state_of(&route, "o2").await, MessageState::Accepted);
+
+    route.tick().await.unwrap();
     assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
     assert_eq!(
         handed_ids(&rig.host),
