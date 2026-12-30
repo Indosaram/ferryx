@@ -74,7 +74,7 @@ import {
   isTerminalTab,
   worktreeIdentity,
 } from "../lib/types";
-import { declaredLaneLifecycleTransport, foldTabPin, importLocalWorktreeOrderOnce, isLaneLifecycleModel, listedLaneIdentity, QUALIFIED_LANE_KEY_FORMAT, worktreeLifecycleIdentity, type LaneLifecycleModel, type LaneLifecycleState, type LaneOwner, type LaneOwnerOf, type LanePullRequestView, type ListedLaneIdentity } from "../lib/sidebarPersistence";
+import { declaredLaneLifecycleTransport, foldTabPin, importLocalWorktreeOrderOnce, isLaneLifecycleModel, LANE_LIFECYCLE_UNDO_MS, listedLaneIdentity, QUALIFIED_LANE_KEY_FORMAT, worktreeLifecycleIdentity, type LaneLifecycleAction, type LaneLifecycleModel, type LaneLifecycleState, type LaneOwner, type LaneOwnerOf, type LanePullRequestView, type ListedLaneIdentity } from "../lib/sidebarPersistence";
 import { laneOwnerLookup, laneOwnersOf, selfMachineId as defaultSelfMachineId } from "../lib/accountProjectIdentity";
 import { ACCOUNT_SESSION_CHANGED_EVENT, getStoredAccountSessionToken } from "../remote/accountSession";
 import { isPrimaryWindow } from "../lib/windowIdentity";
@@ -782,15 +782,7 @@ function sameProviderSession(
  */
 export const ATTENTION_SUPPRESSION_WINDOW_MS = 120_000;
 
-/**
- * How long a lane lifecycle change stays undoable before the server sees it.
- *
- * The window is held CLIENT-side: nothing is written while it is open, so cancelling inside it
- * is not an inverse write, it is no write at all, and no row can have changed.
- */
-export const LANE_LIFECYCLE_UNDO_MS = 5_000;
-
-export type LaneLifecycleAction = "pin" | "settle" | "snooze" | "archive" | "activate";
+export { LANE_LIFECYCLE_UNDO_MS, type LaneLifecycleAction };
 
 /** The state a pending action will land the row in, for the optimistic sidebar overlay. */
 export function pendingLaneLifecycleState(pending: PendingLaneLifecycle): LaneLifecycleState | null {
