@@ -506,6 +506,7 @@ pub async fn serve(
         super::workspace_api::WorktreeAdminFingerprint,
     )> = None;
     let mut emitted_sequence: u64 = 0;
+    let mut settled_told = false;
     let mut metadata_forwarders = tokio::task::JoinSet::new();
     let mut forwarded_targets =
         std::collections::HashMap::<String, tokio::sync::watch::Receiver<bool>>::new();
@@ -773,32 +774,41 @@ pub async fn serve(
                 }
                 emitted_sequence = sequence;
                 // A reading made before this subscription moves no transition: the sessions already working
-                // or waiting say so now, or a client that just connected shows them idle.
-                for session in payload["sessions"]["sessions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                {
-                    let Some(observation) = session["target"]["sessionId"]
-                        .as_str()
-                        .and_then(|id| state.agent_events.latest(id))
-                    else {
-                        continue;
-                    };
-                    if matches!(
-                        observation.state,
-                        ferryx_agent_control_proto::AgentControlState::Working
-                            | ferryx_agent_control_proto::AgentControlState::Blocked
-                    ) && panel.moved(&observation)
-                        && work_tx.try_send(observation).is_err()
-                    {
-                        panel.clear();
-                        if !push_text(&mut socket, panel_resync_frame("backlog", None, None)).await
+                // or waiting say so now, or a client that just connected shows them idle. A session that
+                // stopped while the client was away says that once, or the client keeps the "working" it
+                // last heard.
+                if let Some(sessions) = payload["sessions"]["sessions"].as_array() {
+                    for observation in sessions.iter().filter_map(|session| {
+                        state
+                            .agent_events
+                            .latest(session["target"]["sessionId"].as_str()?)
+                    }) {
+                        if !matches!(
+                            observation.state,
+                            ferryx_agent_control_proto::AgentControlState::Working
+                                | ferryx_agent_control_proto::AgentControlState::Blocked
+                        ) {
+                            if settled_told {
+                                continue;
+                            }
+                            let signs = TurnSigns::read(&state, &observation, None);
+                            let frame = panel_session_frame(&host_id, &observation, &signs, None);
+                            if !push_text(&mut socket, frame).await {
+                                return;
+                            }
+                        } else if panel.moved(&observation)
+                            && work_tx.try_send(observation).is_err()
                         {
-                            return;
+                            panel.clear();
+                            if !push_text(&mut socket, panel_resync_frame("backlog", None, None))
+                                .await
+                            {
+                                return;
+                            }
+                            break;
                         }
-                        break;
                     }
+                    settled_told = true;
                 }
                 let Some(watch) = refreshed_watch else {
                     let _closed = tokio::time::timeout(

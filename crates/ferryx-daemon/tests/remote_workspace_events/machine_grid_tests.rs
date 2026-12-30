@@ -1444,3 +1444,52 @@ async fn an_image_flood_keeps_a_grid_viewer_on_the_same_socket() {
     socket.close(None).await.expect("close socket");
     fixture.stop().await;
 }
+
+/// A client that was away while a turn ended still holds "working": the socket it opens next says
+/// that the session is idle now.
+#[tokio::test]
+async fn a_new_events_socket_reports_a_session_that_stopped_while_nobody_listened() {
+    use crate::agent_control::{
+        events::ObservationDraft, AgentControlState, AgentStateSource, AgentTier,
+    };
+    let fixture = MachineTestFixture::new().await;
+    let gateway = fixture.owner.remote_state();
+    // The shell's own screen readings would otherwise follow the ones published here.
+    gateway.agent_observers.unwatch(&fixture.session_id);
+    let events = &gateway.agent_events;
+    for state in [AgentControlState::Working, AgentControlState::Idle] {
+        events.publish(ObservationDraft {
+            session_id: fixture.session_id.clone(),
+            state,
+            state_source: AgentStateSource::Screen,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            workspace_id: None,
+            outcome: None,
+            lease_expires_at_ms: None,
+            interrupted: false,
+        });
+    }
+    let (status, body) = http_request(
+        fixture.server.addr,
+        "POST",
+        "/api/v1/socket-ticket",
+        Some(&fixture.token),
+        Some(r#"{"target":"/api/v1/events"}"#),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let ticket: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let path = format!(
+        "/api/v1/events?ticket={}",
+        ticket["ticket"].as_str().unwrap()
+    );
+    let mut socket = open_ws(fixture.server.addr, &path, None).await;
+    let frame = read_json_of_type(&mut socket, "panel.session").await;
+    assert_eq!(frame["sessionId"], fixture.session_id);
+    assert_eq!(frame["state"], "idle");
+    socket.close(None).await.expect("close socket");
+    fixture.stop().await;
+}
