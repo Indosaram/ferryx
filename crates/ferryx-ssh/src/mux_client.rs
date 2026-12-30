@@ -99,6 +99,9 @@ impl MuxKind {
     }
 }
 
+/// Flush batching ceiling for [`write_task`] (64 KiB, matching the transport `BufWriter`).
+const MUX_WRITE_FLUSH_BATCH_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MuxFrame {
     channel: u32,
@@ -106,12 +109,19 @@ struct MuxFrame {
     payload: Vec<u8>,
 }
 
+fn encode_mux_frame_into(buf: &mut Vec<u8>, frame: &MuxFrame) {
+    buf.clear();
+    buf.reserve(9 + frame.payload.len());
+    buf.extend_from_slice(&((5 + frame.payload.len()) as u32).to_be_bytes());
+    buf.extend_from_slice(&frame.channel.to_be_bytes());
+    buf.push(frame.kind as u8);
+    buf.extend_from_slice(&frame.payload);
+}
+
+#[cfg(test)]
 fn encode_mux_frame(frame: &MuxFrame) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(9 + frame.payload.len());
-    bytes.extend_from_slice(&((5 + frame.payload.len()) as u32).to_be_bytes());
-    bytes.extend_from_slice(&frame.channel.to_be_bytes());
-    bytes.push(frame.kind as u8);
-    bytes.extend_from_slice(&frame.payload);
+    encode_mux_frame_into(&mut bytes, frame);
     bytes
 }
 
@@ -578,12 +588,22 @@ impl HostMux {
 
 async fn read_frame_async<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<MuxFrame>> {
     use tokio::io::AsyncReadExt;
-    let mut len = [0u8; 4];
-    match reader.read(&mut len[..1]).await? {
-        0 => return Ok(None),
-        _ => reader.read_exact(&mut len[1..]).await?,
-    };
-    let len = u32::from_be_bytes(len) as usize;
+    let mut len_buf = [0u8; 4];
+    let mut header_read = 0usize;
+    while header_read < 4 {
+        let n = reader.read(&mut len_buf[header_read..]).await?;
+        if n == 0 {
+            if header_read == 0 {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated mux frame header",
+            ));
+        }
+        header_read += n;
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
     if !(5..=MUX_SEGMENT + 64).contains(&len) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -610,8 +630,10 @@ async fn write_task<W: AsyncWrite + Unpin>(
     use tokio::io::AsyncWriteExt;
     let mut high_open = true;
     let mut background_open = true;
-    while high_open || background_open {
-        let next = match high.try_recv() {
+    let mut encode_buf: Vec<u8> = Vec::with_capacity(MUX_WRITE_FLUSH_BATCH_BYTES);
+
+    'outer: while high_open || background_open {
+        let first = match high.try_recv() {
             Ok(frame) => Some(frame),
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 high_open = false;
@@ -643,12 +665,56 @@ async fn write_task<W: AsyncWrite + Unpin>(
                 }
             }
         };
-        let Some(frame) = next else {
+        let Some(mut frame) = first else {
             break;
         };
-        if writer.write_all(&encode_mux_frame(&frame)).await.is_err()
-            || writer.flush().await.is_err()
-        {
+
+        // Drain already-queued frames (always preferring `high` over `background`) into the
+        // buffered writer up to `MUX_WRITE_FLUSH_BATCH_BYTES` before issuing a single flush.
+        let mut bytes_since_flush = 0usize;
+        loop {
+            encode_mux_frame_into(&mut encode_buf, &frame);
+            if writer.write_all(&encode_buf).await.is_err() {
+                break 'outer;
+            }
+            bytes_since_flush += encode_buf.len();
+            if bytes_since_flush >= MUX_WRITE_FLUSH_BATCH_BYTES {
+                break;
+            }
+
+            let next = if high_open {
+                match high.try_recv() {
+                    Ok(f) => Some(f),
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        high_open = false;
+                        None
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => None,
+                }
+            } else {
+                None
+            };
+
+            let next = match next {
+                Some(f) => Some(f),
+                None if background_open => match background.try_recv() {
+                    Ok(f) => Some(f),
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        background_open = false;
+                        None
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => None,
+                },
+                None => None,
+            };
+
+            match next {
+                Some(f) => frame = f,
+                None => break,
+            }
+        }
+
+        if writer.flush().await.is_err() {
             break;
         }
     }

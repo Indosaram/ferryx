@@ -345,6 +345,49 @@ pub enum PushStoreError {
     Storage(#[from] std::io::Error),
 }
 
+/// High-water persistence stride for E2EE sealed push sequence numbers.
+/// Persisting `next + SEAL_SEQ_PERSIST_STRIDE - 1` guarantees strict monotonicity across
+/// crashes/restarts while amortizing atomic file writes by 64x.
+pub(crate) const SEAL_SEQ_PERSIST_STRIDE: u64 = 64;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SealSeqState {
+    /// Last sequence number issued in memory per device.
+    current: HashMap<String, u64>,
+    /// High-water floor already persisted to disk per device.
+    persisted_floors: HashMap<String, u64>,
+}
+
+impl SealSeqState {
+    fn from_persisted(persisted: HashMap<String, u64>) -> Self {
+        Self {
+            current: persisted.clone(),
+            persisted_floors: persisted,
+        }
+    }
+
+    fn remove(&mut self, device_id: &str) {
+        self.current.remove(device_id);
+        self.persisted_floors.remove(device_id);
+    }
+
+    fn retain(&mut self, mut is_live: impl FnMut(&str) -> bool) {
+        self.current.retain(|device_id, _| is_live(device_id));
+        self.persisted_floors
+            .retain(|device_id, _| is_live(device_id));
+    }
+
+    fn persisted_snapshot(&self) -> HashMap<String, u64> {
+        let mut out = self.persisted_floors.clone();
+        for (device_id, &seq) in &self.current {
+            out.entry(device_id.clone())
+                .and_modify(|floor| *floor = (*floor).max(seq))
+                .or_insert(seq);
+        }
+        out
+    }
+}
+
 /// APNs registrations, each owned by one paired device id.
 #[derive(Debug, Default)]
 pub struct PushStore {
@@ -354,8 +397,8 @@ pub struct PushStore {
     muted: Mutex<BTreeSet<String>>,
     /// Per-device E2EE push seal keys keyed by `device_id`.
     seal_keys: Mutex<HashMap<String, String>>,
-    /// Per-grant monotonic sequence counters for sealed push envelopes.
-    seal_seqs: Mutex<HashMap<String, u64>>,
+    /// Per-grant monotonic sequence counters and persisted high-water floors for sealed envelopes.
+    seal_seqs: Mutex<SealSeqState>,
     path: Option<PathBuf>,
 }
 
@@ -394,7 +437,7 @@ impl PushStore {
             apns: Mutex::new(apns),
             muted: Mutex::new(muted),
             seal_keys: Mutex::new(seal_keys),
-            seal_seqs: Mutex::new(seal_seqs),
+            seal_seqs: Mutex::new(SealSeqState::from_persisted(seal_seqs)),
             path,
         }
     }
@@ -404,7 +447,7 @@ impl PushStore {
         apns: &HashMap<String, crate::apns::ApnsSubscription>,
         muted: &BTreeSet<String>,
         seal_keys: &HashMap<String, String>,
-        seal_seqs: &HashMap<String, u64>,
+        seal_seqs: &SealSeqState,
     ) -> std::io::Result<()> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
@@ -417,7 +460,7 @@ impl PushStore {
                 apns,
                 muted_sessions: muted.clone(),
                 seal_keys: seal_keys.clone(),
-                seal_seqs: seal_seqs.clone(),
+                seal_seqs: seal_seqs.persisted_snapshot(),
             },
         )
     }
@@ -485,27 +528,62 @@ impl PushStore {
         self.seal_keys.lock().get(device_id).cloned()
     }
 
-    /// Advances, persists, and returns the next monotonic sequence number (`1, 2, 3, ...`) for
-    /// `device_id` so daemon restarts never reuse a sequence number. Fails closed (rolling back
-    /// the in-memory increment) if persistence fails.
+    /// Advances, persists (amortized across [`SEAL_SEQ_PERSIST_STRIDE`] high-water floors), and
+    /// returns the next monotonic sequence number (`1, 2, 3, ...`) for `device_id` so daemon
+    /// restarts never reuse a sequence number. Fails closed (rolling back the in-memory increment
+    /// and floor advance) if persistence fails.
     pub fn next_seal_seq(&self, device_id: &str) -> Result<u64, PushStoreError> {
+        // Fast path: advance strictly in memory when `next` is still within the already-persisted
+        // high-water floor, avoiding `apns`/`muted` contention and atomic disk writes.
+        {
+            let mut seqs = self.seal_seqs.lock();
+            let current = seqs.current.get(device_id).copied().unwrap_or(0);
+            let floor = seqs.persisted_floors.get(device_id).copied().unwrap_or(0);
+            let next = current.saturating_add(1);
+            if next <= floor {
+                seqs.current.insert(device_id.to_string(), next);
+                return Ok(next);
+            }
+        }
+
+        // Slow path: acquire locks in canonical order (`apns -> muted -> seal_keys -> seal_seqs`)
+        // and persist a new high-water mark (`next + SEAL_SEQ_PERSIST_STRIDE - 1`).
         let apns = self.apns.lock();
         let muted = self.muted.lock();
-        let (prev_seq, next) = {
-            let mut seqs = self.seal_seqs.lock();
-            let prev = seqs.get(device_id).copied();
-            let entry = seqs.entry(device_id.to_string()).or_insert(0);
-            *entry = entry.saturating_add(1);
-            (prev, *entry)
-        };
-        if let Err(error) = self.persist(&apns, &muted) {
-            let mut seqs = self.seal_seqs.lock();
-            match prev_seq {
+        let seal_keys = self.seal_keys.lock();
+        let mut seqs = self.seal_seqs.lock();
+
+        let prev_current = seqs.current.get(device_id).copied();
+        let prev_floor = seqs.persisted_floors.get(device_id).copied();
+        let current = prev_current.unwrap_or(0);
+        let floor = prev_floor.unwrap_or(0);
+        let next = current.saturating_add(1);
+        if next <= floor {
+            // Another caller advanced the persisted floor while we waited for locks.
+            seqs.current.insert(device_id.to_string(), next);
+            return Ok(next);
+        }
+
+        let new_floor = next.saturating_add(SEAL_SEQ_PERSIST_STRIDE - 1);
+        seqs.current.insert(device_id.to_string(), next);
+        seqs.persisted_floors
+            .insert(device_id.to_string(), new_floor);
+
+        if let Err(error) = self.persist_locked(&apns, &muted, &seal_keys, &seqs) {
+            match prev_current {
                 Some(prev) => {
-                    seqs.insert(device_id.to_string(), prev);
+                    seqs.current.insert(device_id.to_string(), prev);
                 }
                 None => {
-                    seqs.remove(device_id);
+                    seqs.current.remove(device_id);
+                }
+            }
+            match prev_floor {
+                Some(prev) => {
+                    seqs.persisted_floors.insert(device_id.to_string(), prev);
+                }
+                None => {
+                    seqs.persisted_floors.remove(device_id);
                 }
             }
             return Err(error.into());
