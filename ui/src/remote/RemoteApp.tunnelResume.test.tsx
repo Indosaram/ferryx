@@ -9,6 +9,7 @@ import { clearStoredAccountSessionToken, storeAccountSessionToken } from "./acco
 import * as attachTunnelModule from "./attachTunnel";
 import { TunnelError } from "./attachTunnel";
 import * as accountAttachModule from "./accountAttach";
+import { MACHINE_EVENTS_HIDDEN_GRACE_MS } from "./home/machineSupervisorSources";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { deviceDiagnosticsRing } from "../lib/deviceDiagnostics";
 
@@ -136,6 +137,33 @@ describe("RemoteApp account tunnel resume", () => {
       expect(fresh.some((tunnel) => !tunnel.isClosed)).toBe(true);
     });
     expect(screen.queryByText(/STREAM_CLOSED/)).toBeNull();
+  });
+
+  it("reopens the events socket after a long sleep even when the old one never reported a close", async () => {
+    // Given a worktree open on a live tunnel with its events socket open
+    const { tunnels } = await openLiveAccountWorktree();
+    const eventOpens = () => tunnels.reduce(
+      (count, tunnel) => count + tunnel.openWebSocket.mock.calls.filter(([path]) => path === "/api/v1/events").length, 0);
+    await waitFor(() => expect(eventOpens()).toBeGreaterThan(0));
+    const start = Date.now();
+    const now = vi.spyOn(Date, "now").mockReturnValue(start);
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    const showAfter = async (ms: number) => {
+      visibility.mockReturnValue("hidden");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      now.mockReturnValue(Date.now() + ms);
+      visibility.mockReturnValue("visible");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    };
+
+    // A quick app switch keeps the socket
+    const before = eventOpens();
+    await showAfter(1_000);
+    expect(eventOpens()).toBe(before);
+
+    // A sleep replaces it
+    await showAfter(MACHINE_EVENTS_HIDDEN_GRACE_MS);
+    await waitFor(() => expect(eventOpens()).toBeGreaterThan(before));
   });
 
   it("a resume the relay refuses with a changed machine key names the cause and offers sign-in", async () => {

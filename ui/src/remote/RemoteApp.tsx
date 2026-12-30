@@ -355,7 +355,7 @@ import { getOrCreateInstallationId } from "../lib/storageKeys";
 import { paneSupervision } from "../lib/supervisorModel";
 import { toast } from "sonner";
 import { AccountSheet, getStoredAccountEmail, storeAccountEmail } from "./home/AccountSheet";
-import { createSupervisorFrameBus, useMachineEventSockets } from "./home/machineSupervisorSources";
+import { createSupervisorFrameBus, MACHINE_EVENTS_HIDDEN_GRACE_MS, useMachineEventSockets } from "./home/machineSupervisorSources";
 import { DIRECT_SIDEBAR_MACHINE, useRemoteSidebarMachines } from "./useRemoteSidebarMachines";
 import {
   HEADLESS_BROWSER_CAPABILITY,
@@ -4335,10 +4335,29 @@ export const RemoteHostConnection: React.FC<{
         void refreshWorkspace();
       }
     };
+    // A socket held through a sleep or a lost network can be dead without ever reporting a close,
+    // and then no state change arrives again. Its replacement opens with the current state.
+    const replace = () => {
+      const held = socket;
+      socket = null;
+      held?.close();
+      recover();
+    };
+    let hiddenAt: number | null = null;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAt ??= Date.now();
+        return;
+      }
+      const slept = hiddenAt !== null && Date.now() - hiddenAt >= MACHINE_EVENTS_HIDDEN_GRACE_MS;
+      hiddenAt = null;
+      if (slept) replace();
+      else recover();
+    };
     eventsReconnectRef.current = recover;
     connect();
-    window.addEventListener("online", recover);
-    document.addEventListener("visibilitychange", recover);
+    window.addEventListener("online", replace);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       disposed = true;
       abort.abort();
@@ -4346,8 +4365,8 @@ export const RemoteHostConnection: React.FC<{
       setEventsDownSince(null);
       eventsReconnectRef.current = null;
       socket?.close();
-      window.removeEventListener("online", recover);
-      document.removeEventListener("visibilitychange", recover);
+      window.removeEventListener("online", replace);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [activeTunnelConnection, clearPendingSelection, confirmSelection, refreshWorkspace, revokeHostDrafts, token, transport.url, transport.type, transportBaseUrl, relayUrl, rollbackTransport, handlePlanLimit, planLimitNotice, schemaBlocked]);
 
