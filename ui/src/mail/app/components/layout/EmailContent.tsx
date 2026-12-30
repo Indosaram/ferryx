@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getMailItem, MAIL_HTML_TRANSLATION_HINT_STORAGE_KEY, MAIL_TRANSLATION_CONFIG_STORAGE_KEY } from "@/lib/storageKeys";
 import {
   Reply,
@@ -314,6 +314,13 @@ export function EmailContent({
   const [allLabels, setAllLabels] = useState<Label[]>([]);
   const [showLabelPicker, setShowLabelPicker] = useState(false);
   const [labelSearch, setLabelSearch] = useState("");
+  const filteredAvailableLabels = useMemo(() => {
+    const attachedIds = new Set(emailLabels.map((el) => el.id));
+    const needle = labelSearch.toLowerCase();
+    return allLabels.filter(
+      (l) => !attachedIds.has(l.id) && (!needle || l.name.toLowerCase().includes(needle)),
+    );
+  }, [allLabels, emailLabels, labelSearch]);
   const [isThreadMuted, setIsThreadMuted] = useState(false);
   // AI requests resolve after the user may have opened another email; only
   // apply results (and clear spinners) for the email that is still shown.
@@ -473,20 +480,30 @@ export function EmailContent({
     return () => { cancelled = true; };
   }, [emailDetail?.email?.id, emailDetail?.email?.account_id, emailDetail?.email?.message_id]);
 
+  const currentEmailId = emailDetail?.email?.id;
+  const currentAccountId = emailDetail?.email?.account_id;
+
   useEffect(() => {
-    if (!emailDetail?.email?.id) return;
+    if (!currentEmailId) return;
     let cancelled = false;
 
-    api.listEmailLabels(emailDetail.email.id).then((labels) => {
+    api.listEmailLabels(currentEmailId).then((labels) => {
       if (!cancelled) setEmailLabels(labels);
     }).catch(() => undefined);
 
-    api.listLabels(emailDetail.email.account_id).then((labels) => {
+    return () => { cancelled = true; };
+  }, [currentEmailId]);
+
+  useEffect(() => {
+    if (!currentAccountId) return;
+    let cancelled = false;
+
+    api.listLabels(currentAccountId).then((labels) => {
       if (!cancelled) setAllLabels(labels);
     }).catch(() => undefined);
 
     return () => { cancelled = true; };
-  }, [emailDetail?.email?.id, emailDetail?.email?.account_id]);
+  }, [currentAccountId]);
 
   useEffect(() => {
     return () => cleanupTranslator();
@@ -998,10 +1015,7 @@ export function EmailContent({
                       className="w-full rounded border border-border bg-background px-2 py-1 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
                     />
                   </div>
-                  {allLabels
-                    .filter((l) => !emailLabels.some((el) => el.id === l.id))
-                    .filter((l) => !labelSearch || l.name.toLowerCase().includes(labelSearch.toLowerCase()))
-                    .map((label) => (
+                  {filteredAvailableLabels.map((label) => (
                       <button
                         key={label.id}
                         type="button"
@@ -1016,9 +1030,7 @@ export function EmailContent({
                         {label.name}
                       </button>
                     ))}
-                  {allLabels.filter((l) => !emailLabels.some((el) => el.id === l.id))
-                    .filter((l) => !labelSearch || l.name.toLowerCase().includes(labelSearch.toLowerCase()))
-                    .length === 0 && (
+                  {filteredAvailableLabels.length === 0 && (
                     <p className="px-3 py-1.5 text-xs text-muted-foreground">
                       {labelSearch ? t("email.noMatchingLabels") : t("email.noMoreLabels")}
                     </p>

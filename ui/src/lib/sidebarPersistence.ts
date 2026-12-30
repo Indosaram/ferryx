@@ -58,6 +58,16 @@ export type WorktreeOrder = Record<string, string[]>;
  */
 export const LANE_LIFECYCLE_IMPORT_STORAGE_KEY = "ferryx.sidebar.lifecycleImported";
 
+/**
+ * How long a lane lifecycle change stays undoable before the server sees it.
+ *
+ * The window is held CLIENT-side: nothing is written while it is open, so cancelling inside it
+ * is not an inverse write, it is no write at all, and no row can have changed.
+ */
+export const LANE_LIFECYCLE_UNDO_MS = 5_000;
+
+export type LaneLifecycleAction = "pin" | "settle" | "snooze" | "archive" | "activate";
+
 /** One row's lifecycle as the hub stores it. Shape mirrors `lanes::lifecycle::LaneLifecycle`. */
 export type LaneLifecycleView = {
   worktreeKey: string;

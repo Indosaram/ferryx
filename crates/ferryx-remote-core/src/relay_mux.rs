@@ -30,9 +30,7 @@ use crate::resume_pipe::{
     ResumeRefusal, ResumeRegistry, ResumeState,
 };
 use crate::session_transport::proxy_secure_to_gateway;
-use ferryx_attach_core::crypto::{
-    read_frame_or_end, write_frame, AttachError, SecureStream, MAX_ATTACH_FRAME,
-};
+use ferryx_attach_core::crypto::{read_frame_or_end, AttachError, SecureStream, MAX_ATTACH_FRAME};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
@@ -407,16 +405,40 @@ impl MuxCipher {
         }
     }
 
-    fn seal(&self, plaintext: Vec<u8>) -> Result<Vec<u8>, snow::Error> {
+    /// Encrypts `plaintext` directly into `framed` as `[u32 BE len][wire bytes]`, reusing
+    /// `framed`'s allocation across frames.
+    fn seal_framed(&self, plaintext: &[u8], framed: &mut Vec<u8>) -> Result<(), AttachError> {
         match self {
             Self::Noise(transport) => {
-                let mut wire = vec![0u8; plaintext.len() + 16];
-                let mut state = transport.lock().unwrap_or_else(|p| p.into_inner());
-                let written = state.write_message(&plaintext, &mut wire)?;
-                wire.truncate(written);
-                Ok(wire)
+                let max_wire = plaintext.len() + 16;
+                if max_wire > MAX_ATTACH_FRAME {
+                    return Err(AttachError::FrameTooLarge(max_wire));
+                }
+                framed.clear();
+                framed.resize(4 + max_wire, 0);
+                let written = {
+                    let mut state = transport.lock().unwrap_or_else(|p| p.into_inner());
+                    state
+                        .write_message(plaintext, &mut framed[4..])
+                        .map_err(|error| AttachError::DecryptFailed(error.to_string()))?
+                };
+                if written > MAX_ATTACH_FRAME {
+                    return Err(AttachError::FrameTooLarge(written));
+                }
+                framed[..4].copy_from_slice(&(written as u32).to_be_bytes());
+                framed.truncate(4 + written);
+                Ok(())
             }
-            Self::Stream => Ok(plaintext),
+            Self::Stream => {
+                if plaintext.len() > MAX_ATTACH_FRAME {
+                    return Err(AttachError::FrameTooLarge(plaintext.len()));
+                }
+                framed.clear();
+                framed.reserve(4 + plaintext.len());
+                framed.extend_from_slice(&(plaintext.len() as u32).to_be_bytes());
+                framed.extend_from_slice(plaintext);
+                Ok(())
+            }
         }
     }
 
@@ -585,68 +607,123 @@ impl FairQueue {
         Poll::Pending
     }
 
+    /// Non-blocking pop used by `run_writer` to drain already-queued frames before flushing.
+    fn try_pop_next(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(frame) = state.control.pop_front() {
+            return Some(frame);
+        }
+        while let Some(channel) = state.order.pop_front() {
+            let Some(queue) = state.channels.get_mut(&channel) else {
+                continue;
+            };
+            let next = queue.frames.pop_front();
+            if let Some(frame) = &next {
+                queue.bytes -= frame.len();
+            }
+            let under_budget = queue.bytes < CHANNEL_OUTBOUND_BUDGET;
+            if queue.frames.is_empty() {
+                state.channels.remove(&channel);
+            } else {
+                state.order.push_back(channel);
+            }
+            if let Some(frame) = next {
+                let writer = if under_budget {
+                    state.blocked_writers.remove(&channel)
+                } else {
+                    None
+                };
+                drop(state);
+                if let Some(writer) = writer {
+                    writer.wake();
+                }
+                self.drained.notify_waiters();
+                return Some(frame);
+            }
+        }
+        None
+    }
+
     async fn pop_next(&self) -> Option<Vec<u8>> {
         loop {
+            // Register notification before checking so a concurrent push cannot be missed.
+            let mut notified = std::pin::pin!(self.notify.notified());
+            notified.as_mut().enable();
+            if let Some(frame) = self.try_pop_next() {
+                return Some(frame);
+            }
             {
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(frame) = state.control.pop_front() {
-                    return Some(frame);
-                }
-                while let Some(channel) = state.order.pop_front() {
-                    let Some(queue) = state.channels.get_mut(&channel) else {
-                        continue;
-                    };
-                    let next = queue.frames.pop_front();
-                    if let Some(frame) = &next {
-                        queue.bytes -= frame.len();
-                    }
-                    let under_budget = queue.bytes < CHANNEL_OUTBOUND_BUDGET;
-                    if queue.frames.is_empty() {
-                        state.channels.remove(&channel);
-                    } else {
-                        state.order.push_back(channel);
-                    }
-                    if let Some(frame) = next {
-                        let writer = if under_budget {
-                            state.blocked_writers.remove(&channel)
-                        } else {
-                            None
-                        };
-                        drop(state);
-                        if let Some(writer) = writer {
-                            writer.wake();
-                        }
-                        self.drained.notify_waiters();
-                        return Some(frame);
-                    }
-                }
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 if state.dead {
                     return None;
                 }
             }
-            self.notify.notified().await;
+            notified.await;
         }
     }
 }
+
+/// Cap on frames and bytes written before forcing an explicit flush in `run_writer`.
+/// Interactive single frames still flush immediately as soon as `FairQueue` drains.
+const WRITER_MAX_UNFLUSHED_FRAMES: usize = 32;
+const WRITER_MAX_UNFLUSHED_BYTES: usize = 256 * 1024;
 
 async fn run_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
     cipher: MuxCipher,
     queue: Arc<FairQueue>,
 ) {
-    while let Some(plaintext) = queue.pop_next().await {
+    let mut framed = Vec::with_capacity(4 + RELAY_MUX_SEGMENT + 32);
+    let mut unflushed_frames = 0usize;
+    let mut unflushed_bytes = 0usize;
+    loop {
+        let next = if unflushed_frames > 0
+            && unflushed_frames < WRITER_MAX_UNFLUSHED_FRAMES
+            && unflushed_bytes < WRITER_MAX_UNFLUSHED_BYTES
+        {
+            match queue.try_pop_next() {
+                Some(frame) => Some(frame),
+                None => {
+                    if writer.flush().await.is_err() {
+                        queue.mark_dead();
+                        return;
+                    }
+                    unflushed_frames = 0;
+                    unflushed_bytes = 0;
+                    queue.pop_next().await
+                }
+            }
+        } else {
+            if unflushed_frames > 0 {
+                if writer.flush().await.is_err() {
+                    queue.mark_dead();
+                    return;
+                }
+                unflushed_frames = 0;
+                unflushed_bytes = 0;
+            }
+            queue.pop_next().await
+        };
+        let Some(plaintext) = next else {
+            if unflushed_frames > 0 {
+                let _ = writer.flush().await;
+            }
+            return;
+        };
         if plaintext.len() > MAX_ATTACH_FRAME {
             queue.mark_dead();
             return;
         }
-        let Ok(wire) = cipher.seal(plaintext) else {
-            queue.mark_dead();
-            return;
-        };
-        if write_frame(&mut writer, &wire).await.is_err() {
+        if cipher.seal_framed(&plaintext, &mut framed).is_err() {
             queue.mark_dead();
             return;
         }
+        if writer.write_all(&framed).await.is_err() {
+            queue.mark_dead();
+            return;
+        }
+        unflushed_frames += 1;
+        unflushed_bytes += framed.len();
     }
 }
 

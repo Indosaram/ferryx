@@ -200,7 +200,7 @@ export function clearTodayWithUndo(store: BrowserStore, spaceId: string): number
     action: {
       label: "Undo",
       onClick: () => {
-        for (const browserId of cleared) store.restoreFromArchive(browserId);
+        store.restoreFromArchiveBatch(cleared);
       },
     },
   });

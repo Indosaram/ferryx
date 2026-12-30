@@ -950,6 +950,188 @@ impl PaneRecorder {
         self.closing(session_id, async {}, |_| false).await
     }
 
+    /// Marks every pane in `session_ids` as `Closing` in a single atomic store commit (one disk
+    /// write / fsync batch instead of `N` sequential commits).
+    pub async fn begin_closing_many(
+        self: &Arc<Self>,
+        session_ids: &[String],
+    ) -> Vec<(String, Result<PaneTicket, String>)> {
+        if session_ids.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<String> = session_ids.to_vec();
+        let ids_for_apply = ids.clone();
+        let recorder = Arc::clone(self);
+        match self
+            .apply(move |file| {
+                ids_for_apply
+                    .into_iter()
+                    .map(|id| {
+                        let ticket =
+                            Arc::clone(&recorder).enter(&mut file.records, &id, PaneState::Closing);
+                        (id, ticket)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+        {
+            Ok(tickets) => tickets
+                .into_iter()
+                .map(|(id, ticket)| (id, Ok(ticket)))
+                .collect(),
+            Err(PaneStoreError::HandedOver) => ids
+                .into_iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        Ok(PaneTicket {
+                            recorder: Arc::clone(self),
+                            session_id: id,
+                            target: PaneState::Closing,
+                            previous: Vec::new(),
+                        }),
+                    )
+                })
+                .collect(),
+            Err(error) => {
+                let err_msg = error.to_string();
+                let committed = self.store.records();
+                let view = self.view();
+                let mut out = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if chain_of(&view, &id)
+                        .iter()
+                        .any(|chain_id| committed.records.contains_key(chain_id))
+                    {
+                        out.push((id, Err(err_msg.clone())));
+                    } else {
+                        let mut unsaved = self.unsaved.lock();
+                        let ticket = Arc::clone(self).enter(&mut unsaved, &id, PaneState::Closing);
+                        out.push((id, Ok(ticket)));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Settles a batch of `closing` transitions in a single atomic store commit (one disk write /
+    /// fsync batch instead of `N` sequential commits).
+    pub async fn settle_closing_many(self: &Arc<Self>, outcomes: Vec<(PaneTicket, bool)>) {
+        if outcomes.is_empty() {
+            return;
+        }
+        let work: Vec<(String, PaneState, Vec<(String, PaneState)>, bool)> = outcomes
+            .iter()
+            .filter_map(|(ticket, alive)| {
+                let closed = !*alive && ticket.target == PaneState::Closing;
+                if !closed && (!*alive || ticket.previous.is_empty()) {
+                    return None;
+                }
+                Some((
+                    ticket.session_id.clone(),
+                    ticket.target,
+                    ticket.previous.clone(),
+                    closed,
+                ))
+            })
+            .collect();
+        if work.is_empty() {
+            drop(outcomes);
+            return;
+        }
+        let recorder = Arc::clone(self);
+        self.record(move |file| {
+            let transitions = recorder.transitions.lock();
+            for (session_id, target, previous, closed) in &work {
+                if *closed {
+                    set_state(&mut file.records, session_id, PaneState::Closed);
+                    continue;
+                }
+                for (id, state) in previous {
+                    let Some(record) = file.records.get_mut(id) else {
+                        continue;
+                    };
+                    if record.state != *target {
+                        continue;
+                    }
+                    let exit = transitions.get(id).and_then(|transition| transition.exit);
+                    match exit {
+                        Some((code, ended_at)) if *state == PaneState::Running => {
+                            record.state = PaneState::Exited;
+                            record.exit_code = code;
+                            record.updated_at_ms = ended_at;
+                        }
+                        _ => record.state = *state,
+                    }
+                }
+            }
+        })
+        .await;
+        // Held until here: the write above reads what the tickets keep registered.
+        drop(outcomes);
+    }
+
+    /// Runs `close` for every item in `items` between a single batched `begin_closing_many` commit
+    /// and a single batched `settle_closing_many` commit, executing closes with bounded concurrency
+    /// on a spawned task so a cancelled caller cannot leave live panes stuck in `Closing`.
+    pub async fn closing_many<T, F, R>(
+        self: &Arc<Self>,
+        items: Vec<(String, T)>,
+        concurrency: usize,
+        close: impl Fn(String, T) -> F + Send + Sync + 'static,
+        alive: impl Fn(&R) -> bool + Send + Sync + 'static,
+    ) -> Result<Vec<(String, Result<R, String>)>, PaneStoreError>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = R> + Send + 'static,
+        R: Send + 'static,
+    {
+        use futures_util::stream::{self, StreamExt};
+
+        let recorder = Arc::clone(self);
+        let close = Arc::new(close);
+        let alive = Arc::new(alive);
+        ferryx_foundation::task::spawn(async move {
+            let ids: Vec<String> = items.iter().map(|(id, _)| id.clone()).collect();
+            let begun = recorder.begin_closing_many(&ids).await;
+            let total = items.len();
+            let mut results: Vec<Option<(String, Result<R, String>)>> =
+                (0..total).map(|_| None).collect();
+            let mut ready = Vec::with_capacity(total);
+            for (idx, ((id, payload), (_, ticket_res))) in
+                items.into_iter().zip(begun.into_iter()).enumerate()
+            {
+                match ticket_res {
+                    Ok(ticket) => ready.push((idx, id, payload, ticket)),
+                    Err(err) => results[idx] = Some((id, Err(err))),
+                }
+            }
+            let completed: Vec<(usize, String, PaneTicket, bool, R)> = stream::iter(ready)
+                .map(|(idx, id, payload, ticket)| {
+                    let close = Arc::clone(&close);
+                    let alive = Arc::clone(&alive);
+                    async move {
+                        let outcome = close(id.clone(), payload).await;
+                        let is_alive = alive(&outcome);
+                        (idx, id, ticket, is_alive, outcome)
+                    }
+                })
+                .buffer_unordered(concurrency.max(1))
+                .collect()
+                .await;
+            let mut tickets_to_settle = Vec::with_capacity(completed.len());
+            for (idx, id, ticket, is_alive, outcome) in completed {
+                tickets_to_settle.push((ticket, is_alive));
+                results[idx] = Some((id, Ok(outcome)));
+            }
+            recorder.settle_closing_many(tickets_to_settle).await;
+            results.into_iter().flatten().collect()
+        })
+        .await
+        .map_err(PaneStoreError::Task)
+    }
+
     /// Closes the ended panes of a removed workspace, so a start that sees them ended by a shutdown
     /// does not bring them back.
     pub(crate) async fn close_exited_of(

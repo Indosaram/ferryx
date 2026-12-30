@@ -127,6 +127,43 @@ fn ensure_config(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Idempotently creates partial secondary indexes on `mail_sync_records` (guarded by column
+/// existence via `PRAGMA table_info`) so dirty/unapplied/tombstone sync queries avoid full-table
+/// scans and temporary B-tree sorts without touching schema migration version numbers.
+pub(crate) fn ensure_sync_record_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    let cols: HashSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(mail_sync_records)")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        rows
+    };
+    if cols.contains("dirty") && cols.contains("updated_at") {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_mail_sync_records_dirty \
+             ON mail_sync_records(updated_at) WHERE dirty = 1;",
+        )?;
+    }
+    if cols.contains("applied") && cols.contains("updated_at") {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_mail_sync_records_unapplied \
+             ON mail_sync_records(updated_at) WHERE applied = 0;",
+        )?;
+    }
+    if cols.contains("value")
+        && cols.contains("dirty")
+        && cols.contains("applied")
+        && cols.contains("updated_at")
+    {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_mail_sync_records_tombstones \
+             ON mail_sync_records(updated_at) \
+             WHERE value IS NULL AND dirty = 0 AND applied = 1;",
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn save_session(ctx: &AppCtx, session: Option<(&str, &str)>) -> Result<()> {
     let previous = load(ctx)?;
     // Another service is another account, whatever its user ids say.
@@ -540,10 +577,14 @@ pub(super) async fn sync(ctx: &Arc<AppCtx>) -> Result<()> {
     let known = config.accounts;
     let user = meta.account_id;
     blocking(ctx, move |ctx| -> Result<()> {
-        connection(ctx)?.execute(
-            "UPDATE mail_sync_config SET user_id = ?1 WHERE id = 1",
-            [user],
-        )?;
+        {
+            let conn = connection(ctx)?;
+            ensure_sync_record_indexes(&conn)?;
+            conn.execute(
+                "UPDATE mail_sync_config SET user_id = ?1 WHERE id = 1",
+                [user],
+            )?;
+        }
         drain(ctx, &draining, &known)
     })
     .await?;
@@ -614,6 +655,7 @@ async fn apply_blocking(ctx: &Arc<AppCtx>, key: MailSyncKey) -> Result<()> {
 fn apply(ctx: &AppCtx, key: &MailSyncKey) -> Result<()> {
     let applied = {
         let conn = connection(ctx)?;
+        ensure_sync_record_indexes(&conn)?;
         let tx = conn.unchecked_transaction()?;
         let by_hash: HashMap<String, (String, String)> = accounts(&tx)?
             .into_iter()
@@ -829,5 +871,179 @@ fn apply_one(
         }
         // A kind a newer version syncs stays stored until this device can read it.
         _ => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    fn create_records_table(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE mail_sync_records (
+                record_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                account TEXT NOT NULL,
+                item TEXT NOT NULL,
+                value TEXT,
+                updated_at INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                dirty INTEGER NOT NULL,
+                applied INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+    }
+
+    fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn ensure_sync_record_indexes_eliminates_full_scans_and_temp_btrees() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_records_table(&conn);
+        ensure_sync_record_indexes(&conn).unwrap();
+        // Idempotent second call.
+        ensure_sync_record_indexes(&conn).unwrap();
+
+        let q1 = format!(
+            "SELECT record_id, kind, account, item, value, updated_at, version
+             FROM mail_sync_records WHERE dirty = 1 AND {CONTENT_BYTES} <= 65536
+             ORDER BY updated_at LIMIT 50"
+        );
+        let p1 = query_plan(&conn, &q1);
+        assert!(
+            p1.iter().any(|l| l.contains("idx_mail_sync_records_dirty")),
+            "q1 plan: {p1:?}"
+        );
+        assert!(
+            !p1.iter().any(|l| l.contains("TEMP B-TREE")),
+            "q1 must not use TEMP B-TREE: {p1:?}"
+        );
+
+        let q2 = format!(
+            "SELECT COUNT(*) FROM mail_sync_records WHERE dirty = 1 AND {CONTENT_BYTES} > 65536"
+        );
+        let p2 = query_plan(&conn, &q2);
+        assert!(
+            p2.iter().any(|l| l.contains("idx_mail_sync_records_dirty")),
+            "q2 plan: {p2:?}"
+        );
+
+        let q3 = "SELECT record_id, kind, account, item, value FROM mail_sync_records \
+                  WHERE applied = 0 ORDER BY updated_at";
+        let p3 = query_plan(&conn, q3);
+        assert!(
+            p3.iter()
+                .any(|l| l.contains("idx_mail_sync_records_unapplied")),
+            "q3 plan: {p3:?}"
+        );
+        assert!(
+            !p3.iter().any(|l| l.contains("TEMP B-TREE")),
+            "q3 must not use TEMP B-TREE: {p3:?}"
+        );
+
+        let q4 = "DELETE FROM mail_sync_records \
+                  WHERE value IS NULL AND dirty = 0 AND applied = 1 AND updated_at < 1700000000000";
+        let p4 = query_plan(&conn, q4);
+        assert!(
+            p4.iter()
+                .any(|l| l.contains("idx_mail_sync_records_tombstones")),
+            "q4 plan: {p4:?}"
+        );
+    }
+
+    #[test]
+    fn ensure_sync_record_indexes_tolerates_missing_or_partial_legacy_schema() {
+        let empty = Connection::open_in_memory().unwrap();
+        ensure_sync_record_indexes(&empty).unwrap();
+
+        let partial = Connection::open_in_memory().unwrap();
+        partial
+            .execute_batch(
+                "CREATE TABLE mail_sync_records (record_id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+        ensure_sync_record_indexes(&partial).unwrap();
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_decision_sync_4queries_100k() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_records_table(&conn);
+        ensure_sync_record_indexes(&conn).unwrap();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO mail_sync_records
+                     (record_id, kind, account, item, value, updated_at, version, dirty, applied)
+                     VALUES (?1, 'snooze', 'acct', ?2, ?3, ?4, 1, ?5, ?6)",
+                )
+                .unwrap();
+            for i in 0..100_000_i64 {
+                let dirty = i64::from(i < 2);
+                let applied = i64::from(i != 2);
+                let value: Option<&str> = if i >= 3 && i < 5 {
+                    None
+                } else {
+                    Some("{\"at\":\"2026-12-30T10:00:00Z\"}")
+                };
+                let updated_at = if i >= 3 && i < 5 {
+                    100
+                } else {
+                    1_700_000_000_000 + i
+                };
+                stmt.execute(params![
+                    format!("rec-{i}"),
+                    format!("item-{i}"),
+                    value,
+                    updated_at,
+                    dirty,
+                    applied
+                ])
+                .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        let q1 = format!(
+            "SELECT record_id, kind, account, item, value, updated_at, version
+             FROM mail_sync_records WHERE dirty = 1 AND {CONTENT_BYTES} <= ?2
+             ORDER BY updated_at LIMIT ?1"
+        );
+        let q2 = format!(
+            "SELECT COUNT(*) FROM mail_sync_records WHERE dirty = 1 AND {CONTENT_BYTES} > ?1"
+        );
+        let q3 = "SELECT record_id, kind, account, item, value FROM mail_sync_records \
+                  WHERE applied = 0 ORDER BY updated_at";
+        let q4 = "DELETE FROM mail_sync_records \
+                  WHERE value IS NULL AND dirty = 0 AND applied = 1 AND updated_at < ?1";
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            let mut s1 = conn.prepare_cached(&q1).unwrap();
+            let c1 = s1
+                .query_map(params![50_i64, 65536_i64], |r| r.get::<_, String>(0))
+                .unwrap()
+                .count();
+            assert_eq!(c1, 2);
+            let c2: i64 = conn.query_row(&q2, [65536_i64], |r| r.get(0)).unwrap();
+            assert_eq!(c2, 0);
+            let mut s3 = conn.prepare_cached(q3).unwrap();
+            let c3 = s3.query_map([], |r| r.get::<_, String>(0)).unwrap().count();
+            assert_eq!(c3, 1);
+            let _ = conn.execute(q4, [50_i64]).unwrap();
+        }
+        let avg_us = t0.elapsed().as_micros() as f64 / 50.0;
+        println!("10WH_BENCH decision_sync_4queries_100k avg_us={avg_us:.2}");
     }
 }

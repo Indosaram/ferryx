@@ -373,7 +373,7 @@ impl VtUnitSplitter {
             let byte = bytes[index];
             match self.scan {
                 Scan::Ground => {
-                    let run_len = match bytes[index..].iter().position(|&b| b == ESC) {
+                    let run_len = match memchr::memchr(ESC, &bytes[index..]) {
                         Some(pos) => pos,
                         None => bytes.len() - index,
                     };

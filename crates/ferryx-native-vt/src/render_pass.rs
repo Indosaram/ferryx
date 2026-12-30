@@ -83,11 +83,7 @@ pub fn capture_render_snapshot(
         rows: snapshot.rows,
         cursor: snapshot.cursor,
         images: Vec::new(),
-        grid: snapshot
-            .grid
-            .into_iter()
-            .map(Arc::unwrap_or_clone)
-            .collect(),
+        grid: snapshot.grid,
     })
 }
 

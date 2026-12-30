@@ -254,11 +254,77 @@ function stripHeadersFromSlice(slice: Slice): Slice {
   return new Slice(convert(slice.content), slice.openStart, slice.openEnd);
 }
 
+function hasProtectedAncestor($pos: ResolvedPos): boolean {
+  for (let depth = $pos.depth; depth > 0; depth--) {
+    const name = $pos.node(depth).type.name;
+    if (name === HEADER_NODE || name === SIGNATURE_NODE) return true;
+  }
+  return false;
+}
+
+function rangeTouchesProtected(doc: ProseMirrorNode, rawFrom: number, rawTo: number): boolean {
+  const from = clampToDoc(doc, rawFrom);
+  const to = clampToDoc(doc, rawTo);
+  const $from = doc.resolve(from);
+  if (hasProtectedAncestor($from)) return true;
+  if (from >= to) return false;
+  const $to = doc.resolve(to);
+  // Inline-only change within a single non-header textblock outside any signature:
+  // cannot rewrite a quote header or alter block/signature/blockquote structure.
+  if ($from.sameParent($to) && $from.parent.isTextblock) return false;
+  if (hasProtectedAncestor($to)) return true;
+
+  let touched = false;
+  doc.nodesBetween(from, to, (node, pos) => {
+    if (touched) return false;
+    const name = node.type.name;
+    if (name === HEADER_NODE || name === SIGNATURE_NODE) {
+      touched = true;
+      return false;
+    }
+    // Unwrapping or modifying a blockquote boundary could expose a quoted signature
+    // as the user's own signature; fall back to the full invariant check.
+    if (name === "blockquote" && (pos >= from || pos + node.nodeSize <= to)) {
+      touched = true;
+      return false;
+    }
+    return true;
+  });
+  return touched;
+}
+
+/**
+ * O(1)/O(changed-range) pre-filter for `filterTransaction`: inspects only the
+ * step-map changed ranges instead of walking the entire document three times.
+ * Returns `false` when no changed range intersects `mahoQuoteHeader`,
+ * `mahoSignature`, or a `blockquote` boundary.
+ */
+function touchesProtectedMarker(tr: Transaction, oldDoc: ProseMirrorNode): boolean {
+  const maps = tr.mapping.maps;
+  for (let i = 0; i < maps.length; i++) {
+    const beforeDoc = tr.docs[i] ?? oldDoc;
+    const afterDoc = i + 1 < tr.docs.length ? tr.docs[i + 1] : tr.doc;
+    let touched = false;
+    maps[i].forEach((oldStart, oldEnd, newStart, newEnd) => {
+      if (touched) return;
+      if (
+        rangeTouchesProtected(beforeDoc, oldStart, oldEnd) ||
+        rangeTouchesProtected(afterDoc, newStart, newEnd)
+      ) {
+        touched = true;
+      }
+    });
+    if (touched) return true;
+  }
+  return false;
+}
+
 function createHeaderInvariant(): Plugin {
   return new Plugin({
     filterTransaction(tr, state) {
       if (!tr.docChanged) return true;
       if (replacesWholeDoc(tr, state.doc)) return true;
+      if (!touchesProtectedMarker(tr, state.doc)) return true;
       return !rewritesHeaderText(tr, state.doc) && !addsHeaderToSignature(tr, state.doc);
     },
     appendTransaction(transactions, oldState, newState) {

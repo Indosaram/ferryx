@@ -551,23 +551,41 @@ fn session_ws_poll_interval(session_active: bool, saw_messages: bool) -> std::ti
     }
 }
 
+async fn session_messages_cursor(pool: &SqlitePool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM messages WHERE session_key = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0)
+}
+
+async fn fetch_session_messages_after(
+    pool: &SqlitePool,
+    id: &str,
+    after_sequence: i64,
+) -> Vec<(i64, String, String, String, String)> {
+    sqlx::query_as(
+        "SELECT sequence, id, role, content, created_at FROM messages
+         WHERE session_key = ? AND sequence > ?
+         ORDER BY sequence LIMIT 100",
+    )
+    .bind(id)
+    .bind(after_sequence)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
 async fn flush_session_messages(
     socket: &mut WebSocket,
     pool: &SqlitePool,
     id: &str,
     last: &mut i64,
 ) -> Result<bool, ()> {
-    let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(
-        "SELECT rowid, id, role, content, created_at FROM messages WHERE session_key = ? AND rowid > ? ORDER BY rowid LIMIT 100",
-    )
-    .bind(id)
-    .bind(*last)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    let rows = fetch_session_messages_after(pool, id, *last).await;
     let saw_messages = !rows.is_empty();
-    for (rowid, message_id, role, content, created) in rows {
-        *last = rowid;
+    for (sequence, message_id, role, content, created) in rows {
+        *last = sequence;
         let event = json!({"type": "event", "event": {
             "type": "message", "session_id": id, "id": message_id,
             "role": role, "content": content, "created_at": created,
@@ -596,12 +614,7 @@ async fn handle_session_socket(mut socket: WebSocket, pool: SqlitePool, id: Stri
     {
         return;
     }
-    let mut last: i64 =
-        sqlx::query_scalar("SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE session_key = ?")
-            .bind(&id)
-            .fetch_one(&pool)
-            .await
-            .unwrap_or(0);
+    let mut last: i64 = session_messages_cursor(&pool, &id).await;
     let mut next_poll = tokio::time::Instant::now()
         + session_ws_poll_interval(crate::chat::turns::is_active(&id), false);
     loop {
@@ -2822,5 +2835,113 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn session_ws_cursor_paginates_on_sequence_index_and_tolerates_null_legacy_rows() {
+        let pool = crate::storage::memory().await.unwrap();
+        let session = "slack:C1:ws-seq";
+        // Legacy row with NULL sequence plus ordered sequence rows + other session noise.
+        sqlx::query(
+            "INSERT INTO messages(id, session_key, role, content, sequence)
+             VALUES
+               ('legacy-null', ?, 'user', 'legacy', NULL),
+               ('m1', ?, 'user', 'one', 10),
+               ('m2', ?, 'assistant', 'two', 20),
+               ('other', 'slack:C2:other', 'user', 'noise', 999)",
+        )
+        .bind(session)
+        .bind(session)
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN
+             SELECT sequence, id, role, content, created_at FROM messages
+             WHERE session_key = ? AND sequence > ?
+             ORDER BY sequence LIMIT 100",
+        )
+        .bind(session)
+        .bind(0i64)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            plan.iter()
+                .any(|(_, _, _, detail)| detail.contains("idx_messages_session_sequence")),
+            "expected idx_messages_session_sequence in query plan, got {plan:?}"
+        );
+
+        let initial = session_messages_cursor(&pool, session).await;
+        assert_eq!(initial, 20);
+        assert!(fetch_session_messages_after(&pool, session, initial)
+            .await
+            .is_empty());
+
+        // Insert 105 new rows to verify 100-row page boundary & cursor advancement.
+        use crate::storage::WriteTx;
+        let mut tx = pool.begin_write().await.unwrap();
+        for offset in 1..=105i64 {
+            sqlx::query(
+                "INSERT INTO messages(id, session_key, role, content, sequence)
+                 VALUES(?, ?, 'assistant', 'msg', ?)",
+            )
+            .bind(format!("new-{offset}"))
+            .bind(session)
+            .bind(20 + offset)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let page1 = fetch_session_messages_after(&pool, session, initial).await;
+        assert_eq!(page1.len(), 100);
+        let next_cursor = page1.last().unwrap().0;
+        assert_eq!(next_cursor, 120);
+        let page2 = fetch_session_messages_after(&pool, session, next_cursor).await;
+        assert_eq!(page2.len(), 5);
+        assert_eq!(page2.last().unwrap().0, 125);
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    async fn bench_10wh_session_ws_sequence_poll() {
+        use crate::storage::WriteTx;
+        let pool = crate::storage::memory().await.unwrap();
+        let target = "slack:C1:ws-bench";
+        let mut tx = pool.begin_write().await.unwrap();
+        for i in 1..=20_000i64 {
+            let sk = if i % 20 == 0 {
+                target
+            } else {
+                "slack:C2:background"
+            };
+            sqlx::query(
+                "INSERT INTO messages(id, session_key, role, content, sequence)
+                 VALUES(?, ?, 'user', 'payload', ?)",
+            )
+            .bind(format!("ws-bench-{i}"))
+            .bind(sk)
+            .bind(i)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let cursor = session_messages_cursor(&pool, target).await - 200;
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            let rows = fetch_session_messages_after(&pool, target, cursor).await;
+            assert!(!rows.is_empty());
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "10WH_BENCH dashboard_ws_sequence_poll rows=20000 iters=200 total_ms={elapsed_ms:.2} per_call_ms={:.3}",
+            elapsed_ms / 200.0
+        );
     }
 }

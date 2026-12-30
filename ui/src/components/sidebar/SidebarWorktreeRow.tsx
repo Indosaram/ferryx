@@ -1,7 +1,7 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { Eye, LoaderCircle, Pin } from "lucide-react";
-import { useId, type MouseEvent, type ReactNode } from "react";
+import { memo, useId, type MouseEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import { handleContextMenuKeyDown, wasContextMenuKeyJustHandled } from "../../lib/contextMenu";
@@ -35,7 +35,7 @@ export type SidebarWorktreeRowProps = {
 };
 
 /** One worktree row of the sidebar tree (ui/DESIGN.md section 2), shared by desktop and remote. */
-export function SidebarWorktreeRow({
+export const SidebarWorktreeRow = memo(function SidebarWorktreeRow({
   node,
   live,
   density = "compact",
@@ -251,7 +251,7 @@ export function SidebarWorktreeRow({
       )}
     </div>
   );
-}
+});
 
 /** The role=status box a project section shows instead of rows. */
 export function SidebarEmptyStatus({ children, density = "compact" }: { readonly children: ReactNode; readonly density?: SidebarDensity }) {

@@ -4,6 +4,7 @@
 //! Reads the `Favicons` SQLite database from a Chromium profile directory and
 //! extracts favicon image data with associated page URLs.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -136,54 +137,93 @@ pub fn parse_chromium_favicons(profile_dir: &Path) -> ImportResult<Vec<FaviconEn
         ));
     }
 
-    let mut stmt = conn
+    // Step 1: Load and validate favicon bitmaps once per icon without joining `icon_mapping`
+    // or sorting BLOBs in SQLite. Keep the largest valid bitmap per favicon URL.
+    let mut icon_stmt = conn
         .prepare(
-            "SELECT f.url, im.page_url, fb.image_data \
-             FROM icon_mapping im \
-             JOIN favicons f ON f.id = im.icon_id \
+            "SELECT f.id, f.url, fb.image_data \
+             FROM favicons f \
              JOIN favicon_bitmaps fb ON fb.icon_id = f.id \
-             WHERE fb.image_data IS NOT NULL AND length(fb.image_data) > 0 \
-             ORDER BY f.url",
+             WHERE fb.image_data IS NOT NULL AND length(fb.image_data) > 0",
         )
         .map_err(|e| ImportError::Parse(format!("preparing favicons query: {e}")))?;
 
-    let mut results: Vec<FaviconEntry> = Vec::new();
-    let mut current_favicon_url = String::new();
+    let mut entries: Vec<(FaviconEntry, HashSet<String>)> = Vec::new();
+    let mut url_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut icon_id_to_idx: HashMap<i64, usize> = HashMap::new();
 
-    let rows = stmt
+    let icon_rows = icon_stmt
         .query_map([], |row| {
             Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
             ))
         })
         .map_err(|e| ImportError::Parse(format!("querying favicons: {e}")))?;
 
-    for row in rows {
-        let (favicon_url, page_url, image_data) =
+    for row in icon_rows {
+        let (icon_id, favicon_url, image_data) =
             row.map_err(|e| ImportError::Parse(format!("reading favicon row: {e}")))?;
 
         if !is_valid_favicon_data(&image_data) {
             continue;
         }
 
-        if favicon_url != current_favicon_url {
-            results.push(FaviconEntry {
-                favicon_url: favicon_url.clone(),
-                page_urls: Vec::new(),
-                image_data,
-            });
-            current_favicon_url = favicon_url;
-        }
-
-        if let Some(entry) = results.last_mut() {
-            if url::Url::parse(&page_url).is_ok() && !entry.page_urls.contains(&page_url) {
-                entry.page_urls.push(page_url);
+        if let Some(&idx) = url_to_idx.get(&favicon_url) {
+            if image_data.len() > entries[idx].0.image_data.len() {
+                entries[idx].0.image_data = image_data;
             }
+            icon_id_to_idx.entry(icon_id).or_insert(idx);
+        } else {
+            let idx = entries.len();
+            url_to_idx.insert(favicon_url.clone(), idx);
+            icon_id_to_idx.insert(icon_id, idx);
+            entries.push((
+                FaviconEntry {
+                    favicon_url,
+                    page_urls: Vec::new(),
+                    image_data,
+                },
+                HashSet::new(),
+            ));
         }
     }
 
+    if icon_id_to_idx.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Step 2: Stream page mappings with zero BLOB I/O and O(1) deduplication.
+    let mut map_stmt = conn
+        .prepare("SELECT icon_id, page_url FROM icon_mapping")
+        .map_err(|e| ImportError::Parse(format!("preparing icon_mapping query: {e}")))?;
+
+    let map_rows = map_stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| ImportError::Parse(format!("querying icon_mapping: {e}")))?;
+
+    for row in map_rows {
+        let (icon_id, page_url) =
+            row.map_err(|e| ImportError::Parse(format!("reading icon_mapping row: {e}")))?;
+
+        let Some(&idx) = icon_id_to_idx.get(&icon_id) else {
+            continue;
+        };
+
+        if url::Url::parse(&page_url).is_ok() && entries[idx].1.insert(page_url.clone()) {
+            entries[idx].0.page_urls.push(page_url);
+        }
+    }
+
+    let mut results: Vec<FaviconEntry> = entries
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .filter(|entry| !entry.page_urls.is_empty())
+        .collect();
+    results.sort_by(|a, b| a.favicon_url.cmp(&b.favicon_url));
     Ok(results)
 }
 
@@ -335,5 +375,127 @@ mod tests {
         assert!(match_mime_type(b"GIF87a")); // GIF87a
         assert!(match_mime_type(b"GIF89a")); // GIF89a
         assert!(!match_mime_type(&[0x01, 0x02, 0x03, 0x04])); // Random
+    }
+
+    #[test]
+    fn deduplicates_pages_selects_largest_bitmap_and_drops_orphans() {
+        let dir = create_test_dir("dedup-and-bitmaps");
+        let db_path = dir.join("Favicons");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE favicons (id INTEGER PRIMARY KEY, url TEXT NOT NULL);
+             CREATE TABLE favicon_bitmaps (id INTEGER PRIMARY KEY, icon_id INTEGER NOT NULL, image_data BLOB);
+             CREATE TABLE icon_mapping (id INTEGER PRIMARY KEY, page_url TEXT NOT NULL, icon_id INTEGER NOT NULL);",
+        )
+        .unwrap();
+
+        let small_png = minimal_png();
+        let mut large_png = minimal_png();
+        large_png.extend_from_slice(&[0u8; 256]);
+
+        conn.execute(
+            "INSERT INTO favicons (id, url) VALUES (1, 'https://b.test/fav.png'), (2, 'https://a.test/fav.png'), (3, 'https://orphan.test/fav.png')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO favicon_bitmaps (icon_id, image_data) VALUES (1, ?1), (1, ?2), (2, ?1), (3, ?1)",
+            rusqlite::params![&small_png, &large_png],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO icon_mapping (page_url, icon_id) VALUES
+             ('https://b.test/1', 1),
+             ('https://b.test/1', 1),
+             ('not-a-url', 1),
+             ('https://b.test/2', 1),
+             ('https://a.test/', 2)",
+            [],
+        )
+        .unwrap();
+
+        let entries = parse_chromium_favicons(&dir).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].favicon_url, "https://a.test/fav.png");
+        assert_eq!(entries[0].page_urls, vec!["https://a.test/".to_string()]);
+        assert_eq!(entries[1].favicon_url, "https://b.test/fav.png");
+        assert_eq!(
+            entries[1].page_urls,
+            vec![
+                "https://b.test/1".to_string(),
+                "https://b.test/2".to_string()
+            ]
+        );
+        assert_eq!(entries[1].image_data.len(), large_png.len());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_chromium_favicons_35k_mappings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("Favicons");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA synchronous = OFF;
+             PRAGMA journal_mode = MEMORY;
+             CREATE TABLE favicons (id INTEGER PRIMARY KEY, url TEXT NOT NULL);
+             CREATE TABLE favicon_bitmaps (id INTEGER PRIMARY KEY, icon_id INTEGER NOT NULL, image_data BLOB);
+             CREATE TABLE icon_mapping (id INTEGER PRIMARY KEY, page_url TEXT NOT NULL, icon_id INTEGER NOT NULL);",
+        )
+        .unwrap();
+
+        let mut png_8k = minimal_png();
+        png_8k.resize(8192, 0);
+        let mut png_4k = minimal_png();
+        png_4k.resize(4096, 0);
+
+        let icons = 300i64;
+        let mappings = 35_000i64;
+        conn.execute_batch("BEGIN").unwrap();
+        {
+            let mut f_stmt = conn
+                .prepare("INSERT INTO favicons (id, url) VALUES (?1, ?2)")
+                .unwrap();
+            let mut b_stmt = conn
+                .prepare("INSERT INTO favicon_bitmaps (icon_id, image_data) VALUES (?1, ?2)")
+                .unwrap();
+            for i in 1..=icons {
+                f_stmt
+                    .execute(rusqlite::params![
+                        i,
+                        format!("https://site{i}.example/favicon.png")
+                    ])
+                    .unwrap();
+                b_stmt.execute(rusqlite::params![i, &png_4k]).unwrap();
+                b_stmt.execute(rusqlite::params![i, &png_8k]).unwrap();
+            }
+            let mut m_stmt = conn
+                .prepare("INSERT INTO icon_mapping (page_url, icon_id) VALUES (?1, ?2)")
+                .unwrap();
+            for m in 0..mappings {
+                let icon_id = (m % icons) + 1;
+                m_stmt
+                    .execute(rusqlite::params![
+                        format!("https://site{icon_id}.example/page/{m}"),
+                        icon_id
+                    ])
+                    .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        drop(conn);
+
+        let start = std::time::Instant::now();
+        let entries = parse_chromium_favicons(dir.path()).unwrap();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let total_pages: usize = entries.iter().map(|e| e.page_urls.len()).sum();
+        assert_eq!(entries.len(), icons as usize);
+        assert_eq!(total_pages, mappings as usize);
+        println!(
+            "10WH_BENCH chromium_favicons_35k_mappings icons={} mappings={} elapsed_ms={:.2}",
+            entries.len(),
+            total_pages,
+            elapsed_ms
+        );
     }
 }

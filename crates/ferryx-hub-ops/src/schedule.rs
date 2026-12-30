@@ -551,12 +551,11 @@ pub fn outside_window_skip(output: &str) -> bool {
 async fn kept_skipping(pool: &SqlitePool, job_id: &str, since: Option<&str>) -> Result<bool> {
     let outputs: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT output FROM cron_runs
-          WHERE job_id = ? AND status != 'running' AND finished_at IS NOT NULL
-            AND (? IS NULL OR julianday(finished_at) > julianday(?))
-          ORDER BY julianday(finished_at) DESC, rowid DESC LIMIT ?",
+          WHERE job_id = ?1 AND status != 'running' AND finished_at IS NOT NULL
+            AND (?2 IS NULL OR (finished_at >= date(?2, '-1 day') AND julianday(finished_at) > julianday(?2)))
+          ORDER BY finished_at DESC, rowid DESC LIMIT ?3",
     )
     .bind(job_id)
-    .bind(since)
     .bind(since)
     .bind(i64::from(RETIRE_AFTER_SKIPS))
     .fetch_all(pool)
@@ -621,7 +620,7 @@ async fn breaker_tripped(pool: &SqlitePool, job_id: &str, signature: &str) -> Re
     let runs: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT status, error FROM cron_runs
           WHERE job_id = ? AND status != 'running' AND finished_at IS NOT NULL
-          ORDER BY julianday(finished_at) DESC, rowid DESC LIMIT ?",
+          ORDER BY finished_at DESC, rowid DESC LIMIT ?",
     )
     .bind(job_id)
     .bind(i64::from(CRON_BREAKER_THRESHOLD))
@@ -3476,6 +3475,7 @@ pub async fn reconcile_resolved_cron_failures(pool: &SqlitePool) -> Result<u64> 
                 NOT EXISTS (SELECT 1 FROM cron_runs later
                              WHERE later.job_id = s.job_id AND later.status != 'succeeded'
                                AND later.finished_at IS NOT NULL
+                               AND later.finished_at >= date(s.at, '-1 day')
                                AND julianday(later.finished_at) > julianday(s.at))
            FROM (SELECT job_id, MAX(finished_at) AS at FROM cron_runs
                   WHERE status = 'succeeded' AND finished_at IS NOT NULL GROUP BY job_id) s
@@ -3604,13 +3604,13 @@ async fn record_problem(
             return Ok(None);
         }
         let now = now_rfc3339();
-        sqlx::query("UPDATE cron_problems SET status = 'open', run_id = ?, detail = ?, summary = ?, lane_key = NULL, created_at = ?, updated_at = ? WHERE CAST(id AS INTEGER) = ?")
+        sqlx::query("UPDATE cron_problems SET status = 'open', run_id = ?, detail = ?, summary = ?, lane_key = NULL, created_at = ?, updated_at = ? WHERE id = ?")
             .bind(run_id)
             .bind(detail)
             .bind(detail)
             .bind(&now)
             .bind(&now)
-            .bind(id)
+            .bind(id.to_string())
             .execute(pool)
             .await?;
         enqueue_problem(pool, id, job_id, kind, run_id, detail).await?;
@@ -7193,5 +7193,138 @@ mod tests {
             let mut conn = pool.acquire().await.unwrap();
             assert!(held_once_jobs(&mut conn).await.unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn cron_indexes_and_sargable_queries_cover_hot_paths() {
+        let pool = crate::storage::memory().await.unwrap();
+
+        // Inserting 'now' rows into all indexed cron tables must succeed with PRAGMA foreign_keys = ON.
+        sqlx::query(
+            "INSERT INTO cron_runs(id, job_id, status, started_at, finished_at)
+             VALUES('r-now', 'j-now', 'succeeded', 'now', 'now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO cron_incidents(id, job_id, kind, detail, status, created_at)
+             VALUES('i-now', 'j-now', 'failed', 'boom', 'open', 'now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO cron_problems(id, job_id, summary, created_at, status, kind, signature, detail, lane_key, updated_at)
+             VALUES('42', 'j-now', 'boom', 'now', 'open', 'failed', 'sig-now', 'boom', 'cron-fix-j-now', 'now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Verify PK lookup via cron_remediate::problem works cleanly with TEXT id = ?.
+        let found = crate::cron_remediate::problem(&pool, 42)
+            .await
+            .unwrap()
+            .expect("problem 42 should be found via PK");
+        assert_eq!(found.id, 42);
+        assert_eq!(found.job_id, "j-now");
+
+        // Verify EXPLAIN QUERY PLAN uses the new indexes instead of full table scans.
+        for (label, sql) in [
+            (
+                "recover_stale_runs",
+                "EXPLAIN QUERY PLAN SELECT id, job_id, owner_pid, lease_until FROM cron_runs WHERE status = 'running' AND lease_until IS NOT NULL",
+            ),
+            (
+                "log_excerpt",
+                "EXPLAIN QUERY PLAN SELECT id FROM cron_runs WHERE job_id = 'j-now' ORDER BY started_at DESC LIMIT 3",
+            ),
+            (
+                "digest_24h_runs",
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM cron_runs WHERE finished_at IS NOT NULL AND finished_at >= date('2026-10-28T00:00:00Z', '-1 day') AND julianday(finished_at) >= julianday('2026-10-28T00:00:00Z')",
+            ),
+            (
+                "cron_problems_pk",
+                "EXPLAIN QUERY PLAN SELECT detail FROM cron_problems WHERE id = '42' AND status = 'open'",
+            ),
+        ] {
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sql).fetch_all(&pool).await.unwrap();
+            let details: Vec<&str> = plan.iter().map(|(_, _, _, d)| d.as_str()).collect();
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("USING INDEX") || d.contains("USING COVERING INDEX")),
+                "{label} did not use an index: {details:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "10WH benchmark"]
+    #[allow(clippy::print_stdout)]
+    async fn bench_10wh_cron_hot_paths() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        let mut tx = pool.begin_write().await.unwrap();
+        for i in 0..5000u32 {
+            let job = format!("job-{}", i % 50);
+            let started = (now - TimeDelta::minutes(i64::from(5000 - i))).to_rfc3339();
+            let finished = (now - TimeDelta::minutes(i64::from(5000 - i)) + TimeDelta::seconds(10))
+                .to_rfc3339();
+            let status = if i % 10 == 0 { "failed" } else { "succeeded" };
+            sqlx::query(
+                "INSERT INTO cron_runs(id, job_id, status, started_at, finished_at, output)
+                 VALUES(?, ?, ?, ?, ?, 'ok')",
+            )
+            .bind(format!("run-{i}"))
+            .bind(&job)
+            .bind(status)
+            .bind(&started)
+            .bind(&finished)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        for i in 1..=500i64 {
+            let job = format!("job-{}", i % 50);
+            let ts = (now - TimeDelta::hours(24)).to_rfc3339();
+            sqlx::query(
+                "INSERT INTO cron_problems(id, job_id, summary, created_at, status, kind, signature, detail, updated_at)
+                 VALUES(?, ?, 'err', ?, 'open', 'failed', ?, 'err', ?)",
+            )
+            .bind(i.to_string())
+            .bind(&job)
+            .bind(&ts)
+            .bind(format!("sig-{i}"))
+            .bind(&ts)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let t0 = std::time::Instant::now();
+        let mut found = 0usize;
+        for id in 1..=500i64 {
+            if crate::cron_remediate::problem(&pool, id)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                found += 1;
+            }
+        }
+        let pk_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let settled = reconcile_resolved_cron_failures(&pool).await.unwrap();
+        let reconcile_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        println!("10WH_BENCH cron_problems_pk_500 ms={pk_ms:.3} found={found}");
+        println!(
+            "10WH_BENCH cron_reconcile_resolved_failures ms={reconcile_ms:.3} settled={settled}"
+        );
     }
 }

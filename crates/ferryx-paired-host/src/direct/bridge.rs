@@ -9,6 +9,8 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
 pub const MAX_CONCURRENT_BRIDGE_STREAMS: usize = 512;
+/// Copy buffer size per direction for TCP <-> QUIC stream forwarding (64 KiB).
+pub const BRIDGE_COPY_BUFFER_BYTES: usize = 64 * 1024;
 /// How long a closed connection's TCP bridge waits for its streams to reset their peers before
 /// aborting the ones still stuck on a local write.
 const STREAM_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
@@ -167,7 +169,7 @@ async fn forward_quic_to_tcp(
     let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
 
     let quic_to_tcp = async {
-        let mut buf = [0u8; 16384];
+        let mut buf = vec![0u8; BRIDGE_COPY_BUFFER_BYTES];
         loop {
             match recv_stream.read(&mut buf).await {
                 Ok(Some(n)) => {
@@ -186,7 +188,7 @@ async fn forward_quic_to_tcp(
     };
 
     let tcp_to_quic = async {
-        let mut buf = [0u8; 16384];
+        let mut buf = vec![0u8; BRIDGE_COPY_BUFFER_BYTES];
         loop {
             let n = tcp_read.read(&mut buf).await?;
             if n == 0 {
@@ -226,6 +228,7 @@ async fn pump_tcp_over_quic(
     tcp_stream: &mut TcpStream,
     connection: &Connection,
 ) -> Result<(), BridgeError> {
+    let _ = tcp_stream.set_nodelay(true);
     let (mut send_stream, mut recv_stream) = connection
         .open_bi()
         .await
@@ -233,7 +236,7 @@ async fn pump_tcp_over_quic(
     let (mut tcp_read, mut tcp_write) = tcp_stream.split();
 
     let tcp_to_quic = async {
-        let mut buf = [0u8; 16384];
+        let mut buf = vec![0u8; BRIDGE_COPY_BUFFER_BYTES];
         loop {
             let n = tcp_read.read(&mut buf).await?;
             if n == 0 {
@@ -249,7 +252,7 @@ async fn pump_tcp_over_quic(
     };
 
     let quic_to_tcp = async {
-        let mut buf = [0u8; 16384];
+        let mut buf = vec![0u8; BRIDGE_COPY_BUFFER_BYTES];
         loop {
             match recv_stream.read(&mut buf).await {
                 Ok(Some(n)) => {
@@ -284,5 +287,6 @@ mod tests {
             MAX_CONCURRENT_BRIDGE_STREAMS >= quic_cap * 2,
             "bridge permits must keep headroom above QUIC bidi stream limit"
         );
+        assert_eq!(BRIDGE_COPY_BUFFER_BYTES, 64 * 1024);
     }
 }

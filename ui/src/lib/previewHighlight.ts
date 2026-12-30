@@ -217,3 +217,35 @@ export function highlightLines(text: string, language: string): string[] | null 
 
   return result;
 }
+
+export type HighlightedLineWindow = {
+  start: number;
+  lines: string[];
+};
+
+/**
+ * Highlights only the active line window plus small surrounding context instead of
+ * tokenizing an entire large file synchronously before first paint.
+ */
+export function highlightLineWindow(
+  lines: readonly string[],
+  start: number,
+  end: number,
+  language: string,
+  contextLines = 20,
+): HighlightedLineWindow | null {
+  if (!hljs.getLanguage(language) || lines.length === 0 || start >= end) {
+    return null;
+  }
+  const sliceStart = Math.max(0, start - contextLines);
+  const sliceEnd = Math.min(lines.length, end + contextLines);
+  if (sliceStart >= sliceEnd) {
+    return { start: sliceStart, lines: [] };
+  }
+  const sliceText = lines.slice(sliceStart, sliceEnd).join("\n");
+  const highlighted = highlightLines(sliceText, language);
+  if (!highlighted) {
+    return null;
+  }
+  return { start: sliceStart, lines: highlighted };
+}

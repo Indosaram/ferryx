@@ -2,9 +2,9 @@
  * Email HTML processing utilities for security and display
  */
 
-import { blockExternalResources } from './trackerBlocker';
+import { blockExternalResources, blockExternalResourcesInDocument } from './trackerBlocker';
 import { isHomographDomain } from './languageDetect';
-import { sanitizeEmailDocumentHtml } from './sanitizeHtml';
+import { sanitizeEmailDocumentToDom } from './sanitizeHtml';
 
 export { stripTrackers, type TrackerBlockResult } from './trackerBlocker';
 
@@ -269,97 +269,67 @@ export function proxyRemoteImages(doc: Document): void {
   }
 }
 
-/**
- * Prepares fully sandboxed HTML content for iframe rendering, wrapping styling and observers.
- */
-export function prepareIframeHtml(
-  html: string,
-  options: {
-    readonly blockImages: boolean;
-    readonly blockTrackers: boolean;
-    readonly isDark: boolean;
-    readonly fontFamily?: "system-ui" | "Georgia" | "Courier New";
-    readonly fontSize?: number;
+type PrepareIframeHtmlResult = {
+  html: string;
+  blockedCount: number;
+  trackersBlocked: number;
+  trackerDomains: string[];
+};
+
+const PREPARE_IFRAME_CACHE_MAX = 32;
+const PREPARE_IFRAME_CACHE_MAX_HTML_CHARS = 512_000;
+const prepareIframeHtmlCache = new Map<string, PrepareIframeHtmlResult>();
+
+/** Clears the bounded LRU cache for `prepareIframeHtml` (used in tests). */
+export function clearPrepareIframeHtmlCache(): void {
+  prepareIframeHtmlCache.clear();
+}
+
+const THEME_STYLE_PLACEHOLDER = '<style data-maho-theme-style="1"></style>';
+
+function computeDarkInvertBg(): string {
+  const fallback = "#e8e8e8";
+  if (typeof window === "undefined" || typeof document === "undefined") return fallback;
+  try {
+    const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--background").trim();
+    if (!raw) return fallback;
+    const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(raw);
+    if (hexMatch) {
+      const hex = hexMatch[1];
+      const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
+      const r = 255 - parseInt(full.slice(0, 2), 16);
+      const g = 255 - parseInt(full.slice(2, 4), 16);
+      const b = 255 - parseInt(full.slice(4, 6), 16);
+      return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+    }
+    const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(raw);
+    if (rgbMatch) {
+      const r = 255 - Math.min(255, Math.max(0, Number(rgbMatch[1])));
+      const g = 255 - Math.min(255, Math.max(0, Number(rgbMatch[2])));
+      const b = 255 - Math.min(255, Math.max(0, Number(rgbMatch[3])));
+      return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+    }
+  } catch {
+    // Fallback for non-browser environments.
   }
-): { html: string; blockedCount: number; trackersBlocked: number; trackerDomains: string[] } {
-  // 0. Sanitize first: the sandbox and CSP below are one layer, DOMPurify is the second (F0).
-  const sanitized = sanitizeEmailDocumentHtml(html);
+  return fallback;
+}
 
-  // 1. Block external resources / trackers
-  const trackerResult = blockExternalResources(sanitized, {
-    blockImages: options.blockImages,
-    blockTrackers: options.blockTrackers,
-  });
-
-  // 2. Process links for safety (homograph + domain mismatch)
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(trackerResult.html, "text/html");
-  for (const element of doc.querySelectorAll('meta[http-equiv="refresh" i], base')) {
-    element.remove();
-  }
-  markSuspiciousLinks(doc);
-  linkifyEmailAddresses(doc);
-
-  // 2b. When remote images are allowed, keep only http(s) image sources.
-  if (!options.blockImages) {
-    proxyRemoteImages(doc);
-  }
-
-  // 3. Inject CSP meta tag and style block into head
-  let head = doc.querySelector("head");
-  if (!head) {
-    head = doc.createElement("head");
-    doc.documentElement.insertBefore(head, doc.body);
-  }
-
-  const cspMeta = doc.createElement("meta");
-  cspMeta.setAttribute("http-equiv", "Content-Security-Policy");
-  // Remote images load over https only: plain http (and so http://127.0.0.1 or LAN hosts) is refused.
-  const imgCSP = options.blockImages ? "data: blob: cid:" : "https: data: blob: cid:";
-  cspMeta.setAttribute(
-    "content",
-    `default-src 'none'; img-src ${imgCSP}; style-src 'unsafe-inline'; script-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none';`
-  );
-  head.appendChild(cspMeta);
-
-  const fontFamily = options.fontFamily === "Georgia"
+function buildIframeThemeCss(
+  fontFamilyOption?: "system-ui" | "Georgia" | "Courier New",
+  fontSizeOption?: number,
+): string {
+  const fontFamily = fontFamilyOption === "Georgia"
     ? "Georgia, 'Times New Roman', serif"
-    : options.fontFamily === "Courier New"
+    : fontFamilyOption === "Courier New"
       ? "'Courier New', Courier, monospace"
       : "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-  const fontSize = Math.min(Math.max(options.fontSize ?? 14, 10), 24);
+  const fontSize = Math.min(Math.max(fontSizeOption ?? 14, 10), 24);
   // Compute the exact RGB inverse of Ferryx's active `--background` token so the inverted
   // email surface matches Charcoal (#171717 -> #e8e8e8), Pure Dark (#111111 -> #eeeeee), and
   // custom themes seamlessly without any zinc seam.
-  const darkInvertBg = (() => {
-    const fallback = "#e8e8e8";
-    if (typeof window === "undefined" || typeof document === "undefined") return fallback;
-    try {
-      const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--background").trim();
-      if (!raw) return fallback;
-      const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(raw);
-      if (hexMatch) {
-        const hex = hexMatch[1];
-        const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
-        const r = 255 - parseInt(full.slice(0, 2), 16);
-        const g = 255 - parseInt(full.slice(2, 4), 16);
-        const b = 255 - parseInt(full.slice(4, 6), 16);
-        return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
-      }
-      const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(raw);
-      if (rgbMatch) {
-        const r = 255 - Math.min(255, Math.max(0, Number(rgbMatch[1])));
-        const g = 255 - Math.min(255, Math.max(0, Number(rgbMatch[2])));
-        const b = 255 - Math.min(255, Math.max(0, Number(rgbMatch[3])));
-        return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
-      }
-    } catch {
-      // Fallback for non-browser environments.
-    }
-    return fallback;
-  })();
-  const style = doc.createElement("style");
-  style.textContent = `
+  const darkInvertBg = computeDarkInvertBg();
+  return `
     /*
      * The body is laid out as a light page (emails are authored for one, and
      * very commonly hardcode color:#000 on spans/divs/font tags). A forced
@@ -396,14 +366,67 @@ export function prepareIframeHtml(
     pre { overflow-x: auto; }
     ${LINK_SAFETY_CSS}
   `;
-  head.appendChild(style);
+}
 
-  // Set initial theme class on HTML element
-  if (options.isDark) {
-    doc.documentElement.classList.add("dark");
-  } else {
-    doc.documentElement.classList.remove("dark");
+/**
+ * Single-pass sanitization, tracker/image blocking, link safety, email linkification,
+ * and CSP injection on one DOM tree (`RETURN_DOM: true`). Decoupled from theme/font
+ * styling so toggling dark mode or font settings never re-runs DOMPurify or DOMParser.
+ */
+export function prepareSanitizedIframeDocument(
+  html: string,
+  options: {
+    readonly blockImages: boolean;
+    readonly blockTrackers: boolean;
+  },
+): { html: string; blockedCount: number; trackersBlocked: number; trackerDomains: string[] } {
+  if (!html) {
+    return { html: "", blockedCount: 0, trackersBlocked: 0, trackerDomains: [] };
   }
+
+  // 0. Sanitize directly into a live inert DOM Document (single parse!).
+  const doc = sanitizeEmailDocumentToDom(html);
+
+  // 1. Block external resources / trackers in place on the same Document.
+  const trackerResult = blockExternalResourcesInDocument(doc, {
+    blockImages: options.blockImages,
+    blockTrackers: options.blockTrackers,
+  });
+
+  // 2. Process links for safety (homograph + domain mismatch) and linkify addresses.
+  for (const element of doc.querySelectorAll('meta[http-equiv="refresh" i], base')) {
+    element.remove();
+  }
+  markSuspiciousLinks(doc);
+  linkifyEmailAddresses(doc);
+
+  // 2b. When remote images are allowed, keep only http(s) image sources.
+  if (!options.blockImages) {
+    proxyRemoteImages(doc);
+  }
+
+  // 3. Inject CSP meta tag and theme style placeholder into head.
+  let head = doc.querySelector("head");
+  if (!head) {
+    head = doc.createElement("head");
+    doc.documentElement.insertBefore(head, doc.body);
+  }
+
+  const cspMeta = doc.createElement("meta");
+  cspMeta.setAttribute("http-equiv", "Content-Security-Policy");
+  // Remote images load over https only: plain http (and so http://127.0.0.1 or LAN hosts) is refused.
+  const imgCSP = options.blockImages ? "data: blob: cid:" : "https: data: blob: cid:";
+  cspMeta.setAttribute(
+    "content",
+    `default-src 'none'; img-src ${imgCSP}; style-src 'unsafe-inline'; script-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none';`,
+  );
+  head.appendChild(cspMeta);
+
+  const stylePlaceholder = doc.createElement("style");
+  stylePlaceholder.setAttribute("data-maho-theme-style", "1");
+  head.appendChild(stylePlaceholder);
+
+  doc.documentElement.classList.remove("dark");
 
   return {
     html: "<!DOCTYPE html>\n" + doc.documentElement.outerHTML,
@@ -411,4 +434,101 @@ export function prepareIframeHtml(
     trackersBlocked: trackerResult.trackersBlocked,
     trackerDomains: trackerResult.trackerDomains,
   };
+}
+
+/**
+ * Cheap O(1) string-level theme/font wrapper over a pre-sanitized document from
+ * `prepareSanitizedIframeDocument`. Performs zero DOM parsing or sanitization.
+ */
+export function applyIframeThemeAndFont(
+  sanitizedDocHtml: string,
+  options: {
+    readonly isDark: boolean;
+    readonly fontFamily?: "system-ui" | "Georgia" | "Courier New";
+    readonly fontSize?: number;
+  },
+): string {
+  if (!sanitizedDocHtml) return "";
+  const css = buildIframeThemeCss(options.fontFamily, options.fontSize);
+  let out = sanitizedDocHtml.replace(
+    THEME_STYLE_PLACEHOLDER,
+    () => `<style data-maho-theme-style="1">${css}</style>`,
+  );
+  if (options.isDark) {
+    out = out.replace(/<html\b([^>]*)>/i, (_full, attrs: string) => {
+      if (/\bclass\s*=\s*"([^"]*)"/i.test(attrs)) {
+        return `<html${attrs.replace(/\bclass\s*=\s*"([^"]*)"/i, (_m, cls: string) => `class="${cls ? `${cls} dark` : "dark"}"`)}>`;
+      }
+      if (/\bclass\s*=\s*'([^']*)'/i.test(attrs)) {
+        return `<html${attrs.replace(/\bclass\s*=\s*'([^']*)'/i, (_m, cls: string) => `class='${cls ? `${cls} dark` : "dark"}'`)}>`;
+      }
+      return `<html${attrs} class="dark">`;
+    });
+  }
+  return out;
+}
+
+/**
+ * Prepares fully sandboxed HTML content for iframe rendering, wrapping styling and observers.
+ */
+export function prepareIframeHtml(
+  html: string,
+  options: {
+    readonly blockImages: boolean;
+    readonly blockTrackers: boolean;
+    readonly isDark: boolean;
+    readonly fontFamily?: "system-ui" | "Georgia" | "Courier New";
+    readonly fontSize?: number;
+  },
+): PrepareIframeHtmlResult {
+  const fontSize = Math.min(Math.max(options.fontSize ?? 14, 10), 24);
+  const darkInvertBg = computeDarkInvertBg();
+  const cacheable = html.length <= PREPARE_IFRAME_CACHE_MAX_HTML_CHARS;
+  const cacheKey = cacheable
+    ? `${options.blockImages ? 1 : 0}|${options.blockTrackers ? 1 : 0}|${options.isDark ? 1 : 0}|${options.fontFamily ?? "system-ui"}|${fontSize}|${darkInvertBg}|${html}`
+    : null;
+
+  if (cacheKey !== null) {
+    const hit = prepareIframeHtmlCache.get(cacheKey);
+    if (hit) {
+      prepareIframeHtmlCache.delete(cacheKey);
+      prepareIframeHtmlCache.set(cacheKey, hit);
+      return {
+        html: hit.html,
+        blockedCount: hit.blockedCount,
+        trackersBlocked: hit.trackersBlocked,
+        trackerDomains: [...hit.trackerDomains],
+      };
+    }
+  }
+
+  const sanitized = prepareSanitizedIframeDocument(html, {
+    blockImages: options.blockImages,
+    blockTrackers: options.blockTrackers,
+  });
+  const result: PrepareIframeHtmlResult = {
+    html: applyIframeThemeAndFont(sanitized.html, {
+      isDark: options.isDark,
+      fontFamily: options.fontFamily,
+      fontSize,
+    }),
+    blockedCount: sanitized.blockedCount,
+    trackersBlocked: sanitized.trackersBlocked,
+    trackerDomains: sanitized.trackerDomains,
+  };
+
+  if (cacheKey !== null) {
+    if (prepareIframeHtmlCache.size >= PREPARE_IFRAME_CACHE_MAX) {
+      const oldest = prepareIframeHtmlCache.keys().next().value;
+      if (oldest !== undefined) prepareIframeHtmlCache.delete(oldest);
+    }
+    prepareIframeHtmlCache.set(cacheKey, {
+      html: result.html,
+      blockedCount: result.blockedCount,
+      trackersBlocked: result.trackersBlocked,
+      trackerDomains: [...result.trackerDomains],
+    });
+  }
+
+  return result;
 }

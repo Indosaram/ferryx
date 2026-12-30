@@ -11,7 +11,6 @@ import { mailIntlLocale } from "../components/ui/utils";
 
 type ChronoModule = typeof import("chrono-node");
 let chronoModulePromise: Promise<ChronoModule> | null = null;
-
 function loadChrono(): Promise<ChronoModule> {
   if (!chronoModulePromise) {
     chronoModulePromise = import("chrono-node").catch((err) => {
@@ -37,7 +36,6 @@ export function mergeRestoredCalendarEvents(
   if (missing.length === 0) return prev;
   return [...prev, ...missing].sort(compareDtstart);
 }
-
 interface UseCalendarClientProps {
   accountId: string;
   accounts?: AccountSummary[];

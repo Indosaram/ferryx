@@ -1116,3 +1116,247 @@ fn env_duration_secs_accepts_positive_overrides_and_falls_back_on_invalid_input(
         Duration::from_secs(8)
     );
 }
+
+#[test]
+fn memory_grant_index_stays_consistent_across_standing_evict_and_retain() {
+    let gw = gateway("http://127.0.0.1:1", "tok");
+    let now = Instant::now();
+    let route_for = |machine_id: &str, node_id: &str, epoch: u64| MachineRouteRecord {
+        machine_id: machine_id.to_string(),
+        node_id: node_id.to_string(),
+        route_epoch: epoch,
+        updated_at: 1,
+        node_origin: Some(format!("https://{node_id}.relay.test")),
+    };
+
+    let mut memory = gw.memory.lock();
+    for i in 0..200usize {
+        let id = format!("m-{i:04}");
+        memory.machines.insert(
+            id.clone(),
+            Admitted {
+                enrollment_id: Some(format!("enr-{i}")),
+                route_epoch: 1,
+                channel_generation: Some((i + 1) as u64),
+                admitted_at: now,
+                registered: true,
+                lost_at: None,
+            },
+        );
+        memory.insert_grant(
+            GrantKey::Machine(id.clone()),
+            Grant::new(now, Some(60), None),
+        );
+        memory.insert_grant(
+            GrantKey::Admission {
+                machine_id: id.clone(),
+                public_key: format!("pk-{i}"),
+                route_epoch: 1,
+            },
+            Grant::new(now, Some(60), Some(format!("enr-{i}"))),
+        );
+        memory.insert_grant(
+            GrantKey::Session {
+                session: format!("sess-{i}"),
+                machine_id: id,
+            },
+            Grant::new(now, Some(60), Some("u1".into())),
+        );
+    }
+    memory.assert_grant_index_consistent();
+
+    // 1. Renew standing on m-0000 with same epoch -> keeps admission + renews subject.
+    let evictions_before = memory.evictions;
+    gw.apply_standing(
+        &mut memory,
+        MachineStanding {
+            machine_id: "m-0000".into(),
+            enrollment_id: Some("enr-0-new".into()),
+            access: MachineAccess::Allowed {
+                ends_in_secs: Some(120),
+            },
+            route: Some(route_for("m-0000", "node-1", 1)),
+        },
+        Some(now),
+    );
+    assert_eq!(memory.evictions, evictions_before);
+    assert_eq!(
+        memory
+            .grants
+            .get(&GrantKey::Admission {
+                machine_id: "m-0000".into(),
+                public_key: "pk-0".into(),
+                route_epoch: 1,
+            })
+            .and_then(|g| g.subject.as_deref()),
+        Some("enr-0-new")
+    );
+    memory.assert_grant_index_consistent();
+
+    // 2. Standing with a newer route_epoch evicts only the stale Admission grant for m-0001.
+    gw.apply_standing(
+        &mut memory,
+        MachineStanding {
+            machine_id: "m-0001".into(),
+            enrollment_id: Some("enr-1".into()),
+            access: MachineAccess::Allowed {
+                ends_in_secs: Some(120),
+            },
+            route: Some(route_for("m-0001", "node-1", 2)),
+        },
+        Some(now),
+    );
+    assert!(memory.evictions > evictions_before);
+    assert!(!memory.grants.contains_key(&GrantKey::Admission {
+        machine_id: "m-0001".into(),
+        public_key: "pk-1".into(),
+        route_epoch: 1,
+    }));
+    assert!(memory
+        .grants
+        .contains_key(&GrantKey::Machine("m-0001".into())));
+    assert!(memory.grants.contains_key(&GrantKey::Session {
+        session: "sess-1".into(),
+        machine_id: "m-0001".into(),
+    }));
+    memory.assert_grant_index_consistent();
+
+    // 3. Suspended, revoked, and moved machines lose all their grants.
+    gw.apply_standing(
+        &mut memory,
+        MachineStanding {
+            machine_id: "m-0002".into(),
+            enrollment_id: None,
+            access: MachineAccess::Suspended(AccountRefusal::new(
+                StatusCode::PAYMENT_REQUIRED,
+                SUSPENSION_REASON,
+                "suspended",
+            )),
+            route: Some(route_for("m-0002", "node-1", 1)),
+        },
+        Some(now),
+    );
+    gw.apply_standing(
+        &mut memory,
+        MachineStanding {
+            machine_id: "m-0003".into(),
+            enrollment_id: None,
+            access: MachineAccess::Revoked,
+            route: None,
+        },
+        Some(now),
+    );
+    gw.apply_standing(
+        &mut memory,
+        MachineStanding {
+            machine_id: "m-0004".into(),
+            enrollment_id: Some("enr-4".into()),
+            access: MachineAccess::Allowed {
+                ends_in_secs: Some(60),
+            },
+            route: Some(route_for("m-0004", "node-2", 5)),
+        },
+        Some(now),
+    );
+    for gone in ["m-0002", "m-0003", "m-0004"] {
+        assert!(!memory.grants_by_machine.contains_key(gone));
+    }
+    memory.assert_grant_index_consistent();
+
+    // 4. Session revocation, partial machine eviction, and retain keep the index exact.
+    RemoteAccountGateway::end_session(&mut memory, "sess-5".into());
+    assert!(!memory.grants.contains_key(&GrantKey::Session {
+        session: "sess-5".into(),
+        machine_id: "m-0005".into(),
+    }));
+    memory.assert_grant_index_consistent();
+
+    for i in 150..200usize {
+        memory.evict_machine(&format!("m-{i:04}"));
+    }
+    memory.assert_grant_index_consistent();
+
+    memory.retain_grants(|key, _| !matches!(key, GrantKey::Session { .. }));
+    memory.assert_grant_index_consistent();
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_node_snapshot_apply_standing_and_evict_10k_machines() {
+    const MACHINES: usize = 10_000;
+    const GONE: usize = 500;
+    let gw = gateway("http://127.0.0.1:1", "tok");
+    let now = Instant::now();
+    let mut standings = Vec::with_capacity(MACHINES);
+    {
+        let mut memory = gw.memory.lock();
+        for i in 0..MACHINES {
+            let id = format!("00000000-0000-4000-8000-{i:012}");
+            memory.machines.insert(
+                id.clone(),
+                Admitted {
+                    enrollment_id: Some("enr".into()),
+                    route_epoch: 1,
+                    channel_generation: Some((i + 1) as u64),
+                    admitted_at: now,
+                    registered: true,
+                    lost_at: None,
+                },
+            );
+            memory.insert_grant(
+                GrantKey::Machine(id.clone()),
+                Grant::new(now, Some(60), None),
+            );
+            memory.insert_grant(
+                GrantKey::Admission {
+                    machine_id: id.clone(),
+                    public_key: "pk".into(),
+                    route_epoch: 1,
+                },
+                Grant::new(now, Some(60), Some("enr".into())),
+            );
+            memory.insert_grant(
+                GrantKey::Session {
+                    session: format!("s-{i}"),
+                    machine_id: id.clone(),
+                },
+                Grant::new(now, Some(60), Some("u1".into())),
+            );
+            standings.push(MachineStanding {
+                machine_id: id.clone(),
+                enrollment_id: Some("enr".into()),
+                access: MachineAccess::Allowed {
+                    ends_in_secs: Some(60),
+                },
+                route: Some(MachineRouteRecord {
+                    machine_id: id,
+                    node_id: "node-1".into(),
+                    route_epoch: 1,
+                    updated_at: 1,
+                    node_origin: Some("https://node-1.relay.test".into()),
+                }),
+            });
+        }
+    }
+
+    let start = Instant::now();
+    {
+        let mut memory = gw.memory.lock();
+        for standing in standings {
+            gw.apply_standing(&mut memory, standing, Some(now));
+        }
+        for i in 0..GONE {
+            let id = format!("00000000-0000-4000-8000-{i:012}");
+            memory.evict_machine(&id);
+        }
+        memory.assert_grant_index_consistent();
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "10WH_BENCH node_snapshot_10k_30k machines={} grants={} gone={} elapsed_ms={:.3}",
+        MACHINES,
+        MACHINES * 3,
+        GONE,
+        elapsed.as_secs_f64() * 1000.0
+    );
+}

@@ -83,18 +83,43 @@ export type AutoArchiveSweepResult = {
   archivedIds: readonly string[];
 };
 
+function buildProtectedBrowserIds(
+  state: Pick<BrowserStoreState, "activeBrowserIdBySpace" | "miniBrowserId" | "splitSecondaryBySpace">,
+): Set<string> {
+  const protectedIds = new Set<string>();
+  if (state.miniBrowserId) protectedIds.add(state.miniBrowserId);
+  for (const id of Object.values(state.activeBrowserIdBySpace)) {
+    if (id) protectedIds.add(id);
+  }
+  if (state.splitSecondaryBySpace) {
+    for (const id of Object.values(state.splitSecondaryBySpace)) {
+      if (id) protectedIds.add(id);
+    }
+  }
+  return protectedIds;
+}
+
 /** Whether the policy is allowed to archive this tab at all. */
 export function isAutoArchivable(
   tab: BrowserStoreTab,
   state: Pick<BrowserStoreState, "activeBrowserIdBySpace" | "miniBrowserId" | "splitSecondaryBySpace">,
+  protectedIds?: ReadonlySet<string>,
 ): boolean {
   if (tab.section !== "today" || tab.folderId) return false;
   if (tab.agentControlled === true) return false;
   if (tab.private === true) return false;
+  if (protectedIds) return !protectedIds.has(tab.browserId);
   if (state.miniBrowserId === tab.browserId) return false;
   // Both panes of a split are on screen, whichever one was used last.
-  return ![...Object.values(state.activeBrowserIdBySpace), ...Object.values(state.splitSecondaryBySpace ?? {})]
-    .includes(tab.browserId);
+  for (const id of Object.values(state.activeBrowserIdBySpace)) {
+    if (id === tab.browserId) return false;
+  }
+  if (state.splitSecondaryBySpace) {
+    for (const id of Object.values(state.splitSecondaryBySpace)) {
+      if (id === tab.browserId) return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -114,18 +139,17 @@ export function runAutoArchiveSweep(
   const state = store.getState();
   const cutoff = maxIdleHours * MS_PER_HOUR;
   const stamp = now();
+  const protectedIds = buildProtectedBrowserIds(state);
   const doomed = Object.values(state.tabs)
-    .filter((tab) => isAutoArchivable(tab, state) && stamp - tab.lastActiveAt > cutoff)
+    .filter((tab) => isAutoArchivable(tab, state, protectedIds) && stamp - tab.lastActiveAt > cutoff)
     .sort((left, right) => left.lastActiveAt - right.lastActiveAt
       || left.browserId.localeCompare(right.browserId));
 
-  const archivedIds: string[] = [];
-  for (const tab of doomed) {
-    // A close during the loop can already have removed it; only a live tab archives.
-    if (!store.getState().tabs[tab.browserId]) continue;
-    if (store.closeTab(tab.browserId).ok) archivedIds.push(tab.browserId);
+  if (doomed.length === 0) {
+    return { archivedCount: 0, archivedIds: [] };
   }
-  return { archivedCount: archivedIds.length, archivedIds };
+  const { closedIds } = store.closeTabsBatch(doomed.map((tab) => tab.browserId));
+  return { archivedCount: closedIds.length, archivedIds: closedIds };
 }
 
 export type BrowserAutoArchiveOptions = AutoArchiveSweepOptions & {

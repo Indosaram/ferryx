@@ -13,7 +13,6 @@
 
 import {
   browserStore,
-  selectFolders,
   selectTodayTabs,
   type BrowserFolder,
   type BrowserStore,
@@ -44,11 +43,6 @@ export function tidyDomainOf(url: string): string | null {
   }
 }
 
-function folderNamed(folders: readonly BrowserFolder[], name: string): BrowserFolder | undefined {
-  const wanted = name.toLowerCase();
-  return folders.find((folder) => folder.name.trim().toLowerCase() === wanted);
-}
-
 /**
  * Groups `spaceId`'s Today tabs by host. Only hosts with two or more tabs are
  * returned, sorted by host so the folder order is reproducible.
@@ -77,24 +71,13 @@ export function tidyTodayTabs(store: BrowserStore = browserStore, spaceId?: stri
 
   // Captured before any move: the exact Today sequence undo has to reproduce.
   const originalTodayOrder = today.map((tab) => tab.browserId);
-  const foldersCreated: BrowserFolder[] = [];
-  const moved: Array<{ browserId: string; folderId: string }> = [];
-
-  for (const group of groups) {
-    const existing = folderNamed(selectFolders(store.getState(), targetSpaceId), group.domain);
-    const folder = existing ?? (() => {
-      const created = store.createFolder({ name: group.domain, spaceId: targetSpaceId });
-      if (!created.ok) return null;
-      foldersCreated.push(created.value);
-      return created.value;
-    })();
-    if (!folder) continue;
-
-    for (const tab of group.tabs) {
-      const result = store.moveTab(tab.browserId, { section: "pinned", folderId: folder.id });
-      if (result.ok) moved.push({ browserId: tab.browserId, folderId: folder.id });
-    }
-  }
+  const { foldersCreated, moved } = store.tidyTabsBatch(
+    targetSpaceId,
+    groups.map((group) => ({
+      domain: group.domain,
+      browserIds: group.tabs.map((tab) => tab.browserId),
+    })),
+  );
 
   const createdIds = foldersCreated.map((folder) => folder.id);
 
@@ -122,10 +105,13 @@ export function tidyTodayTabs(store: BrowserStore = browserStore, spaceId?: stri
         survivors.forEach((browserId, index) => {
           tabs[browserId] = { ...tabs[browserId], order: index };
         });
+        const occupiedFolders = new Set<string>();
+        for (const tab of Object.values(tabs)) {
+          if (tab.folderId) occupiedFolders.add(tab.folderId);
+        }
         const folders: Record<string, BrowserFolder> = { ...prev.folders };
         for (const folderId of createdIds) {
-          const occupied = Object.values(tabs).some((tab) => tab.folderId === folderId);
-          if (!occupied) delete folders[folderId];
+          if (!occupiedFolders.has(folderId)) delete folders[folderId];
         }
         return { ...prev, folders, tabs };
       });

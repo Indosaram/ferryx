@@ -11,6 +11,22 @@ use super::{
 
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn shared_http_client() -> Result<reqwest::Client, SyncError> {
+    if let Some(client) = SHARED_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    // A redirect could carry the session token to another host.
+    let built = ferryx_mail_core::tls::http_client_builder()
+        .map_err(|error| SyncError::new(UNREACHABLE, error.to_string()))?
+        .timeout(TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(unreachable)?;
+    Ok(SHARED_HTTP_CLIENT.get_or_init(|| built).clone())
+}
+
 /// A write the service refused because records moved on: `(id, current version)`.
 pub(super) enum Written {
     Done(MailSyncWriteResult),
@@ -66,13 +82,7 @@ impl Client {
         Ok(Self {
             base: format!("{}/api/account/v1/mail-sync", check_origin(origin)?),
             token: token.to_string(),
-            // A redirect could carry the session token to another host.
-            http: ferryx_mail_core::tls::http_client_builder()
-                .map_err(|error| SyncError::new(UNREACHABLE, error.to_string()))?
-                .timeout(TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(unreachable)?,
+            http: shared_http_client()?,
         })
     }
 

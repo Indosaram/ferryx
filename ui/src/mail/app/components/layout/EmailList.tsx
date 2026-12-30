@@ -118,22 +118,42 @@ function escapeRegExp(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function highlightText(text: string, query: string) {
+let cachedHighlightQuery = "";
+let cachedHighlightRegex: RegExp | null = null;
+
+function getHighlightRegex(query: string): RegExp | null {
+  if (!query) return null;
+  if (query !== cachedHighlightQuery) {
+    cachedHighlightQuery = query;
+    cachedHighlightRegex = new RegExp(escapeRegExp(query), "gi");
+  }
+  return cachedHighlightRegex;
+}
+
+export function highlightText(text: string, query: string | RegExp | null) {
   if (!text || !query) {
     return text;
   }
 
-  const matches = Array.from(text.matchAll(new RegExp(escapeRegExp(query), "gi")));
-  if (matches.length === 0) {
+  const regex = typeof query === "string" ? getHighlightRegex(query) : query;
+  if (!regex) {
+    return text;
+  }
+  regex.lastIndex = 0;
+
+  let match = regex.exec(text);
+  if (!match) {
     return text;
   }
 
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
+  let index = 0;
 
-  matches.forEach((match, index) => {
-    const start = match.index ?? 0;
+  while (match !== null) {
+    const start = match.index;
     const matchedText = match[0];
+    if (matchedText.length === 0) break;
     const end = start + matchedText.length;
 
     if (start > lastIndex) {
@@ -147,7 +167,9 @@ function highlightText(text: string, query: string) {
     );
 
     lastIndex = end;
-  });
+    index += 1;
+    match = regex.exec(text);
+  }
 
   if (lastIndex < text.length) {
     parts.push(text.slice(lastIndex));
@@ -615,7 +637,44 @@ function handleRowKeyDown(
   }
 }
 
-const EmailRow = React.memo(function EmailRow({
+export function areEmailRowPropsEqual(prevProps: EmailRowProps, nextProps: EmailRowProps): boolean {
+  const wasSelected = prevProps.selectedIds.has(prevProps.email.id);
+  const isSelected = nextProps.selectedIds.has(nextProps.email.id);
+  const wasActive = prevProps.selectedEmailId === prevProps.email.id;
+  const isActive = nextProps.selectedEmailId === nextProps.email.id;
+
+  return (
+    prevProps.email === nextProps.email &&
+    prevProps.isPinned === nextProps.isPinned &&
+    prevProps.highlightQuery === nextProps.highlightQuery &&
+    wasSelected === isSelected &&
+    wasActive === isActive &&
+    prevProps.batchMode === nextProps.batchMode &&
+    prevProps.isMobile === nextProps.isMobile &&
+    prevProps.density === nextProps.density &&
+    prevProps.onSelectEmail === nextProps.onSelectEmail &&
+    prevProps.onToggleStar === nextProps.onToggleStar &&
+    prevProps.archiveFolderId === nextProps.archiveFolderId &&
+    prevProps.folderId === nextProps.folderId &&
+    prevProps.onPin === nextProps.onPin &&
+    prevProps.onSnooze === nextProps.onSnooze &&
+    prevProps.onUnsnooze === nextProps.onUnsnooze &&
+    prevProps.onClearReminder === nextProps.onClearReminder &&
+    prevProps.onReply === nextProps.onReply &&
+    prevProps.onForward === nextProps.onForward &&
+    prevProps.onArchive === nextProps.onArchive &&
+    prevProps.onDelete === nextProps.onDelete &&
+    prevProps.onToggleRead === nextProps.onToggleRead &&
+    prevProps.toggleSelection === nextProps.toggleSelection &&
+    prevProps.isTabStop === nextProps.isTabStop &&
+    prevProps.onRowNavigate === nextProps.onRowNavigate &&
+    prevProps.onRowFocus === nextProps.onRowFocus &&
+    prevProps.account?.label === nextProps.account?.label &&
+    prevProps.account?.color === nextProps.account?.color
+  );
+}
+
+export const EmailRow = React.memo(function EmailRow({
   email,
   isPinned,
   selectedEmailId,
@@ -653,6 +712,7 @@ const EmailRow = React.memo(function EmailRow({
   const { t } = useTranslation();
   const isSelected = selectedIds.has(email.id);
   const senderText = email.from_name ?? email.from_address;
+  const formattedDate = formatRelativeDate(email.date);
   const actionButtonClassName = cn(
     "mail-pressable flex items-center justify-center rounded-md text-muted-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
     isMobile ? "h-11 w-11" : "h-7 w-7",
@@ -712,7 +772,7 @@ const EmailRow = React.memo(function EmailRow({
               senderText,
               account?.label ?? null,
               email.subject,
-              formatRelativeDate(email.date),
+              formattedDate,
               email.is_starred ? t("email.row.starred") : null,
               isPinned ? t("email.row.pinned") : null,
               email.has_attachments ? t("email.row.hasAttachment") : null,
@@ -968,7 +1028,7 @@ const EmailRow = React.memo(function EmailRow({
                       // A phone keeps the time on the sender line, left of the More button.
                       isMobile ? "order-first self-center pr-1" : "mail-row-date pt-0.5 group-hover:opacity-0 group-focus-within:opacity-0",
                     )}>
-                      {formatRelativeDate(email.date)}
+                      {formattedDate}
                     </span>
                   </div>
                 </div>
@@ -1032,42 +1092,7 @@ const EmailRow = React.memo(function EmailRow({
       </ContextMenu>
     </DraggableEmail>
   );
-}, (prevProps, nextProps) => {
-  const wasSelected = prevProps.selectedIds.has(prevProps.email.id);
-  const isSelected = nextProps.selectedIds.has(nextProps.email.id);
-    const wasActive = prevProps.selectedEmailId === prevProps.email.id;
-    const isActive = nextProps.selectedEmailId === nextProps.email.id;
-
-    return (
-      prevProps.email === nextProps.email &&
-      prevProps.isPinned === nextProps.isPinned &&
-      prevProps.highlightQuery === nextProps.highlightQuery &&
-      wasSelected === isSelected &&
-      wasActive === isActive &&
-      prevProps.batchMode === nextProps.batchMode &&
-      prevProps.isMobile === nextProps.isMobile &&
-      prevProps.density === nextProps.density &&
-    prevProps.onSelectEmail === nextProps.onSelectEmail &&
-    prevProps.onToggleStar === nextProps.onToggleStar &&
-    prevProps.archiveFolderId === nextProps.archiveFolderId &&
-    prevProps.folderId === nextProps.folderId &&
-    prevProps.onPin === nextProps.onPin &&
-    prevProps.onSnooze === nextProps.onSnooze &&
-    prevProps.onUnsnooze === nextProps.onUnsnooze &&
-    prevProps.onClearReminder === nextProps.onClearReminder &&
-    prevProps.onReply === nextProps.onReply &&
-    prevProps.onForward === nextProps.onForward &&
-    prevProps.onArchive === nextProps.onArchive &&
-    prevProps.onDelete === nextProps.onDelete &&
-    prevProps.onToggleRead === nextProps.onToggleRead &&
-    prevProps.toggleSelection === nextProps.toggleSelection &&
-    prevProps.isTabStop === nextProps.isTabStop &&
-    prevProps.onRowNavigate === nextProps.onRowNavigate &&
-    prevProps.onRowFocus === nextProps.onRowFocus &&
-    prevProps.account?.label === nextProps.account?.label &&
-    prevProps.account?.color === nextProps.account?.color
-  );
-});
+}, areEmailRowPropsEqual);
 
 export function EmailList({
   archiveFolders,
@@ -1803,6 +1828,25 @@ export function EmailList({
     }
   }, [groupByArchiveFolder, moveWithUndo, onEmailsRemoved, t, toast]);
 
+  const onUnsnoozeRow = useCallback((id: string) => {
+    void handleUnsnooze(id);
+  }, [handleUnsnooze]);
+
+  const onClearReminderRow = useCallback((id: string) => {
+    void handleClearReminder(id);
+  }, [handleClearReminder]);
+
+  const onBlockSenderRow = useCallback((id: string) => {
+    void handleBlockSender(id);
+  }, [handleBlockSender]);
+
+  const onArchiveSectionRow = useCallback(
+    (sectionKey: SmartSectionKey, sectionIds: string[]) => {
+      void handleArchiveSection(sectionKey, sectionIds);
+    },
+    [handleArchiveSection],
+  );
+
   const appliedSearchRequest = useRef<{query: string} | null>(null);
   useEffect(() => {
     if (searchRequest && appliedSearchRequest.current !== searchRequest) {
@@ -2521,10 +2565,9 @@ export function EmailList({
                <SmartInboxList
                  emails={displayEmails}
                  pinnedIds={optimisticPinnedIds}
-                 scrollParentRef={parentRef}
-                 density={density}
-                 isMobile={isMobile}
-                 onArchiveSection={(archiveFolderId || (archiveFolders && archiveFolders.length > 0)) ? (section, ids) => void handleArchiveSection(section, ids) : undefined}
+                 scrollElementRef={parentRef}
+                 estimateRowHeight={isMobile ? 116 : density === "compact" ? 62 : 82}
+                 onArchiveSection={(archiveFolderId || (archiveFolders && archiveFolders.length > 0)) ? onArchiveSectionRow : undefined}
                  renderRow={(email) => (
                    <EmailRow
                      email={email}
@@ -2541,11 +2584,11 @@ export function EmailList({
                      folderId={folderId}
                      onPin={handlePin}
                      onSnooze={onSnooze}
-                     onUnsnooze={(id) => void handleUnsnooze(id)}
-                     onClearReminder={(id) => void handleClearReminder(id)}
+                     onUnsnooze={onUnsnoozeRow}
+                     onClearReminder={onClearReminderRow}
                      onReply={onReply}
                      onForward={onForward}
-                     onBlockSender={(id) => void handleBlockSender(id)}
+                     onBlockSender={onBlockSenderRow}
                      onArchive={handleArchive}
                      onDelete={handleDelete}
                      onToggleRead={handleToggleRead}
@@ -2593,11 +2636,11 @@ export function EmailList({
                       folderId={folderId}
                        onPin={handlePin}
                       onSnooze={onSnooze}
-                      onUnsnooze={(id) => void handleUnsnooze(id)}
-                      onClearReminder={(id) => void handleClearReminder(id)}
+                      onUnsnooze={onUnsnoozeRow}
+                      onClearReminder={onClearReminderRow}
                       onReply={onReply}
                       onForward={onForward}
-                      onBlockSender={(id) => void handleBlockSender(id)}
+                      onBlockSender={onBlockSenderRow}
                       onArchive={handleArchive}
                        onDelete={handleDelete}
                        onToggleRead={handleToggleRead}

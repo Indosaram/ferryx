@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../../api";
 import type { Contact, ContactGroup } from "../../types";
@@ -64,8 +64,21 @@ export function ContactAutocomplete({
 
   useEffect(() => { onPendingChange?.(inputValue); }, [inputValue, onPendingChange]);
 
-  // Parse comma-separated value into unique array of chips
-  const chips = parseRecipientsFn(value);
+  // Parse comma-separated value into chips and compute validity + duplicate flags in O(N) once per value change.
+  const chips = useMemo(() => parseRecipientsFn(value), [value]);
+  const { chipMeta, invalidChips } = useMemo(() => {
+    const seen = new Set<string>();
+    const meta: Array<{ chip: string; isValid: boolean; isDuplicate: boolean }> = [];
+    const invalid: string[] = [];
+    for (const chip of chips) {
+      const isDuplicate = seen.has(chip);
+      seen.add(chip);
+      const isValid = isValidEmail(chip);
+      if (!isValid) invalid.push(chip);
+      meta.push({ chip, isValid, isDuplicate });
+    }
+    return { chipMeta: meta, invalidChips: invalid };
+  }, [chips]);
 
   const search = useCallback(
     async (query: string) => {
@@ -125,10 +138,12 @@ export function ContactAutocomplete({
 
   const selectSuggestion = (item: SuggestionItem) => {
     const currentChips = [...chips];
+    const existing = new Set(currentChips);
 
     if (item.type === 'group') {
       item.data.member_emails.forEach((email) => {
-        if (!currentChips.includes(email)) {
+        if (!existing.has(email)) {
+          existing.add(email);
           currentChips.push(email);
         }
       });
@@ -136,7 +151,8 @@ export function ContactAutocomplete({
       const name = item.data.name;
       const encodedName = name && /[,;"\\]/.test(name) ? `"${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : name;
       const display = encodedName ? `${encodedName} <${item.data.email}>` : item.data.email;
-      if (!currentChips.includes(display)) {
+      if (!existing.has(display)) {
+        existing.add(display);
         currentChips.push(display);
       }
     }
@@ -153,9 +169,11 @@ export function ContactAutocomplete({
     if (trimmed) {
       const newTokens = parseRecipientsFn(trimmed);
       const currentChips = [...chips];
+      const existing = new Set(currentChips);
 
       newTokens.forEach((token) => {
-        if (!currentChips.includes(token)) {
+        if (!existing.has(token)) {
+          existing.add(token);
           currentChips.push(token);
         }
       });
@@ -223,10 +241,7 @@ export function ContactAutocomplete({
             : "flex flex-wrap items-center gap-1.5 w-full rounded-lg border border-border bg-card px-3 py-1.5 min-h-[40px] focus-within:border-ring cursor-text")
         }
       >
-        {chips.map((chip, index) => {
-          const isValid = isValidEmail(chip);
-          const isDuplicate = chips.indexOf(chip) !== index;
-          
+        {chipMeta.map(({ chip, isValid, isDuplicate }, index) => {
           let chipClass = "bg-primary/10 text-primary border border-primary/20";
           if (isDuplicate) {
             chipClass = "bg-status-warning-container text-status-warning-on border border-status-warning-border/30";
@@ -287,9 +302,9 @@ export function ContactAutocomplete({
           className="flex-1 min-w-[120px] bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-0 border-0 p-0"
         />
       </div>
-      {chips.some(c => !isValidEmail(c)) && (
+      {invalidChips.length > 0 && (
         <p className="mt-1 text-xs text-destructive">
-          {t("compose.invalidRecipients", { addresses: chips.filter(c => !isValidEmail(c)).join(", ") })}
+          {t("compose.invalidRecipients", { addresses: invalidChips.join(", ") })}
         </p>
       )}
       {showSuggestions && suggestions.length > 0 && (

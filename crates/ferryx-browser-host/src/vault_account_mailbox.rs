@@ -94,8 +94,12 @@ pub const MAX_MANIFEST_CHUNKS: usize = 512;
 /// Vault-home file staging incomplete multi-chunk manifests across feed pages or restarts.
 const STAGED_CHUNKS_FILE: &str = "mailbox-chunks.json";
 
-/// Store metadata key prefix remembering the last pulled `recipientDeviceIds` per item id so
-/// unmodified relayed items preserve exact byte-for-byte envelope hashes across restarts.
+/// Store metadata key holding the consolidated map of `item_id -> RecordedRecipients` so
+/// unmodified relayed items preserve exact byte-for-byte envelope hashes across restarts without
+/// per-item autocommit `meta` writes.
+const MAILBOX_RECIPIENTS_MAP_KEY: &str = "vault.mailbox_recipients_v1";
+
+/// Legacy per-item metadata key prefix (read-only fallback for pre-upgrade stores).
 const MAILBOX_RECIPIENTS_KEY_PREFIX: &str = "vault.mailbox_recipients:";
 
 const ITEM_ID_HMAC_DOMAIN: &[u8] = b"ferryx-vault-item-id-v1\0";
@@ -247,7 +251,7 @@ pub enum VaultMailboxEnvelope {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecordedRecipients {
     version: i64,
@@ -446,46 +450,123 @@ fn verify_envelope_record_id(
     }
 }
 
-fn recipients_meta_key(item_id: &str) -> String {
+fn legacy_recipients_meta_key(item_id: &str) -> String {
     format!("{MAILBOX_RECIPIENTS_KEY_PREFIX}{item_id}")
 }
 
-fn load_recorded_recipients(store: &Store<'_>, item_id: &str) -> Option<RecordedRecipients> {
-    let bytes = store.get_meta(&recipients_meta_key(item_id)).ok()??;
+fn load_legacy_recorded_recipients(store: &Store<'_>, item_id: &str) -> Option<RecordedRecipients> {
+    let bytes = store
+        .get_meta(&legacy_recipients_meta_key(item_id))
+        .ok()??;
     if bytes.is_empty() {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
 }
 
-fn save_recorded_recipients(
-    store: &mut Store<'_>,
-    item_id: &str,
-    version: i64,
-    writer_device_id: &str,
-    recipients: &[String],
-) -> Result<(), DeviceSyncError> {
-    let mut sorted = recipients.to_vec();
-    sorted.sort();
-    sorted.dedup();
-    let payload = RecordedRecipients {
-        version,
-        writer_device_id: writer_device_id.to_owned(),
-        recipient_device_ids: sorted,
-    };
-    let bytes = serde_json::to_vec(&payload).map_err(|_| DeviceSyncError::Store)?;
-    store
-        .set_meta(&recipients_meta_key(item_id), &bytes)
-        .map_err(|_| DeviceSyncError::Store)
+/// In-memory view of `MAILBOX_RECIPIENTS_MAP_KEY` for one locked vault operation.
+///
+/// Batches all reads into a single `get_meta` and all updates into a single `set_meta`, avoiding
+/// O(N) per-item SQLite autocommit transactions during pulls, outbound scans, and rekeys.
+struct RecordedRecipientsCache {
+    entries: BTreeMap<String, RecordedRecipients>,
+    /// True once `MAILBOX_RECIPIENTS_MAP_KEY` is authoritative in the store. When false
+    /// (pre-upgrade stores), misses fall back to legacy per-item keys until the first flush/clear.
+    consolidated: bool,
+    dirty: bool,
+}
+
+impl RecordedRecipientsCache {
+    fn load(store: &Store<'_>) -> Self {
+        if let Ok(Some(bytes)) = store.get_meta(MAILBOX_RECIPIENTS_MAP_KEY) {
+            if !bytes.is_empty() {
+                if let Ok(entries) =
+                    serde_json::from_slice::<BTreeMap<String, RecordedRecipients>>(&bytes)
+                {
+                    return Self {
+                        entries,
+                        consolidated: true,
+                        dirty: false,
+                    };
+                }
+            }
+        }
+        Self {
+            entries: BTreeMap::new(),
+            consolidated: false,
+            dirty: false,
+        }
+    }
+
+    fn get(&mut self, store: &Store<'_>, item_id: &str) -> Option<&RecordedRecipients> {
+        if !self.consolidated && !self.entries.contains_key(item_id) {
+            if let Some(legacy) = load_legacy_recorded_recipients(store, item_id) {
+                self.entries.insert(item_id.to_owned(), legacy);
+            }
+        }
+        self.entries.get(item_id)
+    }
+
+    fn record(
+        &mut self,
+        item_id: &str,
+        version: i64,
+        writer_device_id: &str,
+        recipients: &[String],
+    ) {
+        let mut sorted = recipients.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        let payload = RecordedRecipients {
+            version,
+            writer_device_id: writer_device_id.to_owned(),
+            recipient_device_ids: sorted,
+        };
+        if self.entries.get(item_id) != Some(&payload) {
+            self.entries.insert(item_id.to_owned(), payload);
+            self.dirty = true;
+        }
+    }
+
+    fn flush(&mut self, store: &mut Store<'_>) -> Result<(), DeviceSyncError> {
+        if !self.dirty {
+            return Ok(());
+        }
+        if !self.consolidated {
+            // One-time upgrade: fold any untouched legacy per-item entries into the consolidated
+            // map before marking it authoritative so no pre-upgrade entries are dropped.
+            if let Ok(ids) = store.all_item_ids() {
+                for id in ids {
+                    let id_str = id.to_string();
+                    if !self.entries.contains_key(&id_str) {
+                        if let Some(legacy) = load_legacy_recorded_recipients(store, &id_str) {
+                            self.entries.insert(id_str, legacy);
+                        }
+                    }
+                }
+            }
+        }
+        let bytes = serde_json::to_vec(&self.entries).map_err(|_| DeviceSyncError::Store)?;
+        store
+            .set_meta(MAILBOX_RECIPIENTS_MAP_KEY, &bytes)
+            .map_err(|_| DeviceSyncError::Store)?;
+        self.consolidated = true;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn clear(&mut self, store: &mut Store<'_>) -> Result<(), DeviceSyncError> {
+        self.entries.clear();
+        self.consolidated = true;
+        self.dirty = false;
+        clear_all_recorded_recipients(store)
+    }
 }
 
 fn clear_all_recorded_recipients(store: &mut Store<'_>) -> Result<(), DeviceSyncError> {
-    for id in store.all_item_ids().map_err(|_| DeviceSyncError::Store)? {
-        store
-            .set_meta(&recipients_meta_key(&id.to_string()), &[])
-            .map_err(|_| DeviceSyncError::Store)?;
-    }
-    Ok(())
+    store
+        .set_meta(MAILBOX_RECIPIENTS_MAP_KEY, b"{}")
+        .map_err(|_| DeviceSyncError::Store)
 }
 
 /// Abstraction over local vault store access.
@@ -1009,6 +1090,7 @@ impl VaultAccountMailbox {
                     let parked = parked_item_ids(store)
                         .map_err(|error| SyncError::Vault(error.code().to_owned()))?;
 
+                    let mut recorded_recipients = RecordedRecipientsCache::load(store);
                     let mut needs_reseal = false;
                     for (record, envelope_recipients) in &all_items {
                         if parked.contains(&record.id) {
@@ -1031,10 +1113,9 @@ impl VaultAccountMailbox {
                                     && record.writer_device_id == own_id));
 
                         // Record the envelope's recipient list when the stored row still reflects
-                        // this pulled record verbatim.
+                        // this pulled record verbatim (flushed once after the loop).
                         if row_matches_pulled && !envelope_recipients.is_empty() {
-                            let _ = save_recorded_recipients(
-                                store,
+                            recorded_recipients.record(
                                 &record.id,
                                 record.version,
                                 &record.writer_device_id,
@@ -1063,8 +1144,10 @@ impl VaultAccountMailbox {
                     if needs_reseal {
                         let _ = rekey_store_to_active_devices_with_lock(store, identity, lock)
                             .map_err(|error| SyncError::Vault(error.code().to_owned()))?;
-                        let _ = clear_all_recorded_recipients(store);
+                        let _ = recorded_recipients.clear(store);
                         changed = true;
+                    } else {
+                        let _ = recorded_recipients.flush(store);
                     }
                 }
 
@@ -1136,6 +1219,7 @@ impl VaultAccountMailbox {
                 // revocation that didn't trigger an immediate push).
                 let parked = parked_item_ids(store)
                     .map_err(|error| SyncError::Vault(error.code().to_owned()))?;
+                let mut recorded_recipients = RecordedRecipientsCache::load(store);
                 let mut needs_reseal = false;
                 for id in store
                     .all_item_ids()
@@ -1145,7 +1229,7 @@ impl VaultAccountMailbox {
                     if parked.contains(&id_str) {
                         continue;
                     }
-                    if let Some(recorded) = load_recorded_recipients(store, &id_str) {
+                    if let Some(recorded) = recorded_recipients.get(store, &id_str) {
                         if let Ok(Some(row)) = store.sync_row(&id) {
                             if row.version == recorded.version
                                 && row.writer_device_id == recorded.writer_device_id
@@ -1170,7 +1254,7 @@ impl VaultAccountMailbox {
                 if needs_reseal {
                     let _ = rekey_store_to_active_devices_with_lock(store, identity, lock)
                         .map_err(|error| SyncError::Vault(error.code().to_owned()))?;
-                    let _ = clear_all_recorded_recipients(store);
+                    let _ = recorded_recipients.clear(store);
                 }
 
                 // 1. Device introduction record at HMAC(sync_key, "device" || own_device_id).
@@ -1189,13 +1273,13 @@ impl VaultAccountMailbox {
                     collect_sync_item_records_with_lock(store, identity, true, false, lock)
                         .map_err(|error| SyncError::Vault(error.code().to_owned()))?;
                 for record in records {
-                    let recipients = match load_recorded_recipients(store, &record.id) {
+                    let recipients = match recorded_recipients.get(store, &record.id) {
                         Some(recorded)
                             if record.writer_device_id != own_id
                                 && recorded.version == record.version
                                 && recorded.writer_device_id == record.writer_device_id =>
                         {
-                            recorded.recipient_device_ids
+                            recorded.recipient_device_ids.clone()
                         }
                         _ => active_ids.clone(),
                     };
@@ -1248,17 +1332,18 @@ impl VaultAccountMailbox {
                 let own_id = identity.device_id().to_string();
                 let active_ids = active_device_ids(store, identity)
                     .map_err(|error| SyncError::Vault(error.code().to_owned()))?;
+                let mut recorded_recipients = RecordedRecipientsCache::load(store);
                 let records =
                     collect_sync_item_records_with_lock(store, identity, true, false, lock)
                         .map_err(|error| SyncError::Vault(error.code().to_owned()))?;
                 for record in records {
-                    let recipients = match load_recorded_recipients(store, &record.id) {
+                    let recipients = match recorded_recipients.get(store, &record.id) {
                         Some(recorded)
                             if record.writer_device_id != own_id
                                 && recorded.version == record.version
                                 && recorded.writer_device_id == record.writer_device_id =>
                         {
-                            recorded.recipient_device_ids
+                            recorded.recipient_device_ids.clone()
                         }
                         _ => active_ids.clone(),
                     };
@@ -2656,5 +2741,141 @@ impl SharedSyncBackend for VaultAwareSharedBackend {
             let _ = self.mailbox.record_sync_committed(synced_at_ms);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recorded_recipients_tests {
+    use super::*;
+    use keyferryx_core::identity::{load_for_broker, DeviceId, MemoryStore};
+
+    fn open_test_store() -> (tempfile::TempDir, Identity) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id_store = MemoryStore::default();
+        let identity = load_for_broker(&id_store, DeviceId::new()).expect("identity");
+        (dir, identity)
+    }
+
+    #[test]
+    fn consolidated_recipients_roundtrip_dedups_and_clears() {
+        let (dir, identity) = open_test_store();
+        let mut store = open_authorized_store(dir.path(), &identity).expect("open store");
+
+        let mut cache = RecordedRecipientsCache::load(&store);
+        assert!(!cache.consolidated);
+        cache.record(
+            "item-1",
+            3,
+            "dev-a",
+            &["dev-b".into(), "dev-a".into(), "dev-b".into()],
+        );
+        cache.record("item-2", 7, "dev-b", &["dev-c".into()]);
+        cache.flush(&mut store).expect("flush");
+        assert!(cache.consolidated);
+        assert!(!cache.dirty);
+
+        // Reloading reads from the single consolidated meta key.
+        let mut reloaded = RecordedRecipientsCache::load(&store);
+        assert!(reloaded.consolidated);
+        let r1 = reloaded.get(&store, "item-1").expect("item-1");
+        assert_eq!(r1.version, 3);
+        assert_eq!(r1.writer_device_id, "dev-a");
+        assert_eq!(
+            r1.recipient_device_ids,
+            vec!["dev-a".to_string(), "dev-b".to_string()]
+        );
+        assert!(reloaded.get(&store, "missing").is_none());
+
+        // Recording the identical entry leaves cache clean (no redundant write).
+        reloaded.record("item-1", 3, "dev-a", &["dev-b".into(), "dev-a".into()]);
+        assert!(!reloaded.dirty);
+
+        // Clearing writes a single authoritative empty map.
+        clear_all_recorded_recipients(&mut store).expect("clear");
+        let mut after_clear = RecordedRecipientsCache::load(&store);
+        assert!(after_clear.consolidated);
+        assert!(after_clear.get(&store, "item-1").is_none());
+        assert!(after_clear.get(&store, "item-2").is_none());
+    }
+
+    #[test]
+    fn legacy_per_item_keys_fallback_and_clear_supersedes_them() {
+        let (dir, identity) = open_test_store();
+        let mut store = open_authorized_store(dir.path(), &identity).expect("open store");
+
+        let legacy = RecordedRecipients {
+            version: 2,
+            writer_device_id: "dev-legacy".into(),
+            recipient_device_ids: vec!["dev-1".into(), "dev-2".into()],
+        };
+        let bytes = serde_json::to_vec(&legacy).expect("serialize");
+        store
+            .set_meta(&legacy_recipients_meta_key("legacy-item"), &bytes)
+            .expect("seed legacy meta");
+
+        // Pre-upgrade store reads legacy per-item keys transparently.
+        let mut cache = RecordedRecipientsCache::load(&store);
+        assert!(!cache.consolidated);
+        assert_eq!(cache.get(&store, "legacy-item"), Some(&legacy));
+
+        // Clearing once via the consolidated key immediately supersedes legacy entries.
+        clear_all_recorded_recipients(&mut store).expect("clear");
+        let mut after_clear = RecordedRecipientsCache::load(&store);
+        assert!(after_clear.consolidated);
+        assert!(after_clear.get(&store, "legacy-item").is_none());
+    }
+
+    #[test]
+    fn corrupt_consolidated_meta_recovers_cleanly() {
+        let (dir, identity) = open_test_store();
+        let mut store = open_authorized_store(dir.path(), &identity).expect("open store");
+        store
+            .set_meta(MAILBOX_RECIPIENTS_MAP_KEY, b"{not valid json")
+            .expect("seed corrupt meta");
+
+        let mut cache = RecordedRecipientsCache::load(&store);
+        assert!(!cache.consolidated);
+        cache.record("item-recovered", 1, "dev-a", &["dev-a".into()]);
+        cache.flush(&mut store).expect("overwrite corrupt meta");
+
+        let mut reloaded = RecordedRecipientsCache::load(&store);
+        assert!(reloaded.consolidated);
+        assert!(reloaded.get(&store, "item-recovered").is_some());
+    }
+
+    #[test]
+    #[ignore = "10WH benchmark"]
+    fn bench_10wh_recorded_recipients_batch_2000() {
+        let (dir, identity) = open_test_store();
+        let mut store = open_authorized_store(dir.path(), &identity).expect("open store");
+        let count = 2_000usize;
+        let recipients = vec!["dev-a".to_string(), "dev-b".to_string()];
+
+        let t0 = std::time::Instant::now();
+        let mut cache = RecordedRecipientsCache::load(&store);
+        for i in 0..count {
+            cache.record(&format!("item-{i:05}"), 1, "dev-a", &recipients);
+        }
+        cache.flush(&mut store).expect("flush");
+        let save_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let mut reloaded = RecordedRecipientsCache::load(&store);
+        let mut hits = 0usize;
+        for i in 0..count {
+            if reloaded.get(&store, &format!("item-{i:05}")).is_some() {
+                hits += 1;
+            }
+        }
+        let load_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits, count);
+
+        let t2 = std::time::Instant::now();
+        clear_all_recorded_recipients(&mut store).expect("clear");
+        let clear_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "10WH_BENCH vault_account_mailbox n={count} save_ms={save_ms:.2} load_ms={load_ms:.2} clear_ms={clear_ms:.2}"
+        );
     }
 }

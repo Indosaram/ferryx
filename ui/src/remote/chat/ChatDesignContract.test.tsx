@@ -45,13 +45,14 @@ describe("chat design contract", () => {
     }
   });
 
-  it("opens right-aligned desktop pill popovers that leave the native terminal drawing", () => {
+  it("opens desktop pill popovers from their own side that leave the native terminal drawing", () => {
     everyControl("desktop");
     for (const pill of ["composer-model-pill", "composer-mode-pill", "composer-tune-pill"]) {
       fireEvent.click(screen.getByTestId(pill));
       const popover = screen.getByTestId(`${pill}-popover`);
       expect(popover).toHaveAttribute("data-native-terminal-yield", "off");
-      expect(popover).toHaveAttribute("data-align", "end");
+      // Access opens from the left of the toolbar, the model and its level from the right.
+      expect(popover).toHaveAttribute("data-align", pill === "composer-mode-pill" ? "start" : "end");
       // The composer footer scrolls: a menu drawn inside it is cut off.
       expect(screen.getByTestId("mobile-chat-composer")).not.toContainElement(popover);
       fireEvent.click(screen.getByTestId(pill));
@@ -77,7 +78,7 @@ describe("chat design contract", () => {
     const mobilePill = screen.getByTestId("composer-model-pill");
     expect(mobileForm).toHaveClass("max-w-[60rem]", "bg-chat-composer-panel", "rounded-xl");
     expect(mobileHost).toHaveClass("rounded-[20px]");
-    expect(mobilePill).toHaveClass("min-h-11", "rounded-full", "bg-chat-surface-raised");
+    expect(mobilePill).toHaveClass("min-h-11", "min-w-11", "rounded-full");
     expect(screen.getByTestId("chat-composer-textarea")).toHaveClass("text-base");
     // Mobile keeps session options beside the attach button on the left.
     expect(screen.getByTestId("composer-session-options").parentElement).toContainElement(
@@ -93,11 +94,14 @@ describe("chat design contract", () => {
     expect(desktopForm).not.toHaveClass("max-w-[60rem]");
     expect(desktopForm).not.toHaveClass("bg-chat-composer-panel");
     expect(desktopHost).toHaveClass("rounded-2xl");
-    expect(desktopPill).toHaveClass("h-7", "text-xs", "bg-transparent", "text-chat-foreground-secondary");
+    expect(desktopPill).toHaveClass("h-7", "text-[13px]", "bg-transparent", "text-chat-foreground-secondary");
     expect(screen.getByTestId("chat-composer-textarea")).toHaveClass("text-sm");
     expect(screen.getByTestId("attach-file-button")).toHaveClass("size-7");
     expect(screen.getByTestId("send-button")).toHaveClass("size-8");
-    // Desktop follows t3code order: attach on the left, options right-aligned beside primary actions.
+    // Desktop follows t3code order: attach and access on the left, the model and its level beside send.
+    expect(screen.getByTestId("composer-access-options").parentElement).toContainElement(
+      screen.getByTestId("attach-file-button"),
+    );
     expect(screen.getByTestId("composer-session-options").parentElement).not.toContainElement(
       screen.getByTestId("attach-file-button"),
     );

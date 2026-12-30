@@ -1330,3 +1330,160 @@ async fn first_sync_reconciles_once_and_import_numbers_local_duplicate_profile_d
         .iter()
         .any(|s| s.space_id == "s-later-same-name"));
 }
+
+#[test]
+fn changes_since_uses_covering_updated_rev_indexes_and_preserves_pk_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("browser").join("registry.sqlite");
+    let lock_path = dir.path().join("browser").join("registry.lock");
+
+    let mut store = RegistryStore::open(
+        &db_path,
+        &lock_path,
+        Some("dev-idx"),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    // Verify all 4 delta-sync queries use covering `updated_rev` indexes without `ANALYZE`.
+    for (table, id_col, expected_idx) in [
+        ("profiles", "profile_id", "idx_profiles_updated_rev"),
+        ("spaces", "space_id", "idx_spaces_updated_rev"),
+        ("folders", "folder_id", "idx_folders_updated_rev"),
+        ("shared_tabs", "tab_id", "idx_shared_tabs_updated_rev"),
+    ] {
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT record_json FROM {table} WHERE updated_rev > ?1 ORDER BY updated_rev, {id_col}"
+        );
+        let mut stmt = store.conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params![0i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("COVERING INDEX") && joined.contains(expected_idx),
+            "expected covering index {expected_idx} for {table}, got plan: {joined}"
+        );
+    }
+
+    // Insert tabs in reverse PK order across 3 separate revisions; `changes_since` must still
+    // return exact primary-key order (`tab-a`, `tab-m`, `tab-z`).
+    for (idx, tab_id) in ["tab-z", "tab-a", "tab-m"].into_iter().enumerate() {
+        let _ = store
+            .apply_ops(
+                vec![BrowserRegistryOp::OpenTab {
+                    tab_id: Some(tab_id.into()),
+                    space_id: Some(DEFAULT_SPACE_ID.into()),
+                    profile_id: Some(DEFAULT_PROFILE_ID.into()),
+                    section: BrowserRegistryTabSection::Today,
+                    folder_id: None,
+                    rank: None,
+                    url: format!("https://example.com/{tab_id}"),
+                    title: tab_id.into(),
+                    favicon_url: None,
+                    engine_hint: None,
+                    origin_machine_id: None,
+                    origin_workspace_key: None,
+                    page_state: None,
+                    is_private: false,
+                }],
+                None,
+                1_000 + idx as i64,
+            )
+            .unwrap();
+    }
+
+    let (rev, all_delta) = store.changes_since(0).unwrap();
+    assert_eq!(rev, 3);
+    let ids: Vec<&str> = all_delta.tabs.iter().map(|t| t.tab_id.as_str()).collect();
+    assert_eq!(ids, vec!["tab-a", "tab-m", "tab-z"]);
+
+    let (_, tail_delta) = store.changes_since(2).unwrap();
+    let tail_ids: Vec<&str> = tail_delta.tabs.iter().map(|t| t.tab_id.as_str()).collect();
+    assert_eq!(tail_ids, vec!["tab-m"]);
+
+    // Boundary: `since_rev == u64::MAX` returns empty delta cleanly without overflow.
+    let (_, empty_delta) = store.changes_since(u64::MAX).unwrap();
+    assert!(empty_delta.tabs.is_empty());
+    assert!(empty_delta.profiles.is_empty());
+    assert!(empty_delta.spaces.is_empty());
+    assert!(empty_delta.folders.is_empty());
+}
+
+#[test]
+#[ignore = "10WH benchmark"]
+fn bench_10wh_browser_registry_changes_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("browser").join("registry.sqlite");
+    let lock_path = dir.path().join("browser").join("registry.lock");
+    let mut store = RegistryStore::open(
+        &db_path,
+        &lock_path,
+        Some("dev-bench"),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    let total_tabs = 10_000usize;
+    let delta_tabs = 10usize;
+    {
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO shared_tabs (tab_id, record_json, updated_rev) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for i in 0..total_tabs {
+                let tab_id = format!("tab-{i:06}");
+                let rev = if i >= total_tabs - delta_tabs {
+                    2i64
+                } else {
+                    1i64
+                };
+                let record = SharedTabRecord {
+                    tab_id: tab_id.clone(),
+                    space_id: DEFAULT_SPACE_ID.into(),
+                    profile_id: DEFAULT_PROFILE_ID.into(),
+                    section: SharedTabSection::Today,
+                    folder_id: None,
+                    rank: format!("r{i:06}"),
+                    url: format!("https://example.com/t/{i}"),
+                    title: format!("Tab {i}"),
+                    favicon_url: None,
+                    engine_hint: None,
+                    origin_machine_id: "dev-bench".into(),
+                    origin_workspace_key: None,
+                    created_at: 1_000 + i as i64,
+                    placement_stamp: HlcStamp::new(1_000 + i as i64, 0, "dev-bench"),
+                    content_stamp: HlcStamp::new(1_000 + i as i64, 0, "dev-bench"),
+                    closed_stamp: None,
+                    page_state: None,
+                    extra: BTreeMap::new(),
+                };
+                let json = serde_json::to_string(&record).unwrap();
+                stmt.execute(params![tab_id, json, rev]).unwrap();
+            }
+        }
+        tx_set_meta(&tx, META_REVISION, "2").unwrap();
+        tx.commit().unwrap();
+    }
+
+    let iters = 100usize;
+    let start = std::time::Instant::now();
+    for _ in 0..iters {
+        let (_, batch) = store.changes_since(1).unwrap();
+        assert_eq!(batch.tabs.len(), delta_tabs);
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "10WH_BENCH browser_registry_changes_since total_tabs={} delta={} iters={} avg_us={:.2}",
+        total_tabs,
+        delta_tabs,
+        iters,
+        (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64
+    );
+}
