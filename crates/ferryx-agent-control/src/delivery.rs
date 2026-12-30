@@ -501,7 +501,18 @@ pub fn rederive_due_in(bus: &AgentEventBus, session_id: &str) -> Option<Duration
         Duration::ZERO
     } else {
         let now = bus.lease_deadline(0);
-        let age = now.saturating_sub(reading.state_since_ms.unwrap_or(now));
+        // A turn that keeps reporting is running: the newest of its reports counts.
+        let since = reading
+            .state_since_ms
+            .into_iter()
+            .chain(
+                (reading.state_source == crate::AgentStateSource::Provider)
+                    .then(|| bus.provider_reported_ms(session_id))
+                    .flatten(),
+            )
+            .max()
+            .unwrap_or(now);
+        let age = now.saturating_sub(since);
         REDERIVE_BOUND.saturating_sub(Duration::from_millis(u64::try_from(age).unwrap_or(0)))
     };
     Some(input_left.max(report_left))
