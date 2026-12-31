@@ -239,6 +239,8 @@ pub enum ImpossibleWait {
     SelfWait,
     WaitCycle,
     UnknownGoal,
+    /// The event key is empty or longer than an id may be.
+    BadEventKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -443,6 +445,15 @@ impl Work {
     #[must_use]
     pub fn has_block(&self, kind: BlockKind) -> bool {
         self.blocks.iter().any(|b| b.kind == kind)
+    }
+
+    /// The next instruction did not fit in one dispatch: nothing is queued until a correction
+    /// replaces the text.
+    #[must_use]
+    pub fn awaits_replacement_text(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| b.reference == Some(BlockRef::InstructionTooLong))
     }
 
     #[must_use]

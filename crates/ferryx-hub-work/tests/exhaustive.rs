@@ -22,6 +22,7 @@ use ferryx_hub_work::{
 };
 
 const NOW: i64 = 1_000_000_000_000;
+const CHOSEN: &str = "pane-chosen";
 
 /// Text bits: what a worker has to hear before a result counts.
 const ADMITTED: u8 = 1;
@@ -55,6 +56,8 @@ struct Sim {
     given: u8,
     /// Runs a worker of the hub's own may still be working on and was not told to stop.
     live: Vec<String>,
+    /// The pane the owner chose has had nothing delivered yet, so a delivery may name it.
+    chosen: bool,
 }
 
 impl Sim {
@@ -112,6 +115,7 @@ fn init(work: Work, observed: bool, blocks: Vec<(BlockKind, Option<BlockRef>)>) 
         corrections: 0,
         given: 0,
         live: Vec::new(),
+        chosen: false,
     };
     let change = decide(&empty.work, &command, NOW).expect("admit");
     let mut sim = follow(&empty, &command, &change);
@@ -120,6 +124,35 @@ fn init(work: Work, observed: bool, blocks: Vec<(BlockKind, Option<BlockRef>)>) 
         sim.delivered = ADMITTED;
     }
     sim
+}
+
+/// Work the owner chose a pane for, with nothing sent to it yet.
+fn chosen_pane() -> Sim {
+    let command = Command::Admit {
+        chosen: Some(CHOSEN.to_owned()),
+        instruction: "a".to_owned(),
+        observed: None,
+        blocks: Vec::new(),
+    };
+    let mut empty = init(new_work(), false, Vec::new());
+    empty.work = new_work();
+    empty.texts.clear();
+    let change = decide(&empty.work, &command, NOW).expect("admit");
+    let mut sim = follow(&empty, &command, &change);
+    sim.chosen = true;
+    sim
+}
+
+/// The flow from a pane the owner chose: a session is only called delivered while it is the
+/// one the run reported, or the chosen one before anything else was delivered.
+fn chosen_scope() -> Scope {
+    let [flow, ..] = scopes();
+    Scope {
+        name: "chosen pane",
+        corrections: 1,
+        inits: vec![("admit chosen", chosen_pane())],
+        ..flow
+    }
 }
 
 fn new_work() -> Work {
@@ -148,6 +181,7 @@ fn converted() -> Sim {
         corrections: 0,
         given: 0,
         live: Vec::new(),
+        chosen: false,
     };
     let change = decide(&empty.work, &command, NOW).expect("open");
     follow(&empty, &command, &change)
@@ -360,17 +394,24 @@ fn follow(sim: &Sim, command: &Command, change: &Change) -> Sim {
             }
             Effect::SetDispatch {
                 request,
-                to: DispatchMark::Started { .. },
-            } => next.delivered |= next.text(*request),
-            Effect::CloseDispatch {
-                request,
-                end: DispatchEnd::Settled { session, .. },
+                to: DispatchMark::Started { session, .. },
             } => {
                 next.delivered |= next.text(*request);
+                next.chosen &= session == CHOSEN;
+            }
+            Effect::CloseDispatch {
+                request,
+                end: DispatchEnd::Settled { run_id, session },
+            } => {
+                next.delivered |= next.text(*request);
+                next.chosen &= session == CHOSEN;
                 // The owner confirmed it: the run is graded as it is.
                 if matches!(command, Command::ResolveSend { .. }) {
                     next.given = 0;
-                    next.live.retain(|r| format!("s-{r}") != *session);
+                    // A chosen pane carries no run in its name, so the run does.
+                    next.live.retain(|r| {
+                        format!("s-{r}") != *session && !(session == CHOSEN && r == run_id)
+                    });
                 }
             }
             _ => {}
@@ -647,7 +688,9 @@ fn misshapen(before: &Work, change: &Change) -> Option<&'static str> {
             Effect::CloseDispatch {
                 end: DispatchEnd::Settled { run_id, session },
                 ..
-            } if run_id.is_empty() || *session != format!("s-{run_id}") => {
+            } if run_id.is_empty()
+                || (*session != format!("s-{run_id}") && session != CHOSEN) =>
+            {
                 return Some("a run is settled without its own session");
             }
             Effect::OpenRun {
@@ -698,6 +741,21 @@ fn broken_step(
     }
     if let Some(why) = misshapen(a, change) {
         return Some(why);
+    }
+    let names_chosen = change.effects.iter().any(|e| {
+        matches!(
+            e,
+            Effect::SetDispatch {
+                to: DispatchMark::Started { session, .. },
+                ..
+            } | Effect::CloseDispatch {
+                end: DispatchEnd::Settled { session, .. },
+                ..
+            } if session == CHOSEN
+        )
+    });
+    if names_chosen && !before.chosen {
+        return Some("a stale session is called delivered");
     }
     if a.phase.is_final() {
         return Some("finished work took a command");
@@ -904,8 +962,10 @@ fn key(sim: &Sim) -> Sim {
         binding.request = name(binding.request);
         // Which run reported the session matters, not its name.
         if !binding.observed {
-            let own = current_run.is_none_or(|run| binding.session == format!("s-{run}"));
-            binding.session = if own { "own" } else { "old" }.to_owned();
+            if binding.session != CHOSEN {
+                let own = current_run.is_none_or(|run| binding.session == format!("s-{run}"));
+                binding.session = if own { "own" } else { "old" }.to_owned();
+            }
         }
     }
     if let Some(run) = &mut w.run {
@@ -1510,6 +1570,15 @@ fn every_reachable_state_keeps_the_rules() {
         println!("PAIR {pair}");
     }
     assert_eq!(run_states.len(), 12, "{run_states:?}");
+}
+
+#[test]
+fn a_stale_session_is_never_called_delivered() {
+    let report = explore(&chosen_scope(), Defect::None);
+    println!("chosen pane: {} states", report.states);
+    if let Some(fault) = report.fault {
+        panic!("{fault}");
+    }
 }
 
 #[test]

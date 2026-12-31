@@ -141,10 +141,11 @@ pub(super) fn reference(goal_id: &str, reference: &BlockRef) -> String {
 }
 
 const TOO_LONG: &str = "INSTRUCTION_TOO_LONG";
-const IMPOSSIBLE: [ImpossibleWait; 3] = [
+const IMPOSSIBLE: [ImpossibleWait; 4] = [
     ImpossibleWait::SelfWait,
     ImpossibleWait::WaitCycle,
     ImpossibleWait::UnknownGoal,
+    ImpossibleWait::BadEventKey,
 ];
 
 const fn impossible_code(why: ImpossibleWait) -> &'static str {
@@ -152,6 +153,7 @@ const fn impossible_code(why: ImpossibleWait) -> &'static str {
         ImpossibleWait::SelfWait => "SELF_WAIT",
         ImpossibleWait::WaitCycle => "WAIT_CYCLE",
         ImpossibleWait::UnknownGoal => "UNKNOWN_GOAL",
+        ImpossibleWait::BadEventKey => "BAD_EVENT_KEY",
     }
 }
 

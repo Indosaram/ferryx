@@ -11,7 +11,21 @@ use crate::{
     decide, BlockRef, Change, Command, Dependency, DependencyState, Effect, ImpossibleWait,
     RunOutcome, SendResolution, WaitRequest, Work,
 };
-use ferryx_hub_core::supervisor::{require_text, SupervisorError, MAX_BODY_CHARS};
+use ferryx_hub_core::supervisor::{
+    require_id, require_text, SupervisorError, MAX_BODY_CHARS, MAX_ID_CHARS,
+};
+
+const SHORTENED: &str = "\n[shortened]";
+
+/// `text` with at least `excess` characters fewer; `None` when that would leave none of it.
+fn shortened(text: &str, excess: usize) -> Option<String> {
+    let keep = text
+        .chars()
+        .count()
+        .checked_sub(excess + SHORTENED.len())
+        .filter(|keep| *keep > 0)?;
+    Some(text.chars().take(keep).chain(SHORTENED.chars()).collect())
+}
 
 type Step<'a> = Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + 'a>>;
 
@@ -112,8 +126,23 @@ impl Run<'_, '_> {
                 continue;
             };
             let text = write::composed(self.conn, &work.goal_id, compose).await?;
-            if text.chars().count() <= MAX_BODY_CHARS {
+            let over = text.chars().count().saturating_sub(MAX_BODY_CHARS);
+            if over == 0 {
                 continue;
+            }
+            // A check finding is cut to what fits, so the worker hears of it.
+            if let Command::CheckFailed {
+                request_revision,
+                correction,
+            } = command
+            {
+                if let Some(correction) = shortened(correction.trim_end(), over) {
+                    let shorter = Command::CheckFailed {
+                        request_revision: *request_revision,
+                        correction,
+                    };
+                    return Ok(decide(work, &shorter, self.context.now_ms)?);
+                }
             }
             if matches!(
                 command,
@@ -190,6 +219,13 @@ impl Run<'_, '_> {
                 ..
             } => {
                 for wait in waits {
+                    if let WaitRequest::Dependency(Dependency::Event(key), state) = wait {
+                        if require_id("event key", key, MAX_ID_CHARS).is_err() {
+                            // Stored only to show the owner what was asked for.
+                            *key = key.chars().take(MAX_ID_CHARS).collect();
+                            *state = DependencyState::Impossible(ImpossibleWait::BadEventKey);
+                        }
+                    }
                     if let WaitRequest::Dependency(Dependency::Child(child), state) = wait {
                         *state = match write::child_refusal(self.conn, &work.goal_id, child).await?
                         {

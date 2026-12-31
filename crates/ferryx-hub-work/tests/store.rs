@@ -3,11 +3,11 @@
 mod support;
 
 use ferryx_hub_core::storage::{self, WriteTx};
-use ferryx_hub_core::supervisor::SupervisorError;
+use ferryx_hub_core::supervisor::{SupervisorError, MAX_BODY_CHARS};
 use ferryx_hub_work::store::{self, Overdue, StoreError};
 use ferryx_hub_work::{
     testkit, Attempt, BlockKind, BlockRef, Command, Dependency, DependencyState, DispatchState,
-    Phase, Refusal, RunOutcome, WaitRequest, Work,
+    ImpossibleWait, Phase, Refusal, RunFailure, RunOutcome, WaitRequest, Work,
 };
 use support::{goal_uuid, request, Admit, Db, NOW, OWNER, SUPERVISOR};
 
@@ -463,4 +463,155 @@ async fn a_refused_command_inside_a_caller_transaction_leaves_it_usable() {
     assert!(cycle.is_err());
     assert_eq!(db.load(&first).await.waits.len(), 1);
     assert!(db.load(&second).await.blocks.is_empty());
+}
+
+/// The goal after an admission whose running instruction, with a correction behind it, no
+/// longer fits in one dispatch, and whose run then stopped.
+async fn too_long(db: &Db) -> String {
+    let goal = db.admit(1, &Admit::default()).await;
+    let work = running(db, &goal).await;
+    sqlx::query("UPDATE supervisor_dispatches SET instruction = ?")
+        .bind("ORIGINAL ".repeat(7_100))
+        .execute(&db.pool)
+        .await
+        .expect("long instruction");
+    let correct = Command::Correct {
+        revision: work.revision,
+        text: "CORRECTION ".repeat(20),
+    };
+    db.apply(&goal, correct).await.expect("corrected");
+    let ended = Command::RunEnded {
+        attempt: attempt(&work),
+        outcome: RunOutcome::Interrupted {
+            failure: RunFailure {
+                code: "STOPPED".to_owned(),
+                text: String::new(),
+            },
+        },
+        usage: None,
+    };
+    db.apply(&goal, ended).await.expect("ended");
+    goal
+}
+
+#[tokio::test]
+async fn a_too_long_instruction_is_replaced_only_by_a_correction() {
+    let db = Db::new().await;
+    let goal = too_long(&db).await;
+    let work = db.load(&goal).await;
+
+    let approved = db
+        .apply(
+            &goal,
+            Command::Approve {
+                revision: work.revision,
+                grant_present: true,
+            },
+        )
+        .await;
+
+    assert!(
+        matches!(approved, Err(StoreError::Refused(Refusal::NotApprovable))),
+        "{approved:?}"
+    );
+    assert!(work.ready().is_none(), "{:?}", work.dispatches);
+    let correct = Command::Correct {
+        revision: work.revision,
+        text: "the whole request again".to_owned(),
+    };
+    db.apply(&goal, correct).await.expect("replaced");
+    assert!(db.load(&goal).await.blocks.is_empty());
+    assert_eq!(
+        text(
+            &db,
+            "SELECT instruction FROM supervisor_dispatches WHERE state = 'ready'"
+        )
+        .await,
+        ["the whole request again"]
+    );
+}
+
+#[tokio::test]
+async fn a_too_long_check_finding_is_shortened_and_sent() {
+    let db = Db::new().await;
+    let goal = db.admit(1, &Admit::default()).await;
+    let work = running(&db, &goal).await;
+    let ended = Command::RunEnded {
+        attempt: attempt(&work),
+        outcome: RunOutcome::Ok {
+            response: "done".to_owned(),
+            waits: Vec::new(),
+        },
+        usage: None,
+    };
+    db.apply(&goal, ended).await.expect("ended");
+    let finding = Command::CheckFailed {
+        request_revision: work.request_revision,
+        correction: "FAILED ".repeat(10_000),
+    };
+
+    db.apply(&goal, finding).await.expect("check failed");
+
+    assert!(db.load(&goal).await.blocks.is_empty());
+    let ready = text(
+        &db,
+        "SELECT instruction FROM supervisor_dispatches WHERE state = 'ready'",
+    )
+    .await;
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].starts_with("FAILED "));
+    assert_eq!(ready[0].chars().count(), MAX_BODY_CHARS);
+}
+
+#[tokio::test]
+async fn a_run_end_with_an_unusable_event_key_is_recorded_and_asks_the_owner() {
+    for key in [String::new(), "k".repeat(5_000)] {
+        let db = Db::new().await;
+        let goal = db.admit(1, &Admit::default()).await;
+        let work = running(&db, &goal).await;
+        let ended = Command::RunEnded {
+            attempt: attempt(&work),
+            outcome: RunOutcome::Ok {
+                response: "all done".to_owned(),
+                waits: vec![WaitRequest::Dependency(
+                    Dependency::Event(key),
+                    DependencyState::Pending,
+                )],
+            },
+            usage: Some(9),
+        };
+
+        db.apply(&goal, ended).await.expect("ended");
+
+        let work = db.load(&goal).await;
+        assert_eq!(work.phase, Phase::Checking);
+        assert!(
+            matches!(
+                work.blocks.as_slice(),
+                [block] if block.kind == BlockKind::OwnerDecision
+                    && matches!(
+                        block.reference,
+                        Some(BlockRef::ImpossibleWait { why: ImpossibleWait::BadEventKey, .. })
+                    )
+            ),
+            "{:?}",
+            work.blocks
+        );
+        assert_eq!(
+            text(&db, "SELECT state FROM supervisor_goal_runs").await,
+            ["succeeded"]
+        );
+        assert_eq!(
+            text(&db, "SELECT CAST(tokens AS TEXT) FROM supervisor_run_usage").await,
+            ["9"]
+        );
+        assert_eq!(
+            text(
+                &db,
+                "SELECT value FROM hub_meta WHERE key LIKE 'run_response:%'"
+            )
+            .await,
+            ["all done"]
+        );
+    }
 }

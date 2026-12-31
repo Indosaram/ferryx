@@ -141,7 +141,10 @@ pub(super) fn correct(tx: &mut Tx, revision: u64, text: &str) -> Result<(), Refu
     tx.close_where(|b| match b.kind {
         BlockKind::CheckerUnavailable | BlockKind::ObjectionWindow => true,
         BlockKind::WorkerQuestion => b.reference.is_none(),
-        BlockKind::OwnerDecision => b.reference == Some(BlockRef::NothingToSend),
+        BlockKind::OwnerDecision => matches!(
+            b.reference,
+            Some(BlockRef::NothingToSend | BlockRef::InstructionTooLong)
+        ),
         _ => false,
     });
     if tx.work.phase == Phase::Checking {
@@ -249,7 +252,11 @@ pub(super) fn approve(tx: &mut Tx, revision: u64, grant_present: bool) -> Result
     let approvable = |b: &crate::model::Block| match b.kind {
         BlockKind::OwnerDecision => !matches!(
             b.reference,
-            Some(BlockRef::RemoteHostUnmapped | BlockRef::NothingToSend)
+            Some(
+                BlockRef::RemoteHostUnmapped
+                    | BlockRef::NothingToSend
+                    | BlockRef::InstructionTooLong
+            )
         ),
         BlockKind::GrantMissing | BlockKind::RunFailed => true,
         _ => false,
@@ -357,22 +364,23 @@ pub(super) fn resolve_send(
         }
         SendResolution::Delivered => {
             tx.emit(Effect::EverSent);
-            if run.as_ref().is_some_and(|r| r.state == RunPhase::Running) {
-                if let Some((run_id, _)) = worker {
-                    tx.start_dispatch(d.request, run_id)?;
+            let Some((run_id, session)) = worker else {
+                return Ok(());
+            };
+            // A run that has not ended is still working, so it is watched like a started one.
+            if let Some(run) = run {
+                tx.start_dispatch(d.request, run_id)?;
+                if run.state == RunPhase::Queued {
+                    tx.emit(Effect::StartRun { run_id: run.run_id });
+                }
+                // A pause already stopped this worker when the send became unknown or later.
+                if tx.work.phase == Phase::Sending {
+                    tx.enter(Phase::Running);
                 }
                 return Ok(());
             }
-            if let Some((run_id, session)) = worker {
-                let run_id = run_id.to_owned();
-                tx.close_dispatch(d.request, DispatchEnd::Settled { run_id, session });
-            }
-            if let Some(run) = run {
-                tx.emit(Effect::EndRun {
-                    run_id: run.run_id,
-                    end: RunEnd::Succeeded { response: None },
-                });
-            }
+            let run_id = run_id.to_owned();
+            tx.close_dispatch(d.request, DispatchEnd::Settled { run_id, session });
             if matches!(tx.work.phase, Phase::Sending | Phase::Running) {
                 tx.enter_after_attempt(false);
             }

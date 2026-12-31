@@ -298,7 +298,9 @@ impl Tx {
     /// Queues a new instruction after an earlier one that was never sent.
     fn queue_new(&mut self, text: &str) {
         let mut compose = Vec::new();
-        if let Some(latest) = self.work.latest.filter(|l| !l.sent) {
+        // A correction of text that no longer fits is the whole replacement.
+        let replaces = self.work.awaits_replacement_text();
+        if let Some(latest) = self.work.latest.filter(|l| !l.sent && !replaces) {
             compose.push(TextSource::Dispatch(latest.request));
         }
         compose.push(TextSource::New(text.to_owned()));
@@ -336,7 +338,7 @@ impl Tx {
                 self.emit(Effect::Unbind);
             }
             self.close_live_question();
-            if self.work.ready().is_none() {
+            if self.work.ready().is_none() && !self.work.awaits_replacement_text() {
                 match self.work.latest {
                     Some(latest) => {
                         self.create_dispatch(vec![TextSource::Dispatch(latest.request)]);
