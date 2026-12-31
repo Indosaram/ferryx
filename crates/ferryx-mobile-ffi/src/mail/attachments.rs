@@ -106,6 +106,8 @@ fn refused(ShellError::Refused { code, message }: ShellError) -> MailCommandErro
             "MAIL_ATTACHMENT_NO_APP",
             "no app on this phone opens this attachment",
         ),
+        // A build without attachment hand-off, in the shell's own words.
+        Some("ATTACHMENT_UNSUPPORTED") => MailCommandError::new("MAIL_UNSUPPORTED", message),
         Some("ATTACHMENT_SAVE_UNSUPPORTED") => MailCommandError::new(
             "MAIL_UNSUPPORTED",
             "saving to Downloads needs Android 10; share the attachment instead",
