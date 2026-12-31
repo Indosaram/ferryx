@@ -27,7 +27,6 @@ import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../supervisorChat/SupervisorChatSurface";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import { reconnectingText } from "../../lib/supervisorConnection";
-import { reconnectingText } from "../../lib/supervisorConnection";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
 import type { VoiceConversationProps } from "../supervisor/VoiceConversationButton";
@@ -548,9 +547,9 @@ export function DesktopSupervisorWorkspace({
             data-testid={`supervisor-section-tab-${section.id}`}
             onClick={() => setActiveSection(section.id)}
             className={cn(
-              "inline-flex h-6 items-center rounded px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              "inline-flex h-6 items-center rounded px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
               selectedTab
-                ? "bg-accent font-medium text-foreground"
+                ? "bg-accent text-foreground"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
