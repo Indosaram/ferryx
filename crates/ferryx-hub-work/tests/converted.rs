@@ -141,6 +141,11 @@ async fn drive(db: &Db, goal: &str, send: SendResolution) -> Option<String> {
                     moved = true;
                     break;
                 }
+                Err(StoreError::Refused(refusal))
+                    if matches!(command, Command::ResolveSend { .. }) =>
+                {
+                    return Some(format!("{command:?} refused: {refusal:?}; after {steps:?}"));
+                }
                 Ok(_) | Err(StoreError::Refused(_)) => {}
                 Err(error) => return Some(format!("{command:?}: {error}; after {steps:?}")),
             }
@@ -180,6 +185,52 @@ async fn accepted_answers(old: &sqlx::SqlitePool, goals: usize) -> Vec<SendResol
             }
         })
         .collect()
+}
+
+/// The phase a combination converts into: what the goal would do if every hold were lifted.
+fn expected_phase(state: &str, latest: &str, run: &str, session: &str, held: bool) -> Phase {
+    match state {
+        "completed" => return Phase::Done,
+        "cancelled" => return Phase::Cancelled,
+        _ => {}
+    }
+    let named = matches!(session, "dispatch" | "binding");
+    // A run row that ended settles the attempt still in flight, before the old receipt did.
+    let ended = match (latest, run) {
+        ("claimed" | "accepted", "succeeded") => named,
+        ("claimed" | "accepted", "failed" | "stopped") => true,
+        ("started", "succeeded" | "failed" | "stopped") => named,
+        ("uncertain", "failed" | "stopped") => true,
+        _ => false,
+    };
+    let latest = match (ended, run) {
+        (true, "succeeded") => "settled",
+        (true, _) => return Phase::Queued,
+        (false, _) => latest,
+    };
+    let succeeded = ended
+        && matches!(
+            state,
+            "running" | "dispatching" | "delivery_uncertain" | "degraded"
+        );
+    // A paused goal's row says nothing about its work: only its dispatches do.
+    let state = match (held, succeeded) {
+        (true, _) => "paused",
+        (false, true) => "verifying",
+        (false, false) => state,
+    };
+    match (latest, state) {
+        ("uncertain" | "claimed" | "accepted", _) => Phase::Sending,
+        ("started", _) => Phase::Running,
+        (_, "ready") => Phase::Queued,
+        ("ready" | "superseded over ready" | "superseded" | "released", "verifying") => Phase::Queued,
+        (_, "verifying") => Phase::Checking,
+        ("ready" | "superseded over ready" | "superseded" | "released", _) => Phase::Queued,
+        (_, "waiting_children" | "waiting_event") => Phase::Checking,
+        (_, "degraded") => Phase::Queued,
+        ("settled", _) => Phase::Checking,
+        _ => Phase::Queued,
+    }
 }
 
 /// Every goal state x latest dispatch x run row x where the session is named x hold that the old
@@ -223,6 +274,7 @@ async fn every_row_combination_the_old_schema_accepts_converts_and_ends() {
     const HOLDS: [&str; 3] = ["none", "goal", "lane"];
     let mut cases = Vec::new();
     let mut shapes = Vec::new();
+    let mut phases = Vec::new();
     for state in STATES {
         for latest in DISPATCHES {
             for run in RUNS {
@@ -247,6 +299,7 @@ async fn every_row_combination_the_old_schema_accepts_converts_and_ends() {
                             ..Default::default()
                         });
                         shapes.push((run, session));
+                        phases.push(expected_phase(state, latest, run, session, hold == "goal"));
                     }
                 }
             }
@@ -293,6 +346,27 @@ async fn every_row_combination_the_old_schema_accepts_converts_and_ends() {
     for (index, case) in cases.iter().enumerate() {
         if refused[index] {
             continue;
+        }
+        let work = db.load(&goal_id(index)).await;
+        if work.phase != phases[index] {
+            stopped.push(format!(
+                "{}: phase {:?}, expected {:?}",
+                case.name, work.phase, phases[index]
+            ));
+            continue;
+        }
+        // A send no row can name a worker for is never accepted as delivered.
+        if answers[index] == SendResolution::Resend && work.has_block(BlockKind::UnknownSend) {
+            let delivered = Command::ResolveSend {
+                revision: work.revision,
+                resolution: SendResolution::Delivered,
+            };
+            let context = db.context(NOW);
+            let answer = store::apply(&db.pool, &context, &goal_id(index), delivered).await;
+            if !matches!(answer, Err(StoreError::Refused(_))) {
+                stopped.push(format!("{}: accepted as delivered: {answer:?}", case.name));
+                continue;
+            }
         }
         if let Some(why) = drive(&db, &goal_id(index), answers[index]).await {
             stopped.push(format!("{}: {why}", case.name));
