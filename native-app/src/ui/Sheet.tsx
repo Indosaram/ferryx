@@ -19,8 +19,9 @@ export type SheetProps = {
 export function Sheet({ title, onClose, scrolls = false, children }: SheetProps) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
-  return (
-    <View style={scrolls ? styles.fill : { paddingBottom: Platform.OS === "ios" ? Math.max(insets.bottom, space.l) : insets.bottom + space.l }}>
+  // One native view: the iOS sheet fits a scrolling body below it only when the two are its direct children.
+  const head = (
+    <View collapsable={false}>
       {/* iOS draws its own. */}
       {Platform.OS === "android" ? <View style={[styles.grabber, { backgroundColor: colors.inputBorder }]} /> : null}
       <View style={styles.header}>
@@ -29,13 +30,25 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
         </Text>
         <IconButton icon="close" label="Close" color="textSecondary" onPress={onClose} />
       </View>
+    </View>
+  );
+  if (scrolls) {
+    return (
+      <>
+        {head}
+        {children}
+      </>
+    );
+  }
+  return (
+    <View style={{ paddingBottom: Platform.OS === "ios" ? Math.max(insets.bottom, space.l) : insets.bottom + space.l }}>
+      {head}
       {children}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  fill: { flex: 1 },
   grabber: { alignSelf: "center", width: 32, height: 4, marginTop: space.m, borderRadius: 2 },
   header: {
     flexDirection: "row",

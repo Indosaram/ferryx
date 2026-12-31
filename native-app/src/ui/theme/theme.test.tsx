@@ -3,8 +3,9 @@ import { setStatusBarStyle } from "expo-status-bar";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ReactNode } from "react";
-import { Appearance } from "react-native";
+import { Appearance, Platform } from "react-native";
 
+import { useStackOptions } from "../navigation";
 import { sampleThemes } from "../gallery/sampleThemes";
 import { parseAnyThemeImport, parseThemeColor, resolveDocumentRoles, themeColorsToFerryxTokens } from "./engine";
 import { COLOR_TOKENS, contrast, DEFAULT_PALETTES, type Palette, themePalette } from "./palette";
@@ -108,13 +109,17 @@ test("a dark-only theme makes the system's own menus and keyboard dark too", asy
   expect(appearance).toHaveBeenLastCalledWith("unspecified");
 });
 
-test("the status bar takes dark or light icons from the theme, not from the system", async () => {
+test.each(["ios", "android"] as const)("on %s the status bar follows the theme, not the system", async os => {
+  const platform = jest.replaceProperty(Platform, "OS", os);
   const statusBar = jest.mocked(setStatusBarStyle);
-  const { result } = await openTheme();
-  await act(() => result.current.setMode("light"));
-  expect(statusBar).toHaveBeenLastCalledWith("dark");
-  await act(() => void result.current.importTheme(nightfall));
-  expect(statusBar).toHaveBeenLastCalledWith("light");
+  const wrapper = ({ children }: { children: ReactNode }) => <ThemeProvider storage={createMemoryThemeStorage()}>{children}</ThemeProvider>;
+  const { result } = await renderHook(() => ({ theme: useTheme(), options: useStackOptions() }), { wrapper });
+  const shown = () => (os === "ios" ? result.current.options.statusBarStyle : statusBar.mock.lastCall?.[0]);
+  await act(() => result.current.theme.setMode("light"));
+  expect(shown()).toBe("dark");
+  await act(() => void result.current.theme.importTheme(nightfall));
+  expect(shown()).toBe("light");
+  platform.restore();
 });
 
 test.each([

@@ -25,14 +25,20 @@ export function navigationTheme({ scheme, colors }: Theme): NavigationTheme {
   };
 }
 
+/** iOS takes the status bar from the screen on top; ThemeProvider sets Android's. */
+function statusBar(scheme: Theme["scheme"]): NativeStackNavigationOptions {
+  return Platform.OS === "ios" ? { statusBarStyle: scheme === "dark" ? "light" : "dark" } : {};
+}
+
 /**
  * Screen options of every native stack. Headers, transitions, the iOS back swipe and Android's back
  * gesture stay the platform's own; with reduced motion a screen fades instead of sliding.
  */
 export function useStackOptions(): NativeStackNavigationOptions {
-  const { colors } = useTheme();
+  const { colors, scheme } = useTheme();
   const reduced = useReducedMotion();
   return {
+    ...statusBar(scheme),
     animation: reduced ? "fade" : "default",
     contentStyle: { backgroundColor: colors.screen },
     headerBackButtonDisplayMode: "minimal",
@@ -49,8 +55,9 @@ export const largeTitle: NativeStackNavigationOptions = { headerLargeTitleEnable
  * as tall as its content. Put a `Sheet` inside.
  */
 export function useSheetOptions(): (options?: { detents?: number[] }) => NativeStackNavigationOptions {
-  const { colors } = useTheme();
+  const { colors, scheme } = useTheme();
   return ({ detents } = {}) => ({
+    ...statusBar(scheme),
     presentation: "formSheet",
     animation: "default",
     headerShown: false,
