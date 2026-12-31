@@ -1,0 +1,122 @@
+import { fireEvent, render as renderNative, screen } from "@testing-library/react-native";
+import { notificationAsync } from "expo-haptics";
+import type { ReactElement } from "react";
+import { Platform } from "react-native";
+
+import { Button, createMemoryThemeStorage, ErrorNote, haptic, Loading, QuestionCard, Row, RowGroup, SwitchRow, Text, TextField, ThemeProvider } from ".";
+import { GalleryApp } from "./gallery/GalleryApp";
+import { type PageName, pages } from "./gallery/pages";
+import { keepWords } from "./keepWords";
+
+jest.mock("expo-haptics", () => ({
+  ...jest.requireActual("expo-haptics"),
+  impactAsync: jest.fn(),
+  notificationAsync: jest.fn(),
+  selectionAsync: jest.fn(),
+}));
+
+const render = (element: ReactElement) => renderNative(<ThemeProvider storage={createMemoryThemeStorage()}>{element}</ThemeProvider>);
+
+describe("Korean line breaks", () => {
+  const J = "\u2060";
+
+  test("nothing can break inside a word, and spaces still can", () => {
+    expect(keepWords("작업 3개가")).toBe(`작${J}업 3${J}개${J}가`);
+    expect(keepWords("README를 (PDF)을")).toBe(`README${J}를 (PDF)${J}을`);
+  });
+
+  test("a decomposed file name keeps its syllables", () => {
+    expect(keepWords("한글".normalize("NFD"))).toBe(`한${J}글`);
+  });
+
+  test("other text is untouched", () => {
+    expect(keepWords("Fix login (2)")).toBe("Fix login (2)");
+  });
+
+  test("Android joins the pieces of a word but still reads and copies the plain text", async () => {
+    const platform = jest.replaceProperty(Platform, "OS", "android");
+    await render(
+      <>
+        <Text>{3}개 남음</Text>
+        <Text selectable>복사할 글</Text>
+      </>,
+    );
+    expect(screen.getByText(`3${J}개 남${J}음`)).toHaveProp("accessibilityLabel", "3개 남음");
+    expect(screen.getByText("복사할 글")).toBeOnTheScreen();
+    platform.restore();
+  });
+});
+
+test("a busy button keeps its name and takes no press", async () => {
+  const onPress = jest.fn();
+  await render(<Button label="Connect" busy onPress={onPress} />);
+  const button = screen.getByRole("button", { name: "Connect", busy: true });
+  expect(button).toBeDisabled();
+  await fireEvent.press(button);
+  expect(onPress).not.toHaveBeenCalled();
+});
+
+test("a question takes one answer", async () => {
+  const onAnswer = jest.fn();
+  const question = { question: "계속할까요?", choices: ["예", "아니요"], recommended: 0, onAnswer };
+  await render(<QuestionCard {...question} />);
+  expect(screen.getByRole("button", { name: "예, recommended" })).toBeEnabled();
+  await fireEvent.press(screen.getByRole("button", { name: "아니요" }));
+  expect(onAnswer).toHaveBeenCalledWith(1);
+
+  await render(<QuestionCard {...question} answer={{ choice: 1, state: "sending" }} />);
+  expect(screen.getByRole("button", { name: "아니요", busy: true, selected: true })).toBeDisabled();
+  await fireEvent.press(screen.getByRole("button", { name: "예, recommended" }));
+  expect(onAnswer).toHaveBeenCalledTimes(1);
+});
+
+test("a switch row is one switch that says its state", async () => {
+  const onChange = jest.fn();
+  await render(<SwitchRow title="Alerts" detail="On the lock screen" on onChange={onChange} />);
+  await fireEvent.press(screen.getByRole("switch", { name: "Alerts, On the lock screen", checked: true }));
+  expect(onChange).toHaveBeenCalledWith(false);
+});
+
+test("a choice says which row is chosen", async () => {
+  await render(
+    <RowGroup title="Network">
+      <Row title="Always" selected onPress={jest.fn()} />
+      <Row title="Never" selected={false} onPress={jest.fn()} />
+    </RowGroup>,
+  );
+  expect(screen.getByRole("radio", { name: /Always/, checked: true })).toBeOnTheScreen();
+  expect(screen.getByRole("radio", { name: /Never/, checked: false })).toBeOnTheScreen();
+});
+
+test("a field is named by its label and explains its error", async () => {
+  await render(<TextField label="Pairing code" help="8 digits" error="This code is too short." />);
+  expect(screen.getByLabelText("Pairing code")).toHaveProp("accessibilityHint", "This code is too short.");
+  expect(screen.queryByText("8 digits")).toBeNull();
+});
+
+test("a slow load says so and offers one retry", async () => {
+  const onRetry = jest.fn();
+  await render(<Loading label="Loading sessions" slow={{ message: "Still loading.", onRetry }} />);
+  expect(screen.getByRole("progressbar", { name: "Loading sessions" })).toBeOnTheScreen();
+  await fireEvent.press(screen.getByRole("button", { name: "Try again" }));
+  expect(onRetry).toHaveBeenCalledTimes(1);
+});
+
+test("an error is an alert with one action", async () => {
+  const onPress = jest.fn();
+  await render(<ErrorNote message="Not sent." action={{ label: "Send again", onPress }} />);
+  expect(screen.getByRole("alert")).toHaveTextContent("Not sent.");
+  await fireEvent.press(screen.getByRole("button", { name: "Send again" }));
+  expect(onPress).toHaveBeenCalledTimes(1);
+});
+
+test("a failure is felt as the platform's error", () => {
+  haptic("error");
+  expect(notificationAsync).toHaveBeenCalledWith("error");
+});
+
+test.each(Object.keys(pages) as PageName[])("the gallery shows the %s page", async page => {
+  await renderNative(<GalleryApp />);
+  await fireEvent.press(screen.getByTestId(`page-${page}`));
+  expect(screen.getByTestId(page === "list" ? "list" : `content-${page}`)).toBeOnTheScreen();
+});

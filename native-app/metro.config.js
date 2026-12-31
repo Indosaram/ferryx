@@ -1,0 +1,9 @@
+const path = require("node:path");
+const { getDefaultConfig } = require("expo/metro-config");
+
+const config = getDefaultConfig(__dirname);
+// src/ui/theme/engine.js uses the theme code of the desktop app. Files out there find packages here.
+config.watchFolders = [...config.watchFolders, path.join(__dirname, "../ui/src/lib")];
+config.resolver.nodeModulesPaths = [path.join(__dirname, "node_modules")];
+
+module.exports = config;
