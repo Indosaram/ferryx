@@ -16,7 +16,7 @@ android {
   // Triggers that crash and hang the app, for device checks; never in a published build.
   if (rootProject.findProperty('ferryxCrashQa') == 'true') {
     sourceSets {
-      main.java.srcDirs += 'src/qa/java'
+      main.java.srcDir 'src/qa/java'
       release.manifest.srcFile 'src/qa/AndroidManifest.xml'
     }
   }
