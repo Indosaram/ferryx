@@ -80,7 +80,7 @@ use super::PtyError;
 const MAGIC: &[u8; 8] = b"FXADMIT\x01";
 
 /// `len` + `crc32`.
-const FRAME_HEADER_BYTES: usize = 8;
+pub(crate) const FRAME_HEADER_BYTES: usize = 8;
 
 /// One frame payload is a small JSON object; anything larger is corruption, not a record.
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -960,7 +960,7 @@ const fn crc32_table() -> [u32; 256] {
 static CRC32_TABLE: [u32; 256] = crc32_table();
 
 /// CRC-32/ISO-HDLC. In-file so the store adds no dependency.
-fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for byte in bytes {
         let index = ((crc ^ *byte as u32) & 0xFF) as usize;

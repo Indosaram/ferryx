@@ -377,6 +377,7 @@ pub struct HandoverManager {
     canonical_lock_files: Arc<Mutex<Option<DaemonLockFiles>>>,
     /// The continuity store a commit closes before the successor may read it.
     pane_store: std::sync::OnceLock<Arc<PaneContinuityStore>>,
+    scrollback: std::sync::OnceLock<Arc<crate::terminal::TerminalOutputHub>>,
     canonical_socket_path: PathBuf,
     is_draining: Arc<AtomicBool>,
     pub in_flight: Mutex<usize>,
@@ -755,6 +756,7 @@ impl HandoverManager {
             legacy_socket_path: Arc::new(RwLock::new(None)),
             canonical_lock_files: Arc::new(Mutex::new(None)),
             pane_store: std::sync::OnceLock::new(),
+            scrollback: std::sync::OnceLock::new(),
             canonical_socket_path,
             is_draining: Arc::new(AtomicBool::new(false)),
             in_flight: Mutex::new(0),
@@ -829,10 +831,24 @@ impl HandoverManager {
         }
     }
 
+    /// Registers the hub whose scrollback logs end with this daemon's ownership.
+    pub(crate) fn guard_scrollback(&self, hub: Arc<crate::terminal::TerminalOutputHub>) {
+        if self.scrollback.set(hub).is_err() {
+            tracing::warn!("scrollback logs are already registered for handover");
+        }
+    }
+
     /// Blocking: closing waits for the store writes in progress.
     fn set_pane_writes_closed(&self, closed: bool) {
         if let Some(store) = self.pane_store.get() {
             store.set_writes_closed(closed);
+        }
+        if let Some(store) = self.scrollback.get().and_then(|hub| hub.scrollback_store()) {
+            if closed {
+                store.suspend(true);
+            } else {
+                store.resume();
+            }
         }
     }
 

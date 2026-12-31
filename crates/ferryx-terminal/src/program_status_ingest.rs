@@ -67,6 +67,7 @@ pub fn apply_event(records: &mut ProgramStatusRecords, event: ProgramStatusEvent
     match event {
         ProgramStatusEvent::Report(report) => records.apply(owned_report(report)),
         ProgramStatusEvent::PromptStart(_) => records.prompt_started(),
+        ProgramStatusEvent::OutputStart { .. } | ProgramStatusEvent::CommandEnd { .. } => {}
         ProgramStatusEvent::Reset => records.apply(ProgramStatusReport {
             id: String::new(),
             state: ProgramState::Clear,

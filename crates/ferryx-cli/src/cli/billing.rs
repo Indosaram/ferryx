@@ -34,6 +34,9 @@ pub const ENTITLEMENT_PATH: &str = "/api/account/v1/billing/entitlement";
 /// Public pricing page every upgrade hint points at. Local, LAN and self-hosted use stay free.
 pub const PRICING_URL: &str = "https://ferryx.dev/docs/pricing/";
 
+/// What to do after an approval request expired, appended to that error.
+pub const APPROVAL_EXPIRED_STEP: &str = "\n  Run `ferryx-cli up` again and approve the new code within 15 minutes in the Ferryx app: Settings > Remote > Add machine > Approve a machine.";
+
 pub const PLAN_LIMIT_REACHED: &str = "PLAN_LIMIT_REACHED";
 pub const REMOTE_SUSPENDED: &str = "REMOTE_SUSPENDED";
 pub const BILLING_UNCONFIGURED: &str = "BILLING_UNCONFIGURED";
@@ -258,7 +261,7 @@ fn explained_error(
                     limit.used, limit.limit, limit.plan
                 ));
             }
-            text.push_str("\n  Run `ferryx-cli account machines` to list and `ferryx-cli account machines remove <id>` to free a slot.");
+            text.push_str("\n  Free a slot on a computer already in the account, then retry here: in the Ferryx app open Settings > Remote and choose \"Remove from account\" on a machine you no longer use, or run `ferryx-cli account machines` to list and `ferryx-cli account machines remove <id>`.");
             text.push_str("\n  Enrollment was not saved. Local machine/attach identity files may already exist; they are retained for retry, not enrolled or deleted. Existing enrollment, if any, is unchanged.");
             text.push_str(&format!("\n  Or upgrade: {PRICING_URL}"));
         }
@@ -287,6 +290,7 @@ fn explained_error(
                  (see docs/billing-operations.md).",
             );
         }
+        "MACHINE_REQUEST_EXPIRED" => text.push_str(APPROVAL_EXPIRED_STEP),
         "INSTALL_KEY_USED"
         | "INSTALL_KEY_EXPIRED"
         | "ENROLL_CODE_INVALID"
@@ -636,6 +640,11 @@ mod tests {
             limit.message
         );
         assert!(limit.message.contains(PRICING_URL), "{}", limit.message);
+        assert!(
+            limit.message.contains("Remove from account"),
+            "{}",
+            limit.message
+        );
 
         let suspended = billing_error(
             "https://account.example",

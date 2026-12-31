@@ -21,6 +21,10 @@ pub enum NativeTerminalError {
     #[error("Output buffer out of space")]
     OutOfSpace,
 
+    /// The user typed a search pattern that is not a valid regular expression.
+    #[error("Invalid search pattern: {0}")]
+    InvalidSearchPattern(String),
+
     #[error("Requested value does not exist (NoValue)")]
     NoValue,
 

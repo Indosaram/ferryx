@@ -240,6 +240,9 @@ pub enum ClientControlMessage {
     Signal {
         signal: String,
     },
+    /// Input fencing (todo 12): the client takes the input right from its current holder (the
+    /// "another device is viewing" indicator's takeover action). Answered `inputOwnership`.
+    InputTakeover,
     Ping,
     Scroll {
         rows: i16,

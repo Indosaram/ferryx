@@ -214,7 +214,7 @@ impl NativeTerminalRenderer {
 
         // Only pressure pays for a row-major first-occurrence raster sequence.
         // Fit and the one permitted rebuild use the SAME dimensions and empties.
-        let prepared = prepare_visible_glyphs(snapshot, &self.config);
+        let prepared = prepare_visible_glyphs(snapshot, selection, &self.config);
         let dimension = atlas.rebuild_dimension(self.atlas_holder, &prepared, &self.config)?;
         atlas.reset_for_rebuild(&self.gpu.device, &self.pipelines.atlas_layout, dimension);
         #[cfg(test)]
@@ -282,7 +282,9 @@ impl NativeTerminalRenderer {
         width: u32,
         height: u32,
     ) -> Result<wgpu::TextureFormat, NativeTerminalError> {
-        self.gpu.configure_surface(surface, width, height)
+        let translucent = self.config.theme.is_translucent();
+        self.gpu
+            .configure_surface(surface, width, height, translucent)
     }
 
     /// Presents a surface texture using the GPU queue.
@@ -335,12 +337,8 @@ impl NativeTerminalRenderer {
                 label: Some("Offscreen Encoder"),
             });
 
-        let clear_color = wgpu::Color {
-            r: self.config.theme.background[0] as f64,
-            g: self.config.theme.background[1] as f64,
-            b: self.config.theme.background[2] as f64,
-            a: self.config.theme.background[3] as f64,
-        };
+        let [r, g, b, a] = self.config.theme.default_fill().map(f64::from);
+        let clear_color = wgpu::Color { r, g, b, a };
 
         let cache_version = self.row_cache.version();
         let bg_key = (cache_version, None);
@@ -435,12 +433,8 @@ impl NativeTerminalRenderer {
                 label: Some("Surface Encoder"),
             });
 
-        let clear_color = wgpu::Color {
-            r: self.config.theme.background[0] as f64,
-            g: self.config.theme.background[1] as f64,
-            b: self.config.theme.background[2] as f64,
-            a: self.config.theme.background[3] as f64,
-        };
+        let [r, g, b, a] = self.config.theme.default_fill().map(f64::from);
+        let clear_color = wgpu::Color { r, g, b, a };
 
         let cache_version = self.row_cache.version();
         let bg_key = (cache_version, None);
@@ -559,7 +553,7 @@ impl NativeTerminalRenderer {
             rect.rect[1] += vy;
         }
 
-        let default_bg_color = self.config.theme.background;
+        let default_bg_color = self.config.theme.default_fill();
         let cache_version = self.row_cache.version();
         let bg_key = (
             cache_version,
@@ -1427,7 +1421,7 @@ mod tests {
         for i in 0..992 {
             assert!(renderer
                 .atlas()
-                .get_or_insert(&hangul(i), false, false, true, &config, &renderer.gpu.queue)
+                .get_or_insert(&hangul(i), false, false, 2, &config, &renderer.gpu.queue)
                 .unwrap()
                 .is_some());
         }
@@ -1792,7 +1786,7 @@ mod tests {
             assert!(
                 warmed
                     .atlas()
-                    .get_or_insert(&hangul(i), false, false, true, &config, &warmed.gpu.queue)
+                    .get_or_insert(&hangul(i), false, false, 2, &config, &warmed.gpu.queue)
                     .unwrap()
                     .is_some(),
                 "prewarm {i}"

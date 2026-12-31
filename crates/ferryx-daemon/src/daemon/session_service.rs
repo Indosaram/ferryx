@@ -24,7 +24,7 @@ use crate::worktree::WorktreeIdentity;
 use parking_lot::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -231,6 +231,29 @@ fn ssh_transport_is_live(state: Option<crate::terminal::remote::RemoteConnection
                 | crate::terminal::remote::RemoteConnectionState::Reconnecting
         )
     )
+}
+
+/// Splits a `TerminalStartup::Shell` into the plain shell every other step sees and the variables
+/// to set on it, so that no record of the pane keeps their values.
+pub(crate) fn take_shell_env(
+    workspace_id: &str,
+    startup: Option<TerminalStartup>,
+) -> Result<(Option<TerminalStartup>, BTreeMap<String, String>), SpawnError> {
+    use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+    let env = match startup {
+        Some(TerminalStartup::Shell { env }) => env,
+        other => return Ok((other, BTreeMap::new())),
+    };
+    if crate::ssh::projects::is_remote(workspace_id) || workspace_id.starts_with("daemon:") {
+        return Err(SpawnError::Structured(IpcError::new(
+            IpcErrorCode::Unsupported,
+            "a terminal profile's environment variables can be set only on this computer",
+        )));
+    }
+    crate::terminal::shell::validate_shell_env(&env).map_err(|reason| {
+        SpawnError::Structured(IpcError::new(IpcErrorCode::InvalidArgument, reason))
+    })?;
+    Ok((None, env))
 }
 
 /// The managed account home a manual agent launch names (`AgentLaunch.account_id`). The
@@ -472,6 +495,37 @@ pub fn shown_to_people(records: &HashMap<String, StoredSessionMeta>, session_id:
         }
     }
     true
+}
+
+/// Tells the desktop that a pane people see lost its process without being closed. Call it before
+/// the end is recorded and before the pane's metadata goes.
+pub(crate) fn announce_death(
+    records: &PaneRecorder,
+    metadata: &RwLock<SessionMetaTable>,
+    desktop: &broadcast::Sender<DaemonRemoteEvent>,
+    session_id: &str,
+    exit_code: Option<i32>,
+) {
+    if !records.died_unasked(session_id) {
+        return;
+    }
+    let workspace_id = {
+        let metadata = metadata.read();
+        if !shown_to_people(&metadata, session_id) {
+            return;
+        }
+        metadata
+            .get(session_id)
+            .map(|meta| meta.workspace_id.clone())
+    };
+    let _ = desktop.send(DaemonRemoteEvent {
+        event: crate::daemon::protocol::DAEMON_EVENT_SESSION_EXITED.to_owned(),
+        payload: serde_json::json!({
+            "sessionId": session_id,
+            "workspaceId": workspace_id,
+            "exitCode": exit_code,
+        }),
+    });
 }
 
 /// See [`SessionService::role_pane`].
@@ -2969,6 +3023,7 @@ impl DaemonSessionService {
         request_id: &str,
         workspace: &str,
         options: SpawnOptions,
+        startup: Option<TerminalStartup>,
         envelope: crate::daemon::protocol::LocalSplitEnvelope,
         current_epoch: u64,
     ) -> Result<crate::daemon::protocol::SplitOperationResult, ferryx_foundation::ipc_error::IpcError>
@@ -3094,7 +3149,7 @@ impl DaemonSessionService {
                         rows,
                         shell,
                     },
-                    None,
+                    startup,
                 ),
             )
             .await;
@@ -3391,10 +3446,10 @@ impl DaemonSessionService {
                 return;
             };
             let last_state = states.retained_state(&session_id);
-            // An adopted pane's status is read when this daemon parents it, and not otherwise.
+            // Unknown when the host reports no status for a child this daemon does not parent.
             let exit = crate::daemon::role_panes::PaneExit::from_status(
                 match pty.state() {
-                    PtySessionState::Exited { code } => code,
+                    PtySessionState::Exited { code, .. } => code,
                     _ => None,
                 },
                 pty.exit_signal().as_deref(),
@@ -4751,6 +4806,8 @@ impl DaemonSessionService {
             return match outcome.state.as_str() {
                 "affirmative_exit" => Some(crate::terminal::PtySessionState::Exited {
                     code: outcome.exit_code,
+                    // The paired machine's exit report carries no reason.
+                    reason: crate::terminal::ExitReason::Unknown,
                 }),
                 "proxy_attached" => Some(crate::terminal::PtySessionState::Running),
                 _ => None,
@@ -5043,7 +5100,7 @@ impl DaemonSessionService {
                 }
             }
             Some(MachineProcess::Pty(pty)) => {
-                if let PtySessionState::Exited { code } = pty.state() {
+                if let PtySessionState::Exited { code, .. } = pty.state() {
                     record.session.running = false;
                     return Ok(SessionDetail::Exited {
                         session: record.session,
@@ -5159,13 +5216,19 @@ impl DaemonSessionService {
             }
         }
         let current = self.pane_records.closable_id(id);
-        if self.terminal_service.get_session(&current).is_none() {
-            return Ok(());
+        if self.terminal_service.get_session(&current).is_some() {
+            match self.close_with(&current, remove_panes).await {
+                Ok(()) => return Ok(()),
+                Err(crate::terminal::PtyError::SessionNotFound(_)) => {}
+                Err(error) => return Err(error.to_string()),
+            }
         }
-        match self.close_with(&current, remove_panes).await {
-            Ok(()) | Err(crate::terminal::PtyError::SessionNotFound(_)) => Ok(()),
-            Err(error) => Err(error.to_string()),
+        for lost in self.pane_records.lost_chain(&current) {
+            self.terminal_service.output_hub().discard_scrollback(&lost);
         }
+        // The news that its process ended goes with the pane.
+        self.session_removed(&current);
+        Ok(())
     }
 
     async fn close_unjournaled(
@@ -5424,7 +5487,7 @@ impl DaemonSessionService {
                 record.session.running = false;
                 record.exit = Some(ExitMetadata {
                     code: pty.and_then(|p| match p.state() {
-                        PtySessionState::Exited { code } => code,
+                        PtySessionState::Exited { code, .. } => code,
                         _ => None,
                     }),
                     signal: None,
@@ -7330,7 +7393,9 @@ impl DaemonSessionService {
         options: SpawnOptions,
         startup: Option<TerminalStartup>,
     ) -> Result<String, SpawnError> {
-        let pane = launch_account_pane(workspace_id, startup.as_ref()).await?;
+        let (startup, shell_env) = take_shell_env(workspace_id, startup)?;
+        let mut pane = launch_account_pane(workspace_id, startup.as_ref()).await?;
+        pane.shell_env = shell_env;
         self.handle_spawn_with_pane_env(
             client_request_id,
             workspace_id,
@@ -7784,6 +7849,7 @@ impl DaemonSessionService {
             }
         }
         let pane_records = Arc::clone(&self.pane_records);
+        let desktop_events = self.remote_event_tx.clone();
         let publish_pane_change = self.pane_change_publisher();
         let announce_pane = self.local_pane_announcer();
         let agent_pane_context = AGENT_PANE_CONTEXT.try_with(Clone::clone).ok();
@@ -8268,6 +8334,9 @@ impl DaemonSessionService {
                         }
                     }
                 }
+                for (name, value) in &pane_options.shell_env {
+                    cmd.env(name, value);
+                }
                 cmd.env("PROMPT_EOL_MARK", "");
                 // Where a vault-off pane cannot have a cgroup, its reaper records itself here.
                 #[cfg(target_os = "linux")]
@@ -8355,6 +8424,10 @@ impl DaemonSessionService {
                         hook(&client_request_id).map_err(SpawnError::Other)?;
                     }
                 }
+                let lost = restore
+                    .as_ref()
+                    .map(|restore| pane_records.lost_chain(&restore.recovered_from))
+                    .unwrap_or_default();
                 let (session_id, mut lifecycle_rx) = terminal_service
                     .spawn_in_worktree_resolved_with_pane_env(
                         raw_id,
@@ -8378,7 +8451,10 @@ impl DaemonSessionService {
                             attribution_bin: pane_options.attribution_bin,
                             ..Default::default()
                         },
-                        restore.as_ref().and_then(|restore| restore.notice.as_deref()),
+                        crate::terminal::PaneHistory {
+                            lost: &lost,
+                            notice: restore.as_ref().and_then(|restore| restore.notice.as_deref()),
+                        },
                     )
                     .map_err(|e| SpawnError::Other(e.to_string()))?;
                 let pid = terminal_service
@@ -8599,6 +8675,7 @@ impl DaemonSessionService {
                 let cleanup_router = Arc::clone(&session_router);
                 let cleanup_cache = Arc::clone(&spawn_idempotency_cache);
                 let cleanup_metadata = Arc::clone(&session_metadata);
+                let exit_events = desktop_events.clone();
                 let cleanup_claims = Arc::clone(&provider_session_claims);
                 let cleanup_desktop_geometries = Arc::clone(&desktop_geometries);
                 let cleanup_size_drivers = Arc::clone(&size_drivers);
@@ -8726,15 +8803,24 @@ impl DaemonSessionService {
                     }
                     let exit_code = exit_slot
                         .and_then(|slot| {
-                            let code = *slot.read();
-                            code
+                            let exit = *slot.read();
+                            exit?.code
                         })
                         .or_else(|| {
                             exited_pty.as_ref().and_then(|p| match p.state() {
-                                PtySessionState::Exited { code } => code,
+                                PtySessionState::Exited { code, .. } => code,
                                 _ => None,
                             })
                         });
+                    if !handed_over {
+                        announce_death(
+                            &exit_records,
+                            &cleanup_metadata,
+                            &exit_events,
+                            &cleanup_session_id,
+                            exit_code,
+                        );
+                    }
                     // Beside the exit events, so that no client waits for this disk write. The
                     // lifecycle is not done before it is.
                     let exit_recorded = {
@@ -8828,7 +8914,7 @@ impl DaemonSessionService {
                             let ended_session = cleanup_session_id.clone();
                             let exit = crate::daemon::role_panes::PaneExit::from_status(
                                 exited_pty.as_ref().and_then(|pty| match pty.state() {
-                                    PtySessionState::Exited { code } => code,
+                                    PtySessionState::Exited { code, .. } => code,
                                     _ => None,
                                 }),
                                 exited_pty
@@ -8901,8 +8987,19 @@ impl DaemonSessionService {
                         (Some(restore), Ok(()))
                             if pane_records.restore_cancelled(&restore.recovered_from) =>
                         {
+                            terminal_service
+                                .output_hub()
+                                .discard_scrollback(&restore.recovered_from);
                             *uncommitted_session.lock() = Some(session_id);
                             result = Err(SpawnError::Other("PANE_RESTORE_CANCELLED".into()));
+                        }
+                        (Some(restore), Ok(())) => {
+                            // The new pane's log holds the lost ones' history from here on.
+                            for lost in pane_records.lost_chain(&restore.recovered_from) {
+                                if lost != session_id {
+                                    terminal_service.output_hub().discard_scrollback(&lost);
+                                }
+                            }
                         }
                         (Some(_), Err(error)) => {
                             pane_records.discard(&session_id);
@@ -8943,7 +9040,7 @@ impl DaemonSessionService {
                         (None, Ok(())) if pane_records.awaits_tab(&session_id) => {
                             announce_pane(&session_id);
                         }
-                        (_, Ok(())) => {}
+                        (None, Ok(())) => {}
                     }
                 }
             }
@@ -9805,6 +9902,7 @@ impl DaemonSessionService {
                     status: outcome,
                     exit_code,
                     exit_reason: reason,
+                    process_exit_reason: None,
                     incarnation: incarnation.clone(),
                     daemon_epoch: None,
                     is_paired_proxy: Some(true),
@@ -9876,9 +9974,10 @@ impl DaemonSessionService {
             pty_state,
             PtySessionState::Starting | PtySessionState::Running
         );
-        let exit_code = match pty_state {
-            PtySessionState::Exited { code } => code,
-            _ => None,
+        let (exit_code, process_exit_reason) = match pty_state {
+            PtySessionState::Exited { code, reason } => (code, Some(reason)),
+            PtySessionState::Failed { .. } => (None, Some(crate::terminal::ExitReason::Unknown)),
+            _ => (None, None),
         };
         let is_affirmative_exit = matches!(
             pty_state,
@@ -9896,6 +9995,7 @@ impl DaemonSessionService {
             status: status.to_string(),
             exit_code,
             exit_reason: None,
+            process_exit_reason,
             incarnation: pty_incarnation.clone(),
             daemon_epoch: None,
             is_paired_proxy: Some(false),
@@ -10031,6 +10131,7 @@ fn keeper_describe_ok(
         status: "running".to_string(),
         exit_code: None,
         exit_reason: None,
+        process_exit_reason: None,
         incarnation: Some(incarnation.clone()),
         daemon_epoch: None,
         is_paired_proxy: Some(false),

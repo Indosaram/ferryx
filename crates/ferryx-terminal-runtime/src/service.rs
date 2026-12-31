@@ -202,6 +202,14 @@ fn end_output(output_hub: &Arc<TerminalOutputHub>, session_id: &str) {
     });
 }
 
+/// What a pane shows before its program writes anything. The program receives none of it.
+#[derive(Default)]
+pub struct PaneHistory<'a> {
+    /// The lost panes this one replaces, latest first; the first with stored scrollback is shown.
+    pub lost: &'a [String],
+    pub notice: Option<&'a str>,
+}
+
 /// Most bytes one publish carries. Two full PTY reads, half of the relay's 64 KiB stream chunk.
 const PUBLISH_BATCH_BYTES: usize = 32 * 1024;
 
@@ -1229,7 +1237,7 @@ impl TerminalService {
         workspace_id: Option<String>,
         vault_env: Option<ferryx_terminal::pty::VaultSessionEnv>,
         pane_env: super::spawn_env::PaneEnvInputs,
-        preamble: Option<&str>,
+        history: PaneHistory<'_>,
     ) -> Result<(String, watch::Receiver<()>), PtyError> {
         let (session_id, pty_rx) = self.pty_manager.spawn_in_worktree_resolved_with_pane_env(
             session_id,
@@ -1241,7 +1249,7 @@ impl TerminalService {
             vault_env,
             pane_env,
         )?;
-        Ok(self.register_output_after(session_id, pty_rx, cols, rows, preamble))
+        Ok(self.register_output_after(session_id, pty_rx, cols, rows, Some(history)))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1347,15 +1355,14 @@ impl TerminalService {
         self.register_output_after(session_id, pty_rx, cols, rows, None)
     }
 
-    /// [`Self::register_output`] for a session whose history starts with `preamble`, a text of
-    /// the daemon's own that the program never receives.
+    /// [`Self::register_output`] for a pane whose output is kept on disk, starting with `history`.
     fn register_output_after(
         &self,
         session_id: String,
         mut pty_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         cols: u16,
         rows: u16,
-        preamble: Option<&str>,
+        history: Option<PaneHistory<'_>>,
     ) -> (String, watch::Receiver<()>) {
         self.lifecycle.lock().mark_running(session_id.clone());
         drop(self.output_hub.register_session(&session_id));
@@ -1364,9 +1371,15 @@ impl TerminalService {
         self.output_hub.enable_program_status(&session_id);
         self.output_hub.enable_daemon_query_replies(&session_id);
         // Published before the pump starts, so it precedes everything the program writes.
-        if let Some(preamble) = preamble {
-            self.output_hub
-                .publish(&session_id, preamble.as_bytes().to_vec());
+        if let Some(history) = history {
+            let restored = self
+                .output_hub
+                .restore_scrollback(&session_id, history.lost);
+            self.output_hub.persist_scrollback(&session_id, restored);
+            if let Some(notice) = history.notice {
+                self.output_hub
+                    .publish(&session_id, notice.as_bytes().to_vec());
+            }
         }
 
         let (lifecycle_tx, lifecycle_rx) = watch::channel(());
@@ -1414,6 +1427,7 @@ impl TerminalService {
         // The imported mirror was seeded muted; from here on it answers like a fresh session.
         self.output_hub.enable_program_status(&session_id);
         self.output_hub.enable_daemon_query_replies(&session_id);
+        self.output_hub.persist_scrollback(&session_id, None);
         let output_hub = Arc::clone(&self.output_hub);
         let reply_service = self.clone();
         let lifecycle = Arc::clone(&self.lifecycle);

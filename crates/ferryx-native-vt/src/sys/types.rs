@@ -168,9 +168,9 @@ pub struct GhosttyTerminalSemanticPrompt {
     pub size: usize,
     pub kind: c_int,
     pub prompt_kind: c_int,
-    pub _has_exit_code: bool,
-    pub _exit_code: i32,
-    pub _command: GhosttyString,
+    pub has_exit_code: bool,
+    pub exit_code: i32,
+    pub command: GhosttyString,
     pub _error: GhosttyString,
 }
 
@@ -198,6 +198,7 @@ pub struct GhosttyTerminalScrollbar {
 pub union GhosttyTerminalScrollViewportValue {
     pub delta: isize,
     pub row: usize,
+    pub delta_prompt: isize,
     pub _padding: [u64; 2],
 }
 
@@ -587,8 +588,8 @@ const _: () = {
     // size(8) + kind(4) + prompt_kind(4) + has_exit_code(1) + pad(3) + exit_code(4)
     // + 2 x GhosttyString(16)
     assert!(std::mem::size_of::<GhosttyTerminalSemanticPrompt>() == 56);
-    assert!(std::mem::offset_of!(GhosttyTerminalSemanticPrompt, _exit_code) == 20);
-    assert!(std::mem::offset_of!(GhosttyTerminalSemanticPrompt, _command) == 24);
+    assert!(std::mem::offset_of!(GhosttyTerminalSemanticPrompt, exit_code) == 20);
+    assert!(std::mem::offset_of!(GhosttyTerminalSemanticPrompt, command) == 24);
     // size(8) + title GhosttyString(16) + body GhosttyString(16)
     assert!(std::mem::size_of::<GhosttyDesktopNotification>() == 40);
 };

@@ -184,6 +184,7 @@
     "agentTaskComplete": true,
     "terminalBell": false,
     "oscNotifications": true,
+    "notifyOnFinish": false,
     "attentionFrame": true,
     "includeMailInDockBadge": false,
     "customSoundId": "custom",

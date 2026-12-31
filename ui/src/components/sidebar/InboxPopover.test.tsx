@@ -164,6 +164,27 @@ describe("InboxPopover", () => {
     expect(within(popup).getAllByRole("region", { name: /^Inbox item for/ })).toHaveLength(2);
   });
 
+  it("lists a session that died in the background and opens its pane", async () => {
+    const { onFocusSession } = renderInbox({
+      attentionItems: [
+        makeItem({
+          id: "sess-dead",
+          kind: "sessionDied",
+          shelf: "center",
+          title: "Terminal session ended",
+          body: "repo · exit code 1",
+          episodeId: null,
+        }),
+      ],
+    });
+
+    const center = await screen.findByTestId("attention-shelf-center");
+    expect(within(center).getByText("Ended")).toBeInTheDocument();
+    expect(within(center).getByText("repo · exit code 1")).toBeInTheDocument();
+    fireEvent.click(within(center).getByRole("button", { name: /^Terminal session ended, Ended/ }));
+    expect(onFocusSession).toHaveBeenCalledWith("local:sess-dead");
+  });
+
   it("answers through the panel's guarded route with the option index the owner clicked", async () => {
     const panelActions = actions();
     renderInbox({ actions: panelActions, attentionItems: fixtureDecisionItems() });

@@ -6,10 +6,15 @@
 //! - Windows: `RegisterWaitForSingleObject` on a `SYNCHRONIZE` handle to the process.
 use std::io;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 #[cfg(target_os = "macos")]
 pub fn subscribe(pid: i32) -> io::Result<Option<OwnedFd>> {
+    subscribe_to(pid, libc::NOTE_EXIT)
+}
+
+#[cfg(target_os = "macos")]
+fn subscribe_to(pid: i32, fflags: u32) -> io::Result<Option<OwnedFd>> {
     let raw = unsafe { libc::kqueue() };
     if raw < 0 {
         return Err(io::Error::last_os_error());
@@ -19,7 +24,7 @@ pub fn subscribe(pid: i32) -> io::Result<Option<OwnedFd>> {
         ident: pid as usize,
         filter: libc::EVFILT_PROC,
         flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT,
+        fflags,
         data: 0,
         udata: std::ptr::null_mut(),
     };
@@ -54,6 +59,100 @@ pub fn subscribe(pid: i32) -> io::Result<Option<OwnedFd>> {
         return Err(error);
     }
     Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }))
+}
+
+/// Reads how a process ended without being its parent and without reaping it. Registered while the
+/// process runs, so the status belongs to that process even after its PID is reused.
+///
+/// - Linux 6.15: `PIDFD_GET_INFO` on a pidfd keeps the status once the real parent has reaped.
+/// - macOS: `NOTE_EXITSTATUS`, granted for any process this one may signal.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub struct ExitStatusWatch(OwnedFd);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl ExitStatusWatch {
+    /// `None` when the process is already gone or this host cannot observe it.
+    pub fn observe(pid: u32) -> io::Result<Option<Self>> {
+        #[cfg(target_os = "macos")]
+        let fd = subscribe_to(pid as i32, libc::NOTE_EXIT | libc::NOTE_EXITSTATUS)?;
+        #[cfg(target_os = "linux")]
+        let fd = subscribe(pid as i32)?;
+        Ok(fd.map(Self))
+    }
+
+    /// The raw `wait` status; `Ok(None)` while the kernel has not published it, an error when it
+    /// never will. The status is handed out once.
+    #[cfg(target_os = "macos")]
+    pub fn status(&self) -> io::Result<Option<i32>> {
+        // SAFETY: a zeroed kevent is a valid out buffer for the one event asked for.
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        let now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `event` and `now` outlive the call, which returns without blocking.
+        let ready = unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                &mut event,
+                1,
+                &now,
+            )
+        };
+        if ready < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if ready == 0 {
+            return Ok(None);
+        }
+        if event.fflags & libc::NOTE_EXITSTATUS == 0 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(Some((event.data & 0xffff) as i32))
+    }
+
+    /// The raw `wait` status; `Ok(None)` while the kernel has not published it, an error when it
+    /// never will.
+    #[cfg(target_os = "linux")]
+    pub fn status(&self) -> io::Result<Option<i32>> {
+        // SAFETY: `pidfd_info` is plain integers, for which zero is valid.
+        let mut info: libc::pidfd_info = unsafe { std::mem::zeroed() };
+        info.mask = u64::from(libc::PIDFD_INFO_EXIT);
+        // SAFETY: the request encodes the size of `info`, which outlives the call.
+        if unsafe { libc::ioctl(self.0.as_raw_fd(), libc::PIDFD_GET_INFO, &mut info) } < 0 {
+            let error = io::Error::last_os_error();
+            // The process is between its exit and its reap.
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        if info.mask & u64::from(libc::PIDFD_INFO_EXIT) != 0 {
+            return Ok(Some(info.exit_code));
+        }
+        if info.mask & u64::from(libc::PIDFD_INFO_PID) != 0 {
+            return Ok(None);
+        }
+        // Reaped, and the kernel kept no status.
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// No source of another process's status on this platform.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+pub struct ExitStatusWatch(std::convert::Infallible);
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+impl ExitStatusWatch {
+    pub fn observe(_pid: u32) -> io::Result<Option<Self>> {
+        Ok(None)
+    }
+
+    pub fn status(&self) -> io::Result<Option<i32>> {
+        match self.0 {}
+    }
 }
 
 /// What registering an exit observation found.

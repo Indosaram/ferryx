@@ -1142,6 +1142,81 @@ fn the_recorded_banner_is_read_back_verbatim() {
     );
 }
 
+/// Todo 8: the restart gate no longer depends on the retired keeper. With no keeper at all and
+/// the startup wait never polling, one SIGKILL must be answered by exactly one supervised
+/// restart, and the restart must deliver a live daemon (its later clean exit ends the loop).
+#[test]
+fn crash_restart_gate_needs_no_keeper_and_recovers_from_sigkill() {
+    let dir = tempfile::tempdir().unwrap();
+    struct NeverPolled;
+    impl KeeperPresence for NeverPolled {
+        fn live_keeper(&self) -> KeeperStatus {
+            panic!("single-daemon supervision must never probe a keeper");
+        }
+    }
+    let mut host = ScriptedHost::new(
+        vec![ExitObservation::signaled(9), ExitObservation::code(0)],
+        DeliberateExit::None,
+    );
+    let (result, log) = run_waiting(dir.path(), &mut host, &NeverPolled, Duration::ZERO);
+
+    assert_eq!(
+        result,
+        StopReason::IntentionalExit(DeliberateExit::CleanExit),
+        "the restarted daemon's clean exit ends supervision: {log}"
+    );
+    assert_eq!(
+        host.spawns.load(Ordering::SeqCst),
+        2,
+        "one initial start plus exactly one crash restart: {log}"
+    );
+    assert_eq!(
+        host.unattended.load(Ordering::SeqCst),
+        0,
+        "no keeper-less serve-once path remains: {log}"
+    );
+    assert!(log.contains("event=gate supervised_restart=on"), "{log}");
+    assert!(!log.contains("supervised_restart=off"), "{log}");
+    assert!(log.contains("exit=signal=9 kind=abnormal"), "{log}");
+    assert_eq!(log.matches("event=restart").count(), 1, "{log}");
+    assert!(!log.contains("event=banner"), "no refusal banner: {log}");
+    assert!(host.banners.is_empty(), "{:?}", host.banners);
+}
+
+/// Todo 8: the banner the restart limit writes instructs the user and never blames the retired
+/// keeper, whatever the legacy refusal detail strings said.
+#[test]
+fn restart_limit_banner_instructs_without_blaming_the_keeper() {
+    let banner = restart_limit_banner(&RestartPolicy::default());
+    assert!(
+        banner.contains("Quit and reopen Ferryx"),
+        "user action: {banner}"
+    );
+    for retired in ["keeper", "PTY keeper"] {
+        assert!(
+            !banner.to_lowercase().contains(&retired.to_lowercase()),
+            "the retired keeper is never named: {banner}"
+        );
+    }
+
+    let refusal_banner = RestartRefusal::NoLiveKeeper {
+        detail: "no live PTY keeper is registered".to_string(),
+    }
+    .banner();
+    assert!(
+        refusal_banner.contains("Quit and reopen Ferryx"),
+        "user action: {refusal_banner}"
+    );
+    for retired in ["keeper", "PTY keeper"] {
+        assert!(
+            !refusal_banner
+                .to_lowercase()
+                .contains(&retired.to_lowercase()),
+            "the retired keeper is never named: {refusal_banner}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn handover_successor_is_admitted_without_consuming_request_and_rejects_foreign_or_expired() {

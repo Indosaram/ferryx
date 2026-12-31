@@ -5,6 +5,7 @@
 mod error;
 
 pub mod admission_store;
+pub mod command_finish;
 pub mod foreground;
 pub mod metrics;
 pub mod output_hub;
@@ -20,6 +21,7 @@ pub mod qa_liveness;
 pub use ferryx_terminal_types::remote_status_key;
 pub mod screen_mirror;
 pub mod scrollback_budget;
+pub mod scrollback_store;
 pub mod search_paths;
 pub mod session;
 pub mod session_lifecycle;

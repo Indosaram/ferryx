@@ -8,7 +8,7 @@ use crate::model::{
 use crate::mute::MuteStore;
 use crate::presence::DesktopPresenceMap;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Settle delay before an unobserved `Completed` turn raises an OS banner and enters `Active`.
 pub const DONE_SETTLE_MS: u64 = 2_000;
@@ -25,6 +25,15 @@ pub const SURFACE_CLAIM_CAPACITY: usize = 4_096;
 pub const EPISODE_ALERT_CAPACITY: usize = 4_096;
 /// Maximum number of retained ephemeral `System::Mcp` / `System::TestProbe` items.
 pub const MAX_EPHEMERAL_SYSTEM_ITEMS: usize = 64;
+
+/// What raised a `Bell` item other than a BEL, and so which setting governs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BellSource {
+    /// OSC 9/777, governed by `osc_notifications`.
+    Osc,
+    /// A long command that ended, governed by `notify_on_finish`.
+    CommandFinish,
+}
 
 /// Rendered banner payload emitted to the OS adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +128,17 @@ pub enum AttentionInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<NavigationTarget>,
     },
+    /// A long shell command ended, as reported by the shell's OSC 133 marks.
+    #[serde(rename_all = "camelCase")]
+    CommandFinished {
+        key: AttentionKey,
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<NavigationTarget>,
+    },
     #[serde(rename_all = "camelCase")]
     LocalSubmit {
         key: AttentionKey,
@@ -127,6 +147,20 @@ pub enum AttentionInput {
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         episode_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<NavigationTarget>,
+    },
+    /// The session's process ended without the user closing it. Nothing the session reports
+    /// afterwards replaces this: a session id never runs again.
+    #[serde(rename_all = "camelCase")]
+    SessionExited {
+        key: AttentionKey,
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<NavigationTarget>,
     },
@@ -272,8 +306,8 @@ pub struct AttentionKernel {
     pub surface_claims: BoundedLru<(String, String), MobileDeliveryDecision>,
     pub diagnostics: NotificationDiagnostics,
     pub revision: u64,
-    /// Keys created by OSC 9/777 (governed by `osc_notifications` rather than `terminal_bell`).
-    osc_keys: BTreeSet<AttentionKey>,
+    /// What raised a session's `Bell` item when it was not a BEL.
+    bell_sources: BTreeMap<AttentionKey, BellSource>,
     last_bell_ms: BTreeMap<AttentionKey, u64>,
     last_agent_completed_ms: BTreeMap<AttentionKey, u64>,
     last_chatty_prompt: Option<ChattyPrompt>,
@@ -305,7 +339,7 @@ impl AttentionKernel {
             surface_claims: BoundedLru::new(SURFACE_CLAIM_CAPACITY),
             diagnostics: NotificationDiagnostics::default(),
             revision: 0,
-            osc_keys: BTreeSet::new(),
+            bell_sources: BTreeMap::new(),
             last_bell_ms: BTreeMap::new(),
             last_agent_completed_ms: BTreeMap::new(),
             last_chatty_prompt: None,
@@ -370,7 +404,9 @@ impl AttentionKernel {
         matches!(
             key,
             AttentionKey::System {
-                kind: SystemNoticeKind::Mcp | SystemNoticeKind::TestProbe,
+                kind: SystemNoticeKind::Mcp
+                    | SystemNoticeKind::TestProbe
+                    | SystemNoticeKind::SessionDied,
                 ..
             }
         )
@@ -384,13 +420,7 @@ impl AttentionKernel {
             return false;
         }
         match kind {
-            AttentionKind::Bell => {
-                if self.osc_keys.contains(key) {
-                    self.settings.osc_notifications
-                } else {
-                    self.settings.terminal_bell
-                }
-            }
+            AttentionKind::Bell => self.bell_source_enabled(self.bell_sources.get(key).copied()),
             AttentionKind::Approval
             | AttentionKind::Question
             | AttentionKind::Failed
@@ -401,12 +431,40 @@ impl AttentionKernel {
                     true
                 }
             }
-            AttentionKind::Mail | AttentionKind::System => true,
+            AttentionKind::Mail | AttentionKind::System | AttentionKind::SessionDied => true,
         }
     }
 
+    /// The setting that governs a `Bell` item raised by `source`; `None` is a BEL.
+    fn bell_source_enabled(&self, source: Option<BellSource>) -> bool {
+        match source {
+            None => self.settings.terminal_bell,
+            Some(BellSource::Osc) => self.settings.osc_notifications,
+            Some(BellSource::CommandFinish) => self.settings.notify_on_finish,
+        }
+    }
+
+    /// Whether an alert from `source` tells the user nothing new: shells and scripts often ring
+    /// or notify right when a command ends, so a finished command and any other terminal alert
+    /// within the coalesce window share the banner that came first.
+    fn repeats_finished_command(
+        &self,
+        key: &AttentionKey,
+        source: Option<BellSource>,
+        now_ms: u64,
+    ) -> bool {
+        let recent_banner = self.items.get(key).is_some_and(|item| {
+            item.kind == AttentionKind::Bell
+                && item.banner_shown
+                && now_ms.saturating_sub(item.created_at_ms) < BELL_COALESCE_WINDOW_MS
+        });
+        recent_banner
+            && (source == Some(BellSource::CommandFinish)
+                || self.bell_sources.get(key) == Some(&BellSource::CommandFinish))
+    }
+
     fn prune_key_state(&mut self, key: &AttentionKey) {
-        self.osc_keys.remove(key);
+        self.bell_sources.remove(key);
         self.last_bell_ms.remove(key);
         self.last_agent_completed_ms.remove(key);
         self.delivered_mobile_push_keys.remove(&key.stable_id());
@@ -480,7 +538,7 @@ impl AttentionKernel {
             }
             let counts_as_bell_or_osc = item.kind != AttentionKind::Bell
                 || self.settings.terminal_bell
-                || self.osc_keys.contains(&item.key);
+                || self.bell_sources.contains_key(&item.key);
 
             match item.shelf {
                 AttentionShelf::Stage => counts.inbox_stage += 1,
@@ -616,7 +674,34 @@ impl AttentionKernel {
                 body,
                 target,
             } => {
-                self.handle_osc_notification(key, title, body, target, now_ms, &mut effects);
+                self.handle_shell_alert(
+                    BellSource::Osc,
+                    key,
+                    title,
+                    body,
+                    None,
+                    target,
+                    now_ms,
+                    &mut effects,
+                );
+            }
+            AttentionInput::CommandFinished {
+                key,
+                title,
+                body,
+                workspace_label,
+                target,
+            } => {
+                self.handle_shell_alert(
+                    BellSource::CommandFinish,
+                    key,
+                    title,
+                    body,
+                    workspace_label,
+                    target,
+                    now_ms,
+                    &mut effects,
+                );
             }
             AttentionInput::LocalSubmit {
                 key,
@@ -632,6 +717,25 @@ impl AttentionKernel {
                     title,
                     body,
                     episode_id,
+                    target,
+                    now_ms,
+                    &mut effects,
+                );
+            }
+            AttentionInput::SessionExited {
+                key,
+                title,
+                body,
+                workspace_label,
+                agent_label,
+                target,
+            } => {
+                self.handle_session_exited(
+                    key,
+                    title,
+                    body,
+                    workspace_label,
+                    agent_label,
                     target,
                     now_ms,
                     &mut effects,
@@ -725,7 +829,7 @@ impl AttentionKernel {
                         item.status.is_active()
                             && matches!(item.key, AttentionKey::Session { .. })
                             && item.kind == AttentionKind::Bell
-                            && !self.osc_keys.contains(&item.key)
+                            && !self.bell_sources.contains_key(&item.key)
                     })
                 {
                     self.snapshot_dirty = true;
@@ -769,6 +873,10 @@ impl AttentionKernel {
         now_ms: u64,
         effects: &mut Vec<KernelEffect>,
     ) {
+        if self.is_dead(&key) {
+            self.push_diag(now_ms, "session_state", Some(key), "noop_dead", None);
+            return;
+        }
         let Some(kind) = kind else {
             self.prune_key_state(&key);
             // Returning to working/idle with no unread attention cancels PendingSettle without residue
@@ -830,12 +938,12 @@ impl AttentionKernel {
         // Coalesce with a recent *actually shown* Bell banner (< 1500ms).
         let upgrade_recent_bell = self.items.get(&key).is_some_and(|existing| {
             existing.kind == AttentionKind::Bell
-                && !self.osc_keys.contains(&key)
+                && !self.bell_sources.contains_key(&key)
                 && existing.banner_shown
                 && now_ms.saturating_sub(existing.created_at_ms) < BELL_COALESCE_WINDOW_MS
         });
 
-        if self.osc_keys.remove(&key)
+        if self.bell_sources.remove(&key).is_some()
             && !self.settings.terminal_bell
             && self
                 .items
@@ -1108,6 +1216,92 @@ impl AttentionKernel {
         );
     }
 
+    fn is_dead(&self, key: &AttentionKey) -> bool {
+        self.items
+            .get(key)
+            .is_some_and(|item| item.kind == AttentionKind::SessionDied)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_session_exited(
+        &mut self,
+        key: AttentionKey,
+        title: String,
+        body: String,
+        workspace_label: Option<String>,
+        agent_label: Option<String>,
+        target: Option<NavigationTarget>,
+        now_ms: u64,
+        effects: &mut Vec<KernelEffect>,
+    ) {
+        if self.is_dead(&key) {
+            self.push_diag(now_ms, "session_exited", Some(key), "noop_repeat", None);
+            return;
+        }
+        let muted = key
+            .session_ref()
+            .is_some_and(|session_ref| self.mutes.is_muted(&session_ref));
+        let observed = self.presence.is_key_observed(&key, now_ms);
+        let banner_shown =
+            !observed && !muted && self.kind_alert_enabled(&key, AttentionKind::SessionDied);
+        // Whatever the session asked for last can no longer be answered.
+        self.bell_sources.remove(&key);
+        if banner_shown {
+            self.emit_banner_and_sound(
+                &key,
+                None,
+                &title,
+                &body,
+                target.clone(),
+                None,
+                true,
+                now_ms,
+                effects,
+            );
+        } else if self.items.get(&key).is_some_and(|item| item.banner_shown) {
+            effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
+        }
+        let item = AttentionItem {
+            key: key.clone(),
+            kind: AttentionKind::SessionDied,
+            shelf: AttentionKind::SessionDied.default_shelf(),
+            status: if observed {
+                AttentionStatus::Acknowledged
+            } else {
+                AttentionStatus::Active
+            },
+            title,
+            body,
+            episode_id: None,
+            workspace_label,
+            worktree_label: None,
+            agent_label,
+            target,
+            prompt_action: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            turn_duration_ms: None,
+            banner_shown,
+            muted,
+        };
+        self.insert_item(key.clone(), item);
+        self.push_diag(
+            now_ms,
+            "session_exited",
+            Some(key),
+            if observed {
+                "observed_acked"
+            } else if banner_shown {
+                "banner_shown"
+            } else if self.settings.privacy_silence {
+                "suppressed: privacy_silence"
+            } else {
+                "active_silent"
+            },
+            None,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_terminal_bell(
         &mut self,
@@ -1129,15 +1323,15 @@ impl AttentionKernel {
             self.push_diag(now_ms, "terminal_bell", Some(key), "noop_observed", None);
             return;
         }
-        // Richer active/pending Agent item or recent agent completion wins.
+        // A richer active/pending item or recent agent completion wins.
         if self.items.get(&key).is_some_and(|existing| {
-            existing.kind.is_agent() && existing.status.is_pending_or_active()
+            existing.kind.outranks_bell() && existing.status.is_pending_or_active()
         }) {
             self.push_diag(
                 now_ms,
                 "terminal_bell",
                 Some(key),
-                "noop_agent_item_active",
+                "noop_richer_item_active",
                 None,
             );
             return;
@@ -1156,6 +1350,16 @@ impl AttentionKernel {
             );
             return;
         }
+        if self.repeats_finished_command(&key, None, now_ms) {
+            self.push_diag(
+                now_ms,
+                "terminal_bell",
+                Some(key),
+                "noop_recent_command_finish",
+                None,
+            );
+            return;
+        }
         if self
             .last_bell_ms
             .get(&key)
@@ -1166,7 +1370,7 @@ impl AttentionKernel {
         }
 
         self.last_bell_ms.insert(key.clone(), now_ms);
-        if self.osc_keys.remove(&key)
+        if self.bell_sources.remove(&key).is_some()
             && !self.settings.terminal_bell
             && self
                 .items
@@ -1238,26 +1442,54 @@ impl AttentionKernel {
         );
     }
 
-    fn handle_osc_notification(
+    /// An OSC 9/777 notification or a finished command.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_shell_alert(
         &mut self,
+        source: BellSource,
         key: AttentionKey,
         title: String,
         body: String,
+        workspace_label: Option<String>,
         target: Option<NavigationTarget>,
         now_ms: u64,
         effects: &mut Vec<KernelEffect>,
     ) {
-        if !self.settings.enabled || !self.settings.osc_notifications {
-            self.push_diag(now_ms, "osc_notification", Some(key), "noop_disabled", None);
+        let diag_kind = match source {
+            BellSource::Osc => "osc_notification",
+            BellSource::CommandFinish => "command_finished",
+        };
+        if !self.settings.enabled || !self.bell_source_enabled(Some(source)) {
+            self.push_diag(now_ms, diag_kind, Some(key), "noop_disabled", None);
             return;
         }
         if self.presence.is_key_observed(&key, now_ms) {
-            self.push_diag(now_ms, "osc_notification", Some(key), "noop_observed", None);
+            self.push_diag(now_ms, diag_kind, Some(key), "noop_observed", None);
             return;
         }
         if self.items.get(&key).is_some_and(|existing| {
-            existing.kind.is_agent() && existing.status.is_pending_or_active()
+            existing.kind.outranks_bell() && existing.status.is_pending_or_active()
         }) {
+            return;
+        }
+        // The agent that just reported its turn done is the command that ended.
+        if source == BellSource::CommandFinish
+            && self
+                .last_agent_completed_ms
+                .get(&key)
+                .is_some_and(|ts| now_ms.saturating_sub(*ts) < BELL_COALESCE_WINDOW_MS)
+        {
+            self.push_diag(
+                now_ms,
+                diag_kind,
+                Some(key),
+                "noop_recent_agent_completion",
+                None,
+            );
+            return;
+        }
+        if self.repeats_finished_command(&key, Some(source), now_ms) {
+            self.push_diag(now_ms, diag_kind, Some(key), "noop_recent_alert", None);
             return;
         }
         let session_ref = key.session_ref();
@@ -1287,7 +1519,7 @@ impl AttentionKernel {
         } else if prev_banner {
             effects.push(KernelEffect::WithdrawDesktopBanner { key: key.clone() });
         }
-        if self.osc_keys.insert(key.clone()) && !self.settings.terminal_bell {
+        if self.bell_sources.insert(key.clone(), source).is_none() && !self.settings.terminal_bell {
             self.snapshot_dirty = true;
         }
         let item = AttentionItem {
@@ -1298,7 +1530,7 @@ impl AttentionKernel {
             title,
             body,
             episode_id: None,
-            workspace_label: None,
+            workspace_label,
             worktree_label: None,
             agent_label: None,
             target,
@@ -1312,7 +1544,7 @@ impl AttentionKernel {
         self.insert_item(key.clone(), item);
         self.push_diag(
             now_ms,
-            "osc_notification",
+            diag_kind,
             Some(key),
             if banner_shown {
                 "banner_shown"
@@ -1469,7 +1701,7 @@ impl AttentionKernel {
                 self.snapshot_dirty = true;
             }
         }
-        let is_osc = self.osc_keys.contains(from);
+        let bell_source = self.bell_sources.get(from).copied();
         self.prune_key_state(from);
         let Some(mut item) = self.remove_item_entry(from) else {
             return;
@@ -1488,9 +1720,9 @@ impl AttentionKernel {
             if same_episode || !is_open(&item) {
                 return true;
             }
-            // An open agent item outranks a bell, as it does when the bell arrives.
-            if is_open(existing) && existing.kind.is_agent() != item.kind.is_agent() {
-                return existing.kind.is_agent();
+            // An open agent or death item outranks a bell, as it does when the bell arrives.
+            if is_open(existing) && existing.kind.outranks_bell() != item.kind.outranks_bell() {
+                return existing.kind.outranks_bell();
             }
             existing.updated_at_ms >= item.updated_at_ms
         });
@@ -1551,12 +1783,11 @@ impl AttentionKernel {
                 sound: false,
             });
         }
-        let osc_changed = if is_osc {
-            self.osc_keys.insert(to.clone())
-        } else {
-            self.osc_keys.remove(&to)
+        let counted_without_bell = match bell_source {
+            Some(source) => self.bell_sources.insert(to.clone(), source),
+            None => self.bell_sources.remove(&to),
         };
-        if osc_changed
+        if counted_without_bell.is_some() != bell_source.is_some()
             && !self.settings.terminal_bell
             && item.status.is_active()
             && item.kind == AttentionKind::Bell
@@ -3122,6 +3353,239 @@ mod tests {
         );
     }
 
+    fn exited(id: &str) -> AttentionInput {
+        AttentionInput::SessionExited {
+            key: sess(id),
+            title: "Terminal session ended".into(),
+            body: "exit code 1".into(),
+            workspace_label: None,
+            agent_label: None,
+            target: Some(sess_target(id)),
+        }
+    }
+
+    fn banners(effects: &[KernelEffect]) -> usize {
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, KernelEffect::ShowDesktopBanner { .. }))
+            .count()
+    }
+
+    fn command_finished(id: &str) -> AttentionInput {
+        AttentionInput::CommandFinished {
+            key: sess(id),
+            title: "Command finished".into(),
+            body: "make · 2m 5s".into(),
+            workspace_label: Some("ws".into()),
+            target: Some(sess_target(id)),
+        }
+    }
+
+    fn bell(id: &str) -> AttentionInput {
+        AttentionInput::TerminalBell {
+            key: sess(id),
+            title: "Bell".into(),
+            body: "Ring".into(),
+            workspace_label: None,
+            worktree_label: None,
+            target: None,
+        }
+    }
+
+    #[test]
+    fn a_finished_command_alerts_only_when_enabled_and_not_watched() {
+        // On by default, and independent of the bell setting.
+        let mut kernel = AttentionKernel::new(NotificationSettings::default());
+        assert_eq!(banners(&kernel.apply(command_finished("s1"), 1_000)), 1);
+        let item = &kernel.items[&sess("s1")];
+        assert_eq!(item.body, "make · 2m 5s");
+        assert_eq!(item.workspace_label.as_deref(), Some("ws"));
+        assert_eq!(kernel.compute_counts().dock_badge, 1);
+
+        kernel.apply(
+            AttentionInput::WindowFocus {
+                window_label: "main".into(),
+                focused: true,
+            },
+            4_900,
+        );
+        kernel.apply(
+            AttentionInput::Observe {
+                window_label: "main".into(),
+                activity_mode: "worktrees".into(),
+                active_session_ref: Some("local:s2".into()),
+                interacted_at_ms: Some(4_950),
+            },
+            4_950,
+        );
+        assert_eq!(banners(&kernel.apply(command_finished("s2"), 5_000)), 0);
+        assert_eq!(banners(&kernel.apply(command_finished("s3"), 5_000)), 1);
+
+        let mut settings = NotificationSettings::default();
+        settings.notify_on_finish = false;
+        let mut kernel = AttentionKernel::new(settings);
+        assert_eq!(banners(&kernel.apply(command_finished("s1"), 1_000)), 0);
+        assert!(kernel.items.is_empty());
+    }
+
+    #[test]
+    fn a_finished_command_and_a_bell_or_osc_around_it_share_one_banner() {
+        let osc = |id: &str| AttentionInput::OscNotification {
+            key: sess(id),
+            title: "Build".into(),
+            body: "Done".into(),
+            target: None,
+        };
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        for other in [bell("s1"), osc("s1")] {
+            for (first, second) in [
+                (command_finished("s1"), other.clone()),
+                (other.clone(), command_finished("s1")),
+            ] {
+                let mut kernel = AttentionKernel::new(settings.clone());
+                assert_eq!(banners(&kernel.apply(first, 1_000)), 1);
+                assert_eq!(banners(&kernel.apply(second.clone(), 1_100)), 0);
+                assert_eq!(
+                    banners(&kernel.apply(second, 1_000 + BELL_COALESCE_WINDOW_MS)),
+                    1,
+                    "a later alert is a new one"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_background_session_death_alerts_once_and_outlives_what_the_session_says_later() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        settings.osc_notifications = true;
+        let mut kernel = AttentionKernel::new(settings);
+        let key = sess("s1");
+
+        assert_eq!(banners(&kernel.apply(exited("s1"), 1_000)), 1);
+        let dead = kernel.items[&key].clone();
+        assert_eq!(dead.kind, AttentionKind::SessionDied);
+        assert_eq!(dead.status, AttentionStatus::Active);
+        assert_eq!(kernel.snapshot().center, vec![dead.clone()]);
+        assert_eq!(kernel.compute_counts().dock_badge, 1);
+        assert_eq!(kernel.compute_counts().supervisor_needs_you, 0);
+
+        let late = [
+            exited("s1"),
+            AttentionInput::TerminalBell {
+                key: key.clone(),
+                title: "Bell".into(),
+                body: "Ring".into(),
+                workspace_label: None,
+                worktree_label: None,
+                target: None,
+            },
+            AttentionInput::OscNotification {
+                key: key.clone(),
+                title: "Osc".into(),
+                body: "Late".into(),
+                target: None,
+            },
+            AttentionInput::SessionState {
+                key: key.clone(),
+                episode_id: None,
+                kind: None,
+                title: String::new(),
+                body: String::new(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+                initial_triage: None,
+            },
+        ];
+        for (at, input) in (5_000..).step_by(1_000).zip(late) {
+            assert_eq!(banners(&kernel.apply(input, at)), 0);
+            assert_eq!(kernel.items[&key], dead);
+        }
+
+        let closed = kernel.apply(AttentionInput::RemoveItem { key: key.clone() }, 20_000);
+        assert!(closed.contains(&KernelEffect::WithdrawDesktopBanner { key: key.clone() }));
+        assert!(!kernel.items.contains_key(&key));
+    }
+
+    #[test]
+    fn a_session_death_respects_the_suppress_rules() {
+        let watched = |kernel: &mut AttentionKernel| {
+            kernel.apply(
+                AttentionInput::WindowFocus {
+                    window_label: "main".into(),
+                    focused: true,
+                },
+                900,
+            );
+            kernel.apply(
+                AttentionInput::Observe {
+                    window_label: "main".into(),
+                    activity_mode: "worktrees".into(),
+                    active_session_ref: Some("local:s1".into()),
+                    interacted_at_ms: Some(950),
+                },
+                950,
+            );
+        };
+        let muted = |kernel: &mut AttentionKernel| {
+            kernel.apply(
+                AttentionInput::Action(AttentionAction::MuteSession {
+                    session_ref: "local:s1".into(),
+                    muted: true,
+                }),
+                900,
+            );
+        };
+        let silenced = |kernel: &mut AttentionKernel| kernel.settings.privacy_silence = true;
+        let disabled = |kernel: &mut AttentionKernel| kernel.settings.enabled = false;
+        let cases: [(&str, &dyn Fn(&mut AttentionKernel), AttentionStatus); 4] = [
+            ("watched", &watched, AttentionStatus::Acknowledged),
+            ("muted", &muted, AttentionStatus::Active),
+            ("privacy silence", &silenced, AttentionStatus::Active),
+            ("notifications off", &disabled, AttentionStatus::Active),
+        ];
+        for (name, prepare, status) in cases {
+            let mut kernel = AttentionKernel::default();
+            prepare(&mut kernel);
+            assert_eq!(banners(&kernel.apply(exited("s1"), 1_000)), 0, "{name}");
+            assert_eq!(kernel.items[&sess("s1")].status, status, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_session_death_replaces_the_request_it_leaves_unanswerable() {
+        let mut kernel = AttentionKernel::default();
+        kernel.apply(
+            AttentionInput::SessionState {
+                key: sess("s1"),
+                episode_id: Some("ep-1".into()),
+                kind: Some(AttentionKind::Approval),
+                title: "Claude needs input".into(),
+                body: "Approve?".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+                initial_triage: None,
+            },
+            1_000,
+        );
+        assert_eq!(banners(&kernel.apply(exited("s1"), 2_000)), 1);
+        let snapshot = kernel.snapshot();
+        assert!(snapshot.stage.is_empty());
+        assert_eq!(snapshot.center.len(), 1);
+        assert_eq!(kernel.active_banner_count(), 1);
+    }
+
     #[test]
     fn trace_export_attention_lifecycle() {
         let mut settings = NotificationSettings::default();
@@ -3659,6 +4123,106 @@ mod tests {
             false,
         );
 
+        // Step 18: s1's process ends in the background -> banner, badge 1.
+        let session_exited = AttentionInput::SessionExited {
+            key: s1.clone(),
+            title: "Terminal session ended".into(),
+            body: "exit code 1".into(),
+            workspace_label: None,
+            agent_label: None,
+            target: None,
+        };
+        let eff18 = kernel.apply(session_exited.clone(), 11_000);
+        push_step(
+            "sessionExited",
+            11_000,
+            Some(&s1),
+            None,
+            None,
+            None,
+            &kernel,
+            &eff18,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 19: The same exit reported again changes nothing.
+        let eff19 = kernel.apply(session_exited, 11_100);
+        push_step(
+            "sessionExited",
+            11_100,
+            Some(&s1),
+            None,
+            None,
+            None,
+            &kernel,
+            &eff19,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 20: The agent's last completion arrives late and does not replace the death.
+        let eff20 = kernel.apply(
+            AttentionInput::SessionState {
+                key: s1.clone(),
+                episode_id: Some("ep-3".into()),
+                kind: Some(AttentionKind::Completed),
+                title: "Claude finished".into(),
+                body: "Done 3".into(),
+                workspace_label: None,
+                worktree_label: None,
+                agent_label: None,
+                target: None,
+                prompt_action: None,
+                turn_duration_ms: None,
+                suppressed: false,
+                initial_triage: None,
+            },
+            11_200,
+        );
+        push_step(
+            "agentCompleted",
+            11_200,
+            Some(&s1),
+            None,
+            Some("ep-3"),
+            None,
+            &kernel,
+            &eff20,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        // Step 21: Acknowledge the death -> withdraws banner, dock_badge drops to 0.
+        let eff21 = kernel.apply(
+            AttentionInput::Action(AttentionAction::Acknowledge { key: s1.clone() }),
+            11_300,
+        );
+        push_step(
+            "ack",
+            11_300,
+            Some(&s1),
+            None,
+            None,
+            None,
+            &kernel,
+            &eff21,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
         assert_eq!(kernel.compute_counts().dock_badge, 0);
         assert!(!kernel.items.get(&s1).unwrap().banner_shown);
         assert_eq!(kernel.active_banner_count(), 1);
@@ -3733,6 +4297,15 @@ mod tests {
         write_ndjson(
             "attention_lifecycle.negative.SessionMatchesModel.ndjson",
             &neg_session,
+        );
+
+        // A death the kernel recorded without telling the user.
+        let mut neg_death = events.clone();
+        neg_death[17].session_banner_shown = false;
+        neg_death[17].emitted_banners = 0;
+        write_ndjson(
+            "attention_lifecycle.negative.SessionDeathIsShown.ndjson",
+            &neg_death,
         );
     }
 

@@ -29,9 +29,9 @@ use crate::ipc_terminal::{
     apply_recovered_paired_workspace_id, close_abandoned_session, effective_paired_repo_root,
     forget_pending_cleanups, get_cached_cwd, infer_worktree_slug,
     is_retryable_paired_transport_error, map_remote_agent_launch_error, paired_remote_startup,
-    paired_spawn_epoch, paired_spawn_needs_preflight_projects, qa_pinned_shell,
-    reconcile_ambiguous_create, require_agent_launch, require_setup_command,
-    require_terminal_continue, resolve_paired_spawn_target, resolve_spawn_cwd,
+    paired_spawn_epoch, paired_spawn_needs_preflight_projects, profile_shell_startup,
+    qa_pinned_shell, reconcile_ambiguous_create, require_agent_launch, require_setup_command,
+    require_shell_env, require_terminal_continue, resolve_paired_spawn_target, resolve_spawn_cwd,
     send_paired_create_session, should_attempt_paired_workspace_recovery,
     should_reconcile_create_error, spawn_dimension, strip_paired_remote_prefix, SessionWatch,
     DEFAULT_SPAWN_COLS, DEFAULT_SPAWN_ROWS,
@@ -122,7 +122,11 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
         // never drop an unmappable launch or setup command silently.
         if matches!(
             request.startup,
-            Some(TerminalStartup::RemoteSsh { .. } | TerminalStartup::SetupCommand { .. })
+            Some(
+                TerminalStartup::RemoteSsh { .. }
+                    | TerminalStartup::SetupCommand { .. }
+                    | TerminalStartup::Shell { .. }
+            )
         ) {
             return Err(ferryx_ssh::projects::unsupported());
         }
@@ -796,6 +800,13 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
         if matches!(request.startup, Some(TerminalStartup::AgentContinue { .. })) {
             require_terminal_continue(daemon_client.supports_terminal_continue().await)?;
         }
+        let startup = match request.startup {
+            None => profile_shell_startup()?,
+            requested => requested,
+        };
+        if matches!(startup, Some(TerminalStartup::Shell { .. })) {
+            require_shell_env(daemon_client.supports_shell_env().await)?;
+        }
         // `qa_pinned_shell` lets a QA run pin the shell; see its doc comment.
         let effective_shell = request.shell.filter(|s| !s.trim().is_empty()).or_else(|| {
             qa_pinned_shell().or_else(|| {
@@ -815,7 +826,7 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
                     rows,
                     shell: effective_shell,
                 },
-                request.startup,
+                startup,
                 request.session_id,
             )
             .await

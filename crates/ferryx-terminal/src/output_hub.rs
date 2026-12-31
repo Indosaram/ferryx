@@ -10,6 +10,7 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 use super::scrollback_budget::{Eviction, ScrollbackBudget};
+use super::scrollback_store::{HistoryRecord, LogStart, ScrollbackStore, SessionLog};
 use super::PtyError;
 
 const DEFAULT_BUFFER_CAPACITY: usize = 512 * 1024; // 512 KiB
@@ -35,7 +36,15 @@ const _: () = assert!(
             * crate::session::pty_reader::READ_BUFFER
         <= 10 * 1024 * 1024
 );
-pub type ExitStatusSlot = Arc<RwLock<Option<i32>>>;
+/// Stands in the output where some of it was missed.
+const GAP_SEAM: &[u8] = b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
+/// Ends whatever a killed program left on: an open control string, colours, a hidden cursor,
+/// keypad, mouse, focus, paste and synchronized modes, a scroll region (which homes the cursor, so
+/// it is saved around it), the alternate charset, modifyOtherKeys, the kitty keyboard flags and an
+/// open hyperlink. The new program expects a terminal without them.
+const PROCESS_RESET: &[u8] = b"\x18\x1b\\\x1b]8;;\x1b\\\x1b[0m\x1b(B\x0f\x1b[?25h\x1b[?1l\x1b>\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?2026l\x1b[?7h\x1b7\x1b[r\x1b8\x1b[>4m\x1b[<99u\r\n";
+/// How a session's process ended; `None` until something records it.
+pub type ExitStatusSlot = Arc<RwLock<Option<crate::session::SessionExit>>>;
 pub type TerminalAlertPublisher =
     Arc<dyn Fn(&str, super::screen_mirror::TerminalAlerts) + Send + Sync>;
 
@@ -1195,6 +1204,9 @@ pub struct SessionHub {
     pending_resize_flag: Arc<std::sync::atomic::AtomicBool>,
     pending_resize: Option<PendingResizeFence>,
     next_resize_fence_id: u64,
+    /// This session's output belongs on disk; see [`TerminalOutputHub::persist_scrollback`].
+    keeps_scrollback: bool,
+    scrollback: Option<SessionLog>,
 }
 
 /// Releases one native surface's live VT query reply ownership on drop, returning reply duty to
@@ -1266,6 +1278,16 @@ impl SessionHub {
     }
     pub fn export_state(&self) -> SessionHubSnapshot {
         SessionHubSnapshot {
+            screen_seed: self
+                .screen_seed()
+                .filter(|seed| seed.bytes.len() <= super::screen_mirror::MAX_HANDOVER_SEED_BYTES),
+            ..self.export_history()
+        }
+    }
+
+    /// [`Self::export_state`] without the serialized screen, which costs the most to produce.
+    fn export_history(&self) -> SessionHubSnapshot {
+        SessionHubSnapshot {
             capacity: self.buffer.capacity,
             chunks: self.buffer.chunks(),
             next_sequence: self.buffer.next_sequence(),
@@ -1276,11 +1298,49 @@ impl SessionHub {
             gap_floor: self.buffer.gap_floor,
             transport_owner: false,
             retained_state: Some(self.buffer.ring_evicted_state()),
-            screen_seed: self
-                .screen_seed()
-                .filter(|seed| seed.bytes.len() <= super::screen_mirror::MAX_HANDOVER_SEED_BYTES),
+            screen_seed: None,
             history_incomplete: self.history_incomplete(),
         }
+    }
+
+    /// Adds output of an earlier process: kept and shown, but announced to no one.
+    fn push_history(&mut self, bytes: impl Into<Bytes>) {
+        let Some(chunk) = self.buffer.push(bytes) else {
+            return;
+        };
+        if let Some(screen) = self.screen.as_ref() {
+            screen.lock().feed_replay(&chunk.bytes);
+        }
+    }
+
+    fn push_gap_seam(&mut self) {
+        self.push_history(GAP_SEAM);
+        self.buffer.retained.seal();
+    }
+
+    fn reset_process_state(&mut self) {
+        // Leaving a screen that is not active would move the cursor.
+        let alternate = self
+            .screen
+            .as_ref()
+            .is_some_and(|screen| screen.lock().is_alternate_screen());
+        if alternate {
+            // An open control string would swallow the switch.
+            self.push_history(&b"\x18\x1b\\\x1b[?1049l"[..]);
+        }
+        self.push_history(PROCESS_RESET);
+    }
+
+    /// Output before the next sequence is missing, and every full attach says so until the program
+    /// redraws the whole screen.
+    fn note_missing_history(&mut self) {
+        let floor = self.buffer.next_sequence().max(1);
+        self.buffer.gap_floor = floor;
+        self.replay_gap = Some(ReplayGap {
+            requested_after_sequence: floor.saturating_sub(1),
+            available_from_sequence: floor,
+        });
+        self.history_incomplete = true;
     }
 
     /// Whether a full replay still carries output lost to a gap. It stops doing so once the
@@ -1416,6 +1476,9 @@ pub struct TerminalOutputHub {
     /// Sessions that produced output, received input or were resized since the foreground observer
     /// last looked, so it can sleep while every pane is idle.
     activity: Arc<SessionActivity>,
+    /// The logs that let scrollback outlive this process. Only the daemon that owns the data
+    /// directory installs one.
+    scrollback: Arc<parking_lot::Mutex<Option<Arc<ScrollbackStore>>>>,
     /// When a publish last ran [`Self::enforce_budget`]; see [`BUDGET_ENFORCE_INTERVAL`].
     budget_enforced_at: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
 }
@@ -1548,6 +1611,7 @@ impl TerminalOutputHub {
                 touched: parking_lot::Mutex::new(std::collections::HashSet::new()),
                 signal: tokio::sync::watch::channel(()).0,
             }),
+            scrollback: Arc::new(parking_lot::Mutex::new(None)),
             budget_enforced_at: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
@@ -2119,10 +2183,10 @@ impl TerminalOutputHub {
         }
     }
 
-    /// Records how a session's process ended. `None` is an unknown status, not a success.
-    pub fn record_exit(&self, session_id: &str, code: Option<i32>) {
+    /// Records how a session's process ended.
+    pub fn record_exit(&self, session_id: &str, exit: crate::session::SessionExit) {
         if let Some(status) = self.exit_status(session_id) {
-            *status.write() = code;
+            *status.write() = Some(exit);
         }
     }
 
@@ -2130,6 +2194,7 @@ impl TerminalOutputHub {
     pub fn exit_code(&self, session_id: &str) -> Option<i32> {
         self.exit_status(session_id)
             .and_then(|status| *status.read())
+            .and_then(|exit| exit.code)
     }
 
     pub fn exit_status(&self, session_id: &str) -> Option<ExitStatusSlot> {
@@ -2195,6 +2260,8 @@ impl TerminalOutputHub {
             pending_resize_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_resize: None,
             next_resize_fence_id: 0,
+            keeps_scrollback: false,
+            scrollback: None,
         };
         let hub = Arc::new(RwLock::new(hub));
         {
@@ -2217,11 +2284,13 @@ impl TerminalOutputHub {
     pub fn publish_gap(&self, session_id: &str) -> Option<OutputChunk> {
         let session_hub = self.sessions.read().get(session_id).cloned()?;
         let mut hub = session_hub.write();
-        const GAP_SEAM: &[u8] = b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
         let sequence = hub.buffer.push(GAP_SEAM.to_vec())?.sequence;
         // Retained text coalesces across chunks; output after the seam starts its own record so
         // retention past the gap floor stays addressable by sequence.
         hub.buffer.retained.seal();
+        if let Some(log) = hub.scrollback.as_ref() {
+            log.gap(sequence);
+        }
         let gap = ReplayGap {
             requested_after_sequence: sequence.saturating_sub(1),
             available_from_sequence: sequence + 1,
@@ -2314,6 +2383,10 @@ impl TerminalOutputHub {
         let chunk = hub
             .buffer
             .push_with_read_timestamp(chunk_bytes, metrics_read_unix_micros)?;
+        let size = hub.current_geometry();
+        if let Some(log) = hub.scrollback.as_mut() {
+            log.output(chunk.sequence, &chunk.bytes, size);
+        }
         let (ingest, alerts) = match hub.screen.as_ref() {
             Some(screen) => {
                 let mut screen = screen.lock();
@@ -3064,18 +3137,112 @@ impl TerminalOutputHub {
         let Some(session_hub) = self.sessions.read().get(session_id).cloned() else {
             return false;
         };
-        let mut hub = session_hub.write();
-        let floor = hub.buffer.next_sequence().max(1);
-        hub.buffer.gap_floor = floor;
-        hub.replay_gap = Some(ReplayGap {
-            requested_after_sequence: floor.saturating_sub(1),
-            available_from_sequence: floor,
-        });
-        hub.history_incomplete = true;
+        session_hub.write().note_missing_history();
         true
     }
 
+    /// Installs the opened logs and starts one for every session that already asked for it (one
+    /// adopted before this daemon owned the data directory).
+    pub fn install_scrollback(&self, store: Arc<ScrollbackStore>) {
+        *self.scrollback.lock() = Some(store);
+        let waiting: Vec<String> = self
+            .sessions
+            .read()
+            .iter()
+            .filter(|(_, hub)| hub.read().keeps_scrollback)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for session_id in waiting {
+            self.persist_scrollback(&session_id, None);
+        }
+    }
+
+    pub fn scrollback_store(&self) -> Option<Arc<ScrollbackStore>> {
+        self.scrollback.lock().clone()
+    }
+
+    /// Keeps this session's output on disk from here on, continuing the log of `lost` when its
+    /// history was restored from there ([`Self::restore_scrollback`]). For PTYs this daemon owns: the
+    /// output of a remote session is its owner's to keep.
+    pub fn persist_scrollback(&self, session_id: &str, lost: Option<&str>) {
+        let Some(session_hub) = self.sessions.read().get(session_id).cloned() else {
+            return;
+        };
+        let store = self.scrollback_store();
+        let mut hub = session_hub.write();
+        hub.keeps_scrollback = true;
+        let Some(store) = store.filter(|_| hub.scrollback.is_none()) else {
+            return;
+        };
+        let last_sequence = hub.buffer.next_sequence().saturating_sub(1);
+        let start = match lost {
+            Some(lost) => LogStart::Restored {
+                lost: lost.to_owned(),
+                sequence: last_sequence,
+            },
+            None if last_sequence == 0 => LogStart::Fresh,
+            None => LogStart::Adopted,
+        };
+        let source = Arc::downgrade(&session_hub);
+        hub.scrollback = store.track(
+            session_id,
+            start,
+            Box::new(move || source.upgrade().map(|hub| hub.read().export_history())),
+        );
+    }
+
+    /// Fills a just registered session with what the first of `lost` that has a log on disk showed,
+    /// and returns that id. A partial restore carries a seam where output is missing and makes the
+    /// session's history incomplete. Blocking.
+    pub fn restore_scrollback<'a>(&self, session_id: &str, lost: &'a [String]) -> Option<&'a str> {
+        let store = self.scrollback_store()?;
+        let max_bytes = self.session_ceiling_bytes();
+        let (lost, history) = lost
+            .iter()
+            .find_map(|id| Some((id.as_str(), store.load(id, max_bytes)?)))?;
+        let session_hub = self.sessions.read().get(session_id).cloned()?;
+        let mut hub = session_hub.write();
+        let size = hub.current_geometry();
+        for record in history.records {
+            match record {
+                HistoryRecord::Output(bytes) => hub.push_history(bytes),
+                HistoryRecord::Resize(cols, rows) => {
+                    if hub.current_geometry() != Some((cols, rows)) {
+                        hub.apply_resize_point(cols, rows);
+                    }
+                }
+                HistoryRecord::Restart => hub.reset_process_state(),
+                HistoryRecord::Gap => hub.push_gap_seam(),
+            }
+        }
+        hub.reset_process_state();
+        if let Some((cols, rows)) = size.filter(|_| hub.current_geometry() != size) {
+            hub.apply_resize_point(cols, rows);
+        }
+        hub.buffer.retained.seal();
+        if history.partial {
+            tracing::warn!(session_id, lost, "only part of a lost pane's scrollback was restored");
+            hub.note_missing_history();
+        }
+        let retained = hub.buffer.retained.retained_bytes();
+        drop(hub);
+        self.account_retained_history(session_id, retained);
+        Some(lost)
+    }
+
+    /// Deletes a session's stored scrollback: it was closed, or another session took it over.
+    pub fn discard_scrollback(&self, session_id: &str) {
+        if let Some(store) = self.scrollback_store() {
+            store.remove(session_id);
+        }
+    }
+
     pub fn remove_session(&self, session_id: &str) {
+        self.forget_session(session_id);
+        self.discard_scrollback(session_id);
+    }
+
+    fn forget_session(&self, session_id: &str) {
         self.sessions.write().remove(session_id);
         self.exits.lock().remove(session_id);
         self.transport_owners.write().remove(session_id);
@@ -3094,6 +3261,9 @@ impl TerminalOutputHub {
         let Some(session_hub) = self.sessions.read().get(session_id).cloned() else {
             return true;
         };
+        if let Some(store) = self.scrollback_store() {
+            store.end(session_id);
+        }
         {
             let mut hub = session_hub.write();
             if !hub.subscribed {
@@ -3101,7 +3271,7 @@ impl TerminalOutputHub {
                 return false;
             }
         }
-        self.remove_session(session_id);
+        self.forget_session(session_id);
         true
     }
 
@@ -3306,6 +3476,8 @@ impl TerminalOutputHub {
             pending_resize_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_resize: None,
             next_resize_fence_id: 0,
+            keeps_scrollback: false,
+            scrollback: None,
         };
 
         let hub = Arc::new(RwLock::new(hub));
@@ -3431,11 +3603,18 @@ mod tests {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
+    fn exited(code: i32) -> crate::session::SessionExit {
+        crate::session::SessionExit {
+            code: Some(code),
+            reason: crate::ExitReason::NormalExit,
+        }
+    }
+
     #[test]
     fn output_registration_preserves_a_fast_child_exit() {
         let hub = TerminalOutputHub::default();
         let status = hub.begin_exit_status("fast-child");
-        hub.record_exit("fast-child", Some(37));
+        hub.record_exit("fast-child", exited(37));
         drop(status);
         let _output = hub.register_session("fast-child");
         assert_eq!(hub.exit_code("fast-child"), Some(37));
@@ -3445,26 +3624,26 @@ mod tests {
     fn new_pty_lifetime_forgets_the_previous_exit() {
         let hub = TerminalOutputHub::default();
         let previous = hub.begin_exit_status("reused-id");
-        hub.record_exit("reused-id", Some(37));
+        hub.record_exit("reused-id", exited(37));
         let _current = hub.begin_exit_status("reused-id");
         let _output = hub.register_session("reused-id");
         assert_eq!(hub.exit_code("reused-id"), None);
-        hub.record_exit("reused-id", Some(9));
+        hub.record_exit("reused-id", exited(9));
         assert_eq!(hub.exit_code("reused-id"), Some(9));
-        assert_eq!(*previous.read(), Some(37));
+        assert_eq!(*previous.read(), Some(exited(37)));
     }
 
     #[test]
     fn late_attach_retains_exit_across_many_other_exits() {
         let hub = TerminalOutputHub::default();
         let output = hub.register_session("late");
-        hub.record_exit("late", Some(37));
+        hub.record_exit("late", exited(37));
         assert!(!hub.end_session("late"));
         drop(output);
         for index in 0..300 {
             let id = format!("other-{index}");
             let output = hub.register_session(&id);
-            hub.record_exit(&id, Some(1));
+            hub.record_exit(&id, exited(1));
             hub.remove_session(&id);
             drop(output);
         }
@@ -3473,7 +3652,7 @@ mod tests {
             .subscribe_with_screen_mirror_for_owner("late", None, false)
             .expect("late attach");
         assert!(!hub.has_session("late"));
-        assert_eq!(*status.read(), Some(37));
+        assert_eq!(*status.read(), Some(exited(37)));
         drop(status);
         let _next = hub.begin_exit_status("next");
         assert!(!hub.exits.lock().contains_key("late"));
@@ -3641,7 +3820,7 @@ mod tests {
         let hub = TerminalOutputHub::default();
         let _output = hub.register_session("adopted");
         let status = hub.begin_exit_status("adopted");
-        *status.write() = Some(7);
+        *status.write() = Some(exited(7));
         drop(status);
         assert_eq!(hub.exit_code("adopted"), Some(7));
     }

@@ -16,6 +16,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::Notify;
 
+use crate::command_finish::{CommandFinishTracker, FinishedCommand};
 use crate::program_status::{ProgramStatusRecords, ProgramStatusSummary};
 use crate::program_status_ingest::{
     apply_event, next_revision, ProgramStatusChange, ProgramStatusIngest,
@@ -64,19 +65,24 @@ pub struct ScreenMirror {
     /// Whether live `feed` calls capture general VT query replies (DSR/CPR, DA, DECRQM, etc.)
     /// when no native terminal surface owns query replies for the session.
     vt_query_replies_enabled: bool,
+    /// Times the shell's commands from its OSC 133 marks. Filled by the parser's sink like
+    /// [`Self::program_status`], but for every mirror.
+    command_finish: Arc<parking_lot::Mutex<CommandFinishTracker>>,
 }
 
-/// Terminal alerts (BEL + OSC 9/777 desktop notifications) drained from [`ScreenMirror`].
+/// Terminal alerts (BEL, OSC 9/777 desktop notifications, a finished long command) drained from
+/// [`ScreenMirror`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalAlerts {
     pub bell_count: u64,
     pub notifications: Vec<DesktopNotificationEvent>,
+    pub finished_command: Option<FinishedCommand>,
 }
 
 impl TerminalAlerts {
     pub fn is_empty(&self) -> bool {
-        self.bell_count == 0 && self.notifications.is_empty()
+        self.bell_count == 0 && self.notifications.is_empty() && self.finished_command.is_none()
     }
 }
 
@@ -340,6 +346,13 @@ impl ScreenMirror {
             tracing::warn!(%error, "screen mirror scrollback limit rejected");
             return None;
         }
+        let command_finish = Arc::new(parking_lot::Mutex::new(CommandFinishTracker::default()));
+        let sink_commands = Arc::clone(&command_finish);
+        if let Err(error) = terminal.enable_shell_integration(move |event| {
+            sink_commands.lock().observe(&event, Instant::now());
+        }) {
+            tracing::warn!(%error, "screen mirror shell integration unavailable");
+        }
         Some(Self {
             terminal,
             generation: 0,
@@ -352,6 +365,7 @@ impl ScreenMirror {
             published_summary: None,
             program_status_revision: 0,
             vt_query_replies_enabled: false,
+            command_finish,
         })
     }
 
@@ -372,10 +386,12 @@ impl ScreenMirror {
         }
         let records = Arc::new(parking_lot::Mutex::new(ProgramStatusRecords::new()));
         let sink_records = Arc::clone(&records);
-        if let Err(error) = self
-            .terminal
-            .enable_program_status(move |event| apply_event(&mut sink_records.lock(), event))
-        {
+        // Replaces the sink from [`Self::new`], so it keeps timing commands.
+        let sink_commands = Arc::clone(&self.command_finish);
+        if let Err(error) = self.terminal.enable_program_status(move |event| {
+            sink_commands.lock().observe(&event, Instant::now());
+            apply_event(&mut sink_records.lock(), event);
+        }) {
             tracing::warn!(%error, "screen mirror program status unavailable");
             return false;
         }
@@ -421,6 +437,7 @@ impl ScreenMirror {
         self.terminal.set_program_status_reply_capture(false);
         self.terminal.set_vt_query_reply_capture(false);
         self.feed(bytes);
+        self.command_finish.lock().forget_running();
         self.terminal.discard_bell_and_notifications();
         self.terminal.set_bell_and_notify_muted(false);
         self.terminal.set_program_status_muted(false);
@@ -430,11 +447,13 @@ impl ScreenMirror {
             .set_vt_query_reply_capture(self.vt_query_replies_enabled);
     }
 
-    /// Drains BEL counts and OSC 9/777 desktop notifications captured since the last call.
+    /// Drains BEL counts, OSC 9/777 desktop notifications and the finished long command captured
+    /// since the last call.
     pub fn take_terminal_alerts(&mut self) -> TerminalAlerts {
         TerminalAlerts {
             bell_count: self.terminal.take_bell_count(),
             notifications: self.terminal.take_desktop_notifications(),
+            finished_command: self.command_finish.lock().take_finished(),
         }
     }
 
@@ -1368,5 +1387,53 @@ mod tests {
         assert_eq!(after.bell_count, 1);
         assert_eq!(after.notifications.len(), 1);
         assert_eq!(after.notifications[0].body, "After seed");
+    }
+
+    #[test]
+    fn screen_mirror_reports_a_finished_command_from_osc_133_live_output_only() {
+        use crate::command_finish::COMMAND_FINISH_MIN_DURATION;
+        use ferryx_native_vt::ProgramStatusEvent;
+
+        const START: &[u8] = b"\x1b]133;C;cmdline_url=make%20test\x07";
+        const END: &[u8] = b"\x1b]133;D;2\x07";
+        // Ends whatever command the mirror thinks is running, as if it had run long enough.
+        fn end_later(mirror: &ScreenMirror) {
+            mirror.command_finish.lock().observe(
+                &ProgramStatusEvent::CommandEnd { exit_code: Some(2) },
+                Instant::now() + COMMAND_FINISH_MIN_DURATION,
+            );
+        }
+
+        // Paired proxies never opt in to program status and still time their commands.
+        for opted_in in [false, true] {
+            let mut mirror = ScreenMirror::new(80, 24).expect("screen mirror");
+            if opted_in {
+                assert!(mirror.enable_program_status());
+            }
+
+            mirror.feed(START);
+            end_later(&mirror);
+            let finished = mirror
+                .take_terminal_alerts()
+                .finished_command
+                .expect("finished command");
+            assert_eq!(finished.command, "make test");
+            assert_eq!(finished.exit_code, Some(2));
+
+            // The live end mark ends the command; it ran too briefly to report.
+            mirror.feed(START);
+            mirror.feed(END);
+            end_later(&mirror);
+            assert!(mirror.take_terminal_alerts().is_empty());
+
+            // A replayed start is history, and a replay hides whether a live command ended.
+            mirror.feed_replay(START);
+            end_later(&mirror);
+            assert!(mirror.take_terminal_alerts().is_empty());
+            mirror.feed(START);
+            mirror.feed_replay(b"output lost in a gap");
+            end_later(&mirror);
+            assert!(mirror.take_terminal_alerts().is_empty());
+        }
     }
 }

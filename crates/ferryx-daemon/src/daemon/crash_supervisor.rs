@@ -1,15 +1,14 @@
 //! Abnormal-exit supervision for the headless daemon: the restart decision, its capped backoff,
-//! the restart log, and the keeper gate that keeps supervision from ever running keeper-less.
+//! and the restart log.
 //!
-//! The daemon owns every PTY master descriptor, so a plain restart after a SIGSEGV only automates
-//! session loss. Restart is therefore not a policy knob here: it is **enabled only while a live PTY
-//! keeper is registered** ([`KeeperPresence`]). The keeper and its UDS protocol belong to Phase 3;
-//! this module treats that protocol as an external contract and talks to it only through
-//! [`KeeperSocketProbe`], which proves readiness with a bounded, **non-mutating** `HELLO` /
-//! `HELLO_ACK` exchange: framing, request correlation, protocol major, the keeper's reported pid and
-//! the socket's peer credentials must all agree. A socket that merely accepts a connection, a
-//! foreign process, an incompatible generation and a dead or silent keeper all fail closed, and the
-//! probe never attaches, spawns or fences anything.
+//! The daemon owns every PTY master descriptor directly; the separate PTY keeper sidecar is
+//! retired. Restart therefore no longer waits on a keeper: [`run_supervision`] starts the daemon
+//! under a bounded [`RestartPolicy`] as soon as it holds this runtime's single-supervisor claim
+//! ([`SupervisorLock`]). The keeper types below ([`KeeperPresence`], [`KeeperSocketProbe`],
+//! [`KeeperStatus`]) survive only for the legacy tests that still exercise them; the supervision
+//! loop never consults them, and a crash is answered by the policy, never gated away. What
+//! survives a crash is the disk-persisted scrollback; the OS job (`daemon::launchd`) owns the
+//! loop itself, so an app replacement cannot start a second supervisor.
 //!
 //! What a restart means here:
 //!
@@ -36,23 +35,12 @@
 //! deliberately silent in the user's UI: a healthy supervisor already serves this runtime, so a
 //! banner saying the daemon was not started would be false.
 //!
-//! # What a refused gate does
+//! # What a refused claim does
 //!
-//! The gate is evaluated before supervision starts. At login the keeper and this supervisor are two
-//! unordered launchd jobs, so when the keeper's job is installed the startup gate waits up to
-//! [`KEEPER_STARTUP_WAIT`] for the keeper to come up before it refuses
-//! ([`Supervision::startup_keeper_wait`]); only a keeper that is still absent then is a refusal.
-//! A runtime it refuses still gets **exactly one**
-//! daemon (the login has to be served by something), through [`SupervisedHost::spawn_unattended`]
-//! - a different trait method from the one the restart loop uses - and this process then stops
-//!   without ever entering the loop. The recorded shape is `event=gate supervised_restart=off`,
-//!   then `event=refusal ... decision=serve_once`, then `event=start supervised=off
-//!   decision=serve_once`, then `event=stop reason=no_live_keeper`: one start, zero restarts, and
-//!   no code path in the loop through which the unattended start could be repeated. That is the
-//!   tradeoff the plan's Phase 2 text names explicitly, and it is the only shape in which a
-//!   keeper-less install still gets a daemon at login: `KeepAlive { SuccessfulExit = false }` would
-//!   not relaunch this job after the clean exit that follows, so a hard refusal here would leave
-//!   the app with no daemon at all until the user launched it by hand.
+//! The claim is evaluated before supervision starts, in [`SupervisedHost::exclusive_ownership`].
+//! A process that loses it writes `event=refusal code=supervisor_already_running`, starts
+//! nothing, and exits 0; the runtime it refused is already served by the supervisor that won, so
+//! nothing here starts an unsupervised daemon of its own.
 //!
 //! # Handover
 //!
@@ -731,7 +719,13 @@ impl KeeperPresence for NoKeeper {
     }
 }
 
-/// Why supervised restart may not be enabled.
+/// Why a legacy keeper-only build refused supervised restart.
+///
+/// Retired with the single-daemon architecture: [`run_supervision`] never evaluates this, because
+/// crash restart no longer depends on a live keeper. The type stays for the legacy tests that
+/// still construct it and for old restart-log lines that carry its tokens; new code must not add
+/// a caller. It is deliberately not `#[deprecated]`: the legacy gate tests below exercise it, and
+/// a deprecation warning on every one of them is how the tree gets warnings nobody reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestartRefusal {
     NoLiveKeeper { detail: String },
@@ -747,19 +741,15 @@ impl RestartRefusal {
         }
     }
 
-    /// The line the UI surfaces. Supervision never starts a restart after writing this.
+    /// The line old builds surfaced in the UI. Rendered without keeper internals: the refusal
+    /// describes a daemon that was not restarted, and the only useful instruction is what the
+    /// user does next.
     pub fn banner(&self) -> String {
-        match self {
-            Self::NoLiveKeeper { detail } => format!(
-                "Automatic daemon restart is off: no live PTY keeper is registered ({detail}). \
-                 Sessions would not survive a restart, so the daemon is not restarted automatically."
-            ),
-            Self::NoKeeperOwnership { detail } => format!(
-                "Automatic daemon restart is off: the PTY keeper is live but does not own new \
-                 sessions ({detail}). Sessions would not survive a restart, so the daemon is not \
-                 restarted automatically."
-            ),
-        }
+        let detail = self.detail();
+        format!(
+            "The background service stopped and was not restarted automatically ({detail}). \
+             Quit and reopen Ferryx to start it again; terminals that were open are closed."
+        )
     }
 
     /// The `reason=` token the restart log carries.
@@ -779,9 +769,9 @@ impl RestartRefusal {
     }
 }
 
-/// The hard rule from the release plan: supervised restart is enabled only when a live keeper also
-/// owns the sessions, so the plan's "keeper live, everything still direct-owned" hazard state can
-/// never be answered by a restart.
+/// The retired keeper-only rule. Single-daemon supervision does not consult keeper state before
+/// restarting, so this always opens the gate; it stays only so legacy gate tests keep compiling
+/// against one name. New code calls [`run_supervision`] directly.
 pub fn supervised_restart_gate(
     keeper: &dyn KeeperPresence,
 ) -> Result<KeeperStatus, RestartRefusal> {
@@ -1047,9 +1037,9 @@ pub enum StopReason {
     IntentionalExit(DeliberateExit),
     /// Restart budget exhausted inside the window: banner, no crash loop.
     RestartLimitReached,
-    /// No live keeper: supervised restart is refused ([`supervised_restart_gate`]).
+    /// Legacy stop token from keeper-only builds; current supervision never ends this way.
     NoLiveKeeper,
-    /// A keeper is live but owns no new sessions, so a restart would still drop them.
+    /// Legacy stop token from keeper-only builds; current supervision never ends this way.
     NoKeeperOwnership,
     /// Another supervisor already owns this runtime ([`SupervisorLock`]): nothing was started.
     AlreadySupervised,
@@ -1268,11 +1258,12 @@ fn unix_ms() -> u128 {
         .unwrap_or(0)
 }
 
-/// The banner shown when the restart budget is spent.
+/// The banner shown when the restart budget is spent. It instructs, never explains internals:
+/// the keeper is retired, so the text names what the user does next, not a component.
 pub fn restart_limit_banner(policy: &RestartPolicy) -> String {
     format!(
-        "The Ferryx daemon crashed {} times in {} minutes and was not restarted again. \
-         Your terminal sessions are preserved by the PTY keeper; open Ferryx to reattach.",
+        "The background service crashed {} times in {} minutes and was not restarted again. \
+         Quit and reopen Ferryx to start it again; terminals that were open are closed.",
         policy.max_restarts,
         policy.window.as_secs() / 60
     )

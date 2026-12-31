@@ -286,7 +286,9 @@ pub fn paired_remote_startup(
             profile: None,
         }) => terminal_agent_launch_to_machine_startup(command, args, account_id.as_deref())
             .ok_or_else(ferryx_ssh::projects::unsupported),
-        Some(TerminalStartup::SetupCommand { .. }) => Err(ferryx_ssh::projects::unsupported()),
+        Some(TerminalStartup::SetupCommand { .. } | TerminalStartup::Shell { .. }) => {
+            Err(ferryx_ssh::projects::unsupported())
+        }
         other => Ok(paired_resume_startup(other)),
     }
 }
@@ -366,6 +368,30 @@ pub fn require_setup_command(supported: bool) -> Result<(), IpcError> {
     Err(IpcError::new(
         IpcErrorCode::Unsupported,
         "The running daemon cannot start a worktree setup command as the pane's startup command",
+    ))
+}
+
+/// The startup of a plain local shell: the environment of the terminal profile in use, or `None`
+/// when that profile sets no variables.
+pub fn profile_shell_startup() -> Result<Option<TerminalStartup>, IpcError> {
+    let env = ferryx_terminal::terminal_shell_env();
+    if env.is_empty() {
+        return Ok(None);
+    }
+    ferryx_terminal::shell::validate_shell_env(&env)
+        .map_err(|reason| IpcError::new(IpcErrorCode::InvalidArgument, reason))?;
+    Ok(Some(TerminalStartup::Shell { env }))
+}
+
+/// A daemon without the shell-environment capability gets a structured refusal: a shell that
+/// silently lacks its profile's variables would run commands against the wrong settings.
+pub fn require_shell_env(supported: bool) -> Result<(), IpcError> {
+    if supported {
+        return Ok(());
+    }
+    Err(IpcError::new(
+        IpcErrorCode::Unsupported,
+        "Ferryx's background service is too old to set a terminal profile's environment variables. Until it updates, use a profile without them",
     ))
 }
 
@@ -505,6 +531,9 @@ pub struct TerminalLifecyclePayload {
     pub session_id: String,
     pub state: TerminalLifecycleState,
     pub exit_code: Option<i32>,
+    /// Why the process ended, with an `exited` state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<ferryx_terminal::ExitReason>,
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incarnation: Option<String>,
@@ -2229,6 +2258,9 @@ mod tests {
             TerminalStartup::SetupCommand {
                 command: "npm install".into(),
             },
+            TerminalStartup::Shell {
+                env: [("EDITOR".to_string(), "vim".to_string())].into(),
+            },
         ] {
             let err = paired_remote_startup(Some(&unmappable)).expect_err("must refuse");
             assert_eq!(err.code, IpcErrorCode::Unsupported, "{unmappable:?}");
@@ -2270,6 +2302,13 @@ mod tests {
     fn setup_command_on_a_daemon_without_the_capability_is_refused_as_unsupported() {
         assert!(require_setup_command(true).is_ok());
         let refusal = require_setup_command(false).expect_err("older daemon must be refused");
+        assert_eq!(refusal.code, IpcErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn profile_environment_on_a_daemon_without_the_capability_is_refused_as_unsupported() {
+        assert!(require_shell_env(true).is_ok());
+        let refusal = require_shell_env(false).expect_err("older daemon must be refused");
         assert_eq!(refusal.code, IpcErrorCode::Unsupported);
     }
 

@@ -44,6 +44,7 @@ const KIND_LABEL: Record<AttentionKind, string> = {
   bell: "Bell",
   mail: "Mail",
   system: "Notice",
+  sessionDied: "Ended",
 };
 
 const KIND_STYLE: Record<AttentionKind, string> = {
@@ -54,6 +55,7 @@ const KIND_STYLE: Record<AttentionKind, string> = {
   bell: "bg-status-working/15 text-status-working",
   mail: "bg-primary/15 text-primary",
   system: "bg-muted text-muted-foreground",
+  sessionDied: "bg-destructive/15 text-destructive",
 };
 
 function nextMorning0900Ms(nowMs: number): number {

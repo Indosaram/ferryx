@@ -55,7 +55,7 @@ pub enum PaneExit {
     Killed { reason: String },
     /// The agent exited with this code by itself: resumed after the backoff.
     Exited { code: i32 },
-    /// No status could be read (a process this daemon adopted and never parented): resumed at
+    /// No status could be read (an adopted process on a host that reports none): resumed at
     /// most once until a turn completes.
     Unknown,
 }

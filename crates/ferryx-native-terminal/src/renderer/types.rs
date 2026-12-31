@@ -5,7 +5,9 @@ use std::path::Path;
 
 use crate::cursor::CursorVisualStyle;
 use crate::error::NativeTerminalError;
-use ferryx_terminal_types::preferences::{TerminalPreferences, TerminalThemeColors};
+use ferryx_terminal_types::preferences::{
+    TerminalPreferences, TerminalThemeColors, BACKGROUND_OPACITY_SUPPORTED, LIGATURES_SUPPORTED,
+};
 
 pub const DEFAULT_RENDERER_BACKGROUND: [f32; 4] = [0.07, 0.07, 0.09, 1.0];
 pub const DEFAULT_RENDERER_FOREGROUND: [f32; 4] = [0.90, 0.90, 0.90, 1.0];
@@ -13,6 +15,9 @@ pub const DEFAULT_RENDERER_CURSOR: [f32; 4] = [0.85, 0.85, 0.85, 1.0];
 pub const DEFAULT_RENDERER_CURSOR_ACCENT: [f32; 4] = [0.05, 0.05, 0.05, 1.0];
 pub const DEFAULT_RENDERER_SELECTION_BG: [f32; 4] = [0.22, 0.44, 0.77, 1.0];
 pub const DEFAULT_RENDERER_SELECTION_FG: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// Longest run of cells drawn as one ligature glyph.
+pub const MAX_LIGATURE_CELLS: u32 = 4;
 
 /// Parses a 3-, 4-, 6-, or 8-digit hexadecimal color string into normalized RGBA `[r, g, b, a]`.
 /// Falls back to `default_color` if unparsable.
@@ -98,11 +103,45 @@ pub struct RendererTheme {
     pub selection_foreground: [f32; 4],
     /// Configured cursor visual style (block, bar, underline, hollow).
     pub cursor_style: CursorVisualStyle,
+    /// Draw operator runs as one shaped glyph so the font's ligatures appear.
+    pub ligatures: bool,
+    /// Opacity of the default background. `background` itself stays opaque: inverse and faint
+    /// cells use it as a text color.
+    pub background_opacity: f32,
 }
 
 impl RendererTheme {
     pub fn from_theme_colors(colors: &TerminalThemeColors) -> Self {
         Self::from(colors)
+    }
+
+    pub fn is_translucent(&self) -> bool {
+        self.background_opacity < 1.0
+    }
+
+    /// Color of the window behind the terminal, which carries the background opacity.
+    pub fn window_background(&self) -> [f32; 4] {
+        let [r, g, b, _] = self.background;
+        [r, g, b, self.background_opacity]
+    }
+
+    /// Fill for cells and gutters without a color of their own. A translucent terminal leaves
+    /// them clear, so only the window backdrop colors them and the opacity applies once.
+    pub fn default_fill(&self) -> [f32; 4] {
+        if self.is_translucent() {
+            [0.0; 4]
+        } else {
+            self.background
+        }
+    }
+
+    /// Cells the widest glyph covers.
+    pub fn max_glyph_cells(&self) -> u32 {
+        if self.ligatures {
+            MAX_LIGATURE_CELLS
+        } else {
+            2
+        }
     }
 }
 
@@ -116,6 +155,8 @@ impl Default for RendererTheme {
             selection_background: DEFAULT_RENDERER_SELECTION_BG,
             selection_foreground: DEFAULT_RENDERER_SELECTION_FG,
             cursor_style: CursorVisualStyle::Block,
+            ligatures: false,
+            background_opacity: 1.0,
         }
     }
 }
@@ -141,6 +182,8 @@ impl Hash for RendererTheme {
             v.to_bits().hash(state);
         }
         (self.cursor_style as u8).hash(state);
+        self.ligatures.hash(state);
+        self.background_opacity.to_bits().hash(state);
     }
 }
 
@@ -165,6 +208,8 @@ impl From<&TerminalThemeColors> for RendererTheme {
             selection_background,
             selection_foreground,
             cursor_style: CursorVisualStyle::Block,
+            ligatures: false,
+            background_opacity: 1.0,
         }
     }
 }
@@ -179,6 +224,10 @@ impl From<&TerminalPreferences> for RendererTheme {
     fn from(prefs: &TerminalPreferences) -> Self {
         let mut theme = RendererTheme::from(&prefs.theme);
         theme.cursor_style = parse_cursor_style(&prefs.cursor_style);
+        theme.ligatures = prefs.ligatures && LIGATURES_SUPPORTED;
+        if BACKGROUND_OPACITY_SUPPORTED {
+            theme.background_opacity = prefs.background_opacity;
+        }
         theme
     }
 }

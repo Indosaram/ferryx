@@ -147,6 +147,7 @@ impl AttentionKey {
                     SystemNoticeKind::Mcp => "mcp",
                     SystemNoticeKind::VaultApproval => "vault",
                     SystemNoticeKind::TestProbe => "test",
+                    SystemNoticeKind::SessionDied => "died",
                 };
                 format!("ferryx.sys.{prefix}.{}:{}", id.len(), id)
             }
@@ -161,9 +162,21 @@ pub enum SystemNoticeKind {
     Mcp,
     VaultApproval,
     TestProbe,
+    /// A session death reported by a caller that has no backend session id to file it under.
+    SessionDied,
 }
 
 impl SystemNoticeKind {
+    /// The kind of the item a notice of this kind is filed as.
+    pub fn attention_kind(self) -> AttentionKind {
+        match self {
+            Self::SessionDied => AttentionKind::SessionDied,
+            Self::RemoteMicrophone | Self::Mcp | Self::VaultApproval | Self::TestProbe => {
+                AttentionKind::System
+            }
+        }
+    }
+
     /// Decision 1-A: TestProbe and RemoteMicrophone always present visibly even when foregrounded.
     pub fn always_present_in_foreground(self) -> bool {
         matches!(self, Self::TestProbe | Self::RemoteMicrophone)
@@ -180,6 +193,8 @@ pub enum AttentionKind {
     Bell,
     Mail,
     System,
+    /// The session's process ended without the user closing it.
+    SessionDied,
 }
 
 impl AttentionKind {
@@ -194,10 +209,17 @@ impl AttentionKind {
         )
     }
 
+    /// A bell never replaces an open item of this kind.
+    pub fn outranks_bell(self) -> bool {
+        self.is_agent() || self == Self::SessionDied
+    }
+
     pub fn default_shelf(self) -> AttentionShelf {
         match self {
             Self::Approval | Self::Question | Self::Failed => AttentionShelf::Stage,
-            Self::Completed | Self::Bell | Self::Mail | Self::System => AttentionShelf::Center,
+            Self::Completed | Self::Bell | Self::Mail | Self::System | Self::SessionDied => {
+                AttentionShelf::Center
+            }
         }
     }
 }
@@ -429,6 +451,8 @@ pub struct NotificationSettings {
     pub agent_task_complete: bool,
     pub terminal_bell: bool,
     pub osc_notifications: bool,
+    /// Alert when a long shell command ends (needs OSC 133 marks from the shell).
+    pub notify_on_finish: bool,
     pub attention_frame: bool,
     pub include_mail_in_dock_badge: bool,
     pub custom_sound_id: String,
@@ -448,6 +472,7 @@ impl Default for NotificationSettings {
             agent_task_complete: true,
             terminal_bell: false,
             osc_notifications: true,
+            notify_on_finish: true,
             attention_frame: true,
             include_mail_in_dock_badge: false,
             custom_sound_id: "system".to_string(),

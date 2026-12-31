@@ -647,7 +647,7 @@ impl DesktopNotificationActor {
         let _ = self.tx.send(ActorCmd::ApplyInput {
             input: AttentionInput::LocalSubmit {
                 key: AttentionKey::System { kind, id },
-                kind: AttentionKind::System,
+                kind: kind.attention_kind(),
                 title,
                 body,
                 episode_id: None,
@@ -1303,7 +1303,7 @@ async fn run_actor_loop<R, W, P>(
                         effects_to_run = kernel.apply(
                             AttentionInput::LocalSubmit {
                                 key: key.clone(),
-                                kind: AttentionKind::System,
+                                kind: kind.attention_kind(),
                                 title,
                                 body,
                                 episode_id: None,
@@ -2317,6 +2317,16 @@ fn sync_vault_approvals(
     effects
 }
 
+/// How long a command ran: `12s`, `2m 5s` or `1h 3m`.
+fn command_duration(duration_ms: u64) -> String {
+    let seconds = duration_ms / 1_000;
+    match (seconds / 3_600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, seconds) => format!("{seconds}s"),
+        (0, minutes, seconds) => format!("{minutes}m {seconds}s"),
+        (hours, minutes, _) => format!("{hours}h {minutes}m"),
+    }
+}
+
 fn ingest_daemon_event(
     kernel: &mut ferryx_notify::AttentionKernel,
     session_meta: &mut HashMap<(String, String), CachedSessionMeta>,
@@ -2396,6 +2406,60 @@ fn ingest_daemon_event(
                         host_id: host_id.to_string(),
                         backend_session_id: session_id,
                         workspace_hint: meta.and_then(|m| m.workspace_id.clone()),
+                    }),
+                },
+                now_ms,
+            )
+        }
+        ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_COMMAND_FINISHED => {
+            let Some(session_id) = event
+                .payload
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                return Vec::new();
+            };
+            let command = event
+                .payload
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(sanitize_text)
+                .filter(|command| !command.is_empty());
+            let exit_code = event.payload.get("exitCode").and_then(|v| v.as_i64());
+            let duration_ms = event
+                .payload
+                .get("durationMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let meta = session_meta.get(&(host_id.to_string(), session_id.clone()));
+            let workspace_label = meta.and_then(|m| m.workspace_id.clone());
+            let label = command
+                .or_else(|| meta.and_then(|m| m.title.as_deref()).map(sanitize_text))
+                .unwrap_or_else(|| "Shell command".to_string());
+            let failed = exit_code.filter(|code| *code != 0);
+            let outcome = match failed {
+                Some(code) => format!("exit {code} after {}", command_duration(duration_ms)),
+                None => command_duration(duration_ms),
+            };
+            // The outcome leads so a long command line cannot push it out of the banner.
+            kernel.apply(
+                AttentionInput::CommandFinished {
+                    key: AttentionKey::Session {
+                        host_id: host_id.to_string(),
+                        backend_session_id: session_id.clone(),
+                    },
+                    title: if failed.is_some() {
+                        "Command failed".to_string()
+                    } else {
+                        "Command finished".to_string()
+                    },
+                    body: truncate_text(&format!("{outcome} · {label}"), MAX_BODY_LEN),
+                    workspace_label: workspace_label.clone(),
+                    target: Some(NavigationTarget::Session {
+                        host_id: host_id.to_string(),
+                        backend_session_id: session_id,
+                        workspace_hint: workspace_label,
                     }),
                 },
                 now_ms,
@@ -2537,6 +2601,63 @@ fn ingest_daemon_event(
                         host_id: host_id.to_string(),
                         backend_session_id: session_id,
                     },
+                },
+                now_ms,
+            )
+        }
+        ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_SESSION_EXITED => {
+            let Some(session_id) = event
+                .payload
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                return Vec::new();
+            };
+            let meta = session_meta.get(&(host_id.to_string(), session_id.clone()));
+            if meta.is_some_and(|m| m.supervisor_owned) {
+                return Vec::new();
+            }
+            let agent_label = meta.and_then(|m| m.agent.clone());
+            let workspace_label = meta.and_then(|m| m.workspace_id.clone()).or_else(|| {
+                event
+                    .payload
+                    .get("workspaceId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
+            let failed_with = event
+                .payload
+                .get("exitCode")
+                .and_then(|v| v.as_i64())
+                .filter(|code| *code != 0);
+            let mut details: Vec<String> = workspace_label.iter().cloned().collect();
+            details.extend(meta.and_then(|m| m.title.clone()));
+            details.extend(failed_with.map(|code| format!("exit code {code}")));
+            let body = if details.is_empty() {
+                "The terminal process ended".to_string()
+            } else {
+                details.join(" · ")
+            };
+            let title = match agent_label.as_deref().map(sanitize_text) {
+                Some(agent) if !agent.is_empty() => format!("{agent} session ended"),
+                _ => "Terminal session ended".to_string(),
+            };
+            kernel.apply(
+                AttentionInput::SessionExited {
+                    key: AttentionKey::Session {
+                        host_id: host_id.to_string(),
+                        backend_session_id: session_id.clone(),
+                    },
+                    title: truncate_text(&title, MAX_TITLE_LEN),
+                    body: truncate_text(&sanitize_text(&body), MAX_BODY_LEN),
+                    workspace_label: workspace_label.clone(),
+                    agent_label,
+                    target: Some(NavigationTarget::Session {
+                        host_id: host_id.to_string(),
+                        backend_session_id: session_id,
+                        workspace_hint: workspace_label,
+                    }),
                 },
                 now_ms,
             )
@@ -3097,6 +3218,46 @@ mod tests {
     }
 
     #[test]
+    fn a_session_that_died_in_the_background_is_notified_once() {
+        let mut kernel = ferryx_notify::AttentionKernel::default();
+        let mut session_meta = HashMap::new();
+        let mut ingest = |event: &str, payload: serde_json::Value, now_ms: u64| {
+            ingest_daemon_event(
+                &mut kernel,
+                &mut session_meta,
+                "local",
+                DaemonRemoteEvent {
+                    event: event.to_string(),
+                    payload,
+                },
+                now_ms,
+            )
+        };
+        let died = serde_json::json!({
+            "sessionId": "bk-died",
+            "workspaceId": "ferryx",
+            "exitCode": 137
+        });
+        let exited = ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_SESSION_EXITED;
+        let effects = ingest(exited, died.clone(), 1_000);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            KernelEffect::ShowDesktopBanner { content, .. }
+                if content.body.contains("ferryx") && content.body.contains("137")
+        )));
+        assert!(!ingest(exited, died, 1_100)
+            .iter()
+            .any(|effect| matches!(effect, KernelEffect::ShowDesktopBanner { .. })));
+
+        let key = AttentionKey::Session {
+            host_id: "local".into(),
+            backend_session_id: "bk-died".into(),
+        };
+        assert_eq!(kernel.items[&key].kind, AttentionKind::SessionDied);
+        assert!(kernel.items[&key].status.is_active());
+    }
+
+    #[test]
     fn delta_hook_completion_without_outcome_triggers_completed_attention() {
         let mut kernel = ferryx_notify::AttentionKernel::default();
         let mut session_meta = HashMap::new();
@@ -3404,6 +3565,56 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_command_event_raises_one_banner_with_its_outcome() {
+        for (payload, title, body) in [
+            (
+                serde_json::json!({
+                    "sessionId": "bk-1", "command": "make test", "exitCode": 0, "durationMs": 125_400
+                }),
+                "Command finished",
+                "2m 5s · make test",
+            ),
+            (
+                serde_json::json!({
+                    "sessionId": "bk-1", "command": "", "exitCode": 2, "durationMs": 12_000
+                }),
+                "Command failed",
+                "exit 2 after 12s · Shell command",
+            ),
+            (
+                serde_json::json!({
+                    "sessionId": "bk-1", "command": "sync", "exitCode": null, "durationMs": 3_780_000
+                }),
+                "Command finished",
+                "1h 3m · sync",
+            ),
+        ] {
+            let mut kernel = ferryx_notify::AttentionKernel::new(NotificationSettings::default());
+            let effects = ingest_daemon_event(
+                &mut kernel,
+                &mut HashMap::new(),
+                "local",
+                DaemonRemoteEvent {
+                    event: ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_COMMAND_FINISHED
+                        .to_string(),
+                    payload,
+                },
+                1_000,
+            );
+            let banners: Vec<_> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    KernelEffect::ShowDesktopBanner { content, .. } => {
+                        Some((content.title.as_str(), content.body.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(banners, [(title, body)]);
+        }
+    }
+
+    #[test]
     fn a_paired_panes_alert_is_filed_under_its_owners_session() {
         let mut settings = NotificationSettings::default();
         settings.terminal_bell = true;
@@ -3415,6 +3626,7 @@ mod tests {
         for event in [
             ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL,
             ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION,
+            ferryx_daemon_client::daemon::protocol::DAEMON_EVENT_COMMAND_FINISHED,
         ] {
             let alert =
                 || paired_event(event, serde_json::json!({ "title": "Build", "body": "OK" }));

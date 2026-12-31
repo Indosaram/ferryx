@@ -7,7 +7,12 @@ import type { AlertLoudness, LoudnessOverrides, PhoneFinishedMode } from "./push
 
 export type { AlertLoudness, LoudnessOverrides, PhoneFinishedMode };
 
-export type SystemNoticeKind = "remoteMicrophone" | "mcp" | "vaultApproval" | "testProbe";
+export type SystemNoticeKind =
+  | "remoteMicrophone"
+  | "mcp"
+  | "vaultApproval"
+  | "testProbe"
+  | "sessionDied";
 
 export type AttentionKey =
   | { readonly type: "session"; readonly hostId: string; readonly backendSessionId: string }
@@ -25,7 +30,8 @@ export type AttentionKind =
   | "completed"
   | "bell"
   | "mail"
-  | "system";
+  | "system"
+  | "sessionDied";
 
 export type AttentionShelf = "stage" | "center";
 
@@ -136,6 +142,8 @@ export interface NotificationSettings {
   readonly agentTaskComplete: boolean;
   readonly terminalBell: boolean;
   readonly oscNotifications: boolean;
+  /** Alert when a long shell command ends (needs OSC 133 marks from the shell). */
+  readonly notifyOnFinish: boolean;
   readonly attentionFrame: boolean;
   readonly includeMailInDockBadge: boolean;
   readonly customSoundId: "system" | "none" | "custom" | string;
@@ -248,6 +256,14 @@ export const EMPTY_ATTENTION_SNAPSHOT: AttentionSnapshot = {
   mutedSessions: [],
 };
 
+const SYSTEM_NOTICE_PREFIX: Record<SystemNoticeKind, string> = {
+  remoteMicrophone: "mic",
+  mcp: "mcp",
+  vaultApproval: "vault",
+  testProbe: "test",
+  sessionDied: "died",
+};
+
 /** Injective length-prefixed stable string key matching `AttentionKey::stable_id()` in Rust. */
 export function attentionKeyString(key: AttentionKey): string {
   switch (key.type) {
@@ -266,9 +282,7 @@ export function attentionKeyString(key: AttentionKey): string {
     case "supervisorGoal":
       return `ferryx.sg.${key.goalId.length}:${key.goalId}`;
     case "system": {
-      const prefix =
-        key.kind === "remoteMicrophone" ? "mic" : key.kind === "mcp" ? "mcp" : key.kind === "vaultApproval" ? "vault" : "test";
-      return `ferryx.sys.${prefix}.${key.id.length}:${key.id}`;
+      return `ferryx.sys.${SYSTEM_NOTICE_PREFIX[key.kind]}.${key.id.length}:${key.id}`;
     }
   }
 }

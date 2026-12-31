@@ -663,7 +663,7 @@ fn spawn_activate_tab_watcher<R: tauri::Runtime>(
                     .filter_map(Value::as_str)
                     .map(|query| {
                         match crate::ipc_native_terminal::search_attached_native_terminal(
-                            &state, &backend, query, true,
+                            &state, &backend, query, true, false,
                         ) {
                             Ok(found) => serde_json::json!({ "query": query, "totalMatches": found.total_matches,
                                 "rows": found.matches.iter().take(4).map(|hit| hit.row).collect::<Vec<_>>() }),

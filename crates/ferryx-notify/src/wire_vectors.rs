@@ -136,6 +136,7 @@ fn wire_vectors_round_trip_domain_models() {
     let settings: NotificationSettings =
         serde_json::from_value(root["notificationSettings"].clone()).expect("NotificationSettings");
     assert!(settings.osc_notifications);
+    assert!(!settings.notify_on_finish);
     assert!(!settings.include_mail_in_dock_badge);
     assert!(settings.phone_error_enabled);
     assert_eq!(

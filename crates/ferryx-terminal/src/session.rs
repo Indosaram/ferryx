@@ -93,14 +93,71 @@ pub mod windows_suspend {
     }
 }
 
+pub use ferryx_daemon_protocol::protocol::ExitReason;
+
+/// How a session's process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionExit {
+    /// `None` when the status could not be read, never a success.
+    pub code: Option<i32>,
+    pub reason: ExitReason,
+}
+
+/// Why a child whose status was read ended. On Windows an exit the program did not choose has an
+/// NTSTATUS failure as its code.
+fn classify_exit(code: i32, signal: Option<i32>, oom_killed: bool) -> ExitReason {
+    /// `STATUS_CONTROL_C_EXIT`: what an unhandled Ctrl-C leaves, as SIGINT does on Unix.
+    const CONTROL_C_EXIT: u32 = 0xC000_013A;
+    match signal {
+        Some(_) if oom_killed => ExitReason::OomKilled,
+        Some(signal) => ExitReason::Signalled { signal },
+        None if cfg!(windows) && code as u32 == CONTROL_C_EXIT => {
+            ExitReason::Signalled { signal: 2 }
+        }
+        None if cfg!(windows) && code as u32 >= 0xC000_0000 => ExitReason::Crashed,
+        None => ExitReason::NormalExit,
+    }
+}
+
+/// How many processes the kernel has killed for memory in this daemon's cgroup, which its panes
+/// share or sit below. `None` where nothing counts them: off Linux, or without cgroup v2.
+#[cfg(target_os = "linux")]
+fn oom_kills() -> Option<u64> {
+    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let group = groups.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let events = std::fs::read_to_string(format!("/sys/fs/cgroup{group}/memory.events")).ok()?;
+    parse_oom_kills(&events)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn oom_kills() -> Option<u64> {
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_oom_kills(events: &str) -> Option<u64> {
+    events
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill "))?
+        .trim()
+        .parse()
+        .ok()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PtySessionState {
     Starting,
     Running,
     Closing,
-    Exited { code: Option<i32> },
-    Failed { reason: String },
+    Exited {
+        code: Option<i32>,
+        #[serde(default)]
+        reason: ExitReason,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -121,6 +178,62 @@ impl AdoptedProcess {
         // An exited-but-unreaped shell still answers kill(pid, 0) until its real parent reaps
         // it; treating that zombie as alive made Close time out after a successful SIGKILL.
         !process_is_zombie(self.pid)
+    }
+}
+
+/// How long an adopted child that is gone may still owe its status: Linux publishes it when the
+/// child's real parent (the predecessor, then init) reaps it.
+#[cfg(unix)]
+const ADOPTED_STATUS_GRACE: Duration = Duration::from_millis(400);
+
+/// A child a predecessor daemon spawned. This daemon is never its parent and cannot `waitpid` it,
+/// so the kernel's exit report, armed at adoption, supplies the status.
+#[cfg(unix)]
+pub struct AdoptedChild {
+    process: AdoptedProcess,
+    exit_status: Option<ferryx_foundation::util::process_exit::ExitStatusWatch>,
+    gone_since: Option<std::time::Instant>,
+}
+
+#[cfg(unix)]
+impl AdoptedChild {
+    fn new(process: AdoptedProcess) -> Self {
+        use ferryx_foundation::util::process_exit::ExitStatusWatch;
+        let exit_status = ExitStatusWatch::observe(process.pid).unwrap_or_else(|error| {
+            tracing::warn!(pid = process.pid, %error, "adopted child's exit status is not observable");
+            None
+        });
+        Self {
+            process,
+            exit_status,
+            gone_since: None,
+        }
+    }
+
+    /// `None` while the child runs or its status is still outstanding. Once it ended: its status,
+    /// or `Some(None)` when this host cannot report one.
+    fn try_wait(&mut self) -> Option<Option<portable_pty::ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt as _;
+        let status = self.exit_status.as_ref().map(|watch| watch.status());
+        if let Some(Ok(Some(raw))) = status {
+            return Some(Some(std::process::ExitStatus::from_raw(raw).into()));
+        }
+        if self.process.is_alive() {
+            return None;
+        }
+        match status {
+            Some(Ok(_)) => {
+                let gone_since = self.gone_since.get_or_insert_with(std::time::Instant::now);
+                if gone_since.elapsed() < ADOPTED_STATUS_GRACE {
+                    return None;
+                }
+            }
+            Some(Err(error)) => {
+                tracing::debug!(pid = self.process.pid, %error, "adopted child's exit status is unavailable");
+            }
+            None => {}
+        }
+        Some(None)
     }
 }
 
@@ -281,7 +394,7 @@ pub enum ChildExitWatch {
 pub enum ProcessHandle {
     Spawned(Box<dyn Child + Send + Sync>),
     #[cfg(unix)]
-    Adopted(AdoptedProcess),
+    Adopted(AdoptedChild),
 }
 
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
@@ -324,7 +437,7 @@ impl ProcessHandle {
         match self {
             Self::Spawned(child) => child.process_id(),
             #[cfg(unix)]
-            Self::Adopted(adopted) => Some(adopted.pid),
+            Self::Adopted(adopted) => Some(adopted.process.pid),
         }
     }
 
@@ -332,7 +445,7 @@ impl ProcessHandle {
         match self {
             Self::Spawned(_) => None,
             #[cfg(unix)]
-            Self::Adopted(adopted) => adopted.process_group,
+            Self::Adopted(adopted) => adopted.process.process_group,
         }
     }
 
@@ -343,11 +456,11 @@ impl ProcessHandle {
                 .map_err(|e| PtyError::KillError(format!("Kill failed: {e}"))),
             #[cfg(unix)]
             Self::Adopted(adopted) => {
-                let pid = adopted.pid as i32;
+                let pid = adopted.process.pid as i32;
                 if pid <= 1 {
                     return Err(PtyError::KillError(format!("Invalid PID for kill: {pid}")));
                 }
-                if let Some(pg) = adopted.process_group {
+                if let Some(pg) = adopted.process.process_group {
                     if pg > 1 {
                         let target = -(pg as i32);
                         let res = unsafe { libc::kill(target, libc::SIGKILL) };
@@ -529,6 +642,9 @@ pub enum ClosePurpose {
     #[default]
     Pane,
     Stop,
+    /// Nobody asked: nothing reads the running program's output any more. Never a request.
+    #[serde(skip)]
+    OutputLost,
 }
 
 impl ClosePurpose {
@@ -693,6 +809,11 @@ pub struct PtySession {
     /// The signal that ended the child, when its reaped status names one (Unix only; on Windows
     /// a process ends with an exit code alone).
     exit_signal: parking_lot::Mutex<Option<String>>,
+    /// How the child ended, recorded when it is reaped.
+    observed_exit: Mutex<Option<SessionExit>>,
+    /// [`oom_kills`] when this session began. A SIGKILL after it rose is taken for the kernel's: the
+    /// count does not name its victims.
+    oom_kills_before: Option<u64>,
     /// How the child's exit is observed, registered on first use.
     exit_watch: Mutex<Option<ChildExitWatch>>,
     /// Epoch millis of the last PTY output chunk read from the child (0 = none).
@@ -1099,6 +1220,8 @@ impl PtySession {
             last_output_at,
             reaped: Arc::new(AtomicBool::new(false)),
             exit_signal: parking_lot::Mutex::new(None),
+            observed_exit: Mutex::new(None),
+            oom_kills_before: oom_kills(),
             exit_watch: Mutex::new(None),
             state: Arc::new(Mutex::new(PtySessionState::Starting)),
             cols: Arc::new(Mutex::new(config.cols)),
@@ -1344,19 +1467,31 @@ impl PtySession {
         }
     }
 
-    pub fn mark_exited(&self, code: Option<i32>) {
-        *self.state.lock() = PtySessionState::Exited { code };
-        // Every caller closes the output channel after this, so the status is recorded before the
-        // stream ends and the stream's Exit frame can carry it. `None` stays "unknown".
-        if let Some(status) = self.exit_status.read().as_ref() {
-            *status.write() = code;
-        }
+    pub fn mark_exited(&self, exit: SessionExit) {
+        *self.state.lock() = PtySessionState::Exited {
+            code: exit.code,
+            reason: exit.reason,
+        };
+        self.publish_exit(exit);
     }
 
-    pub fn mark_failed(&self, reason: impl Into<String>) {
+    /// Handling the session's end failed with `error`; `reason` is why it was ending.
+    pub fn mark_failed(&self, error: impl Into<String>, reason: ExitReason) {
         *self.state.lock() = PtySessionState::Failed {
-            reason: reason.into(),
+            reason: error.into(),
         };
+        self.publish_exit(SessionExit {
+            code: self.observed_exit().code,
+            reason,
+        });
+    }
+
+    /// Every caller closes the output channel after this, so the status is recorded before the
+    /// stream ends and the stream's Exit frame can carry it.
+    fn publish_exit(&self, exit: SessionExit) {
+        if let Some(status) = self.exit_status.read().as_ref() {
+            *status.write() = Some(exit);
+        }
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -2293,13 +2428,38 @@ impl PtySession {
         }
     }
 
+    /// Records how the child whose status was just read ended, and returns its code.
+    fn observe_exit(&self, status: &portable_pty::ExitStatus) -> i32 {
+        let code = status.exit_code() as i32;
+        let signal = status.signal_number();
+        let oom_killed = signal == Some(9)
+            && self
+                .oom_kills_before
+                .is_some_and(|before| oom_kills().is_some_and(|now| now > before));
+        *self.exit_signal.lock() = status.signal().map(str::to_owned);
+        *self.observed_exit.lock() = Some(SessionExit {
+            code: Some(code),
+            reason: classify_exit(code, signal, oom_killed),
+        });
+        code
+    }
+
+    /// How the child ended: as read when it was reaped, or as the session's predecessor left it.
+    pub(crate) fn observed_exit(&self) -> SessionExit {
+        let observed = *self.observed_exit.lock();
+        observed.unwrap_or_else(|| match self.state() {
+            PtySessionState::Exited { code, reason } => SessionExit { code, reason },
+            _ => SessionExit {
+                code: None,
+                reason: ExitReason::Unknown,
+            },
+        })
+    }
+
     pub fn poll_exit_code(&self) -> Result<Option<i32>, PtyError> {
         let mut child_slot = self.child.lock();
         let Some(process) = child_slot.as_mut() else {
-            return Ok(match self.state() {
-                PtySessionState::Exited { code } => code,
-                _ => None,
-            });
+            return Ok(self.observed_exit().code);
         };
 
         match process {
@@ -2311,57 +2471,62 @@ impl PtySession {
                     return Ok(None);
                 };
 
-                let code = status.exit_code() as i32;
-                *self.exit_signal.lock() = status.signal().map(str::to_owned);
+                let code = self.observe_exit(&status);
                 child_slot.take();
                 self.reaped.store(true, Ordering::Release);
                 Ok(Some(code))
             }
             #[cfg(unix)]
             ProcessHandle::Adopted(adopted) => {
-                if adopted.is_alive() {
-                    Ok(None)
-                } else {
-                    // A successor is never the adopted shell's parent and cannot read its wait
-                    // status: the child is gone (reaped) with its code unknown, never a success.
-                    child_slot.take();
-                    self.reaped.store(true, Ordering::Release);
-                    let code = match self.state() {
-                        PtySessionState::Exited { code } => code,
-                        _ => None,
-                    };
-                    Ok(code)
-                }
+                let Some(status) = adopted.try_wait() else {
+                    return Ok(None);
+                };
+                child_slot.take();
+                let code = self.observe_adopted_exit(status);
+                self.reaped.store(true, Ordering::Release);
+                Ok(code)
             }
         }
+    }
+
+    /// Records how an adopted child that ended with `status` ended, and returns its code. Without a
+    /// status it is the code the predecessor recorded, or else unknown, never a success.
+    #[cfg(unix)]
+    fn observe_adopted_exit(&self, status: Option<portable_pty::ExitStatus>) -> Option<i32> {
+        if let Some(status) = status {
+            return Some(self.observe_exit(&status));
+        }
+        let mut exit = self.observed_exit();
+        if exit.reason == ExitReason::Unknown {
+            exit.reason = ExitReason::Handover;
+        }
+        *self.observed_exit.lock() = Some(exit);
+        exit.code
     }
 
     #[cfg(any(all(test, unix), feature = "test-support"))]
     pub fn wait_and_reap(&self) -> Result<Option<i32>, PtyError> {
         let mut child_slot = self.child.lock();
         let Some(mut process) = child_slot.take() else {
-            return Ok(match self.state() {
-                PtySessionState::Exited { code } => code,
-                _ => None,
-            });
+            return Ok(self.observed_exit().code);
         };
 
         let result = match &mut process {
             ProcessHandle::Spawned(child) => child
                 .wait()
-                .map(|status| Some(status.exit_code() as i32))
+                .map(|status| Some(self.observe_exit(&status)))
                 .map_err(|e| PtyError::Other(format!("wait failed: {e}"))),
             #[cfg(unix)]
             ProcessHandle::Adopted(adopted) => {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-                while adopted.is_alive() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                let code = match self.state() {
-                    PtySessionState::Exited { code } => code,
-                    _ => None,
+                let status = loop {
+                    match adopted.try_wait() {
+                        Some(status) => break status,
+                        None if std::time::Instant::now() >= deadline => break None,
+                        None => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    }
                 };
-                Ok(code)
+                Ok(self.observe_adopted_exit(status))
             }
         };
         self.reaped.store(true, Ordering::Release);
@@ -2622,7 +2787,7 @@ impl PtySession {
     /// Adoption constructor that rebuilds a `PtySession` from an adopted master PTY descriptor
     /// and snapshot WITHOUT spawning a command (design doc section 11 'Adopted process lifecycle').
     /// Starts the reader task fresh from the transferred master and represents the child as an
-    /// `AdoptedProcess` whose liveness is observed via `libc::kill(pid, 0)`.
+    /// `AdoptedChild`, whose exit status comes from the kernel instead of `waitpid`.
     #[cfg(unix)]
     pub fn adopt_from_transfer(
         master: std::os::fd::OwnedFd,
@@ -2741,10 +2906,10 @@ impl PtySession {
         let reader_task = reader_done_rx;
 
         let child_handle = snapshot.pid.map(|pid| {
-            ProcessHandle::Adopted(AdoptedProcess {
+            ProcessHandle::Adopted(AdoptedChild::new(AdoptedProcess {
                 pid,
                 process_group: snapshot.pgid,
-            })
+            }))
         });
 
         let adopted_vault_principal = snapshot.vault_principal.clone();
@@ -2784,6 +2949,8 @@ impl PtySession {
                 last_output_at,
                 reaped: Arc::new(AtomicBool::new(false)),
                 exit_signal: parking_lot::Mutex::new(None),
+                observed_exit: Mutex::new(None),
+                oom_kills_before: oom_kills(),
                 exit_watch: Mutex::new(None),
                 state: Arc::new(Mutex::new(snapshot.state)),
                 cols: Arc::new(Mutex::new(snapshot.cols)),
@@ -2816,6 +2983,35 @@ impl Drop for PtySession {
         self.release_paused_reader();
         self.output_tx.lock().take();
         self.reader_task.lock().take();
+    }
+}
+
+#[cfg(test)]
+mod exit_reason_tests {
+    use super::*;
+
+    #[test]
+    fn a_sigkill_is_an_oom_kill_only_when_the_kernel_counted_one() {
+        let events = "low 0\nhigh 0\nmax 4\noom 1\noom_kill 2\noom_group_kill 0\n";
+        assert_eq!(parse_oom_kills(events), Some(2));
+        assert_eq!(classify_exit(1, Some(9), true), ExitReason::OomKilled);
+        assert_eq!(
+            classify_exit(1, Some(9), false),
+            ExitReason::Signalled { signal: 9 }
+        );
+    }
+
+    /// A handover snapshot from a daemon that recorded only the code still loads.
+    #[test]
+    fn a_code_only_exit_state_loads_with_an_unknown_reason() {
+        let state: PtySessionState = serde_json::from_str(r#"{"exited":{"code":7}}"#).unwrap();
+        assert_eq!(
+            state,
+            PtySessionState::Exited {
+                code: Some(7),
+                reason: ExitReason::Unknown,
+            }
+        );
     }
 }
 
