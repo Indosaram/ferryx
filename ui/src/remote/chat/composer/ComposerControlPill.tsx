@@ -205,7 +205,7 @@ export function ComposerControlPill({
         </React.Fragment>
         );
       })}
-      {shown.length === 0 && icon === undefined && <span className="text-chat-foreground-secondary">{placeholder ?? label}</span>}
+      {shown.length === 0 && (icon === undefined || placeholder !== undefined) && <span className="min-w-0 truncate text-chat-foreground">{placeholder ?? label}</span>}
       {badge && (
         <span
           data-testid={`${testId}-badge`}

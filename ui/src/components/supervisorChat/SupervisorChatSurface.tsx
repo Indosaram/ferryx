@@ -382,7 +382,7 @@ export function SupervisorChatSurface({
           modelName: model ? modelLabel(model) : null,
           logo: agent ?? harness.id,
           label: labels.model,
-          placeholder: agent ?? harness.id,
+          placeholder: `${harness.label} default`,
           onSelect: (agentId, modelId) => void choose({ agent: agentId, model: modelId, effort: null }),
           effort,
           onEffortChange: (value) => void choose({ agent: harness.id, model: wanted?.model ?? null, effort: value }),
