@@ -21,7 +21,7 @@ test("installs the notice bridge with its keep rule", () => {
 
 // ndk_context panics in a process that a push or the periodic job started without the activity.
 test("notices reach the bridge without an activity", () => {
-  const notices = readFileSync(path.join(mobileRoot, "src-tauri/src/mail/notices_android.rs"), "utf8");
+  const notices = readFileSync(path.join(mobileRoot, "../crates/ferryx-mobile-ffi/src/mail/notices_android.rs"), "utf8");
   expect(notices).toContain('push::android::with_app_class("com.ferryx.mobile.MailNoticeBridge"');
   expect(notices).not.toContain("ndk_context");
 });

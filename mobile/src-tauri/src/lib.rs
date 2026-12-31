@@ -14,6 +14,9 @@
 /// hands the webview only the sealed envelope; its `approver` half signs vault approvals the same
 /// way and never exports the signing key. `mail` hosts the phone's own mail engine; its commands
 /// need the per-launch token the `ferryx-mail` protocol serves to the app origin only.
+///
+/// The logic behind these modules is `crates/ferryx-mobile-ffi`, which the React Native app calls
+/// too; here are the Tauri commands and events around it.
 mod android_notify;
 mod apns;
 mod attach_bridge;
@@ -21,24 +24,21 @@ mod biometric;
 mod car_bridge;
 mod carplay_credentials;
 mod haptics;
-pub mod mail;
+mod mail;
 mod media_proxy;
 mod preview_proxy;
-mod push;
-mod push_seal;
 mod share;
+
+#[cfg(target_os = "ios")]
+use ferryx_mobile_ffi::push;
+use ferryx_mobile_ffi::push_seal;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     use tauri::Manager;
 
-    // Without randomness there is no launch token, and without it no mail command is safe.
-    let mail = std::sync::Arc::new(
-        mail::commands::MailHost::for_app().expect("the OS random generator is unavailable"),
-    );
+    let mail = mail::commands::app_host().expect("the OS random generator is unavailable");
     let mail_protocol = std::sync::Arc::clone(&mail);
-    push::attach_app(std::sync::Arc::clone(&mail));
-    mail::arrivals::follow_workers(&mail);
     // Before the app finishes launching; `setup` can run later than that with scenes.
     #[cfg(target_os = "ios")]
     push::ios::register_refresh_task();
@@ -47,7 +47,7 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
     builder
         .plugin(tauri_plugin_opener::init())
-        .plugin(mail::inbound::plugin())
+        .plugin(mail::inbound_plugin())
         .manage(std::sync::Arc::clone(&mail))
         .register_uri_scheme_protocol(mail::gate::SCHEME, move |context, request| {
             let mut allowed = vec![mail::gate::APP_ORIGIN.to_string()];
@@ -71,15 +71,12 @@ pub fn run() {
         .on_window_event(|_window, _event| {
             #[cfg(mobile)]
             {
+                let mail = _window.state::<std::sync::Arc<mail::commands::MailHost>>();
                 match _event {
-                    tauri::WindowEvent::Suspended => {
-                        #[cfg(target_os = "ios")]
-                        push::ios::schedule_refresh();
-                        mail::commands::on_background(_window.app_handle())
-                    }
+                    tauri::WindowEvent::Suspended => mail::commands::on_background(&mail),
                     // iOS reports a return from an inactive state only as focus.
                     tauri::WindowEvent::Resumed | tauri::WindowEvent::Focused(true) => {
-                        mail::commands::on_foreground(_window.app_handle())
+                        mail::commands::on_foreground(&mail)
                     }
                     _ => {}
                 }
@@ -117,33 +114,33 @@ pub fn run() {
             car_bridge::native_live_audio_set_muted,
             car_bridge::native_live_audio_stop,
             haptics::trigger_haptic,
-            mail::commands::cmd_mail_call,
-            mail::inbound::cmd_mail_take_inbound,
-            mail::commands::cmd_mail_status,
-            mail::commands::cmd_mail_subscribe,
-            mail::commands::cmd_mail_unsubscribe,
-            mail::commands::cmd_mail_open_attachment,
-            mail::commands::cmd_mail_save_attachment,
-            mail::commands::cmd_mail_share_attachment,
-            mail::commands::cmd_mail_read_attachment,
-            mail::commands::cmd_mail_reset,
-            mail::notices::cmd_mail_notice_sync,
-            mail::notices::cmd_mail_notice_outbox_text,
-            mail::oauth::cmd_mail_oauth_start,
-            mail::oauth::cmd_mail_oauth_cancel,
-            mail::oauth::cmd_mail_google_id_token,
-            mail::oauth::cmd_mail_graph_alerts_consent,
-            mail::alerts::watches::cmd_mail_alerts_attention,
-            mail::alerts::hosts::cmd_mail_alerts_host_select,
-            mail::alerts::hosts::cmd_mail_alerts_host_remove,
-            mail::delivery::cmd_mail_alerts_delivery,
-            mail::oauth::cmd_mail_oauth_take_failure,
-            push::cmd_mail_push_enable,
-            mail::alerts::settings::cmd_mail_alert_overview,
-            mail::alerts::settings::cmd_mail_alert_set,
-            mail::alerts::settings::cmd_mail_alert_computer,
-            mail::alerts::fast::cmd_mail_alert_fast,
-            mail::alerts::system::cmd_mail_alert_open_settings
+            mail::cmd_mail_call,
+            mail::cmd_mail_take_inbound,
+            mail::cmd_mail_status,
+            mail::cmd_mail_subscribe,
+            mail::cmd_mail_unsubscribe,
+            mail::cmd_mail_open_attachment,
+            mail::cmd_mail_save_attachment,
+            mail::cmd_mail_share_attachment,
+            mail::cmd_mail_read_attachment,
+            mail::cmd_mail_reset,
+            mail::cmd_mail_notice_sync,
+            mail::cmd_mail_notice_outbox_text,
+            mail::cmd_mail_oauth_start,
+            mail::cmd_mail_oauth_cancel,
+            mail::cmd_mail_google_id_token,
+            mail::cmd_mail_graph_alerts_consent,
+            mail::cmd_mail_alerts_attention,
+            mail::cmd_mail_alerts_host_select,
+            mail::cmd_mail_alerts_host_remove,
+            mail::cmd_mail_alerts_delivery,
+            mail::cmd_mail_oauth_take_failure,
+            mail::cmd_mail_push_enable,
+            mail::cmd_mail_alert_overview,
+            mail::cmd_mail_alert_set,
+            mail::cmd_mail_alert_computer,
+            mail::cmd_mail_alert_fast,
+            mail::cmd_mail_alert_open_settings
         ])
         .setup(move |app| {
             apns::remember_app(app.handle().clone());
@@ -153,34 +150,22 @@ pub fn run() {
             // the permission prompt on its own schedule; registration itself needs no gesture.
             #[cfg(target_os = "ios")]
             apns::register_at_launch(app.handle().clone());
-            // The platform certificate verifier needs the JVM before the first mail TLS connection.
+            // The mail engine, the alerts and TLS read the application context from here on.
             #[cfg(target_os = "android")]
             {
                 let ctx = ndk_context::android_context();
                 // SAFETY: tao fills ndk-context with the process JavaVM and a global reference to
                 // the application context before the app starts.
-                unsafe { ferryx_mail_core::tls::init_android_tls(ctx.vm(), ctx.context()) }?;
+                unsafe {
+                    ferryx_mobile_ffi::android::initialize_from_raw(ctx.vm(), ctx.context())
+                }?;
             }
-            // A launch for a push or a refresh task starts no workers.
+            mail.attach_shell(std::sync::Arc::new(mail::Shell(app.handle().clone())));
             #[cfg(target_os = "ios")]
-            if mail::lifecycle_ios::launched_in_background() {
-                mail.lifecycle.background();
-            }
-            let mail = std::sync::Arc::clone(&mail);
-            let opening = std::sync::Arc::clone(&mail);
-            tauri::async_runtime::spawn_blocking(move || opening.open_configured());
-            // An Android sign-in redirect may be what started this process.
-            mail::oauth::resume(app.handle());
-            // Registration, queued deletions and the check-in of this launch.
-            #[cfg(target_os = "ios")]
-            let reason = if mail::lifecycle_ios::launched_in_background() {
-                mail::alerts::Reason::Background
-            } else {
-                mail::alerts::foreground_reason()
-            };
+            let in_background = mail::lifecycle_ios::launched_in_background();
             #[cfg(not(target_os = "ios"))]
-            let reason = mail::alerts::foreground_reason();
-            mail::alerts::spawn_launch_run(mail, reason);
+            let in_background = false;
+            mail::commands::on_launch(&mail, in_background);
             Ok(())
         })
         .run(tauri::generate_context!())
