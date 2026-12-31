@@ -1,0 +1,55 @@
+import { LegendList } from "@legendapp/list/react-native";
+import type { ReactElement } from "react";
+import { Platform, RefreshControl, StyleSheet, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import { useTheme } from "./theme/ThemeProvider";
+import { CONTENT_WIDTH } from "./tokens";
+
+export type ListProps<Item> = {
+  data: readonly Item[];
+  keyOf: (item: Item) => string;
+  renderItem: (item: Item) => ReactElement;
+  /** Close to the usual row height; rows are measured as they appear. */
+  estimatedItemSize: number;
+  header?: ReactElement;
+  empty?: ReactElement;
+  /** Pulling down calls this; `refreshing` keeps the platform's spinner in place. */
+  onRefresh?: () => void;
+  refreshing?: boolean;
+  testID?: string;
+};
+
+/** A long list that scrolls under the header and the home indicator. */
+export function List<Item>({ data, keyOf, renderItem, estimatedItemSize, header, empty, onRefresh, refreshing = false, testID }: ListProps<Item>) {
+  const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
+  return (
+    <LegendList
+      testID={testID}
+      data={data}
+      keyExtractor={keyOf}
+      estimatedItemSize={estimatedItemSize}
+      recycleItems
+      renderItem={({ item }) => <View style={styles.item}>{renderItem(item)}</View>}
+      ListHeaderComponent={header}
+      ListEmptyComponent={empty}
+      contentInsetAdjustmentBehavior="automatic"
+      contentContainerStyle={Platform.OS === "android" && { paddingBottom: insets.bottom }}
+      keyboardShouldPersistTaps="handled"
+      refreshControl={
+        onRefresh ? (
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={onRefresh}
+            tintColor={colors.textSecondary}
+            colors={[colors.link]}
+            progressBackgroundColor={colors.raised}
+          />
+        ) : undefined
+      }
+    />
+  );
+}
+
+const styles = StyleSheet.create({ item: { width: "100%", maxWidth: CONTENT_WIDTH, alignSelf: "center" } });

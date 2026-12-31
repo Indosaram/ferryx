@@ -13,12 +13,16 @@
     "check:versions": "bun --bun expo install --check"
   },
   "dependencies": {
+    "@expo/ui": "58.2.1",
     "@legendapp/list": "3.10.0",
     "@react-navigation/native": "7.5.5",
     "@react-navigation/native-stack": "7.22.0",
     "expo": "58.1.5",
+    "expo-font": "58.0.12",
+    "expo-haptics": "58.0.8",
     "expo-splash-screen": "58.0.16",
     "expo-status-bar": "58.0.6",
+    "expo-symbols": "58.0.5",
     "expo-system-ui": "58.0.7",
     "react": "19.3.0",
     "react-native": "0.88.2",
@@ -55,6 +59,9 @@
       "<rootDir>/ios/",
       "<rootDir>/android/"
     ],
-    "resolver": "react-native-reanimated/jest/resolver"
+    "resolver": "react-native-reanimated/jest/resolver",
+    "modulePaths": [
+      "<rootDir>/node_modules"
+    ]
   }
 }
