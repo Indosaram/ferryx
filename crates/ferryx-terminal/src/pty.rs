@@ -4727,9 +4727,12 @@ mod tests {
             }
         );
         assert_eq!(successor_hub.exit_code(&session_id), None);
-        predecessor
-            .signal(&session_id, TerminalSignal::Kill)
-            .expect("end the shell");
+        // The successor tore down its end of the shared master, so the shell may already have
+        // exited and been reaped by the predecessor (its real parent): a gone session is fine here.
+        match predecessor.signal(&session_id, TerminalSignal::Kill) {
+            Ok(()) | Err(PtyError::SessionNotFound(_)) => {}
+            Err(error) => panic!("end the shell: {error:?}"),
+        }
     }
 
     /// Regression: closing an adopted session whose shell is running a foreground job.
