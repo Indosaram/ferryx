@@ -3335,7 +3335,7 @@ describe("reference chat lane review fixes", () => {
 
     expect(calls.filter((call) => call.method === "POST" && call.url.includes("/files"))).toHaveLength(2);
     expect(screen.queryByTestId("attachment-preview-att-three.txt")).not.toBeInTheDocument();
-    expect(screen.getByTestId("chat-composer-attach-error")).toHaveTextContent(/over the size limit/);
+    expect(screen.getByTestId("chat-composer-attach-error")).toHaveTextContent(/total up to 20 MB/);
     expect(screen.getByTestId("chat-composer-attach-error").textContent).not.toMatch(/bytes/);
   }, 30_000);
 
