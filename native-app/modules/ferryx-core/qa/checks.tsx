@@ -33,7 +33,7 @@ const direct = (machineId = "test-peer", key: string = config.peerKey, port = co
 const open = (params = direct(), signal?: AbortSignal) => core.openTunnel(params, { timeoutMs: TIMEOUT, signal });
 const text = (value: string) => new TextEncoder().encode(value);
 
-async function readExactly(tunnel: FerryxTunnel, length: number): Promise<Uint8Array> {
+async function readExactly(tunnel: FerryxTunnel, length: number, progress?: { read: number }): Promise<Uint8Array> {
   const bytes = new Uint8Array(length);
   let have = 0;
   while (have < length) {
@@ -41,6 +41,7 @@ async function readExactly(tunnel: FerryxTunnel, length: number): Promise<Uint8A
     if (next.length === 0) throw new Error(`the stream ended after ${have} of ${length} bytes`);
     bytes.set(next, have);
     have += next.length;
+    if (progress) progress.read = have;
   }
   return bytes;
 }
@@ -61,10 +62,17 @@ async function exchange(tunnel: FerryxTunnel): Promise<string> {
   for (let at = 0; at < payload.length; at += 1) payload[at] = (at * 31 + (at >>> 11)) & 0xff;
   await tunnel.write(text("ECHO\n"));
   const started = performance.now();
+  const progress = { written: 0, read: 0 };
   const writing = (async () => {
-    for (let at = 0; at < payload.length; at += 256 * 1024) await tunnel.write(payload.subarray(at, at + 256 * 1024));
+    for (let at = 0; at < payload.length; at += 256 * 1024) {
+      await tunnel.write(payload.subarray(at, at + 256 * 1024));
+      progress.written = Math.min(at + 256 * 1024, payload.length);
+    }
   })();
-  const [echoed] = await Promise.all([readExactly(tunnel, payload.length), writing]);
+  const [echoed] = await Promise.all([readExactly(tunnel, payload.length, progress), writing]).catch((error: unknown) => {
+    const millis = Math.round(performance.now() - started);
+    throw new Error(`${String(error)} after ${millis} ms, written ${progress.written}, read ${progress.read}`);
+  });
   const millis = Math.round(performance.now() - started);
   const [sent, received] = await Promise.all([sha256(payload), sha256(echoed)]);
   if (sent !== received) throw new Error(`hash differs: ${sent} ${received}`);
@@ -160,6 +168,7 @@ async function run(line: (value: string) => void) {
         new RTCPeerConnection(configuration)) as unknown as CreatePeerConnection,
       random: crypto,
     });
+    void webrtc.closed.then((reason) => report(`CARRIER closed: ${reason}`));
     const params = { ...direct(), sessionId: webrtc.sessionId, directWsUrl: undefined };
     return { webrtc, params };
   };
