@@ -66,7 +66,9 @@ test("the end of the stream reads as no bytes and closes the tunnel for reuse", 
 });
 
 test("a stream that broke never reads as finished", async () => {
-  const { tunnel, reads } = await opened();
+  const { tunnel, reads, handle } = await opened();
+  // The second read ends in "no more bytes", not in an error of its own.
+  handle.close = async () => {};
   const first = tunnel.read();
   const second = tunnel.read();
   reads[0]!.reject(new NativeRefusal("broken"));
