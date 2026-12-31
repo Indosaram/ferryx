@@ -15,6 +15,7 @@ public class FerryxTerminalModule: Module {
       Events("onInput", "onPaste", "onGeometryChange")
 
       Prop("fontSize") { (view: TerminalView, size: Double) in view.setFontSize(size) }
+      Prop("optionAsMeta") { (view: TerminalView, meta: Bool?) in view.optionAsMeta = meta ?? false }
       Prop("theme") { (view: TerminalView, theme: ThemeProp) in
         view.setTheme(Theme(foreground: theme.foreground.cgColor, background: theme.background.cgColor, cursor: theme.cursor.cgColor))
       }

@@ -40,6 +40,12 @@ export type TerminalViewProps = ViewProps & {
   ref?: Ref<TerminalRef>;
   fontSize: number;
   theme: TerminalTheme;
+  /**
+   * iOS only, false unless set: Option on a hardware keyboard with a letter, digit or punctuation key is
+   * Meta (Escape before the key). Otherwise it types what the keyboard layout has there, such as @ or
+   * [ on a German one. Option with arrows is Meta either way.
+   */
+  optionAsMeta?: boolean;
   onInput: (event: NativeSyntheticEvent<TerminalInput>) => void;
   /**
    * The keyboard inserted text with line breaks in one piece, as its clipboard does, or the user pasted

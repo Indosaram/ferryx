@@ -243,18 +243,15 @@ public final class TerminalView: ExpoView, UITextInput {
 
   /// Marked text a keyboard has not yet turned into Japanese or Chinese. A Korean syllable is what the
   /// user typed, and Latin text that was sent as it was typed is the program's already.
-  private var unconverted: NSRange? {
-    guard let marked, !sink.pending.isEmpty, !isKorean(field.substring(with: marked)) else { return nil }
-    return marked
+  /// A word of a keyboard that converts nothing is what the user typed too.
+  private var holdsUnconverted: Bool {
+    guard let marked, !sink.pending.isEmpty, !isKorean(field.substring(with: marked)) else { return false }
+    return converts(language: keyboardLanguage(), deviceLanguages: deviceLanguages())
   }
 
   public override func resignFirstResponder() -> Bool {
-    // Unconverted text was never meant for the program, so losing focus drops it.
-    if let unconverted {
-      replace(unconverted, with: "")
-      marked = nil
-    }
-    press("")
+    // Unconverted text was never meant for the program, so losing focus drops what of it was not sent.
+    if holdsUnconverted { clearField() } else { press("") }
     return super.resignFirstResponder()
   }
 
@@ -328,20 +325,27 @@ public final class TerminalView: ExpoView, UITextInput {
     fieldEdited()
   }
 
-  /// Inserted text that has line breaks. One break is the Enter key, also after the text the keyboard
-  /// was composing. Anything else is pasted, and takes the place of what it was inserted over.
+  /// Inserted text that has line breaks. A bare break is the Enter key. So is one break after the word
+  /// the keyboard was composing, which it may have corrected while inserting it. Anything else is
+  /// pasted, as it may come from the clipboard and must not run by itself, and takes the place of what
+  /// it was inserted over.
   private func commitLines(_ text: String, over range: NSRange) {
     var head = Substring(text).unicodeScalars
     let last = head.popLast()
     if last == "\n" && head.last == "\r" { head.removeLast() }
     if last == "\n" || last == "\r" {
-      let composing = marked.map { field.substring(with: $0) } ?? ""
-      if head.isEmpty || head.elementsEqual(composing.unicodeScalars) { return press(enter) }
+      if head.isEmpty { return press(enter) }
+      if let marked, marked == range {
+        let word = String(head)
+        if word.unicodeScalars.elementsEqual(field.substring(with: marked).unicodeScalars) || !word.unicodeScalars.contains(where: \.properties.isWhitespace) {
+          replace(range, with: word)
+          return press(enter)
+        }
+      }
     }
     if range.length > 0 {
       replace(range, with: "")
       marked = nil
-      send(sink.update(field as String, open: field.length))
     }
     paste(text: text)
   }
@@ -473,14 +477,9 @@ public final class TerminalView: ExpoView, UITextInput {
     UIKeyCommand.inputEscape: "\u{1B}", UIKeyCommand.inputDelete: "\u{1B}[3~",
     UIKeyCommand.inputPageUp: "\u{1B}[5~", UIKeyCommand.inputPageDown: "\u{1B}[6~"
   ]
-  /// What Shift makes of the punctuation keys on a US keyboard, which UIKit does not tell.
-  private static let shifted: [String: String] = [
-    "`": "~", "-": "_", "=": "+", "[": "{", "]": "}", "\\": "|", ";": ":", "'": "\"", ",": "<", ".": ">", "/": "?"
-  ]
-
   private typealias Command = (input: String, flags: UIKeyModifierFlags)
 
-  private static let commands: [Command] = {
+  private static func commands(optionAsMeta: Bool) -> [Command] {
     let control: [UIKeyModifierFlags] = [.control, [.control, .shift]]
     let alternate: [UIKeyModifierFlags] = [.alternate, [.alternate, .shift]]
     let both: [UIKeyModifierFlags] = [[.control, .alternate], [.control, .alternate, .shift]]
@@ -497,21 +496,26 @@ public final class TerminalView: ExpoView, UITextInput {
     for input in ["\r", "\u{8}"] {
       for flags in modified { commands.append((input, flags)) }
     }
-    var characters: [String] = "abcdefghijklmnopqrstuvwxyz0123456789 ".map { String($0) }
-    characters.append(contentsOf: shifted.keys)
-    for input in characters {
+    // Option types what the keyboard layout has there, unless it is asked to be Meta.
+    let chorded = optionAsMeta ? control + alternate : control
+    for input in "abcdefghijklmnopqrstuvwxyz0123456789 ".map({ String($0) }) {
+      // What Shift makes of a digit is the layout's to say, which only the pressed key does.
+      let digit = input.first?.isNumber == true
       // Ctrl+Shift+C is left to the system, for copying.
-      for flags in control + alternate where input != "c" || flags != [.control, .shift] {
+      for flags in chorded where (input != "c" || flags != [.control, .shift]) && !(digit && flags.contains(.shift)) {
         commands.append((input, flags))
       }
     }
     return commands
-  }()
+  }
+
+  private static let plainCommands = commands(optionAsMeta: false)
+  private static let metaCommands = commands(optionAsMeta: true)
 
   public override var keyCommands: [UIKeyCommand]? {
     // Arrows, Tab and Esc choose among the candidates of a keyboard that is still converting.
-    if unconverted != nil { return [] }
-    return TerminalView.commands.map { key in
+    if holdsUnconverted { return [] }
+    return (optionAsMeta ? TerminalView.metaCommands : TerminalView.plainCommands).map { key in
       let command = UIKeyCommand(input: key.input, modifierFlags: key.flags, action: #selector(hardwareKey(_:)))
       command.wantsPriorityOverSystemBehavior = true
       return command
@@ -535,9 +539,36 @@ public final class TerminalView: ExpoView, UITextInput {
     default: break
     }
     if control && alternate { return }
-    let character = shift ? TerminalView.shifted[input] ?? input : input
-    if alternate { return press("\u{1B}" + (shift ? character.uppercased() : character)) }
+    if alternate { return press("\u{1B}" + (shift ? input.uppercased() : input)) }
     if input == "v" { return paste(nil) }
-    if let sequence = controlCharacter(character) { press(sequence) }
+    if let sequence = controlCharacter(input) { press(sequence) }
+  }
+
+  public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    let others = presses.filter { !chord($0) }
+    if !others.isEmpty { super.pressesBegan(others, with: event) }
+  }
+
+  /// Ctrl, or Option as Meta, with a key that has no command: punctuation, and digits with Shift. The
+  /// key says what its layout has there.
+  private func chord(_ pressed: UIPress) -> Bool {
+    guard !holdsUnconverted, let key = pressed.key, !key.modifierFlags.contains(.command) else { return false }
+    let control = key.modifierFlags.contains(.control)
+    let alternate = key.modifierFlags.contains(.alternate)
+    guard control != alternate, control || optionAsMeta else { return false }
+    // Shift shows only in what was typed, which Ctrl or Option may have turned into something else.
+    let typed = key.modifierFlags.contains(.shift) && isPrintable(key.characters) ? key.characters : key.charactersIgnoringModifiers
+    guard isPrintable(typed) else { return false }
+    if alternate {
+      press("\u{1B}" + typed)
+      return true
+    }
+    guard let sequence = controlCharacter(typed) else { return false }
+    press(sequence)
+    return true
+  }
+
+  private func isPrintable(_ text: String) -> Bool {
+    text.unicodeScalars.count == 1 && text.unicodeScalars.allSatisfy { (0x21...0x7E).contains($0.value) }
   }
 }

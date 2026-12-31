@@ -4,7 +4,7 @@ private const val DELETE = '\u007F'
 private const val NO_BREAK_SPACE = '\u00A0'
 
 /** The dots a Cheonjiin keyboard shows until the vowel they belong to is complete. */
-private const val CHEONJIIN_DOTS = "\u318D\u119E\u11A2"
+internal const val CHEONJIIN_DOTS = "\u318D\u119E\u11A2"
 
 private fun isUnfinished(char: Char) = isHangulLetter(char) || char in CHEONJIIN_DOTS
 
@@ -14,16 +14,22 @@ internal fun isKorean(text: String) = text.all { isUnfinished(it) || it in '가'
 private val CONVERTING = listOf("zh", "ja", "yue")
 
 /**
+ * Whether the keyboard turns Latin letters into others. A keyboard that names no language may be such a
+ * one if the user reads such a language.
+ */
+internal fun converts(language: String?, deviceLanguages: List<String>): Boolean {
+  val languages = if (language.isNullOrEmpty()) deviceLanguages else listOf(language)
+  return languages.any { tag -> CONVERTING.any(tag::startsWith) }
+}
+
+/**
  * Where the part a keyboard may still change starts, given its composing text from `composing` on.
  * Keyboards keep whole Latin words composing, but a program has to get every key as it is typed; a
- * correction reaches it as backspaces. Not so for keyboards that turn Latin letters into others. A
- * keyboard that names no language may be one of those if the user reads such a language.
+ * correction reaches it as backspaces. Not so for keyboards that turn Latin letters into others.
  */
 internal fun openWhileComposing(text: CharSequence, composing: Int, language: String?, deviceLanguages: List<String> = emptyList()): Int {
-  val languages = if (language.isNullOrEmpty()) deviceLanguages else listOf(language)
-  val converts = languages.any { tag -> CONVERTING.any(tag::startsWith) }
   val latin = (composing until text.length).all { text[it] in ' '..'~' }
-  return if (latin && !converts) text.length else composing
+  return if (latin && !converts(language, deviceLanguages)) text.length else composing
 }
 
 /**

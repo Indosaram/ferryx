@@ -10,6 +10,13 @@ func isKorean(_ text: String) -> Bool { text.unicodeScalars.allSatisfy { isUnfin
 /// Languages whose keyboards turn Latin letters into others.
 private let converting = ["zh", "ja", "yue"]
 
+/// Whether the keyboard turns Latin letters into others. A keyboard that names no language may be such a
+/// one if the user reads such a language.
+func converts(language: String?, deviceLanguages: [String]) -> Bool {
+  let languages = language.flatMap { $0.isEmpty ? nil : [$0] } ?? deviceLanguages
+  return languages.contains { tag in converting.contains { tag.hasPrefix($0) } }
+}
+
 /// The control character Ctrl makes of `character`, or nil where there is none.
 func controlCharacter(_ character: String) -> String? {
   let others: [String: UInt8] = [
@@ -21,13 +28,10 @@ func controlCharacter(_ character: String) -> String? {
 
 /// Where the part a keyboard may still change starts, in UTF-16, given its marked text from `marked` on.
 /// Keyboards may keep whole Latin words marked, but a program has to get every key as it is typed; a
-/// correction reaches it as backspaces. Not so for keyboards that turn Latin letters into others. A
-/// keyboard that names no language may be one of those if the user reads such a language.
+/// correction reaches it as backspaces. Not so for keyboards that turn Latin letters into others.
 func openWhileComposing(_ text: String, marked: Int, language: String?, deviceLanguages: [String] = []) -> Int {
-  let languages = language.flatMap { $0.isEmpty ? nil : [$0] } ?? deviceLanguages
-  let converts = languages.contains { tag in converting.contains { tag.hasPrefix($0) } }
   let latin = text.utf16.dropFirst(marked).allSatisfy { (0x20...0x7E).contains($0) }
-  return latin && !converts ? text.utf16.count : marked
+  return latin && !converts(language: language, deviceLanguages: deviceLanguages) ? text.utf16.count : marked
 }
 
 /// How much of `text`, in UTF-16, is settled when a Korean keyboard marks nothing as composing: it still

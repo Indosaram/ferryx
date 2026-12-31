@@ -239,19 +239,9 @@ class TerminalViewInputTest {
 
   @Test
   fun theKeyboardIsAskedNotToLearnWhatIsTyped() {
-    view.keyboardApp = { "com.google.android.inputmethod.latin" }
     val info = EditorInfo()
     view.onCreateInputConnection(info)
     assertNotEquals(0, info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
-  }
-
-  /** The flag makes Samsung Keyboard write a composed word twice, which only a device shows. */
-  @Test
-  fun samsungKeyboardIsNotGivenTheNoLearningFlag() {
-    view.keyboardApp = { "com.samsung.android.honeyboard" }
-    val info = EditorInfo()
-    view.onCreateInputConnection(info)
-    assertEquals(0, info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
   }
 
   /** What is left on the program's line after the bytes received so far. */

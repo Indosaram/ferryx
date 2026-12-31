@@ -6,7 +6,6 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.os.Build
-import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.Selection
@@ -36,8 +35,6 @@ private const val BLINK_MS = 530L
 /** Sent text the keyboard may look back at; typing without an Enter must not grow the field forever. */
 private const val MAX_CONTEXT = 1000
 
-private const val SAMSUNG_KEYBOARD = "com.samsung.android.honeyboard"
-
 /** Shows the screen the host sends and turns what a keyboard does into the characters to send back. */
 class TerminalView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
   private val onInput by EventDispatcher()
@@ -54,9 +51,6 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   internal var deviceLanguages: () -> List<String> = {
     val locales = resources.configuration.locales
     List(locales.size()) { locales[it].toLanguageTag() }
-  }
-  internal var keyboardApp: () -> String? = {
-    Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)?.substringBefore('/')
   }
   internal var unicodeOf: (KeyEvent, Int) -> Int = { event, meta -> event.getUnicodeChar(meta) }
 
@@ -230,8 +224,10 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   }
 
   /**
-   * Committed text that has line breaks. One break is the Enter key, also after the text the keyboard
-   * was composing. Anything else is pasted, and takes the place of what was composing.
+   * Committed text that has line breaks. A bare break is the Enter key. So is one break after the word
+   * the keyboard was composing, which it may have corrected while committing it. Anything else is
+   * pasted, as it may come from the clipboard and must not run by itself, and takes the place of what
+   * was composing.
    */
   internal fun commitLines(text: String) {
     val start = BaseInputConnection.getComposingSpanStart(field)
@@ -242,15 +238,20 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
       text.endsWith('\n') || text.endsWith('\r') -> text.dropLast(1)
       else -> null
     }
-    if (head != null && (head.isEmpty() || head == composing)) return press(ENTER)
+    if (head != null) {
+      val word = composing.isNotEmpty() && (head == composing || head.isNotEmpty() && head.none(Char::isWhitespace))
+      if (word) {
+        BaseInputConnection.removeComposingSpans(field)
+        field.replace(start, end, head)
+      }
+      if (word || head.isEmpty()) return press(ENTER)
+    }
     if (start >= 0) {
       BaseInputConnection.removeComposingSpans(field)
       field.delete(start, end)
-      send(sink.update(field.toString(), field.length))
-      clearField()
-      keyboard.restartInput(this)
     }
     paste(text)
+    if (start >= 0) keyboard.restartInput(this)
   }
 
   /** The keyboard changed [field]. */
@@ -299,10 +300,8 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
     info.imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_ENTER_ACTION or
       EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI
-    // What is typed into a terminal includes secrets. Samsung Keyboard is not told so: with this flag it
-    // no longer marks the word it composes again after a pause, and writes that word a second time
-    // (seen on an SM-N981N).
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && keyboardApp() != SAMSUNG_KEYBOARD) {
+    // What is typed into a terminal includes secrets.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       info.imeOptions = info.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
     }
     info.initialSelStart = Selection.getSelectionStart(field)
@@ -343,10 +342,11 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   private fun chord(keyCode: Int, event: KeyEvent): Boolean {
     val ctrl = event.isCtrlPressed
     if (ctrl && event.isAltPressed) return false
-    val char = when (keyCode) {
+    val char = when {
       // Letters and digits come from the key, so that they stay Latin on a Korean or Russian layout.
-      in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 'a' + (keyCode - KeyEvent.KEYCODE_A)
-      in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> '0' + (keyCode - KeyEvent.KEYCODE_0)
+      // What Shift makes of a digit is the layout's to say.
+      keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 'a' + (keyCode - KeyEvent.KEYCODE_A)
+      keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 && !event.isShiftPressed -> '0' + (keyCode - KeyEvent.KEYCODE_0)
       else -> unicodeOf(event, event.metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK).inv())
         .takeIf { it in 0x20..0x7E }?.toChar() ?: return false
     }
@@ -399,22 +399,25 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   override fun onFocusChanged(gained: Boolean, direction: Int, previous: Rect?) {
     super.onFocusChanged(gained, direction, previous)
-    if (!gained) {
-      dropUnconverted()
+    if (gained) return
+    if (holdsUnconverted()) {
+      clearField()
+      keyboard.restartInput(this)
+    } else {
       press("")
     }
   }
 
   /**
-   * Text a keyboard has not yet turned into Japanese or Chinese was never meant for the program, so
-   * losing focus drops it. A Korean syllable is what the user typed, and is sent.
+   * Whether the keyboard holds text it has not yet turned into Japanese or Chinese. That was never
+   * meant for the program, so losing focus drops what of it was not sent. A Korean syllable, or a word
+   * of a keyboard that converts nothing, is what the user typed.
    */
-  private fun dropUnconverted() {
+  private fun holdsUnconverted(): Boolean {
     val start = BaseInputConnection.getComposingSpanStart(field)
     val end = BaseInputConnection.getComposingSpanEnd(field)
-    if (start < 0 || sink.pending.isEmpty() || isKorean(field.substring(start, end))) return
-    BaseInputConnection.removeComposingSpans(field)
-    field.delete(start, end)
+    return start >= 0 && sink.pending.isNotEmpty() && !isKorean(field.substring(start, end)) &&
+      converts(keyboardLanguage(), deviceLanguages())
   }
 
   override fun onTouchEvent(event: MotionEvent) = gestures.onTouchEvent(event)
