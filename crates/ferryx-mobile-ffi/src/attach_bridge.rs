@@ -572,7 +572,9 @@ fn validate_machine(params: &StreamParams) -> Result<(), BridgeError> {
 /// Checks what a handshake binds to when the caller brings its own transport.
 pub fn validate_session(params: &StreamParams) -> Result<(), BridgeError> {
     validate_machine(params)?;
-    if !is_identifier(&params.session_id) {
+    // A machine names a WebRTC data channel session `fxw1|<uuid>`, and the handshake binds to all of it.
+    let id = &params.session_id;
+    if !is_identifier(id.strip_prefix("fxw1|").unwrap_or(id)) {
         return Err(BridgeError::InvalidRequest);
     }
     Ok(())
@@ -968,6 +970,22 @@ pub(crate) mod test_machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_data_channel_session_id_is_accepted_and_nothing_else_with_a_bar() {
+        let params = |session: &str| StreamParams {
+            machine_id: "m1".to_owned(),
+            session_id: session.to_owned(),
+            enrollment_epoch: "1".to_owned(),
+            pinned_machine_attach_public_key: String::new(),
+            relay_origin: None,
+            direct_ws_url: None,
+        };
+        assert!(validate_session(&params("fxw1|6f9619ff-8b86-4011-b42d-00c04fc964ff")).is_ok());
+        for bad in ["fxw1|", "fxw1|a|b", "a|b", "fxw1|../x/y"] {
+            assert!(validate_session(&params(bad)).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn the_identity_is_created_once_and_kept_private() {
