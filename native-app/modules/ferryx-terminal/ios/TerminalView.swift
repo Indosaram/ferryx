@@ -474,7 +474,7 @@ public final class TerminalView: ExpoView, UITextInput {
     UIKeyCommand.inputLeftArrow: "D", UIKeyCommand.inputHome: "H", UIKeyCommand.inputEnd: "F"
   ]
   private static let fixedKeys = [
-    UIKeyCommand.inputEscape: "\u{1B}", UIKeyCommand.inputDelete: "\u{1B}[3~",
+    UIKeyCommand.inputEscape: "\u{1B}",
     UIKeyCommand.inputPageUp: "\u{1B}[5~", UIKeyCommand.inputPageDown: "\u{1B}[6~"
   ]
   private typealias Command = (input: String, flags: UIKeyModifierFlags)
@@ -498,11 +498,11 @@ public final class TerminalView: ExpoView, UITextInput {
     }
     // Option types what the keyboard layout has there, unless it is asked to be Meta.
     let chorded = optionAsMeta ? control + alternate : control
-    for input in "abcdefghijklmnopqrstuvwxyz0123456789 ".map({ String($0) }) {
-      // What Shift makes of a digit is the layout's to say, which only the pressed key does.
-      let digit = input.first?.isNumber == true
+    for input in "abcdefghijklmnopqrstuvwxyz0123456789 `-=[]\\;',./".map({ String($0) }) {
+      // What Shift makes of a digit or of punctuation is the layout's to say, which only the pressed key does.
+      let layout = input != " " && input.first?.isLetter == false
       // Ctrl+Shift+C is left to the system, for copying.
-      for flags in chorded where (input != "c" || flags != [.control, .shift]) && !(digit && flags.contains(.shift)) {
+      for flags in chorded where (input != "c" || flags != [.control, .shift]) && !(layout && flags.contains(.shift)) {
         commands.append((input, flags))
       }
     }
@@ -545,12 +545,19 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-    let others = presses.filter { !chord($0) }
+    let others = presses.filter { !forwardDelete($0) && !chord($0) }
     if !others.isEmpty { super.pressesBegan(others, with: event) }
   }
 
-  /// Ctrl, or Option as Meta, with a key that has no command: punctuation, and digits with Shift. The
-  /// key says what its layout has there.
+  /// Backspace is `inputDelete` to a key command; the key that deletes forwards has no name there.
+  private func forwardDelete(_ pressed: UIPress) -> Bool {
+    guard !holdsUnconverted, let key = pressed.key, key.keyCode == .keyboardDeleteForward, !key.modifierFlags.contains(.command) else { return false }
+    press("\u{1B}[3~")
+    return true
+  }
+
+  /// Ctrl, or Option as Meta, with a key that has no command: digits and punctuation with Shift, and
+  /// characters of other layouts. The key says what its layout has there.
   private func chord(_ pressed: UIPress) -> Bool {
     guard !holdsUnconverted, let key = pressed.key, !key.modifierFlags.contains(.command) else { return false }
     let control = key.modifierFlags.contains(.control)

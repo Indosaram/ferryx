@@ -100,7 +100,7 @@ final class TerminalViewInputTests: XCTestCase {
   }
 
   func testOptionTypesWhatTheLayoutHasThere() {
-    for input in "abcdefghijklmnopqrstuvwxyz0123456789 " {
+    for input in "abcdefghijklmnopqrstuvwxyz0123456789 `-=[]\\;',./" {
       for flags in [[.alternate], [.alternate, .shift]] as [UIKeyModifierFlags] {
         XCTAssertFalse(key(String(input), flags), "Option+\(input) was taken from the layout")
       }
