@@ -8,6 +8,8 @@
 //! grant.
 use std::collections::{BTreeMap, BTreeSet};
 
+use ferryx_hub_work::store::{admit_part_in, apply_in, Context, NewGoal};
+use ferryx_hub_work::{BlockKind, BlockRef, Command, Dependency};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -18,12 +20,11 @@ use super::app_work::{requirements_from_call, MissingCheck};
 use super::orchestration::PlanPart;
 use super::run_queue::request_harness;
 use super::{
-    admit_in_tx, after_settle, goal_of, grant_json, insert_goal, insert_wait, lane_key_for,
-    Admission, AdmitRequest, AdmitTerms, RunState, SupervisorError, SupervisorGoal,
-    SupervisorRuntime, WaitKind,
+    admit_in_tx, after_settle, goal_of, lane_done_signals, Admission, AdmitRequest, AdmitTerms,
+    RunState, SupervisorError, SupervisorGoal, SupervisorRuntime,
 };
 use crate::goals::contract::RequirementSpec;
-use crate::storage::{now_rfc3339, WriteTx};
+use crate::storage::WriteTx;
 
 /// Why a plan was refused. Nothing was stored.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -287,25 +288,43 @@ pub async fn submit_plan(
         return Ok(admission);
     }
     let parent_id = admission.receipt.goal_id.clone();
-    let grant = grant_json(&parent)?;
-    let now = now_rfc3339();
+    let context = Context {
+        revocations: rt.revocations(),
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
     let goal_ids: BTreeMap<&str, String> = children
         .iter()
         .map(|child| (child.part.key.as_str(), child.goal_id.to_string()))
         .collect();
+    let blocks: Vec<_> = terms
+        .owner_hold
+        .iter()
+        .map(|detail| {
+            (
+                BlockKind::OwnerDecision,
+                Some(BlockRef::Code(detail.clone())),
+            )
+        })
+        .collect();
     for (position, child) in children.iter().enumerate() {
         let goal_id = child.goal_id.to_string();
-        let lane_key = lane_key_for(&child.goal_id);
-        insert_goal(
+        let done_signals = lane_done_signals(&child.request.requirements);
+        admit_part_in(
             &mut tx,
-            &child.request,
-            &goal_id,
-            &lane_key,
-            &grant,
-            None,
-            &now,
+            &context,
+            &NewGoal {
+                request: &child.request,
+                goal_id: child.goal_id,
+                source_message_id: &child.request.source_message_id,
+                done_signals: &done_signals,
+                session: None,
+                observed: false,
+                blocks: blocks.clone(),
+            },
         )
-        .await?;
+        .await
+        .map_err(SupervisorError::from)?;
         let write_scope = serde_json::to_string(&child.part.write_scope)
             .map_err(|error| SupervisorError::Invalid(format!("write scope: {error}")))?;
         sqlx::query(
@@ -326,40 +345,24 @@ pub async fn submit_plan(
             request_harness(&mut tx, &goal_id, harness, account).await?;
         }
     }
-    let supervisor_id = &parent.supervisor_id;
+    // A part waits on the parts it is after, the parent on every part.
     for child in &children {
         let goal_id = child.goal_id.to_string();
         let after: BTreeSet<&str> = child.part.after.iter().map(String::as_str).collect();
-        for key in &after {
-            insert_wait(
-                &mut tx,
-                supervisor_id,
-                &goal_id,
-                WaitKind::ChildGoal,
-                goal_ids.get(key).cloned(),
-                None,
-            )
-            .await?;
+        let waits = after
+            .iter()
+            .filter_map(|key| goal_ids.get(key))
+            .map(|on| (goal_id.as_str(), on))
+            .chain(std::iter::once((parent_id.as_str(), &goal_id)));
+        for (waiting, on) in waits {
+            let wait = Command::OpenBlock {
+                kind: BlockKind::ChildGoal,
+                reference: Some(BlockRef::Dependency(Dependency::Child(on.clone()))),
+            };
+            apply_in(&mut tx, &context, waiting, wait)
+                .await
+                .map_err(SupervisorError::from)?;
         }
-        insert_wait(
-            &mut tx,
-            supervisor_id,
-            &parent_id,
-            WaitKind::ChildGoal,
-            Some(goal_id.clone()),
-            None,
-        )
-        .await?;
-        match &terms.owner_hold {
-            Some(detail) => hold_new_goal(&mut tx, &goal_id, detail, &now).await?,
-            None if !after.is_empty() => {
-                wait_new_goal(&mut tx, &goal_id, after.len(), &now).await?
-            }
-            None => {}
-        }
-    }
-    if terms.owner_hold.is_none() {
-        wait_new_goal(&mut tx, &parent_id, children.len(), &now).await?;
     }
     tx.commit().await.map_err(SupervisorError::Sql)?;
     rt.changes().announce(&parent_id);
@@ -370,57 +373,6 @@ pub async fn submit_plan(
         after_settle(pool, rt, &parent_id, RunState::AwaitingOwner).await;
     }
     Ok(admission)
-}
-
-/// A goal of a new plan waits with its first instruction unsent, at the same revision.
-async fn wait_new_goal(
-    conn: &mut sqlx::SqliteConnection,
-    goal_id: &str,
-    pending: usize,
-    now: &str,
-) -> Result<(), SupervisorError> {
-    sqlx::query(
-        "UPDATE supervisor_goals SET run_state = ?, state_detail = ?, updated_at = ?
-         WHERE goal_id = ?",
-    )
-    .bind(RunState::WaitingChildren.as_str())
-    .bind(format!(
-        "{}: {pending} pending dependencies",
-        super::wakes::WAITING_ON
-    ))
-    .bind(now)
-    .bind(goal_id)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
-}
-
-/// The same end state admission leaves a held goal in.
-async fn hold_new_goal(
-    conn: &mut sqlx::SqliteConnection,
-    goal_id: &str,
-    detail: &str,
-    now: &str,
-) -> Result<(), SupervisorError> {
-    sqlx::query(
-        "UPDATE supervisor_goals SET run_state = ?, state_detail = ?, revision = 2, updated_at = ?
-         WHERE goal_id = ?",
-    )
-    .bind(RunState::AwaitingOwner.as_str())
-    .bind(detail)
-    .bind(now)
-    .bind(goal_id)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(
-        "UPDATE supervisor_dispatches SET state = 'superseded', updated_at = ?
-         WHERE goal_id = ? AND state = 'ready'",
-    )
-    .bind(now)
-    .bind(goal_id)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
 }
 
 /// One part of a plan as status reads show it.

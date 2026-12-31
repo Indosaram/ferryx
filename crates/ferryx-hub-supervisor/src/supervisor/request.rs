@@ -10,21 +10,18 @@
 //! or payload is refused before anything is read or written.
 //!
 //! Goal actions (`correct`, `pause`, `resume`, `cancel`, `approve`, `resolve_delivery`,
-//! `depend`) need `goalId` and `expectedRevision`, and the caller has to own the goal. Pause
-//! and cancel are separate owner holds: a pause gates unsent work and keeps the worker; a
-//! cancel ends the goal, cancels its own waits and fails the waits of parents on it (the wake scheduler
-//! turns that into `DEPENDENCY_FAILED`). It also stops the worker's live run when the adapter
-//! can reach agent control. A pause records the state it interrupted; a resume restores it or
-//! the state its facts moved to (see [`resume`]). `approve` releases an `awaiting_owner` hold
-//! under the grant the goal already has. It never widens that grant: more operations need a
-//! new submission with explicit owner choices. It switches a supervised goal to `full` for
-//! its remaining turns (reported as `modeChanged`). `resolve_delivery` is the owner's answer to
-//! a `delivery_uncertain` goal (see [`resolve_delivery`]): `delivered` or `not_delivered`; the
-//! uncertain dispatch itself is never transmitted again. Pause, resume, approve, correct and
-//! resolve_delivery each commit in one write transaction under the revision compare-and-set (a
-//! 409 writes nothing); `depend` checks the revision inside the wait's transaction.
+//! `depend`) need `goalId` and `expectedRevision`, and the caller has to own the goal. Each is
+//! one command of the work store (`ferryx_hub_work`), which commits it with everything it
+//! changes or writes nothing (a 409). A pause holds the goal and asks its live worker to stop; a
+//! resume lifts it. A cancel ends the goal and its open parts together. `approve` releases the
+//! holds it may under the grant the goal already has, never a wider one, and switches a
+//! supervised goal to `full` (reported as `modeChanged`). `resolve_delivery` is the owner's
+//! answer to a `delivery_uncertain` goal. `depend` checks the revision inside the wait's
+//! transaction.
 use std::sync::Arc;
 
+use ferryx_hub_work::store::{apply_in, load, open_blocks, Applied, Context, StoreError};
+use ferryx_hub_work::{BlockKind, BlockRef, Command, Phase, Refusal, RequestId, SendResolution};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -32,12 +29,12 @@ use sqlx::SqlitePool;
 use super::admission::{
     self, ActorContext, AdmissionError, AdoptSession, AdoptWork, OwnerChoices, SubmitWork,
 };
-use super::dispatcher::{GRANT_REVOKED, TURN_LIMIT};
+use super::dispatcher::TURN_LIMIT;
 use super::memory::{ForgetPayload, TeachPayload};
 use super::plan_parts::{self, PlanError};
 use super::wakes::{self, DependencyError};
 use super::{
-    execution_binding_of, goal_of, identity_of, waits_of, ChannelProvider, Receipt, RunState,
+    execution_binding_of, goal_of, identity_of, waits_of, ChannelProvider, RunState,
     SupervisorError, SupervisorGoal, SupervisorRuntime, WaitState, WaitTarget,
 };
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
@@ -53,21 +50,20 @@ pub const OWNER_PAUSED: &str = "OWNER_PAUSED";
 pub const OWNER_CANCELLED: &str = "OWNER_CANCELLED";
 /// `state_detail` prefix of an owner approval releasing a hold.
 pub const OWNER_APPROVED: &str = "OWNER_APPROVED";
-/// `state_detail` prefix of a goal whose worker asked a typed `lane_ask` question and the owner's
-/// correction answered it: the goal is `ready` again and the answer goes to the worker.
-pub const OWNER_ANSWERED: &str = "OWNER_ANSWERED";
-/// `state_detail` prefix of a goal a resume held because nothing could follow without the
-/// owner (no unsent instruction, no settled run to verify).
-pub const OWNER_DECISION_NEEDED: &str = "OWNER_DECISION_NEEDED";
-/// An approve that would release a goal with nothing to do next (409; nothing changes).
-pub const NOTHING_TO_RELEASE: &str = "NOTHING_TO_RELEASE";
 /// `state_detail` prefix after the owner confirmed an uncertain instruction reached the worker.
 pub const OWNER_CONFIRMED_DELIVERED: &str = "OWNER_CONFIRMED_DELIVERED";
 /// `state_detail` prefix after the owner confirmed an uncertain instruction was not typed.
 pub const OWNER_CONFIRMED_NOT_DELIVERED: &str = "OWNER_CONFIRMED_NOT_DELIVERED";
-/// Run id prefix of a run the owner confirmed but no observer attributed:
-/// `owner-confirmed:<request id>`.
-pub const OWNER_CONFIRMED_RUN_PREFIX: &str = "owner-confirmed:";
+/// `state_detail` prefix of a goal whose worker ended on a question and the owner's correction
+/// answered it: the goal is `ready` again and the answer goes to the worker.
+pub const OWNER_ANSWERED: &str = "OWNER_ANSWERED";
+/// `state_detail` prefix of a goal a resume held because nothing could follow without the
+/// owner (no unsent instruction, no settled run to verify).
+pub const OWNER_DECISION_NEEDED: &str = "OWNER_DECISION_NEEDED";
+/// An approve of a goal with nothing it can release (409; nothing changes).
+pub const NOTHING_TO_RELEASE: &str = "NOTHING_TO_RELEASE";
+/// An approve of a goal whose next instruction no longer fits in one send (409).
+pub const INSTRUCTION_TOO_LONG: &str = "INSTRUCTION_TOO_LONG";
 
 /// Longest correction or teach text.
 const MAX_TEXT_CHARS: usize = 64_000;
@@ -306,6 +302,7 @@ pub async fn handle(
         | Action::Resume
         | Action::Cancel
         | Action::Approve
+        | Action::Retry
         | Action::ResolveDelivery
         | Action::Depend => {
             let mut answer = goal_action(pool, context, &envelope, action).await?;
@@ -704,7 +701,7 @@ fn goal_payload(action: Action, value: &Value) -> Result<GoalPayload, RequestFai
             }
             GoalPayload::Reason(reason.reason)
         }
-        Action::Resume | Action::Approve => {
+        Action::Resume | Action::Approve | Action::Retry => {
             let _: EmptyPayload = payload(value)?;
             GoalPayload::Empty
         }
@@ -782,52 +779,49 @@ async fn goal_action(
             extra.insert("workerStop".into(), stop);
         }
         GoalPayload::Empty if action == Action::Resume => {
-            let restored = resume(
-                pool,
-                &context.runtime,
-                &goal,
-                expected,
-                &format!("resumed by {by}"),
-            )
-            .await?;
+            let restored = resume(pool, &context.runtime, &goal, expected, by).await?;
             extra.insert("restored".into(), json!(restored));
             let mut parts = Vec::new();
             for part in plan_parts::open_parts(pool, goal_id).await? {
                 if part.run_state == RunState::Paused {
-                    let resumed = resume(
-                        pool,
-                        &context.runtime,
-                        &part,
-                        part.revision,
-                        &format!("resumed by {by}"),
-                    )
-                    .await;
+                    let resumed = resume(pool, &context.runtime, &part, part.revision, by).await;
                     parts.push(part_result(&part.goal_id, resumed.map(drop)));
                 }
             }
             insert_parts(&mut extra, parts);
         }
+        GoalPayload::Empty if action == Action::Retry => {
+            retry(pool, &context.runtime, &goal, expected, by).await?;
+        }
         GoalPayload::Empty => {
+            // A plan held as a whole carries one hold; approving the parent releases it for
+            // the parts too, in the same transaction.
+            let parts: Vec<Value> = plan_parts::open_parts(pool, goal_id)
+                .await?
+                .into_iter()
+                .filter(|part| {
+                    part.run_state == RunState::AwaitingOwner
+                        && part.state_detail == goal.state_detail
+                })
+                .map(|part| part_result(&part.goal_id, Ok(())))
+                .collect();
             let mode_changed = approve(pool, &context.runtime, &goal, expected, by).await?;
             let grant = admission::goal_grant(pool, goal_id).await?;
             extra.insert("grant".into(), json!(grant));
             extra.insert("modeChanged".into(), json!(mode_changed));
-            // A plan held as a whole carries one hold; approving the parent releases it for
-            // the parts too.
-            let mut parts = Vec::new();
-            for part in plan_parts::open_parts(pool, goal_id).await? {
-                if part.run_state == RunState::AwaitingOwner
-                    && part.state_detail == goal.state_detail
-                {
-                    let approved = approve(pool, &context.runtime, &part, part.revision, by).await;
-                    parts.push(part_result(&part.goal_id, approved.map(drop)));
-                }
-            }
             insert_parts(&mut extra, parts);
         }
         GoalPayload::Resolve(outcome) => {
-            let resolved =
-                resolve_delivery(pool, &context.runtime, &goal, expected, outcome, by).await?;
+            let resolved = resolve_delivery(
+                pool,
+                &context.runtime,
+                &goal,
+                expected,
+                outcome,
+                by,
+                context.control.as_ref(),
+            )
+            .await?;
             extra.insert("outcome".into(), json!(outcome.as_str()));
             extra.insert("resolvedRequestId".into(), json!(resolved.uncertain));
             extra.insert("dispatchRequestId".into(), json!(resolved.resend));
@@ -905,10 +899,11 @@ async fn correct_parts(
     Ok(corrected)
 }
 
-/// Cancels `goal` at revision `expected` with `detail`, then stops its live run once through
-/// `control` (`None` reports `not_available`). The goal-control `cancel` action and the hub's
-/// own cancels (a cron goal whose job recovered by itself, `CRON_RECOVERED`) share this one
-/// path. Returns the worker stop's receipt.
+/// Cancels `goal` at revision `expected` with `detail`, its open parts with it in one
+/// transaction, then asks each live worker to stop through `control` (`None` reports
+/// `not_available`). The goal-control `cancel` action and the hub's own cancels (a cron goal
+/// whose job recovered by itself, `CRON_RECOVERED`) share this one path. A handed-over session
+/// is the owner's own and is never stopped. Returns the worker stop's receipt.
 pub async fn cancel_goal(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
@@ -917,20 +912,30 @@ pub async fn cancel_goal(
     detail: &str,
     control: Option<&Arc<dyn AgentControl>>,
 ) -> Result<Value, RequestFailure> {
-    // The parent first: cancelling its parts while it waits would hold it for a failed
-    // dependency.
-    let mut stop = cancel_one(pool, rt, goal, expected, detail, control).await?;
-    let mut parts = Vec::new();
-    for part in plan_parts::open_parts(pool, &goal.goal_id).await? {
-        parts.push(
-            match cancel_one(pool, rt, &part, part.revision, detail, control).await {
-                Ok(stop) => json!({"goalId": part.goal_id, "workerStop": stop}),
-                Err(failure) => part_result(&part.goal_id, Err(failure)),
-            },
-        );
+    let goal_id = goal.goal_id.as_str();
+    let parts = plan_parts::open_parts(pool, goal_id).await?;
+    let mut tx = pool.begin_write().await?;
+    let cancel = Command::Cancel {
+        revision: revision_of(expected),
+        cancelled_with: Vec::new(),
+    };
+    let applied = command_in(&mut tx, rt, goal_id, cancel)
+        .await
+        .map_err(|error| refused(goal, expected, error))?;
+    for work in applied.goals.iter().filter(|w| w.phase == Phase::Cancelled) {
+        note_in(&mut tx, &work.goal_id, detail).await?;
     }
-    if let (false, Some(fields)) = (parts.is_empty(), stop.as_object_mut()) {
-        fields.insert("parts".into(), Value::Array(parts));
+    tx.commit().await?;
+    // The run queue stops a hub run when it hears of the cancel.
+    announce(rt, &applied);
+    let mut stop = stop_worker(pool, control, &applied, goal_id, "cancel").await?;
+    let mut stops = Vec::new();
+    for part in parts {
+        let stopped = stop_worker(pool, control, &applied, &part.goal_id, "cancel").await?;
+        stops.push(json!({"goalId": part.goal_id, "workerStop": stopped}));
+    }
+    if let (false, Some(fields)) = (stops.is_empty(), stop.as_object_mut()) {
+        fields.insert("parts".into(), Value::Array(stops));
     }
     Ok(stop)
 }
@@ -960,38 +965,87 @@ pub(crate) async fn cancel_failed_goal(
     Ok(())
 }
 
-async fn cancel_one(
-    pool: &SqlitePool,
+/// Runs one owner command through the work store, inside the caller's write transaction.
+pub(super) async fn command_in(
+    conn: &mut sqlx::SqliteConnection,
     rt: &SupervisorRuntime,
-    goal: &SupervisorGoal,
-    expected: i64,
-    detail: &str,
-    control: Option<&Arc<dyn AgentControl>>,
-) -> Result<Value, RequestFailure> {
-    let goal_id = goal.goal_id.as_str();
-    let live = live_run(pool, goal_id).await?;
-    let mut tx = pool.begin_write().await?;
-    let cancelled = super::transition_goal_in(
-        &mut tx,
-        rt,
-        goal_id,
-        expected,
-        goal.run_state,
-        RunState::Cancelled,
-        Some(detail),
-    )
-    .await?;
-    sqlx::query(
-        "UPDATE supervisor_goals SET held_from = NULL, held_detail = NULL WHERE goal_id = ?",
-    )
-    .bind(goal_id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    // The run queue stops a hub run when it hears of the cancel.
-    rt.changes().announce(goal_id);
+    goal_id: &str,
+    command: Command,
+) -> Result<Applied, StoreError> {
+    let context = Context {
+        revocations: rt.revocations(),
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    apply_in(conn, &context, goal_id, command).await
+}
+
+/// A revision as a command carries it; a negative one matches no goal.
+pub(super) fn revision_of(revision: i64) -> u64 {
+    u64::try_from(revision).unwrap_or(u64::MAX)
+}
+
+/// Why the store refused an owner command on `goal`, in the codes the adapters answer with.
+pub(super) fn refused(goal: &SupervisorGoal, expected: i64, error: StoreError) -> RequestFailure {
+    match error {
+        StoreError::Refused(Refusal::Stale) => SupervisorError::RevisionConflict {
+            goal_id: goal.goal_id.clone(),
+            expected,
+            actual: goal.revision,
+        }
+        .into(),
+        StoreError::Refused(Refusal::InvalidPhase(_)) => SupervisorError::GoalClosed {
+            goal_id: goal.goal_id.clone(),
+            state: goal.run_state,
+        }
+        .into(),
+        StoreError::Refused(refusal) => {
+            RequestFailure::new("ILLEGAL_TRANSITION", refusal.to_string())
+        }
+        other => SupervisorError::from(other).into(),
+    }
+}
+
+/// What the committed commands changed: every waiter hears of it.
+pub(super) fn announce(rt: &SupervisorRuntime, applied: &Applied) {
+    for work in &applied.goals {
+        rt.changes().announce(&work.goal_id);
+    }
     rt.poke_wakes();
-    Ok(stop_worker(control, live, goal_id, cancelled.revision).await)
+    rt.poke_dispatcher();
+}
+
+/// [`note_in`] for a release: only a goal nothing holds any more shows it; a remaining hold
+/// keeps saying what it is about.
+async fn note_released(
+    conn: &mut sqlx::SqliteConnection,
+    applied: &Applied,
+    detail: &str,
+) -> Result<(), sqlx::Error> {
+    for work in applied.goals.iter().filter(|w| w.blocks.is_empty()) {
+        // A run that already ended is checked, not run again: it keeps the words it always had.
+        let detail = if work.phase == Phase::Checking {
+            "TURN_SETTLED"
+        } else {
+            detail
+        };
+        note_in(conn, &work.goal_id, detail).await?;
+    }
+    Ok(())
+}
+
+/// The words the owner reads about the command he just gave. Nothing decides by them.
+pub(super) async fn note_in(
+    conn: &mut sqlx::SqliteConnection,
+    goal_id: &str,
+    detail: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")
+        .bind(detail)
+        .bind(goal_id)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// The owner's approval of a goal held in `awaiting_owner`, as the goal-control `approve`
@@ -1007,18 +1061,14 @@ pub async fn approve_goal(
     approve(pool, rt, goal, goal.revision, by).await.map(|_| ())
 }
 
-/// Owner resume of a paused goal, in one write transaction under the revision
-/// compare-and-set: the target is [`release_target`] with the pre-pause state as a tie
-/// breaker (an interrupted `awaiting_owner` hold is restored, a `verifying` detail kept). A
-/// legacy lane pause row left on the goal's lane (written before lane pauses of supervisor
-/// lanes became goal pauses) is cleared in the same transaction, or the dispatcher would hold
-/// the goal `LANE_PAUSED` again on its next claim.
+/// Owner resume of a paused goal: the pause blocks close and the goal goes on from the phase it
+/// was in, with whatever else holds it still open. Returns the run state it shows now.
 async fn resume(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
     expected: i64,
-    detail: &str,
+    by: &str,
 ) -> Result<&'static str, RequestFailure> {
     if goal.run_state != RunState::Paused {
         return Err(SupervisorError::StateConflict {
@@ -1030,57 +1080,12 @@ async fn resume(
     }
     let goal_id = goal.goal_id.as_str();
     let mut tx = pool.begin_write().await?;
-    let (held_from, held_detail): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT held_from, held_detail FROM supervisor_goals WHERE goal_id = ?")
-            .bind(goal_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let held_from = held_from
-        .as_deref()
-        .map(str::parse::<RunState>)
-        .transpose()?;
-    let restore_hold = (held_from == Some(RunState::AwaitingOwner))
-        .then(|| held_detail.clone().unwrap_or_else(|| detail.to_owned()));
-    let held_verifying = (held_from == Some(RunState::Verifying))
-        .then(|| held_detail.clone())
-        .flatten();
-    let (to, to_detail, requeue) =
-        match release_target(&mut tx, goal_id, restore_hold, held_verifying, detail).await? {
-            Release::To {
-                to,
-                detail,
-                requeue,
-            } => (to, detail, requeue),
-            // Nothing the goal could do next without the owner: held for an explicit decision.
-            Release::Hold(why) => (RunState::AwaitingOwner, why, false),
-        };
-    let moved = super::transition_goal_in(
-        &mut tx,
-        rt,
-        goal_id,
-        expected,
-        RunState::Paused,
-        to,
-        Some(&to_detail),
-    )
-    .await?;
-    if requeue {
-        requeue_unsent(&mut tx, goal_id, moved.revision).await?;
-    }
-    sqlx::query(
-        "UPDATE supervisor_goals SET held_from = NULL, held_detail = NULL WHERE goal_id = ?",
-    )
-    .bind(goal_id)
-    .execute(&mut *tx)
-    .await?;
-    clear_lane_pause(&mut tx, &goal.lane_key).await?;
-    let now = crate::storage::now_rfc3339();
-    sqlx::query("UPDATE lanes SET last_activity_at = ?, updated_at = ? WHERE key = ?")
-        .bind(&now)
-        .bind(&now)
-        .bind(&goal.lane_key)
-        .execute(&mut *tx)
-        .await?;
+    let command = Command::Resume {
+        revision: revision_of(expected),
+    };
+    let applied = command_in(&mut tx, rt, goal_id, command)
+        .await
+        .map_err(|error| refused(goal, expected, error))?;
     sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
         .bind(format!("{}{}", super::hold::QUIET_KEY, goal_id))
         .bind(chrono::Utc::now().timestamp().to_string()).execute(&mut *tx).await?;
@@ -1091,129 +1096,465 @@ async fn resume(
         .await?;
     // The released lane starts a fresh active stretch: a hold set again alerts its lead again.
     super::hold::clear_active_in(&mut tx, &goal.lane_key).await?;
-    tx.commit().await?;
-    // A release with nothing to do next holds the goal for the owner: that is a settle.
-    super::after_settle(pool, rt, goal_id, to).await;
-    rt.poke_wakes();
-    rt.poke_dispatcher();
-    Ok(to.as_str())
-}
-
-/// Where an owner release (resume, approve) takes a held goal.
-enum Release {
-    /// Move to `to` with `detail`; `requeue` queues the never-transmitted instruction again.
-    To {
-        to: RunState,
-        detail: String,
-        requeue: bool,
-    },
-    /// Nothing can follow without an owner decision; why.
-    Hold(String),
-}
-
-/// The state a held goal is released to, decided from what is true now, in this order:
-/// 1. a live run goes on: `running`;
-/// 2. an unresolved uncertain delivery stays the owner's: `delivery_uncertain`;
-/// 3. another dispatch still in flight (a claim not yet released, an accepted send) is
-///    `DISPATCH_IN_FLIGHT` (409), nothing changes, retry;
-/// 4. `restore_hold` (resume of a pause that interrupted `awaiting_owner`): that hold;
-/// 5. the latest instruction was never transmitted (ready, superseded by a hold, released
-///    by the dispatcher): `ready`, with it queued again;
-/// 6. pending waits: `waiting_children` / `waiting_event`;
-/// 7. the latest run settled: `verifying` (`TURN_SETTLED`, or `held_verifying`'s detail),
-///    exactly where the settle wake would have put it;
-/// 8. otherwise (no dispatch at all, or a delivery that never settled on the current
-///    generation, or an uncertain delivery the owner resolved): [`Release::Hold`]. A `ready`
-///    goal is never left without an intent; resending such an instruction is the owner's
-///    explicit `correct`.
-async fn release_target(
-    conn: &mut sqlx::SqliteConnection,
-    goal_id: &str,
-    restore_hold: Option<String>,
-    held_verifying: Option<String>,
-    detail: &str,
-) -> Result<Release, RequestFailure> {
-    let uncertain: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches d
-            JOIN supervisor_execution_bindings b ON b.goal_id = d.goal_id AND b.generation = d.generation
-            WHERE d.goal_id = ? AND d.state = 'uncertain' AND d.owner_resolved_at IS NULL)",
-    )
-    .bind(goal_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    let pending: Vec<String> = sqlx::query_scalar(
-        "SELECT kind FROM supervisor_waits WHERE goal_id = ? AND state = 'pending'",
-    )
-    .bind(goal_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    let latest = latest_dispatch_state(&mut *conn, goal_id).await?;
-    let to = |to: RunState, detail: String, requeue: bool| Release::To {
-        to,
-        detail,
-        requeue,
-    };
-    // A plan's parent or a dependent part that never started keeps waiting, with its
-    // instruction queued again.
-    let waiting_plan: bool = !pending.is_empty()
-        && matches!(latest.as_deref(), Some("ready" | "superseded" | "released"))
-        && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM supervisor_goal_parts
-              WHERE child_goal_id = ?1 OR parent_goal_id = ?1)",
+    clear_lane_pause(&mut tx, &goal.lane_key).await?;
+    note_released(&mut tx, &applied, &format!("resumed by {by}")).await?;
+    // Nothing can follow without the owner: say so in the words he has always read.
+    for work in applied.goals.iter().filter(|work| {
+        let nothing = Some(BlockRef::NothingToSend);
+        work.blocks.iter().any(|block| block.reference == nothing)
+    }) {
+        let latest: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM supervisor_dispatches WHERE goal_id = ? ORDER BY id DESC LIMIT 1",
         )
-        .bind(goal_id)
-        .fetch_one(&mut *conn)
+        .bind(&work.goal_id)
+        .fetch_optional(&mut *tx)
         .await?;
-    Ok(if super::has_live_run(&mut *conn, goal_id).await? {
-        to(RunState::Running, detail.to_owned(), false)
-    } else if uncertain {
-        to(RunState::DeliveryUncertain, detail.to_owned(), false)
-    } else if let Some(request_id) = super::in_flight_dispatch(&mut *conn, goal_id).await? {
-        return Err(SupervisorError::DispatchInFlight {
-            goal_id: goal_id.to_owned(),
-            request_id,
+        note_in(
+            &mut tx,
+            &work.goal_id,
+            &format!(
+                "{OWNER_DECISION_NEEDED}: the goal has no unsent instruction and no settled run to verify (latest dispatch: {}); correct, then approve",
+                latest.as_deref().unwrap_or("none")
+            ),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    announce(rt, &applied);
+    Ok(applied
+        .goals
+        .first()
+        .map_or(RunState::Paused.as_str(), ferryx_hub_work::Work::run_state))
+}
+
+/// Releases every approvable hold of an `awaiting_owner` goal under the goal's existing grant,
+/// and the same hold of its open parts, in one transaction with the switch of each released
+/// lane to `full` (the dispatcher sends a non-full goal's turns only with the owner, so the
+/// approval is the owner's standing approval for the remaining turns; reported as
+/// `modeChanged`). A spent turn budget, a revoked grant that is still revoked and a hold an
+/// approval cannot release are refused and nothing changes. Returns whether the mode changed.
+async fn retry(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+    expected: i64,
+    by: &str,
+) -> Result<(), RequestFailure> {
+    let goal_id = goal.goal_id.as_str();
+    let command = Command::Retry {
+        revision: revision_of(expected),
+        grant_present: grant_present(pool, goal).await?,
+    };
+    let mut tx = pool.begin_write().await?;
+    let applied = command_in(&mut tx, rt, goal_id, command)
+        .await
+        .map_err(|error| match error {
+            StoreError::Refused(Refusal::GrantMissing) => RequestFailure::new(
+                "FORBIDDEN",
+                "a retry cannot restore a revoked grant".to_owned(),
+            ),
+            StoreError::Refused(Refusal::NotRetryable) => RequestFailure::new(
+                NOTHING_TO_RELEASE,
+                format!("there is nothing to retry: goal {goal_id} has no failed step"),
+            ),
+            other => refused(goal, expected, other),
+        })?;
+    // The checker's own backoff ends too, so a retry checks at once.
+    sqlx::query(
+        "UPDATE supervisor_goals SET verify_judge_failures = 0, verify_judge_retry_at_ms = NULL,
+                verify_judge_first_failed_at_ms = NULL, verify_judge_alerted_at_ms = NULL
+          WHERE goal_id = ?",
+    )
+    .bind(goal_id)
+    .execute(&mut *tx)
+    .await?;
+    note_released(&mut tx, &applied, &format!("retried by {by}")).await?;
+    tx.commit().await?;
+    announce(rt, &applied);
+    rt.poke_dispatcher();
+    Ok(())
+}
+
+async fn approve(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+    expected: i64,
+    by: &str,
+) -> Result<bool, RequestFailure> {
+    if goal.run_state != RunState::AwaitingOwner {
+        return Err(SupervisorError::StateConflict {
+            goal_id: goal.goal_id.clone(),
+            expected: RunState::AwaitingOwner,
+            actual: goal.run_state,
         }
         .into());
-    } else if let Some(hold) = restore_hold {
-        Release::Hold(hold)
-    } else if waiting_plan {
-        to(
-            RunState::WaitingChildren,
-            format!(
-                "{}: {} pending dependencies ({detail})",
-                wakes::WAITING_ON,
-                pending.len()
+    }
+    let goal_id = goal.goal_id.as_str();
+    let detail = goal.state_detail.as_deref().unwrap_or("");
+    let grant_present = grant_present(pool, goal).await?;
+    let mut tx = pool.begin_write().await?;
+    let blocks = open_blocks(&mut tx, goal_id)
+        .await
+        .map_err(SupervisorError::from)?;
+    if blocks.iter().any(|b| b.kind == BlockKind::LimitReached) {
+        return Err(RequestFailure::new(
+            TURN_LIMIT,
+            format!("the goal's turn budget is spent; an approval does not raise it: {detail}"),
+        ));
+    }
+    // On a failed run the store's approval is the retry, so an older app's button still works.
+    let command = Command::Approve {
+        revision: revision_of(expected),
+        grant_present,
+    };
+    let applied = command_in(&mut tx, rt, goal_id, command)
+        .await
+        .map_err(|error| match error {
+            StoreError::Refused(Refusal::GrantMissing) => RequestFailure::new(
+                "FORBIDDEN",
+                format!("an approval cannot restore a revoked grant: {detail}"),
             ),
-            true,
-        )
-    } else if matches!(latest.as_deref(), Some("ready" | "superseded" | "released")) {
-        to(RunState::Ready, detail.to_owned(), true)
-    } else if !pending.is_empty() {
-        let state = if pending.iter().any(|kind| kind == "child_goal") {
-            RunState::WaitingChildren
-        } else {
-            RunState::WaitingEvent
-        };
-        to(
-            state,
-            format!(
-                "{}: {} pending dependencies ({detail})",
-                wakes::WAITING_ON,
-                pending.len()
+            StoreError::Refused(Refusal::NotApprovable)
+                if blocks
+                    .iter()
+                    .any(|b| b.reference == Some(BlockRef::InstructionTooLong)) =>
+            {
+                RequestFailure::new(
+                    INSTRUCTION_TOO_LONG,
+                    format!(
+                        "the next instruction would exceed {} characters, so an approval \
+                         cannot send it; correct the goal instead",
+                        super::MAX_BODY_CHARS
+                    ),
+                )
+            }
+            StoreError::Refused(Refusal::NotApprovable) => RequestFailure::new(
+                NOTHING_TO_RELEASE,
+                format!("approving would leave the goal with nothing to do: {detail}"),
             ),
-            false,
+            other => refused(goal, expected, other),
+        })?;
+    let mut mode_changed = false;
+    for work in &applied.goals {
+        let lane: Option<(String, String)> = sqlx::query_as(
+            "SELECT g.lane_key, l.mode FROM supervisor_goals g
+               JOIN lane_goal l ON l.lane_key = g.lane_key WHERE g.goal_id = ?",
         )
-    } else if latest.as_deref() == Some("settled") {
-        to(
-            RunState::Verifying,
-            held_verifying.unwrap_or_else(|| wakes::TURN_SETTLED.to_owned()),
-            false,
+        .bind(&work.goal_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((lane_key, mode)) = lane {
+            if mode != GoalMode::Full.as_str() {
+                contract::set_mode_in(&mut tx, &lane_key, GoalMode::Full).await?;
+                mode_changed |= work.goal_id == goal_id;
+            }
+        }
+    }
+    note_released(&mut tx, &applied, &format!("{OWNER_APPROVED}: by {by}")).await?;
+    tx.commit().await?;
+    announce(rt, &applied);
+    Ok(mode_changed)
+}
+
+/// Whether what the dispatcher requires before it sends holds now: the supervisor's owner, a
+/// readable grant and the project's mapping on the target host.
+async fn grant_present(pool: &SqlitePool, goal: &SupervisorGoal) -> Result<bool, RequestFailure> {
+    let owner = identity_of(pool, &goal.owner_principal).await?;
+    if owner.is_none_or(|identity| identity.supervisor_id != goal.supervisor_id) {
+        return Ok(false);
+    }
+    if admission::goal_grant(pool, &goal.goal_id).await.is_err() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_project_hosts h
+           JOIN supervisor_execution_bindings b ON b.host_id = h.host_id
+          WHERE h.project_id = ? AND b.goal_id = ?)",
+    )
+    .bind(&goal.project_id)
+    .bind(&goal.goal_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// What an owner resolution of an uncertain delivery wrote.
+struct Resolved {
+    /// The uncertain dispatch the owner answered for. Never transmitted again.
+    uncertain: String,
+    /// The new dispatch carrying the same instruction (`not_delivered` only).
+    resend: Option<String>,
+}
+
+/// The owner's `not_delivered` answer for `goal`, at the revision it has now, when the command
+/// arrives; not necessarily the one of the message he answers.
+pub(crate) async fn resend_uncertain(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+    by: &str,
+) -> Result<(), RequestFailure> {
+    let control = super::owner_commands::agent_control();
+    resolve_delivery(
+        pool,
+        rt,
+        goal,
+        goal.revision,
+        DeliveryOutcome::NotDelivered,
+        by,
+        control.as_ref(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The owner's answer to a `delivery_uncertain` goal. `not_delivered` queues the instruction
+/// again, with any correction waiting on it, under a new request id and asks a worker that may
+/// still be live to stop; `delivered` sends nothing and has the run graded or watched.
+async fn resolve_delivery(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+    expected: i64,
+    outcome: DeliveryOutcome,
+    by: &str,
+    control: Option<&Arc<dyn AgentControl>>,
+) -> Result<Resolved, RequestFailure> {
+    let goal_id = goal.goal_id.as_str();
+    let mut tx = pool.begin_write().await?;
+    let current = super::require_goal(&mut tx, goal_id).await?;
+    super::check_revision(&current, expected)?;
+    if current.run_state != RunState::DeliveryUncertain {
+        return Err(SupervisorError::StateConflict {
+            goal_id: goal_id.to_owned(),
+            expected: RunState::DeliveryUncertain,
+            actual: current.run_state,
+        }
+        .into());
+    }
+    let nothing = || {
+        RequestFailure::new(
+            NOTHING_TO_RELEASE,
+            format!("goal {goal_id} has no unresolved uncertain delivery to answer for"),
         )
+    };
+    let work = load(&mut tx, goal_id)
+        .await
+        .map_err(SupervisorError::from)?;
+    let uncertain = work
+        .attempt()
+        .map(|d| request_id(goal_id, d.request))
+        .ok_or_else(nothing)?;
+    let command = Command::ResolveSend {
+        revision: revision_of(expected),
+        resolution: match outcome {
+            DeliveryOutcome::Delivered => SendResolution::Delivered,
+            DeliveryOutcome::NotDelivered => SendResolution::Resend,
+        },
+    };
+    let applied = command_in(&mut tx, rt, goal_id, command)
+        .await
+        .map_err(|error| match error {
+            StoreError::Refused(Refusal::InvalidCommand(_)) => nothing(),
+            StoreError::Refused(Refusal::NoWorkerSession) => RequestFailure::new(
+                NOTHING_TO_RELEASE,
+                format!("goal {goal_id} has no bound worker session to grade"),
+            ),
+            StoreError::Supervisor(SupervisorError::Invalid(_)) => {
+                RequestFailure::invalid(format!(
+                    "the resent instruction with the queued correction would exceed {} \
+                     characters; correct the goal instead",
+                    super::MAX_BODY_CHARS
+                ))
+            }
+            other => refused(goal, expected, other),
+        })?;
+    let queued = applied
+        .goals
+        .first()
+        .and_then(ferryx_hub_work::Work::ready)
+        .map(|d| request_id(goal_id, d.request));
+    let (resend, note) = match (outcome, queued) {
+        (DeliveryOutcome::NotDelivered, Some(queued)) => {
+            let note = format!(
+                "{OWNER_CONFIRMED_NOT_DELIVERED}: {uncertain} was not typed; {queued} carries \
+                 the same instruction (by {by})"
+            );
+            (Some(queued), note)
+        }
+        (DeliveryOutcome::NotDelivered, None) => (
+            None,
+            format!("{OWNER_CONFIRMED_NOT_DELIVERED}: {uncertain} was not typed (by {by})"),
+        ),
+        (DeliveryOutcome::Delivered, _) => (
+            None,
+            format!(
+                "{OWNER_CONFIRMED_DELIVERED}: {uncertain} reached the worker; its run is \
+                 graded, nothing is resent (by {by})"
+            ),
+        ),
+    };
+    note_released(&mut tx, &applied, &note).await?;
+    tx.commit().await?;
+    announce(rt, &applied);
+    stop_worker(pool, control, &applied, goal_id, "resend").await?;
+    Ok(Resolved { uncertain, resend })
+}
+
+fn request_id(goal_id: &str, request: RequestId) -> String {
+    super::dispatch_request_id(
+        goal_id,
+        i64::try_from(request.revision).unwrap_or(i64::MAX),
+        i64::from(request.ordinal),
+    )
+}
+
+/// A correction's queued intent, and whether it carries the never-transmitted instruction it
+/// replaced.
+struct Corrected {
+    request_id: String,
+    carried: bool,
+}
+
+/// Owner correction, in one transaction under the revision compare-and-set: the new
+/// requirements (when given) and the `Correct` command, which queues the corrected instruction
+/// (with the never-transmitted one in front of it) and answers a question a run ended on. An
+/// instruction over the body limit is refused before anything is written.
+async fn correct_goal(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+    expected: i64,
+    correct: &CorrectPayload,
+) -> Result<Corrected, RequestFailure> {
+    let goal_id = goal.goal_id.as_str();
+    let mut tx = pool.begin_write().await?;
+    let current = super::require_goal(&mut tx, goal_id).await?;
+    super::check_revision(&current, expected)?;
+    super::check_open(&current)?;
+    let work = load(&mut tx, goal_id)
+        .await
+        .map_err(SupervisorError::from)?;
+    let carried = work.latest.is_some_and(|latest| !latest.sent) && !work.awaits_replacement_text();
+    if let Some(requirements) = &correct.requirements {
+        let (mode, turn_limit): (String, i64) =
+            sqlx::query_as("SELECT mode, turn_limit FROM lane_goal WHERE lane_key = ?")
+                .bind(&goal.lane_key)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| RequestFailure::new("NOT_FOUND", "the goal has no contract"))?;
+        let mode: GoalMode = mode.parse()?;
+        let turn_limit = u32::try_from(turn_limit).unwrap_or(u32::MAX);
+        contract::set_contract_in(&mut tx, &goal.lane_key, requirements, mode, turn_limit).await?;
+    }
+    // A run that ended on a question waits for exactly this correction.
+    let answers = work
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::WorkerQuestion && b.reference.is_none());
+    let command = Command::Correct {
+        revision: revision_of(expected),
+        text: corrected_instruction(carried, current.revision + 1, correct),
+    };
+    let applied = command_in(&mut tx, rt, goal_id, command)
+        .await
+        .map_err(|error| match error {
+            StoreError::Supervisor(SupervisorError::Invalid(_)) => {
+                RequestFailure::invalid(format!(
+                    "the corrected instruction would exceed {} characters; shorten the \
+                     correction",
+                    super::MAX_BODY_CHARS
+                ))
+            }
+            other => refused(goal, expected, other),
+        })?;
+    let queued = applied
+        .goals
+        .first()
+        .and_then(ferryx_hub_work::Work::ready)
+        .map(|d| request_id(goal_id, d.request))
+        .ok_or_else(|| RequestFailure::new("INTERNAL", "the correction queued nothing"))?;
+    if answers {
+        let note = format!("{OWNER_ANSWERED}: the owner answered the worker's question");
+        note_released(&mut tx, &applied, &note).await?;
+    }
+    tx.commit().await?;
+    // A live hub run takes the correction now ([`super::run_queue`]).
+    announce(rt, &applied);
+    Ok(Corrected {
+        request_id: queued,
+        carried,
+    })
+}
+
+/// What a correction adds to the worker's instruction: the owner's words verbatim and the
+/// replacement requirements. The store puts the never-transmitted instruction it corrects
+/// (`carried`) in front of it.
+fn corrected_instruction(carried: bool, revision: i64, correct: &CorrectPayload) -> String {
+    let mut text = String::new();
+    text.push_str(&format!(
+        "Owner correction at goal revision {revision} (verbatim):\n{}\n",
+        correct.text.trim()
+    ));
+    if let Some(block) =
+        super::memory::task_only_block(&super::memory::split_task_only(&correct.text).1)
+    {
+        text.push_str(&format!("\n{block}\n"));
+    }
+    if let Some(requirements) = &correct.requirements {
+        text.push_str("\nThe requirements are now:\n");
+        for requirement in requirements {
+            text.push_str(&format!(
+                "- {}: {} (verified by: {})\n",
+                requirement.id.trim(),
+                requirement.text.trim(),
+                requirement.verifier.trim()
+            ));
+        }
+    }
+    text.push_str(if carried {
+        "\nThe correction overrides the instruction above where they conflict."
     } else {
-        Release::Hold(format!(
-            "{OWNER_DECISION_NEEDED}: the goal has no unsent instruction and no settled run to verify (latest dispatch: {}); correct, then approve",
-            latest.as_deref().unwrap_or("none")
-        ))
+        "\nApply it to the current work; it overrides earlier instructions where they conflict."
+    });
+    text
+}
+
+/// Stops the worker a committed command asked to stop, when it is a pane: the run queue stops
+/// its own runs.
+pub(super) async fn stop_worker(
+    pool: &SqlitePool,
+    control: Option<&Arc<dyn AgentControl>>,
+    applied: &Applied,
+    goal_id: &str,
+    why: &str,
+) -> Result<Value, RequestFailure> {
+    let none = json!({"state": "no_live_run"});
+    let asked = applied.stop_workers.iter().any(|(id, _)| id == goal_id);
+    let Some(work) = applied.goals.iter().find(|w| w.goal_id == goal_id && asked) else {
+        return Ok(none);
+    };
+    let Some(binding) = execution_binding_of(pool, goal_id).await? else {
+        return Ok(none);
+    };
+    let Some(session) = binding.provider_session_id else {
+        return Ok(none);
+    };
+    if super::run_queue::is_run_thread(pool, &session).await? {
+        return Ok(none);
+    }
+    let host = (binding.host_id != LOCAL_HOST_ID).then_some(binding.host_id);
+    let Some(control) = control else {
+        return Ok(json!({"state": "not_available", "sessionId": session,
+            "detail": "this process does not reach agent control; stop the worker explicitly"}));
+    };
+    let op = AgentOp::Stop {
+        session_id: session.clone(),
+        request_id: format!("{goal_id}-{why}-r{}", work.revision),
+    };
+    Ok(match control.execute(host.as_deref(), op).await {
+        Ok(_) => json!({"state": "sent", "sessionId": session}),
+        Err(error) => json!({"state": "failed", "sessionId": session, "detail": error.to_string()}),
     })
 }
 
@@ -1250,542 +1591,6 @@ async fn clear_lane_pause(
         .await?;
     }
     Ok(true)
-}
-
-/// State of the goal's latest dispatch row, if any.
-async fn latest_dispatch_state(
-    conn: &mut sqlx::SqliteConnection,
-    goal_id: &str,
-) -> Result<Option<String>, RequestFailure> {
-    Ok(sqlx::query_scalar(
-        "SELECT state FROM supervisor_dispatches WHERE goal_id = ? ORDER BY id DESC LIMIT 1",
-    )
-    .bind(goal_id)
-    .fetch_optional(&mut *conn)
-    .await?)
-}
-
-/// Releases an `awaiting_owner` hold under the goal's existing grant, in one write
-/// transaction: the compare-and-set to [`release_target`]'s state (`ready` with the
-/// never-transmitted intent queued again, or `verifying` when the hold came after a settled
-/// run, e.g. a verify-time `OWNER_APPROVAL_REQUIRED` or a model stop), and the lane mode
-/// switch to `full` (the dispatcher sends a non-full goal's turns only with the owner, so the
-/// approval is the owner's standing approval for this goal's remaining turns; reported as
-/// `modeChanged`). When nothing could follow the approval (no unsent instruction, no settled
-/// run to verify) it is refused `NOTHING_TO_RELEASE` (409): the owner sends a `correct`
-/// instead. A 409 changes nothing. Returns whether the mode changed.
-async fn approve(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    goal: &SupervisorGoal,
-    expected: i64,
-    by: &str,
-) -> Result<bool, RequestFailure> {
-    if goal.run_state != RunState::AwaitingOwner {
-        return Err(SupervisorError::StateConflict {
-            goal_id: goal.goal_id.clone(),
-            expected: RunState::AwaitingOwner,
-            actual: goal.run_state,
-        }
-        .into());
-    }
-    let detail = goal.state_detail.as_deref().unwrap_or("");
-    if detail.starts_with(GRANT_REVOKED) {
-        return Err(RequestFailure::new(
-            "FORBIDDEN",
-            format!("an approval cannot restore a revoked grant: {detail}"),
-        ));
-    }
-    if detail.starts_with(TURN_LIMIT) {
-        return Err(RequestFailure::new(
-            TURN_LIMIT,
-            format!("the goal's turn budget is spent; an approval does not raise it: {detail}"),
-        ));
-    }
-    let mut tx = pool.begin_write().await?;
-    let approved = format!("{OWNER_APPROVED}: by {by}");
-    let (to, to_detail, requeue) =
-        match release_target(&mut tx, &goal.goal_id, None, None, &approved).await? {
-            Release::To {
-                to,
-                detail,
-                requeue,
-            } => (to, detail, requeue),
-            Release::Hold(why) => {
-                return Err(RequestFailure::new(
-                    NOTHING_TO_RELEASE,
-                    format!("approving would leave the goal with nothing to do: {why}"),
-                ))
-            }
-        };
-    let moved = super::transition_goal_in(
-        &mut tx,
-        rt,
-        &goal.goal_id,
-        expected,
-        RunState::AwaitingOwner,
-        to,
-        Some(&to_detail),
-    )
-    .await?;
-    let mode: Option<String> = sqlx::query_scalar("SELECT mode FROM lane_goal WHERE lane_key = ?")
-        .bind(&goal.lane_key)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let mode_changed = mode.as_deref() != Some(GoalMode::Full.as_str());
-    if mode_changed {
-        contract::set_mode_in(&mut tx, &goal.lane_key, GoalMode::Full).await?;
-    }
-    if requeue {
-        requeue_unsent(&mut tx, &goal.goal_id, moved.revision).await?;
-    }
-    tx.commit().await?;
-    rt.poke_wakes();
-    rt.poke_dispatcher();
-    Ok(mode_changed)
-}
-
-/// Queues the goal's latest intent again at `revision` when it was never transmitted: an
-/// owner hold `superseded` it, or the dispatcher `released` its claim before transmitting
-/// (a pause during `dispatching`, a `SEND_REFUSED` hold). Nothing when an intent is already
-/// ready or the latest dispatch was transmitted. Inside the caller's transaction.
-async fn requeue_unsent(
-    conn: &mut sqlx::SqliteConnection,
-    goal_id: &str,
-    revision: i64,
-) -> Result<(), RequestFailure> {
-    let latest: Option<(String, String)> = sqlx::query_as(
-        "SELECT state, instruction FROM supervisor_dispatches WHERE goal_id = ?
-         ORDER BY id DESC LIMIT 1",
-    )
-    .bind(goal_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((state, instruction)) = latest else {
-        return Ok(());
-    };
-    if state != "superseded" && state != "released" {
-        return Ok(());
-    }
-    let generation = super::require_binding(&mut *conn, goal_id)
-        .await?
-        .generation;
-    super::insert_dispatch(
-        &mut *conn,
-        goal_id,
-        revision,
-        generation,
-        &instruction,
-        &crate::storage::now_rfc3339(),
-    )
-    .await?;
-    Ok(())
-}
-
-/// What an owner resolution of an uncertain delivery wrote.
-struct Resolved {
-    /// The uncertain dispatch the owner answered for. Never transmitted again.
-    uncertain: String,
-    /// The new dispatch carrying the same instruction (`not_delivered` only).
-    resend: Option<String>,
-}
-
-/// The owner's `not_delivered` answer for `goal`, at the revision it has now, when the command
-/// arrives; not necessarily the one of the message he answers.
-pub(crate) async fn resend_uncertain(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    goal: &SupervisorGoal,
-    by: &str,
-) -> Result<(), RequestFailure> {
-    resolve_delivery(
-        pool,
-        rt,
-        goal,
-        goal.revision,
-        DeliveryOutcome::NotDelivered,
-        by,
-    )
-    .await?;
-    Ok(())
-}
-
-/// The owner's answer to a `delivery_uncertain` goal, in one write transaction under the
-/// revision compare-and-set (a 409 writes nothing). It answers for the goal's unresolved
-/// uncertain dispatch on the current execution generation, the one in flight; every
-/// unresolved uncertain dispatch of the goal is marked owner-resolved (rows, codes and
-/// evidence kept) so none counts as in flight any more. Refused with `DISPATCH_IN_FLIGHT`
-/// while a dispatch is claimed, accepted or started (that is not uncertain), and with
-/// [`NOTHING_TO_RELEASE`] when there is no such uncertain dispatch.
-///
-/// - `not_delivered`: the owner saw that the worker never got it. The goal revision is bumped
-///   (any decision made before is fenced), the same instruction is queued as a new dispatch
-///   with its own request id at the new revision (followed by any correction queued while
-///   the delivery was uncertain, which the bump supersedes), and the goal moves to `ready`
-///   for the dispatcher. The uncertain dispatch's id is never transmitted again. A late
-///   start for it is still recorded ([`super::record_receipt`]): before the new dispatch is
-///   claimed it makes the old one the live run (the new claim is then `DISPATCH_IN_FLIGHT`),
-///   after the claim it is `RECEIPT_OUT_OF_ORDER` evidence only.
-/// - `delivered`: the owner saw that the worker got it. Nothing is sent. The dispatch is
-///   recorded settled on the bound session under the run id
-///   `owner-confirmed:<request id>` (or the run its evidence already names), so the settle
-///   wake grades it like any finished run: the goal moves to `verifying`, or to waiting while
-///   dependencies are pending. Grading still needs Ferryx's own checks and an idle pane; the
-///   owner's word proves no requirement.
-async fn resolve_delivery(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    goal: &SupervisorGoal,
-    expected: i64,
-    outcome: DeliveryOutcome,
-    by: &str,
-) -> Result<Resolved, RequestFailure> {
-    let goal_id = goal.goal_id.as_str();
-    let mut tx = pool.begin_write().await?;
-    let current = super::require_goal(&mut tx, goal_id).await?;
-    super::check_revision(&current, expected)?;
-    if current.run_state != RunState::DeliveryUncertain {
-        return Err(SupervisorError::StateConflict {
-            goal_id: goal_id.to_owned(),
-            expected: RunState::DeliveryUncertain,
-            actual: current.run_state,
-        }
-        .into());
-    }
-    let busy: Option<String> = sqlx::query_scalar(
-        "SELECT d.request_id FROM supervisor_dispatches d
-         JOIN supervisor_execution_bindings b
-           ON b.goal_id = d.goal_id AND b.generation = d.generation
-         WHERE d.goal_id = ? AND d.state IN ('claimed','accepted','started')
-         ORDER BY d.id LIMIT 1",
-    )
-    .bind(goal_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if let Some(request_id) = busy {
-        return Err(SupervisorError::DispatchInFlight {
-            goal_id: goal_id.to_owned(),
-            request_id,
-        }
-        .into());
-    }
-    let binding = super::require_binding(&mut tx, goal_id).await?;
-    let uncertain: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT request_id, instruction, run_id FROM supervisor_dispatches
-         WHERE goal_id = ? AND generation = ? AND state = 'uncertain'
-           AND owner_resolved_at IS NULL
-         ORDER BY id DESC LIMIT 1",
-    )
-    .bind(goal_id)
-    .bind(binding.generation)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((uncertain, instruction, recorded_run)) = uncertain else {
-        return Err(RequestFailure::new(
-            NOTHING_TO_RELEASE,
-            format!("goal {goal_id} has no unresolved uncertain delivery to answer for"),
-        ));
-    };
-    let now = crate::storage::now_rfc3339();
-    super::mark_uncertain_resolved(&mut tx, goal_id, &now).await?;
-    let resend = match outcome {
-        DeliveryOutcome::NotDelivered => {
-            // A correction queued while the delivery was uncertain is carried after the
-            // instruction it corrects, as a correction carries a never-transmitted original.
-            let queued: Option<String> = sqlx::query_scalar(
-                "SELECT instruction FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready'
-                 ORDER BY id DESC LIMIT 1",
-            )
-            .bind(goal_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let instruction = match queued {
-                Some(queued) => format!("{}\n\n{queued}", instruction.trim_end()),
-                None => instruction,
-            };
-            if instruction.chars().count() > super::MAX_BODY_CHARS {
-                return Err(RequestFailure::invalid(format!(
-                    "the resent instruction with the queued correction would exceed {} \
-                     characters; correct the goal instead",
-                    super::MAX_BODY_CHARS
-                )));
-            }
-            let revised = super::revise_goal_in(&mut tx, rt, goal_id, expected).await?;
-            let dispatch = super::insert_dispatch(
-                &mut tx,
-                goal_id,
-                revised.revision,
-                binding.generation,
-                &instruction,
-                &now,
-            )
-            .await?;
-            let detail = format!(
-                "{OWNER_CONFIRMED_NOT_DELIVERED}: {uncertain} was not typed; {} at revision {} \
-                 carries the same instruction (by {by})",
-                dispatch.request_id, revised.revision
-            );
-            super::transition_goal_in(
-                &mut tx,
-                rt,
-                goal_id,
-                revised.revision,
-                RunState::DeliveryUncertain,
-                RunState::Ready,
-                Some(&detail),
-            )
-            .await?;
-            Some(dispatch.request_id)
-        }
-        DeliveryOutcome::Delivered => {
-            let Some(session) = binding.provider_session_id else {
-                return Err(RequestFailure::new(
-                    NOTHING_TO_RELEASE,
-                    format!("goal {goal_id} has no bound worker session to grade"),
-                ));
-            };
-            let run_id =
-                recorded_run.unwrap_or_else(|| format!("{OWNER_CONFIRMED_RUN_PREFIX}{uncertain}"));
-            let settled = Receipt::Settled {
-                run_id,
-                provider_session_id: session,
-            };
-            super::validate_receipt(&settled)?;
-            if let super::AppliedReceipt::EvidenceOnly(error) =
-                super::apply_receipt(&mut tx, &uncertain, binding.generation, &settled).await?
-            {
-                return Err(error.into());
-            }
-            let pending: Vec<String> = sqlx::query_scalar(
-                "SELECT kind FROM supervisor_waits WHERE goal_id = ? AND state = 'pending'",
-            )
-            .bind(goal_id)
-            .fetch_all(&mut *tx)
-            .await?;
-            let to = if pending.is_empty() {
-                RunState::Verifying
-            } else if pending.iter().any(|kind| kind == "child_goal") {
-                RunState::WaitingChildren
-            } else {
-                RunState::WaitingEvent
-            };
-            let detail = format!(
-                "{OWNER_CONFIRMED_DELIVERED}: {uncertain} reached the worker; its run is graded, \
-                 nothing is resent (by {by})"
-            );
-            super::transition_goal_in(
-                &mut tx,
-                rt,
-                goal_id,
-                expected,
-                RunState::DeliveryUncertain,
-                to,
-                Some(&detail),
-            )
-            .await?;
-            None
-        }
-    };
-    tx.commit().await?;
-    rt.changes().announce(goal_id);
-    rt.poke_wakes();
-    rt.poke_dispatcher();
-    Ok(Resolved { uncertain, resend })
-}
-
-/// A correction's queued intent, and whether it carries the never-transmitted instruction it
-/// replaced.
-struct Corrected {
-    request_id: String,
-    carried: bool,
-}
-
-/// Owner correction, in one write transaction under the revision compare-and-set: the new
-/// requirements (when given), the revision bump that supersedes every unsent intent, and the
-/// corrected intent at the new revision. When the goal's latest intent was never transmitted
-/// (ready, superseded by a hold, or released), the corrected instruction carries it, so the
-/// worker gets the task and the correction together. An instruction over the body limit is
-/// refused before any write. A correction of a goal held `awaiting_owner` by its worker's
-/// typed `lane_ask` question answers that question: in the same transaction the goal becomes `ready`
-/// ([`OWNER_ANSWERED`]) so the answer is dispatched; every other hold is left as it is.
-async fn correct_goal(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    goal: &SupervisorGoal,
-    expected: i64,
-    correct: &CorrectPayload,
-) -> Result<Corrected, RequestFailure> {
-    let goal_id = goal.goal_id.as_str();
-    let mut tx = pool.begin_write().await?;
-    let current = super::require_goal(&mut tx, goal_id).await?;
-    super::check_revision(&current, expected)?;
-    super::check_open(&current)?;
-    let latest: Option<(String, String)> = sqlx::query_as(
-        "SELECT state, instruction FROM supervisor_dispatches WHERE goal_id = ?
-         ORDER BY id DESC LIMIT 1",
-    )
-    .bind(goal_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    // A claimed send is not carried: it may already be typed, and revise_goal_in fences it.
-    let original = latest
-        .filter(|(state, _)| matches!(state.as_str(), "ready" | "superseded" | "released"))
-        .map(|(_, instruction)| instruction);
-    let revision = current.revision + 1;
-    let instruction = corrected_instruction(original.as_deref(), revision, correct);
-    if instruction.chars().count() > super::MAX_BODY_CHARS {
-        return Err(RequestFailure::invalid(format!(
-            "the corrected instruction would exceed {} characters; shorten the correction",
-            super::MAX_BODY_CHARS
-        )));
-    }
-    if let Some(requirements) = &correct.requirements {
-        let (mode, turn_limit): (String, i64) =
-            sqlx::query_as("SELECT mode, turn_limit FROM lane_goal WHERE lane_key = ?")
-                .bind(&goal.lane_key)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| RequestFailure::new("NOT_FOUND", "the goal has no contract"))?;
-        let mode: GoalMode = mode.parse()?;
-        let turn_limit = u32::try_from(turn_limit).unwrap_or(u32::MAX);
-        contract::set_contract_in(&mut tx, &goal.lane_key, requirements, mode, turn_limit).await?;
-    }
-    // The same revision path as every owner correction (supersede, claimed-send fence).
-    let revised = super::revise_goal_in(&mut tx, rt, goal_id, expected).await?;
-    debug_assert_eq!(revised.revision, revision);
-    let now = revised.updated_at.clone();
-    let generation = super::require_binding(&mut tx, goal_id).await?.generation;
-    let dispatch =
-        super::insert_dispatch(&mut tx, goal_id, revision, generation, &instruction, &now).await?;
-    // A worker that asked a typed `lane_ask` question waits for exactly this: the owner's
-    // answer. The goal leaves that hold for `ready` at the corrected revision, so the answer goes
-    // out to the worker. Any other hold stays the owner's to release; a run still in flight or a
-    // hub that is not the holder leaves the hold too (the answer stays queued).
-    let answers_blocked = current.run_state == RunState::AwaitingOwner
-        && current
-            .state_detail
-            .as_deref()
-            .is_some_and(|detail| detail.starts_with(super::completion::WORKER_BLOCKED))
-        && crate::holder::is_holder_now()
-        && super::in_flight_dispatch(&mut tx, goal_id).await?.is_none();
-    if answers_blocked {
-        super::transition_goal_in(
-            &mut tx,
-            rt,
-            goal_id,
-            revision,
-            RunState::AwaitingOwner,
-            RunState::Ready,
-            Some(&format!(
-                "{OWNER_ANSWERED}: the owner answered the worker's question"
-            )),
-        )
-        .await?;
-    }
-    tx.commit().await?;
-    // A live hub run takes the correction now ([`super::run_queue`]).
-    rt.changes().announce(goal_id);
-    rt.poke_wakes();
-    rt.poke_dispatcher();
-    Ok(Corrected {
-        request_id: dispatch.request_id,
-        carried: original.is_some(),
-    })
-}
-
-/// The corrected worker instruction: the never-transmitted instruction it replaces (when
-/// there is one), the owner's correction verbatim, and the replacement requirements.
-fn corrected_instruction(
-    original: Option<&str>,
-    revision: i64,
-    correct: &CorrectPayload,
-) -> String {
-    let mut text = String::new();
-    if let Some(original) = original {
-        text.push_str(original.trim_end());
-        text.push_str("\n\n");
-    }
-    text.push_str(&format!(
-        "Owner correction at goal revision {revision} (verbatim):\n{}\n",
-        correct.text.trim()
-    ));
-    if let Some(block) =
-        super::memory::task_only_block(&super::memory::split_task_only(&correct.text).1)
-    {
-        text.push_str(&format!("\n{block}\n"));
-    }
-    if let Some(requirements) = &correct.requirements {
-        text.push_str("\nThe requirements are now:\n");
-        for requirement in requirements {
-            text.push_str(&format!(
-                "- {}: {} (verified by: {})\n",
-                requirement.id.trim(),
-                requirement.text.trim(),
-                requirement.verifier.trim()
-            ));
-        }
-    }
-    text.push_str(if original.is_some() {
-        "\nThe correction overrides the instruction above where they conflict."
-    } else {
-        "\nApply it to the current work; it overrides earlier instructions where they conflict."
-    });
-    text
-}
-
-/// `(host, session)` of the goal's started, unsettled run on its current generation.
-async fn live_run(
-    pool: &SqlitePool,
-    goal_id: &str,
-) -> Result<Option<(Option<String>, String)>, RequestFailure> {
-    let Some(binding) = execution_binding_of(pool, goal_id).await? else {
-        return Ok(None);
-    };
-    let Some(session) = binding.provider_session_id.clone() else {
-        return Ok(None);
-    };
-    // Not a pane: the run queue stops it.
-    if super::run_queue::is_run_thread(pool, &session).await? {
-        return Ok(None);
-    }
-    let started: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
-         WHERE goal_id = ? AND state = 'started' AND generation = ? AND provider_session_id = ?)",
-    )
-    .bind(goal_id)
-    .bind(binding.generation)
-    .bind(&session)
-    .fetch_one(pool)
-    .await?;
-    if !started {
-        return Ok(None);
-    }
-    let host = (binding.host_id != LOCAL_HOST_ID).then_some(binding.host_id);
-    Ok(Some((host, session)))
-}
-
-/// Stops a cancelled goal's live run once, after the cancel committed.
-async fn stop_worker(
-    control: Option<&Arc<dyn AgentControl>>,
-    live: Option<(Option<String>, String)>,
-    goal_id: &str,
-    revision: i64,
-) -> Value {
-    let Some((host, session)) = live else {
-        return json!({"state": "no_live_run"});
-    };
-    let Some(control) = control else {
-        return json!({"state": "not_available", "sessionId": session,
-            "detail": "this process does not reach agent control; stop the worker explicitly"});
-    };
-    let op = AgentOp::Stop {
-        session_id: session.clone(),
-        request_id: format!("{goal_id}-cancel-r{revision}"),
-    };
-    match control.execute(host.as_deref(), op).await {
-        Ok(_) => json!({"state": "sent", "sessionId": session}),
-        Err(error) => json!({"state": "failed", "sessionId": session, "detail": error.to_string()}),
-    }
 }
 
 /// The legacy lane pause (`SupervisorSetPaused`, remote `POST /supervisor/pause`) as an
@@ -1907,7 +1712,8 @@ pub async fn goal_receipt(pool: &SqlitePool, goal_id: &str) -> Result<Value, Req
         "updatedAt": goal.updated_at,
         "mode": mode,
         "turnLimit": turn_limit,
-        "turnsUsed": turns_used,
+        // Rework one past the limit only raises `limit_reached`; it was never a turn.
+        "turnsUsed": turns_used.map(|used| turn_limit.map_or(used, |limit| used.min(limit))),
         "grant": grant,
     }))
 }

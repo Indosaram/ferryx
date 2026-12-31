@@ -339,56 +339,59 @@ mod tests {
     use super::*;
     use crate::supervisor::{create_project, ensure_identity};
 
-    async fn insert_lane(pool: &SqlitePool, key: &str, status: &str) {
-        sqlx::query(
-            "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals,
-                    last_activity_at)
-             VALUES(?,?,?,?,?,?,?,?)",
-        )
-        .bind(key)
-        .bind(key)
-        .bind("lead")
-        .bind("/tmp/work")
-        .bind("lead")
-        .bind(status)
-        .bind("file marker")
-        .bind("2026-11-29T00:00:00Z")
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES(?,?)")
-            .bind(key)
-            .bind("2026-11-29T00:00:00Z")
-            .execute(pool)
+    /// A finished goal, admitted and ended through the store.
+    async fn insert_goal(pool: &SqlitePool) -> String {
+        let identity = crate::supervisor::ensure_identity(pool, "owner-1")
             .await
             .unwrap();
-    }
-
-    async fn insert_goal(pool: &SqlitePool, lane_key: &str) -> String {
-        let identity = ensure_identity(pool, "owner").await.unwrap();
-        let project = create_project(
+        let project = crate::supervisor::create_project(
             pool,
             &identity.supervisor_id,
-            "ferryx",
-            "github.com/example/ferryx",
+            "proj",
+            "github.com/example/proj",
         )
         .await
         .unwrap();
-        let goal_id = uuid::Uuid::new_v4().to_string();
-        sqlx::query(
-            "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
-                    owner_principal, run_state, revision, operation_grant, created_at, updated_at)
-             VALUES(?,?,?,?, 'owner', 'completed', 1, '[]', ?, ?)",
+        crate::supervisor::bind_project_host(pool, &project.project_id, "local", "/tmp/wt/.git")
+            .await
+            .unwrap();
+        let request = crate::supervisor::AdmitRequest {
+            supervisor_id: identity.supervisor_id,
+            owner_principal: "owner-1".into(),
+            source_adapter: crate::supervisor::ChannelProvider::CLI,
+            source_message_id: uuid::Uuid::new_v4().to_string(),
+            body: "seed".into(),
+            project_id: project.project_id,
+            channel_binding_id: None,
+            target: crate::supervisor::ExecutionTarget {
+                kind: crate::supervisor::ExecutionKind::Pty,
+                host_id: "local".into(),
+            },
+            title: "title".into(),
+            cwd: "/tmp/wt".into(),
+            instruction: "do it".into(),
+            requirements: vec![crate::goals::contract::RequirementSpec {
+                id: "r1".into(),
+                text: "it works".into(),
+                verifier: "owner".into(),
+            }],
+            mode: crate::goals::types::GoalMode::Full,
+            turn_limit: 2,
+            operation_grant: Vec::new(),
+        };
+        let goal_id = crate::supervisor::admit_request_with(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &request,
+            &crate::supervisor::AdmitTerms::default(),
         )
-        .bind(&goal_id)
-        .bind(&identity.supervisor_id)
-        .bind(&project.project_id)
-        .bind(lane_key)
-        .bind("2026-11-29T00:00:00Z")
-        .bind("2026-11-29T00:00:00Z")
-        .execute(pool)
         .await
-        .unwrap();
+        .unwrap()
+        .receipt
+        .goal_id;
+        ferryx_hub_work::testkit::put(pool, &goal_id, ferryx_hub_work::Phase::Done, &[])
+            .await
+            .unwrap();
         goal_id
     }
 
@@ -426,8 +429,7 @@ mod tests {
     #[tokio::test]
     async fn delivery_insert_cas_and_open_list() {
         let pool = crate::storage::memory().await.unwrap();
-        insert_lane(&pool, "sv-1", "verified_done").await;
-        let goal_id = insert_goal(&pool, "sv-1").await;
+        let goal_id = insert_goal(&pool).await;
 
         let mut conn = pool.acquire().await.unwrap();
         insert_delivery_in(&mut conn, &goal_id, Mode::Local, "abc123")

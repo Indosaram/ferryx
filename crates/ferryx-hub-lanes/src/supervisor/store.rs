@@ -13,7 +13,6 @@ use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use super::*;
-use crate::archive::sha256_hex;
 use crate::goals::contract::RequirementSpec;
 use crate::goals::types::{GoalMode, ProposalState};
 use crate::storage::{now_rfc3339, WriteTx};
@@ -47,15 +46,6 @@ pub struct DispatchRow {
     uncertain_at: Option<String>,
     owner_resolved_at: Option<String>,
     created_at: String,
-}
-
-/// An earlier admission of the same source message.
-pub struct Admitted {
-    supervisor_id: String,
-    owner_principal: String,
-    body_sha256: String,
-    current_revision: i64,
-    receipt: AdmissionReceipt,
 }
 
 /// A goal's automatic retries so far (`hub_meta`, JSON `{"count":n,"lastAt":"<rfc3339>"}`).

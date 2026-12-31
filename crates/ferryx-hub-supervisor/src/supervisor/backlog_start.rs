@@ -332,6 +332,7 @@ mod tests {
     use crate::supervisor::work_call::WorkToolHandler;
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
     use ferryx_hub_proto::supervisor::SubmitWork;
+    use ferryx_hub_work::{store, testkit, Attempt, BlockKind, Command, Phase};
 
     /// An owner with one project checked out at `/tmp/proj-1`, and that project's id.
     async fn owner_pool() -> (SqlitePool, String) {
@@ -358,35 +359,31 @@ mod tests {
     }
 
     async fn complete_goal(pool: &SqlitePool, goal_id: &str) {
-        sqlx::query(
-            "UPDATE lanes SET status = 'closed'
-              WHERE key = (SELECT lane_key FROM supervisor_goals WHERE goal_id = ?)",
-        )
-        .bind(goal_id)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
-            .bind(goal_id)
-            .execute(pool)
-            .await
-            .unwrap();
+        testkit::put(pool, goal_id, Phase::Done, &[]).await.unwrap();
     }
 
     async fn fail_goal(pool: &SqlitePool, goal_id: &str) {
         degrade(pool, goal_id, "DISPATCH_FAILED: worker exited").await;
     }
 
+    /// A goal stopped on a failed run, with the words its row would show.
     async fn degrade(pool: &SqlitePool, goal_id: &str, detail: &str) {
-        sqlx::query(
-            "UPDATE supervisor_goals SET run_state = 'degraded', state_detail = ?
-              WHERE goal_id = ?",
-        )
-        .bind(detail)
-        .bind(goal_id)
-        .execute(pool)
-        .await
-        .unwrap();
+        // A launch that failed on the setup shows `degraded`; a run that failed for good waits
+        // for the owner.
+        let kind = if detail.starts_with("RUN_FAILED") {
+            BlockKind::RunFailed
+        } else {
+            BlockKind::SetupMissing
+        };
+        testkit::put(pool, goal_id, Phase::Queued, &[(kind, None)])
+            .await
+            .unwrap();
+        sqlx::query("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")
+            .bind(detail)
+            .bind(goal_id)
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     /// One queued item, started: its id and its goal.
@@ -443,31 +440,8 @@ mod tests {
         let mut goal_id = first;
         for _ in 0..2 {
             // The dispatcher's own steps for a launch that failed: claim, hold, report.
-            let dispatch = crate::supervisor::ready_dispatches(&pool, 1)
-                .await
-                .unwrap()
-                .remove(0);
-            crate::supervisor::claim_dispatch(
-                &pool,
-                &rt,
-                &dispatch.request_id,
-                dispatch.goal_revision,
-                dispatch.generation,
-            )
-            .await
-            .unwrap();
-            let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-            crate::supervisor::transition_goal(
-                &pool,
-                &rt,
-                &goal_id,
-                goal.revision,
-                goal.run_state,
-                crate::supervisor::RunState::Degraded,
-                Some("DISPATCH_FAILED: nothing was sent"),
-            )
-            .await
-            .unwrap();
+            claim_ready(&pool, &rt).await;
+            degrade(&pool, &goal_id, "DISPATCH_FAILED: nothing was sent").await;
             crate::supervisor::after_settle(
                 &pool,
                 &rt,
@@ -492,22 +466,8 @@ mod tests {
         let rt = SupervisorRuntime::new();
         let (item_id, goal_id) = started_item(&pool, &rt).await;
         // The claim is taken, then the hub restarts before any start is confirmed.
-        let dispatch = crate::supervisor::ready_dispatches(&pool, 1)
-            .await
-            .unwrap()
-            .remove(0);
-        crate::supervisor::claim_dispatch(
-            &pool,
-            &rt,
-            &dispatch.request_id,
-            dispatch.goal_revision,
-            dispatch.generation,
-        )
-        .await
-        .unwrap();
-        crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
-            .await
-            .unwrap();
+        let dispatch = claim_ready(&pool, &rt).await;
+        lose_claims(&pool, &rt).await;
 
         for _ in 0..2 {
             crate::supervisor::goal_report::announce_uncertain(&pool)
@@ -549,21 +509,56 @@ mod tests {
         assert_eq!(item.state, backlog::State::Cancelled);
     }
 
-    /// Claims the one ready dispatch, as the dispatcher does before it launches.
+    /// Claims the one ready dispatch through the work store, as the dispatcher does before it
+    /// launches.
+    /// Every send in flight loses its answer, as a restart leaves it.
+    async fn lose_claims(pool: &SqlitePool, rt: &SupervisorRuntime) {
+        let sending: Vec<String> =
+            sqlx::query_scalar("SELECT goal_id FROM supervisor_dispatches WHERE state = 'claimed'")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        for goal_id in sending {
+            let mut conn = pool.acquire().await.unwrap();
+            let work = store::load(&mut conn, &goal_id).await.unwrap();
+            drop(conn);
+            let attempt = work.attempt().unwrap();
+            let lost = Command::SendUnknown {
+                attempt: Attempt {
+                    request: attempt.request,
+                    generation: attempt.generation,
+                    run_id: attempt.run_id.clone().unwrap(),
+                },
+                code: "CLAIM_UNCONFIRMED_AT_RESTART".to_owned(),
+            };
+            let context = store::Context {
+                revocations: rt.revocations(),
+                now_ms: chrono::Utc::now().timestamp_millis(),
+                delivery: None,
+            };
+            store::apply(pool, &context, &goal_id, lost).await.unwrap();
+        }
+    }
+
     async fn claim_ready(pool: &SqlitePool, rt: &SupervisorRuntime) -> crate::supervisor::Dispatch {
         let dispatch = crate::supervisor::ready_dispatches(pool, 1)
             .await
             .unwrap()
             .remove(0);
-        crate::supervisor::claim_dispatch(
-            pool,
-            rt,
-            &dispatch.request_id,
-            dispatch.goal_revision,
-            dispatch.generation,
-        )
-        .await
-        .unwrap()
+        let context = store::Context {
+            revocations: rt.revocations(),
+            now_ms: chrono::Utc::now().timestamp_millis(),
+            delivery: None,
+        };
+        let claim = Command::Claim {
+            run_id: format!("run-{}", dispatch.goal_id),
+            harness_id: "omo".to_owned(),
+            account_id: String::new(),
+        };
+        store::apply(pool, &context, &dispatch.goal_id, claim)
+            .await
+            .unwrap();
+        dispatch
     }
 
     #[tokio::test]
@@ -572,19 +567,26 @@ mod tests {
         let rt = SupervisorRuntime::new();
         let (_, goal_id) = started_item(&pool, &rt).await;
         let dispatch = claim_ready(&pool, &rt).await;
-        crate::supervisor::attach_session(&pool, &goal_id, dispatch.generation, "pane-1")
+        let mut conn = pool.acquire().await.unwrap();
+        let work = store::load(&mut conn, &dispatch.goal_id).await.unwrap();
+        drop(conn);
+        let attempt = work.attempt().unwrap();
+        let started = Command::Started {
+            attempt: Attempt {
+                request: attempt.request,
+                generation: attempt.generation,
+                run_id: attempt.run_id.clone().unwrap(),
+            },
+            session: "pane-1".to_owned(),
+        };
+        let context = store::Context {
+            revocations: rt.revocations(),
+            now_ms: chrono::Utc::now().timestamp_millis(),
+            delivery: None,
+        };
+        store::apply(&pool, &context, &dispatch.goal_id, started)
             .await
             .unwrap();
-        crate::supervisor::record_start(
-            &pool,
-            &rt,
-            &dispatch.request_id,
-            dispatch.generation,
-            "run-1",
-            "pane-1",
-        )
-        .await
-        .unwrap();
 
         // No agent control here, so the stop receipt is `not_available`.
         let reply = owner_commands::handle(&pool, &format!("cancel goal {goal_id}"))
@@ -602,9 +604,7 @@ mod tests {
         let rt = SupervisorRuntime::new();
         let (_, goal_id) = started_item(&pool, &rt).await;
         claim_ready(&pool, &rt).await;
-        crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
-            .await
-            .unwrap();
+        lose_claims(&pool, &rt).await;
 
         let reply = owner_commands::handle(&pool, &format!("cancel goal {goal_id}"))
             .await
@@ -614,7 +614,7 @@ mod tests {
             "{reply}"
         );
 
-        // A goal held because a restart could not stop its run.
+        // A run a restart could not confirm is the same unknown send, and warns the same way.
         backlog::add(&pool, &sample_work("unconfirmed"), 0, Some("m21:c1"))
             .await
             .unwrap();
@@ -624,23 +624,13 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let goal = goal_of(&pool, &held).await.unwrap().unwrap();
-        crate::supervisor::transition_goal(
-            &pool,
-            &rt,
-            &held,
-            goal.revision,
-            goal.run_state,
-            crate::supervisor::RunState::AwaitingOwner,
-            Some("RUN_UNCONFIRMED: run r1 may still be live and was not stopped"),
-        )
-        .await
-        .unwrap();
+        claim_ready(&pool, &rt).await;
+        lose_claims(&pool, &rt).await;
         let reply = owner_commands::handle(&pool, &format!("cancel goal {held}"))
             .await
             .unwrap();
         assert!(
-            reply.contains("may still be running") || reply.contains("직접 중지"),
+            reply.contains("first worker") || reply.contains("첫 작업자"),
             "{reply}"
         );
     }
@@ -663,9 +653,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
-                .await
-                .unwrap();
+            lose_claims(&pool, &rt).await;
             crate::supervisor::goal_report::announce_uncertain(&pool)
                 .await
                 .unwrap();
@@ -716,9 +704,7 @@ mod tests {
         for n in 0..12 {
             start(n).await;
         }
-        crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
-            .await
-            .unwrap();
+        lose_claims(&pool, &rt).await;
         for _ in 0..2 {
             crate::supervisor::goal_report::announce_uncertain(&pool)
                 .await
@@ -737,9 +723,7 @@ mod tests {
         );
 
         start(12).await;
-        crate::supervisor::reconcile_claims_after_restart(&pool, &rt)
-            .await
-            .unwrap();
+        lose_claims(&pool, &rt).await;
         crate::supervisor::goal_report::announce_uncertain(&pool)
             .await
             .unwrap();

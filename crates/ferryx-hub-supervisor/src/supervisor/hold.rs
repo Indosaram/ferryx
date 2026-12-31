@@ -1,9 +1,13 @@
 //! Confirmed hub-loop holds. Native worker backends must provide their own readback.
 pub use ferryx_hub_lanes::supervisor::hold::*;
+use ferryx_hub_work::Command;
 use sqlx::SqlitePool;
 
 use super::panel_contract::SessionRef;
-use super::request::{RequestContext, RequestFailure};
+use super::request::{
+    announce, command_in, note_in, refused, revision_of, stop_worker, RequestContext,
+    RequestFailure,
+};
 use super::{execution_binding_of, ExecutionKind, RunState, SupervisorGoal};
 use crate::storage::WriteTx;
 
@@ -44,21 +48,61 @@ pub async fn slack_thread_command(
         "SELECT key, status, lead_session_key FROM lanes WHERE thread_channel_id = ? AND status IN ('working', 'waiting') ORDER BY key",
     ).bind(&thread).fetch_all(&mut *tx).await.map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
     let mut changed = Vec::new();
+    let mut held = Vec::new();
     for (key, _status, lead) in lanes {
-        if crate::lanes::pause::pause_in(&mut tx, rt, &key, owner)
-            .await
-            .map_err(|error| RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}")))?
-        {
+        let paused = match goal_of_lane(&mut tx, &key).await? {
+            Some(goal) if goal.run_state == RunState::Paused => false,
+            Some(goal) => {
+                let pause = Command::Pause {
+                    revision: revision_of(goal.revision),
+                };
+                let applied = command_in(&mut tx, rt, &goal.goal_id, pause)
+                    .await
+                    .map_err(|error| refused(&goal, goal.revision, error))?;
+                note_in(&mut tx, &goal.goal_id, super::request::OWNER_PAUSED).await?;
+                held.push(applied);
+                true
+            }
+            None => crate::lanes::pause::pause_in(&mut tx, rt, &key, owner)
+                .await
+                .map_err(|error| {
+                    RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}"))
+                })?,
+        };
+        if paused {
             changed.push(format!("{key}:{lead}"));
         }
     }
     tx.commit()
         .await
         .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
+    let control = super::owner_commands::agent_control();
+    for applied in &held {
+        announce(rt, applied);
+        for (goal_id, _) in &applied.stop_workers {
+            stop_worker(pool, control.as_ref(), applied, goal_id, "hold").await?;
+        }
+    }
     Ok(changed)
 }
 
-/// Confirm the loop fence, preserve the interrupted state, then interrupt the live turn.
+/// The supervisor goal whose lane this is.
+async fn goal_of_lane(
+    conn: &mut sqlx::SqliteConnection,
+    lane_key: &str,
+) -> Result<Option<SupervisorGoal>, RequestFailure> {
+    let goal_id: Option<String> =
+        sqlx::query_scalar("SELECT goal_id FROM supervisor_goals WHERE lane_key = ?")
+            .bind(lane_key)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(match goal_id {
+        Some(goal_id) => Some(super::require_goal(conn, &goal_id).await?),
+        None => None,
+    })
+}
+
+/// Pauses the goal and asks its live worker to stop.
 pub async fn confirm(
     pool: &SqlitePool,
     context: &RequestContext,
@@ -77,60 +121,28 @@ pub async fn confirm(
         }
     }
     let mut tx = pool.begin_write().await?;
-    if let Err(error) = crate::lanes::pause::pause_in(
-        &mut tx,
-        &context.runtime,
-        &goal.lane_key,
-        context.adapter.as_str(),
-    )
-    .await
-    {
-        return Err(RequestFailure::new(
-            HOLD_UNCONFIRMED,
-            format!("not held: {error}"),
-        ));
-    }
-    super::transition_goal_in(
-        &mut tx,
-        &context.runtime,
-        &goal.goal_id,
-        goal.revision,
-        goal.run_state,
-        RunState::Paused,
-        Some(super::request::OWNER_PAUSED),
-    )
-    .await?;
-    sqlx::query("UPDATE supervisor_goals SET held_from = ?, held_detail = ? WHERE goal_id = ?")
-        .bind(goal.run_state.as_str())
-        .bind(&goal.state_detail)
-        .bind(&goal.goal_id)
-        .execute(&mut *tx)
-        .await?;
+    let pause = Command::Pause {
+        revision: revision_of(goal.revision),
+    };
+    let applied = command_in(&mut tx, &context.runtime, &goal.goal_id, pause)
+        .await
+        .map_err(|error| refused(goal, goal.revision, error))?;
+    note_in(&mut tx, &goal.goal_id, super::request::OWNER_PAUSED).await?;
     tx.commit().await?;
     // The run queue stops a hub run when it hears of the pause.
-    context.runtime.changes().announce(&goal.goal_id);
-    if let (Some(control), Some(binding)) = (&context.control, binding) {
-        if let Some(session_id) = binding.provider_session_id {
-            if goal.run_state == RunState::Running
-                && !super::run_queue::is_run_thread(pool, &session_id).await?
-            {
-                if let Err(error) = control
-                    .execute(
-                        Some(&binding.host_id),
-                        crate::agent_control::AgentOp::Stop {
-                            session_id,
-                            request_id: format!("{}-hold-r{}", goal.goal_id, goal.revision),
-                        },
-                    )
-                    .await
-                {
-                    // The confirmed loop fence remains set even when interruption fails.
-                    tracing::warn!(%error, goal = %goal.goal_id, "held worker interruption failed");
-                }
-            }
-        }
+    announce(&context.runtime, &applied);
+    let stop = stop_worker(
+        pool,
+        context.control.as_ref(),
+        &applied,
+        &goal.goal_id,
+        "hold",
+    )
+    .await?;
+    if stop["state"] == "failed" {
+        // The confirmed hold remains set even when interruption fails.
+        tracing::warn!(%stop, goal = %goal.goal_id, "held worker interruption failed");
     }
-    context.runtime.poke_wakes();
     Ok(())
 }
 
@@ -195,20 +207,51 @@ pub async fn session_overseen(
 /// and its active-stretch marker, so a lane held again alerts its lead again.
 pub async fn resume_slack_thread(
     pool: &SqlitePool,
+    rt: &super::SupervisorRuntime,
     channel: &str,
     thread_ts: &str,
-) -> crate::error::Result<Vec<String>> {
+) -> Result<Vec<String>, RequestFailure> {
     let thread = crate::lanes::threads::thread_ref(channel, thread_ts);
-    let keys: Vec<String> = sqlx::query_scalar("SELECT l.key FROM lanes l JOIN lane_pauses p ON p.lane_key=l.key AND p.resumed_at IS NULL WHERE l.thread_channel_id=? AND l.status IN ('working','waiting') ORDER BY l.key")
-        .bind(thread).fetch_all(pool).await?;
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT l.key FROM lanes l
+          WHERE l.thread_channel_id = ? AND l.status NOT IN ('closed','failed','verified_done')
+            AND (EXISTS(SELECT 1 FROM lane_pauses p WHERE p.lane_key = l.key AND p.resumed_at IS NULL)
+              OR EXISTS(SELECT 1 FROM supervisor_goals g
+                  WHERE g.lane_key = l.key AND g.run_state = 'paused'))
+          ORDER BY l.key",
+    )
+    .bind(thread)
+    .fetch_all(pool)
+    .await?;
     let mut resumed = Vec::new();
     for key in keys {
-        if crate::lanes::pause::resume(pool, &key).await? {
-            let mut tx = pool.begin_write().await?;
-            clear_active_in(&mut tx, &key).await?;
-            tx.commit().await?;
-            resumed.push(key);
+        let mut tx = pool.begin_write().await?;
+        let applied = match goal_of_lane(&mut tx, &key).await? {
+            Some(goal) => {
+                let resume = Command::Resume {
+                    revision: revision_of(goal.revision),
+                };
+                let applied = command_in(&mut tx, rt, &goal.goal_id, resume)
+                    .await
+                    .map_err(|error| refused(&goal, goal.revision, error))?;
+                Some(applied)
+            }
+            None => {
+                if !crate::lanes::pause::resume_in(&mut tx, &key)
+                    .await
+                    .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?
+                {
+                    continue;
+                }
+                None
+            }
+        };
+        clear_active_in(&mut tx, &key).await?;
+        tx.commit().await?;
+        if let Some(applied) = applied {
+            announce(rt, &applied);
         }
+        resumed.push(key);
     }
     Ok(resumed)
 }

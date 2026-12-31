@@ -410,7 +410,7 @@ pub fn tool_list() -> Vec<Value> {
             schema(
                 json!({"requestId": request_id, "projectId": {"type": "string"},
                 "goalId": {"type": "string"}, "expectedRevision": {"type": "integer"},
-                "action": {"type": "string", "enum": ["submit", "message", "adopt", "correct", "pause", "resume", "cancel", "approve", "resolve_delivery", "teach", "forget", "depend"]},
+                "action": {"type": "string", "enum": ["submit", "message", "adopt", "correct", "pause", "resume", "cancel", "approve", "retry", "resolve_delivery", "teach", "forget", "depend"]},
                 "payload": {"type": "object"}}),
                 &["requestId", "action", "payload"],
             ),

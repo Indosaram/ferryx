@@ -223,7 +223,9 @@ fn expected_phase(state: &str, latest: &str, run: &str, session: &str, held: boo
         ("uncertain" | "claimed" | "accepted", _) => Phase::Sending,
         ("started", _) => Phase::Running,
         (_, "ready") => Phase::Queued,
-        ("ready" | "superseded over ready" | "superseded" | "released", "verifying") => Phase::Queued,
+        ("ready" | "superseded over ready" | "superseded" | "released", "verifying") => {
+            Phase::Queued
+        }
         (_, "verifying") => Phase::Checking,
         ("ready" | "superseded over ready" | "superseded" | "released", _) => Phase::Queued,
         (_, "waiting_children" | "waiting_event") => Phase::Checking,

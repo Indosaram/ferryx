@@ -178,10 +178,10 @@ async fn thread_hold(
             Err(error) => format!("not held: {}", error.message),
         }
     } else {
-        match crate::supervisor::hold::resume_slack_thread(pool, chat, thread).await {
+        match crate::supervisor::hold::resume_slack_thread(pool, runtime, chat, thread).await {
             Ok(held) if held.is_empty() => "No held lanes in this thread to continue.".to_owned(),
             Ok(held) => format!("Continued lanes: {}.", names(held)),
-            Err(error) => format!("continue failed: {error}"),
+            Err(error) => format!("continue failed: {}", error.message),
         }
     })
 }

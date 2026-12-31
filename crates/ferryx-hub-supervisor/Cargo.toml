@@ -38,6 +38,7 @@ tracing = "0.1"
 url = "2.5.8"
 uuid = { version = "1", features = ["v4"] }
 ferryx-hub-lanes = { path = "../ferryx-hub-lanes" }
+ferryx-hub-work = { path = "../ferryx-hub-work" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", default-features = false, features = [
@@ -51,5 +52,6 @@ windows-sys = { version = "0.59", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+ferryx-hub-work = { path = "../ferryx-hub-work", features = ["test-support"] }
 ferryx-hub-lanes = { path = "../ferryx-hub-lanes", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

@@ -77,7 +77,7 @@ impl GoalView {
     pub fn new(contract: Contract, pending: Vec<PendingRevision>) -> Self {
         Self {
             mode: contract.mode,
-            turns_used: contract.turns_used,
+            turns_used: contract.turns_used.min(contract.turn_limit),
             turn_limit: contract.turn_limit,
             revision: contract.revision,
             requirements: contract

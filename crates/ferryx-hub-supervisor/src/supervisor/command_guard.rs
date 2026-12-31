@@ -1295,71 +1295,90 @@ mod tests {
         );
     }
 
-    async fn insert_goal_run(pool: &SqlitePool, goal_id: &str, run_id: &str, lane_key: &str) {
-        let now = "2026-12-26T00:00:00Z";
-        let supervisor = "11111111-1111-4111-8111-111111111111";
-        let project = "22222222-2222-4222-8222-222222222222";
-        sqlx::query(
-            "INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at)
-             VALUES(?, 'owner-1', ?)",
-        )
-        .bind(supervisor)
-        .bind(now)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at)
-             VALUES(?, ?, 'proj', 'repo', ?)",
-        )
-        .bind(project)
-        .bind(supervisor)
-        .bind(now)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals,
-                    last_activity_at)
-             VALUES(?, 'title', 'lead', '/tmp/wt', 'lead', 'working', 'file marker', ?)",
-        )
-        .bind(lane_key)
-        .bind(now)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, ?)")
-            .bind(lane_key)
-            .bind(now)
-            .execute(pool)
+    /// A goal whose run `run_id` is live, admitted and started through the store. Returns its
+    /// lane key.
+    async fn insert_goal_run(pool: &SqlitePool, goal_id: &str, run_id: &str) -> String {
+        use ferryx_hub_work::{store, Attempt, Command};
+
+        let identity = crate::supervisor::ensure_identity(pool, "owner-1")
             .await
             .unwrap();
-        sqlx::query(
-            "INSERT INTO supervisor_goals(
-                goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state,
-                created_at, updated_at
-             ) VALUES(?, ?, ?, ?, 'owner-1', 'running', ?, ?)",
+        let project = crate::supervisor::create_project(
+            pool,
+            &identity.supervisor_id,
+            "proj",
+            "github.com/example/proj",
         )
-        .bind(goal_id)
-        .bind(supervisor)
-        .bind(project)
-        .bind(lane_key)
-        .bind(now)
-        .bind(now)
-        .execute(pool)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO supervisor_goal_runs(
-                run_id, goal_id, attempt, harness_id, state, created_at
-             ) VALUES(?, ?, 1, 'author', 'running', ?)",
+        crate::supervisor::bind_project_host(pool, &project.project_id, "local", "/tmp/wt/.git")
+            .await
+            .unwrap();
+        let request = crate::supervisor::AdmitRequest {
+            supervisor_id: identity.supervisor_id,
+            owner_principal: "owner-1".into(),
+            source_adapter: crate::supervisor::ChannelProvider::CLI,
+            source_message_id: goal_id.to_owned(),
+            body: "seed".into(),
+            project_id: project.project_id,
+            channel_binding_id: None,
+            target: crate::supervisor::ExecutionTarget {
+                kind: crate::supervisor::ExecutionKind::Pty,
+                host_id: "local".into(),
+            },
+            title: "title".into(),
+            cwd: "/tmp/wt".into(),
+            instruction: "do it".into(),
+            requirements: vec![crate::goals::contract::RequirementSpec {
+                id: "r1".into(),
+                text: "it works".into(),
+                verifier: "owner".into(),
+            }],
+            mode: crate::goals::types::GoalMode::Full,
+            turn_limit: 2,
+            operation_grant: Vec::new(),
+        };
+        crate::supervisor::admit_request_with(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &request,
+            &crate::supervisor::AdmitTerms {
+                goal_id: Some(goal_id.parse().unwrap()),
+                ..Default::default()
+            },
         )
-        .bind(run_id)
-        .bind(goal_id)
-        .bind(now)
-        .execute(pool)
         .await
-        .unwrap();
+        .unwrap()
+        .receipt;
+        let revocations = Default::default();
+        let context = store::Context {
+            revocations: &revocations,
+            now_ms: chrono::Utc::now().timestamp_millis(),
+            delivery: None,
+        };
+        let claim = Command::Claim {
+            run_id: run_id.to_owned(),
+            harness_id: "author".to_owned(),
+            account_id: String::new(),
+        };
+        let applied = store::apply(pool, &context, goal_id, claim).await.unwrap();
+        let dispatch = applied.goals[0].attempt().unwrap();
+        let started = Command::Started {
+            attempt: Attempt {
+                request: dispatch.request,
+                generation: dispatch.generation,
+                run_id: run_id.to_owned(),
+            },
+            session: "seed-pane".to_owned(),
+        };
+        store::apply(pool, &context, goal_id, started)
+            .await
+            .unwrap();
+        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+            .bind(goal_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     #[tokio::test(start_paused = true)]
@@ -1419,7 +1438,7 @@ mod tests {
             let (main, wt) = (main_repo.to_str().unwrap(), tree.to_str().unwrap());
             git_sync(&main_repo, &["worktree", "add", "-b", "lane/own", wt]);
             let goal_id = uuid::Uuid::new_v4().to_string();
-            insert_goal_run(&pool, &goal_id, "own-run", "own").await;
+            let own_lane = insert_goal_run(&pool, &goal_id, "own-run").await;
             let guard = guarded(door, &pool, "own-run", wt);
             let token = guard.token.clone();
             // Without a worktree of its own the goal works in the checkout.
@@ -1428,8 +1447,9 @@ mod tests {
 
             sqlx::query(
                 "INSERT INTO lane_owned_worktrees(lane_key, path, state, repo, branch, origin_cwd)
-                 VALUES('own', ?, 'registered', ?, 'lane/own', ?)",
+                 VALUES(?, ?, 'registered', ?, 'lane/own', ?)",
             )
+            .bind(&own_lane)
             .bind(wt)
             .bind(main)
             .bind(main)
@@ -1512,7 +1532,7 @@ mod tests {
                 "local",
                 &[],
             );
-            let sent = crate::supervisor::admission::for_send(&pool, "own", &stored)
+            let sent = crate::supervisor::admission::for_send(&pool, &own_lane, &stored)
                 .await
                 .unwrap();
             assert!(sent.contains(&format!("Work folder: {wt}.")), "{sent}");
@@ -1539,7 +1559,7 @@ mod tests {
             assert_eq!(verdict(&plain_token, "gh pr merge 5").await, "allow");
 
             let goal_id = uuid::Uuid::new_v4().to_string();
-            insert_goal_run(&pool, &goal_id, "goal-run", "lane-1").await;
+            insert_goal_run(&pool, &goal_id, "goal-run").await;
             let goal_guard = guarded(door, &pool, "goal-run", "/tmp/wt");
             let goal_token = goal_guard.token.clone();
             for cmd in ["gh pr merge 5", "git push origin main"] {
@@ -1588,7 +1608,7 @@ mod tests {
             );
 
             let goal_id = uuid::Uuid::new_v4().to_string();
-            insert_goal_run(&pool, &goal_id, "goal-run-2", "lane-2").await;
+            insert_goal_run(&pool, &goal_id, "goal-run-2").await;
             let guard = guarded(door, &pool, "goal-run-2", wt_repo.to_str().unwrap());
             let token = guard.token.clone();
             let wt_cwd = wt_repo.to_str().unwrap();
@@ -1727,7 +1747,7 @@ mod tests {
             .await
             .unwrap();
         let goal_id = uuid::Uuid::new_v4().to_string();
-        insert_goal_run(&pool, &goal_id, "message-2", "lane-pane").await;
+        insert_goal_run(&pool, &goal_id, "message-2").await;
         let turn = Arc::new(Mutex::new(None));
         let worker = enrolled(pane_spec(&pool, "/tmp", Some(&goal_id), &turn));
         let other = enrolled(pane_spec(&pool, "/tmp", None, &turn));

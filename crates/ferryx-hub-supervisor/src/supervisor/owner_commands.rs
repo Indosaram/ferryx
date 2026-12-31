@@ -19,7 +19,7 @@ use super::delivery_report;
 use super::goal_delivery::{self, Mode};
 use super::owner_decision::{self, OwnerDecision};
 use super::questions;
-use super::run_queue::{RunQueue, RUN_UNCONFIRMED};
+use super::run_queue::RunQueue;
 use super::usage_limits::{self, Scope};
 use super::{RunState, SupervisorRuntime};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
@@ -789,18 +789,14 @@ async fn cancel_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
             &format!("There is no open goal {goal_id} to cancel."),
         ));
     };
-    let uncertain = goal.run_state == RunState::DeliveryUncertain;
-    // Read before the cancel replaces the detail: a run that could not be confirmed stopped at
-    // a restart has no worker the cancel can reach.
-    let unconfirmed = |goal: &super::SupervisorGoal| {
-        goal.state_detail
-            .as_deref()
-            .is_some_and(|detail| detail.starts_with(RUN_UNCONFIRMED))
-    };
+    // Read before the cancel closes the blocks: a send that was never confirmed has a worker
+    // the cancel may not reach.
     let parts = super::plan_parts::open_parts(pool, goal_id)
         .await
         .map_err(|error| failed(error.to_string()))?;
-    let unconfirmed_run = unconfirmed(&goal) || parts.iter().any(unconfirmed);
+    let uncertain = std::iter::once(&goal)
+        .chain(&parts)
+        .any(|goal| goal.run_state == RunState::DeliveryUncertain);
     let receipt = super::request::cancel_goal(
         pool,
         &SupervisorRuntime::current(),
@@ -819,12 +815,10 @@ async fn cancel_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
     let unstopped = |stop: &serde_json::Value| {
         matches!(stop["state"].as_str(), Some("failed" | "not_available"))
     };
-    let parts_unstopped = receipt["parts"].as_array().is_some_and(|parts| {
-        parts
-            .iter()
-            .any(|part| part["applied"] == false || unstopped(&part["workerStop"]))
-    });
-    if unstopped(&receipt) || parts_unstopped || unconfirmed_run {
+    let parts_unstopped = receipt["parts"]
+        .as_array()
+        .is_some_and(|parts| parts.iter().any(|part| unstopped(&part["workerStop"])));
+    if unstopped(&receipt) || parts_unstopped {
         reply.push(' ');
         reply.push_str(&crate::locale::text(
             "작업자를 중지하지 못해 아직 실행 중일 수 있으니 직접 중지해 주세요.",

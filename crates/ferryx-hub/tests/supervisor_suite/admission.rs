@@ -3,6 +3,7 @@
 //! launch nothing, a grant never exceeds what the request declared, adoption never widens a
 //! legacy goal, goals on one project start in their own worktrees, and every effect is fenced
 //! by the claim. Signals are awaited with a bounded deadline; nothing waits on wall-clock time.
+use ferryx_hub_work::{store, Command};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +49,67 @@ const BODY: &str = "Create result.txt containing READY. Run the verifier.";
 const PANE: &str = "pane-sv-1";
 /// Bound on every awaited signal. Reaching it fails the test; it never makes one pass.
 const DEADLINE: Duration = Duration::from_secs(10);
+
+async fn try_claim(
+    pool: &SqlitePool,
+    request_id: &str,
+) -> Result<store::Applied, store::StoreError> {
+    let goal_id: String =
+        sqlx::query_scalar("SELECT goal_id FROM supervisor_dispatches WHERE request_id = ?")
+            .bind(request_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let revocations = Default::default();
+    let context = store::Context {
+        revocations: &revocations,
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    let claim = Command::Claim {
+        run_id: format!("run-{goal_id}"),
+        harness_id: "omo".into(),
+        account_id: String::new(),
+    };
+    store::apply(pool, &context, &goal_id, claim).await
+}
+
+/// A held goal keeps its ready instruction, and nothing can claim or type it.
+async fn assert_gated(pool: &SqlitePool, request_id: &str) {
+    let claimed = try_claim(pool, request_id).await;
+    assert!(claimed.is_err(), "claimed under a block: {claimed:?}");
+}
+
+/// The owner's approval releases the hold: exactly one claim of the one instruction follows.
+async fn assert_one_claim_after_approval(pool: &SqlitePool, request_id: &str) {
+    let goal_id: String =
+        sqlx::query_scalar("SELECT goal_id FROM supervisor_dispatches WHERE request_id = ?")
+            .bind(request_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&goal_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let revocations = Default::default();
+    let context = store::Context {
+        revocations: &revocations,
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    let approve = Command::Approve {
+        revision: u64::try_from(revision).unwrap(),
+        grant_present: true,
+    };
+    store::apply(pool, &context, &goal_id, approve)
+        .await
+        .unwrap();
+    try_claim(pool, request_id).await.unwrap();
+    assert!(try_claim(pool, request_id).await.is_err());
+}
 
 async fn owner_pool() -> SqlitePool {
     let pool = ferryx_hub::storage::memory().await.unwrap();
@@ -858,8 +920,9 @@ async fn a_scope_beyond_the_grant_waits_for_the_owner_and_dispatches_nothing() {
     assert!(control.ops().is_empty());
     assert_eq!(
         dispatch_state(&pool, &held.receipt.dispatch_request_id).await,
-        "superseded"
+        "ready"
     );
+    assert_gated(&pool, &held.receipt.dispatch_request_id).await;
 
     // Only the owner's explicit choice widens a grant.
     let mut chosen = actor("m-pub-2", "Fix the docs and publish them to the site.");
@@ -1620,14 +1683,16 @@ async fn adopting_a_legacy_lane_keeps_its_terms_and_happens_once() {
     );
     assert_eq!(full.mode, GoalMode::Full);
     assert_eq!(full.turn_limit, DEFAULT_TURN_LIMIT);
-    assert_eq!(dispatcher.drain().await.len(), 1);
+    let drained = dispatcher.drain().await;
+    assert_eq!(drained.len(), 1);
     assert_eq!(
         sends(&control),
         vec![(
             None,
             PANE.to_owned(),
             full.receipt.dispatch_request_id.clone()
-        )]
+        )],
+        "{drained:?}"
     );
 
     // An off legacy goal and a lane the legacy path still drives are refused.
@@ -1783,8 +1848,9 @@ async fn an_unreadable_operation_grant_holds_the_goal_and_sends_nothing() {
     assert!(sends(&control).is_empty());
     assert_eq!(
         dispatch_state(&pool, &work.receipt.dispatch_request_id).await,
-        "superseded"
+        "ready"
     );
+    assert_gated(&pool, &work.receipt.dispatch_request_id).await;
     assert_eq!(
         run_state(&pool, &work.receipt.goal_id).await,
         RunState::AwaitingOwner
@@ -1930,10 +1996,12 @@ async fn an_adoption_rechecks_its_legacy_lane_inside_the_admission_transaction()
     assert_eq!(goal.state_detail.as_deref(), Some(detail.as_str()));
     assert_eq!(
         dispatch_state(&pool, &admission.receipt.dispatch_request_id).await,
-        "superseded"
+        "ready"
     );
+    assert_gated(&pool, &admission.receipt.dispatch_request_id).await;
     assert!(ready_dispatches(&pool, 16).await.unwrap().is_empty());
     assert!(supervisor_owns_lane(&pool, "busy").await.unwrap());
+    assert_one_claim_after_approval(&pool, &admission.receipt.dispatch_request_id).await;
 }
 
 /// The admission an adoption of legacy lane `lane_key` makes, as `adopt_work` builds it.

@@ -186,6 +186,7 @@ pub enum Action {
     Resume,
     Cancel,
     Approve,
+    Retry,
     ResolveDelivery,
     Teach,
     Forget,
@@ -208,6 +209,7 @@ impl Action {
             "resume" => Self::Resume,
             "cancel" => Self::Cancel,
             "approve" => Self::Approve,
+            "retry" => Self::Retry,
             "resolve_delivery" => Self::ResolveDelivery,
             "teach" => Self::Teach,
             "forget" => Self::Forget,
@@ -243,6 +245,7 @@ impl Action {
                 | Self::Resume
                 | Self::Cancel
                 | Self::Approve
+                | Self::Retry
                 | Self::ResolveDelivery
                 | Self::Depend
         )
@@ -277,6 +280,7 @@ pub fn status_for_code(code: &str) -> u16 {
         | "TURN_IN_FLIGHT"
         | "HARNESS_IN_USE"
         | NOTHING_TO_RELEASE
+        | "INSTRUCTION_TOO_LONG"
         | MEMORY_CONTENT_RETAINED
         | MEMORY_REFUSED
         | SUPERVISOR_OWNED

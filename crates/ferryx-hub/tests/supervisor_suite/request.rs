@@ -8,6 +8,8 @@ use sqlx::SqlitePool;
 use ferryx_hub::agent_control::{AgentOp, RecordingControl};
 use ferryx_hub::goals::contract::{contract_of, RequirementSpec};
 use ferryx_hub::goals::types::GoalMode;
+use ferryx_hub::supervisor::orchestration::PlanPart;
+use ferryx_hub::supervisor::plan_parts::submit_plan;
 use ferryx_hub::supervisor::request::{
     handle, parse_envelope, status_for_code, RequestContext, MEMORY_UNAVAILABLE,
 };
@@ -18,6 +20,10 @@ use ferryx_hub::supervisor::{
     ready_dispatches, record_receipt, transition_goal, waits_of, AdmitRequest, AdmitTerms,
     ChannelProvider, ExecutionKind, ExecutionTarget, Receipt, RunState, WaitState,
     DEFAULT_TURN_LIMIT,
+};
+use ferryx_hub_work::{
+    store, testkit, Attempt, BlockKind, BlockRef, Command, NotSentReason, Phase, RunFailure,
+    RunOutcome,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -167,7 +173,17 @@ async fn start_run(pool: &SqlitePool, goal_id: &str) -> String {
 }
 
 async fn start_run_on(pool: &SqlitePool, goal_id: &str, session: &str) -> String {
-    let (_, revision) = state(pool, goal_id).await;
+    let request_id = claim_on(pool, goal_id, session).await;
+    let started = Command::Started {
+        attempt: attempt(pool, goal_id).await,
+        session: session.into(),
+    };
+    apply(pool, goal_id, started).await;
+    request_id
+}
+
+/// Claims the ready instruction for `session` through the work store.
+async fn claim_on(pool: &SqlitePool, goal_id: &str, session: &str) -> String {
     let request_id: String = sqlx::query_scalar(
         "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready'",
     )
@@ -176,56 +192,72 @@ async fn start_run_on(pool: &SqlitePool, goal_id: &str, session: &str) -> String
     .await
     .unwrap();
     attach_session(pool, goal_id, 1, session).await.unwrap();
-    claim_dispatch(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        revision,
-        1,
-    )
-    .await
-    .unwrap();
-    confirm_claim_before_transmit(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-    )
-    .await
-    .unwrap();
-    record_receipt(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        &Receipt::Accepted,
-    )
-    .await
-    .unwrap();
-    let started = Receipt::Started {
-        run_id: "run-1".into(),
-        provider_session_id: session.into(),
-    };
-    record_receipt(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        &started,
-    )
-    .await
-    .unwrap();
-    transition_goal(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        goal_id,
-        revision,
-        RunState::Dispatching,
-        RunState::Running,
-        None,
-    )
-    .await
-    .unwrap();
+    apply(pool, goal_id, claim_command(goal_id)).await;
     request_id
+}
+
+fn claim_command(goal_id: &str) -> Command {
+    Command::Claim {
+        run_id: format!("run-{goal_id}"),
+        harness_id: "omo".into(),
+        account_id: String::new(),
+    }
+}
+
+async fn try_apply(
+    pool: &SqlitePool,
+    goal_id: &str,
+    command: Command,
+) -> Result<store::Applied, store::StoreError> {
+    let revocations = Default::default();
+    let context = store::Context {
+        revocations: &revocations,
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    store::apply(pool, &context, goal_id, command).await
+}
+
+async fn apply(pool: &SqlitePool, goal_id: &str, command: Command) {
+    try_apply(pool, goal_id, command).await.unwrap();
+}
+
+async fn attempt(pool: &SqlitePool, goal_id: &str) -> Attempt {
+    let mut conn = pool.acquire().await.unwrap();
+    let work = store::load(&mut conn, goal_id).await.unwrap();
+    let attempt = work.attempt().unwrap();
+    Attempt {
+        request: attempt.request,
+        generation: attempt.generation,
+        run_id: attempt.run_id.clone().unwrap(),
+    }
+}
+
+async fn open_blocks(pool: &SqlitePool, goal_id: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT kind FROM work_blocks WHERE goal_id = ? AND closed_at_ms IS NULL ORDER BY kind",
+    )
+    .bind(goal_id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Nothing can be claimed, so nothing is typed, while a block is open.
+async fn assert_gated(pool: &SqlitePool, goal_id: &str) {
+    assert!(!open_blocks(pool, goal_id).await.is_empty());
+    let claimed = try_apply(pool, goal_id, claim_command(goal_id)).await;
+    assert!(claimed.is_err(), "claimed under a block: {claimed:?}");
+}
+
+/// After the release exactly one instruction is claimed, and it cannot be claimed again.
+async fn assert_one_claim(pool: &SqlitePool, goal_id: &str) {
+    assert_eq!(ready_instructions(pool, goal_id).await.len(), 1);
+    apply(pool, goal_id, claim_command(goal_id)).await;
+    assert!(try_apply(pool, goal_id, claim_command(goal_id))
+        .await
+        .is_err());
+    assert!(ready_instructions(pool, goal_id).await.is_empty());
 }
 
 #[tokio::test]
@@ -297,14 +329,8 @@ async fn pause_and_resume_hold_unsent_work_and_requeue_it() {
         .as_str()
         .unwrap()
         .starts_with("OWNER_PAUSED"));
-    let ready: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready'",
-    )
-    .bind(&goal_id)
-    .fetch_one(&fixture.pool)
-    .await
-    .unwrap();
-    assert_eq!(ready, 0, "a pause gates unsent work");
+    // A pause blocks the unsent instruction; it does not supersede it.
+    assert_gated(&fixture.pool, &goal_id).await;
 
     // Stale revision: 409, and nothing changes.
     let before = fingerprint(&fixture.pool).await;
@@ -337,6 +363,7 @@ async fn pause_and_resume_hold_unsent_work_and_requeue_it() {
     .await
     .unwrap();
     assert_eq!(requeued, "Do p1.");
+    assert!(open_blocks(&fixture.pool, &goal_id).await.is_empty());
 
     // Resume of a goal that is not paused is a conflict, not a silent success.
     let again = handle(
@@ -347,6 +374,7 @@ async fn pause_and_resume_hold_unsent_work_and_requeue_it() {
     .await
     .unwrap_err();
     assert_eq!(again.code, "REVISION_CONFLICT");
+    assert_one_claim(&fixture.pool, &goal_id).await;
 }
 
 #[tokio::test]
@@ -361,9 +389,7 @@ async fn a_hold_is_reported_only_after_readback() {
     .await
     .unwrap();
     assert_eq!(receipt["hold"]["confirmed"], true);
-    let paused: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM lane_pauses WHERE lane_key = (SELECT lane_key FROM supervisor_goals WHERE goal_id = ?) AND resumed_at IS NULL)")
-        .bind(&goal_id).fetch_one(&fixture.pool).await.unwrap();
-    assert!(paused);
+    assert_eq!(open_blocks(&fixture.pool, &goal_id).await, ["owner_pause"]);
 }
 
 #[tokio::test]
@@ -630,44 +656,50 @@ async fn approve_releases_an_owner_hold_without_widening_the_grant() {
 async fn approve_cannot_restore_a_revoked_grant_or_raise_the_budget() {
     let fixture = fixture().await;
     let goal_id = admit(&fixture, "a2").await;
-    transition_goal(
+    testkit::put(
         &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
-        1,
-        RunState::Ready,
-        RunState::AwaitingOwner,
-        Some("GRANT_REVOKED: project is no longer mapped"),
+        Phase::Queued,
+        &[(BlockKind::GrantMissing, None)],
     )
     .await
     .unwrap();
+    set_host_mapping(&fixture, false).await;
     let before = fingerprint(&fixture.pool).await;
     let refused = handle(
         &fixture.pool,
         &context(OWNER),
-        goal_call("approve", &goal_id, 2, json!({})),
+        goal_call(
+            "approve",
+            &goal_id,
+            state(&fixture.pool, &goal_id).await.1,
+            json!({}),
+        ),
     )
     .await
     .unwrap_err();
     assert_eq!((refused.code.as_str(), refused.status), ("FORBIDDEN", 403));
     assert_eq!(fingerprint(&fixture.pool).await, before);
 
+    set_host_mapping(&fixture, true).await;
     let spent = admit(&fixture, "a3").await;
-    transition_goal(
+    testkit::put(
         &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         &spent,
-        1,
-        RunState::Ready,
-        RunState::AwaitingOwner,
-        Some("TURN_LIMIT: 20 of 20 turns are used"),
+        Phase::Queued,
+        &[(BlockKind::LimitReached, None)],
     )
     .await
     .unwrap();
     let refused = handle(
         &fixture.pool,
         &context(OWNER),
-        goal_call("approve", &spent, 2, json!({})),
+        goal_call(
+            "approve",
+            &spent,
+            state(&fixture.pool, &spent).await.1,
+            json!({}),
+        ),
     )
     .await
     .unwrap_err();
@@ -924,41 +956,19 @@ async fn ready_instructions(pool: &SqlitePool, goal_id: &str) -> Vec<String> {
 
 /// Claims the ready intent so the goal is `dispatching`, without transmitting it.
 async fn claim(pool: &SqlitePool, goal_id: &str) -> String {
-    let (_, revision) = state(pool, goal_id).await;
-    let request_id: String = sqlx::query_scalar(
-        "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready'",
-    )
-    .bind(goal_id)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    attach_session(pool, goal_id, 1, "pane-1").await.unwrap();
-    claim_dispatch(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        revision,
-        1,
-    )
-    .await
-    .unwrap();
-    request_id
+    claim_on(pool, goal_id, "pane-1").await
 }
 
-async fn settle(pool: &SqlitePool, request_id: &str) {
-    let settled = Receipt::Settled {
-        run_id: "run-1".into(),
-        provider_session_id: "pane-1".into(),
+async fn settle(pool: &SqlitePool, goal_id: &str) {
+    let command = Command::RunEnded {
+        attempt: attempt(pool, goal_id).await,
+        outcome: RunOutcome::Ok {
+            response: "done".into(),
+            waits: Vec::new(),
+        },
+        usage: None,
     };
-    record_receipt(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        request_id,
-        1,
-        &settled,
-    )
-    .await
-    .unwrap();
+    apply(pool, goal_id, command).await;
 }
 
 #[tokio::test]
@@ -974,7 +984,7 @@ async fn resume_after_the_run_settled_during_the_pause_goes_to_verifying() {
     )
     .await
     .unwrap();
-    settle(&fixture.pool, &request_id).await;
+    settle(&fixture.pool, &goal_id).await;
     let resumed = handle(
         &fixture.pool,
         &context(OWNER),
@@ -989,13 +999,7 @@ async fn resume_after_the_run_settled_during_the_pause_goes_to_verifying() {
         ready_instructions(&fixture.pool, &goal_id).await.is_empty(),
         "a settled run is not resent"
     );
-    let held: Option<String> =
-        sqlx::query_scalar("SELECT held_from FROM supervisor_goals WHERE goal_id = ?")
-            .bind(&goal_id)
-            .fetch_one(&fixture.pool)
-            .await
-            .unwrap();
-    assert_eq!(held, None, "the pre-pause state is cleared on resume");
+    assert!(open_blocks(&fixture.pool, &goal_id).await.is_empty());
 }
 
 #[tokio::test]
@@ -1019,7 +1023,7 @@ async fn resume_with_pending_waits_returns_to_waiting() {
     )
     .await
     .unwrap();
-    settle(&fixture.pool, &request_id).await;
+    settle(&fixture.pool, &parent).await;
     let resumed = handle(
         &fixture.pool,
         &context(OWNER),
@@ -1046,14 +1050,16 @@ async fn resume_requeues_an_intent_whose_claim_was_released_by_the_pause() {
     )
     .await
     .unwrap();
-    // The dispatcher's pre-transmit check sees the moved revision and releases the claim.
-    assert!(confirm_claim_before_transmit(
+    // The dispatcher finds the pause before it types and takes the claim back.
+    apply(
         &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id
+        &goal_id,
+        Command::NotSent {
+            attempt: attempt(&fixture.pool, &goal_id).await,
+            reason: NotSentReason::Revoked,
+        },
     )
-    .await
-    .is_err());
+    .await;
     let released: String =
         sqlx::query_scalar("SELECT state FROM supervisor_dispatches WHERE request_id = ?")
             .bind(&request_id)
@@ -1097,31 +1103,24 @@ async fn approve_requeues_a_released_send_refused_intent_and_a_stale_approve_cha
     .unwrap()
     .receipt
     .goal_id;
-    let request_id = claim(&fixture.pool, &goal_id).await;
-    transition_goal(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        1,
-        RunState::Dispatching,
-        RunState::AwaitingOwner,
-        Some("SEND_REFUSED: pane busy"),
-    )
-    .await
-    .unwrap();
-    assert!(confirm_claim_before_transmit(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id
-    )
-    .await
-    .is_err());
+    claim(&fixture.pool, &goal_id).await;
+    // The send is refused, and then the owner is asked: the instruction waits unsent.
+    let refused_send = Command::NotSent {
+        attempt: attempt(&fixture.pool, &goal_id).await,
+        reason: NotSentReason::Refused,
+    };
+    apply(&fixture.pool, &goal_id, refused_send).await;
+    let hold = Command::OpenBlock {
+        kind: BlockKind::OwnerDecision,
+        reference: None,
+    };
+    apply(&fixture.pool, &goal_id, hold).await;
 
     let before = fingerprint(&fixture.pool).await;
     let stale = handle(
         &fixture.pool,
         &context(OWNER),
-        goal_call("approve", &goal_id, 1, json!({})),
+        goal_call("approve", &goal_id, 0, json!({})),
     )
     .await
     .unwrap_err();
@@ -1148,7 +1147,12 @@ async fn approve_requeues_a_released_send_refused_intent_and_a_stale_approve_cha
     let approved = handle(
         &fixture.pool,
         &context(OWNER),
-        goal_call("approve", &goal_id, 2, json!({})),
+        goal_call(
+            "approve",
+            &goal_id,
+            state(&fixture.pool, &goal_id).await.1,
+            json!({}),
+        ),
     )
     .await
     .unwrap();
@@ -1388,24 +1392,21 @@ async fn approve_of_a_hold_placed_after_a_settled_run_goes_to_verifying() {
     let fixture = fixture().await;
     let goal_id = admit(&fixture, "v1").await;
     let request_id = start_run(&fixture.pool, &goal_id).await;
-    settle(&fixture.pool, &request_id).await;
+    settle(&fixture.pool, &goal_id).await;
     let (_, revision) = state(&fixture.pool, &goal_id).await;
     // A verify-time hold (T10's OWNER_APPROVAL_REQUIRED / model stop): no unsent intent exists.
-    transition_goal(
+    testkit::put(
         &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
-        revision,
-        RunState::Running,
-        RunState::AwaitingOwner,
-        Some("OWNER_APPROVAL_REQUIRED: a supervised goal's verdict needs the owner"),
+        Phase::Checking,
+        &[(BlockKind::OwnerDecision, None)],
     )
     .await
     .unwrap();
     let approved = handle(
         &fixture.pool,
         &context(OWNER),
-        goal_call("approve", &goal_id, revision + 1, json!({})),
+        goal_call("approve", &goal_id, revision, json!({})),
     )
     .await
     .unwrap();
@@ -1421,24 +1422,13 @@ async fn approve_of_a_hold_placed_after_a_settled_run_goes_to_verifying() {
 async fn approve_with_nothing_to_release_is_refused_and_resume_holds_instead_of_an_empty_ready() {
     let fixture = fixture().await;
     let goal_id = admit(&fixture, "n1").await;
-    start_run(&fixture.pool, &goal_id).await;
     let (_, revision) = state(&fixture.pool, &goal_id).await;
-    // The run was fenced away (a new generation): no live run, nothing unsent, nothing settled.
-    sqlx::query(
-        "UPDATE supervisor_execution_bindings SET generation = generation + 1 WHERE goal_id = ?",
-    )
-    .bind(&goal_id)
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
-    transition_goal(
+    // A hold that names nothing to send: releasing it would leave the goal with nothing to do.
+    testkit::put(
         &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
-        revision,
-        RunState::Running,
-        RunState::AwaitingOwner,
-        Some("OWNER_APPROVAL_REQUIRED: model stop"),
+        Phase::Queued,
+        &[(BlockKind::OwnerDecision, Some(BlockRef::NothingToSend))],
     )
     .await
     .unwrap();
@@ -1446,7 +1436,7 @@ async fn approve_with_nothing_to_release_is_refused_and_resume_holds_instead_of_
     let refused = handle(
         &fixture.pool,
         &context(OWNER),
-        goal_call("approve", &goal_id, revision + 1, json!({})),
+        goal_call("approve", &goal_id, revision, json!({})),
     )
     .await
     .unwrap_err();
@@ -1458,26 +1448,22 @@ async fn approve_with_nothing_to_release_is_refused_and_resume_holds_instead_of_
     assert_eq!(fingerprint(&fixture.pool).await, before);
 
     let paused_goal = admit(&fixture, "n2").await;
-    start_run_on(&fixture.pool, &paused_goal, "pane-2").await;
-    let (_, at) = state(&fixture.pool, &paused_goal).await;
-    handle(
+    testkit::put(
         &fixture.pool,
-        &context(OWNER),
-        goal_call("pause", &paused_goal, at, json!({})),
+        &paused_goal,
+        Phase::Queued,
+        &[
+            (BlockKind::OwnerPause, None),
+            (BlockKind::OwnerDecision, Some(BlockRef::NothingToSend)),
+        ],
     )
     .await
     .unwrap();
-    sqlx::query(
-        "UPDATE supervisor_execution_bindings SET generation = generation + 1 WHERE goal_id = ?",
-    )
-    .bind(&paused_goal)
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
+    let (_, at) = state(&fixture.pool, &paused_goal).await;
     let resumed = handle(
         &fixture.pool,
         &context(OWNER),
-        goal_call("resume", &paused_goal, at + 1, json!({})),
+        goal_call("resume", &paused_goal, at, json!({})),
     )
     .await
     .unwrap();
@@ -1585,50 +1571,18 @@ async fn cancel_clears_the_pre_pause_state() {
     )
     .await
     .unwrap();
-    let held: (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT held_from, held_detail FROM supervisor_goals WHERE goal_id = ?")
-            .bind(&goal_id)
-            .fetch_one(&fixture.pool)
-            .await
-            .unwrap();
-    assert_eq!(held, (None, None));
+    assert!(open_blocks(&fixture.pool, &goal_id).await.is_empty());
 }
 
 /// Claims and transmits the ready intent without any start receipt, so the goal holds
 /// `delivery_uncertain` exactly as the dispatcher leaves it. Returns the uncertain request id.
 async fn make_uncertain(pool: &SqlitePool, goal_id: &str) -> String {
     let request_id = claim(pool, goal_id).await;
-    confirm_claim_before_transmit(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-    )
-    .await
-    .unwrap();
-    let uncertain = Receipt::Uncertain {
+    let unknown = Command::SendUnknown {
+        attempt: attempt(pool, goal_id).await,
         code: "SEND_TIMEOUT".into(),
     };
-    record_receipt(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        &uncertain,
-    )
-    .await
-    .unwrap();
-    let (_, revision) = state(pool, goal_id).await;
-    transition_goal(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        goal_id,
-        revision,
-        RunState::Dispatching,
-        RunState::DeliveryUncertain,
-        Some("SEND_TIMEOUT"),
-    )
-    .await
-    .unwrap();
+    apply(pool, goal_id, unknown).await;
     request_id
 }
 
@@ -1673,8 +1627,8 @@ async fn resolve_not_delivered_queues_a_new_dispatch_and_never_resends_the_uncer
     assert_eq!(answer["outcome"], "not_delivered");
     assert_eq!(answer["runState"], "ready", "{answer}");
     assert_eq!(
-        answer["revision"], 2,
-        "the answer fences decisions made before it"
+        answer["revision"], 1,
+        "an answer does not move the revision; the generation fences the old attempt"
     );
     assert_eq!(answer["resolvedRequestId"], uncertain.as_str());
     let resend = answer["dispatchRequestId"].as_str().unwrap().to_owned();
@@ -1686,13 +1640,14 @@ async fn resolve_not_delivered_queues_a_new_dispatch_and_never_resends_the_uncer
 
     // The uncertain dispatch keeps its row and evidence, resolved, and is never claimable.
     let (old_state, resolved, _, _) = dispatch_row(pool, &uncertain).await;
-    assert_eq!(old_state, "uncertain");
-    assert!(resolved.is_some());
+    // Contract section 5: the old attempt is superseded; its row stays as evidence.
+    assert_eq!(old_state, "superseded");
+    assert!(resolved.is_none());
     let refused = claim_dispatch(
         pool,
         &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         &uncertain,
-        2,
+        1,
         1,
     )
     .await
@@ -1707,18 +1662,16 @@ async fn resolve_not_delivered_queues_a_new_dispatch_and_never_resends_the_uncer
     assert_eq!(ready.len(), 1);
     assert_eq!(
         (ready[0].request_id.as_str(), ready[0].goal_revision),
-        (resend.as_str(), 2)
+        (resend.as_str(), 1)
     );
-    claim_dispatch(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &resend,
-        2,
-        1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(state(pool, &goal_id).await, (RunState::Dispatching, 2));
+    // A new attempt has its own run.
+    let claim = Command::Claim {
+        run_id: format!("run-{resend}"),
+        harness_id: "omo".into(),
+        account_id: String::new(),
+    };
+    apply(pool, &goal_id, claim).await;
+    assert_eq!(state(pool, &goal_id).await, (RunState::Dispatching, 1));
 
     // A replayed answer at the old revision is a conflict and changes nothing.
     let before = fingerprint(pool).await;
@@ -1767,7 +1720,8 @@ async fn resolve_delivered_grades_the_run_without_any_new_dispatch() {
     .await
     .unwrap();
     assert_eq!(answer["outcome"], "delivered");
-    assert_eq!(answer["runState"], "verifying", "{answer}");
+    // Contract section 5: a delivered answer leaves a run that is still live running.
+    assert_eq!(answer["runState"], "running", "{answer}");
     assert_eq!(answer["revision"], 1);
     assert!(answer["dispatchRequestId"].is_null());
     assert!(answer["stateDetail"]
@@ -1777,12 +1731,12 @@ async fn resolve_delivered_grades_the_run_without_any_new_dispatch() {
 
     // The uncertain dispatch is recorded settled on the bound session; nothing new exists.
     let (settled, resolved, run_id, _) = dispatch_row(pool, &uncertain).await;
-    assert_eq!(settled, "settled");
-    assert!(resolved.is_some());
-    assert_eq!(
-        run_id.as_deref(),
-        Some(format!("owner-confirmed:{uncertain}").as_str())
+    assert_eq!(settled, "started");
+    assert!(
+        resolved.is_none(),
+        "the run is still live, so nothing is settled"
     );
+    assert_eq!(run_id.as_deref(), Some(format!("run-{goal_id}").as_str()));
     let dispatches_after: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_dispatches WHERE goal_id = ?")
             .bind(&goal_id)
@@ -1792,7 +1746,11 @@ async fn resolve_delivered_grades_the_run_without_any_new_dispatch() {
     assert_eq!(dispatches_after, dispatches_before, "nothing is resent");
     assert!(ready_dispatches(pool, 10).await.unwrap().is_empty());
     let binding = execution_binding_of(pool, &goal_id).await.unwrap().unwrap();
-    assert_eq!(binding.run_id, None, "no run stays live");
+    assert_eq!(
+        binding.run_id,
+        Some(format!("run-{goal_id}")),
+        "the delivered run is still watched"
+    );
 
     // Answering again finds the goal no longer uncertain.
     let again = handle(
@@ -1940,16 +1898,11 @@ async fn a_correction_answering_a_blocked_worker_resumes_the_goal_and_other_hold
     use ferryx_hub::supervisor::request::OWNER_ANSWERED;
     let fixture = fixture().await;
     let blocked = admit(&fixture, "blk1").await;
-    let held = transition_goal(
+    let held = testkit::put(
         &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         &blocked,
-        1,
-        RunState::Ready,
-        RunState::AwaitingOwner,
-        Some(&format!(
-            "{WORKER_BLOCKED}: Which staging token should the verifier use?"
-        )),
+        Phase::Queued,
+        &[(BlockKind::WorkerQuestion, None)],
     )
     .await
     .unwrap();
@@ -1959,7 +1912,7 @@ async fn a_correction_answering_a_blocked_worker_resumes_the_goal_and_other_hold
         goal_call(
             "correct",
             &blocked,
-            held.revision,
+            i64::try_from(held.revision).unwrap(),
             json!({"text": "Use the token in .env.staging"}),
         ),
     )
@@ -1967,7 +1920,7 @@ async fn a_correction_answering_a_blocked_worker_resumes_the_goal_and_other_hold
     .unwrap();
     let goal = goal_of(&fixture.pool, &blocked).await.unwrap().unwrap();
     assert_eq!(goal.run_state, RunState::Ready, "{answered}");
-    assert_eq!(goal.revision, held.revision + 1);
+    assert_eq!(goal.revision, i64::try_from(held.revision).unwrap() + 1);
     assert!(goal
         .state_detail
         .as_deref()
@@ -1982,14 +1935,11 @@ async fn a_correction_answering_a_blocked_worker_resumes_the_goal_and_other_hold
     assert_eq!(answered["dispatchRequestId"], json!(next.request_id));
 
     let other = admit(&fixture, "hold1").await;
-    let held = transition_goal(
+    let held = testkit::put(
         &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         &other,
-        1,
-        RunState::Ready,
-        RunState::AwaitingOwner,
-        Some("OWNER_APPROVAL_REQUIRED: push needs the owner"),
+        Phase::Queued,
+        &[(BlockKind::OwnerDecision, None)],
     )
     .await
     .unwrap();
@@ -1999,7 +1949,7 @@ async fn a_correction_answering_a_blocked_worker_resumes_the_goal_and_other_hold
         goal_call(
             "correct",
             &other,
-            held.revision,
+            i64::try_from(held.revision).unwrap(),
             json!({"text": "Do not push yet"}),
         ),
     )
@@ -2016,4 +1966,331 @@ async fn a_correction_answering_a_blocked_worker_resumes_the_goal_and_other_hold
         .unwrap()
         .iter()
         .all(|dispatch| dispatch.goal_id != other));
+}
+
+/// Todo 4: an approval reads the block kind, never its words.
+#[tokio::test]
+async fn approve_refuses_grant_and_limit_blocks_by_kind_with_todays_codes() {
+    let fixture = fixture().await;
+    for (message, kind, block_ref, unmapped, code) in [
+        ("k1", BlockKind::LimitReached, None, false, "TURN_LIMIT"),
+        (
+            "k3",
+            BlockKind::OwnerDecision,
+            Some(BlockRef::InstructionTooLong),
+            false,
+            "INSTRUCTION_TOO_LONG",
+        ),
+        ("k2", BlockKind::GrantMissing, None, true, "FORBIDDEN"),
+    ] {
+        let goal_id = admit(&fixture, message).await;
+        testkit::put(&fixture.pool, &goal_id, Phase::Queued, &[(kind, block_ref)])
+            .await
+            .unwrap();
+        if unmapped {
+            sqlx::query("DELETE FROM supervisor_project_hosts")
+                .execute(&fixture.pool)
+                .await
+                .unwrap();
+        }
+        let (_, revision) = state(&fixture.pool, &goal_id).await;
+        let before = fingerprint(&fixture.pool).await;
+        let refused = handle(
+            &fixture.pool,
+            &context(OWNER),
+            goal_call("approve", &goal_id, revision, json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, code, "{refused}");
+        assert_eq!(fingerprint(&fixture.pool).await, before);
+    }
+}
+
+async fn plan(fixture: &Fixture, message_id: &str) -> (String, Vec<String>) {
+    let parts: Vec<PlanPart> = serde_json::from_value(json!([
+        {"key": "a", "title": "Part a", "requirements": ["a is done | check: command [\"cargo\",\"test\"]"]},
+        {"key": "b", "title": "Part b", "requirements": ["b is done | check: command [\"cargo\",\"test\"]"], "after": ["a"]},
+    ]))
+    .unwrap();
+    let parent = request(
+        fixture,
+        message_id,
+        OWNER,
+        &fixture.supervisor_id,
+        &fixture.project_id,
+    );
+    let parent = submit_plan(
+        &fixture.pool,
+        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        &parent,
+        &AdmitTerms::default(),
+        &parts,
+    )
+    .await
+    .unwrap()
+    .receipt
+    .goal_id;
+    let children = sqlx::query_scalar(
+        "SELECT child_goal_id FROM supervisor_goal_parts WHERE parent_goal_id = ? ORDER BY position",
+    )
+    .bind(&parent)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    (parent, children)
+}
+
+/// Old data: a parent cancelled without its part. The owner can still clear the part.
+#[tokio::test]
+async fn an_open_part_of_a_cancelled_parent_is_cleared_by_the_owner() {
+    let fixture = fixture().await;
+    let parent = admit(&fixture, "old-parent").await;
+    let part = admit(&fixture, "old-part").await;
+    let (_, revision) = state(&fixture.pool, &parent).await;
+    handle(
+        &fixture.pool,
+        &context(OWNER),
+        goal_call("cancel", &parent, revision, json!({})),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key, position,
+                write_scope, role) VALUES(?, ?, 'a', 0, '[]', 'work')",
+    )
+    .bind(&part)
+    .bind(&parent)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let (_, revision) = state(&fixture.pool, &part).await;
+    let cancelled = handle(
+        &fixture.pool,
+        &context(OWNER),
+        goal_call("cancel", &part, revision, json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancelled["runState"], "cancelled");
+}
+
+/// What the run watcher reports once the asked stop took effect.
+async fn report_interrupted(pool: &SqlitePool, goal_id: &str) {
+    let command = Command::RunEnded {
+        attempt: attempt(pool, goal_id).await,
+        outcome: RunOutcome::Interrupted {
+            failure: RunFailure {
+                code: "STOPPED".to_owned(),
+                text: "stopped by the owner".to_owned(),
+            },
+        },
+        usage: None,
+    };
+    apply(pool, goal_id, command).await;
+}
+
+/// Revokes, or restores, the mapping of the project to its host: the grant's presence.
+async fn set_host_mapping(fixture: &Fixture, mapped: bool) {
+    if mapped {
+        bind_project_host(&fixture.pool, &fixture.project_id, HOST, "/repo/.git")
+            .await
+            .unwrap();
+    } else {
+        sqlx::query("DELETE FROM supervisor_project_hosts")
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+    }
+}
+
+async fn run_rows(pool: &SqlitePool, goal_id: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT state FROM supervisor_goal_runs WHERE goal_id = ? ORDER BY attempt")
+        .bind(goal_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Todo 4 QA: a pause stops the worker and records the end; resume queues exactly one attempt.
+/// A worker that finished just before the stop is checked, not run again.
+#[tokio::test]
+async fn pause_stops_the_worker_and_resume_runs_once_or_checks_a_finished_run() {
+    let fixture = fixture().await;
+    for (message, phase, after, ready) in [
+        ("run", Phase::Running, "ready", 1),
+        ("finished", Phase::Checking, "verifying", 0),
+    ] {
+        let goal_id = admit(&fixture, message).await;
+        testkit::put(&fixture.pool, &goal_id, phase, &[])
+            .await
+            .unwrap();
+        let control = Arc::new(RecordingControl::default());
+        let mut ctx = context(OWNER);
+        ctx.control = Some(control.clone());
+        let (_, revision) = state(&fixture.pool, &goal_id).await;
+        let paused = handle(
+            &fixture.pool,
+            &ctx,
+            goal_call("pause", &goal_id, revision, json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(paused["runState"], "paused");
+        assert_eq!(control.ops().len(), usize::from(phase == Phase::Running));
+        if phase == Phase::Running {
+            report_interrupted(&fixture.pool, &goal_id).await;
+        }
+        let open = run_rows(&fixture.pool, &goal_id).await;
+        assert!(
+            open.iter().all(|run| run != "queued" && run != "running"),
+            "{open:?}"
+        );
+        let (_, revision) = state(&fixture.pool, &goal_id).await;
+        let resumed = handle(
+            &fixture.pool,
+            &ctx,
+            goal_call("resume", &goal_id, revision, json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed["runState"], after);
+        assert_eq!(
+            ready_instructions(&fixture.pool, &goal_id).await.len(),
+            ready
+        );
+    }
+}
+
+/// Todo 4: retry closes the failed-step blocks; approve on a failed run is that retry, approve on
+/// a spent budget stays refused, and a checker retry does not run the worker again.
+#[tokio::test]
+async fn retry_closes_failed_steps_and_checks_without_running_the_worker() {
+    let fixture = fixture().await;
+    for (message, phase, kind, action, ready) in [
+        ("t1", Phase::Queued, BlockKind::RunFailed, "retry", 1),
+        ("t2", Phase::Queued, BlockKind::RunFailed, "approve", 1),
+        ("t3", Phase::Queued, BlockKind::SetupMissing, "retry", 1),
+        ("t4", Phase::Queued, BlockKind::LimitReached, "retry", 1),
+        (
+            "t5",
+            Phase::Checking,
+            BlockKind::CheckerUnavailable,
+            "retry",
+            0,
+        ),
+    ] {
+        let goal_id = admit(&fixture, message).await;
+        testkit::put(&fixture.pool, &goal_id, phase, &[(kind, None)])
+            .await
+            .unwrap();
+        if kind != BlockKind::CheckerUnavailable {
+            assert_gated(&fixture.pool, &goal_id).await;
+        }
+        sqlx::query("UPDATE supervisor_goals SET verify_judge_retry_at_ms = 1 WHERE goal_id = ?")
+            .bind(&goal_id)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        let revision = state(&fixture.pool, &goal_id).await.1;
+        let call = goal_call(action, &goal_id, revision, json!({}));
+        let answer = handle(&fixture.pool, &context(OWNER), call).await.unwrap();
+        assert!(
+            open_blocks(&fixture.pool, &goal_id).await.is_empty(),
+            "{answer}"
+        );
+        if ready == 1 {
+            assert_eq!(answer["runState"], "ready", "{message}");
+            assert_one_claim(&fixture.pool, &goal_id).await;
+        } else {
+            assert_eq!(answer["runState"], "verifying", "{message}");
+            let backoff: Option<i64> = sqlx::query_scalar(
+                "SELECT verify_judge_retry_at_ms FROM supervisor_goals WHERE goal_id = ?",
+            )
+            .bind(&goal_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+            assert_eq!(backoff, None, "the checker is due at once");
+            assert!(ready_instructions(&fixture.pool, &goal_id).await.is_empty());
+        }
+    }
+    // Rework one past the limit is not shown as an owner turn.
+    let over = admit(&fixture, "t7").await;
+    sqlx::query("UPDATE lane_goal SET turns_used = turn_limit + 1")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let receipt = ferryx_hub::supervisor::request::goal_receipt(&fixture.pool, &over)
+        .await
+        .unwrap();
+    assert_eq!(receipt["turnsUsed"], receipt["turnLimit"], "{receipt}");
+    let spent = admit(&fixture, "t6").await;
+    testkit::put(
+        &fixture.pool,
+        &spent,
+        Phase::Queued,
+        &[(BlockKind::LimitReached, None)],
+    )
+    .await
+    .unwrap();
+    let revision = state(&fixture.pool, &spent).await.1;
+    let call = goal_call("approve", &spent, revision, json!({}));
+    let refused = handle(&fixture.pool, &context(OWNER), call)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "TURN_LIMIT");
+    assert_gated(&fixture.pool, &spent).await;
+}
+
+/// Todo 4 QA: a parent cancel that dies at any write leaves every part as it was.
+#[tokio::test]
+async fn a_plan_cancel_interrupted_at_every_write_cancels_all_parts_or_none() {
+    let fixture = fixture().await;
+    let (parent, parts) = plan(&fixture, "plan-faults").await;
+    let mut script = String::from(
+        "CREATE TABLE test_fault(left_writes INTEGER NOT NULL); INSERT INTO test_fault VALUES(0);",
+    );
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'
+           AND name NOT LIKE 'sqlite%' AND name <> 'test_fault'",
+    )
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    for table in &tables {
+        for operation in ["INSERT", "UPDATE", "DELETE"] {
+            script.push_str(&format!(
+                "CREATE TRIGGER fault_{table}_{operation} BEFORE {operation} ON \"{table}\" BEGIN
+                   UPDATE test_fault SET left_writes = left_writes - 1;
+                   SELECT RAISE(ABORT, 'INJECTED') FROM test_fault WHERE left_writes = 0;
+                 END;"
+            ));
+        }
+    }
+    sqlx::raw_sql(&script).execute(&fixture.pool).await.unwrap();
+    let revision = state(&fixture.pool, &parent).await.1;
+    let cancel = goal_call("cancel", &parent, revision, json!({"reason": "stop"}));
+    let before = fingerprint(&fixture.pool).await;
+    let mut faults = 0;
+    loop {
+        sqlx::query("UPDATE test_fault SET left_writes = ?")
+            .bind(faults + 1)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        // The arming write fires its own table's triggers only if one exists, and none does.
+        let answer = handle(&fixture.pool, &context(OWNER), cancel.clone()).await;
+        if answer.is_ok() {
+            break;
+        }
+        faults += 1;
+        assert_eq!(fingerprint(&fixture.pool).await, before, "write {faults}");
+        assert!(faults < 500, "the cancel never gets through");
+    }
+    println!("CANCEL_FAULT_POINTS {faults}");
+    assert!(faults > 10, "only {faults} writes were interrupted");
+    for goal_id in std::iter::once(&parent).chain(&parts) {
+        assert_eq!(state(&fixture.pool, goal_id).await.0, RunState::Cancelled);
+    }
 }

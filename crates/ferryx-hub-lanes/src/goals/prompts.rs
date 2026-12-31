@@ -51,7 +51,7 @@ pub fn contract_block(contract: &Contract) -> String {
         "<goal-contract lane=\"{}\" revision=\"{}\" turns_used=\"{}\" turn_limit=\"{}\">\n",
         one_line(&contract.lane_key),
         contract.revision,
-        contract.turns_used,
+        contract.turns_used.min(contract.turn_limit),
         contract.turn_limit,
     );
     for requirement in &contract.requirements {

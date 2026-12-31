@@ -2343,6 +2343,7 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     assert_eq!(
         ferryx_hub_engine::supervisor::hold::resume_slack_thread(
             &pool,
+            &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
             "C123",
             "1700000000.000001"
         )

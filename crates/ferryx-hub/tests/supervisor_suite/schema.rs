@@ -153,14 +153,73 @@ fn request(fixture: &Fixture, message_id: &str, body: &str) -> AdmitRequest {
 }
 
 async fn admit(fixture: &Fixture, message_id: &str) -> AdmissionReceipt {
-    admit_request(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request(fixture, message_id, BODY),
+    admit_across_schemas(&fixture.pool, &request(fixture, message_id, BODY)).await
+}
+
+/// Admits `request` into `pool`. A database still on an older schema cannot take today's
+/// admission, so the goal is admitted on a current one holding the same rows, and the new rows are
+/// copied back in the columns the old schema has.
+async fn admit_across_schemas(pool: &SqlitePool, request: &AdmitRequest) -> AdmissionReceipt {
+    let rt = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+    let old: bool = sqlx::query_scalar(
+        "SELECT COUNT(*) = 0 FROM pragma_table_info('supervisor_goals') WHERE name = 'phase'",
     )
+    .fetch_one(pool)
     .await
-    .unwrap()
-    .receipt
+    .unwrap();
+    if !old {
+        return admit_request(pool, &rt, request).await.unwrap().receipt;
+    }
+    let current = ferryx_hub::storage::memory().await.unwrap();
+    copy_rows(pool, &current).await;
+    let receipt = admit_request(&current, &rt, request).await.unwrap().receipt;
+    copy_rows(&current, pool).await;
+    receipt
+}
+
+/// Copies every row of `from` that `to` lacks, in the columns both have.
+async fn copy_rows(from: &SqlitePool, to: &SqlitePool) {
+    let names = "SELECT name FROM sqlite_master WHERE type = 'table'
+                  AND name NOT LIKE 'sqlite%' AND name NOT LIKE '\\_%' ESCAPE '\\'
+                  AND sql NOT LIKE 'CREATE VIRTUAL%'";
+    let tables: Vec<String> = sqlx::query_scalar(names).fetch_all(from).await.unwrap();
+    let mut conn = to.acquire().await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    for table in tables {
+        let written: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                .bind(&table)
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        // `table_xinfo` also lists generated columns, such as today's `run_state`.
+        let held: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_xinfo(?)")
+            .bind(&table)
+            .fetch_all(from)
+            .await
+            .unwrap();
+        let columns: Vec<String> = written.into_iter().filter(|c| held.contains(c)).collect();
+        if columns.is_empty() {
+            continue;
+        }
+        let quoted: Vec<String> = columns.iter().map(|c| format!("quote(\"{c}\")")).collect();
+        let select = format!("SELECT {} FROM \"{table}\"", quoted.join(" || ',' || "));
+        let rows: Vec<String> = sqlx::query_scalar(&select).fetch_all(from).await.unwrap();
+        for row in rows {
+            let insert = format!(
+                "INSERT OR IGNORE INTO \"{table}\"(\"{}\") VALUES({row})",
+                columns.join("\",\"")
+            );
+            sqlx::raw_sql(&insert).execute(&mut *conn).await.unwrap();
+        }
+    }
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
 }
 
 fn started(run_id: &str, session: &str) -> Receipt {
@@ -3561,13 +3620,7 @@ async fn filled_hub(version: i64) -> Fixture {
     }
     let mut bound = request(&fixture, "bound-1", BODY);
     bound.channel_binding_id = Some(binding_id.into());
-    admit_request(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &bound,
-    )
-    .await
-    .unwrap();
+    admit_across_schemas(&fixture.pool, &bound).await;
     // A counter above the highest id: a copy-rebuild would lower it to the max id.
     sqlx::query("UPDATE sqlite_sequence SET seq = 41 WHERE name = 'supervisor_requests'")
         .execute(&fixture.pool)
