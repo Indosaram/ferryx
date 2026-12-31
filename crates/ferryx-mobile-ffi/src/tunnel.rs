@@ -7,18 +7,19 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::pin::pin;
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, LazyLock, PoisonError, Weak};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ferryx_attach_core::{AttachIdentity, AttachInitiator, SecureStream};
-use futures_executor::ThreadPool;
 use futures_util::future::{select, AbortHandle, Abortable};
 use futures_util::FutureExt as _;
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf,
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::task::JoinHandle;
 
 use crate::attach_bridge::{
     self, BridgeError, SecureReader, SecureWriter, StreamParams, TunnelStream,
@@ -30,19 +31,56 @@ const CARRIER_BUFFER: usize = 256 * 1024;
 /// How long a closing tunnel waits for the socket to take its close frame.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
-/// The threads every call into a carrier runs on. A foreign call can block for as long as the
-/// JavaScript thread does, so none runs on a runtime worker, and their number bounds what a hung
-/// JavaScript side can hold. Carriers queued behind them time out like any dead transport.
-static CARRIER_THREADS: LazyLock<ThreadPool> = LazyLock::new(|| {
-    ThreadPool::builder()
-        .pool_size(4)
-        .name_prefix("ferryx-carrier-")
-        .create()
-        .expect("the carrier threads start")
+/// Each carrier gets a thread of its own, because a foreign call can block for as long as the
+/// JavaScript thread does, or for ever once the JavaScript runtime was torn down with the call
+/// pending. Such a thread cannot be taken back, so a new carrier simply gets a new one, up to this
+/// many threads alive at once, open tunnels and lost ones together. Past it, a carrier is refused
+/// as `Unreachable` until a thread ends or the app restarts.
+const MAX_CARRIER_THREADS: usize = 32;
+static CARRIER_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Gives the thread's place back, also when foreign code panics.
+struct ThreadSlot;
+
+impl ThreadSlot {
+    fn take() -> Option<Self> {
+        if CARRIER_THREADS.fetch_add(1, Ordering::SeqCst) < MAX_CARRIER_THREADS {
+            return Some(Self);
+        }
+        CARRIER_THREADS.fetch_sub(1, Ordering::SeqCst);
+        None
+    }
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        CARRIER_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Closes and drops the carriers that got no thread, on one more thread: both are foreign calls. A
+/// carrier that does not fit its queue is leaked rather than touched on a runtime worker.
+static REFUSED: LazyLock<std_mpsc::SyncSender<Arc<dyn ByteCarrier>>> = LazyLock::new(|| {
+    let (sender, carriers) = std_mpsc::sync_channel::<Arc<dyn ByteCarrier>>(MAX_CARRIER_THREADS);
+    // Without the thread the channel is disconnected and every refused carrier is leaked.
+    let _ = std::thread::Builder::new()
+        .name("ferryx-carrier-refused".into())
+        .spawn(move || {
+            for carrier in carriers {
+                let _ = catch_unwind(AssertUnwindSafe(move || carrier.close()));
+            }
+        });
+    sender
 });
 
-#[cfg_attr(not(test), allow(dead_code))]
-const MAX_CARRIER_THREADS: usize = 32;
+fn refuse(carrier: Arc<dyn ByteCarrier>) {
+    if let Err(
+        std_mpsc::TrySendError::Full(carrier) | std_mpsc::TrySendError::Disconnected(carrier),
+    ) = REFUSED.try_send(carrier)
+    {
+        std::mem::forget(carrier);
+    }
+}
 
 /// The transport a JavaScript carrier failed on. The tunnel ends as `BridgeError.Unreachable`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -78,16 +116,31 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
 type BoxedTransport = Box<dyn Transport>;
 
 /// The plaintext byte stream of one tunnel. Reads and writes may overlap each other.
+///
+/// `None` from a read means the peer ended the transport. A relay can still cut it between two
+/// frames and look the same, so a caller that must detect truncation needs HTTP lengths or mux
+/// framing.
 #[derive(uniffi::Object)]
 pub struct Tunnel {
     /// Filled by [`receive`], so a read that is abandoned takes nothing with it.
-    chunks: Mutex<mpsc::Receiver<Result<Vec<u8>, BridgeError>>>,
+    incoming: Mutex<Incoming>,
     ends: Arc<Ends>,
 }
 
+struct Incoming {
+    chunks: mpsc::Receiver<Result<Vec<u8>, BridgeError>>,
+    /// The error the stream ended with; every later read returns it again.
+    failed: Option<BridgeError>,
+}
+
+/// One queued write and where its result goes.
+type Write = (Vec<u8>, oneshot::Sender<Result<(), BridgeError>>);
+
 /// What ending a tunnel releases. Dropping it blocks nothing.
 struct Ends {
-    writer: Mutex<Option<SecureWriter<WriteHalf<BoxedTransport>>>>,
+    /// The queue of [`transmit`]; `None` once no more writes are taken.
+    writes: std::sync::Mutex<Option<mpsc::UnboundedSender<Write>>>,
+    transmitting: Mutex<Option<JoinHandle<()>>>,
     carrier: Mutex<Option<CarrierLink>>,
     closed: watch::Sender<bool>,
 }
@@ -95,16 +148,47 @@ struct Ends {
 impl Ends {
     /// Ends the writing side, then gives the carrier a moment to take what is left and close.
     async fn release(&self) {
-        let _ = tokio::time::timeout(CLOSE_WAIT, async {
-            if let Some(mut writer) = self.writer.lock().await.take() {
-                writer.shutdown().await;
+        self.writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut transmitting) = self.transmitting.lock().await.take() {
+            if tokio::time::timeout(CLOSE_WAIT, &mut transmitting)
+                .await
+                .is_err()
+            {
+                transmitting.abort();
             }
-        })
-        .await;
+        }
         if let Some(mut link) = self.carrier.lock().await.take() {
             let _ = tokio::time::timeout(CLOSE_WAIT, &mut link.closed).await;
         }
     }
+}
+
+/// Sends the queued writes one after the other, then ends the writing side. Stops at the first
+/// failure, which leaves half a frame behind, and when the tunnel is closed or dropped.
+async fn transmit(
+    mut writer: SecureWriter<WriteHalf<BoxedTransport>>,
+    mut writes: mpsc::UnboundedReceiver<Write>,
+    mut closed: watch::Receiver<bool>,
+) {
+    let pump = async {
+        while let Some((bytes, done)) = writes.recv().await {
+            let result = writer.write(&bytes).await;
+            let failed = result.is_err();
+            let _ = done.send(result);
+            if failed {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = closed.wait_for(|closed| *closed) => {}
+        () = pump => {}
+    }
+    let _ = tokio::time::timeout(CLOSE_WAIT, writer.shutdown()).await;
 }
 
 /// Reads one chunk ahead of the caller until the stream ends or fails, then releases the tunnel;
@@ -113,22 +197,27 @@ async fn receive(
     mut reader: SecureReader<ReadHalf<BoxedTransport>>,
     chunks: mpsc::Sender<Result<Vec<u8>, BridgeError>>,
     mut closed: watch::Receiver<bool>,
+    carrier_failed: Arc<AtomicBool>,
     ends: Weak<Ends>,
 ) {
     let pump = async move {
         loop {
-            match reader.read().await {
+            let error = match reader.read().await {
                 Ok(Some(bytes)) => {
                     if chunks.send(Ok(bytes)).await.is_err() {
                         break;
                     }
+                    continue;
                 }
-                Ok(None) => break,
-                Err(error) => {
-                    let _ = chunks.send(Err(error)).await;
-                    break;
-                }
-            }
+                // A carrier that failed between two frames looks like an end of the stream.
+                Ok(None) if !carrier_failed.load(Ordering::SeqCst) => break,
+                Ok(None) => BridgeError::Unreachable,
+                // The key was proven by the handshake: this is a damaged stream, not a new key.
+                Err(BridgeError::MachineKeyChanged) => BridgeError::Unreachable,
+                Err(error) => error,
+            };
+            let _ = chunks.send(Err(error)).await;
+            break;
         }
     };
     tokio::select! {
@@ -150,20 +239,32 @@ impl Tunnel {
             inner: Box::new(secure.inner) as BoxedTransport,
             transport: secure.transport,
         });
+        let carrier_failed = carrier
+            .as_ref()
+            .map(|link| Arc::clone(&link.failed))
+            .unwrap_or_default();
+        let (writes, queued) = mpsc::unbounded_channel();
+        let closed = watch::Sender::new(false);
+        let transmitting = runtime::spawn(transmit(writer, queued, closed.subscribe()));
         let ends = Arc::new(Ends {
-            writer: Mutex::new(Some(writer)),
+            writes: std::sync::Mutex::new(Some(writes)),
+            transmitting: Mutex::new(Some(transmitting)),
             carrier: Mutex::new(carrier),
-            closed: watch::Sender::new(false),
+            closed,
         });
         let (sender, chunks) = mpsc::channel(1);
         runtime::spawn(receive(
             reader,
             sender,
             ends.closed.subscribe(),
+            carrier_failed,
             Arc::downgrade(&ends),
         ));
         Arc::new(Self {
-            chunks: Mutex::new(chunks),
+            incoming: Mutex::new(Incoming {
+                chunks,
+                failed: None,
+            }),
             ends,
         })
     }
@@ -207,36 +308,44 @@ impl Tunnel {
         drop(CarrierLink::over(carrier));
     }
 
-    /// Runs `work` until it ends or the tunnel is closed.
-    async fn unless_closed<T>(
-        &self,
-        work: impl std::future::Future<Output = Result<T, BridgeError>>,
-    ) -> Result<T, BridgeError> {
+    /// The next plaintext, or `None` once the peer ended the stream. An error is final. Safe to
+    /// abandon.
+    pub async fn read_next(&self) -> Result<Option<Vec<u8>>, BridgeError> {
         let mut closed = self.ends.closed.subscribe();
+        let next = async {
+            let mut incoming = self.incoming.lock().await;
+            if let Some(error) = incoming.failed {
+                return Err(error);
+            }
+            let next = incoming.chunks.recv().await.transpose();
+            incoming.failed = next.as_ref().err().copied();
+            next
+        };
         tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => Err(BridgeError::Unreachable),
-            result = work => result,
+            result = next => result,
         }
     }
 
-    /// The next plaintext, or `None` once the stream is over. Safe to abandon.
-    pub async fn read_next(&self) -> Result<Option<Vec<u8>>, BridgeError> {
-        self.unless_closed(async { self.chunks.lock().await.recv().await.transpose() })
-            .await
-    }
-
-    /// Sends `bytes` in order; returns when the socket has taken them.
-    pub async fn write_all(&self, bytes: &[u8]) -> Result<(), BridgeError> {
-        self.unless_closed(async {
-            let mut writer = self.ends.writer.lock().await;
-            writer
-                .as_mut()
-                .ok_or(BridgeError::Unreachable)?
-                .write(bytes)
-                .await
-        })
-        .await
+    /// Queues `bytes` at once, so writes go out in the order of these calls, and resolves when the
+    /// transport has taken them. Abandoning the result does not take the bytes back.
+    pub fn write_all(
+        &self,
+        bytes: Vec<u8>,
+    ) -> impl std::future::Future<Output = Result<(), BridgeError>> + Send + 'static {
+        let (done, result) = oneshot::channel();
+        if let Some(writes) = self
+            .ends
+            .writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            // A refused write is dropped with `done`, which the caller sees below.
+            let _ = writes.send((bytes, done));
+        }
+        async move { result.await.unwrap_or(Err(BridgeError::Unreachable)) }
     }
 
     /// Ends the stream and drops the socket. Pending reads and writes fail.
@@ -277,6 +386,8 @@ struct CarrierLink {
     stop: AbortHandle,
     /// Resolves once the carrier's `close` returned.
     closed: oneshot::Receiver<()>,
+    /// Set before the stream sees the end of a carrier that failed.
+    failed: Arc<AtomicBool>,
 }
 
 impl CarrierLink {
@@ -285,12 +396,23 @@ impl CarrierLink {
         let (mut outgoing, mut incoming) = tokio::io::split(remote);
         let (stop, stopped) = AbortHandle::new_pair();
         let (done, closed) = oneshot::channel();
-        CARRIER_THREADS.spawn_ok(async move {
+        let failed = Arc::new(AtomicBool::new(false));
+        let broke = Arc::clone(&failed);
+        let run = move |carrier: Arc<dyn ByteCarrier>, slot: ThreadSlot| async move {
             let pumps = async {
                 let receiving = pin!(async {
-                    while let Ok(Some(bytes)) = carrier.receive().await {
-                        if incoming.write_all(&bytes).await.is_err() {
-                            break;
+                    loop {
+                        match carrier.receive().await {
+                            Ok(Some(bytes)) => {
+                                if incoming.write_all(&bytes).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                broke.store(true, Ordering::SeqCst);
+                                break;
+                            }
                         }
                     }
                     let _ = incoming.shutdown().await;
@@ -299,21 +421,54 @@ impl CarrierLink {
                 let sending = pin!(async {
                     let mut buffer = vec![0u8; 64 * 1024];
                     while let Ok(count) = outgoing.read(&mut buffer).await {
-                        if count == 0 || carrier.send(buffer[..count].to_vec()).await.is_err() {
+                        if count == 0 {
+                            break;
+                        }
+                        if carrier.send(buffer[..count].to_vec()).await.is_err() {
+                            broke.store(true, Ordering::SeqCst);
                             break;
                         }
                     }
                 });
                 select(receiving, sending).await;
             };
-            let _ = AssertUnwindSafe(Abortable::new(pumps, stopped))
+            let outcome = AssertUnwindSafe(Abortable::new(pumps, stopped))
                 .catch_unwind()
                 .await;
+            if outcome.is_err() {
+                broke.store(true, Ordering::SeqCst);
+            }
+            // The stream sees its end now, even if `close` never returns.
+            drop((incoming, outgoing));
             // A foreign exception here must not take the thread with it.
             let _ = catch_unwind(AssertUnwindSafe(|| carrier.close()));
+            drop(carrier);
+            drop(slot);
             let _ = done.send(());
-        });
-        (Self { stop, closed }, local)
+        };
+        match ThreadSlot::take() {
+            Some(slot) => {
+                // A spawn failure drops the closure, which ends the stream like a failed carrier.
+                let spawned = std::thread::Builder::new()
+                    .name("ferryx-carrier".into())
+                    .spawn(move || runtime::block_on(run(carrier, slot)));
+                if spawned.is_err() {
+                    failed.store(true, Ordering::SeqCst);
+                }
+            }
+            None => {
+                failed.store(true, Ordering::SeqCst);
+                refuse(carrier);
+            }
+        }
+        (
+            Self {
+                stop,
+                closed,
+                failed,
+            },
+            local,
+        )
     }
 }
 
@@ -388,7 +543,7 @@ mod tests {
             .expect("open");
         let payload: Vec<u8> = (0..100_000u32).map(|index| index as u8).collect();
         let (written, echoed) = tokio::join!(
-            tunnel.write_all(&payload),
+            tunnel.write_all(payload.clone()),
             read_exactly(&tunnel, payload.len())
         );
         assert_eq!(written, Ok(()));
@@ -398,7 +553,7 @@ mod tests {
         let (waiting, ()) = tokio::join!(tunnel.read_next(), tunnel.shut_down());
         assert_eq!(waiting, Err(BridgeError::Unreachable));
         assert_eq!(
-            tunnel.write_all(b"late").await,
+            tunnel.write_all(b"late".to_vec()).await,
             Err(BridgeError::Unreachable)
         );
     }
@@ -514,7 +669,7 @@ mod tests {
         .await
         .expect("open");
         let payload = vec![0x5a; 70_000];
-        tunnel.write_all(&payload).await.expect("write");
+        tunnel.write_all(payload.clone()).await.expect("write");
         assert_eq!(read_exactly(&tunnel, payload.len()).await, payload);
         // The proven key is pinned, whatever route proved it.
         assert_eq!(
@@ -648,7 +803,7 @@ mod tests {
         drop(abandoned);
 
         let payload: Vec<u8> = (0..100_000u32).map(|index| index as u8).collect();
-        tunnel.write_all(&payload).await.expect("write");
+        tunnel.write_all(payload.clone()).await.expect("write");
         let echoed = tokio::time::timeout(WAIT, async {
             let mut bytes = Vec::new();
             while bytes.len() < payload.len() {
@@ -804,7 +959,10 @@ mod tests {
         // Another carrier tunnel still works.
         let (other, _serving) = carrier_to(&machine, "rtc-session");
         let other = open_channel(dir.path(), &machine.public_key, other).await;
-        other.write_all(b"still here").await.expect("write");
+        other
+            .write_all(b"still here".to_vec())
+            .await
+            .expect("write");
         assert_eq!(read_exactly(&other, 10).await, b"still here");
 
         // A hundred stuck tunnels each end at their handshake timeout.
@@ -837,7 +995,7 @@ mod tests {
         let shared = runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let direct = Tunnel::open(&pins, &params, WAIT).await.expect("direct");
-            direct.write_all(b"direct").await.expect("write");
+            direct.write_all(b"direct".to_vec()).await.expect("write");
             assert_eq!(read_exactly(&direct, 6).await, b"direct");
 
             let registry = Arc::new(PreviewRegistry::default());
@@ -930,7 +1088,7 @@ mod tests {
                     *broken = true;
                     false
                 });
-                let _ = tunnel.write_all(b"lost").await;
+                let _ = tunnel.write_all(b"lost".to_vec()).await;
             } else {
                 carrier.broken.send_replace(true);
             }

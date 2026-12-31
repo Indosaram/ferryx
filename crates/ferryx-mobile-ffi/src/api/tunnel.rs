@@ -90,7 +90,9 @@ impl Tunnel {
     /// Sends `bytes` in order and resolves when the transport has taken them, so awaiting each
     /// write bounds what is buffered.
     pub async fn write(self: Arc<Self>, bytes: Vec<u8>) -> Result<(), BridgeError> {
-        run(async move { self.write_all(&bytes).await }).await
+        // Queued on the first poll, which the bindings make within the call, so writes keep the
+        // order of the calls; going through `run` would let the runtime reorder them.
+        self.write_all(bytes).await
     }
 
     /// Ends the tunnel. Pending reads and writes fail with `Unreachable`.
