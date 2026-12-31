@@ -1,5 +1,5 @@
 import { Ellipsis, PanelLeftClose, PanelLeftOpen, PanelRight, Pause, Play, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import type { ProjectMemoryActions } from "../../lib/projectMemory";
@@ -27,6 +27,7 @@ import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../supervisorChat/SupervisorChatSurface";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import { reconnectingText } from "../../lib/supervisorConnection";
+import { reconnectingText } from "../../lib/supervisorConnection";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
 import type { VoiceConversationProps } from "../supervisor/VoiceConversationButton";
@@ -45,8 +46,8 @@ import { PrSection } from "./PrSection";
 import { DeliveryPill, HeldDraftIndicator, SnoozedPill, triageControlsFor, triageMenuItems, type HeldDraftControls } from "./Rows";
 import { SetupCard } from "./SetupCard";
 import { StatusGlyph } from "./StatusGlyph";
-import { SupervisorAvatar } from "./SupervisorAvatar";
 import { SupervisorEvent } from "./SupervisorEvent";
+import { SupervisorIdentity } from "./SupervisorFrame";
 import { SupervisorReconnecting } from "./SupervisorReconnecting";
 import { activeRuleCount, SupervisorRulesList } from "./SupervisorRulesList";
 import { SupervisorSidePanel, useSupervisorSidePanelOpen } from "./SupervisorSidePanel";
@@ -293,6 +294,7 @@ export function DesktopSupervisorWorkspace({
   chat,
 }: DesktopSupervisorWorkspaceProps) {
   const [activeSection, setActiveSection] = useState<SupervisorWorkspaceSection>(initialSection);
+  const showOverview = useCallback(() => setActiveSection("overview"), []);
   const [filter, setFilter] = useState<SessionFilter>("all");
   const [detailsOpen, setDetailsOpen] = useSupervisorSidePanelOpen();
   const [selectedRef, setSelectedRef] = useState<string | null>(null);
@@ -301,8 +303,7 @@ export function DesktopSupervisorWorkspace({
   const foldRight = width !== null && width < FOLD_RIGHT_PX;
   // null follows the width; a press on the toggle (or Mod+\) pins the owner's choice.
   const [listPinned, setListPinned] = useState<boolean | null>(null);
-  // With chat the session list gives way to the chat's own thread column, in every state.
-  const listOpen = !chat && (listPinned ?? !narrow);
+  const listOpen = listPinned ?? !narrow;
 
   const view = useMemo(() => (snapshot ? buildPanelView(snapshot, { nowMs }) : null), [snapshot, nowMs]);
   const supervisorMoodId = chat?.client.botId ?? DEFAULT_BOT_ID;
@@ -560,17 +561,57 @@ export function DesktopSupervisorWorkspace({
     </div>
   ) : null;
 
-  if (chat && snapshot && view && !snapshot.setupRequired && !standby && activeSection !== "automations") {
+  // What stands in for the panel while there is none to show, or another section is open.
+  const stateBody =
+    activeSection === "automations" ? (
+      <div
+        data-testid="supervisor-automations-view"
+        className="min-h-0 flex-1 overflow-y-auto px-5 py-4 scrollbar-sleek"
+      >
+        <AutomationsPanel client={cronClient} className="mx-auto max-w-4xl" />
+      </div>
+    ) : standby ? (
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-6 scrollbar-sleek">
+        <SupervisorReconnecting fill />
+        <div className={cn("w-full max-w-lg", chat && "mx-auto")}>{standby}</div>
+      </div>
+    ) : !snapshot || !view ? (
+      reconnecting ? (
+        <SupervisorReconnecting fill />
+      ) : (
+        <div data-testid="supervisor-loading" role="status" aria-label={SUPERVISOR_COPY.loading} className="flex flex-1 flex-col gap-3 px-5 py-4">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="h-20 animate-pulse rounded-xl bg-card motion-reduce:animate-none" />
+          ))}
+        </div>
+      )
+    ) : view.setupRequired ? (
+      <div className="flex-1 overflow-y-auto p-6 scrollbar-sleek">
+        <div className={cn("max-w-md", chat && "mx-auto mt-[12vh]")}>
+          <SetupCard
+            computer={computerLabel ?? "this computer"}
+            blocked={actions.turnOnBlocked}
+            onTurnOn={() => void controls.turnOn()}
+            pending={controls.setupPending}
+            error={controls.setupError}
+          />
+        </div>
+      </div>
+    ) : null;
+
+  if (chat) {
+    // The panel to act on; without one the same regions are drawn with their controls disabled.
+    const panel = ready && !standby && snapshot && view ? { snapshot, view } : null;
     const undo = (id: number) => {
-      const entry = view.log.all.find((line) => line.id === id);
+      const entry = panel?.view.log.all.find((line) => line.id === id);
       void feedback.report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);
     };
-    const waitingRows = view.sessions.filter((row) => row.waiting);
+    const waitingRows = panel?.view.sessions.filter((row) => row.waiting) ?? [];
     const heldDraftFor = (sessionRef: string) => {
       const heldDraft = heldDraftControlsFor(sessionRef, chipsFor(sessionRef));
       return heldDraft ? <HeldDraftIndicator heldDraft={heldDraft} /> : null;
     };
-    const decisionItems: DecisionShelfItem[] = view.decisions.map((decision) => ({
+    const decisionItems: DecisionShelfItem[] = (panel?.view.decisions ?? []).map((decision) => ({
       id: `decision:${decision.promptId}`,
       label: decision.sessionTitle
         ? `${decision.sessionTitle}${decision.hostLabel ? ` · ${decision.hostLabel}` : ""}`
@@ -589,7 +630,7 @@ export function DesktopSupervisorWorkspace({
       ),
     }));
     const feed: ChatFeedEntry[] = [
-      ...confirmed.map((entry) => ({
+      ...(panel ? confirmed : []).map((entry) => ({
         key: "confirmed:" + entry.promptId,
         atMs: nowMs,
         open: true,
@@ -645,9 +686,9 @@ export function DesktopSupervisorWorkspace({
           ),
         };
       }),
-      ...view.handling.map((entry) => {
+      ...(panel?.view.handling ?? []).map((entry) => {
         const ref = entry.sessionRef;
-        const session = ref ? snapshot.sessions.find((s) => s.sessionRef === ref) : undefined;
+        const session = ref ? panel?.snapshot.sessions.find((s) => s.sessionRef === ref) : undefined;
         return {
           key: "handling:" + entry.id,
           atMs: entry.createdAtMs,
@@ -663,7 +704,7 @@ export function DesktopSupervisorWorkspace({
           ),
         };
       }),
-      ...view.log.all.map((entry) => ({
+      ...(panel?.view.log.all ?? []).map((entry) => ({
         key: "log:" + entry.id,
         atMs: entry.createdAtMs,
         node: (
@@ -676,13 +717,12 @@ export function DesktopSupervisorWorkspace({
       })),
     ];
 
-    const banner =
-      lease || holder || feedback || view.paused || view.unsupervisedHosts || view.blockers.some((line) => line.kind === "stalled") ? (
+    const banner = panel ? (
         <>
           {holder}
           {lease}
           <FeedbackLine feedback={feedback} />
-          {view.paused ? (
+          {panel.view.paused ? (
             <div className="flex items-center gap-3 rounded-xl border border-chat-border bg-chat-surface-raised px-3.5 py-2.5">
               <Pause aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
               <div className="min-w-0 flex-1">
@@ -694,36 +734,33 @@ export function DesktopSupervisorWorkspace({
               </Button>
             </div>
           ) : null}
-          {view.unsupervisedHosts ? <UnsupervisedNotice text={view.unsupervisedHosts} /> : null}
-          <BlockerSummary blockers={view.blockers.filter((line) => line.kind === "stalled")} onOpen={(ref) => actions.openSession(ref)} />
+          {panel.view.unsupervisedHosts ? <UnsupervisedNotice text={panel.view.unsupervisedHosts} /> : null}
+          <BlockerSummary blockers={panel.view.blockers.filter((line) => line.kind === "stalled")} onOpen={(ref) => actions.openSession(ref)} />
         </>
-      ) : null;
+      ) : (
+        holder
+      );
 
     const sidebarHeader = (
-      <div data-testid="supervisor-status-line" className="flex flex-col gap-1 pb-1">
-        {/* The switcher sits beside the title when it fits there and takes its own line when not. */}
-        <div className="relative flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1 pr-4">
-          <SupervisorAvatar supervisorId={supervisorMoodId} size={24} className="size-6 rounded-lg" />
-          <h1 className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
-          {switcher ? <div className="flex min-w-0 max-w-full">{switcher}</div> : null}
-          <span
-            data-testid="supervisor-connection"
-            data-state={reconnecting ? "reconnecting" : "live"}
-            role="img"
-            aria-label={status ?? tr("Supervisor connected", "수퍼바이저 연결됨")}
-            title={status ?? undefined}
-            className={cn("absolute right-0 top-3 size-2 rounded-full", reconnecting || view.paused ? "bg-muted-foreground" : "bg-status-success")}
-          />
-        </div>
-      </div>
+      <SupervisorIdentity
+        supervisorId={supervisorMoodId}
+        switcher={switcher}
+        connection={{
+          state: reconnecting ? "reconnecting" : "live",
+          label: status ?? (panel ? tr("Supervisor connected", "수퍼바이저 연결됨") : SUPERVISOR_COPY.loading),
+          title: status ?? undefined,
+          muted: reconnecting || !panel || panel.view.paused,
+        }}
+      />
     );
 
     const headerActions = (
       <>
         {sectionTabs}
-        {!readOnly && call !== null ? (
+        {call !== null ? (
           <SupervisorCallButton
             variant="icon"
+            disabled={readOnly || !panel}
             view={call?.view ?? null}
             client={call?.client ?? null}
             projectId={call?.projectId ?? null}
@@ -750,9 +787,9 @@ export function DesktopSupervisorWorkspace({
           trigger={<Ellipsis aria-hidden className="size-4" />}
           items={[
             {
-              label: view.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
-              icon: view.paused ? <Play aria-hidden className="size-3.5" /> : <Pause aria-hidden className="size-3.5" />,
-              disabled: controls.pausing || readOnly,
+              label: panel?.view.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
+              icon: panel?.view.paused ? <Play aria-hidden className="size-3.5" /> : <Pause aria-hidden className="size-3.5" />,
+              disabled: controls.pausing || readOnly || !panel,
               onSelect: () => void controls.togglePause(),
             },
             ...menuItems,
@@ -778,39 +815,45 @@ export function DesktopSupervisorWorkspace({
             sidebarHeader={sidebarHeader}
             headerActions={headerActions}
             banner={banner}
+            pane={stateBody}
+            onShowChat={showOverview}
             feed={feed}
             decisionItems={decisionItems}
             onOpenSession={readOnly ? undefined : actions.openSession}
-            supervisorSession={readOnly ? undefined : (verb) => desktopSupervisorSession(verb, chat.client.botId)}
+            supervisorSession={readOnly || !panel ? null : (verb) => desktopSupervisorSession(verb, chat.client.botId)}
             voicePort={chatVoicePort}
-            active={visible}
+            active={visible && panel !== null}
             readOnly={false}
             reconnecting={reconnecting}
           />
           <SupervisorSidePanel
             open={detailsOpen}
             onOpenChange={setDetailsOpen}
-            client={chat.client}
+            client={panel ? chat.client : null}
             readOnly={readOnly}
             computerLabel={computerLabel ?? "this computer"}
             containerWidth={width}
             activityContent={
-              <>
-                {workSection}
-                {orchestration}
-                {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} /> : null}
-                <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
-                  <div className={SECTION_HEADING}>
-                    <span>{SUPERVISOR_COPY.rules}</span>
-                    <span className="tabular-nums">{rulesOnCount} on</span>
-                  </div>
-                  <SupervisorRulesList rules={snapshot.rules} onChangeRule={(instruction) => actions.converse(instruction, [])} />
-                </section>
-                {projectMemory ? <ProjectMemorySwitches actions={projectMemory} /> : null}
-                {transcript && transcript.messages.length > 0 ? (
-                  <TranscriptSection messages={transcript.messages} onExport={transcript.exportFile} />
-                ) : null}
-              </>
+              panel ? (
+                <>
+                  {workSection}
+                  {orchestration}
+                  {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} /> : null}
+                  <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
+                    <div className={SECTION_HEADING}>
+                      <span>{SUPERVISOR_COPY.rules}</span>
+                      <span className="tabular-nums">{rulesOnCount} on</span>
+                    </div>
+                    <SupervisorRulesList rules={panel.snapshot.rules} onChangeRule={(instruction) => actions.converse(instruction, [])} />
+                  </section>
+                  {projectMemory ? <ProjectMemorySwitches actions={projectMemory} /> : null}
+                  {transcript && transcript.messages.length > 0 ? (
+                    <TranscriptSection messages={transcript.messages} onExport={transcript.exportFile} />
+                  ) : null}
+                </>
+              ) : snapshot ? undefined : (
+                <p className="text-xs text-muted-foreground">{reconnecting ? reconnectingText() : SUPERVISOR_COPY.loading}</p>
+              )
             }
           />
         </div>
@@ -881,7 +924,6 @@ export function DesktopSupervisorWorkspace({
           className="flex h-11 shrink-0 items-center gap-2.5 border-b border-border pr-5"
           style={{ paddingLeft: listOpen ? "12px" : `${trafficLightClearancePx + 12}px` }}
         >
-          {chat ? null : (
           <button
             type="button"
             aria-label={listOpen ? tr("Hide the session list", "세션 목록 숨기기") : tr("Show the session list", "세션 목록 보기")}
@@ -893,7 +935,6 @@ export function DesktopSupervisorWorkspace({
           >
             {listOpen ? <PanelLeftClose aria-hidden className="size-4" /> : <PanelLeftOpen aria-hidden className="size-4" />}
           </button>
-          )}
           <h1 className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
           {switcher}
           {sectionTabs}
@@ -945,40 +986,8 @@ export function DesktopSupervisorWorkspace({
 
         {holder}
 
-        {activeSection === "automations" ? (
-          <div
-            data-testid="supervisor-automations-view"
-            className="min-h-0 flex-1 overflow-y-auto px-5 py-4 scrollbar-sleek"
-          >
-            <AutomationsPanel client={cronClient} className="mx-auto max-w-4xl" />
-          </div>
-        ) : standby ? (
-          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-6 scrollbar-sleek">
-            <SupervisorReconnecting fill />
-            <div className={cn("w-full max-w-lg", chat && "mx-auto")}>{standby}</div>
-          </div>
-        ) : !snapshot || !view ? (
-          reconnecting ? (
-            <SupervisorReconnecting fill />
-          ) : (
-            <div data-testid="supervisor-loading" role="status" aria-label={SUPERVISOR_COPY.loading} className="flex flex-1 flex-col gap-3 px-5 py-4">
-              {[0, 1, 2].map((i) => (
-                <div key={i} className="h-20 animate-pulse rounded-xl bg-card motion-reduce:animate-none" />
-              ))}
-            </div>
-          )
-        ) : view.setupRequired ? (
-          <div className="flex-1 overflow-y-auto p-6 scrollbar-sleek">
-            <div className={cn("max-w-md", chat && "mx-auto mt-[12vh]")}>
-              <SetupCard
-                computer={computerLabel ?? "this computer"}
-                blocked={actions.turnOnBlocked}
-                onTurnOn={() => void controls.turnOn()}
-                pending={controls.setupPending}
-                error={controls.setupError}
-              />
-            </div>
-          </div>
+        {stateBody || !snapshot || !view ? (
+          stateBody
         ) : (
           // A read-only view disables every control of the panel body at once (the session list
           // beside it still opens this computer's terminals), except chat: its sends queue in this

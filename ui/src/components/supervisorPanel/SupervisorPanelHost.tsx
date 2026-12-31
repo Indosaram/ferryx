@@ -642,7 +642,15 @@ export function SupervisorPanelHost({
     );
     const sidebarHeaderActions = (
       <>
-        {call ? <SupervisorCallButton variant="icon" view={call.view} client={call.client} projectId={call.projectId} /> : null}
+        {call !== null ? (
+          <SupervisorCallButton
+            variant="icon"
+            disabled={!call}
+            view={call?.view ?? null}
+            client={call?.client ?? null}
+            projectId={call?.projectId ?? null}
+          />
+        ) : null}
         <Button
           type="button"
           size="sm"

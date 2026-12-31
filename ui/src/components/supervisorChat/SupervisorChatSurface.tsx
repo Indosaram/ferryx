@@ -36,6 +36,7 @@ import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import type { ComposerSettings } from "../../remote/chat/composer/ComposerSettingPills";
 import { DesktopChatPane } from "../DesktopChatPane";
+import { SupervisorColumn, SupervisorPane } from "../supervisorPanel/SupervisorFrame";
 import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { Button } from "../ui/button";
 import { modelLabel, pickerHarnesses, resolveEffort } from "./SupervisorModelPicker";
@@ -82,6 +83,10 @@ export type SupervisorChatSurfaceProps = {
   readonly sidebarHeader?: ReactNode;
   readonly headerActions?: ReactNode;
   readonly banner?: ReactNode;
+  /** Drawn where the open chat would be (loading, setup, automations); the sessions and header stay. */
+  readonly pane?: ReactNode;
+  /** A session or History was picked while `pane` covers the chat. Must be stable. */
+  readonly onShowChat?: () => void;
   /** Desktop: room left of the session column's header for the window controls. */
   readonly sidebarInsetPx?: number;
   readonly decisionItems?: readonly DecisionShelfItem[];
@@ -95,8 +100,8 @@ export type SupervisorChatSurfaceProps = {
    * the holder is this computer; the terminal-only card then offers "Open terminal".
    */
   readonly onOpenSession?: (sessionRef: string) => void;
-  /** The owner's Stop and Start of the supervisor's own session; absent where he cannot. */
-  readonly supervisorSession?: (verb: SupervisorSessionVerb) => Promise<SupervisorSessionOutcome>;
+  /** The owner's Stop and Start of the supervisor's own session; absent where he never can, null while he cannot now. */
+  readonly supervisorSession?: ((verb: SupervisorSessionVerb) => Promise<SupervisorSessionOutcome>) | null;
   readonly className?: string;
 };
 
@@ -140,6 +145,8 @@ export function SupervisorChatSurface({
   sidebarHeader,
   headerActions,
   banner,
+  pane,
+  onShowChat,
   sidebarInsetPx = 0,
   decisionItems,
   active = true,
@@ -187,9 +194,10 @@ export function SupervisorChatSurface({
       setFocusRequest(message ?? null);
     }
     setHistoryOpen(!threadId.startsWith("pane:"));
+    onShowChat?.();
     // A click is used once: the next one may name the same chat again.
     if (threadId === clicked) queueMicrotask(() => setSupervisorChatLink(null));
-  }, [clicked, threadId]);
+  }, [clicked, onShowChat, threadId]);
 
   useEffect(() => {
     if (!active) return;
@@ -365,6 +373,7 @@ export function SupervisorChatSurface({
     const result = await client.supervisorOpenSession(`${labels.sessionName} ${sessions.filter((s) => s.kind === "owner").length + 1}`);
     if (!result.ok) return refuse(result.error);
     setSelected(result.value.session);
+    onShowChat?.();
     setRefresh((value) => value + 1);
   };
 
@@ -426,7 +435,10 @@ export function SupervisorChatSurface({
             data-testid="chat-session-row"
             data-session={row.session}
             aria-current={row.session === selected ? "true" : undefined}
-            onClick={() => setSelected(row.session)}
+            onClick={() => {
+              setSelected(row.session);
+              onShowChat?.();
+            }}
             className={cn(
               "flex w-full max-w-60 min-w-0 flex-col rounded-md px-2.5 py-1 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
               touch,
@@ -436,7 +448,8 @@ export function SupervisorChatSurface({
             )}
           >
             <span className="w-full truncate text-[13px]">{row.title}</span>
-            {row.status ? <span title={row.status} className="w-full truncate text-[11px] text-chat-foreground-tertiary">{row.status}</span> : null}
+            {/* The line is kept before the status is known, so the list does not grow when it lands. */}
+            <span title={row.status || undefined} className="min-h-[1lh] w-full truncate text-[11px] text-chat-foreground-tertiary">{row.status}</span>
           </button>
         </li>
       ))}
@@ -449,7 +462,7 @@ export function SupervisorChatSurface({
       size="sm"
       variant="outline"
       data-testid="chat-new-session"
-      disabled={readOnly || away}
+      disabled={readOnly || away || !active}
       onClick={() => void openSession()}
       className={cn("shrink-0 gap-1.5", touch)}
     >
@@ -458,7 +471,7 @@ export function SupervisorChatSurface({
     </Button>
   );
 
-  const iconButton = (testId: string, label: string, icon: ReactNode, onClick: () => void) => (
+  const iconButton = (testId: string, label: string, icon: ReactNode, onClick: () => void, disabled = !active) => (
     <Button
       type="button"
       size="sm"
@@ -466,6 +479,7 @@ export function SupervisorChatSurface({
       data-testid={testId}
       aria-label={label}
       title={label}
+      disabled={disabled}
       onClick={onClick}
       className={cn("shrink-0 px-2", mobile && "min-h-11 min-w-11")}
     >
@@ -485,29 +499,43 @@ export function SupervisorChatSurface({
 
   const paneActions = (
     <>
-      {iconButton("chat-history-button", labels.history, <History aria-hidden className="size-4" />, () => setHistoryOpen(true))}
+      {iconButton("chat-history-button", labels.history, <History aria-hidden className="size-4" />, () => {
+        setHistoryOpen(true);
+        onShowChat?.();
+      })}
       {iconButton("chat-memory-button", labels.memory, <Brain aria-hidden className="size-4" />, () => setMemoryOpen(true))}
-      {supervisorSession && selected === DEFAULT_PANE_SESSION && current
+      {supervisorSession !== undefined && selected === DEFAULT_PANE_SESSION
         ? stopped
-          ? iconButton("chat-start-supervisor", labels.start, <Play aria-hidden className="size-4" />, () => void runSupervisorSession("start"))
-          : iconButton("chat-stop-supervisor", labels.stop, <Square aria-hidden className="size-4" />, () => void runSupervisorSession("stop"))
+          ? iconButton("chat-start-supervisor", labels.start, <Play aria-hidden className="size-4" />, () => void runSupervisorSession("start"), !supervisorSession || !active)
+          : iconButton("chat-stop-supervisor", labels.stop, <Square aria-hidden className="size-4" />, () => void runSupervisorSession("stop"), !supervisorSession || !current || !active)
         : null}
       {headerActions}
     </>
   );
 
-  const notes =
-    banner || error || spinning || readOnly ? (
+  const lines =
+    banner || error || readOnly ? (
       <div className="flex flex-col gap-1 px-3 py-1.5 text-xs">
         {banner}
-        {/* An empty chat has the spinner in its middle instead. */}
-        {spinning ? <SupervisorReconnecting className="group-has-[[data-chat-reconnecting]]/supervisor:hidden" /> : null}
         {readOnly ? <p role="status" data-testid="chat-readonly" className="text-chat-foreground-secondary">{labels.readOnly}</p> : null}
         {error ? <p role="alert" data-testid="chat-session-error" className="text-chat-danger">{error}</p> : null}
       </div>
+    ) : null;
+  // The spinner comes and goes by itself, so it floats over the feed instead of pushing it down.
+  // An empty chat has it in its middle instead.
+  const notes =
+    lines || spinning ? (
+      <>
+        {lines}
+        {spinning ? (
+          <div className="pointer-events-none relative z-10 h-0 group-has-[[data-chat-reconnecting]]/supervisor:hidden">
+            <SupervisorReconnecting className="absolute left-1/2 top-2 -translate-x-1/2 rounded-full border border-chat-border bg-chat-surface-raised px-3 py-1 shadow-sm" />
+          </div>
+        ) : null}
+      </>
     ) : undefined;
 
-  if (historyOpen) {
+  if (historyOpen && !pane) {
     return (
       <div className={cn("flex h-full min-h-0 min-w-0 flex-1", className)}>
         <SupervisorHistory
@@ -536,13 +564,10 @@ export function SupervisorChatSurface({
         className={cn("group/supervisor flex h-full min-h-0 min-w-0 flex-1 text-chat-foreground", !column && "flex-col", className)}
       >
         {column ? (
-          <aside className="flex w-[232px] shrink-0 flex-col gap-2 border-r border-chat-border bg-worktree-sidebar px-2 pb-3">
-            <div data-tauri-drag-region="true" className="shrink-0 pt-2.5" style={{ paddingLeft: sidebarInsetPx + "px" }}>
-              {sidebarHeader}
-            </div>
+          <SupervisorColumn insetPx={sidebarInsetPx} header={sidebarHeader}>
             {newSessionButton}
             <div className="min-h-0 flex-1 overflow-y-auto scrollbar-sleek">{list}</div>
-          </aside>
+          </SupervisorColumn>
         ) : (
           <div className="flex shrink-0 flex-col gap-1 border-b border-chat-border px-2 py-1.5">
             {sidebarHeader}
@@ -552,40 +577,44 @@ export function SupervisorChatSurface({
             </div>
           </div>
         )}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
-          <DesktopChatPane
-            key={selected}
-            session={paneSession}
-            // The hub reads its sessions itself; the agent's name may not be known yet.
-            readsWithoutAgent
-            visible
-            active={active}
-            transport={transport}
-            identity={identity}
-            title={title}
-            onViewTerminal={onOpenSession && current?.terminalSession ? () => onOpenSession(`local:${current.terminalSession}`) : undefined}
-            voicePort={readOnly ? null : voicePort}
-            activityState={current?.activity === "working" ? "working" : null}
-            headerActions={paneActions}
-            composerSettings={composerSettings}
-            banner={notes}
-            emptyState={
-              // While the supervisor is away an empty transcript means "not read", not "a new chat".
-              spinning ? (
-                <div data-testid="chat-empty-state" data-chat-reconnecting className="flex flex-1">
-                  <SupervisorReconnecting fill />
-                </div>
-              ) : undefined
-            }
-            onReconnecting={setTranscriptLost}
-            decisionCards={decisionItems}
-            decorateMessages={decorate}
-            readOnly={readOnly || (current !== null && current.kind !== "owner")}
-            fileStaging={fileStaging}
-            onOpenFile={onOpenFile}
-            onOpenExternal={onOpenExternal}
-          />
-        </div>
+        {pane ? (
+          <SupervisorPane title={title} actions={paneActions} notes={lines}>{pane}</SupervisorPane>
+        ) : (
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
+            <DesktopChatPane
+              key={selected}
+              session={paneSession}
+              // The hub reads its sessions itself; the agent's name may not be known yet.
+              readsWithoutAgent
+              visible
+              active={active}
+              transport={transport}
+              identity={identity}
+              title={title}
+              onViewTerminal={onOpenSession && current?.terminalSession ? () => onOpenSession(`local:${current.terminalSession}`) : undefined}
+              voicePort={readOnly ? null : voicePort}
+              activityState={current?.activity === "working" ? "working" : null}
+              headerActions={paneActions}
+              composerSettings={composerSettings}
+              banner={notes}
+              emptyState={
+                // While the supervisor is away an empty transcript means "not read", not "a new chat".
+                spinning ? (
+                  <div data-testid="chat-empty-state" data-chat-reconnecting className="flex flex-1">
+                    <SupervisorReconnecting fill />
+                  </div>
+                ) : undefined
+              }
+              onReconnecting={setTranscriptLost}
+              decisionCards={decisionItems}
+              decorateMessages={decorate}
+              readOnly={readOnly || (current !== null && current.kind !== "owner")}
+              fileStaging={fileStaging}
+              onOpenFile={onOpenFile}
+              onOpenExternal={onOpenExternal}
+            />
+          </div>
+        )}
         <SyncedMemoryDrawer client={client} open={memoryOpen} onOpenChange={setMemoryOpen} threadId={null} variant={variant} />
       </section>
     </ChatDensityProvider>

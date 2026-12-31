@@ -539,6 +539,51 @@ describe("DesktopSupervisorWorkspace chat", () => {
     expect(await screen.findByTestId("unsupervised-notice")).toHaveTextContent("Lab");
   });
 
+  it("keeps the session column, header actions and details in place in every state", async () => {
+    window.localStorage.setItem("ferryx.supervisor.sidePanelOpen", "true");
+    vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
+    try {
+      const { chat } = await chatFixture();
+      const props = { actions: actionsMock(), nowMs: NOW, chat };
+      const headerButtons = () =>
+        within(screen.getByTestId("supervisor-section-tab-overview").closest("header")!)
+          .getAllByRole("button")
+          .map((button) => button.getAttribute("aria-label") ?? button.textContent);
+      const view = render(<DesktopSupervisorWorkspace {...props} snapshot={null} />);
+      const column = screen.getByTestId("supervisor-column");
+      const details = screen.getByTestId("supervisor-details");
+      const buttons = headerButtons();
+      expect(screen.getByTestId("supervisor-loading")).toBeInTheDocument();
+      expect(screen.getByTestId("chat-new-session")).toBeDisabled();
+
+      const expectSameFrame = () => {
+        expect(screen.getByTestId("supervisor-column")).toBe(column);
+        expect(screen.getByTestId("supervisor-details")).toBe(details);
+        expect(headerButtons()).toEqual(buttons);
+      };
+      view.rerender(<DesktopSupervisorWorkspace {...props} snapshot={null} connection={{ updatedAtMs: null, reconnecting: true }} />);
+      expectSameFrame();
+      view.rerender(<DesktopSupervisorWorkspace {...props} snapshot={{ ...panelSnapshotFixture, setupRequired: true }} />);
+      expect(screen.getByTestId("setup-card")).toBeInTheDocument();
+      expectSameFrame();
+      view.rerender(<DesktopSupervisorWorkspace {...props} snapshot={panelSnapshotFixture} />);
+      expect(await screen.findByTestId("chat-composer-textarea")).toBeInTheDocument();
+      expectSameFrame();
+      view.rerender(<DesktopSupervisorWorkspace {...props} snapshot={panelSnapshotFixture} readOnly connection={{ updatedAtMs: NOW, reconnecting: true }} />);
+      expectSameFrame();
+      fireEvent.click(screen.getByTestId("supervisor-section-tab-automations"));
+      expect(screen.getByTestId("supervisor-automations-view")).toBeInTheDocument();
+      expectSameFrame();
+      // Picking a session leaves Automations for its chat.
+      fireEvent.click(screen.getAllByTestId("chat-session-row")[0]!);
+      expect(screen.queryByTestId("supervisor-automations-view")).toBeNull();
+      expectSameFrame();
+    } finally {
+      vi.unstubAllGlobals();
+      window.localStorage.removeItem("ferryx.supervisor.sidePanelOpen");
+    }
+  });
+
   it("renders no chat without a chat client", () => {
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} />);
     expect(screen.queryByTestId("supervisor-chat-surface")).toBeNull();
