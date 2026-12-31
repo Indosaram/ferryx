@@ -1,6 +1,7 @@
 import type { WorktreeOrder } from "../../lib/sidebarPersistence";
 import type { Worktree } from "../../lib/types";
 import { worktreeSortableId } from "../sidebar/sidebarRows";
+import type { WorktreeLifecycleTier } from "./worktreeReorder";
 
 type SidebarProjectDragData = {
   type: "sidebar-project";
@@ -12,6 +13,10 @@ type SidebarWorktreeDragData = {
   workspaceId: string;
   worktreePath: string;
   rowWorkspaceId?: string;
+  lifecycleTier?: WorktreeLifecycleTier;
+  machineKey?: string;
+  blockTier?: "pinned" | "active";
+  blockMode?: boolean;
 };
 
 export type SidebarDragData = SidebarProjectDragData | SidebarWorktreeDragData;
@@ -54,13 +59,22 @@ export function readSidebarDragData(value: unknown): SidebarDragData | null {
       : null;
   }
   if (value.type === "sidebar-worktree") {
-    return "workspaceId" in value &&
-      typeof value.workspaceId === "string" &&
-      "worktreePath" in value &&
-      typeof value.worktreePath === "string"
-      ? { type: value.type, workspaceId: value.workspaceId, worktreePath: value.worktreePath,
-          rowWorkspaceId: "rowWorkspaceId" in value && typeof value.rowWorkspaceId === "string" ? value.rowWorkspaceId : undefined }
-      : null;
+    const raw = value as Record<string, unknown>;
+    if (typeof raw.workspaceId !== "string" || typeof raw.worktreePath !== "string") return null;
+    const tier = raw.lifecycleTier;
+    const lifecycleTier: WorktreeLifecycleTier | undefined =
+      tier === "pinned" || tier === "active" || tier === "settled" || tier === "archived" ? tier : undefined;
+    const blockTier = raw.blockTier === "pinned" || raw.blockTier === "active" ? raw.blockTier : undefined;
+    return {
+      type: "sidebar-worktree",
+      workspaceId: raw.workspaceId,
+      worktreePath: raw.worktreePath,
+      rowWorkspaceId: typeof raw.rowWorkspaceId === "string" ? raw.rowWorkspaceId : undefined,
+      ...(lifecycleTier ? { lifecycleTier } : {}),
+      ...(typeof raw.machineKey === "string" ? { machineKey: raw.machineKey } : {}),
+      ...(blockTier ? { blockTier } : {}),
+      ...(typeof raw.blockMode === "boolean" ? { blockMode: raw.blockMode } : {}),
+    };
   }
   return null;
 }

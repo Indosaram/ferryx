@@ -18,7 +18,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { toast } from "sonner";
 
 import { toastError } from "../lib/toastError";
-import { errorDetail, type PlainError } from "../lib/userFacingError";
+import type { PlainError } from "../lib/userFacingError";
 import { ErrorNote } from "./ui/ErrorNote";
 
 import type { ActivitySummary } from "../lib/activity";
@@ -35,7 +35,9 @@ import { isMacShortcutPlatform } from "../lib/shortcuts";
 const SIDEBAR_POINTER_SENSOR_OPTIONS = { activationConstraint: { distance: 5 } };
 const SIDEBAR_KEYBOARD_SENSOR_OPTIONS = { coordinateGetter: sortableKeyboardCoordinates };
 import {
+  declaredLaneLifecycleTransport,
   clampSidebarWidth,
+  importLocalWorktreeOrderOnce,
   loadCollapsedProjects,
   loadCollapseOverrides,
   loadSidebarWidth,
@@ -49,14 +51,25 @@ import {
   dropCollapseOverrides,
   persistSidebarWidth,
   persistWorktreeOrder,
+  persistWorktreeOrderFallback,
   persistLaneOrder,
   saveSidebarWidthForMode,
+  subscribeSidebarPersistence,
   localWorktreeOrderImported,
   type ActivityMode,
   type LaneOwner,
   type SidebarLaneLifecycle,
   type WorktreeOrder,
 } from "../lib/sidebarPersistence";
+import {
+  classifyWorktreeOrderError,
+  createOutboxEntry,
+  overlayOutboxOnLaneOrder,
+  projectOutboxEntry,
+  worktreeOrderAlertText,
+  type PendingWorktreeOrderEntry,
+  type WorktreeReorderIntent,
+} from "../lib/worktreeOrderOutbox";
 import { laneOwnerLookup } from "../lib/accountProjectIdentity";
 import { useWorkspaceViews, workspaceViewStore } from "../state/workspaceViewSync";
 import { accountMachines, localOrdersByOwner, ownerRowKey } from "./sidebar/ownerOrder";
@@ -72,6 +85,7 @@ import type { LaneLifecycleAction } from "../state/workspaceStore";
 import { SidebarDragRow } from "./sidebar-dnd/SidebarDragRow";
 import { sidebarCollisionDetection } from "./sidebar-dnd/sidebarCollision";
 import { pruneWorktreeOrder, readSidebarDragData, worktreeOrdersEqual, type SidebarDragData } from "./sidebar-dnd/sidebarDragData";
+import { computeWorktreeReorder, machineBlockTiersByKey, resolveDragTargetGroup, worktreeLifecycleTier } from "./sidebar-dnd/worktreeReorder";
 import { projectSortableId, SortableProjectSection } from "./sidebar-dnd/SortableProjectSection";
 import { SupervisorBotHost } from "./supervisorBots/SupervisorBotHost";
 import { isStandaloneRemoteGroup, projectDisplayLabel, projectHostLabel } from "./sidebar/sidebarLabels";
@@ -153,6 +167,12 @@ type SidebarProps = {
   laneOrder?: Readonly<Record<string, readonly string[]>>;
   /** Reload the store-owned order after a drag write finishes, including a refused write. */
   onRefreshLaneOrder?: () => Promise<void>;
+  /** App-global local fallback worktree order held in `workspaceStore` (pre-import / non-hub). */
+  localWorktreeOrder?: WorktreeOrder;
+  /** App-global reorder error text surfaced by the durable outbox in `workspaceStore`. */
+  laneOrderError?: string | null;
+  /** App-global reorder handler backed by the durable per-group outbox in `workspaceStore`. */
+  onReorderWorktrees?: (intent: WorktreeReorderIntent) => void;
   /** Each row's server state and folded pin set, keyed by lifecycle key. */
   laneLifecycles?: Readonly<Record<string, SidebarLaneLifecycle>>;
   /**
@@ -267,6 +287,9 @@ export function Sidebar({
   syncStatus,
   laneOrder,
   onRefreshLaneOrder,
+  localWorktreeOrder,
+  laneOrderError: laneOrderErrorProp,
+  onReorderWorktrees,
   laneLifecycles,
   laneOwners,
   onLaneAction,
@@ -334,25 +357,41 @@ export function Sidebar({
     widthRef.current = next;
     setWidth(next);
   }, [loadWidth, widthMode]);
-  const [worktreeOrder, setWorktreeOrder] = useState<WorktreeOrder>(loadWorktreeOrder);
+  // Standalone fallback state (only used when `<Sidebar>` is mounted without `onReorderWorktrees`,
+  // or for account-document `moveMachine` refusals).
+  const [standaloneWorktreeOrder, setStandaloneWorktreeOrder] = useState<WorktreeOrder>(loadWorktreeOrder);
+  const worktreeOrder = localWorktreeOrder ?? standaloneWorktreeOrder;
   const worktreeOrderRef = useRef(worktreeOrder);
   worktreeOrderRef.current = worktreeOrder;
   const { views: ownerViews, orders: ownerOrders, unreadKeys: ownerUnreadKeys, unsentOrder, refusedOrder } = useWorkspaceViews();
   const [activeDrag, setActiveDrag] = useState<SidebarDragData | null>(null);
-  const [laneOrderError, setLaneOrderError] = useState<PlainError | string | null>(null);
-  const [optimisticLaneOrder, setOptimisticLaneOrder] = useState<Record<string, readonly string[]>>({});
-  const laneOrderGeneration = useRef(new Map<string, number>());
-  const laneOrderWrites = useRef(new Map<string, Promise<void>>());
+  const [moveMachineError, setMoveMachineError] = useState<PlainError | string | null>(null);
+  const [standaloneOutbox, setStandaloneOutbox] = useState<Record<string, PendingWorktreeOrderEntry>>({});
+  const standaloneOutboxRef = useRef(standaloneOutbox);
+  standaloneOutboxRef.current = standaloneOutbox;
+  const standaloneSyncedBase = useRef(new Map<string, { writeId: string; sectionId: string; baseSignature: string }>());
+  const standaloneWrites = useRef(new Map<string, Promise<void>>());
   const previousLaneOrder = useRef(laneOrder);
-  // The latest server order prop. A save settles in an async continuation, and a closure over the
-  // prop freezes the order as it was at drop time; comparing against that stale value let an older
-  // completion clear a newer drag.
   const laneOrderRef = useRef(laneOrder);
   laneOrderRef.current = laneOrder;
-  const refreshedLaneOrder = useRef(new Map<string, { generation: number; keys: readonly string[] }>());
-  // Workspaces whose last lane-order save was rejected. The optimistic order stays visible until
-  // the server's own order arrives; then the drag is over and the server wins.
-  const failedLaneOrder = useRef(new Set<string>());
+  const laneOrderError: PlainError | string | null = moveMachineError
+    ?? (onReorderWorktrees ? (laneOrderErrorProp ?? null) : worktreeOrderAlertText(standaloneOutbox));
+  useEffect(() => {
+    if (onReorderWorktrees) return;
+    const unsubLocal = subscribeSidebarPersistence(() => {
+      setStandaloneWorktreeOrder(loadWorktreeOrder());
+    });
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key.includes("worktreeOrder")) {
+        setStandaloneWorktreeOrder(loadWorktreeOrder());
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      unsubLocal();
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [onReorderWorktrees]);
   const menuAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => menuAbortRef.current?.abort(), []);
   const sensors = useSensors(
@@ -493,16 +532,37 @@ export function Sidebar({
     updateCollapsed(toggle);
   }, [updateCollapsed]);
 
+  const laneOwnerOf = useMemo(() => laneOwnerLookup(laneOwners), [laneOwners]);
+  const laneOwnerOfRef = useRef(laneOwnerOf);
+  laneOwnerOfRef.current = laneOwnerOf;
+  // Each group's lane-order section by its primary workspace id: every read and write of the
+  // server order for that group goes through it, so both viewers of a mixed-machine group use one.
+  const laneScopes = useMemo(
+    () => new Map(projectGroups.map((group) => [group.primaryProject.workspaceId, laneOrderScope(group, laneOwnerOf)] as const)),
+    [laneOwnerOf, projectGroups],
+  );
+  const laneLifecycleStates = useMemo(() => {
+    if (!laneLifecycles) return undefined;
+    const states: Record<string, SidebarLaneLifecycle["state"]> = {};
+    for (const [key, entry] of Object.entries(laneLifecycles)) {
+      states[key] = entry.state;
+    }
+    return states;
+  }, [laneLifecycles]);
+  const laneLifecycleStatesRef = useRef(laneLifecycleStates);
+  laneLifecycleStatesRef.current = laneLifecycleStates;
   const renderedLaneOrder = useMemo(
-    () => (Object.keys(optimisticLaneOrder).length === 0 ? laneOrder : { ...laneOrder, ...optimisticLaneOrder }),
-    [laneOrder, optimisticLaneOrder],
+    () => (
+      onReorderWorktrees
+        ? laneOrder
+        : overlayOutboxOnLaneOrder(laneOrder, standaloneOutbox, projectGroups, laneOwnerOf, laneLifecycleStates)
+    ),
+    [laneLifecycleStates, laneOrder, laneOwnerOf, onReorderWorktrees, projectGroups, standaloneOutbox],
   );
   const { model, rowsInput } = useSidebarModel(
     { projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}), ...(protectedWorkspaceIds ? { protectedWorkspaceIds } : {}) },
     {
-      worktreeOrder: renderedLaneOrder
-        ? Object.fromEntries(Object.entries(worktreeOrder).filter(([workspaceId]) => !renderedLaneOrder[workspaceId]))
-        : worktreeOrder,
+      worktreeOrder,
       ownerOrders,
       ...(accountKeyOf ? { accountKeyOf } : {}),
       collapsedGroupIds: shownCollapsed,
@@ -511,24 +571,27 @@ export function Sidebar({
       ...(laneOwners ? { laneOwners } : {}),
     },
   );
-  const laneOwnerOf = useMemo(() => laneOwnerLookup(laneOwners), [laneOwners]);
-  // Each group's lane-order section by its primary workspace id: every read and write of the
-  // server order for that group goes through it, so both viewers of a mixed-machine group use one.
-  const laneScopes = useMemo(
-    () => new Map(projectGroups.map((group) => [group.primaryProject.workspaceId, laneOrderScope(group, laneOwnerOf)] as const)),
-    [laneOwnerOf, projectGroups],
-  );
   const naturalWorktreesByProject = useMemo(() => groupWorktreesByProject(rowsInput), [rowsInput]);
   // `model.worktrees` is the rendered order, so the drag list must match it or a drag lands a row
-  // at an index the user did not drop it on: both use `orderRowsByHolder`. In `renderedLaneOrder`
-  // the optimistic order overrides the server's while a drag write is pending or rejected.
+  // at an index the user did not drop it on: both use `orderRowsByHolder` with the same server
+  // local-order suppression. In `renderedLaneOrder` the optimistic/outbox order overrides the
+  // server's while a drag write is pending or rejected.
   const worktreesByProject = useMemo(() => {
-    const localOrder = renderedLaneOrder
-      ? Object.fromEntries(Object.entries(worktreeOrder).filter(([workspaceId]) => !renderedLaneOrder[workspaceId]))
-      : worktreeOrder;
-    const local = applyWorktreeOrder(naturalWorktreesByProject, localOrder);
-    return new Map([...local].map(([workspaceId, rows]) => [workspaceId,
-      orderRowsByHolder(rows, workspaceId, dedupedProjects, ownerOrders, renderedLaneOrder, laneScopes.get(workspaceId), laneLifecycles, accountKeyOf)] as const));
+    const result = new Map<string, Worktree[]>();
+    for (const [workspaceId, rows] of naturalWorktreesByProject) {
+      const scope = laneScopes.get(workspaceId) ?? { section: workspaceId, fallbackSections: [] };
+      const serverCoversGroup = Boolean(
+        renderedLaneOrder &&
+        [scope.section, ...scope.fallbackSections].some((section) => (renderedLaneOrder[section]?.length ?? 0) > 0),
+      );
+      const localOrder: WorktreeOrder = serverCoversGroup ? {} : worktreeOrder;
+      const localRows = applyWorktreeOrder(new Map([[workspaceId, [...rows]]]), localOrder).get(workspaceId) ?? [];
+      result.set(
+        workspaceId,
+        orderRowsByHolder(localRows, workspaceId, dedupedProjects, ownerOrders, renderedLaneOrder, scope, laneLifecycles, accountKeyOf),
+      );
+    }
+    return result;
   }, [accountKeyOf, dedupedProjects, laneLifecycles, laneScopes, naturalWorktreesByProject, ownerOrders, renderedLaneOrder, worktreeOrder]);
 
   // An owner that stores no order yet takes this desktop's, one workspace at a time: the one its hub
@@ -549,34 +612,43 @@ export function Sidebar({
   }, [activeProjectId, dedupedProjects, inactiveProjectWorktrees, laneLifecycles, laneOrder, laneScopes, naturalWorktreesByProject, ownerViews, worktreeOrder, worktrees]);
 
   useEffect(() => {
+    if (onReorderWorktrees) return;
     if (previousLaneOrder.current === laneOrder) return;
     const previous = previousLaneOrder.current;
     previousLaneOrder.current = laneOrder;
-    const changedWorkspaces = Object.keys(optimisticLaneOrder).filter((workspaceId) => {
-      const refreshed = refreshedLaneOrder.current.get(workspaceId);
-      if (refreshed && laneOrder?.[workspaceId]?.join("\u0000") === refreshed.keys.join("\u0000")) {
-        refreshedLaneOrder.current.delete(workspaceId);
-        return true;
+    const current = standaloneOutboxRef.current;
+    const toRemove: string[] = [];
+    for (const [groupId, entry] of Object.entries(current)) {
+      const projected = projectOutboxEntry(entry, projectGroups, laneOwnerOf, laneLifecycleStates);
+      const sectionId = projected.sectionId;
+      const incomingSig = laneOrder?.[sectionId]?.join("\u0000") ?? "";
+      const prevSig = previous?.[sectionId]?.join("\u0000") ?? "";
+      const synced = standaloneSyncedBase.current.get(groupId);
+      if (synced && synced.writeId === entry.writeId) {
+        if (incomingSig !== synced.baseSignature && laneOrder?.[sectionId] !== undefined) {
+          standaloneSyncedBase.current.delete(groupId);
+          toRemove.push(groupId);
+        }
+        continue;
       }
-      if (refreshed) return false;
-      if (laneOrderWrites.current.has(workspaceId)) return false;
-      // A newer server order supersedes a rejected drag: that drag is over, the server wins.
-      if (failedLaneOrder.current.has(workspaceId)) return true;
-      return previous?.[workspaceId]?.join("\u0000") !== laneOrder?.[workspaceId]?.join("\u0000");
-    });
-    for (const workspaceId of changedWorkspaces) {
-      failedLaneOrder.current.delete(workspaceId);
-      laneOrderGeneration.current.set(workspaceId, (laneOrderGeneration.current.get(workspaceId) ?? 0) + 1);
+      if (standaloneWrites.current.has(groupId)) continue;
+      if (entry.status === "rejected" && laneOrder?.[sectionId] !== undefined) {
+        toRemove.push(groupId);
+        continue;
+      }
+      if (entry.status === "pending" && incomingSig !== prevSig && laneOrder?.[sectionId] !== undefined) {
+        toRemove.push(groupId);
+      }
     }
-    setOptimisticLaneOrder((current) => {
-      if (changedWorkspaces.length === 0) return current;
-      const next = { ...current };
-      for (const workspaceId of changedWorkspaces) {
-        delete next[workspaceId];
-      }
-      return next;
-    });
-  }, [laneOrder, optimisticLaneOrder]);
+    if (toRemove.length > 0) {
+      setStandaloneOutbox((existing) => {
+        const next = { ...existing };
+        for (const groupId of toRemove) delete next[groupId];
+        standaloneOutboxRef.current = next;
+        return next;
+      });
+    }
+  }, [laneLifecycleStates, laneOrder, laneOwnerOf, onReorderWorktrees, projectGroups]);
   const projectById = useMemo(() => new Map(projects.map((project) => [project.workspaceId, project])), [projects]);
   const groupById = useMemo(() => new Map(projectGroups.map((group) => [group.groupId, group])), [projectGroups]);
   // `selectableByKey` is what a selection hands the app: the row stamped with the project whose
@@ -795,9 +867,15 @@ export function Sidebar({
     const worktree = worktreeByKey.get(row.key);
     if (!worktree) return null;
     const hoverPreloadProps = hoverPreloadByWorkspace.get(worktree.workspaceId ?? project.workspaceId);
+    const blockMode = model.showWorktrees === false && filterQuery.trim() === "";
+    const blockTier = blockMode ? machineBlockTiersByKey(node.worktrees).get(row.machineKey ?? "") : undefined;
     return (
       <SortableWorktreeRow
         workspaceId={node.groupId}
+        lifecycleTier={worktreeLifecycleTier(row.lifecycle)}
+        {...(row.machineKey !== undefined ? { machineKey: row.machineKey } : {})}
+        {...(blockTier ? { blockTier } : {})}
+        blockMode={blockMode}
         {...(hoverPreloadProps ? { hoverPreloadProps } : {})}
         {...worktreeListRowProps(worktree, {
           repoRoot: project.repoRoot,
@@ -915,11 +993,11 @@ export function Sidebar({
     const active = readSidebarDragData(event.active.data.current);
     const over = readSidebarDragData(event.over?.data.current);
     setActiveDrag(null);
-    if (active?.type === "sidebar-worktree") {
+    if (active?.type === "sidebar-worktree" && !onReorderWorktrees) {
       const prunedOrder = pruneWorktreeOrder(worktreeOrderRef.current, naturalWorktreesByProject);
       if (!worktreeOrdersEqual(prunedOrder, worktreeOrderRef.current)) {
         worktreeOrderRef.current = prunedOrder;
-        setWorktreeOrder(prunedOrder);
+        setStandaloneWorktreeOrder(prunedOrder);
       }
       persistWorktreeOrder(prunedOrder);
     }
@@ -936,101 +1014,194 @@ export function Sidebar({
       return;
     }
 
-    if (active.type !== "sidebar-worktree" || over.type !== "sidebar-worktree" || active.workspaceId !== over.workspaceId) {
+    if (active.type !== "sidebar-worktree" || over.type !== "sidebar-worktree") {
       return;
     }
-    const rows = worktreesByProject.get(active.workspaceId) ?? [];
-    const paths = rows.map((worktree) => worktreeSortableId(active.workspaceId, worktree.path, worktree.workspaceId));
-    const fromIndex = paths.indexOf(worktreeSortableId(active.workspaceId, active.worktreePath, active.rowWorkspaceId));
-    const toIndex = paths.indexOf(worktreeSortableId(over.workspaceId, over.worktreePath, over.rowWorkspaceId));
-    if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return;
 
-    const movedWorkspaceId = rows[fromIndex].workspaceId ?? active.workspaceId;
-    const overWorkspaceId = rows[toIndex].workspaceId ?? active.workspaceId;
-    const machines = accountMachines(rows, active.workspaceId, dedupedProjects, accountKeyOf);
+    // Resolve both drag endpoints against the current model first so a mid-drag primary project
+    // shift does not silently drop a valid within-group reorder.
+    const resolved = resolveDragTargetGroup(model.projects, active, over);
+    if (!resolved) return;
+
+    const groupId = resolved.project.groupId;
+    const rows = worktreesByProject.get(groupId) ?? [];
+    const activeRow = worktreeByKey.get(resolved.activeNode.key);
+    const overRow = worktreeByKey.get(resolved.overNode.key);
+    const movedWorkspaceId = activeRow?.workspaceId ?? resolved.activeNode.workspaceId ?? groupId;
+    const overWorkspaceId = overRow?.workspaceId ?? resolved.overNode.workspaceId ?? groupId;
+    const machines = accountMachines(rows, groupId, dedupedProjects, accountKeyOf);
     if (machines && movedWorkspaceId !== overWorkspaceId) {
       const refusal = moveMachine(machines, movedWorkspaceId, overWorkspaceId);
-      setLaneOrderError(refusal);
+      setMoveMachineError(refusal);
       if (!refusal) workspaceViewStore.clearRefusedOrder();
       return;
     }
 
+    const mode = model.showWorktrees === false && filterQuery.trim() === "" ? "machineBlocks" : "flat";
+    const reorderedNodes = computeWorktreeReorder({
+      nodes: resolved.project.worktrees,
+      activeKey: resolved.activeNode.key,
+      overKey: resolved.overNode.key,
+      mode,
+    });
+    if (!reorderedNodes) return;
+
+    setMoveMachineError(null);
+    const sectionId = laneScopes.get(groupId)?.section ?? groupId;
+    const sortableIds = reorderedNodes.map((node) => node.key);
+    const liveNodes = reorderedNodes.filter((node) => node.lifecycle !== "archived");
+    const nextRows = reorderedNodes
+      .map((node) => worktreeByKey.get(node.key))
+      .filter((wt): wt is Worktree => wt !== undefined);
+    const intentRows = liveNodes.map((node) => {
+      const wt = worktreeByKey.get(node.key);
+      return {
+        worktreePath: node.path,
+        rowWorkspaceId: wt?.workspaceId ?? node.workspaceId,
+        worktreeSlug: node.worktreeSlug,
+        branch: wt?.branch ?? null,
+        fallbackKey: node.lifecycleKey,
+      };
+    });
+    const keys = [...new Set(liveNodes.map((node) => node.lifecycleKey))];
+    const intent: WorktreeReorderIntent = { groupId, sectionId, rows: intentRows, keys, sortableIds };
+
+    // Each member workspace's owner takes its own rows' new order.
+    const ownerKeysOf = (ordered: readonly Worktree[]) => ordered
+      .filter((row) => (row.workspaceId ?? groupId) === movedWorkspaceId)
+      .map((row) => ownerRowKey(row, dedupedProjects.find((project) => project.workspaceId === movedWorkspaceId)?.repoRoot));
+    // Pins move rows on this desktop only, so they say nothing about the order the owner has.
+    const unpinned = rows.filter((row) => !isPinnedLane(laneLifecycles?.[worktreeLifecycleKey(row, groupId, laneOwnerOf)]));
+    void workspaceViewStore.reorder(movedWorkspaceId, ownerKeysOf(nextRows), ownerKeysOf(unpinned)).catch((error: unknown) => {
+      console.error("The owner refused the worktree order.", error);
+    });
+
+    // An order has one holder. The hub gets it when the owner keeps none; beside the owner it
+    // only places the rows of a group's machines among each other, unless the account does.
+    const ownerKeeps = ownerViews[movedWorkspaceId] !== undefined
+      && (machines !== null || rows.every((row) => (row.workspaceId ?? groupId) === movedWorkspaceId));
+
+    if (ownerKeeps) {
+      if (!localWorktreeOrderImported()) {
+        const nextOrder = pruneWorktreeOrder(
+          { ...worktreeOrderRef.current, [groupId]: sortableIds },
+          naturalWorktreesByProject,
+        );
+        worktreeOrderRef.current = nextOrder;
+        setStandaloneWorktreeOrder(nextOrder);
+        persistWorktreeOrder(nextOrder);
+      }
+      return;
+    }
+
+    if (onReorderWorktrees) {
+      onReorderWorktrees(intent);
+      return;
+    }
+
+    // Standalone `<Sidebar>` path (tests/harnesses mounted without `onReorderWorktrees`):
     const nextOrder = pruneWorktreeOrder(
-      { ...worktreeOrderRef.current, [active.workspaceId]: arrayMove(paths, fromIndex, toIndex) },
+      { ...worktreeOrderRef.current, [groupId]: sortableIds },
       naturalWorktreesByProject,
     );
     worktreeOrderRef.current = nextOrder;
-    setWorktreeOrder(nextOrder);
-    setLaneOrderError(null);
-    // Each member workspace's owner takes its own rows' new order.
-    const moved = arrayMove([...rows], fromIndex, toIndex);
-    const ownerKeysOf = (ordered: readonly Worktree[]) => ordered
-      .filter((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId)
-      .map((row) => ownerRowKey(row, dedupedProjects.find((project) => project.workspaceId === movedWorkspaceId)?.repoRoot));
-    // Pins move rows on this desktop only, so they say nothing about the order the owner has.
-    const unpinned = rows.filter((row) => !isPinnedLane(laneLifecycles?.[worktreeLifecycleKey(row, active.workspaceId, laneOwnerOf)]));
-    void workspaceViewStore.reorder(movedWorkspaceId, ownerKeysOf(moved), ownerKeysOf(unpinned)).catch((error: unknown) => {
-      console.error("The owner refused the worktree order.", error);
-    });
-    // After the one-time import the order is server-owned: the write goes to the server in
-    // lifecycle keys and `localStorage` is left alone. Before it, the local copy still stands and
-    // the next start's import hands this order over.
-    const saveInHub = () => {
-      // The group's section, not the viewer's primary id: a mixed-machine group has a different
-      // primary on each viewer, and the section is the one id they share.
-      const workspaceId = laneScopes.get(active.workspaceId)?.section ?? active.workspaceId;
-      // Every id in `nextOrder[active.workspaceId]` is one of `paths` (it is their reordering, which
-      // the prune only shortens), so each indexes its own row.
-      const nextLaneOrder = (nextOrder[active.workspaceId] ?? []).map((id) =>
-        worktreeLifecycleKey(rows[paths.indexOf(id)], active.workspaceId, laneOwnerOf));
-      const generation = (laneOrderGeneration.current.get(workspaceId) ?? 0) + 1;
-      laneOrderGeneration.current.set(workspaceId, generation);
-      setOptimisticLaneOrder((current) => ({ ...current, [workspaceId]: nextLaneOrder }));
-      const writeOrder = async () => {
-        await persistLaneOrder(workspaceId, nextLaneOrder);
-        failedLaneOrder.current.delete(workspaceId);
-        if (laneOrderGeneration.current.get(workspaceId) !== generation) return;
-        if (!onRefreshLaneOrder) return;
-        await onRefreshLaneOrder();
-        if (laneOrderGeneration.current.get(workspaceId) !== generation) return;
-        refreshedLaneOrder.current.set(workspaceId, { generation, keys: nextLaneOrder });
-        if (laneOrderRef.current?.[workspaceId]?.join("\u0000") === nextLaneOrder.join("\u0000")) {
-          refreshedLaneOrder.current.delete(workspaceId);
-          setOptimisticLaneOrder((current) => {
-            if (laneOrderGeneration.current.get(workspaceId) !== generation) return current;
-            const { [workspaceId]: _saved, ...remaining } = current;
-            return remaining;
-          });
-        }
-      };
-      // Writes to one workspace stay ordered: each save waits for the one before it, so an older
-      // completion can never clear a newer drag. The first save starts inside the drop handler, so
-      // an idle workspace pays no microtask before its write leaves.
-      const previousWrite = laneOrderWrites.current.get(workspaceId);
-      const write = previousWrite
-        ? previousWrite.catch(() => undefined).then(writeOrder)
-        : writeOrder();
-      laneOrderWrites.current.set(workspaceId, write);
-      void write.catch((error: unknown) => {
-        if (laneOrderGeneration.current.get(workspaceId) !== generation) return;
-        failedLaneOrder.current.add(workspaceId);
-        console.error("Lane order write failed; keeping the dragged order visible.", error);
-        setLaneOrderError({
-          text: "Could not save worktree order. The displayed order is temporary.",
-          detail: errorDetail(error),
-        });
-      }).finally(() => {
-        if (laneOrderWrites.current.get(workspaceId) === write) laneOrderWrites.current.delete(workspaceId);
+    setStandaloneWorktreeOrder(nextOrder);
+
+    const transport = declaredLaneLifecycleTransport();
+    if (!transport) {
+      persistWorktreeOrder(nextOrder);
+      return;
+    }
+    if (!localWorktreeOrderImported()) {
+      persistWorktreeOrder(nextOrder);
+    }
+    const entry = createOutboxEntry(intent, "pending");
+    const updateStandalone = (updater: (current: Record<string, PendingWorktreeOrderEntry>) => Record<string, PendingWorktreeOrderEntry>) => {
+      setStandaloneOutbox((current) => {
+        const next = updater(current);
+        standaloneOutboxRef.current = next;
+        return next;
       });
     };
-    if (localWorktreeOrderImported()) {
-      // An order has one holder. The hub gets it when the owner keeps none; beside the owner it
-      // only places the rows of a group's machines among each other, unless the account does.
-      const ownerKeeps = ownerViews[movedWorkspaceId] !== undefined
-        && (machines !== null || rows.every((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId));
-      if (!ownerKeeps) saveInHub();
-    }
-    persistWorktreeOrder(nextOrder);
+    const nextStandalone = { ...standaloneOutboxRef.current, [groupId]: entry };
+    standaloneOutboxRef.current = nextStandalone;
+    setStandaloneOutbox(nextStandalone);
+
+    const writeOrder = async () => {
+      const latest = standaloneOutboxRef.current[groupId];
+      if (!latest || latest.writeId !== entry.writeId) return;
+      if (!localWorktreeOrderImported()) {
+        await importLocalWorktreeOrderOnce(transport);
+      }
+      const projected = projectOutboxEntry(
+        latest,
+        projectGroupsRef.current,
+        laneOwnerOfRef.current,
+        laneLifecycleStatesRef.current,
+      );
+      if (projected.keys.length === 0) {
+        updateStandalone((current) => {
+          if (current[groupId]?.writeId !== entry.writeId) return current;
+          const { [groupId]: _removed, ...rest } = current;
+          return rest;
+        });
+        return;
+      }
+      const signatureBeforeWrite = laneOrderRef.current?.[projected.sectionId]?.join("\u0000") ?? "";
+      const returnedModel = await persistLaneOrder(projected.sectionId, projected.keys, transport);
+      if (standaloneOutboxRef.current[groupId]?.writeId !== entry.writeId) return;
+      const expectedSig = projected.keys.join("\u0000");
+      if (!onRefreshLaneOrder) {
+        if (returnedModel) {
+          standaloneSyncedBase.current.set(groupId, { writeId: entry.writeId, sectionId: projected.sectionId, baseSignature: signatureBeforeWrite });
+        }
+        return;
+      }
+      await onRefreshLaneOrder();
+      if (standaloneOutboxRef.current[groupId]?.writeId !== entry.writeId) return;
+      const currentSig = laneOrderRef.current?.[projected.sectionId]?.join("\u0000") ?? "";
+      if (
+        (currentSig !== signatureBeforeWrite || currentSig === expectedSig) &&
+        laneOrderRef.current?.[projected.sectionId] !== undefined
+      ) {
+        standaloneSyncedBase.current.delete(groupId);
+        updateStandalone((current) => {
+          if (current[groupId]?.writeId !== entry.writeId) return current;
+          const { [groupId]: _removed, ...rest } = current;
+          return rest;
+        });
+      } else {
+        standaloneSyncedBase.current.set(groupId, { writeId: entry.writeId, sectionId: projected.sectionId, baseSignature: signatureBeforeWrite });
+      }
+    };
+
+    const previousWrite = standaloneWrites.current.get(groupId);
+    const write = previousWrite
+      ? previousWrite.catch(() => undefined).then(writeOrder)
+      : writeOrder();
+    standaloneWrites.current.set(groupId, write);
+    void write.catch((error: unknown) => {
+      if (standaloneOutboxRef.current[groupId]?.writeId !== entry.writeId) return;
+      const kind = classifyWorktreeOrderError(error);
+      const message = error instanceof Error ? error.message : String(error);
+      if (kind === "unsupported") {
+        persistWorktreeOrderFallback(nextOrder);
+        updateStandalone((current) => {
+          if (current[groupId]?.writeId !== entry.writeId) return current;
+          const { [groupId]: _removed, ...rest } = current;
+          return rest;
+        });
+      } else {
+        console.error("Lane order write failed; keeping the dragged order visible.", error);
+        updateStandalone((current) => {
+          const existing = current[groupId];
+          if (!existing || existing.writeId !== entry.writeId) return current;
+          return { ...current, [groupId]: { ...existing, status: kind, lastError: message } };
+        });
+      }
+    }).finally(() => {
+      if (standaloneWrites.current.get(groupId) === write) standaloneWrites.current.delete(groupId);
+    });
   };
 
   const activeProjectOverlay =

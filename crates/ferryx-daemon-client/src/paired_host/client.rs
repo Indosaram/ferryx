@@ -264,6 +264,8 @@ pub enum Operation {
     LaneLifecycle {
         operation: String,
         body: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// A standby desktop's read of the holder's supervisor (`POST supervisor/peer/read`,
     /// `supervisorPeerV1`): the snapshot, panel, PR lane, conversation, memory or transcript.
@@ -643,6 +645,10 @@ impl Operation {
                 r.capability = Some(
                     crate::remote::server::supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY,
                 );
+                // Full lifecycle models (all sections + archived rows) and `identities` listings
+                // can exceed the 64 KiB machine JSON default with deep/UTF-8 paths or large fleets.
+                r.request_limit = m::SUPERVISOR_READ_JSON_MAX_BYTES;
+                r.response_limit = m::SUPERVISOR_READ_JSON_MAX_BYTES;
             }
             Self::SupervisorRead { .. } => {
                 path = "supervisor/peer/read";
@@ -1382,15 +1388,34 @@ impl Operation {
                         .to_owned(),
                 );
             }
-            Self::LaneLifecycle { operation, body } => {
+            Self::LaneLifecycle {
+                operation,
+                body,
+                supervisor_id,
+            } => {
                 r.method = Method::POST;
+                let effective = supervisor_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        body.get("supervisorId")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    });
+                let mut payload = serde_json::json!({
+                    "operation": operation,
+                    "body": body,
+                });
+                if let Some(bot) = effective.filter(|bot| *bot != "default") {
+                    r.bots_capability =
+                        Some(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
+                    payload["supervisorId"] = serde_json::json!(bot);
+                }
                 r.body = Some(
-                    serde_json::to_vec(&serde_json::json!({
-                        "operation": operation,
-                        "body": body,
-                    }))
-                    .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    serde_json::to_vec(&payload)
+                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
+                r.bot_wire_id = Some(effective.unwrap_or("default").to_owned());
             }
             Self::AgentControl {
                 op:
@@ -1471,7 +1496,7 @@ impl Operation {
             || matches!(
                 self,
                 Self::LaneLifecycle { operation, .. }
-                    if matches!(operation.as_str(), "read" | "identities")
+                    if matches!(operation.as_str(), "read" | "identities" | "import")
             )
             || matches!(
                 self,
@@ -1935,5 +1960,50 @@ mod tests {
             .find(|h| h.host_id.as_deref() == Some("host-a"))
             .unwrap();
         assert_eq!(host_a.session_ids, vec!["s-a1", "s-a2"]);
+    }
+
+    #[test]
+    fn lane_lifecycle_route_uses_2mib_limits_top_level_supervisor_id_and_safe_idempotency() {
+        for (op, expected_idempotent) in [
+            ("read", true),
+            ("identities", true),
+            ("import", true),
+            ("order", false),
+            ("apply", false),
+        ] {
+            let route = Operation::LaneLifecycle {
+                operation: op.into(),
+                body: serde_json::json!([]),
+                supervisor_id: Some("ops".into()),
+            }
+            .route()
+            .expect("lane lifecycle route");
+            assert_eq!(route.request_limit, m::SUPERVISOR_READ_JSON_MAX_BYTES);
+            assert_eq!(route.response_limit, m::SUPERVISOR_READ_JSON_MAX_BYTES);
+            assert_eq!(route.idempotent, expected_idempotent, "op={op}");
+            assert_eq!(
+                route.bots_capability,
+                Some(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY)
+            );
+            assert_eq!(route.bot_wire_id.as_deref(), Some("ops"));
+            let wire: serde_json::Value =
+                serde_json::from_slice(route.body.as_deref().expect("json body")).unwrap();
+            assert_eq!(wire["operation"], op);
+            assert_eq!(wire["supervisorId"], "ops");
+            assert_eq!(wire["body"], serde_json::json!([]));
+        }
+
+        // Default bot omits bots_capability and top-level supervisorId.
+        let default_route = Operation::LaneLifecycle {
+            operation: "order".into(),
+            body: serde_json::json!({ "workspaceId": "ferryx", "identifiers": [] }),
+            supervisor_id: Some("default".into()),
+        }
+        .route()
+        .expect("default lane lifecycle route");
+        assert_eq!(default_route.bots_capability, None);
+        let wire: serde_json::Value =
+            serde_json::from_slice(default_route.body.as_deref().expect("json body")).unwrap();
+        assert!(wire.get("supervisorId").is_none());
     }
 }

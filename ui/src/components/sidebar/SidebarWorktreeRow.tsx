@@ -216,6 +216,7 @@ export const SidebarWorktreeRow = memo(function SidebarWorktreeRow({
           href={pullRequest.url}
           target="_blank"
           rel="noopener noreferrer"
+          draggable={false}
           data-pr-state={pullRequest.state}
           onClick={(event) => {
             event.stopPropagation();

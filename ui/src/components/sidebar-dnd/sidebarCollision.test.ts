@@ -96,4 +96,96 @@ describe("sidebarCollisionDetection", () => {
     expect(overBetaRow[0]?.id).toBe(projectBeta.id);
     expect(overBetaRow.every((hit) => String(hit.id).startsWith("sidebar-project:"))).toBe(true);
   });
+
+  it("isolates pinned vs active worktree tiers and excludes archived rows", () => {
+    const pinned1 = droppable(
+      "sidebar-worktree:alpha:/repos/alpha/p1",
+      { type: "sidebar-worktree", workspaceId: "alpha", worktreePath: "/repos/alpha/p1", lifecycleTier: "pinned" },
+      rect(30, 28),
+    );
+    const pinned2 = droppable(
+      "sidebar-worktree:alpha:/repos/alpha/p2",
+      { type: "sidebar-worktree", workspaceId: "alpha", worktreePath: "/repos/alpha/p2", lifecycleTier: "pinned" },
+      rect(60, 28),
+    );
+    const active1 = droppable(
+      "sidebar-worktree:alpha:/repos/alpha/a1",
+      { type: "sidebar-worktree", workspaceId: "alpha", worktreePath: "/repos/alpha/a1", lifecycleTier: "active" },
+      rect(90, 28),
+    );
+    const archived1 = droppable(
+      "sidebar-worktree:alpha:/repos/alpha/arch",
+      { type: "sidebar-worktree", workspaceId: "alpha", worktreePath: "/repos/alpha/arch", lifecycleTier: "archived" },
+      rect(120, 28),
+    );
+    const tiered = [projectAlpha, pinned1, pinned2, active1, archived1];
+
+    // Dragging pinned1 straight over active1/archived1 only returns pinned targets.
+    const hits = runCollision(
+      pinned1.id as string,
+      pinned1.data.current as SidebarDragData,
+      rect(90, 28),
+      104,
+      tiered,
+    );
+    expect(hits.map((h) => h.id)).not.toContain(active1.id);
+    expect(hits.map((h) => h.id)).not.toContain(archived1.id);
+    expect(hits[0]?.id).toBe(pinned2.id);
+
+    // Dragging archived1 yields zero targets.
+    expect(
+      runCollision(archived1.id as string, archived1.data.current as SidebarDragData, rect(90, 28), 104, tiered),
+    ).toEqual([]);
+  });
+
+  it("scopes cross-machine block drops by blockTier in machineBlocks mode while allowing same-machine tier matches", () => {
+    // Machine A has an active root + a hidden pinned child -> blockTier = "pinned".
+    // Machine B is active-only -> blockTier = "active".
+    // Machine C has a pinned root -> blockTier = "pinned".
+    const machARoot = droppable(
+      "sidebar-worktree:alpha:/a/root",
+      {
+        type: "sidebar-worktree", workspaceId: "alpha", worktreePath: "/a/root",
+        lifecycleTier: "active", machineKey: "mach-a", blockTier: "pinned", blockMode: true,
+      },
+      rect(30, 28),
+    );
+    const machAChild = droppable(
+      "sidebar-worktree:alpha:/a/wt1",
+      {
+        type: "sidebar-worktree", workspaceId: "alpha", worktreePath: "/a/wt1",
+        lifecycleTier: "active", machineKey: "mach-a", blockTier: "pinned", blockMode: true,
+      },
+      rect(60, 28),
+    );
+    const machBRoot = droppable(
+      "sidebar-worktree:alpha:/b/root",
+      {
+        type: "sidebar-worktree", workspaceId: "alpha", worktreePath: "/b/root",
+        lifecycleTier: "active", machineKey: "mach-b", blockTier: "active", blockMode: true,
+      },
+      rect(90, 28),
+    );
+    const machCRoot = droppable(
+      "sidebar-worktree:alpha:/c/root",
+      {
+        type: "sidebar-worktree", workspaceId: "alpha", worktreePath: "/c/root",
+        lifecycleTier: "pinned", machineKey: "mach-c", blockTier: "pinned", blockMode: true,
+      },
+      rect(120, 28),
+    );
+    const rows = [machARoot, machAChild, machBRoot, machCRoot];
+
+    // Dragging machARoot over machBRoot skips machBRoot (blockTier mismatch) and still sees machAChild & machCRoot.
+    const hits = runCollision(
+      machARoot.id as string,
+      machARoot.data.current as SidebarDragData,
+      rect(90, 28),
+      104,
+      rows,
+    );
+    expect(hits.map((h) => h.id)).not.toContain(machBRoot.id);
+    expect(hits.map((h) => h.id)).toContain(machCRoot.id);
+    expect(hits.map((h) => h.id)).toContain(machAChild.id);
+  });
 });

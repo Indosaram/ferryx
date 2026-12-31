@@ -152,7 +152,7 @@ async fn a_standby_forwards_lane_lifecycle_to_the_paired_holder_and_preserves_do
     struct LifecycleForwardHosts {
         host: crate::paired_host::inventory::HostView,
         reply: parking_lot::Mutex<Value>,
-        seen: parking_lot::Mutex<Vec<(String, Value)>>,
+        seen: parking_lot::Mutex<Vec<(String, Value, Option<String>)>>,
     }
     #[async_trait]
     impl holder_link::PairedHosts for LifecycleForwardHosts {
@@ -171,8 +171,12 @@ async fn a_standby_forwards_lane_lifecycle_to_the_paired_holder_and_preserves_do
             operation: crate::paired_host::client::Operation,
         ) -> Result<Value, crate::paired_host::client::ClientError> {
             match operation {
-                crate::paired_host::client::Operation::LaneLifecycle { operation, body } => {
-                    self.seen.lock().push((operation, body));
+                crate::paired_host::client::Operation::LaneLifecycle {
+                    operation,
+                    body,
+                    supervisor_id,
+                } => {
+                    self.seen.lock().push((operation, body, supervisor_id));
                     Ok(self.reply.lock().clone())
                 }
                 _ => Err(crate::paired_host::client::ClientError::local(
@@ -236,7 +240,9 @@ async fn a_standby_forwards_lane_lifecycle_to_the_paired_holder_and_preserves_do
     assert_eq!(conflict["stale"], true);
     assert_eq!(hosts.seen.lock().len(), 2);
     assert_eq!(hosts.seen.lock()[0].0, "identities");
+    assert_eq!(hosts.seen.lock()[0].2.as_deref(), Some("default"));
     assert_eq!(hosts.seen.lock()[1].0, "apply");
+    assert_eq!(hosts.seen.lock()[1].2.as_deref(), Some("default"));
 }
 
 /// control.sock `report` on a standby is refused with SUPERVISOR_STANDBY naming the holder
