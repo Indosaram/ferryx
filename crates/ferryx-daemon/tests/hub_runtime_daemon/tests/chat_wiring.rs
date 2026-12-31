@@ -794,6 +794,13 @@ async fn a_standby_behind_a_holder_has_nothing_to_tell() {
         gone: false,
     };
     let mut machine = StandbyMachine::new(gate, true).await;
+    // A missing owner is told whatever the lease says; here only the lease is judged.
+    let config = HubConfig {
+        messengers: ferryx_hub::config::messenger_settings([("ownerSlackId", "UOWNER")]),
+        ..HubConfig::default()
+    };
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    machine.launch = test_launch(pool, config, &CountingEffects::new()).0;
     machine.self_check().await;
     assert!(UNSENT_LINES.borrow().ids.is_empty());
     let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
