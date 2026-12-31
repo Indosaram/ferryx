@@ -55,6 +55,9 @@
       "<rootDir>/ios/",
       "<rootDir>/android/"
     ],
-    "resolver": "react-native-reanimated/jest/resolver"
+    "resolver": "react-native-reanimated/jest/resolver",
+    "modulePaths": [
+      "<rootDir>/node_modules"
+    ]
   }
 }
