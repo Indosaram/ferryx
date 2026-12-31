@@ -189,7 +189,7 @@ it("tells the person to update a holder that has no pane sessions instead of ret
   expect(await screen.findByTestId("chat-session-error")).toHaveTextContent("older Ferryx");
 });
 
-it("changes the open session's model from the header picker", async () => {
+it("changes the open session's model from the composer", async () => {
   const holder = paneHolder();
   const chosen: ChatOp[] = [];
   const transport: SupervisorChatTransport = {
@@ -209,7 +209,7 @@ it("changes the open session's model from the header picker", async () => {
     },
   };
   render(<SupervisorChatSurface client={createSupervisorChatClient(transport)} variant="desktop" />);
-  fireEvent.click(await screen.findByTestId("chat-model-chip"));
+  fireEvent.click(await screen.findByTestId("composer-model-pill"));
   fireEvent.click(await screen.findByRole("button", { name: "Two" }));
   await waitFor(() => expect(chosen[0]).toMatchObject({ session: "default" }));
   expect(JSON.stringify(chosen[0])).toContain("a/two");

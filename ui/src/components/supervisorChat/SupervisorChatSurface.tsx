@@ -1,5 +1,5 @@
 // The supervisor chat: its pane sessions with their state, and the open one in the ordinary pane
-// chat. The session's agent, model and effort are picked in the header; earlier chats are read
+// chat. The session's agent, model and effort are picked in the composer; earlier chats are read
 // under History. The desktop workspace, the sidebar panel and the phone all render it.
 import { Brain, History, Play, Plus, Square } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
@@ -7,7 +7,6 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { HarnessView, SupervisorMessageRecord, SupervisorSession } from "../../lib/supervisorChatTypes";
-import { readModelFavorites, writeModelFavorites } from "../../lib/supervisorModelFavorites";
 import {
   DEFAULT_PANE_SESSION,
   carryOldDrafts,
@@ -38,16 +37,10 @@ import { SUPERVISOR_SERVED_BY } from "../../remote/chat/composer/draftStorage";
 import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
-import { MobileSheet } from "../../remote/chat/MobileSheet";
+import type { ComposerSettings } from "../../remote/chat/composer/ComposerSettingPills";
 import { DesktopChatPane } from "../DesktopChatPane";
 import { Button } from "../ui/button";
-import {
-  HarnessLogo,
-  modelLabel,
-  pickerHarnesses,
-  resolveEffort,
-  SupervisorModelPicker,
-} from "./SupervisorModelPicker";
+import { modelLabel, pickerHarnesses, resolveEffort } from "./SupervisorModelPicker";
 import { SupervisorHistory } from "./SupervisorHistory";
 import { SyncedMemoryDrawer } from "./SyncedMemoryDrawer";
 
@@ -177,9 +170,8 @@ export function SupervisorChatSurface({
   const [refresh, setRefresh] = useState(0);
   const [historyOpen, setHistoryOpen] = useState(Boolean(threadId) && linked === null);
   const [memoryOpen, setMemoryOpen] = useState(false);
-  const [pickerOpen, setPickerOpen] = useState(false);
   const [harnesses, setHarnesses] = useState<readonly HarnessView[]>([]);
-  const [favorites, setFavorites] = useState<readonly string[]>(readModelFavorites);
+  const [answered, setAnswered] = useState(false);
 
   useEffect(() => {
     if (!threadId) return;
@@ -202,6 +194,7 @@ export function SupervisorChatSurface({
       // A holder older than pane sessions has no route for them: retrying cannot help, updating it does.
       const outdated = !list.ok && holderLacksPaneChat(list.error);
       if (list.ok) {
+        setAnswered(true);
         setSessions(list.value.sessions);
         const next = list.value.files ?? "older";
         setFiles((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
@@ -221,8 +214,10 @@ export function SupervisorChatSurface({
     };
   }, [active, client, language, refresh, selected]);
 
+  const current = sessions.find((session) => session.session === selected) ?? null;
   useEffect(() => {
-    if (!pickerOpen) return;
+    // Asked once the holder answers: before that it would only repeat that the holder is away.
+    if (!answered) return;
     let live = true;
     void client.listHarnesses().then((result) => {
       if (!live) return;
@@ -232,9 +227,7 @@ export function SupervisorChatSurface({
     return () => {
       live = false;
     };
-  }, [client, pickerOpen]);
-
-  const current = sessions.find((session) => session.session === selected) ?? null;
+  }, [answered, client, hostId]);
   const identity = useMemo(() => supervisorPaneIdentity(client.botId), [client.botId]);
   useEffect(() => {
     if (hostId) window.localStorage.setItem(`${SUPERVISOR_SERVED_BY}${client.botId ?? "default"}`, hostId);
@@ -380,24 +373,22 @@ export function SupervisorChatSurface({
   const model = harness?.models.find((item) => item.id === wanted?.model) ?? null;
   const effort = resolveEffort(model, wanted?.effort ?? null);
 
-  const picker = harness ? (
-    <SupervisorModelPicker
-      harnesses={offered}
-      selectedHarnessId={harness.id}
-      selectedModelId={wanted?.model ?? null}
-      onSelect={(agentId, modelId) => void choose({ agent: agentId, model: modelId, effort: null })}
-      effort={effort}
-      onEffortChange={(value) => void choose({ agent: harness.id, model: wanted?.model ?? null, effort: value })}
-      notice={null}
-      favorites={favorites}
-      onToggleFavorite={(key) => {
-        const next = favorites.includes(key) ? favorites.filter((item) => item !== key) : [...favorites, key];
-        setFavorites(next);
-        writeModelFavorites(next);
-      }}
-      mobile={mobile}
-    />
-  ) : null;
+  const composerSettings: ComposerSettings | undefined = harness
+    ? {
+        model: {
+          harnesses: offered,
+          harnessId: harness.id,
+          modelId: wanted?.model ?? null,
+          modelName: model ? modelLabel(model) : null,
+          logo: agent ?? harness.id,
+          label: labels.model,
+          placeholder: agent ?? harness.id,
+          onSelect: (agentId, modelId) => void choose({ agent: agentId, model: modelId, effort: null }),
+          effort,
+          onEffortChange: (value) => void choose({ agent: harness.id, model: wanted?.model ?? null, effort: value }),
+        },
+      }
+    : undefined;
 
   const rows: readonly { session: string; title: string; status: string }[] = [
     ...(sessions.some((session) => session.session === DEFAULT_PANE_SESSION)
@@ -486,22 +477,6 @@ export function SupervisorChatSurface({
 
   const paneActions = (
     <>
-      <span className="relative">
-        {iconButton(
-          "chat-model-chip",
-          labels.model,
-          <span className="flex items-center gap-1.5">
-            <HarnessLogo logo={agent ?? ""} className="size-4" />
-            {mobile || compact ? null : <span className="max-w-40 truncate text-xs">{model ? modelLabel(model) : (wanted?.model ?? agent ?? labels.model)}</span>}
-          </span>,
-          () => setPickerOpen((open) => !open),
-        )}
-        {pickerOpen && !mobile ? (
-          <div data-slot="popover-popup" data-native-terminal-yield="off" className="absolute right-0 top-full z-40 mt-1 w-[min(406px,80vw)]">
-            {picker}
-          </div>
-        ) : null}
-      </span>
       {iconButton("chat-history-button", labels.history, <History aria-hidden className="size-4" />, () => setHistoryOpen(true))}
       {iconButton("chat-memory-button", labels.memory, <Brain aria-hidden className="size-4" />, () => setMemoryOpen(true))}
       {supervisorSession && selected === DEFAULT_PANE_SESSION && current
@@ -584,6 +559,7 @@ export function SupervisorChatSurface({
             voicePort={readOnly ? null : voicePort}
             activityState={current?.activity === "working" ? "working" : null}
             headerActions={paneActions}
+            composerSettings={composerSettings}
             banner={notes}
             emptyState={
               // While the holder is away an empty transcript means "not read", not "a new chat":
@@ -605,11 +581,6 @@ export function SupervisorChatSurface({
           />
         </div>
         <SyncedMemoryDrawer client={client} open={memoryOpen} onOpenChange={setMemoryOpen} threadId={null} variant={variant} />
-        {mobile ? (
-          <MobileSheet open={pickerOpen} onOpenChange={setPickerOpen} title={labels.model} ariaLabel={labels.model} testId="chat-model-sheet" bodyPadding={false}>
-            {pickerOpen ? picker : null}
-          </MobileSheet>
-        ) : null}
       </section>
     </ChatDensityProvider>
   );

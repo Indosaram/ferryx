@@ -76,6 +76,8 @@ export interface DesktopChatPaneProps {
   readonly onCopyImage?: (src: string) => void;
   /** Pane-level controls drawn in the chat header beside its own (the owner's mode toggle). */
   readonly headerActions?: ReactNode;
+  /** The composer's choices when the owner sets them itself instead of through the pane's agent. */
+  readonly composerSettings?: MobileChatWorkspaceProps["composerSettings"];
   /** Notes under the header. */
   readonly banner?: ReactNode;
   /** Drawn instead of the new-chat hero while the transcript is empty. */
@@ -120,6 +122,7 @@ export function DesktopChatPane({
   onSaveImage,
   onCopyImage,
   headerActions,
+  composerSettings,
   banner,
   emptyState,
   decisionCards,
@@ -289,6 +292,7 @@ export function DesktopChatPane({
             draftUnsaved={lane.draftUnsaved}
             promptCard={promptCard}
             composerHandleRef={composerRef}
+            composerSettings={composerSettings}
             composerWarning={lane.composerWarning}
             composerWarningAction={lane.composerWarningAction}
             composerPlaceholder={lane.composerPlaceholder}
