@@ -8,9 +8,9 @@ import { rowsFrom, type Row } from "./transcript";
 const SEED = 10_000;
 const PAGE = 50;
 /** Rows kept while new ones arrive; the oldest go and are paged in again when they are wanted. */
-const RETAINED = 10_000;
+const RETAINED = 2_000;
 /** The oldest rows are dropped this many at a time, so that most appends only append. */
-const DROP_BATCH = 500;
+const DROP_BATCH = 200;
 
 /** One change each from "legend", to find what a memory or frame difference comes from. */
 const VARIANTS = ["legend", "lastrow", "arrayswap", "norecycle", "noanchor", "flatlist", "plain", "const"] as const;
@@ -18,11 +18,11 @@ type Variant = (typeof VARIANTS)[number];
 const CONSTANT_TEXT = rowsFrom(0, 1)[0]!.text;
 
 /**
- * A 10,000-row transcript: the last row grows 20 times a second, a new row follows every two seconds,
+ * The last part of a 10,000-row transcript: the last row grows 20 times a second, a new row follows every two seconds,
  * and older rows are prepended every three seconds and when the top is reached.
  */
 export function TranscriptScreen() {
-  const [rows, setRows] = useState<Row[]>(() => rowsFrom(0, SEED));
+  const [rows, setRows] = useState<Row[]>(() => rowsFrom(SEED - RETAINED, RETAINED));
   const [streaming, setStreaming] = useState(() => launchArgument("SpikeAuto") !== undefined);
 
   const [variant, setVariant] = useState<Variant>("legend");
