@@ -2,7 +2,7 @@
 // It replaces an inline <script> in index.html, so the desktop CSP needs no 'unsafe-inline'.
 import "./lib/uuid";
 import { installTauriEventUnlistenGuard } from "./lib/tauriEventGuard";
-import { isDesktopShell } from "./lib/clientRuntime";
+import { isDesktopShell, isMobileCompanion } from "./lib/clientRuntime";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { BUILD_STAMP } from "./lib/buildStamp";
@@ -166,6 +166,10 @@ async function boot() {
     return;
   }
 
+  if (isMobileCompanion()) {
+    const { startUpgradeSnapshot } = await import("./remote/upgradeSnapshot");
+    await startUpgradeSnapshot();
+  }
   const { RemoteApp } = await import("./remote/RemoteApp");
   ReactDOM.createRoot(el).render(
     <React.StrictMode>
