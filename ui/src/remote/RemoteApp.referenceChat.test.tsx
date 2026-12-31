@@ -4454,7 +4454,7 @@ describe("reference chat lane review fixes", () => {
       fireEvent.click(screen.getByTestId("queue-follow-up-button"));
     });
     expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).toBe("later");
-    expect(screen.getByText(/to queue messages/)).toBeInTheDocument();
+    expect(screen.getByTestId("chat-composer-warning")).toHaveTextContent(/to queue messages/);
     expect(calls.some((call) => call.url.includes("/queue"))).toBe(false);
   });
 
