@@ -8,7 +8,7 @@
     "prebuild": "bun --bun expo prebuild --clean --no-install",
     "build:android": "bash scripts/build-release.sh android",
     "build:ios-simulator": "bash scripts/build-release.sh ios-simulator",
-    "typecheck": "bun --bun tsc --noEmit",
+    "typecheck": "bun --bun tsc --noEmit && bun --bun tsc --noEmit -p modules/ferryx-core",
     "test": "bun test ./scripts/sign ./plugins && bun --preload ./jest/bun-preload.cjs node_modules/jest/bin/jest.js",
     "check:versions": "bun --bun expo install --check"
   },
