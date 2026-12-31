@@ -10,8 +10,8 @@ use std::sync::Arc;
 #[cfg(windows)]
 pub use ferryx_terminal_runtime::service::PaneAdoptFn;
 pub use ferryx_terminal_runtime::service::{
-    auto_resume_suspension, local_live_info, remote_live_info, LegacyRouteCleaner,
-    PaneHistory, PasteCancelOutcome, PasteChunkError,
+    auto_resume_suspension, local_live_info, remote_live_info, LegacyRouteCleaner, PaneHistory,
+    PasteCancelOutcome, PasteChunkError,
 };
 #[cfg(unix)]
 pub use ferryx_terminal_runtime::service::{
