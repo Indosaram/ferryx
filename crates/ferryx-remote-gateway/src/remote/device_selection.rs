@@ -223,8 +223,11 @@ mod tests {
         let store = Arc::new(store);
 
         let b_store = Arc::clone(&store);
-        let b_closed = watcher_survives(&b_store, "phone-b", "session-2", move || {
-            store.set("phone-a", sel("session-3"));
+        let b_closed = watcher_survives(&b_store, "phone-b", "session-2", {
+            let store = Arc::clone(&store);
+            move || {
+                store.set("phone-a", sel("session-3"));
+            }
         })
         .await;
         assert!(

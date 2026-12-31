@@ -101,9 +101,6 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
   const [stepIndex, setStepIndex] = useState(() =>
     clampStepIndex(initialStepIndex, steps.length),
   );
-  const [accountLinked, setAccountLinked] = useState(() =>
-    doneSteps.includes("account"),
-  );
   const [phonePaired, setPhonePaired] = useState(() =>
     doneSteps.includes("phone"),
   );
@@ -127,11 +124,14 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
     (stepId) => doneSteps.includes(stepId) || completedInSession.has(stepId),
   ).length;
   // Optional steps record themselves when their action succeeds (a paired phone, a created
-  // worktree); leaving one before that is a skip and is not recorded as completed.
+  // worktree); leaving one before that is a skip and is not recorded as completed. The account
+  // step works the same way (AccountStep's onLinked records it), but it keeps its "Continue"
+  // affordance when unlinked: the lede invites signing in and every step after it is optional.
   const skippingOptional =
     (currentStep === "phone" && !phonePaired) ||
     (currentStep === "supervisor" && !supervisorReady) ||
     currentStep === "try";
+  const recordsOnNext = !skippingOptional && currentStep !== "account";
 
   useEffect(() => {
     headingRef.current?.focus({ preventScroll: true });
@@ -164,7 +164,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
   };
 
   const handleNext = () => {
-    if (!skippingOptional) recordCompleted(currentStep);
+    if (recordsOnNext) recordCompleted(currentStep);
     setStepIndex((prev) => Math.min(steps.length - 1, prev + 1));
   };
 
@@ -175,7 +175,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
   const handleFinish = () => {
     // Optional steps the user leaves early record nothing (a skip), so finishing
     // only marks the step when its action already succeeded.
-    if (!skippingOptional) {
+    if (recordsOnNext) {
       recordCompleted(currentStep);
     }
     onFinish();
@@ -243,10 +243,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
       case "account":
         return (
           <AccountStep
-            onLinked={() => {
-              setAccountLinked(true);
-              recordCompleted("account");
-            }}
+            onLinked={() => recordCompleted("account")}
           />
         );
       case "intro":
