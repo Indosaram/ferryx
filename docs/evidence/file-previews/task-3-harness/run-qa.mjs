@@ -56,6 +56,7 @@ await build({
   resolve: {
     alias: {
       "@": join(uiDir, "src"),
+      "@ferryx/remote-core": join(uiDir, "../packages/remote-core/src"),
       // The harness lives outside ui/, so its own bare imports need explicit targets.
       react: uiRequire.resolve("react"),
       "react/jsx-runtime": uiRequire.resolve("react/jsx-runtime"),

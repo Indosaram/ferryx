@@ -4,6 +4,6 @@
     "noEmit": true,
     "types": ["vitest/globals", "node", "@testing-library/jest-dom"]
   },
-  "include": ["src"],
+  "include": ["src", "../packages/remote-core/test"],
   "exclude": []
 }

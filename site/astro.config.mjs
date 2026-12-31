@@ -177,6 +177,8 @@ export default defineConfig({
         '@tauri-apps/api/event': path.resolve(__dirname, './src/mock/events.ts'),
         '@tauri-apps/plugin-dialog': path.resolve(__dirname, './src/mock/dialog.ts'),
         '@ui': path.resolve(__dirname, '../ui/src'),
+        // ui/src imports the shared client core by this name.
+        '@ferryx/remote-core': path.resolve(__dirname, '../packages/remote-core/src'),
       },
     },
     server: {

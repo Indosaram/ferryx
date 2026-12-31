@@ -44,6 +44,7 @@ const vite = await createServer({
   resolve: {
     alias: {
       "@": resolve(root, "ui/src"),
+      "@ferryx/remote-core": resolve(root, "packages/remote-core/src"),
       react: resolve(root, "ui/node_modules/react"),
       "react-dom": resolve(root, "ui/node_modules/react-dom"),
     },

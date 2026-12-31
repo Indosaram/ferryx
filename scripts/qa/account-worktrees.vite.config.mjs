@@ -6,6 +6,7 @@ const __dirname = path.dirname(__filename);
 // FERRYX_QA_UI_ROOT points at a source checkout when this config runs from another tree.
 const uiRoot = path.resolve(process.env.FERRYX_QA_UI_ROOT || path.resolve(__dirname, "../../ui"));
 const remoteDir = path.resolve(uiRoot, "src/remote");
+const remoteCoreSrc = path.resolve(uiRoot, "../packages/remote-core/src");
 const samePath = (a, b) =>
   process.platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
 
@@ -28,7 +29,7 @@ const qaAccountMocks = {
 };
 
 // Dependencies may live outside the source tree (for example a junctioned node_modules);
-// allow Vite to serve them without widening access beyond the ui root.
+// allow Vite to serve them without widening access beyond the ui root and the shared client core.
 const extraAllow = process.env.FERRYX_QA_NODE_MODULES ? [path.resolve(process.env.FERRYX_QA_NODE_MODULES)] : [];
 
 export default {
@@ -53,6 +54,7 @@ export default {
   resolve: {
     alias: {
       "@": path.resolve(uiRoot, "src"),
+      "@ferryx/remote-core": remoteCoreSrc,
     },
     dedupe: ["react", "react-dom"],
   },
@@ -61,7 +63,7 @@ export default {
     strictPort: true,
     hmr: false,
     fs: {
-      allow: [uiRoot, ...extraAllow],
+      allow: [uiRoot, remoteCoreSrc, ...extraAllow],
     },
   },
   build: {

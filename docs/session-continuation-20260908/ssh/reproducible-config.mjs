@@ -10,6 +10,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
+      "@ferryx/remote-core": path.resolve(__dirname, "../packages/remote-core/src"),
     },
   },
   cacheDir: path.resolve(__dirname, "node_modules/.vite-qa-ssh-autocomplete"),
