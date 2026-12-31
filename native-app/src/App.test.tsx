@@ -1,17 +1,17 @@
 import { fireEvent, render, screen } from "@testing-library/react-native";
-import Constants from "expo-constants";
 
 import { App } from "./App";
 
+const mockExtra = { internal: false };
+jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { extra: mockExtra } } }));
+
 // The list renders rows once the native side has reported its size.
 async function open(internal: boolean) {
-  jest.replaceProperty(Constants, "expoConfig", { name: "Ferryx", slug: "ferryx", extra: { internal } });
+  mockExtra.internal = internal;
   await render(<App />);
   const layout = { x: 0, y: 0, width: 390, height: 700 };
   await fireEvent(screen.getByTestId("facts"), "layout", { nativeEvent: { layout } });
 }
-
-afterEach(() => jest.restoreAllMocks());
 
 test("the app opens on the home screen", async () => {
   await open(false);

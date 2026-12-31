@@ -1,5 +1,4 @@
 import { fireEvent, render as renderNative, screen } from "@testing-library/react-native";
-import Constants from "expo-constants";
 import { notificationAsync } from "expo-haptics";
 import type { ReactElement } from "react";
 import { Platform } from "react-native";
@@ -15,6 +14,8 @@ jest.mock("expo-haptics", () => ({
   notificationAsync: jest.fn(),
   selectionAsync: jest.fn(),
 }));
+
+jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { extra: { internal: true } } } }));
 
 const render = (element: ReactElement) => renderNative(<ThemeProvider storage={createMemoryThemeStorage()}>{element}</ThemeProvider>);
 
@@ -117,7 +118,6 @@ test("a failure is felt as the platform's error", () => {
 });
 
 test.each(Object.keys(pages) as PageName[])("the gallery shows the %s page", async page => {
-  jest.replaceProperty(Constants, "expoConfig", { name: "Ferryx", slug: "ferryx", extra: { internal: true } });
   await renderNative(<App />);
   const layout = { x: 0, y: 0, width: 390, height: 700 };
   await fireEvent(screen.getByTestId("facts"), "layout", { nativeEvent: { layout } });
