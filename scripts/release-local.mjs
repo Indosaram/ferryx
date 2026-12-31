@@ -52,6 +52,7 @@ import {
   verifyChecksums,
 } from "./release-provenance.mjs";
 import { assertReleaseTag } from "./release-tag-policy.mjs";
+import { validateChangelog } from "./release-workflow-policy.mjs";
 import { mainVersionFailure } from "./lib/main-version.mjs";
 import { parseReleaseTag, toAppVersion, toMsixVersion } from "./sync-version.mjs";
 
@@ -341,6 +342,13 @@ export function prepareRelease({
   if (!/^[0-9a-f]{40}$/.test(commitSha)) {
     throw new Error(`Resolved commit SHA is not 40-character hex: '${commitSha}'`);
   }
+
+  // The tagged commit must already carry this release's CHANGELOG.md entry.
+  const changelogEntry = validateChangelog(
+    execFileSync("git", ["show", `${commitSha}:CHANGELOG.md`], { cwd: repoDir, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }),
+    [tag],
+  );
+  if (!changelogEntry.valid) throw new Error(changelogEntry.violations.join("\n"));
 
   // Resolve commit timestamp
   const tsRaw = execFileSync("git", ["log", "-1", "--format=%ct", commitSha], {

@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { YAML } from "bun";
 import { fileURLToPath } from "node:url";
+import { validateChangelog } from "./release-workflow-policy.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const parse = YAML.parse;
@@ -418,6 +419,26 @@ test("hosted release producer .github/workflows/release.yml is absent from disk"
     false,
     ".github/workflows/release.yml must be removed from repository to prevent backdoor release runs",
   );
+});
+
+test("a release tag without its own CHANGELOG.md content is refused", () => {
+  const changelog = "# Changelog\n\n## v2026.1230.1\n\n## v2026.1229.1\n\n### Bug Fixes\n\n- fix (abc1234)\n";
+  assert.deepEqual(validateChangelog(changelog, ["v2026.1229.1"]), { valid: true, violations: [] });
+
+  const stale = validateChangelog(changelog, ["v2026.1231.1", "v2026.1230.1", "v2026.1229.1"]);
+  assert.equal(stale.valid, false);
+  assert.equal(stale.violations.length, 2);
+  assert.match(stale.violations[0], /no entry for release v2026\.1231\.1/);
+  assert.match(stale.violations[1], /no entry for release v2026\.1230\.1/);
+});
+
+test("--release refuses a release missing from CHANGELOG.md, and the live repository passes", () => {
+  const missing = runPolicy(["--release", "v2099.1231.1"]);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /CHANGELOG\.md has no entry for release v2099\.1231\.1/);
+
+  const live = runPolicy();
+  assert.equal(live.status, 0, live.stderr || live.stdout);
 });
 
 test("live repository .github/workflows directory complies fully with policy", () => {

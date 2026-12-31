@@ -23,6 +23,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parsePublicKey, verifyMinisign } from "./lib/minisign-verify.mjs";
+import { gpgSignLinuxArtifacts } from "./lib/gpg-sign.mjs";
 
 export const CHECKSUMS_NAME = "SHA256SUMS";
 export const CHECKSUMS_SIGNATURE_NAME = "SHA256SUMS.minisig";
@@ -317,6 +318,7 @@ export function attachReleaseProvenance({
   minisignBin,
   sbomGenerator = generateSboms,
   keeper = null,
+  gpgSign = gpgSignLinuxArtifacts,
 }) {
   const { secretKey, password } = signingKeyFromEnv(env);
   const sbomTools = sbomGenerator({ sourceRepo, commitSha: plan.commitSha, outDir: publishDir, env });
@@ -327,6 +329,10 @@ export function attachReleaseProvenance({
     join(publishDir, PROVENANCE_NAME),
     JSON.stringify(buildProvenance({ plan, state, receipts, sbomTools, keeper }), null, 2) + "\n",
   );
+  // GPG-sign the Linux AppImage/deb and publish the public key + fingerprint BEFORE the checksums
+  // are computed, so the signatures, key and fingerprint are themselves covered by SHA256SUMS and
+  // the minisign seal. The key comes from the owner's local keyring (FERRYX_GPG_KEY_ID), never the repo.
+  gpgSign({ publishDir, env });
   writeChecksums(publishDir);
   signChecksums({
     dir: publishDir,

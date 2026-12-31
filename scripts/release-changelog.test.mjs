@@ -171,6 +171,25 @@ test("--write-changelog: prepends only missing tag sections, newest first", () =
   assert.equal(readFileSync(file, "utf8"), written);
 });
 
+test("--write-changelog --release adds the untagged release from HEAD and keeps Unreleased on top", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "ferryx-changelog-")), "CHANGELOG.md");
+  writeFileSync(file, "# Changelog\n\n## Unreleased\n\n### Changed\n\n- pending\n\n## v2026.09.20.1\n\n- kept\n");
+  const logs = [];
+  const code = runChangelogCli(["--write-changelog", "--release", "v2026.1231.1", "--from", "v2026.09.20.1", "--file", file], {
+    stderr: () => {},
+    listTagsFn: fakeTags,
+    execGitFn: (range) => {
+      logs.push(range);
+      return "ddd4444\tfix: next release";
+    },
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(logs, [{ tag: "v2026.1231.1", prevTag: "v2026.09.20.1", ref: "HEAD" }]);
+  const written = readFileSync(file, "utf8");
+  assert.deepEqual([...written.matchAll(/^## (\S+)/gm)].map((m) => m[1]), ["Unreleased", "v2026.1231.1", "v2026.09.20.1"]);
+  assert.match(written, /- pending\n\n## v2026\.1231\.1\n\n### Bug Fixes\n\n- next release \(ddd4444\)/);
+});
+
 test("--write-changelog --dry-run prints the selected range without writing", () => {
   const file = join(mkdtempSync(join(tmpdir(), "ferryx-changelog-")), "CHANGELOG.md");
   const { code, out } = runCli(["--write-changelog", "--dry-run", "--from", "v2026.09.17.1", "--file", file]);

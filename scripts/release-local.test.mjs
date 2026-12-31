@@ -74,6 +74,7 @@ function writeCheckoutHostConfig(tmp) {
   mkdirSync(join(repo, "src-tauri", "native_terminal"), { recursive: true });
   writeFileSync(join(repo, "src-tauri", "native_terminal", "build_ghostty.rs"), `const EXPECTED_GHOSTTY_SHA: &str = "${pin}";\n`);
   writeFileSync(join(repo, "src-tauri", "tauri.conf.json"), readFileSync("src-tauri/tauri.conf.json"));
+  writeFileSync(join(repo, "CHANGELOG.md"), "# Changelog\n\n## v2026.0908.1\n\n- fixture\n");
   git(repo, ["add", "."]);
   git(repo, ["commit", "-qm", "fixture"]);
   config.repository = repo;
@@ -274,6 +275,22 @@ test("prepare: creates deterministic plan, prepare-state, and fails closed on cl
     );
     assert.notEqual(resClobber.status, 0);
     assert.match(resClobber.stderr + resClobber.stdout, /already exists/i);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("prepare: refuses a release whose commit has no CHANGELOG.md entry for it", async () => {
+  const { prepareRelease } = await import("./release-local.mjs");
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-prepare-changelog-"));
+  try {
+    const outDir = join(tmp, "run");
+    const configPath = writeCheckoutHostConfig(tmp);
+    await assert.rejects(
+      () => withoutCIMarkers(async () => prepareRelease({ configPath, tag: "v2026.0909.1", commit: "HEAD", outDir })),
+      /CHANGELOG\.md has no entry for release v2026\.0909\.1/,
+    );
+    assert.equal(existsSync(outDir), false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

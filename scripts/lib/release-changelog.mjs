@@ -1,6 +1,8 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
+import { assertReleaseTag } from "../release-tag-policy.mjs";
+
 /**
  * Discovers the previous git release tag relative to the given current tag or commit.
  *
@@ -368,13 +370,14 @@ export function listReleaseTags(execFn = null) {
  * @param {string} options.repo
  * @param {string} options.tag
  * @param {string | null} options.prevTag - Older tag; null for the first release
- * @param {Function} [options.execGitFn] - Returns `%h\t%s` log text for { tag, prevTag }
+ * @param {string} [options.ref] - Commit the release is cut from; HEAD while the tag does not exist yet
+ * @param {Function} [options.execGitFn] - Returns `%h\t%s` log text for { tag, prevTag, ref }
  * @returns {string}
  */
-export function renderChangelogSection({ repo, tag, prevTag, execGitFn = null }) {
+export function renderChangelogSection({ repo, tag, prevTag, ref = tag, execGitFn = null }) {
   const gitLogText = execGitFn
-    ? execGitFn({ tag, prevTag })
-    : runGit(["log", prevTag ? `${prevTag}..${tag}` : tag, "--no-merges", "--pretty=format:%h\t%s"]);
+    ? execGitFn({ tag, prevTag, ref })
+    : runGit(["log", prevTag ? `${prevTag}..${ref}` : ref, "--no-merges", "--pretty=format:%h\t%s"]);
   const categories = parseConventionalCommits(gitLogText);
   const lines = [`## ${tag}`, ""];
   const titles = [
@@ -404,17 +407,19 @@ export function renderChangelogSection({ repo, tag, prevTag, execGitFn = null })
 
 /**
  * Builds CHANGELOG.md content: sections for release tags missing from `existing` are
- * prepended above the sections already present, newest first.
+ * prepended above the release sections already present, newest first. A leading
+ * `## Unreleased` section stays on top.
  *
  * @param {object} options
  * @param {string} options.repo
  * @param {string[]} options.allTags - Every release tag, newest first (for previous-tag lookup)
  * @param {string[]} [options.tags] - Tags to write (subset of allTags); defaults to allTags
  * @param {string} [options.existing] - Current CHANGELOG.md content
+ * @param {string | null} [options.untagged] - Tag in allTags that is not created yet; its log ends at HEAD
  * @param {Function} [options.execGitFn]
  * @returns {{ content: string, added: string[] }}
  */
-export function buildChangelogFile({ repo, allTags, tags = allTags, existing = "", execGitFn = null }) {
+export function buildChangelogFile({ repo, allTags, tags = allTags, existing = "", untagged = null, execGitFn = null }) {
   const present = new Set(
     [...existing.matchAll(/^## (v\S+)\s*$/gm)].map((m) => m[1]),
   );
@@ -422,11 +427,12 @@ export function buildChangelogFile({ repo, allTags, tags = allTags, existing = "
   const sections = added.map((tag) => {
     const index = allTags.indexOf(tag);
     const prevTag = index >= 0 && index + 1 < allTags.length ? allTags[index + 1] : null;
-    return renderChangelogSection({ repo, tag, prevTag, execGitFn });
+    return renderChangelogSection({ repo, tag, prevTag, ref: tag === untagged ? "HEAD" : tag, execGitFn });
   });
   const firstSection = existing.search(/^## /m);
   const body = firstSection >= 0 ? existing.slice(firstSection) : "";
-  const content = [CHANGELOG_HEADER, ...sections, body].filter(Boolean).join("\n").replace(/\n+$/, "\n");
+  const unreleased = body.match(/^## Unreleased\s*\n(?:(?!## ).*\n)*/)?.[0] ?? "";
+  const content = [CHANGELOG_HEADER, unreleased.replace(/\n+$/, "\n"), ...sections, body.slice(unreleased.length)].filter(Boolean).join("\n").replace(/\n+$/, "\n");
   return { content, added };
 }
 
@@ -452,9 +458,10 @@ export function selectTagRange(allTags, { from = null, to = null } = {}) {
 }
 
 /**
- * CLI: `--write-changelog [--dry-run] [--from <tag>] [--to <tag>] [--file <path>] [--repo <owner/name>]`.
- * Prepends a section for every release tag in range that CHANGELOG.md lacks. With --dry-run
- * the resulting file is printed instead of written. Returns the process exit code.
+ * CLI: `--write-changelog [--release <tag>] [--dry-run] [--from <tag>] [--to <tag>] [--file <path>] [--repo <owner/name>]`.
+ * Prepends a section for every release tag in range that CHANGELOG.md lacks. `--release` adds the
+ * release about to be tagged, from the commits up to HEAD. With --dry-run the resulting file is
+ * printed instead of written. Returns the process exit code.
  *
  * @param {string[]} argv
  * @param {{ stdout?: (s: string) => void, stderr?: (s: string) => void, listTagsFn?: Function, execGitFn?: Function }} [io]
@@ -463,7 +470,7 @@ export function selectTagRange(allTags, { from = null, to = null } = {}) {
 export function runChangelogCli(argv, io = {}) {
   const stdout = io.stdout ?? ((s) => process.stdout.write(s));
   const stderr = io.stderr ?? ((s) => process.stderr.write(s));
-  const opts = { write: false, dryRun: false, from: null, to: null, file: "CHANGELOG.md", repo: "Indosaram/ferryx" };
+  const opts = { write: false, dryRun: false, release: null, from: null, to: null, file: "CHANGELOG.md", repo: "Indosaram/ferryx" };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
@@ -475,6 +482,7 @@ export function runChangelogCli(argv, io = {}) {
     try {
       if (arg === "--write-changelog") opts.write = true;
       else if (arg === "--dry-run") opts.dryRun = true;
+      else if (arg === "--release") opts.release = value();
       else if (arg === "--from") opts.from = value();
       else if (arg === "--to") opts.to = value();
       else if (arg === "--file") opts.file = value();
@@ -486,11 +494,16 @@ export function runChangelogCli(argv, io = {}) {
     }
   }
   if (!opts.write) {
-    stderr("usage: bun scripts/lib/release-changelog.mjs --write-changelog [--dry-run] [--from <tag>] [--to <tag>] [--file <path>] [--repo <owner/name>]\n");
+    stderr("usage: bun scripts/lib/release-changelog.mjs --write-changelog [--release <tag>] [--dry-run] [--from <tag>] [--to <tag>] [--file <path>] [--repo <owner/name>]\n");
     return 2;
   }
   try {
     const allTags = listReleaseTags(io.listTagsFn ?? null);
+    const untagged = opts.release && !allTags.includes(opts.release) ? opts.release : null;
+    if (untagged) {
+      assertReleaseTag(untagged);
+      allTags.unshift(untagged);
+    }
     const tags = selectTagRange(allTags, { from: opts.from, to: opts.to });
     const existing = existsSync(opts.file) ? readFileSync(opts.file, "utf8") : "";
     const { content, added } = buildChangelogFile({
@@ -498,6 +511,7 @@ export function runChangelogCli(argv, io = {}) {
       allTags,
       tags,
       existing,
+      untagged,
       execGitFn: io.execGitFn ?? null,
     });
     if (opts.dryRun) {

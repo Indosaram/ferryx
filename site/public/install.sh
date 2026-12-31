@@ -30,6 +30,8 @@ set -eu
 # (an Intel Mac, or an architecture other than x86_64 and arm64), otherwise the exit code of "ferryx-cli up".
 
 FERRYX_INSTALL_KEY="${FERRYX_INSTALL_KEY:-}"
+# Where the Ferryx app, on a computer signed in to the account, shows a new install key.
+INSTALL_KEY_PATH="Settings > Remote > Add machine > Install command"
 INSTALL_EMAIL=""
 INSTALL_NO_UP=0
 INSTALL_JSON=0
@@ -43,7 +45,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --key)
       if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        echo "Error: --key needs a value." >&2
+        echo "Error: --key needs a value. Create a key in the Ferryx app: ${INSTALL_KEY_PATH}." >&2
         exit 2
       fi
       FERRYX_INSTALL_KEY="$2"
@@ -59,7 +61,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --email)
       if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        echo "Error: --email needs a value." >&2
+        echo "Error: --email needs a value. Pass your Ferryx account email: --email you@example.com" >&2
         exit 2
       fi
       INSTALL_EMAIL="$2"
@@ -94,6 +96,7 @@ if [ "$INSTALL_KEY_STDIN" -eq 1 ]; then
   IFS= read -r FERRYX_INSTALL_KEY || true
   if [ -z "$FERRYX_INSTALL_KEY" ]; then
     echo "Error: --key-stdin found no install key on stdin." >&2
+    echo "    Create a key in the Ferryx app (${INSTALL_KEY_PATH}) and pipe it in as one line." >&2
     exit 2
   fi
 fi
@@ -149,6 +152,7 @@ case "$OS" in
     ;;
   *)
     echo "Error: Unsupported operating system '$OS'. Ferryx CLI supports Linux and macOS." >&2
+    echo "    On Windows, run this in PowerShell instead: irm ${FERRYX_ORIGIN}/install.ps1 | iex" >&2
     exit 1
     ;;
 esac
@@ -317,7 +321,7 @@ download() (
   elif command -v wget >/dev/null 2>&1; then
     wget -qO "$dest" "$url"
   else
-    echo "Error: Neither curl nor wget was found on your system." >&2
+    echo "Error: Neither curl nor wget was found on your system. Install one of them, then run this installer again." >&2
     exit 1
   fi
 )
@@ -420,6 +424,7 @@ checksums_for_url() {
 echo "--> Downloading SHA256SUMS ..."
 if ! checksums_for_url "$PRIMARY_URL" && ! checksums_for_url "$GITHUB_URL"; then
   echo "Error: could not download SHA256SUMS; refusing to install an unverified binary." >&2
+  echo "    Check that this machine can reach ${FERRYX_ORIGIN} or https://github.com, then run this installer again." >&2
   exit 1
 fi
 INSTALL_MODE="binary"
@@ -435,12 +440,14 @@ if [ "$INSTALL_MODE" = "binary" ]; then
     ????????????????????????????????????????????????????????????????) ;;
     *)
       echo "Error: SHA256SUMS from ${RELEASE_BASE_URL} has no valid entry for ${ARTIFACT_NAME}." >&2
+      echo "    Set FERRYX_VERSION=<version> to one listed at https://github.com/Indosaram/ferryx/releases and retry." >&2
       exit 1
       ;;
   esac
 fi
 if ! sha256_of "$TMP_SUMS" >/dev/null; then
   echo "Error: neither sha256sum nor shasum was found; cannot verify the download." >&2
+  echo "    Install coreutils (sha256sum) or perl (shasum), then run this installer again." >&2
   exit 1
 fi
 
@@ -521,6 +528,7 @@ fi
 if [ "$DOWNLOAD_SUCCESS" -ne 1 ]; then
   if [ "$CHECKSUM_MISMATCH" -eq 1 ]; then
     echo "Error: no downloaded ferryx-cli matched the SHA256SUMS of the release (${ARTIFACT_NAME})." >&2
+    echo "    Run this installer again. If it repeats, report it at https://github.com/Indosaram/ferryx/issues and do not install the file by hand." >&2
     exit 1
   fi
   if [ "$HEADLESS_SELECTED" -eq 1 ]; then
@@ -537,6 +545,7 @@ fi
 if ! artifact_matches_platform "$TMP_BIN"; then
   echo "Error: no downloadable artifact matched ${PLATFORM_OS}/${PLATFORM_ARCH}." >&2
   echo "Detected header bytes: $(header_hex "$TMP_BIN")" >&2
+  echo "    Set FERRYX_VERSION=<version> and retry, or build from source: ${BUILD_FROM_SOURCE_URL}" >&2
   exit 1
 fi
 
@@ -549,7 +558,10 @@ else
   TARGET_DIR="${HOME}/.local/bin"
 fi
 
-mkdir -p "$TARGET_DIR"
+if ! mkdir -p "$TARGET_DIR"; then
+  echo "Error: cannot create ${TARGET_DIR}. Set FERRYX_INSTALL_DIR=<writable directory> and retry." >&2
+  exit 1
+fi
 TARGET_BIN="${TARGET_DIR}/ferryx-cli"
 STAGED_BIN="${TARGET_BIN}.new"
 
@@ -565,6 +577,11 @@ case "$verify_status" in
   126|127)
     echo "Error: downloaded binary cannot execute on this platform (exit ${verify_status})." >&2
     echo "    Existing installation, if any, was left untouched." >&2
+    if [ "$PLATFORM_OS:$PLATFORM_ARCH" = "linux:amd64" ] && [ "$HEADLESS_SELECTED" -eq 0 ]; then
+      echo "    Run this installer again with --headless: that build needs no system libraries." >&2
+    else
+      echo "    Build from source instead: ${BUILD_FROM_SOURCE_URL}" >&2
+    fi
     exit 1
     ;;
 esac
@@ -598,6 +615,7 @@ fi
 rm -f "$STAGED_BIN"
 if ! install -m 0755 "$TMP_BIN" "$STAGED_BIN"; then
   rm -f "$STAGED_BIN"
+  echo "Error: cannot write to ${TARGET_DIR}. Set FERRYX_INSTALL_DIR=<writable directory> and retry." >&2
   exit 1
 fi
 mv -f "$STAGED_BIN" "$TARGET_BIN"
@@ -617,11 +635,28 @@ case ":$PATH:" in
 esac
 
 print_next_step() {
-  echo ""
-  echo "Next step: link this machine with your account and start its daemon:"
-  echo "  ${TARGET_BIN} up --origin ${FERRYX_ORIGIN}"
-  echo "  (with an install key: FERRYX_INSTALL_KEY=<key> ${TARGET_BIN} up --key-env --origin ${FERRYX_ORIGIN})"
-  echo ""
+  next_email="${INSTALL_EMAIL:-<your account email>}"
+  cat <<EOF
+
+Next step: link this machine to your Ferryx account and start its daemon. Use one of these,
+all of which work over SSH without a display:
+
+  1. Approve from an email link (any phone or computer, no Ferryx app needed):
+       ${TARGET_BIN} account login --email ${next_email} --origin ${FERRYX_ORIGIN}
+       ${TARGET_BIN} up --origin ${FERRYX_ORIGIN}
+     The first command waits while you open the link in the email; the second starts the daemon.
+
+  2. Approve in the Ferryx app, on a computer signed in to the same account:
+       ${TARGET_BIN} up --origin ${FERRYX_ORIGIN}
+     It prints a code. Within 15 minutes, enter it in
+     Settings > Remote > Add machine > Approve a machine.
+
+  3. Use an install key, with nobody to approve (scripts, cloud-init, CI):
+       FERRYX_INSTALL_KEY=<key> ${TARGET_BIN} up --key-env --origin ${FERRYX_ORIGIN}
+     Copy the key from the command shown in the Ferryx app under
+     ${INSTALL_KEY_PATH}.
+
+EOF
 }
 
 # 12. Link this machine and keep its daemon running.
@@ -633,7 +668,7 @@ fi
 if [ -z "$FERRYX_INSTALL_KEY" ] && [ -z "$INSTALL_EMAIL" ] && [ ! -t 2 ]; then
   # No key, no email hint and nobody watching stderr: the approval link would go unseen.
   # stdin is not checked because "curl ... | sh" always pipes the script into stdin.
-  echo "No install key was given and no terminal is attached; skipping 'ferryx-cli up'." >&2
+  echo "ferryx-cli is installed, but this machine is not linked to an account yet: no install key was given and no terminal is attached to show an approval code, so 'ferryx-cli up' was skipped." >&2
   print_next_step
   exit 0
 fi
@@ -650,8 +685,10 @@ if [ "$INSTALL_JSON" -eq 1 ]; then
 fi
 
 echo "--> Running: ferryx-cli up $*"
+INSTALL_USED_KEY=0
 set +e
 if [ -n "$FERRYX_INSTALL_KEY" ]; then
+  INSTALL_USED_KEY=1
   # The key travels in the environment of this one call only, never in argv.
   export FERRYX_INSTALL_KEY
   # 3>&- keeps the saved stdout away from the detached daemon "up" may start; an inherited
@@ -667,15 +704,40 @@ fi
 set -e
 
 if [ "$up_status" -ne 0 ]; then
+  up_rerun="${TARGET_BIN} up --origin ${FERRYX_ORIGIN}"
+  if [ "$INSTALL_USED_KEY" -eq 1 ]; then
+    up_rerun="FERRYX_INSTALL_KEY=<key> ${TARGET_BIN} up --key-env --origin ${FERRYX_ORIGIN}"
+  elif [ -n "$INSTALL_EMAIL" ]; then
+    up_rerun="${up_rerun} --email ${INSTALL_EMAIL}"
+  fi
   case "$up_status" in
-    2) up_reason="usage error" ;;
-    3) up_reason="the install key was already used, expired, or is invalid" ;;
-    4) up_reason="the account owner denied this machine" ;;
-    5) up_reason="the approval request expired" ;;
-    6) up_reason="the account's plan limit was reached" ;;
-    *) up_reason="see the error above" ;;
+    2)
+      up_reason="usage error"
+      up_action="Check the options with '${TARGET_BIN} up --help'."
+      ;;
+    3)
+      up_reason="the install key was already used, expired, or is invalid"
+      up_action="Create a new key in the Ferryx app: ${INSTALL_KEY_PATH}."
+      ;;
+    4)
+      up_reason="the account owner denied this machine"
+      up_action="If that was a mistake, request a new code and have the owner approve it in the Ferryx app under Settings > Remote."
+      ;;
+    5)
+      up_reason="the approval request expired"
+      up_action="Request a new code and approve it within 15 minutes in the Ferryx app: Settings > Remote > Add machine > Approve a machine."
+      ;;
+    6)
+      up_reason="the account's plan limit was reached or its remote access is suspended"
+      up_action="At the machine limit, free a slot on a computer already in the account: open Settings > Remote in the Ferryx app and choose 'Remove from account' on a machine you no longer use, or run 'ferryx-cli account machines' and 'ferryx-cli account machines remove <id>'. For plans and suspended access, see https://ferryx.dev/docs/pricing/."
+      ;;
+    *)
+      up_reason="see the error above"
+      up_action="Fix the error above first."
+      ;;
   esac
   echo "Error: ferryx-cli up failed (exit ${up_status}): ${up_reason}." >&2
-  echo "    ferryx-cli stays installed at ${TARGET_BIN}; rerun '${TARGET_BIN} up --origin ${FERRYX_ORIGIN}' when ready." >&2
+  echo "    ${up_action}" >&2
+  echo "    ferryx-cli stays installed. Then run: ${up_rerun}" >&2
   exit "$up_status"
 fi

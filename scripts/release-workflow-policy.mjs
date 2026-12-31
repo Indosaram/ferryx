@@ -6,14 +6,21 @@
  * Parses workflow YAML using Bun.YAML and rejects hosted release producer
  * workflows (build, sign, publish steps, credential references, contents-write),
  * while permitting existing PR check builds and Pages deployment permissions.
+ *
+ * Without targets it also requires a CHANGELOG.md entry for every release tag HEAD contains;
+ * `--release <tag>` requires one for a release that is not tagged yet.
  */
 
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { listReleaseTags } from "./lib/release-changelog.mjs";
+
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_WORKFLOWS_DIR = join(REPO_ROOT, ".github/workflows");
+const CHANGELOG_PATH = join(REPO_ROOT, "CHANGELOG.md");
 
 const FORBIDDEN_SECRETS = [
   "TAURI_SIGNING_PRIVATE_KEY",
@@ -236,10 +243,45 @@ export function validateWorkflowsDir(dirPath) {
   };
 }
 
+/** Requires a CHANGELOG.md section with content for every tag in `releaseTags`. */
+export function validateChangelog(changelog, releaseTags) {
+  const written = new Set();
+  for (const section of changelog.split(/^(?=## )/m)) {
+    const [heading, ...body] = section.split("\n");
+    if (body.some(line => line.trim())) written.add(heading.slice(3).trim());
+  }
+  const violations = releaseTags
+    .filter(tag => !written.has(tag))
+    .map(tag => `CHANGELOG.md has no entry for release ${tag}: run "bun scripts/lib/release-changelog.mjs --write-changelog --release ${tag}" and commit it`);
+  return { valid: violations.length === 0, violations };
+}
+
+function releaseTagsInHead() {
+  return listReleaseTags(() =>
+    execFileSync("git", ["tag", "--merged", "HEAD", "--list", "v*"], { cwd: REPO_ROOT, encoding: "utf8" }));
+}
+
 export function runCli(argv = process.argv.slice(2)) {
   const jsonMode = argv.includes("--json");
   const targets = argv.filter(arg => arg !== "--json");
-  if (targets.length === 0) targets.push(DEFAULT_WORKFLOWS_DIR);
+  const releaseIndex = targets.indexOf("--release");
+  let releaseTag = null;
+  if (releaseIndex >= 0) {
+    [, releaseTag] = targets.splice(releaseIndex, 2);
+    if (!releaseTag || releaseTag.startsWith("--")) {
+      console.error("[release-workflow-policy] --release needs a tag");
+      return 2;
+    }
+  }
+  const releaseTags = releaseTag ? [releaseTag] : [];
+  if (targets.length === 0) {
+    targets.push(DEFAULT_WORKFLOWS_DIR);
+    const tagged = releaseTagsInHead();
+    if (tagged.length === 0) {
+      console.error("[release-workflow-policy] NOTE: this checkout has no release tags (shallow clone?), so CHANGELOG.md was not checked against them");
+    }
+    releaseTags.push(...tagged.filter(tag => tag !== releaseTag));
+  }
 
   let overallValid = true;
   const allViolations = [];
@@ -256,6 +298,15 @@ export function runCli(argv = process.argv.slice(2)) {
     }
 
     const res = statSync(resolved).isDirectory() ? validateWorkflowsDir(resolved) : validateWorkflowFile(resolved);
+    if (!res.valid) {
+      overallValid = false;
+      allViolations.push(...res.violations);
+    }
+    report.push(res);
+  }
+
+  if (releaseTags.length > 0) {
+    const res = { filePath: CHANGELOG_PATH, ...validateChangelog(readFileSync(CHANGELOG_PATH, "utf8"), releaseTags) };
     if (!res.valid) {
       overallValid = false;
       allViolations.push(...res.violations);
