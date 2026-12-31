@@ -28,7 +28,7 @@ mod mail;
 mod media_proxy;
 mod preview_proxy;
 mod share;
-
+mod upgrade_store;
 #[cfg(target_os = "ios")]
 use ferryx_mobile_ffi::push;
 use ferryx_mobile_ffi::push_seal;
@@ -114,6 +114,12 @@ pub fn run() {
             car_bridge::native_live_audio_set_muted,
             car_bridge::native_live_audio_stop,
             haptics::trigger_haptic,
+            upgrade_store::upgrade_store_rules,
+            upgrade_store::upgrade_store_sync,
+            upgrade_store::upgrade_store_record,
+            upgrade_store::upgrade_store_put_blob,
+            upgrade_store::upgrade_store_blob,
+            upgrade_store::upgrade_store_settle,
             mail::cmd_mail_call,
             mail::cmd_mail_take_inbound,
             mail::cmd_mail_status,
