@@ -62,6 +62,8 @@ import {
 } from "./RemoteSessionList";
 import { BUILD_STAMP } from "../lib/buildStamp";
 import { stripTabs } from "./RemoteTerminalTabStrip";
+import type { SharedTabPane } from "./remoteSidebarSource";
+import { arrangeBySharedLayout, useSharedTabPanes } from "./useSharedTabPanes";
 import { sidebarAttentionByMachine } from "./remoteSidebarLive";
 import { isIosCompanion, isMobileCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
@@ -281,6 +283,7 @@ import {
   isPathWithinWorktree,
   mergeSessionInventory,
   normalizeRemotePath,
+  isSessionBoundary,
   parseInventoryEvent,
   parseMachineAgentStateFrame,
   parseSessionsPayload,
@@ -2847,7 +2850,7 @@ export const RemoteHostConnection: React.FC<{
     place: { workspaceId: string; worktreeSlug: string | null; worktreeLabel: string | null; worktreePath: string | null } } | null>(null);
   /** What this device shows. With no desktop window the owner's context stays where it was, so a
       held pick names the project itself: the header, the tab strip and New terminal follow it. */
-  const model = useMemo<RemoteWorkspaceModel>(() => {
+  const shownModel = useMemo<RemoteWorkspaceModel>(() => {
     if (!heldPick || publishedModel.context.activeTabId) return publishedModel;
     const { workspaceId, worktreeSlug, worktreeLabel, worktreePath } = heldPick.place;
     const entries = directHostRows?.inventory.entries ?? [];
@@ -2872,6 +2875,13 @@ export const RemoteHostConnection: React.FC<{
       },
     };
   }, [directHostRows, heldPick, publishedModel]);
+  /** The panes of this worktree as the shared layout orders them, the same on every device. */
+  const [sharedTabPanes, setSharedTabPanes] = useState<readonly SharedTabPane[]>([]);
+  const model = useMemo<RemoteWorkspaceModel>(() => {
+    const { terminalTabs } = shownModel.context;
+    if (!terminalTabs || sharedTabPanes.length === 0) return shownModel;
+    return { ...shownModel, context: { ...shownModel.context, terminalTabs: arrangeBySharedLayout(terminalTabs, sharedTabPanes) } };
+  }, [sharedTabPanes, shownModel]);
   const [paneRetry, setPaneRetry] = useState<{ sessionId: string; pending: boolean; error: string | null } | null>(null);
   /** The pane being retried, under its current id. */
   const paneRetryInFlightRef = useRef<string | null>(null);
@@ -4211,6 +4221,10 @@ export const RemoteHostConnection: React.FC<{
           applyParsedInventoryEvent(activeTunnelConnection.machine.machineId, inventoryEvent);
           scheduleInventoryRefreshRef.current();
         }
+        if (inventoryEvent.kind === "ignored" && isSessionBoundary(inventoryEvent.type)) {
+          scheduleInventoryRefreshRef.current();
+          return;
+        }
         if (inventoryEvent.kind === "ignored" && inventoryEvent.type === "desktopSelectionChanged") {
           if (restoredFocusBaseline.current === activeTunnelConnection) {
             // This event supersedes even an unread baseline. Re-read the actual target below.
@@ -4223,7 +4237,8 @@ export const RemoteHostConnection: React.FC<{
         if (inventoryEvent.kind !== "ignored") return;
       } else {
         supervisorBus.emit(DIRECT_SIDEBAR_MACHINE, text);
-        if (parseInventoryEvent(DIRECT_SIDEBAR_MACHINE, text).kind !== "ignored") {
+        const inventoryEvent = parseInventoryEvent(DIRECT_SIDEBAR_MACHINE, text);
+        if (inventoryEvent.kind !== "ignored" || isSessionBoundary(inventoryEvent.type)) {
           scheduleInventoryRefreshRef.current();
           return;
         }
@@ -9630,6 +9645,11 @@ export const RemoteHostConnection: React.FC<{
   // The sign-in, incompatible-host and no-worktree-chosen screens show no pane.
   const paneScreen = Boolean(token) && !schemaBlocked;
   const shownMachineId = activeMachineId ?? DIRECT_SIDEBAR_MACHINE;
+  useSharedTabPanes(
+    paneScreen ? sidebarMachines.find((machine) => machine.machineId === shownMachineId) ?? null : null,
+    sidebarSelection,
+    setSharedTabPanes,
+  );
   useRemotePaneMarks({
     machine: paneScreen ? sidebarMachines.find((machine) => machine.machineId === shownMachineId) ?? null : null,
     selection: paneSelection(selectedSessionEntry, sidebarSelection,

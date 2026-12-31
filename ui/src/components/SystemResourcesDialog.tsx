@@ -138,6 +138,8 @@ type MachineEntry = {
   readonly history: ResourceHistory | undefined;
   readonly notice: string | null;
   readonly onKill: ((session: SessionResourceUsage) => void) | null;
+  /** Opens a session of this computer that no tab shows; null for one that has a tab. */
+  readonly openerOf?: (session: SessionResourceUsage) => (() => void) | null;
   readonly placement: PlacementMetrics | null;
   /** SSH logins that reach this machine besides the one it is sampled through. */
   readonly sshAliasLabels: readonly string[];
@@ -631,6 +633,7 @@ const MachineSection = memo(function MachineSection({
   history,
   notice,
   onKill,
+  openerOf,
   placement,
   sshAliasLabels,
   pairedTarget,
@@ -1248,6 +1251,7 @@ const MachineSection = memo(function MachineSection({
                                 <div className="mb-1.5 ml-[23px] space-y-0.5 border-l border-border/75 pl-2.5 pr-4">
                                   {group.sessions.map((session) => {
                                     const processLabel = session.processName ? displaySafeText(session.processName) : "";
+                                    const open = openerOf?.(session) ?? null;
                                     const sessionProcs: ProcessResourceUsage[] = session.processes?.length
                                       ? sortProcesses(session.processes, sort)
                                       : [];
@@ -1329,6 +1333,17 @@ const MachineSection = memo(function MachineSection({
                                                 <span className="font-mono"> · {session.sessionId}</span>
                                               ) : null}
                                             </span>
+                                            {open ? (
+                                              <button
+                                                type="button"
+                                                aria-label={`Open session ${session.sessionId}`}
+                                                title="This session runs without a tab. Open it in one."
+                                                className="shrink-0 rounded-xs px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-primary hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-ring"
+                                                onClick={open}
+                                              >
+                                                No tab · Open
+                                              </button>
+                                            ) : null}
                                           </span>
                                           <span
                                             className={cn(
@@ -1697,6 +1712,7 @@ function closeAndRemovePanes(backendSessionId: string) {
 export function SystemResourcesDialog({
   onClose,
   killSession = closeAndRemovePanes,
+  openerOf,
   now = Date.now,
   workingAgents,
   diskFreeMinGb,
@@ -1706,6 +1722,7 @@ export function SystemResourcesDialog({
 }: {
   onClose: () => void;
   killSession?: (backendSessionId: string) => Promise<void>;
+  openerOf?: MachineEntry["openerOf"];
   /** Clock for the stale-sample badge; injected by tests. */
   now?: () => number;
   /** Working agents per machine key; a machine without an entry counts its sessions. */
@@ -2330,6 +2347,7 @@ export function SystemResourcesDialog({
     history: history[LOCAL_KEY],
     notice: loading && !snapshot ? "Reading host resources from the background service…" : null,
     onKill: handleRequestKill,
+    openerOf,
     placement: placementOf(LOCAL_KEY, snapshot),
     sshAliasLabels: [],
   };

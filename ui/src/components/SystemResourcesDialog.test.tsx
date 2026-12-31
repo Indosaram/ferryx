@@ -223,6 +223,19 @@ describe("SystemResourcesDialog", () => {
     expect(screen.getAllByTestId("resource-session-row")).toHaveLength(1);
   });
 
+  it("offers to open only a session that no tab shows", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    const open = vi.fn();
+    const { rerender } = render(<SystemResourcesDialog onClose={() => undefined} openerOf={() => null} />);
+    await screen.findAllByTestId("resource-session-row");
+    expect(screen.queryByRole("button", { name: /^Open session/ })).not.toBeInTheDocument();
+
+    rerender(<SystemResourcesDialog onClose={() => undefined} openerOf={({ sessionId }) => (sessionId === "backend-1" ? open : null)} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open session backend-1" }));
+    expect(open).toHaveBeenCalledOnce();
+    expect(screen.getAllByRole("button", { name: /^Open session/ })).toHaveLength(1);
+  });
+
   it("kills a local session only after confirmation", async () => {
     fetchSystemResources.mockResolvedValue(snapshot);
     const killSession = vi.fn(async () => undefined);

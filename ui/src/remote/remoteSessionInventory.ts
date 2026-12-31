@@ -481,6 +481,11 @@ export type InventoryEvent =
   | { kind: "partial"; sequence: string | null; error: string | null }
   | { kind: "ignored"; type: string | null };
 
+/** Whether an owner event says that a session began or ended; it carries no list, so one is read. */
+export function isSessionBoundary(type: string | null): boolean {
+  return type === "sessionStarted" || type === "sessionExited";
+}
+
 /**
  * Decodes one `/api/v1/events` frame. The socket sends a full `inventoryInvalidated`
  * boundary on subscribe and on every change; when the boundary itself was too large the

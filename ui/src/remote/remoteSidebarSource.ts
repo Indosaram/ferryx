@@ -436,6 +436,17 @@ async function layoutLeaves(
   workspaceId: string,
   worktreeKey: string | undefined,
 ): Promise<UnknownRecord[] | null> {
+  const tabs = await layoutTabs(fetchLike, workspaceId, worktreeKey);
+  return tabs && tabs.flatMap((tab) => tab.leaves);
+}
+
+type LayoutTab = { label: string | null; leaves: UnknownRecord[] };
+
+async function layoutTabs(
+  fetchLike: SidebarFetch,
+  workspaceId: string,
+  worktreeKey: string | undefined,
+): Promise<LayoutTab[] | null> {
   if (!worktreeKey) return [];
   const answer = await request(
     fetchLike,
@@ -448,7 +459,35 @@ async function layoutLeaves(
     return node.type === "leaf" ? [node] : [...leavesOf(node.first), ...leavesOf(node.second)];
   };
   const tabs = objectOf(objectOf(answer.data)?.layout)?.tabs;
-  return Array.isArray(tabs) ? tabs.flatMap((tab) => leavesOf(objectOf(tab)?.paneTree)) : [];
+  if (!Array.isArray(tabs)) return [];
+  return tabs.map((tab) => {
+    const label = objectOf(tab)?.label;
+    return { label: typeof label === "string" && label ? label : null, leaves: leavesOf(objectOf(tab)?.paneTree) };
+  });
+}
+
+/** One terminal pane of the shared layout; `label` is the tab's when the pane has the tab to itself. */
+export type SharedTabPane = { sessionId: string; label: string | null };
+
+/** The terminal panes of the selected worktree in the order every device shows them; null when unread. */
+export async function readSharedTabPanes(
+  fetchLike: SidebarFetch,
+  { workspaceId, worktreeSlug, worktreePath }: RemoteSidebarSelection,
+): Promise<SharedTabPane[] | null> {
+  // Without a slug the selection is an external worktree or the main checkout, whose path can be told too.
+  const keys = worktreeSlug
+    ? [wireWorktreeKey({ identity: { wsId: workspaceId, slug: worktreeSlug }, path: worktreePath ?? "" })]
+    : [worktreePath ? wireWorktreeKey({ identity: null, path: worktreePath }) : undefined, "main"];
+  const tabs: LayoutTab[] = [];
+  for (const key of keys) {
+    const read = await layoutTabs(fetchLike, workspaceId, key);
+    if (!read) return null;
+    tabs.push(...read);
+  }
+  return tabs.flatMap(({ label, leaves }) => leaves.flatMap(({ backendSessionId }) =>
+    typeof backendSessionId === "string" && backendSessionId
+      ? [{ sessionId: backendSessionId, label: leaves.length === 1 ? label : null }]
+      : []));
 }
 
 /**

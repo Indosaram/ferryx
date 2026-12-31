@@ -5,9 +5,7 @@
 use super::records::{is_background, TAB_GRACE_MS};
 use super::recovery::for_each_leaf;
 use super::store::{PaneRecord, PaneState, PaneTab};
-use crate::daemon::session_service::{
-    validate_layout_tabs, DaemonSessionService, LayoutPutError,
-};
+use crate::daemon::session_service::{validate_layout_tabs, DaemonSessionService, LayoutPutError};
 use crate::remote::machine_protocol::{SharedPane, SharedProviderSession, SharedTab};
 use ferryx_foundation::worktree_naming::slug_from_worktree_path;
 use std::path::{Path, PathBuf};

@@ -369,6 +369,7 @@ import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/
 import { markBrowserSessionFailure } from "./state/browserSessionFailures";
 import { getWorkspaceRestoreStatus, isWorkspaceUnread, preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
 import { clearHmrWorkspaceState, getHmrWorkspaceState } from "./state/hmrWorkspaceState";
+import { shownPanes } from "./state/shownPanes";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, listWorkspaceSnapshots, setSavedSessionUnread, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
 import { createOwnedWorkspaceAccess } from "./state/workspaceOwnerAccess";
 import { emptySidebarWorkspaceIds } from "./state/sidebarWorkspaceState";
@@ -5083,10 +5084,15 @@ function WorkspaceApp({
   // active tab through the window-adoption queue: nothing is spawned or closed.
   const handleFocusSupervisorSession = useCallback((sessionRef: string, cwd: string | null = null) => {
     dropQueuedSelection();
-    const target = findSessionByBackendId(sessionRef, [
+    const found = findSessionByBackendId(sessionRef, [
       [activeProjectRef.current.workspaceId, stateRef.current],
       ...listWorkspaceSnapshots(),
     ]);
+    const holder = found && (found.workspaceId === activeProjectRef.current.workspaceId
+      ? stateRef.current
+      : getHmrWorkspaceState(found.workspaceId) ?? getWorkspaceSnapshot(found.workspaceId));
+    // The record of a session outlives its tab, so only a pane still shown is one to go to.
+    const target = found && holder && hasNavigableSession(holder, found.sessionId) ? found : null;
     // A pane a person may see opens as a tab of an open project of this computer.
     const openInTab = (backendSessionId: string) => {
       const adopt = (workspaceId?: string) => {
@@ -5165,20 +5171,6 @@ function WorkspaceApp({
       }
       toast.info("That session is not open on this computer");
       return;
-    }
-    // A row can name a pane this window cannot focus (its tab closed while the agent kept
-    // running). Say so instead of returning silently through the notification path.
-    if (target.workspaceId === activeProjectRef.current.workspaceId) {
-      if (!hasNavigableSession(stateRef.current, target.sessionId)) {
-        toast.info("That session's tab is closed. Open it again to see it here.");
-        return;
-      }
-    } else {
-      const cached = getHmrWorkspaceState(target.workspaceId) ?? getWorkspaceSnapshot(target.workspaceId);
-      if (!cached || !hasNavigableSession(cached, target.sessionId)) {
-        toast.info("That session's tab is closed. Open it again to see it here.");
-        return;
-      }
     }
     selectActivityMode("worktrees");
     handleNotificationTarget(target);
@@ -6542,6 +6534,14 @@ function WorkspaceApp({
     setSettingsRemoteContext(validSection === "remote" ? remoteContext : undefined);
     setIsSettingsOpen(true);
   }, []);
+  const openerOfUnshownSession = useCallback(({ sessionId, worktreePath }: { sessionId: string; worktreePath: string | null }) => {
+    const isShown = [stateRef.current, ...listWorkspaceSnapshots().map(([, snapshot]) => snapshot)]
+      .some((shown) => shownPanes(shown).some(({ session }) => session.backendSessionId === sessionId));
+    return isShown ? null : () => {
+      setIsResourcesOpen(false);
+      handleFocusSupervisorSession(`${LOCAL_HOST_ID}:${sessionId}`, worktreePath);
+    };
+  }, [handleFocusSupervisorSession]);
   const handleOpenResources = useCallback(() => setIsResourcesOpen(true), []);
   const handleOpenOnboarding = useCallback(() => {
     window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT));
@@ -9475,7 +9475,11 @@ function WorkspaceApp({
       ) : null}
       {isResourcesOpen ? (
         <Suspense fallback={null}>
-          <SystemResourcesDialog onClose={() => setIsResourcesOpen(false)} killSession={killSession} />
+          <SystemResourcesDialog
+            onClose={() => setIsResourcesOpen(false)}
+            killSession={killSession}
+            openerOf={openerOfUnshownSession}
+          />
         </Suspense>
       ) : null}
       {isRemoteBrowserPickerOpen ? (

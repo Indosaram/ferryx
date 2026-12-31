@@ -2475,6 +2475,16 @@ impl DaemonSessionService {
         match written {
             Ok(Ok(Ok(layout))) => {
                 self.pane_records.mark_named(&layout).await;
+                // A phone's tunnel answers one request at a time, so it cannot park on the document.
+                self.workspace_service.machine_events.publish(
+                    "workspaceLayoutChanged",
+                    Some(&layout.workspace_id),
+                    None,
+                    serde_json::json!({
+                        "worktreeKey": layout.worktree_key,
+                        "revision": layout.revision.to_string(),
+                    }),
+                );
                 Ok(layout)
             }
             Ok(Ok(Err(current))) => Err(LayoutPutError::Conflict(current)),
