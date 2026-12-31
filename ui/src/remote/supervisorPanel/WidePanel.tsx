@@ -192,7 +192,6 @@ export function WidePanel({
           },
         ]}
         activityContent={wideActivityContent}
-        nowMs={now}
         fill
       />
     );

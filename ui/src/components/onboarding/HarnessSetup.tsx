@@ -81,7 +81,9 @@ export function useHarnessSetup(chat: SupervisorChatClient): HarnessSetupState {
       const result = await chat.upsertHarness(input);
       setRegistering(null);
       if (!result.ok) {
-        setError(result.error);
+        // Out of touch: the list is read again until it answers, and the harness can be picked again.
+        if (isSupervisorConnectionFailure(result.error)) setDiscovery({ kind: "reconnecting" });
+        else setError(result.error);
         return;
       }
       const harness = result.value.harness;
@@ -290,9 +292,7 @@ export function HarnessSetup({ setup, role, holderLabel, localAgents }: HarnessS
             <CustomCommand busy={registering !== null} onRegister={(name, command) => void setup.registerCustom(name, command)} />
           </div>
         ) : null}
-        {error && isSupervisorConnectionFailure(error) ? (
-          discovery.kind === "reconnecting" ? null : <SupervisorReconnecting className="mt-2" />
-        ) : error ? (
+        {error ? (
           <p data-testid="onboarding-harness-error" role="alert" className="mt-2 break-words text-[12px] text-destructive">
             {errorText(error)}
           </p>

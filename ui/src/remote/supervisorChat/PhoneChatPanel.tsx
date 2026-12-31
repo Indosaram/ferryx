@@ -60,7 +60,6 @@ export type PhoneChatPanelProps = {
   readonly menuItems?: readonly MenuItem[];
   /** Optional Activity tab content rendered inside the unified SupervisorSidePanel. */
   readonly activityContent?: ReactNode;
-  readonly nowMs?: number;
 };
 
 type Sheet = "harnesses" | "inspector";
@@ -106,7 +105,6 @@ function PhoneChatView({
   banner,
   menuItems = [],
   activityContent,
-  nowMs,
   routing,
   supervisorSession,
 }: Omit<PhoneChatPanelProps, "chat"> & {
@@ -115,7 +113,7 @@ function PhoneChatView({
 }) {
   const { client } = routing;
   // Held messages go out on a timer while any wait, not only when the chat reads the holder.
-  const held = useHeldMessageDelivery(client, appLanguage());
+  const held = useHeldMessageDelivery(client);
   const wide = variant === "wide";
   const surfaceVariant = wide ? "desktop" : "mobile";
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId ?? null);

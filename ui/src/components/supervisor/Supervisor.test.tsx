@@ -10,7 +10,7 @@ import {
 } from "../../lib/supervisor";
 import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
 import { SupervisorPanelHost } from "../supervisorPanel/SupervisorPanelHost";
-import { StandbyCard } from "../supervisorPanel/LeaseStatus";
+import { AdoptableGoalsCard } from "../supervisorPanel/LeaseStatus";
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: ipc.invoke }));
@@ -106,26 +106,29 @@ describe("supervisor lease IPC", () => {
   });
 });
 
-describe("StandbyCard", () => {
-  it("says where the supervisor runs and offers neither a move nor a second supervisor", () => {
-    render(<StandbyCard hub={standbyHub()} here="This computer" />);
-    expect(screen.getByTestId("supervisor-standby-text").textContent).toBe("Supervisor runs on Studio.");
-    expect(screen.queryByRole("button", { name: "Turn on" })).toBeNull();
-    expect(screen.queryByRole("button", { name: MOVE_LABEL })).toBeNull();
-    expect(screen.queryByTestId(MOVE_TEST_ID)).toBeNull();
+describe("AdoptableGoalsCard", () => {
+  it("shows nothing for a standby without archived goals, whatever it says about the holder", () => {
+    const { container } = render(
+      <AdoptableGoalsCard
+        hub={standbyHub({
+          holderPaired: false,
+          unmappedHosts: ["host-9"],
+          holderView: { reachedAtMs: null, error: { code: "HOST_UNAVAILABLE", message: "offline" } },
+          promotionBlockReason: "this machine has no checkpoint; the lease records cp-9",
+        })}
+        here="This computer"
+      />,
+    );
+    expect(container).toBeEmptyDOMElement();
   });
 
-  it("lists archived goals with Adopt and the pairing and host-mapping notices", async () => {
+  it("lists archived goals with Adopt", async () => {
     const adoptArchived = vi.fn(async () => ({ kind: "ok" as const }));
     const hub = standbyHub({
-      holderPaired: false,
-      unmappedHosts: ["host-9"],
       adoptable: [{ goalId: "old-1", title: "Fix the flaky test", supervisorId: "s-old", fromMachine: "Laptop" }],
     });
-    render(<StandbyCard hub={hub} here="This computer" adoptArchived={adoptArchived} />);
+    render(<AdoptableGoalsCard hub={hub} here="This computer" adoptArchived={adoptArchived} />);
     expect(screen.getByTestId("supervisor-adoptable-goal").textContent).toContain("Adoptable from Laptop");
-    expect(screen.getByTestId("supervisor-standby-unpaired").textContent).toContain("not paired to Studio");
-    expect(screen.getByTestId("supervisor-standby-unmapped").textContent).toContain("host-9");
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Adopt Fix the flaky test" }));
     });
@@ -135,7 +138,7 @@ describe("StandbyCard", () => {
   it("shows a refused adopt where the owner acted and re-enables Adopt", async () => {
     const adoptArchived = vi.fn(async () => ({ kind: "error" as const, message: "goal old-1 is already adopted" }));
     const hub = standbyHub({ adoptable: [{ goalId: "old-1", title: "Fix the flaky test", supervisorId: "s-old", fromMachine: "Laptop" }] });
-    render(<StandbyCard hub={hub} here="This computer" adoptArchived={adoptArchived} />);
+    render(<AdoptableGoalsCard hub={hub} here="This computer" adoptArchived={adoptArchived} />);
     const adopt = screen.getByRole("button", { name: "Adopt Fix the flaky test" }) as HTMLButtonElement;
     await act(async () => {
       fireEvent.click(adopt);
@@ -144,42 +147,6 @@ describe("StandbyCard", () => {
     expect(adopt.disabled).toBe(false);
   });
 
-  it("shows no lease warnings on a standby whose optional fields are missing", () => {
-    render(<StandbyCard hub={standbyHub()} here="This computer" />);
-    expect(screen.queryByTestId("supervisor-lease-notice")).toBeNull();
-  });
-
-  it("warns on a standby that cannot read the holder why it will not take over, and never about dropped-update history", () => {
-    render(
-      <StandbyCard
-        hub={standbyHub({
-          observeDropped: 1,
-          holderView: { reachedAtMs: null, error: { code: "HOST_UNAVAILABLE", message: "offline" } },
-          promotionBlockReason: "this machine has no checkpoint; the lease records cp-9",
-        })}
-        here="This computer"
-      />,
-    );
-    const notices = screen.getAllByTestId("supervisor-lease-notice");
-    expect(notices.map((notice) => notice.dataset.kind)).toEqual(["promotion-blocked"]);
-    // A blocked takeover names the one manual path: the CLI on the machine that should take over.
-    expect(notices[0]?.textContent).toContain("this machine has no checkpoint; the lease records cp-9");
-    expect(notices[0]?.textContent).toContain('Run "ferryx hub move-here" on the machine that should take over.');
-  });
-
-  it("says nothing about a takeover while the holder answers and keeps its lease", () => {
-    render(
-      <StandbyCard
-        hub={standbyHub({
-          holderView: { reachedAtMs: 1, error: null },
-          promotionBlockCode: "LEASE_HELD",
-          promotionBlockReason: "Studio still holds the supervisor lease",
-        })}
-        here="This computer"
-      />,
-    );
-    expect(screen.queryByTestId("supervisor-lease-notice")).toBeNull();
-  });
 });
 
 describe("SupervisorPanelHost supervisor lease", () => {
@@ -194,19 +161,17 @@ describe("SupervisorPanelHost supervisor lease", () => {
       />,
     );
 
-  it("shows standby without a move instead of the setup card on a computer without the lease", async () => {
+  it("shows only a spinner instead of the setup card on a computer without the lease", async () => {
     act(() => {
       setSupervisorSnapshotForTest({ hub: standbyHub(), lanes: [], watched: [], actions: [] });
     });
     host();
-    expect((await screen.findByTestId("supervisor-standby-text")).textContent).toBe("Supervisor runs on Studio.");
+    expect(await screen.findByTestId("supervisor-reconnecting")).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("Studio");
     expect(screen.queryByRole("region", { name: "Supervisor setup" })).toBeNull();
-    expect(screen.queryByRole("button", { name: MOVE_LABEL })).toBeNull();
-    expect(screen.queryByTestId(MOVE_TEST_ID)).toBeNull();
-    expect(ipc.invoke.mock.calls.map(([command]) => command)).not.toContain(MOVE_COMMAND);
   });
 
-  it("warns on the holder about hosts it cannot reach and keeps the panel", async () => {
+  it("says nothing on the holder about hosts it cannot reach and keeps the panel", async () => {
     act(() => {
       setSupervisorSnapshotForTest({
         hub: { available: true, running: true, role: "holder", holderMachineId: "studio", holderLabel: "Studio", unreachableHosts: ["Laptop", "Desk"] },
@@ -216,10 +181,8 @@ describe("SupervisorPanelHost supervisor lease", () => {
       });
     });
     host();
-    const notice = await screen.findByTestId("supervisor-lease-notice");
-    expect(notice.dataset.kind).toBe("unreachable-hosts");
-    expect(notice.textContent).toBe("The supervisor cannot reach Laptop and Desk. Sessions there wait until they are reachable again.");
-    expect(screen.queryByTestId("supervisor-standby")).toBeNull();
     expect(await screen.findByRole("region", { name: "Supervisor setup" })).toBeTruthy();
+    expect(screen.queryByTestId("supervisor-lease-notice")).toBeNull();
+    expect(screen.queryByTestId("supervisor-standby")).toBeNull();
   });
 });

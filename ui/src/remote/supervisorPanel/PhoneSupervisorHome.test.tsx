@@ -281,15 +281,14 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(screen.queryByText(/Watching 0 sessions/)).toBeNull();
   });
 
-  it("shows the loading state and an error with a Try again button", () => {
+  it("shows the loading state, and only a spinner while the panel is out of touch", () => {
     const { unmount } = renderHome({ state: { kind: "loading" } });
     expect(screen.getByTestId("phone-panel-loading")).toBeInTheDocument();
     unmount();
-    const onRefresh = vi.fn();
-    renderHome({ state: { kind: "error", message: "Couldn't read the supervisor panel." }, onRefresh });
-    expect(screen.getByTestId("phone-panel-error")).toHaveTextContent("Couldn't read the supervisor panel.");
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(onRefresh).toHaveBeenCalledTimes(1);
+    renderHome({ state: { kind: "reconnecting" } });
+    expect(screen.getByTestId("supervisor-reconnecting")).toHaveTextContent("Reconnecting…");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
   it("renders the bottom Supervisor | Worktrees tab bar with pending decision badge in PhoneHomeView", () => {
@@ -341,24 +340,15 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(screen.getByTestId("supervisor-notice")).toHaveTextContent("Lab");
   });
 
-  it("tells a panel read error as a supervisor message with Try again when the chat owns the screen", () => {
-    const onRefresh = vi.fn();
+  it("shows only the spinner, and no message about it, when the chat owns the screen", () => {
     renderHome({
-      state: { kind: "error", message: "Couldn't read the supervisor panel." },
-      onRefresh,
+      state: { kind: "reconnecting" },
       chat: chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder"),
-      notices: [{ key: "holder-unreachable:mach-holder", tone: "warning", body: <p>I run on Studio, and it is offline right now.</p> }],
     });
-    expect(screen.queryByTestId("phone-panel-error")).toBeNull();
-    const log = screen.getByRole("log", { name: "Supervisor messages" });
-    const messages = within(log).getAllByTestId("chat-feed-event");
-    expect(messages.map((message) => within(message).getByTestId("supervisor-notice").dataset.notice)).toEqual([
-      "holder-unreachable:mach-holder",
-      "panel-error:Couldn't read the supervisor panel.",
-    ]);
-    expect(messages[1]).toHaveTextContent("Couldn't read the supervisor panel.");
-    fireEvent.click(within(messages[1]!).getByRole("button", { name: "Try again" }));
-    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("supervisor-reconnecting")).toBeInTheDocument();
+    expect(screen.queryAllByTestId("chat-feed-event")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.getByTestId("phone-supervisor-home").textContent).not.toMatch(/Studio|reach|offline/i);
   });
 
   it("shows a single desktop-density supervisor chat in the wide panel with decisions docked and no legacy PanelSurface", () => {
@@ -449,14 +439,9 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(screen.queryByTestId("phone-chat-panel")).toBeNull();
   });
 
-  it("never shows a relay's 'unknown host' text, on the phone or the wide panel", () => {
-    const state = { kind: "error", message: "HTTP 400: unknown host: foo" } as const;
-    const { unmount } = renderHome({ state });
-    const phone = screen.getByTestId("phone-panel-error");
-    expect(phone).toHaveTextContent("This computer is no longer connected to your account.");
-    expect(phone.textContent).not.toMatch(/HTTP|unknown host/i);
-    unmount();
-    render(<WidePanel state={state} now={NOW} actions={actionsMock()} />);
-    expect(screen.getByTestId("wide-panel-status").textContent).not.toMatch(/HTTP|unknown host/i);
+  it("shows only the spinner on the wide panel while it is out of touch", () => {
+    render(<WidePanel state={{ kind: "reconnecting" }} now={NOW} actions={actionsMock()} />);
+    expect(screen.getByTestId("supervisor-reconnecting")).toBeInTheDocument();
+    expect(screen.queryByTestId("wide-panel-status")).toBeNull();
   });
 });

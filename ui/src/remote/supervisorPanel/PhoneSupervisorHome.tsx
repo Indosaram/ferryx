@@ -947,7 +947,6 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               ) : undefined
             }
             voicePort={props.noCall ? null : (props.voice?.port ?? null)}
-            nowMs={judgedNow}
           />
         ) : (
           // No supervisor to talk to yet (still loading, off, or out of touch): only its messages.

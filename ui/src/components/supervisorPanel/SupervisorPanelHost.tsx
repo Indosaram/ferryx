@@ -24,7 +24,7 @@ import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelE
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
 import { isSupervisorConnectionFailure, useReconnectRetry } from '../../lib/supervisorConnection';
 import { useHeldMessageDelivery } from '../../lib/supervisorPaneChat';
-import { appLanguage, tr } from '../../mail/app/i18n/language';
+import { tr } from '../../mail/app/i18n/language';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
@@ -457,7 +457,7 @@ export function SupervisorPanelHost({
   const adopt = (goalIds: readonly string[]) => adoptResult(adoptArchived(goalIds));
   const lease = useStandbyLease(adopt);
   // Messages the supervisor chat holds here are offered to the holder again even while no chat is open.
-  useHeldMessageDelivery(chat.client, appLanguage());
+  useHeldMessageDelivery(chat.client);
   const here = bot?.heldBy ?? 'This computer';
   const adoptRow = holderShown ? <HolderAdopt lease={lease} adoptable={hub.hub.adoptable ?? []} /> : null;
   // The voice call runs on this computer's hub, so a bot held elsewhere has none.

@@ -483,7 +483,7 @@ const flushing = new Set<string>();
  * Sends what waited for the holder. The holder dedupes by request id, so a repeat after a reload
  * is safe; one sender per bot at a time keeps two callers from settling the same row twice.
  */
-export async function flushHeldMessages(client: SupervisorChatClient, language: Language = "en"): Promise<void> {
+export async function flushHeldMessages(client: SupervisorChatClient): Promise<void> {
   const bot = client.botId ?? "default";
   if (flushing.has(bot)) return;
   flushing.add(bot);
@@ -529,14 +529,14 @@ const HELD_RETRY_MS = 15_000;
  * The held message count of `client`'s bot; while any wait, they are offered to the holder again
  * on a timer, whether or not a chat surface is open. Mount it where the supervisor panel lives.
  */
-export function useHeldMessageDelivery(client: SupervisorChatClient, language: Language): number {
+export function useHeldMessageDelivery(client: SupervisorChatClient): number {
   const held = useHeldMessageCount(client.botId);
   const waiting = held > 0;
   useEffect(() => {
     if (!waiting) return;
-    const timer = setInterval(() => void flushHeldMessages(client, language), HELD_RETRY_MS);
+    const timer = setInterval(() => void flushHeldMessages(client), HELD_RETRY_MS);
     return () => clearInterval(timer);
-  }, [client, language, waiting]);
+  }, [client, waiting]);
   return held;
 }
 

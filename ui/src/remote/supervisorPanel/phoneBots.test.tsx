@@ -80,16 +80,15 @@ it("counts a bot's work on its own computer, naming it, and not at all when that
   expect(await result.current.directory!.work(find("away"))).toBeNull();
 });
 
-it("keeps an out-of-reach bot's chat on its holder and says why it cannot be read", async () => {
+it("keeps an out-of-reach bot's chat on its holder to read again once it answers", async () => {
   const fetchLike = listing([bot("default", "mac", ["mac"]), bot("work", "box", ["box"])]);
   const bus = createSupervisorFrameBus();
   const machines = [machine("mac")];
   const fetchFor = (id: string) => (id === "mac" ? fetchLike : null);
   selectBot("work");
   const { result } = renderHook(() => usePhoneBots({ enabled: true, machines, holderId: "mac", fetchFor, bus }));
-  await waitFor(() => expect(result.current.unreadable).toContain("box"));
+  await waitFor(() => expect(result.current.panelOverride?.kind).toBe("ready"));
   expect(result.current.servingId).toBeNull();
-  expect(result.current.panelOverride?.kind).toBe("ready");
   expect(result.current.chatHolderId).toBe("box");
 });
 
@@ -239,7 +238,7 @@ it("asks the only connected computer again after its list read failed", async ()
   const { result } = renderHook(() => usePhoneBots({ enabled: true, machines, holderId: null, fetchFor, bus }));
   await act(async () => vi.advanceTimersByTimeAsync(0));
   expect(result.current.view).toBeNull();
-  expect(result.current.unsettled?.kind).toBe("error");
+  expect(result.current.unsettled).toEqual({ kind: "reconnecting" });
   up = true;
   await act(async () => vi.advanceTimersByTimeAsync(1_000));
   expect(result.current.view?.bots.map((item) => item.id)).toEqual(["default", "work"]);
@@ -257,7 +256,7 @@ it("moves on from a computer that never answers the list, and never says the sup
   await act(async () => vi.advanceTimersByTimeAsync(BOT_LIST_PATIENCE_MS));
   expect(result.current.here).toBe("box");
   // The only bot runs on a computer this browser cannot reach.
-  expect(result.current.unsettled).toMatchObject({ kind: "error", message: expect.stringContaining("away") });
+  expect(result.current.unsettled).toEqual({ kind: "reconnecting" });
 });
 
 it("leaves the setup card to a computer without bots and to a list that names no holder", async () => {

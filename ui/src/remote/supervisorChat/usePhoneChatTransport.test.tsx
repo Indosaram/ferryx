@@ -1,8 +1,8 @@
-import { renderHook, waitFor } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 
 import { SUPERVISOR_STANDBY } from "../../lib/supervisorChat";
-import { chatRouteText } from "./PhoneChatPanel";
+import { RECONNECT_RETRY_MS } from "../../lib/supervisorConnection";
 import { chatInputs, fakeMachine, json, THREAD } from "./phoneChatTestUtils";
 import { createRoutedChatTransport, usePhoneChatTransport } from "./usePhoneChatTransport";
 
@@ -21,7 +21,7 @@ describe("usePhoneChatTransport", () => {
     expect(read.ok).toBe(true);
     expect(holder.requests).toContain(DETAIL);
     expect(standby.requests).not.toContain(DETAIL);
-    await waitFor(() => expect(chatRouteText(result.current)).toBe("Running on Studio"));
+    await waitFor(() => expect(result.current).toMatchObject({ holder: { label: "Studio" }, holderReachable: true }));
   });
 
   it("follows a 409 SUPERVISOR_STANDBY to the holder it names", async () => {
@@ -35,8 +35,29 @@ describe("usePhoneChatTransport", () => {
     expect(read.ok).toBe(true);
     expect(holder.requests).toEqual([DETAIL]);
     expect(transport.route().holder).toEqual({ machineId: "mach-holder", label: "Studio" });
-    expect(chatRouteText(transport.route())).toBe("Running on Studio");
+    expect(transport.route().holderReachable).toBe(true);
   });
+
+  it("asks an unreachable holder again on its own until it answers", async () => {
+    vi.useFakeTimers();
+    try {
+      let up = false;
+      const holder = fakeMachine("mach-holder", "Studio", {
+        [DETAIL]: () => (up ? detail() : "throw"),
+        "GET /api/v1/supervisor/chat/harnesses": () => (up ? json(200, { harnesses: [] }) : "throw"),
+      });
+      const inputs = chatInputs([holder], "mach-holder");
+      const { result } = renderHook(() => usePhoneChatTransport(inputs));
+      await act(async () => void (await result.current.client.threadDetail("thr-123")));
+      expect(result.current.holderReachable).toBe(false);
+      up = true;
+      await act(async () => vi.advanceTimersByTimeAsync(RECONNECT_RETRY_MS));
+      expect(result.current.holderReachable).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reads and writes memory on a standby while the holder has no tunnel", async () => {
     const holder = fakeMachine("mach-holder", "Studio", null);
     const memory = { memoryId: "mem-1", scope: "all_projects", content: "Use bun", deleted: false };
@@ -72,7 +93,7 @@ describe("usePhoneChatTransport", () => {
     const detail = await transport.run({ op: "threadDetail", threadId: "thr-123" });
     expect(detail.ok).toBe(false);
     expect(standby.requests).toEqual([]);
-    expect(chatRouteText(transport.route())).toBe("Studio unreachable");
+    expect(transport.route().holderReachable).toBe(false);
   });
 
   it("skips a standby whose Ferryx has no memory route", async () => {

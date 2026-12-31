@@ -247,7 +247,7 @@ describe("SupervisorStep harness discovery", () => {
     expect(onReady).toHaveBeenCalledTimes(1);
   });
 
-  it("says the holder is unreachable when discovery is refused, and keeps the setup step", async () => {
+  it("shows only a spinner when discovery cannot reach the holder, and keeps the setup step", async () => {
     daemon("create_owner", { role: "standby", holderLabel: "Studio" });
     const refused: ChatResult<HarnessDiscovery> = {
       ok: false,
@@ -256,13 +256,12 @@ describe("SupervisorStep harness discovery", () => {
     const { client } = chatWith(refused);
     await renderStep({ chat: client });
 
-    const note = await screen.findByTestId("onboarding-harness-unavailable");
-    expect(note).toHaveTextContent("can't be reached");
-    expect(note).toHaveTextContent(SUPERVISOR_STANDBY);
+    expect(await screen.findByTestId("supervisor-reconnecting")).toBeInTheDocument();
+    expect(screen.queryByTestId("onboarding-harness-unavailable")).toBeNull();
     expect(screen.getByTestId("onboarding-supervisor-run")).toBeInTheDocument();
   });
 
-  it("shows a refused registration by its code and does not report ready", async () => {
+  it("shows only a spinner when a registration cannot reach the holder, and does not report ready", async () => {
     daemon("create_owner");
     const { fake, client } = chatWith(found([claude]));
     const { onReady } = await renderStep({ chat: client });
@@ -273,10 +272,8 @@ describe("SupervisorStep harness discovery", () => {
       fireEvent.click(screen.getByTestId("onboarding-harness-register-claude"));
     });
 
-    const error = screen.getByTestId("onboarding-harness-error");
-    expect(error).toHaveTextContent("(Studio)");
-    expect(error).toHaveTextContent(SUPERVISOR_STANDBY);
-    expect(screen.getByTestId("onboarding-harness-claude")).toHaveTextContent("Installed");
+    expect(screen.getByTestId("supervisor-reconnecting")).toBeInTheDocument();
+    expect(screen.queryByTestId("onboarding-harness-error")).toBeNull();
     expect(onReady).not.toHaveBeenCalled();
   });
 });

@@ -92,16 +92,17 @@ it.each(["desktop", "mobile"] as const)("sends what Live voice hears to the open
   await waitFor(() => expect(holder.of("submit")[0]).toMatchObject({ session: "default" }), { timeout: 3000 });
 });
 
-it("blocks a new session with the reason while the holder is away, and keeps memory open", async () => {
+it("blocks a new session with only a spinner while the holder is away, and keeps memory open", async () => {
   render(
     <SupervisorChatSurface
       client={createSupervisorChatClient(paneHolder().transport)}
       variant="desktop"
-      holderUnavailableReason="Mac Studio cannot be reached"
+      reconnecting
       readOnly
     />,
   );
-  expect(await screen.findByText("Mac Studio cannot be reached")).toBeInTheDocument();
+  expect((await screen.findAllByTestId("supervisor-reconnecting")).length).toBeGreaterThan(0);
+  expect(document.body.textContent).not.toMatch(/reached|unreachable|offline/i);
   expect(screen.getByTestId("chat-readonly")).toBeInTheDocument();
   expect(screen.getByTestId("chat-new-session")).toBeDisabled();
   // An unread transcript is not a new chat: no "What should we build?" under the away note.
@@ -287,7 +288,7 @@ it("stages an image on the holder through the session, sends its mention and cle
 it("refuses a file while the holder is away and keeps what was typed", async () => {
   const holder = paneHolder({ sessions: [paneSession()], files: FILE_LIMITS });
   render(
-    <SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="mobile" holderUnavailableReason="Studio cannot be reached" />,
+    <SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="mobile" reconnecting />,
   );
   fireEvent.change(await input(), { target: { value: "keep me" } });
   fireEvent.change(await screen.findByTestId("file-upload-input"), { target: { files: [image()] } });

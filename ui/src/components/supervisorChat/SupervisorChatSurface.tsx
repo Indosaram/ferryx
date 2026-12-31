@@ -202,7 +202,7 @@ export function SupervisorChatSurface({
         setSessions(list.value.sessions);
         const next = list.value.files ?? "older";
         setFiles((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
-        await flushHeldMessages(client, language);
+        await flushHeldMessages(client);
       } else {
         setFiles("away");
       }
@@ -220,7 +220,7 @@ export function SupervisorChatSurface({
       live = false;
       clearInterval(timer);
     };
-  }, [active, client, language, refresh, selected]);
+  }, [active, client, refresh, selected]);
 
   const current = sessions.find((session) => session.session === selected) ?? null;
   useEffect(() => {

@@ -258,7 +258,7 @@ describe("supervisor pane chat", () => {
         { kind: "submit", requestId: "t1", target: {} as never, registryId: null, params: { text: "later" } as never },
         new AbortController().signal,
       );
-      const { result } = renderHook(() => useHeldMessageDelivery(client, "en"));
+      const { result } = renderHook(() => useHeldMessageDelivery(client));
       expect(result.current).toBe(1);
       away = false;
       await act(async () => {
