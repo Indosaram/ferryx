@@ -56,6 +56,9 @@ use ferryx_remote_core::session_transport::{
     connect_registered_gateway, establish_session, serve_secure_gateway, SessionTransport,
 };
 
+mod receive_window;
+pub use receive_window::DirectRtc;
+
 /// Kill switch, read per request: `0` refuses offers and drops the capability.
 pub const DIRECT_WEBRTC_ENV: &str = "FERRYX_DIRECT_WEBRTC";
 pub const DIRECT_WEBRTC_CAPABILITY: &str = "directWebRtcV1";
@@ -72,7 +75,7 @@ pub const DATA_CHANNEL_CHUNK: usize = 16 * 1024;
 const OUTBOUND_QUEUE: usize = 8;
 /// Peer messages queued towards the session.
 const INBOUND_QUEUE: usize = 32;
-/// Peer bytes held while the session is not reading; above it UDP is not read either, so the
+/// Peer bytes held while the session is not reading; above it the receive window closes, so the
 /// peer's SCTP congestion control backs off instead of the host buffering without bound.
 const INBOUND_HIGH_WATER: usize = 1024 * 1024;
 const NET_QUEUE: usize = 256;
@@ -421,7 +424,7 @@ pub struct IceSocket {
 }
 
 struct PreparedPeer {
-    rtc: Rtc,
+    rtc: DirectRtc,
     sockets: Vec<IceSocket>,
     /// Resolved STUN servers whose late answers the socket readers drop.
     discovery: HashSet<SocketAddr>,
@@ -452,10 +455,10 @@ async fn prepare_peer(
     let stun_servers = resolve_stun_servers(&config.stun_servers, deadline).await;
     let reflexive = gather_reflexive(&sockets, &stun_servers, deadline).await;
 
-    let mut rtc = Rtc::builder()
-        .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
-        .set_local_ice_credentials(random_ice_creds())
-        .build(Instant::now());
+    let mut rtc = DirectRtc::build(
+        Rtc::builder().set_local_ice_credentials(random_ice_creds()),
+        Instant::now(),
+    );
     for ice in &sockets {
         add_candidate(&mut rtc, Candidate::host(ice.local, "udp"));
     }
@@ -708,7 +711,7 @@ struct Datagram {
 #[doc(hidden)]
 pub fn start_driver(
     tasks: &mut JoinSet<()>,
-    rtc: Rtc,
+    rtc: DirectRtc,
     sockets: Vec<IceSocket>,
     discovery: HashSet<SocketAddr>,
 ) -> oneshot::Receiver<DataChannelByteStream> {
@@ -736,7 +739,7 @@ pub fn start_driver(
 /// out. The first reliable ordered DataChannel becomes the session's stream; any other channel
 /// is closed (D1.5).
 struct Driver {
-    rtc: Rtc,
+    rtc: DirectRtc,
     sockets: Vec<IceSocket>,
     opened: Option<oneshot::Sender<DataChannelByteStream>>,
     channel: Option<ChannelId>,
@@ -768,12 +771,20 @@ impl Driver {
                 return;
             };
             self.deliver_inbound();
+            // What arrived before the close was acknowledged, so the session still gets it.
+            let closed = self.peer_closed || !self.rtc.is_alive();
+            if closed {
+                self.outbound_rx = None;
+                self.pending_out = None;
+            }
             let wrote = self.flush_outbound();
-            if self.failed
-                || !self.rtc.is_alive()
-                || (self.peer_closed && self.pending_in.is_empty())
-            {
+            if self.failed || (closed && self.pending_in.is_empty()) {
                 break;
+            }
+            if !closed && self.rtc.window.is_holding() && self.inbound_credit() > 0 {
+                // Only an input makes str0m look at the held packets again.
+                self.handle_timeout();
+                continue;
             }
             let now = tokio::time::Instant::now();
             // str0m's timers are std instants; only the remaining delay carries over to tokio's
@@ -793,7 +804,8 @@ impl Driver {
                 continue;
             }
             tokio::select! {
-                datagram = net_rx.recv(), if self.pending_in_bytes < INBOUND_HIGH_WATER => {
+                // Read whatever the session does: consent checks and acknowledgements arrive here.
+                datagram = net_rx.recv() => {
                     match datagram {
                         Some(datagram) => self.receive(datagram),
                         // Every socket reader ended.
@@ -834,6 +846,7 @@ impl Driver {
 
     /// Runs str0m until it asks for a timer, sending every transmit and handling every event.
     async fn poll_rtc(&mut self) -> Option<Instant> {
+        self.rtc.window.set_credit(self.inbound_credit());
         loop {
             match self.rtc.poll_output() {
                 Ok(Output::Timeout(at)) => return Some(at),
@@ -845,6 +858,11 @@ impl Driver {
                 }
             }
         }
+    }
+
+    /// How much more the peer may deliver before the session has to read.
+    fn inbound_credit(&self) -> usize {
+        INBOUND_HIGH_WATER.saturating_sub(self.pending_in_bytes)
     }
 
     async fn transmit(&self, transmit: Transmit) {
@@ -871,7 +889,10 @@ impl Driver {
     fn on_event(&mut self, event: Event) {
         match event {
             Event::ChannelOpen(id, _) => self.on_channel_open(id),
-            Event::ChannelData(data) if Some(data.id) == self.channel => {
+            // After `drop_inbound` nobody is left to read it.
+            Event::ChannelData(data)
+                if Some(data.id) == self.channel && self.inbound_tx.is_some() =>
+            {
                 self.pending_in_bytes += data.data.len();
                 self.pending_in.push_back(Bytes::from(data.data));
             }

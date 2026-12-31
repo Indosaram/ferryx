@@ -25,7 +25,7 @@ struct Link {
     host_driver: JoinSet<()>,
 }
 
-async fn loopback_socket(rtc: &mut Rtc) -> IceSocket {
+async fn loopback_socket(rtc: &mut DirectRtc) -> IceSocket {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let local = socket.local_addr().unwrap();
     rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
@@ -37,8 +37,8 @@ async fn loopback_socket(rtc: &mut Rtc) -> IceSocket {
 
 /// Two drivers joined by one DataChannel over real loopback UDP.
 async fn link() -> Link {
-    let mut client = ice_config().build(Instant::now());
-    let mut host = ice_config().build(Instant::now());
+    let mut client = DirectRtc::build(ice_config(), Instant::now());
+    let mut host = DirectRtc::build(ice_config(), Instant::now());
     let client_socket = loopback_socket(&mut client).await;
     let host_socket = loopback_socket(&mut host).await;
     let mut changes = client.sdp_api();
@@ -109,7 +109,8 @@ async fn stalled_reader_keeps_the_link_and_every_byte() {
             .map(|()| client)
     });
 
-    // Consent expiry is the behavior under test: a driver ends when its side finds the link dead.
+    // Consent expiry is the behavior under test. A driver ends when its side finds the link dead,
+    // unless bytes still wait for its session: then the stream ends early in the read below.
     let hold = CONSENT_TIMEOUT + Duration::from_secs(5);
     let lost = tokio::time::timeout(hold, async {
         tokio::select! {

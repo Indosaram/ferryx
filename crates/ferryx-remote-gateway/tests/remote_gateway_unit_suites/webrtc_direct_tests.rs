@@ -290,7 +290,7 @@ async fn signal_through_attach(
 
 /// An in-process str0m client: one loopback host candidate and one DataChannel.
 struct ClientOffer {
-    rtc: Rtc,
+    rtc: DirectRtc,
     socket: IceSocket,
     pending: SdpPendingOffer,
     sdp: String,
@@ -299,7 +299,7 @@ struct ClientOffer {
 async fn client_offer() -> ClientOffer {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let local = socket.local_addr().unwrap();
-    let mut rtc = Rtc::builder().build(Instant::now());
+    let mut rtc = DirectRtc::build(Rtc::builder(), Instant::now());
     rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
     let mut changes = rtc.sdp_api();
     let _channel = changes.add_channel("ferryx".into());
