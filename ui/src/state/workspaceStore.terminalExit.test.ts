@@ -75,10 +75,11 @@ describe("workspaceStore SESSION_BACKEND_UNAVAILABLE compare-and-set reducer", (
       token: 1,
       reason: "process-exited",
       exitCode: 37,
+      exitReason: { kind: "normalExit" },
     });
 
     expect(next.sessions["term-1"].remoteConnectionState).toBeUndefined();
-    expect(next.sessions["term-1"]).toMatchObject({ lifecycle: "exited", processState: "standby", reconnectLifecycle: "idle", exitCode: 37 });
+    expect(next.sessions["term-1"]).toMatchObject({ lifecycle: "exited", processState: "standby", reconnectLifecycle: "idle", exitCode: 37, exitReason: { kind: "normalExit" } });
   });
 
   it("drops a stale disconnected transport state when an identity-fenced local PTY exit arrives", () => {
@@ -122,14 +123,16 @@ describe("workspaceStore SESSION_BACKEND_UNAVAILABLE compare-and-set reducer", (
     expect(stale.sessions[session.id].backendSessionId).toBe("backend-exit");
     const ended = workspaceReducer(state, {
       type: "SESSION_LIFECYCLE", backendSessionId: "backend-exit", lifecycle: "exited",
-      incarnation: "inc-exit", daemonEpoch: "epoch-exit", exitCode,
+      incarnation: "inc-exit", daemonEpoch: "epoch-exit", exitCode, exitReason: { kind: "handover" },
     });
     expect(ended.sessions[session.id].exitCode).toBe(exitCode);
+    expect(ended.sessions[session.id].exitReason).toEqual({ kind: "handover" });
     const rebound = workspaceReducer(ended, {
       type: "REBIND_SESSION_BACKEND", sessionId: session.id,
       backendSessionId: "backend-new", incarnation: "inc-new", daemonEpoch: "epoch-exit",
     });
     expect(rebound.sessions[session.id].exitCode).toBeNull();
+    expect(rebound.sessions[session.id].exitReason).toBeNull();
     expect(rebound.sessions[session.id].backendSessionId).toBe("backend-new");
   });
 

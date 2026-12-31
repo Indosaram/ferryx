@@ -8,6 +8,8 @@ import {
   RemoteTerminal,
 } from "./RemoteTerminal";
 import { EDGE_SWIPE_START_MAX_X } from "./home/useEdgeSwipeBack";
+import { saveRemoteTerminalFontSize } from "../lib/remoteTerminalFontSize";
+import { useShortcuts } from "../lib/shortcuts";
 
 class MockWebSocket {
   static readonly OPEN = 1;
@@ -179,6 +181,38 @@ describe("RemoteTerminal touch gestures", () => {
     swipe(grid, { x: 100, y: 100 }, { x: 115, y: 100 });
     expect(onSwipeNextTab).not.toHaveBeenCalled();
     expect(onSwipePreviousTab).not.toHaveBeenCalled();
+  });
+
+  it("applies a zoom chord typed into the terminal to the open terminal", () => {
+    function AppShortcuts() {
+      useShortcuts({
+        "zoom.in": () => saveRemoteTerminalFontSize(20),
+        "zoom.reset": () => saveRemoteTerminalFontSize(null),
+      }, { isMac: true, isTauriRuntime: true });
+      return null;
+    }
+    render(<><AppShortcuts /><RemoteTerminal sessionId="session-123" token="token-abc" /></>);
+    const sink = screen.getByTestId("remote-terminal-input-sink");
+    expect(surface().style.fontSize).toBe("13px");
+
+    fireEvent.keyDown(sink, { key: "=", metaKey: true });
+    expect(surface().style.fontSize).toBe("20px");
+
+    fireEvent.keyDown(sink, { key: "0", metaKey: true });
+    expect(surface().style.fontSize).toBe("13px");
+  });
+
+  it("does not send the shell a chord an app shortcut took", () => {
+    render(<RemoteTerminal sessionId="session-123" token="token-abc" />);
+    const sink = screen.getByTestId("remote-terminal-input-sink");
+    act(() => socket().onopen?.());
+    socket().send.mockClear();
+    const claim = (event: KeyboardEvent) => event.preventDefault();
+
+    window.addEventListener("keydown", claim, true);
+    fireEvent.keyDown(sink, { key: "Enter" });
+    window.removeEventListener("keydown", claim, true);
+    expect(socket().send).not.toHaveBeenCalled();
   });
 
   it("increases font size on pinch-out and decreases on pinch-in, clamped to min and max", () => {

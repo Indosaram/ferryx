@@ -156,6 +156,7 @@ fn handover_effective_owned_credits_only_an_old_predecessor() {
 }
 
 use super::*;
+use crate::daemon::protocol::ExitReason;
 use crate::terminal::output_hub::OutputChunk;
 use tempfile::tempdir;
 
@@ -573,7 +574,13 @@ async fn binary_stream_pump_carries_output_gap_and_exit() {
     hub.publish("binary-pump", b"before".to_vec());
     let _ = hub.publish_gap("binary-pump");
     hub.publish("binary-pump", b"after\n\x00\xff".to_vec());
-    hub.record_exit("binary-pump", Some(4));
+    hub.record_exit(
+        "binary-pump",
+        crate::terminal::SessionExit {
+            code: Some(4),
+            reason: ExitReason::Signalled { signal: 15 },
+        },
+    );
     hub.remove_session("binary-pump");
 
     let mut reader = BufReader::new(client);
@@ -608,7 +615,12 @@ async fn binary_stream_pump_carries_output_gap_and_exit() {
     );
     assert!(matches!(
         &messages[3],
-        DaemonStreamMessage::Exit { exit_code: Some(4), incarnation: Some(inc), .. } if inc == "binary-incarnation"
+        DaemonStreamMessage::Exit {
+            exit_code: Some(4),
+            exit_reason: Some(ExitReason::Signalled { signal: 15 }),
+            incarnation: Some(inc),
+            ..
+        } if inc == "binary-incarnation"
     ));
     tokio::time::timeout(Duration::from_secs(5), pump)
         .await
@@ -687,16 +699,20 @@ async fn delayed_exit_stream_keeps_its_status_after_hub_removal_and_id_reuse() {
     let hub = Arc::new(TerminalOutputHub::default());
     let rx = hub.register_session("delayed-exit");
     let status = hub.exit_status("delayed-exit").expect("original status");
-    hub.record_exit("delayed-exit", Some(37));
+    let exited = |code| crate::terminal::SessionExit {
+        code: Some(code),
+        reason: ExitReason::NormalExit,
+    };
+    hub.record_exit("delayed-exit", exited(37));
     hub.remove_session("delayed-exit");
     for index in 0..300 {
         let id = format!("other-exit-{index}");
         let _rx = hub.register_session(&id);
-        hub.record_exit(&id, Some(1));
+        hub.record_exit(&id, exited(1));
         hub.remove_session(&id);
     }
     let _replacement = hub.register_session("delayed-exit");
-    hub.record_exit("delayed-exit", Some(9));
+    hub.record_exit("delayed-exit", exited(9));
     let (client, server_side) = tokio::io::duplex(4096);
     let pump = tokio::spawn(DaemonServer::pump_sequenced_stream_with_agent_state(
         SequencedStream {
@@ -4375,6 +4391,72 @@ async fn test_idle_stream_handle_client_attach_disconnect_terminates() {
     );
 }
 
+/// The desktop hears that a shell ended by itself, and nothing about one the user closed.
+#[tokio::test]
+async fn a_shell_that_ends_by_itself_is_announced_to_the_desktop() {
+    let server = Arc::new(DaemonServer::new());
+    let repo = init_test_git_repo();
+    server
+        .handle_register_workspace("default", repo.path().to_str().unwrap())
+        .unwrap();
+    let options = || crate::daemon::session_service::SpawnOptions {
+        worktree: None,
+        cwd: None,
+        cols: 80,
+        rows: 24,
+        shell: Some("/bin/sh".to_string()),
+    };
+    let mut events = server.remote_event_tx.subscribe();
+    let closed = server
+        .handle_spawn("req-death-closed", "default", options(), None)
+        .await
+        .unwrap();
+    server.session_service.handle_close(&closed).await.unwrap();
+    let died = server
+        .handle_spawn("req-death-exited", "default", options(), None)
+        .await
+        .unwrap();
+    server
+        .terminal_service()
+        .write_input(&died, b"exit 7\n")
+        .expect("write exit command");
+
+    // Bounded anti-hang only: the first death announced has to be the shell that ended.
+    let event = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let event = events.recv().await.expect("remote event");
+            if event.event == crate::daemon::protocol::DAEMON_EVENT_SESSION_EXITED {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("session death within bound");
+    assert_eq!(
+        event.payload,
+        serde_json::json!({ "sessionId": died, "workspaceId": "default", "exitCode": 7 })
+    );
+
+    // Closing the dead pane takes the news back.
+    server
+        .session_service
+        .close_absent_pane(&died, true)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let event = events.recv().await.expect("remote event");
+            if event.event == crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED
+                && event.payload["sessionId"] == died.as_str()
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("death withdrawn within bound");
+}
+
 /// GAP-1: an attached client learns how the shell ended. The stream's Exit frame used to be
 /// written with `exit_code: None` for every session, so a pane could never show a failure.
 /// Exercised through the real attach path: spawn, Attach over `handle_client`, shell exit.
@@ -4451,7 +4533,7 @@ async fn attach_stream_exit_frame_carries_the_shell_exit_code() {
             .expect("write exit command");
 
         // Bounded anti-hang only: the frame either arrives or the stream never ends.
-        let exit_code = tokio::time::timeout(Duration::from_secs(30), async {
+        let exit = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 line.clear();
                 let read = reader
@@ -4459,20 +4541,23 @@ async fn attach_stream_exit_frame_carries_the_shell_exit_code() {
                     .await
                     .expect("read stream frame");
                 assert!(read > 0, "stream ended without an exit frame");
-                if let Ok(DaemonStreamMessage::Exit { exit_code, .. }) =
-                    serde_json::from_str::<DaemonStreamMessage<'_>>(line.trim())
+                if let Ok(DaemonStreamMessage::Exit {
+                    exit_code,
+                    exit_reason,
+                    ..
+                }) = serde_json::from_str::<DaemonStreamMessage<'_>>(line.trim())
                 {
                     eprintln!("PTY_EXIT_UDS_FRAME={}", line.trim());
-                    return exit_code;
+                    return (exit_code, exit_reason);
                 }
             }
         })
         .await
         .expect("exit frame within bound");
         assert_eq!(
-            exit_code,
-            Some(expected),
-            "exit frame must carry the shell's code"
+            exit,
+            (Some(expected), Some(ExitReason::NormalExit)),
+            "exit frame must carry the shell's code and why it ended"
         );
 
         drop(reader);

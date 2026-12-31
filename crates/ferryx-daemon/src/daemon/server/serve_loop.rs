@@ -196,6 +196,13 @@ impl DaemonServer {
             self.session_service.pane_records.mark_stopping().await;
             self.session_service.flush_scrollback_on_shutdown().await;
         }
+        // Panes that end from here on are the shutdown's doing: their logs stay for the next start.
+        if let Some(store) = self.terminal_service.output_hub().scrollback_store() {
+            let settled = ferryx_foundation::task::spawn_blocking(move || store.suspend(false));
+            if let Err(error) = settled.await {
+                tracing::warn!(%error, "Could not settle the scrollback logs while shutting down");
+            }
+        }
         // Runs beside the other steps; the exit waits for it below.
         let cron = crate::hub_runtime::settle_cron_before_exit();
         // Stop the daemon browser agent endpoint and flush/release the single-writer authority
@@ -1261,6 +1268,24 @@ impl DaemonServer {
                     op: "run_blocking",
                     message: error.to_string(),
                 });
+            }
+        }
+
+        // The previous owner stopped writing before its locks were ours. Opened before the listeners
+        // and the restores, which read what that daemon left. A pane without a log still works.
+        let scrollback_dir = self.remote_sessions_path.with_file_name("scrollback");
+        let opened = ferryx_foundation::task::spawn_blocking(move || {
+            use crate::terminal::scrollback_store::{ScrollbackLimits, ScrollbackStore};
+            ScrollbackStore::open(&scrollback_dir, ScrollbackLimits::default())
+        })
+        .await;
+        match opened {
+            Ok(Ok(store)) => hub.install_scrollback(store),
+            Ok(Err(error)) => {
+                tracing::error!(%error, "scrollback will not survive a crash of this daemon")
+            }
+            Err(error) => {
+                tracing::error!(%error, "scrollback will not survive a crash of this daemon")
             }
         }
 

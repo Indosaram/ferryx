@@ -1089,6 +1089,13 @@ impl DaemonServer {
                     }
                 },
                 Ok(DaemonRequest::RemoteWrite { session_id, generation, data }) if self.serves_paired_here(&session_id) => {
+                    if let Some(refusal) = self.input_fence_refusal(
+                        &session_id,
+                        origin,
+                        crate::daemon::input_fencing::classify_input(&data),
+                    ) {
+                        refusal
+                    } else {
                     // Raw input: marked before it is written, so no supervisor delivery claims its turn.
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id, &data);
                     match self.terminal_service.write_input_operation(&session_id, generation, data) {
@@ -1097,6 +1104,7 @@ impl DaemonServer {
                             Err(e) => daemon_error(e.to_string()),
                         },
                         Err(e) => daemon_error(e.to_string()),
+                    }
                     }
                 }
                 Ok(DaemonRequest::RemoteResize { session_id, generation, cols, rows }) if self.serves_paired_here(&session_id) => {
@@ -1107,6 +1115,13 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::RemoteWrite { session_id, generation, data }) => {
+                    if let Some(refusal) = self.input_fence_refusal(
+                        &session_id,
+                        origin,
+                        crate::daemon::input_fencing::classify_input(&data),
+                    ) {
+                        refusal
+                    } else {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id, &data);
                     match (!self.terminal_service.remote().contains(&session_id))
                         .then(|| self.session_service.router().find_legacy_peer_for_session(&session_id))
@@ -1130,6 +1145,7 @@ impl DaemonServer {
                                 Err(failure) => DaemonResponse::RemoteSessionError { failure },
                             }
                         }
+                    }
                     }
                 }
                 Ok(DaemonRequest::RemoteResize { session_id, generation, cols, rows }) => {
@@ -1337,7 +1353,7 @@ impl DaemonServer {
                     session_id: requested_session_id,
                 }) => {
                     if let Some(envelope) = local_split {
-                        if startup.is_some() {
+                        if startup.as_ref().is_some_and(|startup| !matches!(startup, TerminalStartup::Shell { .. })) {
                             daemon_error("Local split does not accept agent startup")
                         } else {
                             // Box::pin keeps the spawn futures out of the request-loop frame: inline they are
@@ -1345,7 +1361,7 @@ impl DaemonServer {
                             match Box::pin(self.session_service.create_split(&client_request_id,
                                 &workspace_id,
                                 crate::daemon::session_service::SpawnOptions { worktree, cwd, cols, rows, shell },
-                                envelope, self.epoch)).await {
+                                startup, envelope, self.epoch)).await {
                                 Ok(crate::daemon::protocol::SplitOperationResult::Created {
                                     session_id, daemon_epoch, session, ..
                                 }) => DaemonResponse::SpawnOk { session_id, epoch: daemon_epoch, session: *session },
@@ -1595,6 +1611,26 @@ impl DaemonServer {
                         Err(message) => daemon_error(message),
                     }
                 }
+                Ok(DaemonRequest::InputOwnershipStatus { session_id }) => {
+                    let holder = crate::daemon::input_fencing::input_fence()
+                        .lock()
+                        .holder(&session_id)
+                        .map(|h| crate::daemon::input_fencing::input_held_details(&h));
+                    DaemonResponse::InputOwnershipOk { session_id, holder }
+                }
+                Ok(DaemonRequest::InputOwnershipTakeover { session_id }) => {
+                    let device = Self::input_device_for(origin);
+                    let previous = crate::daemon::input_fencing::input_fence()
+                        .lock()
+                        .takeover(&session_id, &device)
+                        .map(|h| crate::daemon::input_fencing::input_held_details(&h));
+                    let holder = Some(serde_json::json!({
+                        "device": device.label(),
+                        "kind": device.kind(),
+                        "previous": previous,
+                    }));
+                    DaemonResponse::InputOwnershipOk { session_id, holder }
+                }
                 Ok(DaemonRequest::Write {
                     session_id,
                     data,
@@ -1608,6 +1644,12 @@ impl DaemonServer {
                         )
                     {
                         crate::remote::server::agent_control_service::error_response(err)
+                    } else if let Some(refusal) = self.input_fence_refusal(
+                        &session_id,
+                        origin,
+                        crate::daemon::input_fencing::classify_input(&data),
+                    ) {
+                        refusal
                     } else {
                         crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id, &data);
                         // The draft tracker reads the exact bytes once they went through.
@@ -1653,6 +1695,12 @@ impl DaemonServer {
                         )
                     {
                         crate::remote::server::agent_control_service::error_response(err)
+                    } else if let Some(refusal) = self.input_fence_refusal(
+                        &session_id,
+                        origin,
+                        crate::daemon::input_fencing::classify_input(&data),
+                    ) {
+                        refusal
                     } else {
                         crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id, &data);
                         // The draft tracker reads the exact bytes once they went through.
@@ -1711,7 +1759,15 @@ impl DaemonServer {
                     // The draft tracker reads the exact bytes once they went through.
                     let observed = data.clone();
                     let served_here = self.serves_paired_here(&session_id);
-                    if served_here || self.session_router.is_local_session(&session_id) {
+                    // A paste is typing: the fence refuses a non-holder's chunk before any byte
+                    // of it is written, so a paste never interleaves with the holder's input.
+                    if let Some(refusal) = self.input_fence_refusal(
+                        &session_id,
+                        origin,
+                        crate::daemon::input_fencing::InputKind::Typing,
+                    ) {
+                        refusal
+                    } else if served_here || self.session_router.is_local_session(&session_id) {
                         let result = if served_here {
                             self.terminal_service
                                 .write_paste_chunk(&session_id, 0, &paste_id, data, final_chunk)
@@ -1785,7 +1841,15 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::Signal { session_id, signal }) => {
-                    if self.session_router.is_local_session(&session_id) {
+                    // An interrupt (Ctrl-C) is typing: the input fence refuses a non-holder's
+                    // signal so it never reaches the program.
+                    if let Some(refusal) = self.input_fence_refusal(
+                        &session_id,
+                        origin,
+                        crate::daemon::input_fencing::InputKind::Typing,
+                    ) {
+                        refusal
+                    } else if self.session_router.is_local_session(&session_id) {
                         match self.terminal_service.signal(&session_id, signal) {
                             Ok(()) => DaemonResponse::SignalOk,
                             Err(e) => daemon_error(e.to_string(),),

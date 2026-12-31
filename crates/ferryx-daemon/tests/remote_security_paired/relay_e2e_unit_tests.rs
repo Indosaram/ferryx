@@ -1001,6 +1001,18 @@ async fn real_gateway_fixture() {
             .is_err());
 
         let device_token = body["token"].as_str().unwrap().to_owned();
+        // Per-device grant (todo 9): the relay-attached device may attach the
+        // e2e workspace's sessions, replacing the retired single-desktop lock.
+        state.device_grants.grant(
+            ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+                device_id: device.id.clone(),
+                allowed_workspaces: vec!["e2e-workspace".to_string()],
+                allowed_sessions: None,
+                seeded: true,
+                epoch: 0,
+            },
+        )
+        .expect("grant relay device workspace");
         registry_handle
             .register("e2e-workspace", workspace.path())
             .expect("register workspace");
@@ -1016,7 +1028,7 @@ async fn real_gateway_fixture() {
             .expect("real gateway PTY session");
 
         state.set_active_selection(crate::remote::RemoteActiveDesktopSelection {
-            workspace_id: None,
+            workspace_id: Some("e2e-workspace".to_string()),
             worktree_slug: None,
             worktree_label: None,
             session_id: Some(session_id.clone()),

@@ -1,7 +1,7 @@
 //! Pure state-transition kernels for:
 //! 1. `SessionLifecycleRegistry` (deterministic timestamp-based idle/hibernation decisions)
 //! 2. `AgentState` producer precedence (the daemon's `AgentStateHub` calls it)
-//! 3. `RemoteDesktopLock` epoch fencing
+//! 3. `DeviceGrantKernel` per-device-grant admission gate
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -735,114 +735,180 @@ fn json_string(value: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 3. RemoteDesktopLock Epoch Fencing Kernel
+// 3. DeviceGrantKernel Per-Device-Grant Kernel
 // ---------------------------------------------------------------------------
 
-/// Errors returned when an epoch-fenced desktop lock operation is rejected.
+/// Refusal of the per-device-grant admission gate, mirroring
+/// `ferryx-remote-gateway/src/remote/device_grants.rs::GrantRefusal`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EpochFenceError {
-    StaleEpoch { current: u64, received: u64 },
-    AlreadyLocked { current: u64 },
-    NotLocked,
+pub enum GrantRefusal {
+    /// No grant exists for the device at all.
+    NoGrant,
+    /// The selection's workspace lies outside the granted workspaces.
+    WorkspaceNotGranted,
+    /// The selection's session lies outside the granted sessions.
+    SessionNotGranted,
 }
 
-impl fmt::Display for EpochFenceError {
+impl fmt::Display for GrantRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for GrantRefusal {}
+
+impl GrantRefusal {
+    pub const fn code(self) -> &'static str {
         match self {
-            Self::StaleEpoch { current, received } => {
-                write!(f, "stale epoch: current is {current}, received {received}")
-            }
-            Self::AlreadyLocked { current } => {
-                write!(f, "lock already held at epoch {current}")
-            }
-            Self::NotLocked => write!(f, "lock is not currently held"),
+            Self::NoGrant => "NO_DEVICE_GRANT",
+            Self::WorkspaceNotGranted => "GRANT_WORKSPACE_MISMATCH",
+            Self::SessionNotGranted => "GRANT_SESSION_MISMATCH",
         }
     }
 }
 
-impl std::error::Error for EpochFenceError {}
-
-/// Pure epoch-fencing state machine for remote desktop ownership / pairing publication.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RemoteDesktopLock {
-    current_epoch: u64,
-    locked_epoch: Option<u64>,
+/// Pure per-device-grant state machine mirroring `DeviceGrantStore::admit`
+/// (friction-overhaul-20261230 todo 13, successor of the single
+/// `RemoteDesktopLock` mirror lock).
+///
+/// A device holds at most one grant: a set of workspaces, and optionally a set
+/// of sessions (`None` sessions = every session in a granted workspace). An
+/// attach binds the device to a selection inside its grant; input is admitted
+/// only on a live attach whose selection still lies inside the device's
+/// current grant. One device's grant/selection never leaks to another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceGrantKernel {
+    /// Granted workspaces. Empty = the device holds no grant.
+    pub granted_workspaces: Vec<String>,
+    /// `None` means every session in a granted workspace is granted; `Some`
+    /// pins the device to a session subset. Matches `DeviceGrant.allowed_sessions`.
+    pub granted_sessions: Option<Vec<String>>,
+    /// Grant revision: bumped on every `grant`/`revoke` so a holder can fence a
+    /// stale view of the grant (same epoch-fencing pattern as the retired lock).
+    pub epoch: u64,
+    /// The attached selection (workspace, session) once admitted.
+    attached: Option<(String, Option<String>)>,
 }
 
-impl Default for RemoteDesktopLock {
+impl Default for DeviceGrantKernel {
     fn default() -> Self {
-        Self::new(0)
+        Self::new()
     }
 }
 
-impl RemoteDesktopLock {
-    pub const fn new(initial_epoch: u64) -> Self {
+impl DeviceGrantKernel {
+    pub const fn new() -> Self {
         Self {
-            current_epoch: initial_epoch,
-            locked_epoch: None,
+            granted_workspaces: Vec::new(),
+            granted_sessions: None,
+            epoch: 0,
+            attached: None,
         }
     }
 
-    pub const fn current_epoch(&self) -> u64 {
-        self.current_epoch
+    /// Whether the device currently holds any grant.
+    pub fn has_grant(&self) -> bool {
+        !self.granted_workspaces.is_empty()
     }
 
-    pub const fn locked_epoch(&self) -> Option<u64> {
-        self.locked_epoch
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
     }
 
-    pub const fn is_locked(&self) -> bool {
-        self.locked_epoch.is_some()
+    pub const fn is_attached(&self) -> bool {
+        self.attached.is_some()
     }
 
-    /// Acquires the lock for `epoch`, strictly rejecting stale epochs or double acquisition.
-    pub fn acquire(&mut self, epoch: u64) -> Result<(), EpochFenceError> {
-        if epoch < self.current_epoch {
-            return Err(EpochFenceError::StaleEpoch {
-                current: self.current_epoch,
-                received: epoch,
-            });
+    pub const fn attached(&self) -> Option<&(String, Option<String>)> {
+        self.attached.as_ref()
+    }
+
+    /// Whether the grant admits `session` inside `workspace`
+    /// (`DeviceGrant::admits`).
+    pub fn admits(&self, workspace: &str, session: Option<&str>) -> bool {
+        if !self.granted_workspaces.iter().any(|w| w == workspace) {
+            return false;
         }
-        if let Some(holder) = self.locked_epoch {
-            if holder >= epoch {
-                return Err(EpochFenceError::AlreadyLocked { current: holder });
+        match (&self.granted_sessions, session) {
+            (Some(sessions), Some(session)) => sessions.iter().any(|s| s == session),
+            (None, _) => true,
+            (Some(_), None) => true,
+        }
+    }
+
+    /// Issue or replace the grant. Epoch only moves up.
+    pub fn grant(&mut self, workspaces: Vec<String>, sessions: Option<Vec<String>>) {
+        self.granted_workspaces = workspaces;
+        self.granted_sessions = sessions;
+        self.epoch = self.epoch.saturating_add(1);
+    }
+
+    /// Revoke deletes the grant.
+    pub fn revoke(&mut self) {
+        self.granted_workspaces = Vec::new();
+        self.granted_sessions = None;
+        self.epoch = self.epoch.saturating_add(1);
+    }
+
+    /// Admission gate for an attach: refused when the selection is not a
+    /// subset of the device's grant. On success the selection is bound
+    /// atomically, so the admitted attach can never point outside the grant.
+    pub fn attach(&mut self, workspace: &str, session: Option<&str>) -> Result<(), GrantRefusal> {
+        if !self.has_grant() {
+            return Err(GrantRefusal::NoGrant);
+        }
+        if !self.granted_workspaces.iter().any(|w| w == workspace) {
+            return Err(GrantRefusal::WorkspaceNotGranted);
+        }
+        if let (Some(sessions), Some(session)) = (&self.granted_sessions, session) {
+            if !sessions.iter().any(|s| s == session) {
+                return Err(GrantRefusal::SessionNotGranted);
             }
         }
-        self.current_epoch = epoch;
-        self.locked_epoch = Some(epoch);
+        self.attached = Some((workspace.to_string(), session.map(str::to_string)));
         Ok(())
     }
 
-    /// Validates that `epoch` matches the currently held lock.
-    pub fn validate_epoch(&self, epoch: u64) -> Result<(), EpochFenceError> {
-        let Some(holder) = self.locked_epoch else {
-            return Err(EpochFenceError::NotLocked);
+    /// The device views nothing: its attach is dropped.
+    pub fn detach(&mut self) {
+        self.attached = None;
+    }
+
+    /// Move the desktop selection. The selection can only ever move inside the
+    /// grant: moving outside is refused and the admitted selection never escapes.
+    pub fn select(&mut self, workspace: &str, session: Option<&str>) -> Result<(), GrantRefusal> {
+        if !self.is_attached() {
+            return Err(GrantRefusal::NoGrant);
+        }
+        if !self.granted_workspaces.iter().any(|w| w == workspace) {
+            return Err(GrantRefusal::WorkspaceNotGranted);
+        }
+        if let (Some(sessions), Some(session)) = (&self.granted_sessions, session) {
+            if !sessions.iter().any(|s| s == session) {
+                return Err(GrantRefusal::SessionNotGranted);
+            }
+        }
+        self.attached = Some((workspace.to_string(), session.map(str::to_string)));
+        Ok(())
+    }
+
+    /// Admission gate for input: admitted only on a live attach whose selection
+    /// still lies inside the device's current grant. Input after the grant
+    /// under the attach is revoked or narrowed is refused.
+    pub fn input(&self) -> Result<(), GrantRefusal> {
+        let Some((workspace, session)) = &self.attached else {
+            return Err(GrantRefusal::NoGrant);
         };
-        if epoch != holder {
-            return Err(EpochFenceError::StaleEpoch {
-                current: holder,
-                received: epoch,
-            });
+        if !self.granted_workspaces.iter().any(|w| w == workspace) {
+            return Err(GrantRefusal::WorkspaceNotGranted);
+        }
+        if let (Some(sessions), Some(session)) = (&self.granted_sessions, session) {
+            if !sessions.iter().any(|s| s == session) {
+                return Err(GrantRefusal::SessionNotGranted);
+            }
         }
         Ok(())
-    }
-
-    /// Releases the lock only if `epoch` matches the current holder.
-    pub fn release(&mut self, epoch: u64) -> Result<(), EpochFenceError> {
-        self.validate_epoch(epoch)?;
-        self.locked_epoch = None;
-        Ok(())
-    }
-
-    /// Compare-and-clear helper matching `remote/state.rs`: clears the lock only
-    /// when held by `epoch`, returning `true` if cleared.
-    pub fn clear_if_epoch(&mut self, epoch: u64) -> bool {
-        if self.locked_epoch == Some(epoch) {
-            self.locked_epoch = None;
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -1032,34 +1098,31 @@ mod tests {
     }
 
     #[test]
-    fn remote_desktop_lock_epoch_fencing() {
-        let mut lock = RemoteDesktopLock::new(1);
+    fn device_grant_kernel_admission_gates() {
+        let mut k = DeviceGrantKernel::new();
+        // NoUngrantedAttach: an attach without a grant is never admitted.
+        assert_eq!(k.attach("w1", None), Err(GrantRefusal::NoGrant));
+        k.grant(vec!["w1".into()], Some(vec!["s1".into()]));
+        assert_eq!(k.epoch(), 1);
+        // Subset: admitted.
+        assert_eq!(k.attach("w1", Some("s1")), Ok(()));
+        assert_eq!(k.input(), Ok(()));
+        // selection not a subset of the grant: refused.
+        assert_eq!(k.attach("w2", None), Err(GrantRefusal::WorkspaceNotGranted));
         assert_eq!(
-            lock.acquire(0),
-            Err(EpochFenceError::StaleEpoch {
-                current: 1,
-                received: 0
-            })
+            k.select("w1", Some("s2")),
+            Err(GrantRefusal::SessionNotGranted)
         );
-        assert_eq!(lock.acquire(1), Ok(()));
-        assert_eq!(
-            lock.acquire(1),
-            Err(EpochFenceError::AlreadyLocked { current: 1 })
-        );
-        assert_eq!(lock.validate_epoch(1), Ok(()));
-        assert_eq!(
-            lock.validate_epoch(2),
-            Err(EpochFenceError::StaleEpoch {
-                current: 1,
-                received: 2
-            })
-        );
-        // Newer epoch supersedes stale lock
-        assert_eq!(lock.acquire(2), Ok(()));
-        assert!(!lock.clear_if_epoch(1));
-        assert_eq!(lock.locked_epoch(), Some(2));
-        assert!(lock.clear_if_epoch(2));
-        assert_eq!(lock.locked_epoch(), None);
-        assert_eq!(lock.release(2), Err(EpochFenceError::NotLocked));
+        // Selection stays inside the grant (device isolation: it never escapes).
+        assert_eq!(k.input(), Ok(()));
+        // NoInputAfterRevoke: input after the grant is revoked is never admitted.
+        k.revoke();
+        assert_eq!(k.input(), Err(GrantRefusal::NoGrant));
+        // Narrowing the grant also fences input on the stale selection.
+        k.grant(vec!["w1".into()], Some(vec!["s9".into()]));
+        assert_eq!(k.input(), Err(GrantRefusal::SessionNotGranted));
+        // Re-attach inside the narrowed grant admits input again.
+        assert_eq!(k.attach("w1", Some("s9")), Ok(()));
+        assert_eq!(k.input(), Ok(()));
     }
 }

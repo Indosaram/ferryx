@@ -1,5 +1,6 @@
 use crate::remote::auth::{write_private_json, AuthManager};
 use crate::remote::backend::RemoteSessionBackend;
+use crate::remote::device_grants::DeviceGrantStore;
 use crate::remote::browser_admission::AdmissionController;
 use crate::remote::browser_backend::RemoteBrowserBackend;
 use crate::remote::protocol::{RemoteActiveDesktopSelection, RemoteEventMessage};
@@ -789,6 +790,17 @@ pub struct RemoteGatewayState {
     pub ssh_store_path: RwLock<Option<PathBuf>>,
     pub active_selection: RwLock<Option<RemoteActiveDesktopSelection>>,
     pub active_selection_tx: watch::Sender<Option<RemoteActiveDesktopSelection>>,
+    /// Per-device grant store (todo 9): what each paired device MAY access,
+    /// separate from `active_selection` (what the desktop currently views).
+    /// Persisted beside the auth store so grants survive crash, handover and
+    /// upgrade; a revoked device's grant is deleted through the revocation hook.
+    pub device_grants: Arc<DeviceGrantStore>,
+    /// Per-device focus/selection state (todo 11): what each remote device
+    /// currently focuses, independent of the desktop's own selection and of every
+    /// other device. A remote socket watches only its own device's selection, so a
+    /// desktop focus change or a sibling device's move never closes it. Desktop
+    /// focus is never changed from remote.
+    pub device_focus: Arc<crate::remote::device_selection::DeviceFocusStore>,
     pub active_session_tx: watch::Sender<Option<String>>,
     pub event_tx: broadcast::Sender<String>,
     pub is_running: RwLock<bool>,
@@ -1169,6 +1181,18 @@ impl RemoteGatewayState {
             .and_then(|path| path.parent())
             .map(PathBuf::from);
         let auth_manager = Arc::new(AuthManager::with_persistence(auth_path));
+        let device_grants = Arc::new(DeviceGrantStore::load(
+            identity_dir
+                .as_ref()
+                .map(|dir| dir.join(crate::remote::device_grants::DEVICE_GRANTS_FILE)),
+        ));
+        // Grants of devices pruned while the daemon was down (idle expiry,
+        // revocation journal) must not survive a restart either.
+        if let Err(error) = device_grants.retain_devices(&|device_id| {
+            auth_manager.live_device(device_id).is_some()
+        }) {
+            tracing::warn!("dropping grants of unpaired devices failed: {error}");
+        }
         let agent_control_path = identity_dir
             .as_ref()
             .map(|dir| dir.join(crate::agent_control::policy::AGENT_CONTROL_FILE));
@@ -1239,6 +1263,15 @@ impl RemoteGatewayState {
                 worktree_file_streams.revoke_device(device_id);
             }));
         }
+        let device_focus = Arc::new(crate::remote::device_selection::DeviceFocusStore::new());
+        {
+            // A revoked/unpaired device keeps no focus state: drop its selection entry so it
+            // cannot outlive the pairing and be resurrected by a stale watcher.
+            let device_focus = Arc::clone(&device_focus);
+            auth_manager.on_device_revoked(Arc::new(move |device_id: &str| {
+                device_focus.remove(device_id);
+            }));
+        }
         let push_actor = Arc::new(crate::remote::push_actor::PushActor::new(
             push.store.muted_sessions(),
         ));
@@ -1296,6 +1329,8 @@ impl RemoteGatewayState {
             direct_decision_seq: std::sync::atomic::AtomicU64::new(0),
             active_selection: RwLock::new(None),
             active_selection_tx,
+            device_grants,
+            device_focus,
             ssh_store_path: RwLock::new(None),
             active_session_tx,
             event_tx,
@@ -1722,6 +1757,99 @@ impl RemoteGatewayState {
         self.emit_active_selection_changed(serde_json::Value::Null);
         if had_selection {
             self.publish_desktop_selection_changed(None, None, None);
+        }
+    }
+
+    /// Admission gate (todo 9): refuses when the current selection is not a
+    /// subset of `device_id`'s grant. Attach and input paths call this before
+    /// admitting a pane; `None` selection is admissible (the device views
+    /// nothing yet), a device with no grant is refused outright.
+    pub fn admit_selection_within_grant(
+        &self,
+        device_id: &str,
+    ) -> Result<(), crate::remote::device_grants::GrantRefusal> {
+        let selection = self.active_selection.read().clone();
+        self.device_grants.admit(device_id, selection.as_ref())
+    }
+
+    /// Admission gate against an explicit selection (used by attach paths that
+    /// already resolved which selection a socket binds to).
+    pub fn admit_device_selection(
+        &self,
+        device_id: &str,
+        selection: Option<&RemoteActiveDesktopSelection>,
+    ) -> Result<(), crate::remote::device_grants::GrantRefusal> {
+        self.device_grants.admit(device_id, selection)
+    }
+
+    /// Whether a session id may be exposed to `device_id` under the paired-host
+    /// scope policy (IS-11): a device never sees a pane outside its grant.
+    pub fn session_exposed_to_device(&self, device_id: &str, session_id: &str) -> bool {
+        let selection = self.active_selection.read().clone();
+        let workspace = selection
+            .as_ref()
+            .and_then(|s| s.workspace_id.as_deref())
+            .unwrap_or_default();
+        self.device_grants
+            .session_exposed_to(device_id, workspace, session_id)
+    }
+
+    /// One-time grant seed for devices paired before the grant model existed.
+    ///
+    /// For each paired device without a grant, the seed matches its access
+    /// scope plus the desktop exposure filters: the workspaces and LOCAL panes
+    /// the desktop currently lists. SSH-backed (`remote().details`) and
+    /// paired-backed (`paired().contains`) panes are EXCLUDED — exposing them
+    /// streams bytes of another machine, so they need explicit owner approval.
+    /// The persisted `seeded` marker makes this run exactly once per device,
+    /// across crash, reboot, handover and upgrade. Idempotent and safe to call
+    /// on every startup.
+    pub async fn seed_pre_grant_devices(&self) {
+        use crate::remote::device_grants::classify_pane;
+        use std::collections::HashMap;
+        let sessions = self.session_backend.list_sessions().await;
+        let mut local_by_workspace: HashMap<String, Vec<String>> = HashMap::new();
+        for session_id in &sessions {
+            // Exposure filter: SSH-backed and paired-backed panes stay out of
+            // every seed; only this host's local panes are grantable here.
+            let ssh_backed = self.terminal_service.remote().details(session_id).is_some();
+            let paired_backed = self.terminal_service.paired().contains(session_id);
+            if classify_pane(ssh_backed, paired_backed)
+                != crate::remote::device_grants::PaneExposure::Local
+            {
+                continue;
+            }
+            if let Ok(details) = self.session_backend.describe_session(session_id).await {
+                if let Some(workspace) = details.workspace_id {
+                    local_by_workspace
+                        .entry(workspace)
+                        .or_default()
+                        .push(session_id.clone());
+                }
+            }
+        }
+        for device in self.auth_manager.list_devices() {
+            if self.device_grants.grant_for(&device.id).is_some() {
+                continue;
+            }
+            // Mirror-scope devices get the desktop workspaces and their local
+            // panes; machine-scope devices are not seeded here (they use the
+            // machine transport, which is gated separately).
+            if device.access_scope != crate::remote::auth::DeviceAccessScope::Mirror {
+                continue;
+            }
+            let workspaces: Vec<String> = local_by_workspace.keys().cloned().collect();
+            let session_ids: Vec<String> = local_by_workspace
+                .values()
+                .flat_map(|ids| ids.iter().cloned())
+                .collect();
+            if let Err(error) = self.device_grants.seed_pre_grant_device(
+                &device.id,
+                workspaces,
+                Some(session_ids),
+            ) {
+                tracing::warn!("seeding a pre-grant device's grant failed: {error}");
+            }
         }
     }
 
@@ -2261,6 +2389,36 @@ impl RemoteGatewayState {
 
     pub fn active_selection(&self) -> Option<RemoteActiveDesktopSelection> {
         self.active_selection.read().clone()
+    }
+
+    /// The device's own selection, independent of the desktop's focus (todo 11).
+    pub fn device_selection(
+        &self,
+        device_id: &str,
+    ) -> Option<crate::remote::device_selection::DeviceSelection> {
+        self.device_focus.selection(device_id)
+    }
+
+    /// The session id the device currently focuses, if any.
+    pub fn device_focused_session(&self, device_id: &str) -> Option<String> {
+        self.device_focus.focused_session(device_id)
+    }
+
+    /// Subscribe to the device's own selection. The socket's focus watcher drives off
+    /// `changed()` only and never parks, so a socket bound before the device has
+    /// selected still closes on the first later selection rather than leaking.
+    pub fn device_selection_watch_rx(
+        &self,
+        device_id: &str,
+    ) -> watch::Receiver<Option<crate::remote::device_selection::DeviceSelection>> {
+        self.device_focus.watch(device_id)
+    }
+
+    /// Set the device's own selection from a remote `select_workspace` request. Never
+    /// touches the desktop's `active_selection` / `active_session` channels: the
+    /// desktop's focus is invariant under remote selection.
+    pub fn set_device_selection(&self, device_id: &str, selection: &RemoteActiveDesktopSelection) {
+        self.device_focus.set_from_selection(device_id, selection);
     }
 
     pub fn set_desktop_event_sink(&self, sink: DesktopEventSink) {
@@ -3157,6 +3315,48 @@ mod tests {
 
         assert_eq!(state.config.read().mode, RemoteNetworkMode::Off);
         assert!(!*state.is_running.read());
+    }
+
+    #[test]
+    fn set_device_selection_never_moves_desktop_focus() {
+        // Desktop-focus invariant (todo 11, IS-4): a remote device's selection must not
+        // touch the desktop's own `active_selection` / `active_session` channels. Set a
+        // device selection, then publish a desktop selection, and assert the device's
+        // focus is still its own and the desktop's is unchanged by the device.
+        let pty = Arc::new(PtyManager::new());
+        let hub = Arc::new(TerminalOutputHub::default());
+        let terminal = Arc::new(TerminalService::new(pty, hub));
+        let state = RemoteGatewayState::new_with_backend(
+            Arc::clone(&terminal) as Arc<dyn RemoteSessionBackend>,
+            WorkspaceRegistry::new(),
+        );
+
+        let device_sel = RemoteActiveDesktopSelection {
+            workspace_id: Some("device-ws".to_string()),
+            session_id: Some("device-session".to_string()),
+            ..RemoteActiveDesktopSelection::default()
+        };
+        state.set_device_selection("phone", &device_sel);
+        // The remote selection left desktop focus untouched.
+        assert!(state.active_selection().is_none());
+        assert_eq!(state.active_session_watch_rx().borrow().as_deref(), None);
+
+        // The desktop publishes its own focus; the device's focus is independent of it.
+        let desktop_sel = RemoteActiveDesktopSelection {
+            workspace_id: Some("desktop-ws".to_string()),
+            session_id: Some("desktop-session".to_string()),
+            ..RemoteActiveDesktopSelection::default()
+        };
+        state.set_active_selection(desktop_sel);
+        assert_eq!(
+            state.device_focused_session("phone").as_deref(),
+            Some("device-session"),
+            "desktop focus change must not move the device's own selection"
+        );
+        assert_eq!(
+            state.active_session_watch_rx().borrow().as_deref(),
+            Some("desktop-session")
+        );
     }
 
     #[test]

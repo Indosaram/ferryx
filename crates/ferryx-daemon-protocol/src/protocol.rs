@@ -209,6 +209,9 @@ pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::SetupCommand`.
 pub const SETUP_COMMAND_CAPABILITY: &str = "setupCommandV1";
 
+/// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::Shell`.
+pub const SHELL_ENV_CAPABILITY: &str = "shellEnvV1";
+
 /// Advertised in `GetCapabilities` by a daemon that serves `AgentMemoryBlock`.
 pub const AGENT_MEMORY_BLOCK_CAPABILITY: &str = "agentMemoryBlockV1";
 
@@ -522,6 +525,12 @@ pub enum TerminalStartup {
     /// the pane in the user's shell.
     #[serde(rename_all = "camelCase")]
     SetupCommand { command: String },
+    /// The user's shell with the environment variables of the terminal profile in use. The
+    /// daemon sets them on the shell and keeps no copy.
+    #[serde(rename_all = "camelCase")]
+    Shell {
+        env: std::collections::BTreeMap<String, String>,
+    },
 }
 
 pub mod base64_serde {
@@ -568,14 +577,46 @@ pub mod base64_serde {
     }
 }
 
+/// Why a session's process ended, recorded next to its exit code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ExitReason {
+    /// The program returned by itself (`exit`, Ctrl-D, the end of a script), with any code.
+    NormalExit,
+    /// Ferryx ended it because its close was requested: the pane was closed, stopped or hibernated.
+    UserClosed,
+    /// A signal Ferryx's close did not send ended it.
+    Signalled { signal: i32 },
+    /// The kernel killed it for memory.
+    OomKilled,
+    /// It outlived the daemon that started it. The daemon that took it over is not its parent, so
+    /// how it ended cannot be read.
+    Handover,
+    /// It died of a fault without anyone ending it: a Windows exception, or Ferryx losing the
+    /// output of a running program and ending it. A fault on Unix is its signal.
+    Crashed,
+    /// Nothing says why, or a newer peer sent a reason this build does not know.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryAuthorityEvidence {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// The recovery owner's own reason text, not why the process ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_reason: Option<String>,
+    /// Why the process ended, with an `affirmative_exit`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_option"
+    )]
+    pub process_exit_reason: Option<ExitReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incarnation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1778,8 +1819,12 @@ pub struct PairedDagBinding {
 /// `DAEMON_PROTOCOL_VERSION`.
 pub const DAEMON_EVENT_TERMINAL_BELL: &str = "terminal_bell";
 pub const DAEMON_EVENT_DESKTOP_NOTIFICATION: &str = "desktop_notification";
+/// A long shell command ended, as reported by the shell's OSC 133 marks.
+pub const DAEMON_EVENT_COMMAND_FINISHED: &str = "command_finished";
 pub const DAEMON_EVENT_AGENT_ATTENTION_DELTA: &str = "agent_attention_delta";
 pub const DAEMON_EVENT_AGENT_ATTENTION_REMOVED: &str = "agent_attention_removed";
+/// A pane's process ended without anyone closing the pane.
+pub const DAEMON_EVENT_SESSION_EXITED: &str = "session_exited";
 
 /// One desktop-directed remote event, streamed after `SubscribeRemoteEventsOk`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

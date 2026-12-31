@@ -10,7 +10,7 @@ use super::store::{
     PaneStoreError, PaneTab,
 };
 use crate::daemon::protocol::{PaneContinuityState, TerminalStartup, MCP_REQUEST_PREFIX};
-use crate::daemon::session_service::DaemonSessionService;
+use crate::daemon::session_service::{announce_death, DaemonSessionService};
 use crate::remote::machine_protocol::{SessionOpener, SharedLayout, SharedPane};
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
@@ -544,6 +544,21 @@ impl PaneRecorder {
         current_id_in(&self.view(), session_id)
     }
 
+    /// `id` and the panes it replaced, latest first.
+    pub(crate) fn lost_chain(&self, id: &str) -> Vec<String> {
+        let records = self.view();
+        let mut chain = vec![id.to_owned()];
+        while let Some(previous) = chain
+            .last()
+            .and_then(|id| records.get(id))
+            .and_then(|record| record.recovered_from.clone())
+            .filter(|previous| !chain.contains(previous))
+        {
+            chain.push(previous);
+        }
+        chain
+    }
+
     /// See [`owned_id_in`].
     pub(crate) fn closable_id(&self, session_id: &str) -> String {
         owned_id_in(&self.view(), session_id)
@@ -822,6 +837,16 @@ impl PaneRecorder {
     /// Recovery has judged every pane; nothing asks which ended meanwhile any more.
     pub(super) fn forget_ends(&self) {
         *self.ended_here.lock() = None;
+    }
+
+    /// Whether a process end is news to the user: nobody asked for it (a close or hibernation
+    /// leaves `Running` before it ends the process), and the pane is one people see. Only
+    /// meaningful before [`Self::process_ended`] records the end.
+    pub fn died_unasked(&self, session_id: &str) -> bool {
+        !self.is_stopping()
+            && self
+                .get(session_id)
+                .is_some_and(|record| record.state == PaneState::Running && !is_background(&record))
     }
 
     /// The pane's PTY output ended. A relinquished PTY still runs under a successor daemon.
@@ -1765,21 +1790,26 @@ impl DaemonSessionService {
             let pty = self.terminal_service.get_session(&session_id);
             let exit_slot = self.terminal_service.output_hub().exit_status(&session_id);
             let records = Arc::clone(&self.pane_records);
+            let metadata = Arc::clone(&self.session_metadata);
+            let desktop = self.remote_event_tx.clone();
             ferryx_foundation::task::spawn(async move {
                 // The sender is only ever dropped.
                 let _ = ended.changed().await;
                 let relinquished = pty.as_ref().is_some_and(|pty| pty.is_relinquished());
                 let code = exit_slot
                     .and_then(|slot| {
-                        let code = *slot.read();
-                        code
+                        let exit = *slot.read();
+                        exit?.code
                     })
                     .or_else(|| {
                         pty.and_then(|pty| match pty.state() {
-                            crate::terminal::PtySessionState::Exited { code } => code,
+                            crate::terminal::PtySessionState::Exited { code, .. } => code,
                             _ => None,
                         })
                     });
+                if !relinquished {
+                    announce_death(&records, &metadata, &desktop, &session_id, code);
+                }
                 records.process_ended(&session_id, code, relinquished).await;
             });
         }

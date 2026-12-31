@@ -744,6 +744,7 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::DescribeSession { .. }
             | DaemonRequest::DiscoverAgentSession { .. }
             | DaemonRequest::ResetAgentState { .. }
+            | DaemonRequest::InputOwnershipStatus { .. }
             | DaemonRequest::AcknowledgeAgentOutcome { .. }
             | DaemonRequest::LoadSession
             | DaemonRequest::RemoteSetActiveSelection { .. }
@@ -947,6 +948,8 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::DescribeSession { .. } => "describeSession",
         DaemonRequest::DiscoverAgentSession { .. } => "discoverAgentSession",
         DaemonRequest::ResetAgentState { .. } => "resetAgentState",
+        DaemonRequest::InputOwnershipStatus { .. } => "inputOwnershipStatus",
+        DaemonRequest::InputOwnershipTakeover { .. } => "inputOwnershipTakeover",
         DaemonRequest::AcknowledgeAgentOutcome { .. } => "acknowledgeAgentOutcome",
         DaemonRequest::Attach { .. } => "attach",
         DaemonRequest::SaveSession { .. } => "saveSession",
@@ -2929,6 +2932,18 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         prepared: &PreparedLocalSplit,
         deadline: tokio::time::Instant,
     ) -> Result<DaemonSpawnResult, IpcError> {
+        self.create_local_split_with_startup_until(prepared, None, deadline)
+            .await
+    }
+
+    /// [`Self::create_local_split_until`] with the split shell's startup. The daemon accepts only
+    /// `TerminalStartup::Shell` here, and only when it advertises `SHELL_ENV_CAPABILITY`.
+    pub async fn create_local_split_with_startup_until(
+        &self,
+        prepared: &PreparedLocalSplit,
+        startup: Option<TerminalStartup>,
+        deadline: tokio::time::Instant,
+    ) -> Result<DaemonSpawnResult, IpcError> {
         let identity = &prepared.identity;
         let origin_epoch = identity.origin_epoch.parse::<u64>().map_err(|_| {
             IpcError::new(IpcErrorCode::InvalidArgument, "Invalid split origin epoch")
@@ -2989,7 +3004,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             cols: prepared.cols,
             rows: prepared.rows,
             shell: prepared.shell.clone(),
-            startup: None,
+            startup,
             session_id: None,
             local_split: Some(LocalSplitEnvelope {
                 origin_epoch,
@@ -7017,6 +7032,14 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             .unwrap_or(false)
     }
 
+    /// Whether the daemon spawns `TerminalStartup::Shell`. An older daemon cannot decode that
+    /// startup, so callers gate on this instead.
+    pub async fn supports_shell_env(&self) -> bool {
+        self.supports_capability(crate::daemon::protocol::SHELL_ENV_CAPABILITY)
+            .await
+            .unwrap_or(false)
+    }
+
     /// Whether the daemon honours `Attach { controlOnly: true }`.
     pub async fn supports_control_stream(&self) -> bool {
         self.supports_capability(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY)
@@ -7178,6 +7201,74 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             DaemonResponse::SignalOk => Ok(()),
             DaemonResponse::Error { message, .. } => {
                 Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::new(
+                IpcErrorCode::InternalError,
+                "Unexpected daemon response",
+            )),
+        }
+    }
+
+    /// Input fencing (todo 12): who types into `session_id` now. `None` when
+    /// the right is free. The holder is the daemon's `InputHolder` JSON.
+    pub async fn input_ownership_status(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<serde_json::Value>, IpcError> {
+        match self
+            .send_request(DaemonRequest::InputOwnershipStatus {
+                session_id: session_id.to_string(),
+            })
+            .await?
+        {
+            DaemonResponse::InputOwnershipOk { holder, .. } => Ok(holder),
+            DaemonResponse::Error {
+                message,
+                code,
+                details,
+            } => {
+                let mut error = IpcError::new(
+                    code.as_deref()
+                        .map(IpcErrorCode::from_code_str)
+                        .unwrap_or(IpcErrorCode::InternalError),
+                    message,
+                );
+                error.details = details;
+                Err(error)
+            }
+            _ => Err(IpcError::new(
+                IpcErrorCode::InternalError,
+                "Unexpected daemon response",
+            )),
+        }
+    }
+
+    /// Input fencing (todo 12): take the input right for `session_id` from its
+    /// current holder (the indicator's takeover action).
+    pub async fn input_ownership_takeover(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<serde_json::Value>, IpcError> {
+        match self
+            .send_request(DaemonRequest::InputOwnershipTakeover {
+                session_id: session_id.to_string(),
+            })
+            .await?
+        {
+            DaemonResponse::InputOwnershipOk { holder, .. } => Ok(holder),
+            DaemonResponse::Error {
+                message,
+                code,
+                details,
+            } => {
+                let mut error = IpcError::new(
+                    code.as_deref()
+                        .map(IpcErrorCode::from_code_str)
+                        .unwrap_or(IpcErrorCode::InternalError),
+                    message,
+                );
+                error.details = details;
+                Err(error)
             }
             _ => Err(IpcError::new(
                 IpcErrorCode::InternalError,

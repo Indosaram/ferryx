@@ -80,6 +80,7 @@ pub mod server;
 pub use ferryx_terminal::session_lifecycle;
 #[cfg(windows)]
 pub mod session_end;
+pub mod input_fencing;
 pub mod session_service;
 pub mod sidebar_snapshot;
 pub mod split_journal;

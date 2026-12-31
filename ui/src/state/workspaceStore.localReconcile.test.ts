@@ -211,6 +211,7 @@ describe("LOCAL_SESSIONS_RECONCILED", () => {
             recoveryAuthority: {
               status: "affirmative_exit",
               exitCode,
+              processExitReason: { kind: "userClosed" },
               incarnation: "incarnation-1",
               daemonEpoch: "epoch-old",
             },
@@ -218,7 +219,7 @@ describe("LOCAL_SESSIONS_RECONCILED", () => {
         ],
       ]),
     });
-    expect(next.sessions.s1).toMatchObject({ lifecycle: "exited", backendSessionId: null, exitCode });
+    expect(next.sessions.s1).toMatchObject({ lifecycle: "exited", backendSessionId: null, exitCode, exitReason: { kind: "userClosed" } });
   });
 
   it("leaves ssh and paired sessions untouched", () => {

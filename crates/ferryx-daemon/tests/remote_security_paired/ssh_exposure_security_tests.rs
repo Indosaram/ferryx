@@ -154,9 +154,13 @@ async fn connected_ssh_requires_exact_desktop_exposure_for_view_and_control() {
         .describe_session("ssh-session")
         .await
         .is_err());
-    let (view, _) = pair(&state, DevicePermission::View);
-    let (control, _) = pair(&state, DevicePermission::Control);
+    let (view, view_device) = pair(&state, DevicePermission::View);
+    let (control, control_device) = pair(&state, DevicePermission::Control);
+    // Per-device grants (todo 9): both devices may attach the workspace's sessions.
+    grant_workspace(&state, &view_device.id, "ws-local");
+    grant_workspace(&state, &control_device.id, "ws-local");
     let server = SecurityServer::start(state.clone()).await;
+    // Attach is admitted only for the granted-and-declared session (todo 9).
     for (shape, selection, expected) in [
         ("none", None, 403),
         ("no-session", Some(None), 403),
@@ -164,6 +168,7 @@ async fn connected_ssh_requires_exact_desktop_exposure_for_view_and_control() {
         ("other", Some(Some("other-session")), 403),
     ] {
         state.set_active_selection_opt(selection.map(|session_id| RemoteActiveDesktopSelection {
+            workspace_id: Some("ws-local".to_string()),
             session_id: session_id.map(str::to_string),
             ..Default::default()
         }));
@@ -219,9 +224,13 @@ async fn paired_session_requires_exact_desktop_exposure_for_view_and_control() {
     )
     .unwrap();
     let id = state.terminal_service.paired().install(proxy).unwrap();
-    let (view, _) = pair(&state, DevicePermission::View);
-    let (control, _) = pair(&state, DevicePermission::Control);
+    let (view, view_device) = pair(&state, DevicePermission::View);
+    let (control, control_device) = pair(&state, DevicePermission::Control);
+    // Per-device grants (todo 9): both devices may attach the workspace's sessions.
+    grant_workspace(&state, &view_device.id, "ws-local");
+    grant_workspace(&state, &control_device.id, "ws-local");
     let server = SecurityServer::start(state.clone()).await;
+    // Attach is admitted only for the granted-and-declared session (todo 9).
     for (selection, expected) in [
         (None, 403),
         (Some(None), 403),
@@ -229,6 +238,7 @@ async fn paired_session_requires_exact_desktop_exposure_for_view_and_control() {
         (Some(Some("other-session")), 403),
     ] {
         state.set_active_selection_opt(selection.map(|session_id| RemoteActiveDesktopSelection {
+            workspace_id: Some("ws-local".to_string()),
             session_id: session_id.map(str::to_string),
             ..Default::default()
         }));
@@ -483,7 +493,9 @@ async fn session_list_routes_machine_scope_to_machine_endpoint_not_mirror_exposu
 async fn session_list_visibility_does_not_widen_terminal_upgrade_authority() {
     let state = state();
     connected_ssh(&state);
-    let (control, _) = pair(&state, DevicePermission::Control);
+    let (control, control_device) = pair(&state, DevicePermission::Control);
+    // Per-device grant (todo 9): the control device may attach the workspace's sessions.
+    grant_workspace(&state, &control_device.id, "ws-local");
     let server = SecurityServer::start(state.clone()).await;
     for (shape, selection, expected) in [
         ("none", None, 403),
@@ -492,6 +504,7 @@ async fn session_list_visibility_does_not_widen_terminal_upgrade_authority() {
         ("other", Some(Some("other-session")), 403),
     ] {
         state.set_active_selection_opt(selection.map(|session_id| RemoteActiveDesktopSelection {
+            workspace_id: Some("ws-local".to_string()),
             session_id: session_id.map(str::to_string),
             ..Default::default()
         }));

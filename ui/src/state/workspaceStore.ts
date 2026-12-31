@@ -90,6 +90,7 @@ import type {
   ActiveAgent,
   BrowserState,
   BrowserTab,
+  ExitReason,
   LayoutState,
   TabPaneLayout,
   PaneContent,
@@ -679,7 +680,7 @@ function reconcileLoadedLocalRecovery(join?: (owner: LocalRecoveryOwner) => void
               authority.daemonEpoch === session.daemonEpoch) {
             applyLocalRecovery(workspaceId, { type: "SESSION_AFFIRMATIVE_EXIT", sessionId: session.id,
               backendSessionId: session.backendSessionId!, incarnation: session.incarnation, daemonEpoch: session.daemonEpoch,
-              key: admissionKey, token: admissionToken, exitCode: authority.exitCode });
+              key: admissionKey, token: admissionToken, exitCode: authority.exitCode, exitReason: authority.processExitReason });
             return getWorkspaceSnapshot(workspaceId)?.sessions[session.id]?.lifecycle === "exited"
               ? { kind: "exited", exitCode: authority.exitCode } : { kind: "cancelled" };
           }
@@ -1026,6 +1027,11 @@ export type SplitPaneOptions = {
 
 export type OpenTabOptions = {
   cwd?: string | null;
+  /** Backend session whose live directory the tab opens in; `cwd` is its last known one. `null` when
+   * that session has ended. Set either way, a directory outside the worktree opens the root instead. */
+  inheritFromSessionId?: string | null;
+  /** User-set tab name carried over from a duplicated tab. */
+  customLabel?: string;
   startup?: SpawnTerminalRequest["startup"];
   agentType?: string;
   fallbackCommand?: string;
@@ -1194,7 +1200,7 @@ export type WorkspaceAction =
   | { type: "EQUALIZE_PANE_RUN"; tabId: string; path: string }
   | { type: "SWAP_PANES"; tabId: string; sourceLeafId: string; targetLeafId: string }
   | { type: "TOGGLE_PANE_EXPANDED"; tabId: string; leafId: string }
-  | { type: "SESSION_LIFECYCLE"; backendSessionId: string; lifecycle: TerminalLifecycle; incarnation?: string | null; daemonEpoch?: string | null; exitCode?: number | null }
+  | { type: "SESSION_LIFECYCLE"; backendSessionId: string; lifecycle: TerminalLifecycle; incarnation?: string | null; daemonEpoch?: string | null; exitCode?: number | null; exitReason?: ExitReason | null }
   | {
       type: "SESSION_BACKEND_UNAVAILABLE";
       sessionId: string;
@@ -1218,6 +1224,7 @@ export type WorkspaceAction =
       token?: number | null;
       key?: string | null;
       exitCode?: number | null;
+      exitReason?: ExitReason | null;
       reason?: string | null;
     }
   | { type: "SESSION_CONFIRMED_ABSENT"; sessionId: string; backendSessionId: string; key: string; token: number }
@@ -1992,6 +1999,7 @@ function useWorkspaceStoreCore({
         backendSessionId: payload.sessionId,
         lifecycle: mapBackendLifecycle(payload),
         exitCode: payload.exitCode ?? null,
+        exitReason: payload.exitReason ?? null,
         incarnation: payload.incarnation ?? null,
         daemonEpoch: payload.daemonEpoch ?? null,
       };
@@ -2360,6 +2368,7 @@ function useWorkspaceStoreCore({
       const tab: TerminalTab = {
         id: tabId,
         label: label ?? nextTabLabel(worktree),
+        ...(options?.customLabel ? { customLabel: options.customLabel } : {}),
         sessionId,
       };
 
@@ -2403,17 +2412,21 @@ function useWorkspaceStoreCore({
           kind: "newTab",
           groupId: getFocusedGroupId(stateRef.current.layout),
         });
-        const baseRequest = {
+        const inheritFromSessionId = options?.inheritFromSessionId;
+        const baseRequest: LogicalSpawnRequest = {
           workspaceId,
           worktree: worktreeIdentity(worktree),
-          cwd: effectiveCwd,
+          // A pinned cwd wins over inheritance, so it is left out as for a split; a paired host
+          // still needs it to find the worktree.
+          cwd: inheritFromSessionId && !isPaired ? null : effectiveCwd,
+          ...(inheritFromSessionId ? { inheritFromSessionId } : {}),
           shell,
           ...initialGridFields(grid),
         };
-        const runSpawn = async (startup: SpawnTerminalRequest["startup"]) => {
+        const runSpawn = async (startup: SpawnTerminalRequest["startup"], request = baseRequest) => {
           if (services.spawnTerminalDetailed) {
             const detailed = await spawnDetailedForLogicalAction(services, {
-              ...baseRequest,
+              ...request,
               ...(startup ? { startup } : {}),
             });
             backendSessionId = detailed.sessionId;
@@ -2422,7 +2435,7 @@ function useWorkspaceStoreCore({
             spawnedCwd = detailed.session?.cwd ?? spawnedCwd;
           } else {
             backendSessionId = await spawnTerminalForLogicalAction(services, {
-              ...baseRequest,
+              ...request,
               ...(startup ? { startup } : {}),
             });
           }
@@ -2440,6 +2453,11 @@ function useWorkspaceStoreCore({
           } else if (unsupported && fallbackCommand) {
             await runSpawn(undefined);
             typedAgentCommand = fallbackCommand;
+          } else if (inheritFromSessionId !== undefined && toIpcError(error).code === "PATH_OUTSIDE_WORKSPACE") {
+            // The source shell has left the worktree, where no terminal may start.
+            switchDebug("terminal.open.inherit-cwd-outside-worktree", { workspaceId, worktreePath: capturedWorktreePath });
+            spawnedCwd = worktree.path;
+            await runSpawn(requestedStartup, { ...baseRequest, cwd: worktree.path, inheritFromSessionId: null });
           } else {
             throw error;
           }
@@ -5324,6 +5342,7 @@ export async function reconcileSessionFromDescribe(
         token: expectedToken,
         key: expectedKey ?? null,
         exitCode: authority?.exitCode ?? null,
+        exitReason: authority?.processExitReason ?? null,
         reason: authority?.exitReason ?? null,
       });
 
@@ -7079,6 +7098,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             remoteConnectionState: undefined,
             reconnectLifecycle: "idle",
             exitCode: liveInfo.recoveryAuthority.exitCode ?? null,
+            exitReason: liveInfo.recoveryAuthority.processExitReason ?? null,
             backendUnavailableReason: liveInfo.recoveryAuthority.exitReason ?? null,
           };
         } else {
@@ -7127,6 +7147,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
               ...session,
               lifecycle: action.lifecycle,
               exitCode: action.lifecycle === "exited" ? action.exitCode ?? null : null,
+              exitReason: action.lifecycle === "exited" ? action.exitReason ?? null : null,
               backendSessionId: dead ? null : session.backendSessionId,
               ...(dead ? retainedLastBackendSessionId(session) : {}),
               reconnectLifecycle: dead ? "idle" : session.reconnectLifecycle,
@@ -7171,6 +7192,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         ...session,
         lifecycle: "exited",
         exitCode: action.exitCode ?? null,
+        exitReason: action.exitReason ?? null,
         backendSessionId: null,
         ...retainedLastBackendSessionId(session),
         reconnectLifecycle: "idle",
@@ -7506,6 +7528,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         backendSessionId: action.backendSessionId,
         processState: "running",
         exitCode: null,
+        exitReason: null,
         cwd: action.cwd && isAbsoluteTerminalCwd(action.cwd) ? action.cwd : session.cwd,
         daemonEpoch: action.daemonEpoch ?? null,
         ...(action.incarnation != null ? { incarnation: action.incarnation } : {}),
@@ -7971,6 +7994,7 @@ function remoteSessionGone(
     processState: "standby",
     lifecycle: "exited",
     exitCode: null,
+    exitReason: null,
     reconnectLifecycle: "idle",
     reconnectError: null,
     reconnectRequestId: null,

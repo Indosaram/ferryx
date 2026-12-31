@@ -114,6 +114,46 @@ impl DaemonServer {
                 .is_none()
     }
 
+    /// Input fencing (todo 12): maps this connection's peer to its input device identity.
+    /// A local desktop/CLI names its PID; a peer without a resolvable process (a pane
+    /// process, an unresolved transport) is an agent and never acquires the right.
+    pub(super) fn input_device_for(
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+    ) -> crate::daemon::input_fencing::InputDevice {
+        use crate::daemon::input_fencing::InputDevice;
+        use crate::daemon::supervisor_peer::PeerOrigin;
+        match origin {
+            PeerOrigin::Process(peer) => InputDevice::LocalClient(peer.pid),
+            PeerOrigin::Unknown | PeerOrigin::TokenAuthenticated => {
+                InputDevice::Agent("unresolved-local".to_string())
+            }
+        }
+    }
+
+    /// Runs the input-fence check for one local/paired write and builds the refusal when a
+    /// device holds the right. `Some(response)` means the bytes were not written; `None` lets
+    /// the caller write. Terminal reports are classified by the caller's `kind`.
+    pub(super) fn input_fence_refusal(
+        &self,
+        session_id: &str,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+        kind: crate::daemon::input_fencing::InputKind,
+    ) -> Option<DaemonResponse> {
+        use crate::daemon::input_fencing::{input_fence, InputFenceVerdict};
+        let device = Self::input_device_for(origin);
+        match input_fence()
+            .lock()
+            .admit_and_note(session_id, &device, kind)
+        {
+            InputFenceVerdict::Admitted { .. } => None,
+            InputFenceVerdict::Held { holder } => Some(DaemonResponse::Error {
+                message: format!("Another device is viewing this session ({})", holder.device),
+                code: Some(crate::daemon::input_fencing::INPUT_HELD_CODE.to_string()),
+                details: Some(crate::daemon::input_fencing::input_held_details(&holder)),
+            }),
+        }
+    }
+
     /// The recovery outcome of paired proxy `session_id`, asked of the older generation that kept
     /// it across an upgrade when there is one. `None` when no proxy runs for it.
     pub(super) async fn paired_outcome(

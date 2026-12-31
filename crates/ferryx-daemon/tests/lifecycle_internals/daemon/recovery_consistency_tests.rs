@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::daemon::protocol::{
-        DaemonResponse, DaemonSessionDetails, RecoveryAuthorityEvidence,
+        DaemonResponse, DaemonSessionDetails, ExitReason, RecoveryAuthorityEvidence,
     };
     #[cfg(unix)]
     use std::sync::Arc;
@@ -128,6 +128,7 @@ mod tests {
                 status: "owner_unavailable".into(),
                 exit_code: None,
                 exit_reason: None,
+                process_exit_reason: None,
                 incarnation: Some("proxy-actor-inc-1".into()),
                 daemon_epoch: None,
                 is_paired_proxy: Some(true),
@@ -174,6 +175,7 @@ mod tests {
                 status: "affirmative_exit".into(),
                 exit_code: Some(0),
                 exit_reason: None,
+                process_exit_reason: None,
                 incarnation: Some("pty-incarnation-alpha".into()),
                 daemon_epoch: Some("10".into()),
                 is_paired_proxy: Some(false),
@@ -217,6 +219,7 @@ mod tests {
                 status: "running".into(),
                 exit_code: None,
                 exit_reason: None,
+                process_exit_reason: None,
                 incarnation: Some("incarnation-epoch-2".into()),
                 daemon_epoch: Some("2".into()),
                 is_paired_proxy: Some(false),
@@ -459,7 +462,10 @@ mod tests {
 
         assert_eq!(
             session.state(),
-            crate::terminal::PtySessionState::Exited { code: Some(42) }
+            crate::terminal::PtySessionState::Exited {
+                code: Some(42),
+                reason: ExitReason::NormalExit,
+            }
         );
         assert!(session.is_reaped(), "PTY child process must be reaped");
 
@@ -479,6 +485,7 @@ mod tests {
             status: "affirmative_exit".into(),
             exit_code: Some(137),
             exit_reason: Some("SIGKILL".into()),
+            process_exit_reason: Some(ExitReason::Signalled { signal: 9 }),
             incarnation: Some("pty-alpha-42".into()),
             daemon_epoch: Some("9007199254740991".into()),
             is_paired_proxy: Some(false),

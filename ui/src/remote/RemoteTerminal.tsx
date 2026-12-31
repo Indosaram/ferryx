@@ -17,7 +17,6 @@ import { isSoftKeyboardOpen } from "../lib/softKeyboard";
 import {
   getMigratedItem,
   REMOTE_KEEP_SCREEN_ON_STORAGE_KEY,
-  REMOTE_TERMINAL_FONT_SIZE_STORAGE_KEY,
   REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY,
 } from "../lib/storageKeys";
 import { MobileSheet } from "./chat/MobileSheet";
@@ -34,6 +33,13 @@ import {
   REMOTE_TERMINAL_FRAME_PREFIX,
   stripTerminalControlSequences,
 } from "./remoteTerminalFrames";
+import {
+  clampTerminalFontSize,
+  MAX_TERMINAL_FONT_SIZE,
+  MIN_TERMINAL_FONT_SIZE,
+  saveRemoteTerminalFontSize,
+  useRemoteTerminalFontSize,
+} from "../lib/remoteTerminalFontSize";
 import { useTerminalSettings } from "../lib/terminalSettings";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
@@ -177,29 +183,13 @@ type RemoteTerminalProps = {
   readonly uploadPastedImage?: (image: Blob) => Promise<string>;
 };
 
-export const MIN_TERMINAL_FONT_SIZE = 10;
+export { clampTerminalFontSize, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE };
 /** Pinch never shrinks phone terminal text below this. */
 export const MIN_PHONE_TERMINAL_FONT_SIZE = 12;
-export const MAX_TERMINAL_FONT_SIZE = 36;
 export const SWIPE_THRESHOLD_PX = 40;
 
 export const MIN_FONT_SIZE = MIN_TERMINAL_FONT_SIZE;
 export const MAX_FONT_SIZE = MAX_TERMINAL_FONT_SIZE;
-
-function loadStoredPhoneTerminalFontSize(): number | null {
-  try {
-    const raw = getMigratedItem(REMOTE_TERMINAL_FONT_SIZE_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = Number.parseFloat(raw);
-    return Number.isFinite(parsed) ? clampTerminalFontSize(parsed) : null;
-  } catch {
-    return null;
-  }
-}
-
-export function clampTerminalFontSize(fontSize: number): number {
-  return Math.min(MAX_TERMINAL_FONT_SIZE, Math.max(MIN_TERMINAL_FONT_SIZE, Math.round(fontSize)));
-}
 
 type CellMetrics = {
   readonly width: number;
@@ -1328,6 +1318,10 @@ export function RemoteTerminal({
 
   useEffect(() => clearPendingEnterDelivery, [clearPendingEnterDelivery]);
 
+
+  // Input fencing (todo 12): the holder label when another device types into this session, for
+  // the "another device is viewing" indicator. `null` while this device may type.
+  const [inputHeldBy, setInputHeldBy] = useState<string | null>(null);
   const { settings, refreshNativePreferences } = useTerminalSettings(
     isTauriRuntime() ? undefined : { baseUrl: transportUrl, token },
   );
@@ -1537,6 +1531,12 @@ export function RemoteTerminal({
     }
   };
 
+  /* Input fencing (todo 12): the indicator's takeover action asks the host for the input right.
+     The terminal/grid socket answers `inputOwnership` and the next write goes through. */
+  const sendInputTakeover = useCallback(() => {
+    sendPayload(JSON.stringify({ type: "inputTakeover" }));
+  }, [sendPayload]);
+
   /* The machine tunnel always requests render=grid, so a fenced scroll is grid-only by
      construction; the legacy gateway keeps its unfenced {type:"scroll"} frame. */
   const sendScroll = (rows: number) => {
@@ -1567,19 +1567,7 @@ export function RemoteTerminal({
     if (generation !== null) sendPayload(JSON.stringify({ ...control, generation }));
   };
 
-  const [userFontSize, setUserFontSize] = useState<number | null>(() => loadStoredPhoneTerminalFontSize());
-  useEffect(() => {
-    try {
-      if (typeof localStorage === "undefined") return;
-      if (userFontSize === null) {
-        localStorage.removeItem(REMOTE_TERMINAL_FONT_SIZE_STORAGE_KEY);
-      } else {
-        localStorage.setItem(REMOTE_TERMINAL_FONT_SIZE_STORAGE_KEY, String(userFontSize));
-      }
-    } catch {
-      // Storage may be unavailable in private browsing or restricted embeds.
-    }
-  }, [userFontSize]);
+  const userFontSize = useRemoteTerminalFontSize();
   const activeFontSize = clampTerminalFontSize(userFontSize ?? settings.fontSize);
   const keyboardOpen = useSoftKeyboardOpen();
   const [lineFocused, setLineFocused] = useState(false);
@@ -2514,6 +2502,18 @@ export function RemoteTerminal({
                 settleEnterDelivery("simple", simpleInputAck.inputSeq);
                 return;
               }
+              // Input fencing (todo 12): the host refused our write because another device holds
+              // the input right. Show the indicator with a takeover action.
+              if (parsed?.type === "inputHeld") {
+                const holder = parsed.holder as { holder?: unknown } | undefined;
+                setInputHeldBy(typeof holder?.holder === "string" ? holder.holder : "another device");
+                return;
+              }
+              if (parsed?.type === "inputOwnership") {
+                const holder = parsed.holder as { device?: unknown } | null | undefined;
+                setInputHeldBy(holder && typeof holder.device === "string" ? holder.device : null);
+                return;
+              }
               if (parsed?.type === "agent_state") {
                 const state = parseMachineAgentStateFrame(parsed);
                 const epoch = daemonEpoch == null ? null : String(daemonEpoch).trim();
@@ -3076,7 +3076,7 @@ export function RemoteTerminal({
             showKeyDock ? MIN_PHONE_TERMINAL_FONT_SIZE : MIN_TERMINAL_FONT_SIZE,
             clampTerminalFontSize(pinchStartRef.current.initialFontSize * scale),
           );
-          setUserFontSize(targetSize);
+          saveRemoteTerminalFontSize(targetSize);
           setGestureHud(`Text size ${targetSize}`);
         }
       } else {
@@ -3861,7 +3861,7 @@ export function RemoteTerminal({
           type="button"
           data-testid="remote-terminal-reset-text-size"
           disabled={userFontSize === null}
-          onClick={() => setUserFontSize(null)}
+          onClick={() => saveRemoteTerminalFontSize(null)}
           className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
         >
           <Type className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
@@ -4063,6 +4063,27 @@ export function RemoteTerminal({
             className="inline-flex size-8 items-center justify-center rounded text-chat-foreground-secondary hover:bg-chat-surface-hover [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
           >
             <X className="size-4" aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
+      {inputHeldBy !== null ? (
+        <div
+          data-testid="remote-terminal-input-held"
+          role="alert"
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-chat-border bg-chat-surface px-2.5 py-1.5 text-xs text-chat-foreground"
+        >
+          <span className="size-1.5 rounded-full bg-status-warning" aria-hidden="true" />
+          <span>Another device is viewing this session ({inputHeldBy}). Your typing is paused.</span>
+          <button
+            type="button"
+            data-testid="remote-terminal-input-takeover"
+            className="rounded-full border border-chat-border px-2 py-0.5 text-chat-accent"
+            onClick={() => {
+              setInputHeldBy(null);
+              sendInputTakeover();
+            }}
+          >
+            Take over
           </button>
         </div>
       ) : null}
@@ -4294,7 +4315,7 @@ export function RemoteTerminal({
                   if (text) pasteText(text);
                 }).catch(() => undefined);
               } else if (id === "reset-font") {
-                setUserFontSize(null);
+                saveRemoteTerminalFontSize(null);
               }
             },
             { signal: controller.signal, ariaLabel: "Terminal actions" },
@@ -4306,6 +4327,8 @@ export function RemoteTerminal({
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchCancel}
         onKeyDown={(event) => {
+          // An app shortcut already took this chord; the shell must not get it as well.
+          if (event.defaultPrevented) return;
           // IME-composed keystrokes (Korean jamo, CJK, etc.) must flow through the
           // input sink's composition events. Sending them here shattered Hangul into
           // isolated jamo writes, one per physical keypress.
@@ -4410,7 +4433,8 @@ export function RemoteTerminal({
             ?.getAsFile();
           if (image && uploadPastedImage) void pasteImage(image, uploadPastedImage);
         }}
-        className={`relative min-h-0 flex-1 ${allowHorizontalScroll ? "overflow-x-auto overflow-y-hidden" : "overflow-hidden"} bg-terminal outline-none motion-reduce:transition-none`}
+        // `terminal-host` lets the app's shortcuts (zoom, sidebar, ...) through while the input sink has focus.
+        className={`terminal-host relative min-h-0 flex-1 ${allowHorizontalScroll ? "overflow-x-auto overflow-y-hidden" : "overflow-hidden"} bg-terminal outline-none motion-reduce:transition-none`}
         style={{
           backgroundColor: settings.theme.background,
           color: settings.theme.foreground,

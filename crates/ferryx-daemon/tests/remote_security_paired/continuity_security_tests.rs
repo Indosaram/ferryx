@@ -146,10 +146,27 @@ async fn paired_scoped_and_grid_upgrades_require_exact_desktop_exposure() {
     )
     .unwrap();
     let id = state.terminal_service.paired().install(proxy).unwrap();
-    let (view, _) = pair(&state, DevicePermission::View);
-    let (control, _) = pair(&state, DevicePermission::Control);
+    let (view, view_device) = pair(&state, DevicePermission::View);
+    let (control, control_device) = pair(&state, DevicePermission::Control);
+    // Per-device grants (todo 9): both devices may attach the scoped session in
+    // workspace "ws-local".
+    for device in [&view_device, &control_device] {
+        state
+            .device_grants
+            .grant(ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+                device_id: device.id.clone(),
+                allowed_workspaces: vec!["ws-local".to_string()],
+                allowed_sessions: None,
+                seeded: true,
+                epoch: 0,
+            })
+            .expect("grant scoped session");
+    }
     let server = SecurityServer::start(state.clone()).await;
     let outcome = std::panic::AssertUnwindSafe(async {
+        // Attach is admitted only for the granted-and-declared session (todo 9):
+        // a selection naming another session (or none) is refused 403, the
+        // granted one 101.
         for (shape, selection, expected) in [
             ("none", None, 403),
             ("no-session", Some(None), 403),
@@ -158,6 +175,7 @@ async fn paired_scoped_and_grid_upgrades_require_exact_desktop_exposure() {
         ] {
             state.set_active_selection_opt(selection.map(|session_id| {
                 RemoteActiveDesktopSelection {
+                    workspace_id: Some("ws-local".to_string()),
                     session_id: session_id.map(str::to_string),
                     ..Default::default()
                 }

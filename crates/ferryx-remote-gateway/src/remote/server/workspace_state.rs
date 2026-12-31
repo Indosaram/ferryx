@@ -584,7 +584,7 @@ pub async fn list_legacy_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<RemoteTerminalSession>>, (StatusCode, String)> {
-    let _device = authenticate_bearer(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
 
     let cache = state
         .workspace_snapshot()
@@ -600,6 +600,16 @@ pub async fn list_legacy_sessions(
     let active = state.active_selection();
     let selected = active.as_ref().and_then(|a| a.session_id.as_deref());
     sessions.retain(|row| mirror_lists_session(&state, &row.session_id, selected));
+    // Paired-host scope policy (IS-11): a device sees only sessions inside its
+    // grant, even when the desktop mirror would otherwise expose them.
+    let workspace_of = active.as_ref().and_then(|a| a.workspace_id.as_deref());
+    if let Some(workspace) = workspace_of {
+        sessions.retain(|row| {
+            state
+                .device_grants
+                .session_exposed_to(&device.id, workspace, &row.session_id)
+        });
+    }
     Ok(Json(sessions))
 }
 

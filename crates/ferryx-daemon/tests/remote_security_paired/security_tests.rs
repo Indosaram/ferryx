@@ -64,10 +64,51 @@ fn pair(
     permission: DevicePermission,
 ) -> (String, crate::remote::auth::DeviceInfo) {
     let code = state.auth_manager.issue_mirror_test_grant(permission);
-    state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "Security fixture")
-        .unwrap()
+        .unwrap();
+    // Per-device grant (todo 9): under the retired single-desktop-selection lock
+    // a paired device attached whatever the desktop focused; the grant model
+    // refuses any attach outside the device's grant, so pairing against a
+    // desktop that already focuses a workspace grants the device that
+    // workspace's sessions (the exact behavior the fixtures exercise).
+    if let Some(workspace_id) = state
+        .active_selection
+        .read()
+        .as_ref()
+        .and_then(|selection| selection.workspace_id.clone())
+        .filter(|id| !id.is_empty())
+    {
+        state
+            .device_grants
+            .grant(ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+                device_id: device.id.clone(),
+                allowed_workspaces: vec![workspace_id],
+                allowed_sessions: None,
+                seeded: true,
+                epoch: 0,
+            })
+            .expect("grant paired device the focused workspace");
+    }
+    (token, device)
+}
+/// Grants `device` every session inside `workspace_id` (no session pin, todo 9
+/// per-device grant). Under the retired single-desktop-selection lock a paired
+/// device attached whatever the desktop focused; under the grant model the
+/// admission gate refuses any attach outside the device's grant, so a fixture
+/// stages the grant it means to exercise.
+fn grant_workspace(state: &RemoteGatewayState, device_id: &str, workspace_id: &str) {
+    state
+        .device_grants
+        .grant(ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+            device_id: device_id.to_string(),
+            allowed_workspaces: vec![workspace_id.to_string()],
+            allowed_sessions: None,
+            seeded: true,
+            epoch: 0,
+        })
+        .expect("grant device workspace");
 }
 
 #[tokio::test]

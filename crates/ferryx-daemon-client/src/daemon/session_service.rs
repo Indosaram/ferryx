@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,6 +24,8 @@ pub struct PaneSpawnOptions {
     pub real_git_path: Option<PathBuf>,
     pub git_hooks_dir: Option<PathBuf>,
     pub attribution_bin: Option<PathBuf>,
+    /// The variables of a `TerminalStartup::Shell`, set before everything Ferryx sets itself.
+    pub shell_env: BTreeMap<String, String>,
     pub on_worktree_spawn: Option<WorktreeCustodyCallback>,
     pub on_worktree_exit: Option<WorktreeCustodyCallback>,
 }

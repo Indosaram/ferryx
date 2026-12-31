@@ -498,7 +498,7 @@ async fn paired_machine_exit_status_requires_affirmative_exit() {
             match failure {
                 Some("PAIRED_SESSION_EXITED") => assert!(matches!(
                     sessions.machine_exit_status(&id),
-                    Some(PtySessionState::Exited { code: None })
+                    Some(PtySessionState::Exited { code: None, .. })
                 )),
                 _ => assert!(
                     sessions.machine_exit_status(&id).is_none(),
@@ -1202,6 +1202,7 @@ fn socket_state(backend: Arc<SocketBackend>) -> Arc<RemoteGatewayState> {
         crate::worktree::WorkspaceRegistry::new(),
     ));
     state.set_active_selection(RemoteActiveDesktopSelection {
+        workspace_id: Some("ws".into()),
         session_id: Some("session".into()),
         ..Default::default()
     });

@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use ferryx_core::protocol_kernels::{
     agent_state_sanitize_record, agent_state_trace_record, resolve_agent_state, AgentActivity,
-    AgentBlockedKind, AgentStateEffect, AgentStateInput, AgentStateOrigin, ProgramReport,
-    ProgramReportState, RemoteDesktopLock, SessionLifecycleRegistryKernel, SessionProcessState,
+    AgentBlockedKind, AgentStateEffect, AgentStateInput, AgentStateOrigin, DeviceGrantKernel,
+    ProgramReport, ProgramReportState, SessionLifecycleRegistryKernel, SessionProcessState,
 };
 use ferryx_core::ring_buffer::{plan_ring_eviction, validate_chunk_sequence, ReplayGap};
 
@@ -420,88 +420,137 @@ fn trace_export_agent_state() {
     assert!(neg_path.exists());
 }
 
+fn grant_set(list: &[&str]) -> String {
+    let mut items: Vec<String> = list.iter().map(|s| format!("\"{s}\"")).collect();
+    items.sort();
+    format!("[{}]", items.join(","))
+}
+
 #[test]
-fn trace_export_remote_desktop_lock() {
-    let mut lock = RemoteDesktopLock::new(1);
+fn trace_export_device_grant() {
+    // Two devices. d1 holds a workspace+session grant; d2 starts ungranted. The
+    // valid trace exercises admit/refuse across grant, attach, input, revoke,
+    // and a cross-device isolation check; negative traces mutate one event each
+    // so TLC flags the named invariant.
+    let any: &[&str] = &["*"];
+    let mut d1 = DeviceGrantKernel::new();
+    let mut d2 = DeviceGrantKernel::new();
     let mut lines: Vec<String> = Vec::new();
     let mut step: u64 = 1;
 
-    // Step 1: init_lock
+    let snapshot = |step: u64, device: &str, event: &str, k: &DeviceGrantKernel, extra: &str| {
+        let (ws, sess) = match k.attached() {
+            Some((w, s)) => (
+                format!("\"{w}\""),
+                match s {
+                    Some(s) => format!("\"{s}\""),
+                    None => "\"NoneSess\"".to_string(),
+                },
+            ),
+            None => ("\"NoneWS\"".to_string(), "\"NoneSess\"".to_string()),
+        };
+        let gws: Vec<String> = k.granted_workspaces.clone();
+        let gss: Vec<String> = match &k.granted_sessions {
+            None => any.iter().map(|s| s.to_string()).collect(),
+            Some(v) => v.clone(),
+        };
+        format!(
+            "{{\"step\":{step},\"event\":\"{event}\",\"device\":\"{device}\",{extra}\"grantedWs\":{},\"grantedSess\":{},\"attached\":{},\"selWs\":{ws},\"selSess\":{sess}}}",
+            grant_set(&gws.iter().map(String::as_str).collect::<Vec<_>>()),
+            grant_set(&gss.iter().map(String::as_str).collect::<Vec<_>>()),
+            k.is_attached(),
+        )
+    };
+
+    // Step 1: init (d1, d2 both empty)
     lines.push(format!(
-        "{{\"step\":{step},\"event\":\"init_lock\",\"host\":\"None\",\"epoch\":0,\"accepted\":true,\"current_epoch\":{},\"locked\":{},\"locked_epoch\":{}}}",
-        lock.current_epoch(),
-        lock.is_locked(),
-        lock.locked_epoch().unwrap_or(0)
+        "{{\"step\":{step},\"event\":\"init\",\"device\":\"d1\",\"grantedWs\":[],\"grantedSess\":[],\"attached\":false}}"
     ));
     step += 1;
 
-    // Step 2: acquire epoch 1 by HostA
-    let ok = lock.acquire(1).is_ok();
-    assert!(ok);
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"acquire\",\"host\":\"HostA\",\"epoch\":1,\"accepted\":true,\"current_epoch\":{},\"locked\":{},\"locked_epoch\":{}}}",
-        lock.current_epoch(),
-        lock.is_locked(),
-        lock.locked_epoch().unwrap_or(0)
+    // Step 2: d1 granted w1 + session s1
+    d1.grant(vec!["w1".into()], Some(vec!["s1".into()]));
+    lines.push(snapshot(step, "d1", "grant", &d1, ""));
+    step += 1;
+
+    // Step 3: d2 has no grant; attach refused (NoUngrantedAttach)
+    let refused = d2.attach("w1", None).is_err();
+    assert!(refused);
+    lines.push(snapshot(
+        step,
+        "d2",
+        "attach",
+        &d2,
+        "\"ws\":\"w1\",\"session\":\"NoneSess\",\"accepted\":false,",
     ));
     step += 1;
 
-    // Step 3: mutate by HostA at epoch 1 -> accepted
-    assert!(lock.validate_epoch(1).is_ok());
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"mutate\",\"host\":\"HostA\",\"epoch\":1,\"accepted\":true,\"current_epoch\":{},\"locked\":{},\"locked_epoch\":{}}}",
-        lock.current_epoch(),
-        lock.is_locked(),
-        lock.locked_epoch().unwrap_or(0)
+    // Step 4: d1 attach inside its grant -> admitted
+    assert!(d1.attach("w1", Some("s1")).is_ok());
+    lines.push(snapshot(
+        step,
+        "d1",
+        "attach",
+        &d1,
+        "\"ws\":\"w1\",\"session\":\"s1\",\"accepted\":true,",
     ));
     step += 1;
 
-    // Step 4: acquire epoch 2 by HostB (supersedes epoch 1)
-    assert!(lock.acquire(2).is_ok());
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"acquire\",\"host\":\"HostB\",\"epoch\":2,\"accepted\":true,\"current_epoch\":{},\"locked\":{},\"locked_epoch\":{}}}",
-        lock.current_epoch(),
-        lock.is_locked(),
-        lock.locked_epoch().unwrap_or(0)
+    // Step 5: d1 input on the live attach -> admitted
+    assert!(d1.input().is_ok());
+    lines.push(snapshot(step, "d1", "input", &d1, "\"accepted\":true,"));
+    step += 1;
+
+    // Step 6: d1 tries to select outside its grant -> refused (isolation/selection stays in grant)
+    let refused = d1.select("w1", Some("s2")).is_err();
+    assert!(refused);
+    lines.push(snapshot(
+        step,
+        "d1",
+        "select",
+        &d1,
+        "\"ws\":\"w1\",\"session\":\"s2\",\"accepted\":false,",
     ));
     step += 1;
 
-    // Step 5: stale mutate attempt by HostA at epoch 1 -> rejected
-    assert!(lock.validate_epoch(1).is_err());
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"mutate\",\"host\":\"HostA\",\"epoch\":1,\"accepted\":false,\"current_epoch\":{},\"locked\":{},\"locked_epoch\":{}}}",
-        lock.current_epoch(),
-        lock.is_locked(),
-        lock.locked_epoch().unwrap_or(0)
-    ));
+    // Step 7: d1 input still admitted on the unchanged in-grant selection
+    assert!(d1.input().is_ok());
+    lines.push(snapshot(step, "d1", "input", &d1, "\"accepted\":true,"));
     step += 1;
 
-    // Step 6: stale clear_if_epoch attempt at epoch 1 -> rejected
-    assert!(!lock.clear_if_epoch(1));
+    // Step 8: d1 grant revoked; input after revoke refused (NoInputAfterRevoke)
+    d1.revoke();
+    let refused = d1.input().is_err();
+    assert!(refused);
+    lines.push(snapshot(step, "d1", "revoke", &d1, ""));
     lines.push(format!(
-        "{{\"step\":{step},\"event\":\"clear_if_epoch\",\"host\":\"HostA\",\"epoch\":1,\"accepted\":false,\"current_epoch\":{},\"locked\":{},\"locked_epoch\":{}}}",
-        lock.current_epoch(),
-        lock.is_locked(),
-        lock.locked_epoch().unwrap_or(0)
-    ));
-    step += 1;
-
-    // Step 7: valid clear_if_epoch by HostB at epoch 2 -> accepted
-    assert!(lock.clear_if_epoch(2));
-    lines.push(format!(
-        "{{\"step\":{step},\"event\":\"clear_if_epoch\",\"host\":\"HostB\",\"epoch\":2,\"accepted\":true,\"current_epoch\":{},\"locked\":{},\"locked_epoch\":{}}}",
-        lock.current_epoch(),
-        lock.is_locked(),
-        lock.locked_epoch().unwrap_or(0)
+        "{{\"step\":{},\"event\":\"input\",\"device\":\"d1\",\"accepted\":false,\"grantedWs\":[],\"grantedSess\":[],\"attached\":true,\"selWs\":\"w1\",\"selSess\":\"s1\"}}",
+        step + 1
     ));
 
-    let valid_path = write_ndjson("remote_desktop_lock.valid.ndjson", &lines);
+    let valid_path = write_ndjson("device_grant.valid.ndjson", &lines);
     assert!(valid_path.exists());
 
-    // Negative mutated trace: stale epoch 1 mutate falsely accepted while locked at epoch 2
-    let mut neg_lines = lines.clone();
-    neg_lines[4] =
-        "{\"step\":5,\"event\":\"mutate\",\"host\":\"HostA\",\"epoch\":1,\"accepted\":true,\"current_epoch\":2,\"locked\":true,\"locked_epoch\":2}".to_string();
-    let neg_path = write_ndjson("remote_desktop_lock.negative.ndjson", &neg_lines);
+    // Negative: an attach outside the device's grant is falsely recorded as admitted.
+    let mut neg = lines.clone();
+    neg[2] =
+        "{\"step\":3,\"event\":\"attach\",\"device\":\"d2\",\"ws\":\"w1\",\"session\":\"NoneSess\",\"accepted\":true,\"grantedWs\":[],\"grantedSess\":[],\"attached\":true,\"selWs\":\"w1\",\"selSess\":\"NoneSess\"}".to_string();
+    let neg_path = write_ndjson("device_grant.negative.attach.ndjson", &neg);
+    assert!(neg_path.exists());
+
+    // Negative: input after the grant was revoked is falsely recorded as admitted.
+    let mut neg = lines.clone();
+    let last = neg.len() - 1;
+    neg[last] =
+        "{\"step\":9,\"event\":\"input\",\"device\":\"d1\",\"accepted\":true,\"grantedWs\":[],\"grantedSess\":[],\"attached\":true,\"selWs\":\"w1\",\"selSess\":\"s1\"}".to_string();
+    let neg_path = write_ndjson("device_grant.negative.input.ndjson", &neg);
+    assert!(neg_path.exists());
+
+    // Negative: a selection outside the device's grant is falsely recorded as admitted
+    // (the device's selection escapes its own grant).
+    let mut neg = lines.clone();
+    neg[5] =
+        "{\"step\":6,\"event\":\"select\",\"device\":\"d1\",\"ws\":\"w1\",\"session\":\"s2\",\"accepted\":true,\"grantedWs\":[\"w1\"],\"grantedSess\":[\"s1\"],\"attached\":true,\"selWs\":\"w1\",\"selSess\":\"s2\"}".to_string();
+    let neg_path = write_ndjson("device_grant.negative.select.ndjson", &neg);
     assert!(neg_path.exists());
 }

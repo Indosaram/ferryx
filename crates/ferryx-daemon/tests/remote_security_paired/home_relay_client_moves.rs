@@ -260,6 +260,19 @@ impl World {
             .await;
         let token = answer["token"].as_str().unwrap();
         assert_eq!(auth.validate_token(token).unwrap().name, "phone");
+        // Per-device grant (todo 9): the phone may attach the workspace the
+        // fixture focuses, replacing the retired single-desktop-selection lock.
+        let device_id = answer["device"]["id"].as_str().unwrap().to_string();
+        self.gateway
+            .device_grants
+            .grant(ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+                device_id,
+                allowed_workspaces: vec!["ws".to_string()],
+                allowed_sessions: None,
+                seeded: true,
+                epoch: 0,
+            })
+            .expect("grant phone workspace");
         answer
     }
 
@@ -341,6 +354,7 @@ mod numbered_output {
                 .unwrap();
             self.gateway
                 .set_active_selection(crate::remote::RemoteActiveDesktopSelection {
+                    workspace_id: Some("ws".to_string()),
                     session_id: Some(session.clone()),
                     ..Default::default()
                 });

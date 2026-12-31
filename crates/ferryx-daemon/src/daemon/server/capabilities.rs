@@ -75,6 +75,8 @@ impl DaemonServer {
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_PROXY_CAPABILITY.into());
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_PROXY_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY.into());
+        // Input fencing (todo 12): the daemon enforces one typist per session.
+        capabilities.push(crate::daemon::input_fencing::INPUT_FENCING_CAPABILITY.into());
         #[cfg(unix)]
         capabilities.push("sessionOwnershipTransferV1".into());
         capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY.into());
@@ -120,6 +122,7 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_PROFILE_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::SHELL_ENV_CAPABILITY.into());
         #[cfg(feature = "hub")]
         capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY.into());
