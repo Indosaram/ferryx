@@ -569,7 +569,8 @@ fn validate_machine(params: &StreamParams) -> Result<(), BridgeError> {
     Ok(())
 }
 
-/// Checks what a handshake binds to when the caller brings its own transport.
+/// Checks what a handshake binds to when the caller brings its own transport: a valid machine, and
+/// a session id that is an identifier, optionally behind one `fxw1|` prefix.
 pub fn validate_session(params: &StreamParams) -> Result<(), BridgeError> {
     validate_machine(params)?;
     // A machine names a WebRTC data channel session `fxw1|<uuid>`, and the handshake binds to all of it.

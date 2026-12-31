@@ -29,13 +29,23 @@ pub struct InboundFile {
     pub data: String,
 }
 
-#[derive(Debug, Default, Serialize, PartialEq, uniffi::Record)]
+#[derive(Default, Serialize, PartialEq, uniffi::Record)]
 pub struct InboundCompose {
     pub mailto: Option<String>,
     pub text: Option<String>,
     pub files: Vec<InboundFile>,
     /// Names of shared files left out because they exceed the size or count limit.
     pub refused: Vec<String>,
+}
+
+impl std::fmt::Debug for InboundCompose {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InboundCompose")
+            .field("files", &self.files.len())
+            .field("refused", &self.refused.len())
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct Inbox {

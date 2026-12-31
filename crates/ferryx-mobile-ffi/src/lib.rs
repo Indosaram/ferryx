@@ -89,11 +89,29 @@ mod debug_redaction_tests {
             format!(
                 "{:?}",
                 crate::mail::alerts::hosts::HostWatchRequest {
-                    account_email: "a@example.com".into(),
+                    account_email: secret(),
                     phone_account_id: "account".into(),
-                    mailbox_handle: "handle".into(),
+                    mailbox_handle: secret(),
                     relay_url: "https://relay".into(),
                     capability: secret(),
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::inbound::InboundCompose {
+                    mailto: Some(secret()),
+                    text: Some(secret()),
+                    files: Vec::new(),
+                    refused: vec![secret()],
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::notices::ScheduledNotice {
+                    id: "id".into(),
+                    due_at_ms: 1,
+                    title: secret(),
+                    body: secret(),
                 }
             ),
             format!(
