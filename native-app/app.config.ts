@@ -39,6 +39,6 @@ export default function config(): ExpoConfig {
       versionCode: versionCode(),
       adaptiveIcon: { foregroundImage: "./assets/icon-foreground.png", backgroundColor: BACKGROUND },
     },
-    plugins: [["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }]],
+    plugins: [["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }], "./plugins/entitlements"],
   };
 }
