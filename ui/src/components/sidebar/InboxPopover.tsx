@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronRight, Ellipsis, X } from "lucide-react";
 
-import { useAttentionStore } from "../../lib/attentionStore";
+import { dismissChattyPrompt, isChattyPromptDismissed, useAttentionStore } from "../../lib/attentionStore";
 import {
   attentionKeyString,
   attentionLocationLabel,
@@ -205,7 +205,9 @@ export function InboxPopover({
     return new Map(decisions.map((decision) => [decision.sessionRef, decision]));
   }, [shown, tick]);
 
-  const chattyPrompt = providedChattyPrompt !== undefined ? providedChattyPrompt : (attention.chattyPrompt ?? null);
+  const liveChattyPrompt = attention.chattyPrompt ?? null;
+  const chattyPrompt = (providedChattyPrompt !== undefined ? providedChattyPrompt : liveChattyPrompt) ?? null;
+  const hideChattyBanner = chattyPrompt !== null && chattyPrompt === liveChattyPrompt && isChattyPromptDismissed(chattyPrompt.sessionRef);
   const effectiveMutedSessions = useMemo(() => {
     const next = new Set<string>(attention.mutedSessions);
     if (mutedSessionIds) {
@@ -472,7 +474,7 @@ export function InboxPopover({
         </IconButton>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3 pt-2 text-[12px] scrollbar-sleek">
-        {chattyPrompt ? (
+        {chattyPrompt && !hideChattyBanner ? (
           <div
             role="status"
             data-testid="chatty-mute-banner"
@@ -481,7 +483,7 @@ export function InboxPopover({
             <span className="min-w-0 leading-snug text-status-warning">
               {isChattyMuted
                 ? `Background alerts muted for ${chattyPrompt.sessionRef}.`
-                : "This session sent 10+ background alerts — Mute?"}
+                : `${chattyPrompt.sessionRef} sent ${chattyPrompt.count} background alerts — Mute?`}
             </span>
             <button
               type="button"
@@ -492,6 +494,13 @@ export function InboxPopover({
             >
               {isChattyMuted ? "Unmute" : "Mute"}
             </button>
+            <IconButton
+              label="Dismiss chatty alert banner"
+              size="sm"
+              onClick={() => dismissChattyPrompt(chattyPrompt.sessionRef)}
+            >
+              <X className="size-3.5" />
+            </IconButton>
           </div>
         ) : null}
         {reconcileNotice ? (

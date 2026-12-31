@@ -466,7 +466,7 @@ describe("InboxPopover", () => {
     );
 
     const banner = await screen.findByTestId("chatty-mute-banner");
-    expect(banner).toHaveTextContent("This session sent 10+ background alerts — Mute?");
+    expect(banner).toHaveTextContent("local:s-chatty sent 10 background alerts — Mute?");
     expect(screen.getByTestId("attention-shelf-stage")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("chatty-mute-toggle"));
@@ -474,6 +474,41 @@ describe("InboxPopover", () => {
     await waitFor(() => expect(screen.getByTestId("chatty-mute-toggle")).toHaveTextContent("Unmute"));
     expect(screen.queryByTestId("attention-shelf-stage")).toBeNull();
     expect(screen.getByTestId("attention-shelf-center")).toBeInTheDocument();
+  });
+
+  it("dismisses the chatty banner until the burst episode ends without muting", async () => {
+    setAttentionSnapshotForTests(
+      makeSnapshot([], {
+        chattyPrompt: { sessionRef: "local:s-chatty", count: 11, muted: false },
+      }),
+    );
+    const onMute = vi.fn();
+
+    render(
+      <InboxPopover
+        onClose={vi.fn()}
+        onFocusSession={vi.fn()}
+        onMuteSessionNotifications={onMute}
+        load={async () => emptyPanelSnapshot()}
+        subscribe={async () => () => undefined}
+        actionsFor={() => actions()}
+      />,
+    );
+
+    const banner = await screen.findByTestId("chatty-mute-banner");
+    expect(banner).toHaveTextContent("local:s-chatty sent 11 background alerts — Mute?");
+    expect(within(banner).getByRole("button", { name: "Dismiss chatty alert banner" })).toBeInTheDocument();
+    expect(within(banner).getByTestId("chatty-mute-toggle")).toHaveTextContent("Mute");
+    expect(onMute).not.toHaveBeenCalled();
+
+    // The episode ends when Rust clears the prompt; a later burst prompts again.
+    setAttentionSnapshotForTests(makeSnapshot([], {}));
+    setAttentionSnapshotForTests(
+      makeSnapshot([], {
+        chattyPrompt: { sessionRef: "local:s-chatty", count: 10, muted: false },
+      }),
+    );
+    await screen.findByTestId("chatty-mute-banner");
   });
 
   it("handles already-settled PromptAction with inline feedback and reconciles shelf state", async () => {
