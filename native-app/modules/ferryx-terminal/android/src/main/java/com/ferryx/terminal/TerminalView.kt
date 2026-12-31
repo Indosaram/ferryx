@@ -156,7 +156,11 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   override fun onDraw(canvas: Canvas) {
     super.onDraw(canvas)
+    // React Native lets views draw outside their bounds, and the renderer fills all it is given.
+    canvas.save()
+    canvas.clipRect(0, 0, width, height)
     renderer.draw(canvas, height, screen, sink.pending, cursorShown)
+    canvas.restore()
   }
 
   private fun restartBlink() {
