@@ -10,3 +10,4 @@
 /ios/
 /build/
 /*.xcframework/
+/*.podspec
