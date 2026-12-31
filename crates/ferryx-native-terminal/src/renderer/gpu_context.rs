@@ -127,13 +127,24 @@ impl Drop for OwnedInstance {
     }
 }
 
-fn opaque_composite_alpha_mode(
+/// The passes write premultiplied color. Metal reports a layer that keeps its alpha as
+/// `PostMultiplied`, although Core Animation composites it as premultiplied.
+fn surface_alpha_mode(
     alpha_modes: &[wgpu::CompositeAlphaMode],
+    translucent: bool,
 ) -> wgpu::CompositeAlphaMode {
-    alpha_modes
+    let preferred: &[wgpu::CompositeAlphaMode] = if translucent {
+        &[
+            wgpu::CompositeAlphaMode::PreMultiplied,
+            wgpu::CompositeAlphaMode::PostMultiplied,
+        ]
+    } else {
+        &[wgpu::CompositeAlphaMode::Opaque]
+    };
+    preferred
         .iter()
         .copied()
-        .find(|alpha_mode| matches!(alpha_mode, wgpu::CompositeAlphaMode::Opaque))
+        .find(|alpha_mode| alpha_modes.contains(alpha_mode))
         .unwrap_or(wgpu::CompositeAlphaMode::Auto)
 }
 
@@ -484,6 +495,7 @@ impl GpuContext {
         surface: &wgpu::Surface,
         width: u32,
         height: u32,
+        translucent: bool,
     ) -> Result<wgpu::TextureFormat, NativeTerminalError> {
         let cap = surface.get_capabilities(&self.adapter);
         let format = presentable_surface_format(&cap.formats, &self.adapter_info)?;
@@ -495,7 +507,7 @@ impl GpuContext {
             height: height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
             desired_maximum_frame_latency: 2,
-            alpha_mode: opaque_composite_alpha_mode(&cap.alpha_modes),
+            alpha_mode: surface_alpha_mode(&cap.alpha_modes, translucent),
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
@@ -524,17 +536,24 @@ mod tests {
 
     #[test]
     fn chooses_opaque_compositing_when_the_surface_supports_it() {
-        let alpha_mode = opaque_composite_alpha_mode(&[
+        let supported = [
             wgpu::CompositeAlphaMode::PreMultiplied,
             wgpu::CompositeAlphaMode::Opaque,
-        ]);
+        ];
 
-        assert_eq!(alpha_mode, wgpu::CompositeAlphaMode::Opaque);
+        assert_eq!(
+            surface_alpha_mode(&supported, false),
+            wgpu::CompositeAlphaMode::Opaque
+        );
+        assert_eq!(
+            surface_alpha_mode(&supported, true),
+            wgpu::CompositeAlphaMode::PreMultiplied
+        );
     }
 
     #[test]
     fn falls_back_to_auto_compositing_when_opaque_is_unavailable() {
-        let alpha_mode = opaque_composite_alpha_mode(&[wgpu::CompositeAlphaMode::PreMultiplied]);
+        let alpha_mode = surface_alpha_mode(&[wgpu::CompositeAlphaMode::PreMultiplied], false);
 
         assert_eq!(alpha_mode, wgpu::CompositeAlphaMode::Auto);
     }

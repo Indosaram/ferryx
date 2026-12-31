@@ -302,6 +302,19 @@ pub fn resolve_shell_command(preference: Option<&str>) -> CommandBuilder {
     cmd
 }
 
+/// Refuses variables no process can be started with. The message names the variable, never its value.
+pub fn validate_shell_env(env: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    for (name, value) in env {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return Err(format!("{name:?} is not a valid environment variable name"));
+        }
+        if value.contains('\0') {
+            return Err(format!("the value of {name} contains a NUL character"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AgentResumeError {
     #[error("SSH startup requires daemon workspace resolution")]
@@ -714,7 +727,7 @@ where
                 &is_executable_on_path,
             ))
         }
-        None => Ok(resolve_shell_command_pure(
+        Some(TerminalStartup::Shell { .. }) | None => Ok(resolve_shell_command_pure(
             preference,
             platform,
             is_executable_on_path,
@@ -2322,6 +2335,42 @@ mod agent_resume_tests {
             wire,
             serde_json::json!({ "kind": "setupCommand", "command": SETUP })
         );
+    }
+
+    #[test]
+    fn a_shell_startup_with_an_environment_is_the_plain_shell() {
+        let startup = TerminalStartup::Shell {
+            env: [("EDITOR".to_string(), "vim".to_string())].into(),
+        };
+        for platform in [
+            TargetPlatform::MacOS,
+            TargetPlatform::Linux,
+            TargetPlatform::Windows,
+        ] {
+            let resolve = |startup: Option<&TerminalStartup>| {
+                resolve_startup_command_pure(Some("fish"), startup, platform, |_| true, |_| None)
+                    .unwrap()
+            };
+            assert_eq!(resolve(Some(&startup)), resolve(None));
+        }
+        assert_eq!(
+            serde_json::to_value(&startup).unwrap(),
+            serde_json::json!({ "kind": "shell", "env": { "EDITOR": "vim" } })
+        );
+    }
+
+    #[test]
+    fn shell_environment_names_and_values_that_no_process_accepts_are_refused() {
+        let check = |name: &str, value: &str| {
+            validate_shell_env(&[(name.to_string(), value.to_string())].into())
+        };
+        assert!(check("API_URL", "https://a/?b=c").is_ok());
+        assert!(check("EMPTY", "").is_ok());
+        for (name, value) in [("", "x"), ("A=B", "x"), ("A\0", "x")] {
+            assert!(check(name, value).is_err(), "{name:?}");
+        }
+        let refusal = check("TOKEN", "secret\0").unwrap_err();
+        assert!(refusal.contains("TOKEN") && !refusal.contains("secret"));
     }
 
     #[cfg(windows)]

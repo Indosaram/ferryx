@@ -544,21 +544,6 @@ impl PaneRecorder {
         current_id_in(&self.view(), session_id)
     }
 
-    /// `id` and the panes it replaced, latest first.
-    pub(crate) fn lost_chain(&self, id: &str) -> Vec<String> {
-        let records = self.view();
-        let mut chain = vec![id.to_owned()];
-        while let Some(previous) = chain
-            .last()
-            .and_then(|id| records.get(id))
-            .and_then(|record| record.recovered_from.clone())
-            .filter(|previous| !chain.contains(previous))
-        {
-            chain.push(previous);
-        }
-        chain
-    }
-
     /// See [`owned_id_in`].
     pub(crate) fn closable_id(&self, session_id: &str) -> String {
         owned_id_in(&self.view(), session_id)

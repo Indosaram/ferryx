@@ -238,12 +238,13 @@ pub(crate) fn format_report_text(report: &NotifyDiagReport) -> String {
     let _ = writeln!(out, "permissionSummary: {}", report.permission_summary);
     let _ = writeln!(
         out,
-        "settings: present={} enabled={} agentTaskComplete={} terminalBell={} oscNotifications={} includeMailInDockBadge={} privacySilence={}",
+        "settings: present={} enabled={} agentTaskComplete={} terminalBell={} oscNotifications={} notifyOnFinish={} includeMailInDockBadge={} privacySilence={}",
         report.settings_present,
         report.settings.enabled,
         report.settings.agent_task_complete,
         report.settings.terminal_bell,
         report.settings.osc_notifications,
+        report.settings.notify_on_finish,
         report.settings.include_mail_in_dock_badge,
         report.settings.privacy_silence,
     );

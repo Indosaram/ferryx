@@ -91,6 +91,8 @@ pub const GHOSTTY_PROGRAM_STATUS_KIND_AUTH: c_int = 3;
 
 // GhosttySemanticPromptKind / GhosttySemanticPromptPromptKind matching `ghostty/vt/terminal.h`.
 pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_START: c_int = 1;
+pub const GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START: c_int = 3;
+pub const GHOSTTY_SEMANTIC_PROMPT_COMMAND_END: c_int = 4;
 pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_RIGHT: c_int = 1;
 pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_CONTINUATION: c_int = 2;
 pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_SECONDARY: c_int = 3;
@@ -100,6 +102,7 @@ pub const GHOSTTY_SCROLL_VIEWPORT_TOP: c_int = 0;
 pub const GHOSTTY_SCROLL_VIEWPORT_BOTTOM: c_int = 1;
 pub const GHOSTTY_SCROLL_VIEWPORT_DELTA: c_int = 2;
 pub const GHOSTTY_SCROLL_VIEWPORT_ROW: c_int = 3;
+pub const GHOSTTY_SCROLL_VIEWPORT_DELTA_PROMPT: c_int = 4;
 
 // GhosttyTerminalScreen matching `ghostty/vt/terminal.h`.
 #[allow(dead_code)]

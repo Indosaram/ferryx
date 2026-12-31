@@ -134,6 +134,27 @@ fn animation_pump_deadline(
     deadline.filter(|_| kitty_animation_active(surface_attached, render_suspended))
 }
 
+/// How long a blinking cursor stays shown, then hidden.
+const CURSOR_BLINK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Whether a cursor that started blinking `elapsed` ago is shown, and how long until that flips.
+fn cursor_blink_phase(elapsed: std::time::Duration) -> (bool, std::time::Duration) {
+    let interval = CURSOR_BLINK_INTERVAL.as_nanos();
+    let into_phase = elapsed.as_nanos() % interval;
+    let shown = (elapsed.as_nanos() / interval).is_multiple_of(2);
+    let remaining = std::time::Duration::from_nanos((interval - into_phase) as u64);
+    (shown, remaining)
+}
+
+/// The next frame the pump owes a pane without new output: a Kitty animation frame or a cursor
+/// blink flip, whichever comes first.
+fn next_timed_frame(
+    animation: Option<tokio::time::Instant>,
+    blink: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    animation.into_iter().chain(blink).min()
+}
+
 pub const NATIVE_TERMINAL_SCROLLBAR_EVENT: &str = "native_terminal_scrollbar";
 pub const NATIVE_TERMINAL_HISTORY_REBUILT_EVENT: &str = "native_terminal_history_rebuilt";
 pub const NATIVE_TERMINAL_FOCUS_EVENT: &str = "native_terminal_focus";
@@ -195,6 +216,11 @@ pub enum NativeTerminalStreamEndCause {
 pub struct NativeTerminalStreamEndedPayload {
     pub session_id: String,
     pub cause: NativeTerminalStreamEndCause,
+    /// How the process ended, with an `exited` cause whose daemon said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<ferryx_daemon_client::daemon::protocol::ExitReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -759,6 +785,9 @@ mod render_schedule_coordinator_tests {
 pub struct NativeTerminalSession {
     pub terminal: NativeTerminal,
     pub focused: bool,
+    /// Start of the current blink cycle. Focus and output restart it, so the cursor stays shown
+    /// while the user types.
+    cursor_blink_since: tokio::time::Instant,
     pub preedit: Option<String>,
     pub layout: Option<SurfaceCompositionLayout>,
     pub logical_bounds: Option<LogicalBounds>,
@@ -784,6 +813,9 @@ pub struct NativeTerminalSession {
     /// Rows between the text a scrolled-up reader was on and the top of a rebuilt grid too short
     /// to hold it. The reader waits at the top row for them; scrolling ends the wait.
     rows_cut_above_reader: u64,
+    /// The user scrolled up and has not come back to the bottom, so a settled attach replay
+    /// must not move the viewport.
+    reader_scrolled_up: bool,
     /// Older history landed in the grid and the UI has not been told yet.
     history_rebuilt: bool,
     /// Attempt generation of the active attachment. Monotonically checked so older completions cannot overwrite newer streams.
@@ -837,6 +869,24 @@ pub struct NativeTerminalSession {
 }
 
 impl NativeTerminalSession {
+    /// Only the focused pane's cursor blinks, and not while an input method is composing.
+    fn cursor_blinks(&self) -> bool {
+        self.focused
+            && self.preedit.as_deref().is_none_or(str::is_empty)
+            && cached_terminal_preferences().cursor_blink
+    }
+
+    /// When the visible, blinking cursor flips next.
+    fn cursor_blink_deadline(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let shown = self.surface_attached && !self.snapshot_slot.render_suspended();
+        if !shown || !self.cursor_blinks() {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.cursor_blink_since);
+        let (_, remaining) = cursor_blink_phase(elapsed);
+        Some(now + remaining)
+    }
+
     fn owns_replay_request(&self, token: &ReplayRequestToken) -> bool {
         self.pump_generation == token.generation
             && self.active_attach_tuple.as_ref() == token.attach_tuple.as_ref()
@@ -3497,6 +3547,9 @@ fn session_render_snapshot(
     #[cfg(test)]
     RENDER_SNAPSHOT_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
     snapshot.cursor.visual_style = cursor_style_for_focus(session.focused);
+    if session.cursor_blinks() && !cursor_blink_phase(session.cursor_blink_since.elapsed()).0 {
+        snapshot.cursor.visible = false;
+    }
     if session.focused {
         if let Some(preedit) = session
             .preedit
@@ -3601,11 +3654,22 @@ fn lock_replay_to_bottom(
     owner: (u64, &Arc<SnapshotSlot>),
 ) {
     with_session_owned_by(sessions, session_id, owner, |session| {
-        let _ = session
-            .terminal
-            .scroll_viewport(crate::ScrollViewport::Bottom);
+        if !session.reader_scrolled_up {
+            let _ = session
+                .terminal
+                .scroll_viewport(crate::ScrollViewport::Bottom);
+        }
         session.publish_frame();
     });
+}
+
+/// Brings a scrolled-up reader back to the live edge.
+fn return_reader_to_bottom(session: &mut NativeTerminalSession) {
+    let _ = session
+        .terminal
+        .scroll_viewport(crate::ScrollViewport::Bottom);
+    session.rows_cut_above_reader = 0;
+    session.reader_scrolled_up = false;
 }
 
 /// The per-batch render receipt, built only when high-frequency debug events are enabled.
@@ -3656,6 +3720,7 @@ fn feed_output_batch(
     batch: &[OutputChunk],
 ) -> Option<u64> {
     let mut applied = None;
+    session.cursor_blink_since = tokio::time::Instant::now();
     for (sequence, data) in batch {
         // A chunk at or below the watermark was already applied by the replay this pump was
         // started from. Feeding it would duplicate output; adopting its sequence would rewind
@@ -4585,6 +4650,7 @@ mod pane_liveness_native_binding_tests {
                 ferryx_daemon_client::daemon::protocol::DaemonStreamMessage::Exit {
                     session_id: session_id.into(),
                     exit_code: Some(0),
+                    exit_reason: None,
                     incarnation: None,
                 },
             )
@@ -4955,7 +5021,12 @@ impl NativeTerminalSurfaceHostState {
     pub fn reapply_theme_to_sessions(&self) {
         let theme = &cached_terminal_preferences().theme;
         for (session_id, session) in self.session_handles() {
-            let applied = session.lock().terminal.apply_theme_preferences(theme);
+            let applied = {
+                let mut session = session.lock();
+                // The cursor may have started or stopped blinking.
+                session.snapshot_slot.wake_animation();
+                session.terminal.apply_theme_preferences(theme)
+            };
             if let Err(error) = applied {
                 tracing::warn!(
                     session_id = %session_id,
@@ -5081,6 +5152,7 @@ impl NativeTerminalSurfaceHostState {
                 let handle = Arc::new(Mutex::new(NativeTerminalSession {
                     terminal,
                     focused: false,
+                    cursor_blink_since: tokio::time::Instant::now(),
                     preedit: None,
                     layout: None,
                     logical_bounds: None,
@@ -5096,6 +5168,7 @@ impl NativeTerminalSurfaceHostState {
                     active_attach_tuple: None,
                     rows_below_reader: None,
                     rows_cut_above_reader: 0,
+                    reader_scrolled_up: false,
                     history_rebuilt: false,
                     attempt_generation: 0,
                     incarnation: None,
@@ -5747,6 +5820,7 @@ impl NativeTerminalSurfaceHostState {
                     let _ = session
                         .terminal
                         .scroll_viewport(crate::ScrollViewport::Bottom);
+                    session.reader_scrolled_up = false;
                 }
                 if !is_fresh_startup && verdict == ReplayVerdict::Rebuild {
                     redraw_dims = Some(session.terminal.dimensions()?);
@@ -5834,6 +5908,7 @@ impl NativeTerminalSurfaceHostState {
                 created_handle = Arc::new(Mutex::new(NativeTerminalSession {
                     terminal,
                     focused: false,
+                    cursor_blink_since: tokio::time::Instant::now(),
                     preedit: None,
                     layout: None,
                     logical_bounds: None,
@@ -5849,6 +5924,7 @@ impl NativeTerminalSurfaceHostState {
                     active_attach_tuple: tuple,
                     rows_below_reader: None,
                     rows_cut_above_reader: 0,
+                    reader_scrolled_up: false,
                     history_rebuilt: false,
                     attempt_generation: attempt_gen,
                     incarnation,
@@ -6032,7 +6108,11 @@ impl NativeTerminalSurfaceHostState {
                             if animation.is_none() {
                                 session.terminal.forget_animation_deadline();
                             }
-                            (session.terminal.synchronized_output_deadline(), animation)
+                            let blink = session.cursor_blink_deadline(tokio::time::Instant::now());
+                            (
+                                session.terminal.synchronized_output_deadline(),
+                                next_timed_frame(animation, blink),
+                            )
                         })
                         .unwrap_or((None, None));
                 }
@@ -6064,8 +6144,8 @@ impl NativeTerminalSurfaceHostState {
                             None => std::future::pending::<()>().await,
                         }
                     } => {
-                        // The next Kitty animation frame is due: prepare a frame, which ticks the
-                        // animation and arms the following deadline.
+                        // The next Kitty animation frame or cursor blink is due: prepare a frame,
+                        // which ticks the animation and arms the following deadline.
                         let redraw = with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |session| {
                             let now = tokio::time::Instant::now();
                             let visible = kitty_animation_active(
@@ -6196,6 +6276,8 @@ impl NativeTerminalSurfaceHostState {
                                     NativeTerminalStreamEndedPayload {
                                         session_id: session_id_owned.clone(),
                                         cause: NativeTerminalStreamEndCause::DaemonDisconnected,
+                                        exit_code: None,
+                                        exit_reason: None,
                                     },
                                 ) {
                                     tracing::warn!(session_id = %session_id_owned, %error, "Failed to notify terminal stream disconnect");
@@ -6269,6 +6351,11 @@ impl NativeTerminalSurfaceHostState {
                                     feed_output_batch(sess, &session_id_owned, &batch);
                                 if consumed_sequence.is_none() {
                                     return (false, Vec::new());
+                                }
+                                // The VT follows output only from the bottom; a scrolled-up
+                                // reader keeps their place unless they asked to follow it.
+                                if cached_terminal_preferences().scroll_on_output {
+                                    return_reader_to_bottom(sess);
                                 }
                                 resized_at = sess.pty_resized_at.take();
                                 // No frame is built per output batch: the render scheduled below
@@ -6757,7 +6844,11 @@ impl NativeTerminalSurfaceHostState {
                     DaemonStreamMessage::DagRunUpdated { .. }
                     | DaemonStreamMessage::DagInventory { .. }
                     | DaemonStreamMessage::Mail { .. } => {}
-                    DaemonStreamMessage::Exit { .. } => {
+                    DaemonStreamMessage::Exit {
+                        exit_code,
+                        exit_reason,
+                        ..
+                    } => {
                         let owned_stream_ended = with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |session| {
                             if let Err(error) = session.terminal.finish_synchronized_output() {
                                 tracing::warn!(session_id = %session_id_owned, %error, "Failed to finish terminal output");
@@ -6774,6 +6865,8 @@ impl NativeTerminalSurfaceHostState {
                                     NativeTerminalStreamEndedPayload {
                                         session_id: session_id_owned.clone(),
                                         cause: NativeTerminalStreamEndCause::Exited,
+                                        exit_code,
+                                        exit_reason,
                                     },
                                 ) {
                                     tracing::warn!(session_id = %session_id_owned, %error, "Failed to notify terminal stream disconnect");
@@ -7659,6 +7752,7 @@ impl NativeTerminalSurfaceHostState {
         let session = NativeTerminalSession {
             terminal,
             focused: false,
+            cursor_blink_since: tokio::time::Instant::now(),
             preedit: None,
             layout: None,
             logical_bounds: None,
@@ -7674,6 +7768,7 @@ impl NativeTerminalSurfaceHostState {
             active_attach_tuple: None,
             rows_below_reader: None,
             rows_cut_above_reader: 0,
+            reader_scrolled_up: false,
             history_rebuilt: false,
             attempt_generation: 0,
             incarnation: None,
@@ -7859,10 +7954,7 @@ impl NativeTerminalSurfaceHostState {
         }
         let bytes = input.encoded(&session.terminal)?;
         if !bytes.is_empty() {
-            let _ = session
-                .terminal
-                .scroll_viewport(crate::ScrollViewport::Bottom);
-            session.rows_cut_above_reader = 0;
+            return_reader_to_bottom(&mut session);
             if let Ok(sb) = session.terminal.scrollbar() {
                 session.scrollbar_overlay.metrics = Some(sb);
             }
@@ -7886,10 +7978,12 @@ impl NativeTerminalSurfaceHostState {
         }
         let prior_offset = session.terminal.scrollbar().ok().map(|bar| bar.offset);
         let result = session.terminal.scroll_viewport(behavior);
+        let bar = session.terminal.scrollbar().ok();
         // A wheel still turning at the top row moves nothing and keeps the reader's place.
-        if session.terminal.scrollbar().ok().map(|bar| bar.offset) != prior_offset {
+        if bar.map(|bar| bar.offset) != prior_offset {
             session.rows_cut_above_reader = 0;
         }
+        session.reader_scrolled_up = bar.is_some_and(|bar| bar.offset + bar.len < bar.total);
         // Scrolling into compressed scrollback restores those pages; re-arm idle compression the
         // way other history reads do (`with_session_history`).
         session.snapshot_slot.mark_history_read();
@@ -7914,6 +8008,7 @@ impl NativeTerminalSurfaceHostState {
                 let handle = Arc::new(Mutex::new(NativeTerminalSession {
                     terminal,
                     focused: false,
+                    cursor_blink_since: tokio::time::Instant::now(),
                     preedit: None,
                     layout: None,
                     logical_bounds: None,
@@ -7929,6 +8024,7 @@ impl NativeTerminalSurfaceHostState {
                     active_attach_tuple: None,
                     rows_below_reader: None,
                     rows_cut_above_reader: 0,
+                    reader_scrolled_up: false,
                     history_rebuilt: false,
                     attempt_generation: 0,
                     incarnation: None,
@@ -7958,10 +8054,7 @@ impl NativeTerminalSurfaceHostState {
         let mut session = handle.lock();
         let bytes = input.encoded(&session.terminal)?;
         if !bytes.is_empty() {
-            let _ = session
-                .terminal
-                .scroll_viewport(crate::ScrollViewport::Bottom);
-            session.rows_cut_above_reader = 0;
+            return_reader_to_bottom(&mut session);
             if let Ok(sb) = session.terminal.scrollbar() {
                 session.scrollbar_overlay.metrics = Some(sb);
             }
@@ -8236,6 +8329,9 @@ impl NativeTerminalSurfaceHostState {
             }
             if let Some(focused) = focused {
                 session.focused = focused;
+                session.cursor_blink_since = tokio::time::Instant::now();
+                // The pump re-reads when this pane's cursor flips next.
+                session.snapshot_slot.wake_animation();
             }
             let layout = session.layout.ok_or(NativeTerminalError::NoValue)?;
             let logical_bounds = session.logical_bounds.ok_or(NativeTerminalError::NoValue)?;
@@ -8345,10 +8441,7 @@ impl NativeTerminalSurfaceHostState {
                 .ok_or(NativeTerminalError::NoValue)?;
             let mut session = handle.lock();
             if preedit.as_ref().is_some_and(|p| !p.is_empty()) {
-                let _ = session
-                    .terminal
-                    .scroll_viewport(crate::ScrollViewport::Bottom);
-                session.rows_cut_above_reader = 0;
+                return_reader_to_bottom(&mut session);
                 if let Ok(sb) = session.terminal.scrollbar() {
                     session.scrollbar_overlay.metrics = Some(sb);
                 }
@@ -9221,6 +9314,7 @@ impl GpuLeg {
             );
         }
         let renderer = self.renderer.as_mut().expect("GPU renderer initialized");
+        let was_translucent = renderer.config().theme.is_translucent();
         if let Some(bounds) = logical_bounds {
             let scale_factor = bounds.scale_factor;
             let cell_metrics = font_manager::derived_cell_metrics_for_scale(scale_factor);
@@ -9238,7 +9332,9 @@ impl GpuLeg {
         }
         let surface_size =
             PhysicalSize::new(layout.physical_bounds.width, layout.physical_bounds.height);
-        if surface_size != self.size {
+        // The surface's alpha mode is fixed when it is configured.
+        let alpha_changed = renderer.config().theme.is_translucent() != was_translucent;
+        if surface_size != self.size || alpha_changed {
             self.format = renderer.configure_surface(
                 &self.surface,
                 surface_size.width,
@@ -9573,6 +9669,57 @@ mod tests {
     }
 
     #[test]
+    fn output_moves_the_viewport_only_for_a_reader_at_the_bottom() {
+        use crate::ScrollViewport;
+        let state = NativeTerminalSurfaceHostState::default();
+        let id = "smart-scroll";
+        state
+            .attach_test_session_for_liveness(id, 1, Some(1))
+            .unwrap();
+        let handle = state.test_session(id);
+        let print = |sequence: u64| {
+            let mut session = handle.lock();
+            let output = bytes::Bytes::from("output\r\n".repeat(40));
+            feed_output_batch(&mut session, id, &[(sequence, output)]);
+            session.terminal.scrollbar().unwrap()
+        };
+        let settle_replay = || {
+            let (owner, slot) = {
+                let session = handle.lock();
+                (session.pump_generation, Arc::clone(&session.snapshot_slot))
+            };
+            lock_replay_to_bottom(&state.sessions, id, (owner, &slot));
+            handle.lock().terminal.scrollbar().unwrap()
+        };
+        let at_bottom = |bar: ferryx_native_vt::ScrollbarState| bar.offset + bar.len == bar.total;
+        assert!(at_bottom(print(2)));
+
+        state
+            .scroll_attached_terminal(id, ScrollViewport::Delta(-10))
+            .unwrap();
+        let reading = handle.lock().terminal.scrollbar().unwrap();
+        assert!(!at_bottom(reading));
+        assert_eq!(print(3).offset, reading.offset);
+        assert_eq!(settle_replay().offset, reading.offset);
+
+        // Back at the bottom, by hand or by typing, output is followed again.
+        state
+            .scroll_attached_terminal(id, ScrollViewport::Bottom)
+            .unwrap();
+        assert!(at_bottom(print(4)));
+        assert!(at_bottom(settle_replay()));
+
+        // "Scroll to bottom on output" returns the reader after each batch.
+        state
+            .scroll_attached_terminal(id, ScrollViewport::Top)
+            .unwrap();
+        assert!(!at_bottom(print(5)));
+        return_reader_to_bottom(&mut handle.lock());
+        assert!(at_bottom(settle_replay()));
+        assert!(at_bottom(print(6)));
+    }
+
+    #[test]
     fn wheel_sized_scroll_survives_the_render_it_triggers() {
         // One wheel notch is one row (`scroll::macos_wheel_scroll_rows`), and the wheel path
         // renders immediately after scrolling. A layout pass must not read that one-row move
@@ -9844,6 +9991,7 @@ mod tests {
         tx.try_send(DaemonStreamMessage::Exit {
             session_id: "batch".into(),
             exit_code: Some(0),
+            exit_reason: None,
             incarnation: None,
         })
         .unwrap();
@@ -10670,10 +10818,10 @@ mod tests {
         harness._app.unlisten(listener);
     }
 
-    async fn stream_end_cause(
+    async fn stream_end(
         harness: &DirectRenderHarness,
         end: impl std::future::Future,
-    ) -> String {
+    ) -> NativeTerminalStreamEndedPayload {
         use tauri::Listener;
         let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
         let listener = harness
@@ -10687,9 +10835,9 @@ mod tests {
             .expect("the pump reports the end of the stream")
             .unwrap();
         harness._app.unlisten(listener);
-        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(payload["sessionId"], harness.request.session_id);
-        payload["cause"].as_str().expect("a typed cause").to_owned()
+        let payload: NativeTerminalStreamEndedPayload = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload.session_id, harness.request.session_id);
+        payload
     }
 
     #[tokio::test]
@@ -10700,22 +10848,29 @@ mod tests {
         let original = std::mem::replace(&mut harness._output, closed);
         let close = async move { drop(original) };
         assert_eq!(
-            stream_end_cause(&harness, close).await,
-            "daemonDisconnected"
+            stream_end(&harness, close).await.cause,
+            NativeTerminalStreamEndCause::DaemonDisconnected
         );
     }
 
     #[tokio::test]
-    async fn an_exit_frame_ends_the_stream_with_the_exited_cause() {
+    async fn an_exit_frame_ends_the_stream_with_its_code_and_reason() {
+        use ferryx_daemon_client::daemon::protocol::ExitReason;
         let harness = DirectRenderHarness::new(vec![]);
         let exit = DaemonStreamMessage::Exit {
             session_id: harness.request.session_id.clone().into(),
-            exit_code: Some(0),
+            exit_code: Some(1),
+            exit_reason: Some(ExitReason::OomKilled),
             incarnation: None,
         };
         let output = harness._output.clone();
         let send = async move { output.send(exit).await.unwrap() };
-        assert_eq!(stream_end_cause(&harness, send).await, "exited");
+        let end = stream_end(&harness, send).await;
+        assert_eq!(end.cause, NativeTerminalStreamEndCause::Exited);
+        assert_eq!(
+            (end.exit_code, end.exit_reason),
+            (Some(1), Some(ExitReason::OomKilled))
+        );
     }
 
     #[tokio::test]

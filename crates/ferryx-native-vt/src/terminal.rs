@@ -26,7 +26,7 @@ use super::queries::{
     query_total_rows,
 };
 use super::render_pass::capture_render_snapshot;
-use super::search::{search_grid, search_with_ghostty};
+use super::search::{search_grid, search_regex, search_with_ghostty};
 use super::selection;
 use super::selection::{
     apply_mouse_gesture, clear_selection, create_selection_gesture, has_selection, line_text_at,
@@ -255,7 +255,7 @@ impl NativeTerminal {
         self.context.write_pty_buffer.lock().clone()
     }
 
-    /// Opts this terminal into OSC 7501 program status reports, OSC 133 prompt starts and
+    /// Opts this terminal into OSC 7501 program status reports, OSC 133 shell integration and
     /// full-reset events, delivered synchronously to `sink` from inside `feed`.
     ///
     /// Off by default. Once enabled, libghostty answers the `OSC 7501 ; ?` support query
@@ -265,7 +265,17 @@ impl NativeTerminal {
         &mut self,
         sink: impl FnMut(super::program_status::ProgramStatusEvent) + Send + 'static,
     ) -> Result<(), NativeTerminalError> {
-        super::program_status::register(self.handle, &self.context, Box::new(sink))
+        super::program_status::register(self.handle, &self.context, Box::new(sink), true)
+    }
+
+    /// Opts this terminal into OSC 133 shell integration and full-reset events only. Unlike
+    /// [`Self::enable_program_status`] it answers no query, so any number of engines may use it
+    /// for one PTY. The two share one sink: the later call replaces the earlier sink.
+    pub fn enable_shell_integration(
+        &mut self,
+        sink: impl FnMut(super::program_status::ProgramStatusEvent) + Send + 'static,
+    ) -> Result<(), NativeTerminalError> {
+        super::program_status::register(self.handle, &self.context, Box::new(sink), false)
     }
 
     /// Drops every program status event while `muted` (for seed and gap replay). The support
@@ -656,6 +666,22 @@ impl NativeTerminal {
         case_sensitive: bool,
     ) -> Result<Vec<(u16, u16, u16)>, NativeTerminalError> {
         search_with_ghostty(self.handle, query, case_sensitive)
+    }
+
+    /// Search for a regular expression. Matches have the shape `search_grid` returns; a pattern
+    /// that does not compile is [`NativeTerminalError::InvalidSearchPattern`].
+    pub fn search_regex(
+        &self,
+        pattern: &str,
+        case_sensitive: bool,
+    ) -> Result<Vec<(u16, u16, u16)>, NativeTerminalError> {
+        search_regex(
+            self.handle,
+            self.cols()?,
+            self.total_rows()?,
+            pattern,
+            case_sensitive,
+        )
     }
 }
 
@@ -2403,6 +2429,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn search_regex_matches_logical_lines_and_honours_case() {
+        let cases: [(u16, &str, &str, bool, GridMatches); 10] = [
+            (
+                40,
+                "Error 42\r\nerror 7",
+                r"error \d+",
+                true,
+                vec![(1, 0, 6)],
+            ),
+            (
+                40,
+                "Error 42\r\nerror 7",
+                r"error \d+",
+                false,
+                vec![(0, 0, 7), (1, 0, 6)],
+            ),
+            (40, "a.c abc", r"a\.c", true, vec![(0, 0, 2)]),
+            // Anchors belong to the line, not to the screen or its blank cells.
+            (40, "ab\r\nxab\r\nab c", "^ab$", true, vec![(0, 0, 1)]),
+            // Empty matches have nothing to show.
+            (40, "axxb", "x*", true, vec![(0, 1, 2)]),
+            // A wide glyph covers both of its cells.
+            (40, "한국 ab", "국 a", true, vec![(0, 2, 5)]),
+            // Soft-wrapped rows are one line; a match ends at the row it starts on.
+            (4, "abcdefab", "c.*a", true, vec![(0, 2, 3)]),
+            (4, "abcdefab", "ab", true, vec![(0, 0, 1), (1, 2, 3)]),
+            (5, "abcd한국대", "한.", true, vec![(1, 0, 3)]),
+            (4, "abcd\r\nefgh", "d.*e", true, vec![]),
+        ];
+        for (cols, text, pattern, case_sensitive, expected) in cases {
+            let mut terminal = NativeTerminal::new(cols, 5).unwrap();
+            terminal.feed_str(text).unwrap();
+            assert_eq!(
+                terminal.search_regex(pattern, case_sensitive).unwrap(),
+                expected,
+                "{pattern:?} in {text:?} at {cols} columns"
+            );
+        }
+    }
+
+    #[test]
+    fn search_regex_refuses_a_pattern_that_does_not_compile() {
+        let terminal = NativeTerminal::new(10, 5).unwrap();
+        assert!(matches!(
+            terminal.search_regex("(", false),
+            Err(crate::NativeTerminalError::InvalidSearchPattern(_))
+        ));
     }
 
     #[test]

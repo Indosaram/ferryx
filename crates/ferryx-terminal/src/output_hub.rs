@@ -35,7 +35,10 @@ const _: () = assert!(
             * crate::session::pty_reader::READ_BUFFER
         <= 10 * 1024 * 1024
 );
-pub type ExitStatusSlot = Arc<RwLock<Option<i32>>>;
+/// Stands in the output where some of it was missed.
+const GAP_SEAM: &[u8] = b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
+/// How a session's process ended; `None` until something records it.
+pub type ExitStatusSlot = Arc<RwLock<Option<crate::session::SessionExit>>>;
 pub type TerminalAlertPublisher =
     Arc<dyn Fn(&str, super::screen_mirror::TerminalAlerts) + Send + Sync>;
 
@@ -1283,6 +1286,18 @@ impl SessionHub {
         }
     }
 
+    /// Output before the next sequence is missing, and every full attach says so until the program
+    /// redraws the whole screen.
+    fn note_missing_history(&mut self) {
+        let floor = self.buffer.next_sequence().max(1);
+        self.buffer.gap_floor = floor;
+        self.replay_gap = Some(ReplayGap {
+            requested_after_sequence: floor.saturating_sub(1),
+            available_from_sequence: floor,
+        });
+        self.history_incomplete = true;
+    }
+
     /// Whether a full replay still carries output lost to a gap. It stops doing so once the
     /// screen was redrawn, or once retention evicted past the gap floor: the lost output then
     /// lies before the replay's start like any other evicted output. Without the second case a
@@ -2119,10 +2134,10 @@ impl TerminalOutputHub {
         }
     }
 
-    /// Records how a session's process ended. `None` is an unknown status, not a success.
-    pub fn record_exit(&self, session_id: &str, code: Option<i32>) {
+    /// Records how a session's process ended.
+    pub fn record_exit(&self, session_id: &str, exit: crate::session::SessionExit) {
         if let Some(status) = self.exit_status(session_id) {
-            *status.write() = code;
+            *status.write() = Some(exit);
         }
     }
 
@@ -2130,6 +2145,7 @@ impl TerminalOutputHub {
     pub fn exit_code(&self, session_id: &str) -> Option<i32> {
         self.exit_status(session_id)
             .and_then(|status| *status.read())
+            .and_then(|exit| exit.code)
     }
 
     pub fn exit_status(&self, session_id: &str) -> Option<ExitStatusSlot> {
@@ -2217,7 +2233,6 @@ impl TerminalOutputHub {
     pub fn publish_gap(&self, session_id: &str) -> Option<OutputChunk> {
         let session_hub = self.sessions.read().get(session_id).cloned()?;
         let mut hub = session_hub.write();
-        const GAP_SEAM: &[u8] = b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
         let sequence = hub.buffer.push(GAP_SEAM.to_vec())?.sequence;
         // Retained text coalesces across chunks; output after the seam starts its own record so
         // retention past the gap floor stays addressable by sequence.
@@ -3129,14 +3144,7 @@ impl TerminalOutputHub {
         let Some(session_hub) = self.sessions.read().get(session_id).cloned() else {
             return false;
         };
-        let mut hub = session_hub.write();
-        let floor = hub.buffer.next_sequence().max(1);
-        hub.buffer.gap_floor = floor;
-        hub.replay_gap = Some(ReplayGap {
-            requested_after_sequence: floor.saturating_sub(1),
-            available_from_sequence: floor,
-        });
-        hub.history_incomplete = true;
+        session_hub.write().note_missing_history();
         true
     }
 
@@ -3496,11 +3504,18 @@ mod tests {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
+    fn exited(code: i32) -> crate::session::SessionExit {
+        crate::session::SessionExit {
+            code: Some(code),
+            reason: crate::ExitReason::NormalExit,
+        }
+    }
+
     #[test]
     fn output_registration_preserves_a_fast_child_exit() {
         let hub = TerminalOutputHub::default();
         let status = hub.begin_exit_status("fast-child");
-        hub.record_exit("fast-child", Some(37));
+        hub.record_exit("fast-child", exited(37));
         drop(status);
         let _output = hub.register_session("fast-child");
         assert_eq!(hub.exit_code("fast-child"), Some(37));
@@ -3510,26 +3525,26 @@ mod tests {
     fn new_pty_lifetime_forgets_the_previous_exit() {
         let hub = TerminalOutputHub::default();
         let previous = hub.begin_exit_status("reused-id");
-        hub.record_exit("reused-id", Some(37));
+        hub.record_exit("reused-id", exited(37));
         let _current = hub.begin_exit_status("reused-id");
         let _output = hub.register_session("reused-id");
         assert_eq!(hub.exit_code("reused-id"), None);
-        hub.record_exit("reused-id", Some(9));
+        hub.record_exit("reused-id", exited(9));
         assert_eq!(hub.exit_code("reused-id"), Some(9));
-        assert_eq!(*previous.read(), Some(37));
+        assert_eq!(*previous.read(), Some(exited(37)));
     }
 
     #[test]
     fn late_attach_retains_exit_across_many_other_exits() {
         let hub = TerminalOutputHub::default();
         let output = hub.register_session("late");
-        hub.record_exit("late", Some(37));
+        hub.record_exit("late", exited(37));
         assert!(!hub.end_session("late"));
         drop(output);
         for index in 0..300 {
             let id = format!("other-{index}");
             let output = hub.register_session(&id);
-            hub.record_exit(&id, Some(1));
+            hub.record_exit(&id, exited(1));
             hub.remove_session(&id);
             drop(output);
         }
@@ -3538,7 +3553,7 @@ mod tests {
             .subscribe_with_screen_mirror_for_owner("late", None, false)
             .expect("late attach");
         assert!(!hub.has_session("late"));
-        assert_eq!(*status.read(), Some(37));
+        assert_eq!(*status.read(), Some(exited(37)));
         drop(status);
         let _next = hub.begin_exit_status("next");
         assert!(!hub.exits.lock().contains_key("late"));
@@ -3706,7 +3721,7 @@ mod tests {
         let hub = TerminalOutputHub::default();
         let _output = hub.register_session("adopted");
         let status = hub.begin_exit_status("adopted");
-        *status.write() = Some(7);
+        *status.write() = Some(exited(7));
         drop(status);
         assert_eq!(hub.exit_code("adopted"), Some(7));
     }

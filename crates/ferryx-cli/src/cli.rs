@@ -3755,6 +3755,10 @@ pub fn run_account_cli(command: AccountCliCommand) -> Result<(), AccountCliError
 /// Environment variable carrying an install key to `ferryx-cli up` (never argv).
 pub const INSTALL_KEY_ENV: &str = "FERRYX_INSTALL_KEY";
 
+/// Where a missing install key comes from, appended to the errors about one.
+const INSTALL_KEY_SOURCE: &str =
+    "create a key in the Ferryx app (Settings > Remote > Add machine > Install command)";
+
 /// `ferryx-cli up` exit codes (machine onboarding contract).
 pub const UP_EXIT_OK: i32 = 0;
 pub const UP_EXIT_OTHER: i32 = 1;
@@ -3973,13 +3977,16 @@ where
                 )
             })?;
             normalized(line).map(Some).ok_or_else(|| {
-                UpCliError::usage("INSTALL_KEY_MISSING", "--key-stdin read an empty line")
+                UpCliError::usage(
+                    "INSTALL_KEY_MISSING",
+                    format!("--key-stdin read an empty line; {INSTALL_KEY_SOURCE}"),
+                )
             })
         }
         UpKeySource::Env => env_key.and_then(normalized).map(Some).ok_or_else(|| {
             UpCliError::usage(
                 "INSTALL_KEY_MISSING",
-                format!("--key-env needs a non-empty {INSTALL_KEY_ENV}"),
+                format!("--key-env needs a non-empty {INSTALL_KEY_ENV}; {INSTALL_KEY_SOURCE}"),
             )
         }),
         UpKeySource::Default => Ok(env_key.and_then(normalized)),
@@ -4017,6 +4024,37 @@ pub fn enrolled_to_origin(
     record.account_origin.trim_end_matches('/') == origin.trim_end_matches('/')
 }
 
+/// What `up` prints while it waits: the code, and where in the app the owner approves it. Only a
+/// request that carries an email hint is listed under "Waiting for approval"; any other one has to
+/// be looked up by its code.
+fn approval_instructions(
+    request: &crate::account::enroll_client::MachineRequestClientResponse,
+    origin: &str,
+    email: Option<&str>,
+) -> String {
+    let (signed_in, step) = match email {
+        Some(email) => (
+            format!(" as {email}"),
+            "Settings > Remote and approve this machine under \"Waiting for approval\"",
+        ),
+        None => (
+            String::new(),
+            "Settings > Remote > Add machine > Approve a machine and enter the code",
+        ),
+    };
+    format!(
+        "Approve this machine: {}\n\
+         Code: {}\n\
+         On a computer signed in to Ferryx{signed_in}, open {step}.\n\
+         No computer signed in? Press Ctrl-C, run `ferryx-cli account login --email <email> \
+         --origin {origin}` to approve from an email link, then run this command again.\n\
+         Waiting for approval (expires in {} minutes)...",
+        request.verification_uri_complete,
+        request.user_code,
+        request.expires_in.div_ceil(60),
+    )
+}
+
 /// The approved enrollment code, and the approving owner's account session when the service
 /// sent one.
 async fn wait_for_machine_approval(
@@ -4031,12 +4069,7 @@ async fn wait_for_machine_approval(
     let request = create_machine_request(origin, email, name)
         .await
         .map_err(|error| up_error_from_enroll(origin, &error))?;
-    eprintln!(
-        "Approve this machine: {}",
-        request.verification_uri_complete
-    );
-    eprintln!("Code: {}", request.user_code);
-    eprintln!("Waiting for approval...");
+    eprintln!("{}", approval_instructions(&request, origin, email));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(request.expires_in);
     let mut interval = approval_poll_interval(request.interval);
     loop {
@@ -4054,7 +4087,7 @@ async fn wait_for_machine_approval(
             Ok(MachineRequestPoll::Denied) => {
                 return Err(UpCliError::new(
                     "MACHINE_REQUEST_DENIED",
-                    "the account owner denied this machine",
+                    "the account owner denied this machine\n  If that was a mistake, run `ferryx-cli up` again and have the owner approve the new code.",
                     UP_EXIT_DENIED,
                 ))
             }
@@ -4067,7 +4100,10 @@ async fn wait_for_machine_approval(
         if std::time::Instant::now() >= deadline {
             return Err(UpCliError::new(
                 "MACHINE_REQUEST_EXPIRED",
-                "the approval request expired before it was approved",
+                format!(
+                    "the approval request expired before it was approved{}",
+                    billing::APPROVAL_EXPIRED_STEP
+                ),
                 UP_EXIT_APPROVAL_EXPIRED,
             ));
         }
@@ -9025,6 +9061,30 @@ mod tests {
         let mapped = up_error_from_enroll("https://relay.example", &used);
         assert_eq!(mapped.exit_code, UP_EXIT_KEY_REJECTED);
         assert_eq!(mapped.code, "INSTALL_KEY_USED");
+    }
+
+    #[test]
+    fn approval_instructions_point_at_the_screen_that_lists_the_request() {
+        let request = crate::account::enroll_client::MachineRequestClientResponse {
+            device_code: "device-secret".into(),
+            user_code: "ABCD-2345".into(),
+            verification_uri: "https://relay.example/approve".into(),
+            verification_uri_complete: "https://relay.example/approve?code=ABCD-2345".into(),
+            expires_in: 900,
+            interval: 3,
+        };
+        let origin = "https://relay.example";
+        let by_code = approval_instructions(&request, origin, None);
+        assert!(by_code.contains("/approve?code=ABCD-2345"));
+        assert!(by_code.contains("--origin https://relay.example"));
+        assert!(by_code.contains("Add machine > Approve a machine"));
+        assert!(!by_code.contains("under \"Waiting for approval\""));
+        assert!(by_code.contains("15 minutes"));
+        assert!(!by_code.contains("device-secret"));
+
+        let listed = approval_instructions(&request, origin, Some("owner@example.com"));
+        assert!(listed.contains("owner@example.com"));
+        assert!(listed.contains("under \"Waiting for approval\""));
     }
 
     #[test]

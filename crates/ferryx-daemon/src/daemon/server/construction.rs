@@ -184,7 +184,6 @@ impl DaemonServer {
             ),
         );
         handover_manager.guard_pane_writes(Arc::clone(&pane_continuity));
-        handover_manager.guard_scrollback(Arc::clone(terminal_service.output_hub()));
         let workspace_views = Arc::new(
             crate::daemon::pane_continuity::view::WorkspaceViewService::new(Arc::clone(
                 &pane_continuity,

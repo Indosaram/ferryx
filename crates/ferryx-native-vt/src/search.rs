@@ -3,6 +3,8 @@
 use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
 
+use regex::{Regex, RegexBuilder};
+
 #[path = "search_matching.rs"]
 mod matching;
 
@@ -286,6 +288,40 @@ impl LinePrefilter {
     }
 }
 
+/// Append the glyphs of one screen row to `cells`, and the `(row, first column, last column)`
+/// each one covers to `spans`.
+fn read_row_glyphs(
+    handle: NonNull<GhosttyTerminalImpl>,
+    cols: u16,
+    row: usize,
+    cells: &mut Vec<String>,
+    spans: &mut Vec<(u16, u16, u16)>,
+) -> Result<(), NativeTerminalError> {
+    for col in 0..cols {
+        let (text, wide) = read_cell_text_and_wide(handle, col, row as u32)?;
+        if text.is_empty() {
+            // A spacer is no glyph of its own: a tail widens the glyph before it, and a
+            // head only fills the row before a wide glyph that wrapped.
+            if wide == CellWide::SpacerTail {
+                if let Some(span) = spans.last_mut() {
+                    span.2 = col;
+                }
+            }
+            continue;
+        }
+        cells.push(text);
+        spans.push((row as u16, col, col));
+    }
+    Ok(())
+}
+
+/// The match over glyphs `start..=end`, cut to the row it starts on.
+fn match_on_start_row(spans: &[(u16, u16, u16)], start: usize, end: usize) -> (u16, u16, u16) {
+    let (row, first, _) = spans[start];
+    let on_row = spans[start..=end].partition_point(|span| span.0 == row);
+    (row, first, spans[start + on_row - 1].2)
+}
+
 pub(crate) fn search_grid_range(
     handle: NonNull<GhosttyTerminalImpl>,
     cols: u16,
@@ -299,21 +335,7 @@ pub(crate) fn search_grid_range(
     let mut cells = Vec::with_capacity(cols as usize);
     let mut spans: Vec<(u16, u16, u16)> = Vec::with_capacity(cols as usize);
     for row in start_row..end_row {
-        for col in 0..cols {
-            let (text, wide) = read_cell_text_and_wide(handle, col, row as u32)?;
-            if text.is_empty() {
-                // A spacer is no glyph of its own: a tail widens the glyph before it, and a
-                // head only fills the row before a wide glyph that wrapped.
-                if wide == CellWide::SpacerTail {
-                    if let Some(span) = spans.last_mut() {
-                        span.2 = col;
-                    }
-                }
-                continue;
-            }
-            cells.push(text);
-            spans.push((row as u16, col, col));
-        }
+        read_row_glyphs(handle, cols, row, &mut cells, &mut spans)?;
 
         let starts = if row + 1 < end_row && screen_row_wraps(handle, row as u32)? {
             // Every cell holds at least one byte, so a match never needs more cells than the
@@ -323,9 +345,7 @@ pub(crate) fn search_grid_range(
             cells.len()
         };
         let report_match = |start: usize, end: usize| {
-            let (row, first, _) = spans[start];
-            let on_row = spans[start..=end].partition_point(|span| span.0 == row);
-            matches.push((row, first, spans[start + on_row - 1].2));
+            matches.push(match_on_start_row(&spans, start, end));
         };
         matching::for_each_match(
             &cells,
@@ -338,6 +358,87 @@ pub(crate) fn search_grid_range(
         spans.drain(..starts);
     }
     Ok(())
+}
+
+/// Match `regex` against each logical line (rows joined by soft wraps) of `start_row..end_row`.
+/// Trailing blanks are no part of the line, so `$` matches after its last glyph.
+fn search_regex_range(
+    handle: NonNull<GhosttyTerminalImpl>,
+    cols: u16,
+    start_row: usize,
+    end_row: usize,
+    regex: &Regex,
+    matches: &mut Vec<(u16, u16, u16)>,
+) -> Result<(), NativeTerminalError> {
+    let mut cells = Vec::with_capacity(cols as usize);
+    let mut spans: Vec<(u16, u16, u16)> = Vec::with_capacity(cols as usize);
+    for row in start_row..end_row {
+        read_row_glyphs(handle, cols, row, &mut cells, &mut spans)?;
+        if row + 1 < end_row && screen_row_wraps(handle, row as u32)? {
+            continue;
+        }
+        let line = cells.concat();
+        // Byte offset in `line` where each glyph ends.
+        let ends: Vec<usize> = cells
+            .iter()
+            .scan(0, |end, cell| {
+                *end += cell.len();
+                Some(*end)
+            })
+            .collect();
+        for found in regex.find_iter(line.trim_end_matches(' ')) {
+            // `x*` also matches between glyphs, where there is nothing to show.
+            if found.is_empty() {
+                continue;
+            }
+            let start = ends.partition_point(|end| *end <= found.start());
+            let end = ends.partition_point(|end| *end < found.end());
+            matches.push(match_on_start_row(&spans, start, end));
+        }
+        cells.clear();
+        spans.clear();
+    }
+    Ok(())
+}
+
+/// Screen row ranges of the logical lines that `line_could_match` accepts, read from the bulk
+/// plain text. Empty without reading any line when `screen_could_match` refuses the whole text.
+/// `None` when the text does not line up with the grid, so every row has to be searched.
+fn candidate_line_ranges(
+    handle: NonNull<GhosttyTerminalImpl>,
+    total_rows: usize,
+    row_count: usize,
+    screen_could_match: impl Fn(&str) -> bool,
+    line_could_match: impl Fn(&str) -> bool,
+) -> Option<Vec<(usize, usize)>> {
+    let unwrapped_bytes = format_plain_text(handle, true).ok()?;
+    let wrapped_bytes = format_plain_text(handle, false).ok()?;
+    let unwrapped_str = std::str::from_utf8(&unwrapped_bytes).ok()?;
+    let wrapped_str = std::str::from_utf8(&wrapped_bytes).ok()?;
+    let mut candidates = Vec::new();
+    if unwrapped_str.is_empty() || !screen_could_match(unwrapped_str) {
+        return Some(candidates);
+    }
+    let wrapped_lines: Vec<&str> = wrapped_str.split('\n').collect();
+    if wrapped_lines.len() > total_rows {
+        return None;
+    }
+    let mut row = 0usize;
+    for logical in unwrapped_str.split('\n') {
+        let start_row = row;
+        let mut rest = logical;
+        loop {
+            rest = rest.strip_prefix(*wrapped_lines.get(row)?)?;
+            row += 1;
+            if rest.is_empty() {
+                break;
+            }
+        }
+        if start_row < row_count && line_could_match(logical) {
+            candidates.push((start_row, row.min(row_count)));
+        }
+    }
+    (row == wrapped_lines.len()).then_some(candidates)
 }
 
 /// Find every match as `(screen row, first column, last column)`, both columns inclusive and
@@ -366,71 +467,22 @@ pub fn search_grid(
     let mut matches = Vec::new();
 
     if let Some(prefilter) = LinePrefilter::new(&normalized_query, case_sensitive) {
-        if let (Ok(unwrapped_bytes), Ok(wrapped_bytes)) = (
-            format_plain_text(handle, true),
-            format_plain_text(handle, false),
-        ) {
-            if let (Ok(unwrapped_str), Ok(wrapped_str)) = (
-                std::str::from_utf8(&unwrapped_bytes),
-                std::str::from_utf8(&wrapped_bytes),
-            ) {
-                if unwrapped_str.is_empty() || !prefilter.could_match(unwrapped_str) {
-                    return Ok(matches);
-                }
-                let wrapped_lines: Vec<&str> = wrapped_str.split('\n').collect();
-                let unwrapped_lines: Vec<&str> = unwrapped_str.split('\n').collect();
-                if wrapped_lines.len() <= total_rows {
-                    let mut candidate_ranges: Vec<(usize, usize)> = Vec::new();
-                    let mut r = 0usize;
-                    let mut aligned = true;
-                    for logical in &unwrapped_lines {
-                        if r >= wrapped_lines.len() {
-                            aligned = false;
-                            break;
-                        }
-                        let start_r = r;
-                        let mut rest = *logical;
-                        loop {
-                            let row_text = wrapped_lines[r];
-                            if let Some(after) = rest.strip_prefix(row_text) {
-                                rest = after;
-                                r += 1;
-                                if rest.is_empty() {
-                                    break;
-                                }
-                                if r >= wrapped_lines.len() {
-                                    aligned = false;
-                                    break;
-                                }
-                            } else {
-                                aligned = false;
-                                break;
-                            }
-                        }
-                        if !aligned {
-                            break;
-                        }
-                        let end_r = r;
-                        if start_r < row_count && prefilter.could_match(logical) {
-                            candidate_ranges.push((start_r, end_r.min(row_count)));
-                        }
-                    }
-                    if aligned && r == wrapped_lines.len() {
-                        for (start_r, end_r) in candidate_ranges {
-                            search_grid_range(
-                                handle,
-                                cols,
-                                start_r,
-                                end_r,
-                                &normalized_query,
-                                case_sensitive,
-                                &mut matches,
-                            )?;
-                        }
-                        return Ok(matches);
-                    }
-                }
+        let could_match = |text: &str| prefilter.could_match(text);
+        if let Some(ranges) =
+            candidate_line_ranges(handle, total_rows, row_count, could_match, could_match)
+        {
+            for (start_row, end_row) in ranges {
+                search_grid_range(
+                    handle,
+                    cols,
+                    start_row,
+                    end_row,
+                    &normalized_query,
+                    case_sensitive,
+                    &mut matches,
+                )?;
             }
+            return Ok(matches);
         }
     }
 
@@ -443,6 +495,39 @@ pub fn search_grid(
         case_sensitive,
         &mut matches,
     )?;
+    Ok(matches)
+}
+
+/// Find every non-empty match of a regular expression, reported the way [`search_grid`] reports
+/// its matches. Rows joined by a soft wrap are one line; a match never spans two lines.
+pub fn search_regex(
+    handle: NonNull<GhosttyTerminalImpl>,
+    cols: u16,
+    total_rows: usize,
+    pattern: &str,
+    case_sensitive: bool,
+) -> Result<Vec<(u16, u16, u16)>, NativeTerminalError> {
+    let regex = RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|error| NativeTerminalError::InvalidSearchPattern(error.to_string()))?;
+    let mut matches = Vec::new();
+    if pattern.is_empty() || cols == 0 || total_rows == 0 {
+        return Ok(matches);
+    }
+
+    let row_count = total_rows.min(usize::from(u16::MAX) + 1);
+    let ranges = candidate_line_ranges(
+        handle,
+        total_rows,
+        row_count,
+        |_| true,
+        |line| regex.is_match(line.trim_end_matches(' ')),
+    )
+    .unwrap_or_else(|| vec![(0, row_count)]);
+    for (start_row, end_row) in ranges {
+        search_regex_range(handle, cols, start_row, end_row, &regex, &mut matches)?;
+    }
     Ok(matches)
 }
 

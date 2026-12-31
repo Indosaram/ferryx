@@ -244,6 +244,7 @@ async fn local_split_reliability_conflicting_fingerprint_reuse_is_rejected_witho
                 rows: 24,
                 shell: None,
             },
+            None,
             envelope,
             epoch,
         )

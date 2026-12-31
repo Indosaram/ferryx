@@ -60,10 +60,10 @@ pub fn glyph_key_hash(text: &str, bold: bool, italic: bool) -> u64 {
 }
 
 /// Slots that fit an atlas of `dimension` whatever order and mix of narrow and wide glyphs
-/// arrive in: every glyph is one cell tall and at most two cells wide.
+/// arrive in: every glyph is one cell tall and at most `max_glyph_cells` wide.
 fn worst_case_slots(dimension: u32, config: &RendererConfig) -> usize {
     let rows = dimension / config.cell_height_px;
-    let per_row = (dimension + 1) / (config.cell_width_px * 2 + 1);
+    let per_row = (dimension + 1) / (config.cell_width_px * config.theme.max_glyph_cells() + 1);
     rows as usize * per_row as usize
 }
 
@@ -155,8 +155,8 @@ pub struct PreparedGlyph {
 }
 
 impl PreparedGlyph {
-    pub fn new(key: GlyphKey, is_wide: bool, config: &RendererConfig) -> Self {
-        let width = config.cell_width_px * if is_wide { 2 } else { 1 };
+    pub fn new(key: GlyphKey, cells: u32, config: &RendererConfig) -> Self {
+        let width = config.cell_width_px * cells;
         let height = config.cell_height_px;
         let raster = if key.text.is_empty() || key.text.chars().all(char::is_whitespace) {
             None
@@ -190,10 +190,10 @@ pub struct PreparedGlyphs {
 }
 
 impl PreparedGlyphs {
-    pub fn add(&mut self, key: GlyphKey, is_wide: bool, config: &RendererConfig) {
+    pub fn add(&mut self, key: GlyphKey, cells: u32, config: &RendererConfig) {
         if !self.by_key.contains_key(&key) {
             self.by_key.insert(key.clone(), self.ordered.len());
-            self.ordered.push(PreparedGlyph::new(key, is_wide, config));
+            self.ordered.push(PreparedGlyph::new(key, cells, config));
         }
     }
 
@@ -467,7 +467,7 @@ impl GlyphAtlas {
         text: &str,
         bold: bool,
         italic: bool,
-        is_wide: bool,
+        cells: u32,
         config: &RendererConfig,
         queue: &wgpu::Queue,
     ) -> Result<Option<AtlasEntry>, NativeTerminalError> {
@@ -483,7 +483,7 @@ impl GlyphAtlas {
             bold,
             italic,
         };
-        self.insert_prepared(&PreparedGlyph::new(key, is_wide, config), queue)
+        self.insert_prepared(&PreparedGlyph::new(key, cells, config), queue)
     }
 
     /// Empty is successful absence; Full is typed LimitExceeded, never a missing glyph.
@@ -814,7 +814,7 @@ mod tests {
         };
 
         let mask_entry = atlas
-            .get_or_insert("A", false, false, false, &config, &gpu.queue)
+            .get_or_insert("A", false, false, 1, &config, &gpu.queue)
             .unwrap()
             .expect("must insert 'A'");
         assert!(
@@ -825,7 +825,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             let color_entry = atlas
-                .get_or_insert("😺", false, false, true, &config, &gpu.queue)
+                .get_or_insert("😺", false, false, 2, &config, &gpu.queue)
                 .unwrap()
                 .expect("must insert '😺'");
             assert!(color_entry.is_color, "'😺' should be a color entry");
@@ -859,7 +859,7 @@ mod tests {
             theme: RendererTheme::default(),
         };
         let first = atlas
-            .get_or_insert("a0", false, false, false, &config, &gpu.queue)
+            .get_or_insert("a0", false, false, 1, &config, &gpu.queue)
             .unwrap()
             .expect("first insert must succeed");
         let generation_after_first = atlas.generation;
@@ -869,7 +869,7 @@ mod tests {
         let mut saw_overflow = false;
         for i in 1..20_000u32 {
             if atlas
-                .get_or_insert(&format!("a{i}"), false, false, false, &config, &gpu.queue)
+                .get_or_insert(&format!("a{i}"), false, false, 1, &config, &gpu.queue)
                 .is_err()
             {
                 saw_overflow = true;
@@ -894,7 +894,7 @@ mod tests {
         atlas.clear();
         assert!(
             atlas
-                .get_or_insert("a0", false, false, false, &config, &gpu.queue)
+                .get_or_insert("a0", false, false, 1, &config, &gpu.queue)
                 .unwrap()
                 .is_some(),
             "insert after clear must succeed"
@@ -919,7 +919,7 @@ mod tests {
             theme: RendererTheme::default(),
         };
         let before = atlas.stats(&config).entry_count;
-        let result = atlas.get_or_insert("\u{10FFFD}", false, false, false, &config, &gpu.queue);
+        let result = atlas.get_or_insert("\u{10FFFD}", false, false, 1, &config, &gpu.queue);
         assert!(
             result.unwrap().is_none(),
             "all-zero raster must return None"

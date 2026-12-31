@@ -413,6 +413,7 @@ fn scroll_behavior_serde_wire_contract_matches_frontend_payloads() {
     let top_json = r#"{"type":"top"}"#;
     let bottom_json = r#"{"type":"bottom"}"#;
     let row_json = r#"{"type":"row","offset":5}"#;
+    let prompt_json = r#"{"type":"prompt","delta":-1}"#;
 
     // When: deserializing from JSON wire representation
     let delta: NativeTerminalScrollBehavior =
@@ -425,6 +426,8 @@ fn scroll_behavior_serde_wire_contract_matches_frontend_payloads() {
         serde_json::from_str(bottom_json).expect("deserialize bottom");
     let row: NativeTerminalScrollBehavior =
         serde_json::from_str(row_json).expect("deserialize row");
+    let prompt: NativeTerminalScrollBehavior =
+        serde_json::from_str(prompt_json).expect("deserialize prompt");
 
     // Then: correct variants and viewport mapping
     assert_eq!(delta, NativeTerminalScrollBehavior::Delta { rows: 3 });
@@ -441,6 +444,9 @@ fn scroll_behavior_serde_wire_contract_matches_frontend_payloads() {
 
     assert_eq!(row, NativeTerminalScrollBehavior::Row { offset: 5 });
     assert_eq!(row.to_scroll_viewport(), ScrollViewport::Row(5));
+
+    assert_eq!(prompt, NativeTerminalScrollBehavior::Prompt { delta: -1 });
+    assert_eq!(prompt.to_scroll_viewport(), ScrollViewport::Prompt(-1));
 
     // Regressive externally-tagged format {"Delta":{"rows":3}} without "type" field must fail deserialization
     let regressive_delta_json = r#"{"Delta":{"rows":3}}"#;
@@ -524,17 +530,26 @@ async fn selection_and_search_boundaries_reject_detached_and_unattached_sessions
 
     // Search on attached session finds match coordinates
     let search_receipt =
-        search_attached_native_terminal(&state, session_id, "selection-needle-xyz", true)
+        search_attached_native_terminal(&state, session_id, "selection-needle-xyz", true, false)
             .expect("attached search succeeds");
     assert_eq!(search_receipt.total_matches, 1);
     assert_eq!(search_receipt.matches[0].row, 0);
     assert_eq!(search_receipt.matches[0].start_col, 6);
     assert_eq!(search_receipt.matches[0].end_col, 25);
 
-    let absent_search = search_attached_native_terminal(&state, session_id, "nonexistent", true)
-        .expect("absent search succeeds");
+    let absent_search =
+        search_attached_native_terminal(&state, session_id, "nonexistent", true, false)
+            .expect("absent search succeeds");
     assert_eq!(absent_search.total_matches, 0);
     assert!(absent_search.matches.is_empty());
+
+    // The regex flag decides whether the same query is a pattern or literal text.
+    for (regex, total_matches) in [(true, 1), (false, 0)] {
+        let receipt =
+            search_attached_native_terminal(&state, session_id, "needle-[xyz]+", true, regex)
+                .expect("attached search succeeds");
+        assert_eq!(receipt.total_matches, total_matches, "regex={regex}");
+    }
 
     let scroll_res = scroll_attached_native_terminal(
         &state,
@@ -555,7 +570,7 @@ async fn selection_and_search_boundaries_reject_detached_and_unattached_sessions
         Err(NativeTerminalError::SessionDetached(_))
     ));
     assert!(matches!(
-        search_attached_native_terminal(&state, session_id, "foo", true),
+        search_attached_native_terminal(&state, session_id, "foo", true, false),
         Err(NativeTerminalError::SessionDetached(_))
     ));
     assert!(matches!(

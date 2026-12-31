@@ -46,9 +46,9 @@ pub(crate) use ferryx_terminal_runtime::ipc_terminal::{
     is_plausible_absolute_cwd, is_plausible_session_cwd_text, is_retryable_paired_transport_error,
     is_usable_terminal_cwd, is_windows_remote_path, list_terminal_sessions,
     map_remote_agent_launch_error, paired_remote_startup, paired_resume_startup,
-    paired_spawn_epoch, paired_spawn_needs_preflight_projects, qa_pinned_shell,
-    register_pending_create, require_agent_launch, require_setup_command,
-    require_terminal_continue, resolve_paired_spawn_target, resolve_spawn_cwd,
+    paired_spawn_epoch, paired_spawn_needs_preflight_projects, profile_shell_startup,
+    qa_pinned_shell, register_pending_create, require_agent_launch, require_setup_command,
+    require_shell_env, require_terminal_continue, resolve_paired_spawn_target, resolve_spawn_cwd,
     select_requested_cwd, send_paired_create_session, should_attempt_paired_workspace_recovery,
     should_reconcile_create_error, spawn_dimension, spawn_epoch, split_stage_deadline,
     split_wire_epoch, strip_paired_remote_prefix, terminal_agent_launch_to_machine_startup,
@@ -465,6 +465,7 @@ pub fn start_managed_pump_token<R: Runtime>(
                             | Ok(DaemonStreamMessage::Mail { .. }) => {}
                             Ok(DaemonStreamMessage::Exit {
                                 exit_code,
+                                exit_reason,
                                 incarnation,
                                 ..
                             }) => {
@@ -478,6 +479,7 @@ pub fn start_managed_pump_token<R: Runtime>(
                                     &app,
                                     &session_id_clone,
                                     exit_code,
+                                    exit_reason,
                                     incarnation.map(|value| value.into_owned()),
                                     Some(epoch.to_string()),
                                 );
@@ -575,6 +577,7 @@ pub fn start_managed_pump_token<R: Runtime>(
                 | Some(DaemonStreamMessage::Mail { .. }) => {}
                 Some(DaemonStreamMessage::Exit {
                     exit_code,
+                    exit_reason,
                     incarnation,
                     ..
                 }) => {
@@ -588,6 +591,7 @@ pub fn start_managed_pump_token<R: Runtime>(
                         &app,
                         &session_id_clone,
                         exit_code,
+                        exit_reason,
                         incarnation.map(|value| value.into_owned()),
                         Some(epoch.to_string()),
                     );
@@ -787,6 +791,7 @@ fn emit_terminal_exit<R: Runtime>(
     app: &AppHandle<R>,
     session_id: &str,
     exit_code: Option<i32>,
+    exit_reason: Option<crate::terminal::ExitReason>,
     incarnation: Option<String>,
     daemon_epoch: Option<String>,
 ) {
@@ -796,6 +801,7 @@ fn emit_terminal_exit<R: Runtime>(
             session_id: session_id.to_string(),
             state: TerminalLifecycleState::Exited,
             exit_code,
+            exit_reason,
             reason: None,
             incarnation,
             daemon_epoch,
@@ -851,6 +857,11 @@ pub async fn cmd_terminal_spawn_operation(
                     IpcErrorCode::InvalidArgument,
                     "Prepare requires a local shell workspace and request identity",
                 ));
+            }
+            // Refuse before anything is prepared: a refusal at the create stage would leave a
+            // prepared identity for the caller to reconcile.
+            if profile_shell_startup()?.is_some() {
+                require_shell_env(daemon_client.supports_shell_env().await)?;
             }
             let deadline = split_stage_deadline(remaining_ms, STAGE_CREATE_OR_STATUS_MAX_MS)?;
             let identity = daemon_client
@@ -1022,7 +1033,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             crate::daemon::protocol::STAGE_CREATE_OR_STATUS_MAX_MS,
         )?;
         let result = daemon_client
-            .create_local_split_until(prepared, deadline)
+            .create_local_split_with_startup_until(prepared, profile_shell_startup()?, deadline)
             .await?;
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         ferryx_daemon::daemon::qa_split_producers::record_and_emit_split_create(
@@ -1112,6 +1123,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         session_id: session_id.clone(),
         state: TerminalLifecycleState::Started,
         exit_code: None,
+        exit_reason: None,
         reason: None,
         incarnation: None,
         daemon_epoch: None,
@@ -2391,6 +2403,7 @@ mod tests {
             .send(DaemonStreamMessage::Exit {
                 session_id: std::borrow::Cow::Owned(session.clone()),
                 exit_code: Some(0),
+                exit_reason: None,
                 incarnation: None,
             })
             .await
@@ -2460,6 +2473,7 @@ mod tests {
             .send(DaemonStreamMessage::Exit {
                 session_id: std::borrow::Cow::Owned(session.clone()),
                 exit_code: Some(0),
+                exit_reason: None,
                 incarnation: Some(std::borrow::Cow::Borrowed("incarnation-under-test")),
             })
             .await

@@ -5,6 +5,7 @@
 mod error;
 
 pub mod admission_store;
+pub mod command_finish;
 pub mod foreground;
 pub mod metrics;
 pub mod output_hub;

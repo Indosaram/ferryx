@@ -392,7 +392,10 @@ async fn test_lifecycle_poll_interval_is_relaxed_and_event_driven() {
     .expect("session should exit and be removed from registry");
     assert_eq!(
         session.state(),
-        PtySessionState::Exited { code: Some(42) },
+        PtySessionState::Exited {
+            code: Some(42),
+            reason: ExitReason::NormalExit,
+        },
         "exit code must be accurately captured"
     );
     assert!(session.is_reaped(), "child process must be reaped");
@@ -413,10 +416,34 @@ async fn natural_child_exit_auto_removes_session_and_records_exit_code() {
     wait_for_session_removal(&manager, &session_id).await;
     assert_eq!(
         session.state(),
-        PtySessionState::Exited { code: Some(7) },
+        PtySessionState::Exited {
+            code: Some(7),
+            reason: ExitReason::NormalExit,
+        },
         "natural exit must be reaped and persisted in lifecycle state"
     );
     assert!(session.is_reaped(), "child handle must be reaped");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_child_killed_from_outside_records_the_signal() {
+    let manager = PtyManager::new();
+    let mut cmd = test_shell();
+    cmd.arg("-c");
+    cmd.arg("kill -KILL $$");
+
+    let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn");
+    let session = manager.get_session(&session_id).expect("session");
+
+    wait_for_session_removal(&manager, &session_id).await;
+    assert!(matches!(
+        session.state(),
+        PtySessionState::Exited {
+            reason: ExitReason::Signalled { signal: 9 },
+            ..
+        }
+    ));
 }
 
 // The POSIX `sleep 30` keep-alive is what gives close a live child to kill; cmd.exe exits at once.
@@ -434,7 +461,13 @@ async fn explicit_close_kills_reaps_and_removes_session() {
     manager.close_session(&session_id).await.expect("close");
 
     assert!(!manager.has_session(&session_id));
-    assert!(matches!(session.state(), PtySessionState::Exited { .. }));
+    assert!(matches!(
+        session.state(),
+        PtySessionState::Exited {
+            reason: ExitReason::UserClosed,
+            ..
+        }
+    ));
     assert!(session.is_reaped(), "explicit close must reap the child");
 }
 
@@ -547,6 +580,13 @@ async fn dropped_output_receiver_still_cleans_reader_and_session() {
     wait_for_session_removal(&manager, &session_id).await;
     assert!(session.is_reader_finished(), "reader task must finish");
     assert!(session.is_reaped(), "receiver-drop cleanup must reap child");
+    assert!(matches!(
+        session.state(),
+        PtySessionState::Exited {
+            reason: ExitReason::Crashed,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
@@ -593,7 +633,10 @@ async fn interrupt_signal_targets_foreground_pty_process_group() {
     wait_for_session_removal(&manager, &session_id).await;
     assert_eq!(
         session.state(),
-        PtySessionState::Exited { code: Some(7) },
+        PtySessionState::Exited {
+            code: Some(7),
+            reason: ExitReason::NormalExit,
+        },
         "the child's INT handler ended it"
     );
 }

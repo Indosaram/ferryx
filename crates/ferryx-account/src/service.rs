@@ -1801,7 +1801,7 @@ pub async fn approve_guide_page(
     };
     let key = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>"#;
     let body = format!(
-        r#"{shown}<p>Open Ferryx on a computer where you are signed in and go to Settings, Remote. The new computer is listed under Waiting for approval.</p>
+        r#"{shown}<p>Open Ferryx on a computer where you are signed in and go to Settings, Remote. If the new computer is not listed under Waiting for approval, choose Add machine, Approve a machine, and enter its code.</p>
 <p class="hint">Approve it only if the code there matches the one on the new computer.</p>"#
     );
     axum::response::Html(approval_document(

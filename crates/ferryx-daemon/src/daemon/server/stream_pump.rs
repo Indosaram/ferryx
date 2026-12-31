@@ -1011,11 +1011,13 @@ impl DaemonServer {
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    // A local PTY records its exit status before its output closes; `None` means
-                    // the status is unknown (closed by request, adopted child, remote session).
+                    // A local PTY records how it ended before its output closes; a remote session's
+                    // owner does not say.
+                    let exit = exit_status.as_ref().and_then(|status| *status.read());
                     let msg = DaemonStreamMessage::Exit {
                         session_id: Cow::Borrowed(&session_id),
-                        exit_code: exit_status.as_ref().and_then(|status| *status.read()),
+                        exit_code: exit.and_then(|exit| exit.code),
+                        exit_reason: exit.map(|exit| exit.reason),
                         incarnation: incarnation.as_deref().map(Cow::Borrowed),
                     };
                     frame_buf.clear();

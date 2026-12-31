@@ -83,6 +83,7 @@ describe("contracts/notification-wire-vectors.json", () => {
     const settings: NotificationSettings = vectors.notificationSettings as NotificationSettings;
     expect(settings.enabled).toBe(true);
     expect(settings.attentionFrame).toBe(true);
+    expect(settings.notifyOnFinish).toBe(false);
     expect(settings.includeMailInDockBadge).toBe(false);
     expect(settings.phoneFinishedMode).toBe("longTurns");
     expect(settings.phoneLoudness).toEqual({

@@ -5,10 +5,10 @@ use std::sync::Weak;
 
 use super::atlas::{glyph_key_hash, GlyphAtlas, GlyphKey, PreparedGlyphs};
 use super::pipeline::{GlyphInstance, RectInstance};
-use super::types::{RendererConfig, SelectionSnapshot};
+use super::types::{RendererConfig, SelectionSnapshot, MAX_LIGATURE_CELLS};
 use crate::cursor::CursorVisualStyle;
 use crate::error::NativeTerminalError;
-use crate::snapshot::{CellSnapshot, CellWide, RenderSnapshot};
+use crate::snapshot::{CellSnapshot, CellText, CellWide, RenderSnapshot};
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
@@ -69,43 +69,98 @@ fn visible_glyph(cell: &CellSnapshot) -> bool {
         && !cell.invisible
 }
 
-fn visible_glyph_cells(snapshot: &RenderSnapshot) -> impl Iterator<Item = &CellSnapshot> {
-    snapshot
-        .grid
-        .iter()
-        .take(snapshot.rows as usize)
-        .flat_map(|row| row.iter().take(snapshot.cols as usize))
-        .filter(|c| visible_glyph(c))
+/// Characters fonts join into programming ligatures.
+fn joins_ligature(cell: &CellSnapshot) -> bool {
+    cell.wide == CellWide::Narrow
+        && !cell.invisible
+        && matches!(cell.text.as_bytes(), [byte] if b"!#$%&*+-./:;<=>?@\\^_|~".contains(byte))
 }
 
+/// Number of cells, from `col` on, that one glyph draws: 1, or the length of a same-styled
+/// operator run when ligatures are on. A run never crosses the cursor or a selection edge, so
+/// each of them keeps its own colors.
+fn glyph_run_len(
+    cells: &[CellSnapshot],
+    col: usize,
+    row: u16,
+    snapshot: &RenderSnapshot,
+    selection: Option<&SelectionSnapshot>,
+    config: &RendererConfig,
+) -> usize {
+    let cursor_at = |col: usize| {
+        snapshot.cursor.visible && snapshot.cursor.y == row && snapshot.cursor.x as usize == col
+    };
+    let selected =
+        |col: usize| selection.is_some_and(|selection| selection.contains_cell(col as u16, row));
+    let first = &cells[col];
+    if !config.theme.ligatures || !joins_ligature(first) || cursor_at(col) {
+        return 1;
+    }
+    let end = cells
+        .len()
+        .min(snapshot.cols as usize)
+        .min(col + MAX_LIGATURE_CELLS as usize);
+    1 + (col + 1..end)
+        .take_while(|&next| {
+            let cell = &cells[next];
+            joins_ligature(cell)
+                && !cursor_at(next)
+                && selected(next) == selected(col)
+                && (cell.fg, cell.bg) == (first.fg, first.bg)
+                && (cell.bold, cell.italic) == (first.bold, first.italic)
+                && (cell.inverse, cell.faint) == (first.inverse, first.faint)
+        })
+        .count()
+}
+
+fn run_text(cells: &[CellSnapshot]) -> CellText {
+    match cells {
+        [cell] => cell.text.clone(),
+        _ => {
+            let text: String = cells.iter().map(|cell| cell.text.as_str()).collect();
+            CellText::from(text)
+        }
+    }
+}
+
+/// Cells the glyph of a run occupies.
+fn glyph_cells(cells: &[CellSnapshot]) -> u32 {
+    if cells[0].wide == CellWide::Wide {
+        2
+    } else {
+        cells.len() as u32
+    }
+}
+
+/// Rasterizes every glyph the frame draws, from the same runs `build_row_instances` forms.
 pub fn prepare_visible_glyphs(
     snapshot: &RenderSnapshot,
+    selection: Option<&SelectionSnapshot>,
     config: &RendererConfig,
 ) -> PreparedGlyphs {
     let mut prepared = PreparedGlyphs::default();
-    for cell in visible_glyph_cells(snapshot) {
-        prepared.add(
-            GlyphKey {
-                text: cell.text.clone(),
-                bold: cell.bold,
-                italic: cell.italic,
-            },
-            cell.wide == CellWide::Wide,
-            config,
-        );
+    for (row, cells) in (0..snapshot.rows).zip(&snapshot.grid) {
+        let mut col = 0;
+        while col < cells.len().min(snapshot.cols as usize) {
+            if !visible_glyph(&cells[col]) {
+                col += 1;
+                continue;
+            }
+            let len = glyph_run_len(cells, col, row, snapshot, selection, config);
+            let run = &cells[col..col + len];
+            prepared.add(
+                GlyphKey {
+                    text: run_text(run),
+                    bold: run[0].bold,
+                    italic: run[0].italic,
+                },
+                glyph_cells(run),
+                config,
+            );
+            col += len;
+        }
     }
     prepared
-}
-
-/// Live-glyph identities of the visible glyphs that occupy a slot in `atlas`. After a frame
-/// completes, that is every visible glyph whose raster is not empty.
-pub fn resident_visible_glyph_hashes<'a>(
-    snapshot: &'a RenderSnapshot,
-    atlas: &'a GlyphAtlas,
-) -> impl Iterator<Item = u64> + 'a {
-    visible_glyph_cells(snapshot)
-        .filter(|c| atlas.get_entry(&c.text, c.bold, c.italic).is_some())
-        .map(|c| glyph_key_hash(&c.text, c.bold, c.italic))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -277,10 +332,16 @@ pub(crate) fn build_row_instances_impl(
     let mut decorations = Vec::new();
     let mut glyph_instances = Vec::new();
     let (cell_w, cell_h) = (config.cell_width_px as f32, config.cell_height_px as f32);
-    let row_cells = snapshot.grid.get(row as usize);
+    let row_cells = snapshot
+        .grid
+        .get(row as usize)
+        .map(|cells| cells.as_slice())
+        .unwrap_or_default();
+    // Columns below this one are already covered by the glyph of an earlier run.
+    let mut next_glyph_col = 0;
 
     for col in 0..snapshot.cols {
-        let cell = row_cells.and_then(|r| r.get(col as usize));
+        let cell = row_cells.get(col as usize);
         let (px_x, px_y) = (col as f32 * cell_w, row as f32 * cell_h);
 
         let mut bg_color = cell
@@ -315,7 +376,9 @@ pub(crate) fn build_row_instances_impl(
                 fg_color[3],
             ];
         }
+        let mut default_bg = cell.is_none_or(|c| c.bg.is_none() && !c.inverse);
         if selection.is_some_and(|s| s.contains_cell(col, row)) {
+            default_bg = false;
             bg_color = config.theme.selection_background;
             fg_color = config.theme.selection_foreground;
         }
@@ -329,8 +392,16 @@ pub(crate) fn build_row_instances_impl(
         };
 
         if is_cursor && effective_cursor_style == CursorVisualStyle::Block {
+            default_bg = false;
             bg_color = config.theme.cursor;
             fg_color = config.theme.cursor_accent;
+        }
+        if default_bg {
+            bg_color = config.theme.default_fill();
+        } else if config.theme.is_translucent() {
+            // Only the default background is translucent; a selection color may carry alpha that
+            // an opaque surface ignores.
+            bg_color[3] = 1.0;
         }
 
         push_bg_rect(
@@ -378,22 +449,26 @@ pub(crate) fn build_row_instances_impl(
                 });
             }
 
-            if visible_glyph(c) {
-                let is_wide = c.wide == CellWide::Wide;
+            let start = col as usize;
+            if start >= next_glyph_col && visible_glyph(c) {
+                let len = glyph_run_len(row_cells, start, row, snapshot, selection, config);
+                next_glyph_col = start + len;
+                let run = &row_cells[start..next_glyph_col];
+                let (text, width) = (run_text(run), glyph_cells(run));
                 let entry = match prepared {
                     Some(prepared) => atlas.insert_prepared(
                         prepared.get(&GlyphKey {
-                            text: c.text.clone(),
+                            text: text.clone(),
                             bold: c.bold,
                             italic: c.italic,
                         }),
                         queue,
                     ),
-                    None => atlas.get_or_insert(&c.text, c.bold, c.italic, is_wide, config, queue),
+                    None => atlas.get_or_insert(&text, c.bold, c.italic, width, config, queue),
                 }?;
                 if let Some(entry) = entry {
                     if let Some(hashes) = glyph_hashes_out.as_mut() {
-                        hashes.push(glyph_key_hash(&c.text, c.bold, c.italic));
+                        hashes.push(glyph_key_hash(&text, c.bold, c.italic));
                     }
                     glyph_instances.push(GlyphInstance {
                         rect: [px_x, px_y, entry.width as f32, entry.height as f32],

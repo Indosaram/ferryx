@@ -8,7 +8,8 @@ use super::sys::ffi::{ghostty_terminal_get, ghostty_terminal_scroll_viewport};
 use super::sys::types::{
     GhosttyTerminalImpl, GhosttyTerminalScrollViewport, GhosttyTerminalScrollViewportValue,
     GhosttyTerminalScrollbar, GHOSTTY_SCROLL_VIEWPORT_BOTTOM, GHOSTTY_SCROLL_VIEWPORT_DELTA,
-    GHOSTTY_SCROLL_VIEWPORT_ROW, GHOSTTY_SCROLL_VIEWPORT_TOP, GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+    GHOSTTY_SCROLL_VIEWPORT_DELTA_PROMPT, GHOSTTY_SCROLL_VIEWPORT_ROW, GHOSTTY_SCROLL_VIEWPORT_TOP,
+    GHOSTTY_TERMINAL_DATA_SCROLLBAR,
 };
 
 /// Requested viewport movement.
@@ -18,6 +19,9 @@ pub enum ScrollViewport {
     Bottom,
     Delta(isize),
     Row(usize),
+    /// Jumps this many OSC 133 prompts; negative is towards older prompts. Does nothing when the
+    /// shell sent no marks or the alternate screen is showing.
+    Prompt(isize),
 }
 
 /// Scrollbar dimensions in full-screen row coordinates.
@@ -45,6 +49,10 @@ pub fn scroll_viewport(handle: NonNull<GhosttyTerminalImpl>, behavior: ScrollVie
         ScrollViewport::Row(row) => GhosttyTerminalScrollViewport {
             tag: GHOSTTY_SCROLL_VIEWPORT_ROW,
             value: GhosttyTerminalScrollViewportValue { row },
+        },
+        ScrollViewport::Prompt(delta_prompt) => GhosttyTerminalScrollViewport {
+            tag: GHOSTTY_SCROLL_VIEWPORT_DELTA_PROMPT,
+            value: GhosttyTerminalScrollViewportValue { delta_prompt },
         },
     };
 

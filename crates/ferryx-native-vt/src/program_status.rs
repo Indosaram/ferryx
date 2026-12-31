@@ -1,8 +1,10 @@
-//! Opt-in OSC 7501 program status, OSC 133 prompt start and full reset callbacks.
+//! Opt-in OSC 7501 program status, OSC 133 shell integration and full reset callbacks.
 //!
 //! Nothing here is registered by default: a terminal without
 //! `NativeTerminal::enable_program_status` drops every report and leaves the
 //! `OSC 7501 ; ?` support query unanswered, so at most one engine per PTY claims support.
+//! `NativeTerminal::enable_shell_integration` delivers only the OSC 133 and reset events and
+//! claims nothing.
 
 use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
@@ -15,7 +17,8 @@ use super::sys::constants::{
     GHOSTTY_PROGRAM_STATUS_KIND_QUESTION, GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED,
     GHOSTTY_PROGRAM_STATUS_STATE_CLEAR, GHOSTTY_PROGRAM_STATUS_STATE_DONE,
     GHOSTTY_PROGRAM_STATUS_STATE_ERROR, GHOSTTY_PROGRAM_STATUS_STATE_IDLE,
-    GHOSTTY_PROGRAM_STATUS_STATE_WORKING, GHOSTTY_SEMANTIC_PROMPT_PROMPT_CONTINUATION,
+    GHOSTTY_PROGRAM_STATUS_STATE_WORKING, GHOSTTY_SEMANTIC_PROMPT_COMMAND_END,
+    GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START, GHOSTTY_SEMANTIC_PROMPT_PROMPT_CONTINUATION,
     GHOSTTY_SEMANTIC_PROMPT_PROMPT_RIGHT, GHOSTTY_SEMANTIC_PROMPT_PROMPT_SECONDARY,
     GHOSTTY_SEMANTIC_PROMPT_PROMPT_START, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
     GHOSTTY_TERMINAL_OPT_RESET, GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
@@ -80,10 +83,15 @@ pub enum PromptKind {
 pub enum ProgramStatusEvent {
     Report(ProgramStatusReport),
     PromptStart(PromptKind),
+    /// OSC 133;C: a command started running. `command` is the command line when the shell sent
+    /// one, else empty; it is untrusted program text.
+    OutputStart { command: String },
+    /// OSC 133;D: the command ended. `exit_code` is `None` when the shell sent none.
+    CommandEnd { exit_code: Option<i32> },
     Reset,
 }
 
-/// Receiver of program status events. Called synchronously from inside `feed`.
+/// Receiver of [`ProgramStatusEvent`]s. Called synchronously from inside `feed`.
 pub type ProgramStatusSink = Box<dyn FnMut(ProgramStatusEvent) + Send>;
 
 const CALLBACK_OPTIONS: [c_int; 3] = [
@@ -92,16 +100,20 @@ const CALLBACK_OPTIONS: [c_int; 3] = [
     GHOSTTY_TERMINAL_OPT_RESET,
 ];
 
-/// Stores `sink` and registers the program status, semantic prompt and reset callbacks.
+type CallbackOption = (c_int, *const c_void, &'static str);
+
+/// Stores `sink` and registers the semantic prompt and reset callbacks, plus the program status
+/// callback when `program_status` is set.
 ///
 /// On failure every callback is unregistered again and the sink is dropped.
 pub(super) fn register(
     handle: NonNull<GhosttyTerminalImpl>,
     ctx: &TerminalContext,
     sink: ProgramStatusSink,
+    program_status: bool,
 ) -> Result<(), NativeTerminalError> {
     *ctx.program_status_sink.lock() = Some(sink);
-    let callbacks: [(c_int, *const c_void, &'static str); 3] = [
+    let shell_integration: [CallbackOption; 2] = [
         (
             GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
             terminal_semantic_prompt_callback as *const c_void,
@@ -112,13 +124,13 @@ pub(super) fn register(
             terminal_reset_callback as *const c_void,
             "set(OPT_RESET)",
         ),
-        (
-            GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
-            terminal_program_status_callback as *const c_void,
-            "set(OPT_PROGRAM_STATUS)",
-        ),
     ];
-    for (option, callback, context) in callbacks {
+    let program_status = program_status.then_some((
+        GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
+        terminal_program_status_callback as *const c_void,
+        "set(OPT_PROGRAM_STATUS)",
+    ));
+    for (option, callback, context) in shell_integration.into_iter().chain(program_status) {
         // SAFETY: Category: Foreign Option Configuration.
         // Invariant: handle is a live terminal; callback is an extern "C" fn matching the
         // option's documented function type; userdata already points to the pinned context.
@@ -260,7 +272,7 @@ unsafe extern "C" fn terminal_program_status_callback(
     );
 }
 
-/// C callback for OSC 133 shell integration events; only prompt starts are delivered.
+/// C callback for OSC 133 shell integration events. Input starts (`133;B`) are not delivered.
 unsafe extern "C" fn terminal_semantic_prompt_callback(
     _terminal: GhosttyTerminal,
     userdata: *mut c_void,
@@ -275,15 +287,23 @@ unsafe extern "C" fn terminal_semantic_prompt_callback(
     };
     // SAFETY: libghostty passes a valid event that lives for the duration of this call.
     let raw = unsafe { &*event };
-    if raw.size < std::mem::size_of::<GhosttyTerminalSemanticPrompt>()
-        || raw.kind != GHOSTTY_SEMANTIC_PROMPT_PROMPT_START
-    {
+    if raw.size < std::mem::size_of::<GhosttyTerminalSemanticPrompt>() {
         return;
     }
-    deliver(
-        ctx,
-        ProgramStatusEvent::PromptStart(prompt_kind_from_c(raw.prompt_kind)),
-    );
+    let event = match raw.kind {
+        GHOSTTY_SEMANTIC_PROMPT_PROMPT_START => {
+            ProgramStatusEvent::PromptStart(prompt_kind_from_c(raw.prompt_kind))
+        }
+        GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START => ProgramStatusEvent::OutputStart {
+            // SAFETY: The event's strings are valid for the duration of this call.
+            command: unsafe { owned_string(raw.command) },
+        },
+        GHOSTTY_SEMANTIC_PROMPT_COMMAND_END => ProgramStatusEvent::CommandEnd {
+            exit_code: raw.has_exit_code.then_some(raw.exit_code),
+        },
+        _ => return,
+    };
+    deliver(ctx, event);
 }
 
 /// C callback for a full reset (RIS, `ESC c`), called after the clear-all report.
@@ -426,5 +446,84 @@ mod tests {
             take(&events),
             vec![ProgramStatusEvent::PromptStart(PromptKind::Primary)]
         );
+    }
+
+    #[test]
+    fn osc_133_command_start_and_end_are_delivered() {
+        let (mut terminal, events) = enabled_terminal();
+        terminal
+            .feed(b"\x1b]133;B\x07\x1b]133;C;cmdline_url=ls%20-la\x07")
+            .unwrap();
+        terminal.feed(b"\x1b]133;D;-1\x07\x1b]133;D\x07").unwrap();
+        assert_eq!(
+            take(&events),
+            vec![
+                ProgramStatusEvent::OutputStart {
+                    command: "ls -la".to_string(),
+                },
+                ProgramStatusEvent::CommandEnd {
+                    exit_code: Some(-1),
+                },
+                ProgramStatusEvent::CommandEnd { exit_code: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn shell_integration_alone_delivers_marks_but_never_claims_program_status() {
+        let mut terminal = NativeTerminal::new(80, 24).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        terminal
+            .enable_shell_integration(move |event| sink_events.lock().unwrap().push(event))
+            .unwrap();
+        terminal.feed(QUERY).unwrap();
+        terminal.feed(WORKING_REPORT).unwrap();
+        terminal.feed(b"\x1b]133;D;0\x07").unwrap();
+        assert!(terminal.buffered_pty_writes().is_empty());
+        assert_eq!(
+            take(&events),
+            vec![ProgramStatusEvent::CommandEnd { exit_code: Some(0) }]
+        );
+    }
+
+    #[test]
+    fn viewport_jumps_between_osc_133_prompts() {
+        let mut terminal = NativeTerminal::new(80, 2).unwrap();
+        // Four prompts with two output lines each: prompt rows 0, 3, 6 and 9.
+        for command in 0..4 {
+            if command > 0 {
+                terminal.feed(b"\r\n").unwrap();
+            }
+            terminal
+                .feed(
+                    format!(
+                        "\x1b]133;A\x07$ \x1b]133;B\x07cmd-{command}\r\n\x1b]133;C\x07out\r\nout"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        }
+        let mut jump = |delta| {
+            terminal
+                .scroll_viewport(crate::ScrollViewport::Prompt(delta))
+                .unwrap();
+            terminal.render_snapshot().unwrap().row_text(0)
+        };
+        assert!(jump(-1).contains("cmd-3"));
+        assert!(jump(-1).contains("cmd-2"));
+        assert!(jump(-2).contains("cmd-0"));
+        assert!(jump(1).contains("cmd-1"));
+    }
+
+    #[test]
+    fn prompt_jump_without_marks_leaves_the_viewport_alone() {
+        let mut terminal = NativeTerminal::new(80, 2).unwrap();
+        terminal.feed(b"one\r\ntwo\r\nthree\r\nfour").unwrap();
+        let before = terminal.scrollbar().unwrap();
+        terminal
+            .scroll_viewport(crate::ScrollViewport::Prompt(-1))
+            .unwrap();
+        assert_eq!(terminal.scrollbar().unwrap(), before);
     }
 }

@@ -4,8 +4,8 @@ use crate::session::PtySessionExport;
 #[cfg(unix)]
 use crate::session::PtySessionSnapshot;
 use crate::{
-    session::{ChildExitWatch, PtySessionConfig},
-    ClosePurpose, PtyError, PtySession, PtySessionState, TerminalSignal,
+    session::{ChildExitWatch, PtySessionConfig, SessionExit},
+    ClosePurpose, ExitReason, PtyError, PtySession, PtySessionState, TerminalSignal,
 };
 use parking_lot::{Mutex, RwLock};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize, PtySystem};
@@ -1994,25 +1994,18 @@ impl PtyManager {
                     }
 
                     match session.poll_exit_code() {
-                        Ok(Some(code)) => {
+                        // Reaped with no code: an adopted child on a host that reports none.
+                        Ok(code) if code.is_some() || session.is_reaped() => {
                             tearing_down.insert(key);
                             let m = manager.clone();
                             tokio::spawn(async move {
-                                m.finalize_natural_exit(&session_id, Some(code)).await;
-                            });
-                        }
-                        // Gone with no readable status (an adopted child this daemon cannot reap).
-                        Ok(None) if session.is_reaped() => {
-                            tearing_down.insert(key);
-                            let m = manager.clone();
-                            tokio::spawn(async move {
-                                m.finalize_natural_exit(&session_id, None).await;
+                                m.finalize_natural_exit(&session_id).await;
                             });
                         }
                         // An exported session belongs to the successor: the predecessor's receiver
                         // going away must not end the child it handed over. A session handed back is
                         // re-checked when `resume_paused_readers` wakes the watcher.
-                        Ok(None)
+                        Ok(_)
                             if session.output_receiver_closed()
                                 && !session.is_pause_requested() =>
                         {
@@ -2026,7 +2019,10 @@ impl PtyManager {
                             tearing_down.insert(key);
                             let m = manager.clone();
                             tokio::spawn(async move {
-                                if let Err(error) = m.close_session(&session_id).await {
+                                if let Err(error) = m
+                                    .close_session_for(&session_id, ClosePurpose::OutputLost)
+                                    .await
+                                {
                                     tracing::warn!(
                                         "PTY receiver-drop cleanup failed for {}: {}",
                                         session_id,
@@ -2037,7 +2033,7 @@ impl PtyManager {
                         }
                         // The reader's EOF alone ends nothing: a child that closed its terminal and keeps
                         // running is reported when it exits, with its own status.
-                        Ok(None) => match exit_signalled.get(&key) {
+                        Ok(_) => match exit_signalled.get(&key) {
                             Some(at) if at.elapsed() < EXIT_REAP_RETRY_WINDOW => reap_retry = true,
                             // Signalled but still not collectable (a Windows child whose real exit
                             // code is STILL_ACTIVE): keep looking, slowly.
@@ -2045,7 +2041,7 @@ impl PtyManager {
                             None => exit_poll |= exit_polled.contains(&key),
                         },
                         Err(error) => {
-                            session.mark_failed(error.to_string());
+                            session.mark_failed(error.to_string(), ExitReason::Unknown);
                             // Tearing the session down: give the master up so the console host can
                             // flush, then end the reader with the cancellation as the bounded fallback.
                             session.close_io();
@@ -2157,14 +2153,15 @@ impl PtyManager {
         })
     }
 
-    async fn finalize_natural_exit(&self, session_id: &str, code: Option<i32>) {
+    async fn finalize_natural_exit(&self, session_id: &str) {
         let Some(session) = self.get_session(session_id) else {
             return;
         };
         if !session.begin_closing() {
             return;
         }
-        tracing::info!(session_id, ?code, "PTY child exited on its own");
+        let exit = session.observed_exit();
+        tracing::info!(session_id, ?exit, "PTY child exited on its own");
 
         // The child has exited, so its stream is settling. Giving up the master lets the console
         // host flush whatever it still holds and exit, and the reader delivers that tail and ends on
@@ -2177,7 +2174,7 @@ impl PtyManager {
             tracing::warn!(session_id, %error, "PTY reader did not end after the shell exited");
             session.request_reader_stop();
         }
-        session.mark_exited(code);
+        session.mark_exited(exit);
         session.close_output();
         self.remove_from_registry(session_id);
         self.revoke_vault_capability(&session);
@@ -2500,6 +2497,16 @@ impl PtyManager {
             }
         };
 
+        // Settled before anything is signalled: a child already gone ended by itself.
+        let reason = if exit_code.is_some() || session.is_reaped() {
+            session.observed_exit().reason
+        } else {
+            match purpose {
+                ClosePurpose::Pane | ClosePurpose::Stop => ExitReason::UserClosed,
+                ClosePurpose::OutputLost => ExitReason::Crashed,
+            }
+        };
+
         // A stop ends the pane's whole tree. Read before anything is signalled: once the pane's
         // program exits, its children are re-parented and nothing links them to this pane any more.
         #[cfg(any(unix, windows))]
@@ -2591,14 +2598,17 @@ impl PtyManager {
         }
 
         if let Some(error) = first_error {
-            session.mark_failed(error.to_string());
+            session.mark_failed(error.to_string(), reason);
             session.close_output();
             self.remove_from_registry(session_id);
             self.revoke_vault_capability(&session);
             return Err(error);
         }
 
-        session.mark_exited(exit_code);
+        session.mark_exited(SessionExit {
+            code: exit_code,
+            reason,
+        });
         session.close_output();
         self.remove_from_registry(session_id);
         self.revoke_vault_capability(&session);
@@ -3862,7 +3872,13 @@ mod tests {
         let eof_at = tokio::time::Instant::now();
         await_removal(&manager, &session_id).await;
         let reported_after = eof_at.elapsed();
-        assert_eq!(session.state(), PtySessionState::Exited { code: Some(7) });
+        assert_eq!(
+            session.state(),
+            PtySessionState::Exited {
+                code: Some(7),
+                reason: ExitReason::NormalExit,
+            }
+        );
         let watch = match session.child_exit_watch() {
             ChildExitWatch::Event(_) => "event",
             ChildExitWatch::Exited => "exited",
@@ -3940,7 +3956,13 @@ mod tests {
         std::fs::write(&release, b"").expect("release the child");
         await_removal(&manager, &session_id).await;
         let _ = std::fs::remove_file(&release);
-        assert_eq!(session.state(), PtySessionState::Exited { code: Some(7) });
+        assert_eq!(
+            session.state(),
+            PtySessionState::Exited {
+                code: Some(7),
+                reason: ExitReason::NormalExit,
+            }
+        );
     }
 
     /// Repeated interruptions: fifty spawn/exit cycles, each of which empties the registry and so
@@ -3958,7 +3980,13 @@ mod tests {
                 .get_session(&session_id)
                 .expect("session registered");
             await_removal(&manager, &session_id).await;
-            assert_eq!(session.state(), PtySessionState::Exited { code: Some(7) });
+            assert_eq!(
+                session.state(),
+                PtySessionState::Exited {
+                    code: Some(7),
+                    reason: ExitReason::NormalExit,
+                }
+            );
         }
         let mut sessions = Vec::new();
         for _ in 0..50 {
@@ -3973,7 +4001,13 @@ mod tests {
         }
         for (session_id, session, _rx) in &sessions {
             await_removal(&manager, session_id).await;
-            assert_eq!(session.state(), PtySessionState::Exited { code: Some(7) });
+            assert_eq!(
+                session.state(),
+                PtySessionState::Exited {
+                    code: Some(7),
+                    reason: ExitReason::NormalExit,
+                }
+            );
         }
         assert_eq!(manager.session_count(), 0);
     }
@@ -4561,20 +4595,118 @@ mod tests {
         succ_pump.abort();
     }
 
-    /// An adopted child is never this daemon's child, so its wait status cannot be read. Its exit
-    /// used to be recorded as `Some(0)` - a success the shell may never have had. It must end as
-    /// `Exited { code: None }` (unknown), and the hub's Exit-frame source must report no code.
+    /// Whether this host reports the exit status of a process it is not the parent of: macOS
+    /// always, Linux since 6.15 (`PIDFD_INFO_EXIT`).
+    fn host_reports_foreign_exit_status() -> bool {
+        if cfg!(target_os = "macos") {
+            return true;
+        }
+        let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
+            return false;
+        };
+        let mut parts = release
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|part| part.parse::<u32>().unwrap_or(0));
+        (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (6, 15)
+    }
+
+    /// Waits until `manager` has finalized the exit of `session_id`.
+    async fn await_session_removed(manager: &PtyManager, session_id: &str) {
+        let removal = manager.removal_notify();
+        tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
+            loop {
+                let notified = removal.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !manager.has_session(session_id) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("the adopted shell's exit must be observed");
+    }
+
+    /// The successor is never the adopted shell's parent, so `waitpid` cannot tell it how the shell
+    /// ended, and every such exit used to lose its code. The code must reach the session state and
+    /// the hub, which the Exit frame and the pane banner read. A host that cannot report it must
+    /// say unknown, never a success.
     #[tokio::test]
-    async fn adopted_child_exit_is_unknown_not_success() {
+    async fn adopted_child_exit_code_survives_the_handover() {
+        for (script, code, reason) in [
+            ("read line; exit 3", 3, ExitReason::NormalExit),
+            ("read line; exit 0", 0, ExitReason::NormalExit),
+            (
+                "read line; kill -KILL $$",
+                1,
+                ExitReason::Signalled { signal: 9 },
+            ),
+        ] {
+            let predecessor = PtyManager::new();
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", script]);
+            let (session_id, _pred_rx) = predecessor.spawn(cmd, 80, 24).expect("spawn shell");
+            let export = predecessor
+                .export_session(&session_id)
+                .expect("export session");
+            let (master_fd, snapshot) = export.into_parts();
+
+            let successor_hub = Arc::new(TerminalOutputHub::new(4096));
+            let successor = PtyManager::new().with_output_hub(Arc::clone(&successor_hub));
+            successor
+                .expect_transferred_owner(snapshot.clone())
+                .expect("predecessor identity");
+            let _succ_rx = successor
+                .adopt_transferred_session(master_fd, snapshot)
+                .expect("adopt session");
+            let adopted = successor.get_session(&session_id).expect("adopted session");
+
+            successor
+                .write_input(&session_id, b"go\n")
+                .expect("release the shell");
+            await_session_removed(&successor, &session_id).await;
+
+            let reported = host_reports_foreign_exit_status();
+            let expected = reported.then_some(code);
+            assert_eq!(
+                adopted.state(),
+                PtySessionState::Exited {
+                    code: expected,
+                    reason: if reported {
+                        reason
+                    } else {
+                        ExitReason::Handover
+                    },
+                },
+                "{script}"
+            );
+            assert_eq!(successor_hub.exit_code(&session_id), expected, "{script}");
+            assert_eq!(
+                adopted.exit_signal().is_some(),
+                reported && reason != ExitReason::NormalExit,
+                "{script}"
+            );
+            // The predecessor is the real parent; it alone may reap the shell.
+            drop(predecessor);
+        }
+    }
+
+    /// A shell that was gone before the successor could watch it left no status behind: it must end
+    /// as unknown, not as the success an adopted exit was once recorded as.
+    #[tokio::test]
+    async fn adopted_child_gone_before_adoption_is_unknown_not_success() {
         let predecessor = PtyManager::new();
         let mut cmd = CommandBuilder::new("/bin/sh");
-        cmd.arg("-c");
-        cmd.arg("read line; exit 3");
+        cmd.args(["-c", "read line"]);
         let (session_id, _pred_rx) = predecessor.spawn(cmd, 80, 24).expect("spawn shell");
         let export = predecessor
             .export_session(&session_id)
             .expect("export session");
-        let (master_fd, snapshot) = export.into_parts();
+        let (master_fd, mut snapshot) = export.into_parts();
+        // No host hands out a PID this large, so nothing answers for it.
+        snapshot.pid = Some(999_999_999);
+        snapshot.pgid = None;
 
         let successor_hub = Arc::new(TerminalOutputHub::new(4096));
         let successor = PtyManager::new().with_output_hub(Arc::clone(&successor_hub));
@@ -4585,29 +4717,19 @@ mod tests {
             .adopt_transferred_session(master_fd, snapshot)
             .expect("adopt session");
         let adopted = successor.get_session(&session_id).expect("adopted session");
+        await_session_removed(&successor, &session_id).await;
 
-        let removal = successor.removal_notify();
-        successor
-            .write_input(&session_id, b"go\n")
-            .expect("release the shell");
-        tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
-            while successor.has_session(&session_id) {
-                let notified = removal.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if !successor.has_session(&session_id) {
-                    break;
-                }
-                notified.await;
+        assert_eq!(
+            adopted.state(),
+            PtySessionState::Exited {
+                code: None,
+                reason: ExitReason::Handover,
             }
-        })
-        .await
-        .expect("the adopted shell's exit must be observed");
-
-        assert_eq!(adopted.state(), PtySessionState::Exited { code: None });
+        );
         assert_eq!(successor_hub.exit_code(&session_id), None);
-        // The predecessor is the real parent; it alone may reap the shell.
-        drop(predecessor);
+        predecessor
+            .signal(&session_id, TerminalSignal::Kill)
+            .expect("end the shell");
     }
 
     /// Regression: closing an adopted session whose shell is running a foreground job.

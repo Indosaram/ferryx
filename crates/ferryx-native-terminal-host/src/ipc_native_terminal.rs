@@ -98,6 +98,8 @@ pub enum NativeTerminalScrollBehavior {
     Bottom,
     Delta { rows: isize },
     Row { offset: usize },
+    /// Jump this many OSC 133 shell prompts; negative is towards older prompts.
+    Prompt { delta: isize },
 }
 
 impl NativeTerminalScrollBehavior {
@@ -107,6 +109,7 @@ impl NativeTerminalScrollBehavior {
             Self::Bottom => ScrollViewport::Bottom,
             Self::Delta { rows } => ScrollViewport::Delta(*rows),
             Self::Row { offset } => ScrollViewport::Row(*offset),
+            Self::Prompt { delta } => ScrollViewport::Prompt(*delta),
         }
     }
 }
@@ -171,6 +174,8 @@ pub struct NativeTerminalCursorReceipt {
 #[serde(rename_all = "camelCase")]
 pub struct NativeTerminalMouseReceipt {
     pub mouse_tracking_enabled: bool,
+    /// This event released the left button on a selection, which copy-on-select copies.
+    pub selection_finished: bool,
     pub receipt: Option<NativeTerminalBoundsReceipt>,
 }
 
@@ -1973,6 +1978,19 @@ pub fn select_attached_native_terminal_with_mouse(
     state.with_session_terminal(session_id, |term| term.handle_mouse_gesture(event))
 }
 
+/// Whether `event`, already applied to the selection, released the left button on one. A plain
+/// click has cleared the selection by then.
+pub fn mouse_finished_selection(
+    state: &NativeTerminalSurfaceHostState,
+    session_id: &str,
+    event: &MouseEvent,
+) -> Result<bool, NativeTerminalError> {
+    if event.action != MouseAction::Release || event.button != Some(MouseButton::Left) {
+        return Ok(false);
+    }
+    state.with_session_terminal(session_id, |term| term.has_selection())
+}
+
 /// Scroll visible viewport for an attached native session.
 pub fn scroll_attached_native_terminal(
     state: &NativeTerminalSurfaceHostState,
@@ -2078,16 +2096,22 @@ pub fn memory_for_attached_native_terminal(
     state.with_session_terminal(session_id, |term| Ok(term.memory_usage()?.into()))
 }
 
-/// Search full-screen text grid for an attached native session.
+/// Search full-screen text grid for an attached native session. With `regex` the query is a
+/// regular expression instead of literal text.
 pub fn search_attached_native_terminal(
     state: &NativeTerminalSurfaceHostState,
     session_id: &str,
     query: &str,
     case_sensitive: bool,
+    regex: bool,
 ) -> Result<NativeTerminalSearchResult, NativeTerminalError> {
     require_attached_surface(state, session_id)?;
     state.with_session_history(session_id, |term| {
-        let raw_matches = term.search_grid(query, case_sensitive)?;
+        let raw_matches = if regex {
+            term.search_regex(query, case_sensitive)?
+        } else {
+            term.search_grid(query, case_sensitive)?
+        };
         let matches = raw_matches
             .into_iter()
             .map(|(row, start_col, end_col)| NativeTerminalSearchMatch {
@@ -4115,10 +4139,13 @@ pub async fn native_terminal_mouse<R: Runtime, L: DaemonLifecycle>(
         }
     }
 
+    let mut selection_finished = false;
     if perform_selection {
         if let Err(err) = select_attached_native_terminal_with_mouse(state, &session_id, &event) {
             return Err(IpcError::internal(err.to_string()));
         }
+        selection_finished = mouse_finished_selection(state, &session_id, &event)
+            .map_err(|err| IpcError::internal(err.to_string()))?;
 
         if event.action == MouseAction::Press
             && (cfg!(debug_assertions)
@@ -4222,6 +4249,7 @@ pub async fn native_terminal_mouse<R: Runtime, L: DaemonLifecycle>(
 
     Ok(NativeTerminalMouseReceipt {
         mouse_tracking_enabled: tracking,
+        selection_finished,
         receipt,
     })
 }
@@ -4638,7 +4666,7 @@ mod tests {
             "plain access is not a history read"
         );
 
-        search_attached_native_terminal(&state, "history", "history", false).unwrap();
+        search_attached_native_terminal(&state, "history", "history", false, false).unwrap();
         assert!(
             slot.history_read().now_or_never().is_some(),
             "search must wake the pump"
@@ -5625,6 +5653,54 @@ mod tests {
             size,
             timestamp_ns: None,
         }
+    }
+
+    #[test]
+    fn only_a_left_release_on_a_selection_finishes_it() {
+        let state = NativeTerminalSurfaceHostState::default();
+        let session_id = "copy-on-select";
+        state
+            .attach_test_session_for_liveness(session_id, 1, None)
+            .unwrap();
+        state
+            .with_session_terminal(session_id, |term| term.feed(b"hello world"))
+            .unwrap();
+        let size = MouseRendererSize {
+            screen_width: 800,
+            screen_height: 480,
+            cell_width: 10,
+            cell_height: 20,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        };
+        let finishes = |action, button, x| {
+            let event = MouseEvent {
+                action,
+                button: Some(button),
+                position: MousePosition { x, y: 10.0 },
+                ..test_mouse_event(Some(size))
+            };
+            select_attached_native_terminal_with_mouse(&state, session_id, &event).unwrap();
+            mouse_finished_selection(&state, session_id, &event).unwrap()
+        };
+        use MouseAction::{Motion, Press, Release};
+        use MouseButton::{Left, Right};
+
+        assert!(!finishes(Press, Left, 1.0));
+        assert!(!finishes(Motion, Left, 48.0));
+        assert!(finishes(Release, Left, 48.0));
+        assert_eq!(
+            copy_attached_native_selection(&state, session_id).unwrap(),
+            "hello"
+        );
+        // A right click leaves the selection alone but is not what made it.
+        assert!(!finishes(Press, Right, 48.0));
+        assert!(!finishes(Release, Right, 48.0));
+        // A plain click clears it, so there is nothing to copy.
+        assert!(!finishes(Press, Left, 75.0));
+        assert!(!finishes(Release, Left, 75.0));
     }
 
     #[test]

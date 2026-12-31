@@ -45,16 +45,17 @@ fn log_first_responder_error_once(msg: &str) {
 
 use crate::error::NativeTerminalError;
 
-/// The window owns the opaque backing below both WebKit and transient Metal drawables.
+/// The window owns the backing below both WebKit and transient Metal drawables, and carries the
+/// terminal's background opacity (`RendererTheme::window_background`).
 pub fn configure_window_background(window: &NSWindow, background: [f32; 4]) {
     let color = NSColor::colorWithSRGBRed_green_blue_alpha(
         background[0] as f64,
         background[1] as f64,
         background[2] as f64,
-        1.0,
+        background[3] as f64,
     );
     window.setBackgroundColor(Some(&color));
-    window.setOpaque(true);
+    window.setOpaque(background[3] >= 1.0);
 }
 
 define_class!(
@@ -224,7 +225,7 @@ unsafe fn apply_viewport(
                 crate::renderer::RendererTheme::from(
                     ferryx_terminal_types::preferences::cached_terminal_preferences().as_ref(),
                 )
-                .background,
+                .window_background(),
             );
         }
         let Some(bounds) = bounds else {
@@ -359,7 +360,7 @@ impl MacosCompositorTarget {
             crate::renderer::RendererTheme::from(
                 ferryx_terminal_types::preferences::cached_terminal_preferences().as_ref(),
             )
-            .background,
+            .window_background(),
         );
         let content_view = ns_window.contentView().ok_or_else(|| {
             NativeTerminalError::GpuPipelineError("NSWindow has no contentView".into())
@@ -376,7 +377,8 @@ impl MacosCompositorTarget {
         let layer: Option<&AnyObject> = unsafe { msg_send![&view, layer] };
         if let Some(layer) = layer {
             unsafe {
-                let _: () = msg_send![layer, setOpaque: true];
+                // The layer draws nothing itself; the window backdrop below it must show through.
+                let _: () = msg_send![layer, setOpaque: false];
             }
         }
         // The terminal owns its CAMetalLayer instead of letting wgpu's raw-window-metal

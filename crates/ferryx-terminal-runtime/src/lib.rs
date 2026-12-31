@@ -17,8 +17,8 @@ pub mod spawn_orchestrator;
 
 pub use ferryx_terminal::{
     admission_store, foreground, metrics, output_hub, preferences, program_status,
-    program_status_ingest, protocol_dto, pty, screen_mirror, scrollback_budget, session,
-    session_lifecycle, shell, spawn_env, suspension, PtyError,
+    program_status_ingest, protocol_dto, pty, screen_mirror, scrollback_budget,
+    scrollback_store, session, session_lifecycle, shell, spawn_env, suspension, PtyError,
 };
 
 pub use output_hub::*;
