@@ -1,4 +1,5 @@
 mod generation;
+mod placement;
 mod records;
 mod recovery;
 #[cfg(unix)]

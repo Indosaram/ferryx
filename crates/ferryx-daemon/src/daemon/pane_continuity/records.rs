@@ -6,21 +6,21 @@
 
 use super::recovery::process_alive;
 use super::store::{
-    PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords, PaneState,
-    PaneStoreError, PaneTab,
+    leaf_sessions, PaneContinuity, PaneContinuityStore, PaneKind, PaneLayouts, PaneProcess,
+    PaneRecord, PaneRecords, PaneState, PaneStoreError, PaneTab,
 };
 use crate::daemon::protocol::{PaneContinuityState, TerminalStartup, MCP_REQUEST_PREFIX};
 use crate::daemon::session_service::DaemonSessionService;
-use crate::remote::machine_protocol::{SessionOpener, SharedLayout, SharedPane};
+use crate::remote::machine_protocol::{SessionOpener, SharedLayout};
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     convert::Infallible,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -152,6 +152,21 @@ impl SpawnedPane<'_> {
 /// another machine, and its request ids do here.
 pub(crate) fn is_background(record: &PaneRecord) -> bool {
     record.tab == Some(PaneTab::Background) || record.client_request_id.starts_with("hub-")
+}
+
+/// The current ids of the panes the documents of worktrees name. No window or phone shows the tabs of
+/// the workspace-level document that desktops fill beside them.
+pub(super) fn named_sessions(
+    layouts: &PaneLayouts,
+    records: &BTreeMap<String, PaneRecord>,
+) -> HashSet<String> {
+    layouts
+        .layouts
+        .iter()
+        .filter(|layout| layout.worktree_key.is_some())
+        .flat_map(leaf_sessions)
+        .map(|id| current_id_in(records, id))
+        .collect()
 }
 
 /// What the daemon currently sees of the agent in a pane.
@@ -478,6 +493,26 @@ pub struct PaneRecorder {
     changed: watch::Sender<u64>,
     /// The role panes the hub resumes itself ([`Self::hub_resumes`]).
     role_panes: crate::daemon::role_panes::RolePanes,
+    /// The panes a task is giving a tab ([`Self::begin_placing`]).
+    placing: Mutex<HashSet<String>>,
+    /// The worktree key of the document that showed a pane which waits for a tab again.
+    last_shown: Mutex<HashMap<String, String>>,
+}
+
+/// One task's turn to give a pane a tab.
+pub(super) struct PlacingTurn {
+    recorder: Weak<PaneRecorder>,
+    pub(super) session_id: String,
+}
+
+impl Drop for PlacingTurn {
+    fn drop(&mut self) {
+        if let Some(recorder) = self.recorder.upgrade() {
+            recorder.placing.lock().remove(&self.session_id);
+            // It has a tab by now, or was closed while it waited.
+            recorder.last_shown.lock().remove(&self.session_id);
+        }
+    }
 }
 
 impl PaneRecorder {
@@ -489,6 +524,8 @@ impl PaneRecorder {
             bare_shells: Mutex::default(),
             store,
             role_panes,
+            placing: Mutex::default(),
+            last_shown: Mutex::default(),
             unsaved: Mutex::new(BTreeMap::new()),
             ended_here: Mutex::new(Some(HashSet::new())),
             stopping: AtomicBool::new(false),
@@ -608,8 +645,11 @@ impl PaneRecorder {
             None if opener == Some(SessionOpener::Supervisor) || is_background(&record) => {
                 Some(PaneTab::Background)
             }
-            // The path of a pane on an SSH host says nothing about the projects here.
-            None if crate::ssh::projects::is_remote(&record.workspace_id) => None,
+            // An SSH project's documents are kept here only for a machine without Ferryx, and a
+            // desktop places what it opens there itself.
+            None if opener.is_none() && crate::ssh::projects::is_remote(&record.workspace_id) => {
+                None
+            }
             None => Some(PaneTab::Awaited),
         };
         self.stage(record);
@@ -1197,19 +1237,19 @@ impl PaneRecorder {
         .await;
     }
 
-    /// A layout names these panes: none of them waits for a tab any more, also after it is closed.
+    /// The layout of a worktree names these panes: none of them waits for a tab any more, also after
+    /// it is closed. Nobody is shown those of the workspace-level one.
     pub(crate) async fn mark_named(self: &Arc<Self>, layout: &SharedLayout) {
-        let mut named = BTreeSet::new();
-        for tree in layout.tabs.iter().filter_map(|tab| tab.pane_tree.as_ref()) {
-            super::recovery::for_each_leaf(&mut tree.clone(), &mut |leaf| {
-                if let SharedPane::Leaf {
-                    backend_session_id, ..
-                } = leaf
-                {
-                    named.insert(backend_session_id.clone());
-                }
-            });
+        if layout.worktree_key.is_none() {
+            return;
         }
+        let named = leaf_sessions(layout).into_iter().map(str::to_owned);
+        self.stop_awaiting(named.collect()).await;
+    }
+
+    /// The panes have a tab, or never get one from here.
+    pub(super) async fn stop_awaiting(self: &Arc<Self>, mut named: BTreeSet<String>) {
+        self.last_shown.lock().retain(|id, _| !named.contains(id));
         let awaited = |record: &PaneRecord| record.tab == Some(PaneTab::Awaited);
         named.retain(|id| self.get(id).as_ref().is_some_and(awaited));
         if named.is_empty() {
@@ -1252,6 +1292,70 @@ impl PaneRecorder {
             })
             .map(|record| record.session_id)
             .collect()
+    }
+
+    /// The running panes a person may open that no layout document names, although none is known to
+    /// wait for a tab. Blocking.
+    pub(super) fn untabbed(&self) -> Vec<PaneRecord> {
+        let records = self.view();
+        let named = named_sessions(&self.store.layouts(), &records);
+        let hub_resumes = self.hub_resumed_ids();
+        records
+            .into_values()
+            .filter(|record| {
+                record.tab.is_none()
+                    && record.state == PaneState::Running
+                    && !record.remove_panes
+                    && !is_background(record)
+                    && !awaits_exit(record)
+                    && !hub_resumes.contains(&record.session_id)
+                    && !named.contains(&record.session_id)
+            })
+            .collect()
+    }
+
+    /// The worktree key of the document that last showed a pane which waits for a tab again.
+    pub(super) fn last_shown(&self, session_id: &str) -> Option<String> {
+        self.last_shown.lock().get(session_id).cloned()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn last_shown_count(&self) -> usize {
+        self.last_shown.lock().len()
+    }
+
+    /// From now on a layout has to show these panes again, the one of `last_shown` where known.
+    pub(super) async fn await_tabs(
+        self: &Arc<Self>,
+        session_ids: Vec<String>,
+        last_shown: HashMap<String, String>,
+    ) {
+        self.last_shown.lock().extend(last_shown);
+        self.record(move |file| {
+            for session_id in &session_ids {
+                let untabbed = file.records.get_mut(session_id).filter(|record| {
+                    record.tab.is_none()
+                        && record.state == PaneState::Running
+                        && !record.remove_panes
+                });
+                if let Some(record) = untabbed {
+                    record.tab = Some(PaneTab::Awaited);
+                    record.awaited_since_ms = Some(now_ms());
+                }
+            }
+        })
+        .await;
+    }
+
+    /// `None` while another task gives the pane its tab.
+    pub(super) fn begin_placing(self: &Arc<Self>, session_id: &str) -> Option<PlacingTurn> {
+        self.placing
+            .lock()
+            .insert(session_id.to_owned())
+            .then(|| PlacingTurn {
+                recorder: Arc::downgrade(self),
+                session_id: session_id.to_owned(),
+            })
     }
 
     /// Whether a layout still has to show the pane.

@@ -4864,6 +4864,88 @@ async fn ssh_documents_of_a_target_without_ferryx_are_kept_here_until_it_gets_on
     outcome.unwrap();
 }
 
+/// A pane a phone opened on an SSH host without Ferryx gets its tab in the documents kept here. Once
+/// the host has Ferryx, that one places its panes and this daemon leaves them alone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phones_pane_on_a_plain_ssh_host_gets_a_tab_in_the_document_kept_here() {
+    run_ssh_commands_here();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        let sessions = desktop.session_service();
+        let store = sessions.ssh_store_path_for_test();
+        let hosts = std::fs::read_to_string(&store)?;
+        std::fs::write(&store, hosts.replace("target.invalid", LOCAL_SSH_HOSTNAME))?;
+        let recorder = &sessions.pane_records;
+        let open = |id: &str, cwd: &Path, slug: Option<&str>| -> anyhow::Result<()> {
+            let mut record = processless_record(
+                id,
+                &ssh_id,
+                cwd,
+                crate::daemon::pane_continuity::store::PaneState::Running,
+                crate::daemon::protocol::PaneContinuityState::None,
+            );
+            record.worktree = slug.map(|slug| crate::worktree::WorktreeIdentity {
+                ws_id: ssh_id.clone(),
+                slug: slug.into(),
+            });
+            recorder.stage_spawned(record, Some(m::SessionOpener::Viewer));
+            recorder.flush_blocking()?;
+            Ok(())
+        };
+        let shown = |key: &str| sessions.layout_for(&ssh_id, Some(key));
+
+        // What the host holds is unknown until it was asked.
+        open("in-main", &workspace.join("src"), None)?;
+        sessions.place_awaited_pane("in-main").await;
+        assert_eq!(shown("main").revision, 0);
+        let asked = sessions.read_current_layout(&ssh_id, Some("main")).await;
+        assert_eq!(asked.expect("the machine answers").revision, 0);
+
+        open("in-worktree", &workspace, Some("feat"))?;
+        open("elsewhere", &root.path().join("other"), None)?;
+        for id in ["in-main", "in-worktree", "elsewhere"] {
+            sessions.place_awaited_pane(id).await;
+        }
+        assert_eq!(leaf_session(&shown("main")), "in-main");
+        assert_eq!(shown("main").tabs.len(), 1);
+        assert_eq!(leaf_session(&shown("wt:feat")), "in-worktree");
+        let read = sessions.read_layout(&ssh_id, Some("main")).await;
+        assert_eq!(read, Some(shown("main")), "what phones and windows read");
+        let waits = |id: &str| recorder.get(id).unwrap().tab.is_some();
+        assert!(!waits("in-main") && !waits("in-worktree") && waits("elsewhere"));
+
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let kept = shown("main");
+        open("linked", &workspace, None)?;
+        sessions.place_awaited_pane("linked").await;
+        assert_eq!(shown("main"), kept);
+        assert_eq!(
+            fixture
+                .host
+                .session_service()
+                .layout_for(&remote_id, Some("main"))
+                .revision,
+            0
+        );
+        assert!(!waits("linked"));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// Tabs kept here that do not fit beside those of a Ferryx installed later stay here, shown and
 /// editable, and reach it once there is room.
 #[cfg(unix)]

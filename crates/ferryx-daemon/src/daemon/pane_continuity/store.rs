@@ -17,7 +17,7 @@
 use super::generation::{stamp_generation, PendingGeneration};
 use crate::daemon::protocol::PaneContinuityState;
 use crate::daemon::session_service::LayoutKey;
-use crate::remote::machine_protocol::{SharedLayout, WorkspaceView};
+use crate::remote::machine_protocol::{SharedLayout, SharedPane, WorkspaceView};
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
 use ferryx_foundation::remote_paths::write_private_json;
@@ -558,6 +558,10 @@ pub struct LayoutChange {
     pub worktree_key: Option<String>,
     /// 0 for a removed document, as a read of it answers.
     pub revision: u64,
+    /// The sessions a document named before and none of a worktree names now, each with that
+    /// document; those of every changed document in a "read again". None are from a removed or
+    /// evicted document: nobody took its panes out of it.
+    pub dropped: Vec<(String, LayoutKey)>,
 }
 
 impl LayoutChange {
@@ -566,8 +570,50 @@ impl LayoutChange {
             workspace_id: None,
             worktree_key: None,
             revision: 0,
+            dropped: Vec::new(),
         }
     }
+}
+
+/// The session of every leaf of `layout`.
+pub(super) fn leaf_sessions(layout: &SharedLayout) -> BTreeSet<&str> {
+    let mut sessions = BTreeSet::new();
+    let mut trees: Vec<&SharedPane> = layout
+        .tabs
+        .iter()
+        .filter_map(|tab| tab.pane_tree.as_ref())
+        .collect();
+    while let Some(pane) = trees.pop() {
+        match pane {
+            SharedPane::Leaf {
+                backend_session_id, ..
+            } => {
+                sessions.insert(backend_session_id.as_str());
+            }
+            SharedPane::Split { first, second, .. } => trees.extend([&**first, &**second]),
+        }
+    }
+    sessions
+}
+
+/// What `next` no longer names of `previous` and no document of a worktree in `after` names either.
+fn dropped_sessions(
+    previous: &SharedLayout,
+    next: &SharedLayout,
+    after: &PaneLayouts,
+) -> Vec<String> {
+    let kept = leaf_sessions(next);
+    let mut dropped = leaf_sessions(previous);
+    dropped.retain(|id| !id.is_empty() && !kept.contains(id));
+    let worktrees = |layout: &&SharedLayout| layout.worktree_key.is_some();
+    for layout in after.layouts.iter().filter(worktrees) {
+        if dropped.is_empty() {
+            break;
+        }
+        let named = leaf_sessions(layout);
+        dropped.retain(|id| !named.contains(id));
+    }
+    dropped.into_iter().map(str::to_owned).collect()
 }
 
 fn layout_changes(
@@ -576,10 +622,11 @@ fn layout_changes(
     evicted: Option<&LayoutKey>,
 ) -> Vec<LayoutChange> {
     let key = |layout: &SharedLayout| (layout.workspace_id.clone(), layout.worktree_key.clone());
-    let change = |(workspace_id, worktree_key): LayoutKey, revision| LayoutChange {
+    let change = |(workspace_id, worktree_key): LayoutKey, revision, dropped| LayoutChange {
         workspace_id: Some(workspace_id),
         worktree_key,
         revision,
+        dropped,
     };
     let mut old: HashMap<LayoutKey, &SharedLayout> = before
         .layouts
@@ -589,8 +636,19 @@ fn layout_changes(
     let mut changes: Vec<LayoutChange> = after
         .layouts
         .iter()
-        .filter(|layout| old.remove(&key(layout)) != Some(*layout))
-        .map(|layout| change(key(layout), layout.revision))
+        .filter_map(|layout| {
+            let previous = old.remove(&key(layout));
+            if previous == Some(layout) {
+                return None;
+            }
+            let dropped = previous
+                .map(|previous| dropped_sessions(previous, layout, after))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|id| (id, key(layout)))
+                .collect();
+            Some(change(key(layout), layout.revision, dropped))
+        })
         .collect();
     changes.extend(
         before
@@ -598,7 +656,7 @@ fn layout_changes(
             .iter()
             .map(key)
             .filter(|key| old.contains_key(key) && Some(key) != evicted)
-            .map(|key| change(key, 0)),
+            .map(|key| change(key, 0, Vec::new())),
     );
     changes
 }
@@ -840,7 +898,10 @@ impl PaneContinuityStore {
             .update_then(change, |before, after, (_, evicted)| {
                 let mut changes = layout_changes(before, after, evicted.as_ref());
                 if changes.len() > MAX_ANNOUNCED_DOCUMENTS {
-                    changes = vec![LayoutChange::read_again()];
+                    changes = vec![LayoutChange {
+                        dropped: changes.into_iter().flat_map(|it| it.dropped).collect(),
+                        ..LayoutChange::read_again()
+                    }];
                 }
                 for change in changes {
                     // Nobody listens in a store without a daemon.

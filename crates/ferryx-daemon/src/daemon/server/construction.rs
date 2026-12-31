@@ -458,6 +458,12 @@ impl DaemonServer {
                     session_service.pane_continuity.subscribe_layout_changes(),
                 ),
             ));
+            runtime.spawn(ferryx_foundation::task::boxed(
+                DaemonSessionService::place_dropped_panes(
+                    Arc::downgrade(&session_service),
+                    session_service.pane_continuity.subscribe_layout_changes(),
+                ),
+            ));
             let mut observations = remote_state.agent_events.subscribe();
             let prompt_tx = remote_event_tx.clone();
             // The owner panel channel also reaches the desktop UI, which listens for

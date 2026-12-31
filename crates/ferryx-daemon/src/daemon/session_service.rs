@@ -83,18 +83,18 @@ fn layout_key(workspace_id: &str, worktree_key: Option<&str>) -> LayoutKey {
 /// started has no entry and counts as older than any that does.
 pub(super) type LayoutRecency = Arc<Mutex<HashMap<LayoutKey, u64>>>;
 
-fn touch_layout(recency: &LayoutRecency, key: LayoutKey) {
+pub(super) fn touch_layout(recency: &LayoutRecency, key: LayoutKey) {
     let access = LAYOUT_ACCESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     recency.lock().insert(key, access);
 }
 
-fn bump_layout_generation(sender: &tokio::sync::watch::Sender<u64>) {
+pub(super) fn bump_layout_generation(sender: &tokio::sync::watch::Sender<u64>) {
     sender.send_modify(|generation| {
         *generation = generation.wrapping_add(1);
     });
 }
 
-fn is_layout_of(layout: &SharedLayout, key: &LayoutKey) -> bool {
+pub(super) fn is_layout_of(layout: &SharedLayout, key: &LayoutKey) -> bool {
     layout.workspace_id == key.0 && layout.worktree_key == key.1
 }
 
@@ -143,6 +143,14 @@ async fn write_pane_removal(
     }
 }
 
+fn layout_shows(layout: &SharedLayout, sessions: &HashSet<String>) -> bool {
+    layout.tabs.iter().any(|tab| {
+        tab.pane_tree
+            .as_ref()
+            .is_some_and(|pane| layout_holds_session(pane, sessions))
+    })
+}
+
 fn layout_holds_session(pane: &SharedPane, sessions: &HashSet<String>) -> bool {
     match pane {
         SharedPane::Leaf {
@@ -165,49 +173,64 @@ fn eviction_victim(
         .iter()
         .enumerate()
         .min_by_key(|(_, layout)| {
-            let shows_kept = layout.tabs.iter().any(|tab| {
-                tab.pane_tree
-                    .as_ref()
-                    .is_some_and(|pane| layout_holds_session(pane, kept))
-            });
             let key = (layout.workspace_id.clone(), layout.worktree_key.clone());
-            (shows_kept, recency.get(&key).copied())
+            (layout_shows(layout, kept), recency.get(&key).copied())
         })
         .map(|(index, _)| index)
 }
 
-/// Puts `next` in place of the document at `position`, or appends it, evicting one from a full
-/// store. Returns the evicted one.
-fn store_bucket(
-    file: &mut PaneLayouts,
+/// The document a full store drops for a new one, for a write that replaces none (`position`).
+pub(super) struct Eviction {
+    index: usize,
+    /// It shows a session that is live, or that a record can still bring back; so does every other.
+    pub(super) shows_open: bool,
+}
+
+/// `None` when nothing has to go.
+pub(super) fn eviction_for(
+    file: &PaneLayouts,
     position: Option<usize>,
-    next: SharedLayout,
-    store: &crate::daemon::pane_continuity::store::PaneContinuityStore,
+    store: &PaneContinuityStore,
     recency: &LayoutRecency,
     metadata: &RwLock<SessionMetaTable>,
     terminals: &TerminalService,
-) -> Option<LayoutKey> {
-    let mut evicted = None;
-    if let Some(index) = position {
-        file.layouts.remove(index);
-    } else if file.layouts.len() >= MAX_LAYOUT_BUCKETS {
-        // Sessions that are live, or that a record can still bring back.
-        let mut kept: HashSet<String> = metadata.read().keys().cloned().collect();
-        kept.extend(terminals.list_sessions());
-        for (session_id, record) in &store.records().records {
-            if !matches!(record.state, PaneState::Closed | PaneState::Exited) {
-                kept.insert(session_id.clone());
-                kept.extend(record.replacement_id.clone());
-            }
-        }
-        let mut recency = recency.lock();
-        if let Some(index) = eviction_victim(&file.layouts, &recency, &kept) {
-            let layout = file.layouts.remove(index);
-            let key = (layout.workspace_id, layout.worktree_key);
-            recency.remove(&key);
-            evicted = Some(key);
+) -> Option<Eviction> {
+    if position.is_some() || file.layouts.len() < MAX_LAYOUT_BUCKETS {
+        return None;
+    }
+    let mut kept: HashSet<String> = metadata.read().keys().cloned().collect();
+    kept.extend(terminals.list_sessions());
+    for (session_id, record) in &store.records().records {
+        if !matches!(record.state, PaneState::Closed | PaneState::Exited) {
+            kept.insert(session_id.clone());
+            kept.extend(record.replacement_id.clone());
         }
     }
+    let index = eviction_victim(&file.layouts, &recency.lock(), &kept)?;
+    Some(Eviction {
+        index,
+        shows_open: layout_shows(&file.layouts[index], &kept),
+    })
+}
+
+/// Puts `next` in place of the document at `position`, or appends it after `eviction`. Returns the
+/// evicted one.
+pub(super) fn store_bucket(
+    file: &mut PaneLayouts,
+    position: Option<usize>,
+    next: SharedLayout,
+    eviction: Option<Eviction>,
+    recency: &LayoutRecency,
+) -> Option<LayoutKey> {
+    if let Some(index) = position {
+        file.layouts.remove(index);
+    }
+    let evicted = eviction.map(|eviction| {
+        let layout = file.layouts.remove(eviction.index);
+        let key = (layout.workspace_id, layout.worktree_key);
+        recency.lock().remove(&key);
+        key
+    });
     file.layouts.push(next);
     evicted
 }
@@ -2360,9 +2383,9 @@ impl DaemonSessionService {
                     touch_layout(&recency, key.clone());
                     return Ok::<_, std::convert::Infallible>((false, None));
                 }
-                let evicted = store_bucket(
-                    file, position, layout, &store, &recency, &metadata, &terminals,
-                );
+                let eviction =
+                    eviction_for(file, position, &store, &recency, &metadata, &terminals);
+                let evicted = store_bucket(file, position, layout, eviction, &recency);
                 touch_layout(&recency, key.clone());
                 Ok((true, evicted))
             });
@@ -2458,15 +2481,9 @@ impl DaemonSessionService {
                     revision: current.revision.saturating_add(1),
                     tabs,
                 };
-                let evicted = store_bucket(
-                    file,
-                    position,
-                    next.clone(),
-                    &store,
-                    &recency,
-                    &metadata,
-                    &terminals,
-                );
+                let eviction =
+                    eviction_for(file, position, &store, &recency, &metadata, &terminals);
+                let evicted = store_bucket(file, position, next.clone(), eviction, &recency);
                 touch_layout(&recency, key.clone());
                 Ok((next, evicted))
             });

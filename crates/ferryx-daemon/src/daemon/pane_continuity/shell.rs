@@ -194,6 +194,10 @@ impl DaemonSessionService {
                     async move {
                         let session_id = queued.restore.session_id.clone();
                         service.restore_queued(queued).await;
+                        let current = service.pane_records.current_id(&session_id);
+                        service
+                            .await_missing_tabs(Some([(current, None)].into()))
+                            .await;
                         service.publish_settled_pane(&session_id);
                     }
                     .boxed(),
@@ -328,6 +332,12 @@ impl DaemonSessionService {
         // A restore that has started is not cancelled with its caller.
         ferryx_foundation::task::spawn(async move {
             let result = service.retry_restore(&session_id).await;
+            if result.is_ok() {
+                let current = service.pane_records.current_id(&session_id);
+                service
+                    .await_missing_tabs(Some([(current, None)].into()))
+                    .await;
+            }
             service.publish_settled_pane(&session_id);
             result
         })

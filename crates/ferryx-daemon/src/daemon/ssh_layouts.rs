@@ -226,7 +226,7 @@ fn is_target_absolute(cwd: &str) -> bool {
 }
 
 /// `cwd` of a session outside any managed worktree, which can be relative to the repository.
-fn target_path(repo_root: &str, cwd: &str) -> PathBuf {
+pub(super) fn target_path(repo_root: &str, cwd: &str) -> PathBuf {
     if is_target_absolute(cwd) {
         return PathBuf::from(cwd);
     }
@@ -370,6 +370,20 @@ impl DaemonSessionService {
         layout
     }
 
+    /// Call before a layout is written here: a target that gets Ferryx later takes it over. `false`
+    /// when that could not be noted.
+    pub(super) async fn note_local_layout(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+    ) -> bool {
+        !crate::ssh::projects::is_remote(workspace_id)
+            || self
+                .keep_plain(plain_layout_key(workspace_id, worktree_key))
+                .await
+                .is_ok()
+    }
+
     async fn put_local_layout(
         &self,
         workspace_id: &str,
@@ -377,12 +391,7 @@ impl DaemonSessionService {
         base_revision: u64,
         tabs: Vec<m::SharedTab>,
     ) -> Result<m::SharedLayout, LayoutPutError> {
-        if crate::ssh::projects::is_remote(workspace_id)
-            && self
-                .keep_plain(plain_layout_key(workspace_id, worktree_key))
-                .await
-                .is_err()
-        {
+        if !self.note_local_layout(workspace_id, worktree_key).await {
             return Err(LayoutPutError::Unavailable);
         }
         self.put_layout_for(workspace_id, worktree_key, base_revision, tabs)
@@ -492,6 +501,15 @@ impl DaemonSessionService {
             }
             None if is_plain => Forwarded::Local,
             None => Forwarded::Unlinked,
+        }
+    }
+
+    /// Whether this daemon keeps the layouts of `workspace_id`: `None` while that is unknown.
+    pub(super) async fn keeps_layouts_of(&self, workspace_id: &str) -> Option<bool> {
+        match self.ssh_target(workspace_id).await {
+            Forwarded::Local => Some(true),
+            Forwarded::Answer(_) => Some(false),
+            Forwarded::Unlinked | Forwarded::Unreachable => None,
         }
     }
 

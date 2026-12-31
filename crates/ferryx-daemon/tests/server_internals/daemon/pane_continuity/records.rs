@@ -668,7 +668,7 @@ mod spawned {
     }
 
     #[tokio::test]
-    async fn a_pane_awaits_a_tab_until_a_layout_names_it_and_never_again() {
+    async fn a_pane_awaits_a_tab_until_a_layout_names_it() {
         let daemon = daemon_running("exec sleep 60");
         let id = spawn(&daemon).await;
         assert_eq!(tab_of(&daemon, &id).await, (Some("ws".into()), false));
@@ -678,11 +678,19 @@ mod spawned {
             "a daemon started next must know it too"
         );
 
+        // Nobody is shown the tabs of the workspace-level document.
         let put = daemon.service.put_layout("ws", 0, vec![tab_showing(&id)]);
         put.await.unwrap();
+        assert_eq!(tab_of(&daemon, &id).await, (Some("ws".into()), false));
+
+        let put = |revision, tabs| {
+            let service = &daemon.service;
+            service.put_layout_for("ws", Some("main"), revision, tabs)
+        };
+        put(0, vec![tab_showing(&id)]).await.unwrap();
         assert_eq!(tab_of(&daemon, &id).await, (None, false));
-        // Its tab was closed while the session still runs.
-        daemon.service.put_layout("ws", 1, vec![]).await.unwrap();
+        // It may be on its way to another document, so it does not wait again at once.
+        put(1, vec![]).await.unwrap();
         assert_eq!(tab_of(&daemon, &id).await, (None, false));
         assert_eq!(daemon.on_disk(&id).unwrap().tab, None);
         daemon.service.handle_close(&id).await.unwrap();
@@ -782,9 +790,7 @@ mod spawned {
         assert_eq!(service.layout_for("ws", Some("main")).revision, 2);
 
         // A tab a person closed does not come back.
-        let kept = service.layout_for("ws", Some("main")).tabs.split_off(1);
-        service
-            .put_layout_for("ws", Some("main"), 2, kept)
+        close_from_phone(&daemon, &opened[0], service.epoch, true)
             .await
             .unwrap();
         service.place_awaited_pane(&opened[0]).await;
@@ -795,9 +801,7 @@ mod spawned {
             news.heard(service).await,
             [1, 2, 3].map(|revision| LayoutNews::change("ws", Some("main"), revision))
         );
-        for id in &opened {
-            service.handle_close(id).await.unwrap();
-        }
+        service.handle_close(&opened[1]).await.unwrap();
     }
 
     #[tokio::test]

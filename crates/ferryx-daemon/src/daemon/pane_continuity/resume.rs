@@ -292,7 +292,7 @@ impl DaemonSessionService {
         move |session_id: &str| {
             ferryx_foundation::task::spawn(Self::place_when_due(
                 service.clone(),
-                session_id.to_owned(),
+                vec![session_id.to_owned()],
             ));
             let _ = remote_event_tx.send(crate::daemon::protocol::DaemonRemoteEvent {
                 event: "local_panes_changed".into(),

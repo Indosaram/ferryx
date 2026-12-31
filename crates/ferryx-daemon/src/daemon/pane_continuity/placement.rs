@@ -2,18 +2,27 @@
 //! window shows that worktree. A desktop does the same for the worktree on its screen; the tab id
 //! is derived from the session, so both write the same tab.
 
-use super::records::{is_background, TAB_GRACE_MS};
-use super::recovery::for_each_leaf;
-use super::store::{PaneRecord, PaneState, PaneTab};
-use crate::daemon::session_service::{validate_layout_tabs, DaemonSessionService, LayoutPutError};
-use crate::remote::machine_protocol::{SharedPane, SharedProviderSession, SharedTab};
-use ferryx_foundation::worktree_naming::slug_from_worktree_path;
-use std::path::{Path, PathBuf};
-use std::sync::Weak;
+use super::records::{is_background, named_sessions, TAB_GRACE_MS};
+use super::store::{LayoutChange, PaneRecord, PaneState, PaneTab};
+use crate::daemon::session_service::{
+    bump_layout_generation, eviction_for, is_layout_of, store_bucket, touch_layout,
+    validate_layout_tabs, DaemonSessionService, LayoutKey, MAX_SHARED_LAYOUT_TABS,
+};
+use crate::daemon::ssh_layouts::target_path;
+use crate::remote::machine_protocol::{SharedLayout, SharedPane, SharedProviderSession, SharedTab};
+use crate::remote::workspace_catalog::Catalog;
+use crate::ssh::runtime::RemotePlatform;
+use ferryx_foundation::worktree_naming::{is_worktree_dir, slug_from_worktree_path};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tokio::sync::broadcast;
+use tokio::time::Instant;
 
-/// Every retry follows a write by someone else, so a few are enough.
-const MAX_PLACEMENT_ATTEMPTS: usize = 8;
+/// How long after a failed placement the next one starts; doubles up to the longest.
+const FIRST_PLACEMENT_RETRY: Duration = Duration::from_secs(5);
+const MAX_PLACEMENT_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// The spelling of a worktree path the clients hash; mirrors `canonicalWirePath` of `layoutSync.ts`.
 fn canonical_wire_path(path: &str) -> String {
@@ -50,19 +59,36 @@ fn resolved(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn names(tabs: &[SharedTab], session_id: &str) -> bool {
-    let mut found = false;
-    for tree in tabs.iter().filter_map(|tab| tab.pane_tree.as_ref()) {
-        for_each_leaf(&mut tree.clone(), &mut |leaf| {
-            if let SharedPane::Leaf {
-                backend_session_id, ..
-            } = leaf
-            {
-                found |= backend_session_id == session_id;
+/// `None` for a project that is not, or no longer, one of this machine.
+fn project_root(catalog: &Catalog, workspace_id: &str) -> Option<PathBuf> {
+    let registered = catalog.workspaces.get(workspace_id);
+    let desktop_only = || {
+        let mut members = catalog.desktop_local_projects.iter().flatten();
+        members.find(|member| member.workspace_id == workspace_id)
+    };
+    registered
+        .map(|row| row.repo_root.clone())
+        .or_else(|| desktop_only().map(|member| member.repo_root.clone()))
+}
+
+/// The document of the deepest worktree that holds `cwd`, named as the clients name it. The shell of
+/// a pane may have gone anywhere: outside the project it belongs to the main checkout.
+fn worktree_key(root: &Path, listed: &[(PathBuf, PathBuf)], cwd: &Path) -> String {
+    let here = resolved(&root.join(cwd));
+    let deepest = listed
+        .iter()
+        .filter(|(path, _)| here.starts_with(path))
+        .max_by_key(|(path, _)| path.components().count());
+    match deepest {
+        Some((path, named)) if *path != resolved(root) => {
+            let named = named.to_string_lossy();
+            match slug_from_worktree_path(&named) {
+                Some(slug) => format!("wt:{slug}"),
+                None => format!("ext:{}", worktree_path_digest(&named)),
             }
-        });
+        }
+        _ => "main".to_owned(),
     }
-    found
 }
 
 fn owner_tab(record: &PaneRecord) -> SharedTab {
@@ -95,118 +121,459 @@ fn owner_tab(record: &PaneRecord) -> SharedTab {
     }
 }
 
-impl DaemonSessionService {
-    /// Places a new pane that no layout names: at once when no desktop opened it, else after the
-    /// time its desktop has to place it beside the panes it knows.
-    pub(crate) async fn place_when_due(service: Weak<Self>, session_id: String) {
-        let unclaimed = match service.upgrade() {
-            Some(service) if service.pane_records.awaits_tab(&session_id) => service
-                .pane_records
-                .get(&session_id)
-                .is_some_and(|record| record.unclaimed),
-            _ => return,
-        };
-        // The wait must not keep a daemon that stops alive.
-        if !unclaimed {
-            tokio::time::sleep(Duration::from_millis(TAB_GRACE_MS)).await;
-        }
-        if let Some(service) = service.upgrade() {
-            service.place_awaited_pane(&session_id).await;
-        }
-    }
+/// Whether the pane is there, or may be again, and no layout shows it yet.
+fn waits_for_tab(record: &PaneRecord) -> bool {
+    record.tab == Some(PaneTab::Awaited)
+        && matches!(record.state, PaneState::Running | PaneState::Closing)
+        && !is_background(record)
+}
 
-    /// The pane keeps waiting when it cannot be placed: a desktop that opens its worktree still
-    /// gives it a tab.
-    pub async fn place_awaited_pane(&self, session_id: &str) {
-        let awaited = || {
-            self.pane_records.get(session_id).filter(|record| {
-                record.tab == Some(PaneTab::Awaited)
-                    && record.state == PaneState::Running
-                    && !is_background(record)
-            })
-        };
-        let Some(record) = awaited() else {
-            return;
-        };
-        let Some(key) = self.placement_key(&record).await else {
+/// Adds a tab for each of `panes` that has none in `tabs` yet, up to the limit of a document. Returns
+/// the panes that got one.
+fn add_owner_tabs(tabs: &mut Vec<SharedTab>, panes: &[&PaneRecord]) -> Vec<String> {
+    let mut added = Vec::new();
+    for pane in panes {
+        if tabs.len() >= MAX_SHARED_LAYOUT_TABS {
             tracing::debug!(
-                session_id,
-                "No known worktree holds this pane; it keeps waiting"
+                session_id = pane.session_id,
+                "The shared layout has no room for another tab"
             );
-            return;
-        };
-        let mut layout = self.layout_for(&record.workspace_id, Some(&key));
-        for _ in 0..MAX_PLACEMENT_ATTEMPTS {
-            // A window may have placed or closed it meanwhile.
-            let Some(record) = awaited() else {
-                return;
-            };
-            if names(&layout.tabs, session_id) {
-                return;
-            }
-            let mut tabs = layout.tabs;
-            tabs.push(owner_tab(&record));
-            if !validate_layout_tabs(&tabs) {
-                tracing::warn!(session_id, "The shared layout has no room for another tab");
-                return;
-            }
-            match self
-                .put_layout_for(&record.workspace_id, Some(&key), layout.revision, tabs)
-                .await
-            {
-                Err(LayoutPutError::Conflict(current)) => layout = current,
-                Ok(_) | Err(LayoutPutError::Unavailable) => return,
-            }
+            break;
         }
-        tracing::warn!(
-            session_id,
-            "The shared layout kept changing; the pane keeps waiting"
+        let mut tab = owner_tab(pane);
+        if !validate_layout_tabs(std::slice::from_ref(&tab)) {
+            tracing::warn!(session_id = pane.session_id, "No tab can show this pane");
+            continue;
+        }
+        // A split may have kept the tab of a pane that was taken out of it.
+        let own = tab.id.clone();
+        let mut copy = 1;
+        while tabs.iter().any(|other| other.id == tab.id) {
+            copy += 1;
+            tab.id = format!("{own}-{copy}");
+        }
+        tabs.push(tab);
+        added.push(pane.session_id.clone());
+    }
+    added
+}
+
+impl DaemonSessionService {
+    /// Places new panes that no layout names: at once those that no desktop opened, the others after
+    /// the time their desktop has to place them beside the panes it knows.
+    pub(crate) async fn place_when_due(service: Weak<Self>, session_ids: Vec<String>) {
+        let (unclaimed, claimed): (Vec<_>, Vec<_>) = match service.upgrade() {
+            Some(service) => session_ids
+                .into_iter()
+                .filter_map(|id| service.pane_records.get(&id))
+                .filter(|record| record.tab == Some(PaneTab::Awaited))
+                .partition(|record| record.unclaimed),
+            None => return,
+        };
+        let ids = |records: Vec<PaneRecord>| -> Vec<String> {
+            records.into_iter().map(|it| it.session_id).collect()
+        };
+        let claimed = ids(claimed);
+        tokio::join!(
+            Self::place_until_tabbed(service.clone(), ids(unclaimed)),
+            async {
+                if !claimed.is_empty() {
+                    // The wait must not keep a daemon that stops alive.
+                    tokio::time::sleep(Duration::from_millis(TAB_GRACE_MS)).await;
+                    Self::place_until_tabbed(service.clone(), claimed).await;
+                }
+            }
         );
     }
 
-    /// The document of the deepest worktree that holds the pane, named as the clients name it.
-    async fn placement_key(&self, record: &PaneRecord) -> Option<String> {
+    /// Tries again after a failure, with a growing delay and when a worktree of one of the panes'
+    /// projects changed, for as long as one of them waits for a tab.
+    async fn place_until_tabbed(service: Weak<Self>, session_ids: Vec<String>) {
+        let Some((mut turns, mut records, mut worktrees)) = service.upgrade().map(|service| {
+            let turn = |id: &String| service.pane_records.begin_placing(id);
+            (
+                session_ids.iter().filter_map(turn).collect::<Vec<_>>(),
+                service.pane_records.subscribe(),
+                service.workspace_service.subscribe_worktree_changes(),
+            )
+        }) else {
+            return;
+        };
+        let mut delay = FIRST_PLACEMENT_RETRY;
+        loop {
+            let projects: HashSet<String> = match service.upgrade() {
+                Some(service) if !turns.is_empty() && !service.pane_records.is_stopping() => {
+                    let ids: Vec<_> = turns.iter().map(|turn| turn.session_id.clone()).collect();
+                    let waiting = service.place_awaited_panes(&ids).await;
+                    turns.retain(|turn| waiting.contains(&turn.session_id));
+                    let record = |id: &String| service.pane_records.get(id);
+                    let waiting = waiting.iter().filter_map(record);
+                    waiting.map(|record| record.workspace_id).collect()
+                }
+                _ => return,
+            };
+            if turns.is_empty() {
+                return;
+            }
+            let due = Instant::now() + delay;
+            loop {
+                tokio::select! {
+                    changed = worktrees.recv() => match changed {
+                        Ok(change) if !projects.contains(&change.workspace_id) => {}
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => break,
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    },
+                    changed = records.changed() => {
+                        let Some(service) = service.upgrade().filter(|_| changed.is_ok()) else {
+                            return;
+                        };
+                        turns.retain(|turn| {
+                            let record = service.pane_records.get(&turn.session_id);
+                            record.as_ref().is_some_and(waits_for_tab)
+                        });
+                        if turns.is_empty() {
+                            return;
+                        }
+                    }
+                    () = tokio::time::sleep_until(due) => {
+                        delay = (delay * 2).min(MAX_PLACEMENT_RETRY);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gives a running pane a tab again when a write took its last leaf out of the documents and
+    /// none names it after the grace period. Only a close with `removePanes` is a person's close: a
+    /// window that saves an older list, or moves a tab to another document, closes nothing.
+    pub async fn place_dropped_panes(
+        service: Weak<Self>,
+        mut changes: broadcast::Receiver<LayoutChange>,
+    ) {
+        let grace = Duration::from_millis(TAB_GRACE_MS);
+        // Each with when it is due and the document that showed it.
+        let mut dropped: HashMap<String, (Instant, LayoutKey)> = HashMap::new();
+        // When to look at every pane, because a change was missed.
+        let mut all: Option<Instant> = None;
+        loop {
+            let next = dropped.values().map(|(due, _)| *due).chain(all).min();
+            tokio::select! {
+                change = changes.recv() => match change {
+                    Ok(change) => {
+                        // Its project was removed: nobody waits for the tab any more.
+                        if change.revision == 0 {
+                            dropped.retain(|_, (_, (workspace_id, _))| {
+                                change.workspace_id.as_ref() != Some(workspace_id)
+                            });
+                        }
+                        let due = Instant::now() + grace;
+                        let shown = change.dropped.into_iter();
+                        dropped.extend(shown.map(|(id, document)| (id, (due, document))));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "Missed which panes the shared layouts dropped");
+                        all = Some(Instant::now() + grace);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+                () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
+                    // The wait must not keep a daemon that stops alive.
+                    let Some(live) = service.upgrade() else {
+                        return;
+                    };
+                    let now = Instant::now();
+                    let mut due = HashMap::new();
+                    dropped.retain(|id, (at, document)| {
+                        let waits = *at > now;
+                        if !waits {
+                            due.insert(live.pane_records.current_id(id), Some(document.clone()));
+                        }
+                        waits
+                    });
+                    let mut untabbed = live.await_missing_tabs(Some(due)).await;
+                    if all.is_some_and(|at| at <= now) {
+                        all = None;
+                        untabbed.extend(live.await_missing_tabs(None).await);
+                    }
+                    if !untabbed.is_empty() {
+                        ferryx_foundation::task::spawn(Self::place_until_tabbed(
+                            service.clone(),
+                            untabbed,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Makes the running panes that no document names wait for a tab, `only` these when given, each
+    /// with the document that showed it where that is known, and returns them. A pane whose project
+    /// is gone, that people do not see, or whose layouts another daemon keeps gets none from here.
+    pub(super) async fn await_missing_tabs(
+        &self,
+        only: Option<HashMap<String, Option<LayoutKey>>>,
+    ) -> Vec<String> {
+        let (recorder, workspaces) = (
+            Arc::clone(&self.pane_records),
+            Arc::clone(&self.workspace_service),
+        );
+        let found = ferryx_foundation::task::spawn_blocking(move || {
+            let catalog = workspaces.catalog();
+            let is_known = |record: &PaneRecord| {
+                crate::ssh::projects::is_remote(&record.workspace_id)
+                    || catalog
+                        .as_ref()
+                        .is_ok_and(|catalog| project_root(catalog, &record.workspace_id).is_some())
+            };
+            let shown_in = |record: &PaneRecord| match &only {
+                Some(only) => only.get(&record.session_id).cloned(),
+                None => Some(None),
+            };
+            let untabbed = recorder.untabbed().into_iter().filter(|it| is_known(it));
+            untabbed
+                .filter_map(|record| shown_in(&record).map(|document| (record, document)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "Looking for panes without a tab failed");
+            Vec::new()
+        });
+        let mut untabbed = Vec::new();
+        let mut last_shown = HashMap::new();
+        for (record, document) in found {
+            if self.shown_to_people(&record.session_id)
+                && self.keeps_layouts_of(&record.workspace_id).await == Some(true)
+            {
+                if let Some((workspace_id, Some(key))) = document {
+                    if workspace_id == record.workspace_id {
+                        last_shown.insert(record.session_id.clone(), key);
+                    }
+                }
+                untabbed.push(record.session_id);
+            }
+        }
+        if !untabbed.is_empty() {
+            self.pane_records
+                .await_tabs(untabbed.clone(), last_shown)
+                .await;
+        }
+        untabbed
+    }
+
+    /// `false` when the pane still waits for a tab.
+    #[cfg(feature = "test-support")]
+    pub async fn place_awaited_pane(&self, session_id: &str) -> bool {
+        let panes = [session_id.to_owned()];
+        self.place_awaited_panes(&panes).await.is_empty()
+    }
+
+    /// Gives these panes their tabs, in one write for each document. Returns those that still wait
+    /// because they could not be placed: another try, or a desktop that opens their worktree, gives
+    /// them one.
+    async fn place_awaited_panes(&self, session_ids: &[String]) -> HashSet<String> {
+        let mut projects: BTreeMap<String, Vec<PaneRecord>> = BTreeMap::new();
+        for id in session_ids {
+            let record = self.pane_records.get(id).filter(waits_for_tab);
+            if let Some(record) = record.filter(|record| record.state == PaneState::Running) {
+                let panes = projects.entry(record.workspace_id.clone()).or_default();
+                panes.push(record);
+            }
+        }
+        for (workspace_id, panes) in projects {
+            match self.keeps_layouts_of(&workspace_id).await {
+                Some(true) => {
+                    for (key, ids) in self.placement_keys(&workspace_id, panes).await {
+                        self.add_tabs((workspace_id.clone(), Some(key)), ids).await;
+                    }
+                }
+                // The daemon that keeps them places its own panes.
+                Some(false) => {
+                    let ids = panes.into_iter().map(|record| record.session_id);
+                    self.pane_records.stop_awaiting(ids.collect()).await;
+                }
+                None => {}
+            }
+        }
+        let waits = |id: &&String| {
+            self.pane_records
+                .get(id)
+                .is_some_and(|it| waits_for_tab(&it))
+        };
+        session_ids.iter().filter(waits).cloned().collect()
+    }
+
+    /// Writes a tab for each of these panes into one document. Whether a pane still needs one is
+    /// decided with every other writer held off: a window may have named it meanwhile, also in
+    /// another document, or it may have ended.
+    async fn add_tabs(&self, document: LayoutKey, session_ids: Vec<String>) {
+        let (workspace_id, key) = &document;
+        if self.recovery_unopened() || !self.note_local_layout(workspace_id, key.as_deref()).await {
+            return;
+        }
+        let store = Arc::clone(&self.pane_continuity);
+        let recorder = Arc::clone(&self.pane_records);
+        let recency = Arc::clone(&self.layout_recency);
+        let metadata = Arc::clone(&self.session_metadata);
+        let terminals = Arc::clone(&self.terminal_service);
+        let generation = self.layout_generation.clone();
+        let written = ferryx_foundation::task::spawn_blocking(move || {
+            let mut named = Vec::new();
+            let written = store.update_layouts_evicting(|file| {
+                // Only locks that nobody holds while waiting for this file are taken here.
+                let records = recorder.view();
+                let shown = named_sessions(file, &records);
+                let (tabbed, tabless): (Vec<_>, Vec<_>) = session_ids
+                    .iter()
+                    .filter_map(|id| records.get(id))
+                    .partition(|record| shown.contains(&record.session_id));
+                named.extend(tabbed.iter().map(|record| record.session_id.clone()));
+                let still_needs = |record: &&PaneRecord| {
+                    record.tab == Some(PaneTab::Awaited)
+                        && record.state == PaneState::Running
+                        && !record.remove_panes
+                };
+                let tabless: Vec<_> = tabless.into_iter().filter(still_needs).collect();
+                let position = file
+                    .layouts
+                    .iter()
+                    .position(|layout| is_layout_of(layout, &document));
+                let mut next = match position {
+                    Some(index) => file.layouts[index].clone(),
+                    None => SharedLayout::empty_for(&document.0, document.1.as_deref()),
+                };
+                let added = add_owner_tabs(&mut next.tabs, &tabless);
+                if added.is_empty() {
+                    return Err(());
+                }
+                let eviction =
+                    eviction_for(file, position, &store, &recency, &metadata, &terminals);
+                if eviction.as_ref().is_some_and(|it| it.shows_open) {
+                    tracing::debug!("Every shared layout shows an open pane");
+                    return Err(());
+                }
+                // One revision for each tab: that is how a desktop tells a document that only the
+                // daemon wrote (`holdsOnlyOwnerTabs` in `layoutSync.ts`).
+                next.revision = next.revision.saturating_add(added.len() as u64);
+                let evicted = store_bucket(file, position, next, eviction, &recency);
+                touch_layout(&recency, document.clone());
+                Ok((added, evicted))
+            });
+            if matches!(written, Ok(Ok(_))) {
+                bump_layout_generation(&generation);
+            }
+            written.map(|added| {
+                named.extend(added.unwrap_or_default());
+                named
+            })
+        })
+        .await;
+        match written {
+            Ok(Ok(tabbed)) => {
+                self.pane_records
+                    .stop_awaiting(tabbed.into_iter().collect())
+                    .await;
+            }
+            Ok(Err(error)) => tracing::warn!(%error, "Could not give a pane its tab"),
+            Err(error) => tracing::error!(%error, "Giving panes their tabs failed"),
+        }
+    }
+
+    /// The document of a pane on an SSH host without Ferryx. Only the main checkout is known by its
+    /// path here.
+    async fn ssh_placement_key(&self, record: &PaneRecord) -> Option<String> {
         if let Some(worktree) = &record.worktree {
             return Some(format!("wt:{}", worktree.slug));
         }
+        let (store, workspace) = (self.ssh_store_path.clone(), record.workspace_id.clone());
+        let (project, _) = ferryx_foundation::blocking::run_blocking(move || {
+            crate::ssh::projects::resolve(&store, &workspace)
+        })
+        .await
+        .ok()?;
+        if project.platform.unwrap_or(RemotePlatform::Posix) != RemotePlatform::Posix {
+            return None;
+        }
+        let in_main = |part: Component| match part {
+            Component::Normal(name) => !is_worktree_dir(&name.to_string_lossy()),
+            _ => false,
+        };
+        target_path(&project.repo_root, &record.cwd)
+            .strip_prefix(&project.repo_root)
+            .is_ok_and(|inner| inner.components().all(in_main))
+            .then(|| "main".to_owned())
+    }
+
+    /// Which document of the project each pane belongs to: the one that showed it last, else that of
+    /// the worktree it runs in. A pane no worktree is known for is left out.
+    async fn placement_keys(
+        &self,
+        workspace_id: &str,
+        panes: Vec<PaneRecord>,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut documents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut elsewhere = Vec::new();
+        for pane in panes {
+            match self.pane_records.last_shown(&pane.session_id) {
+                Some(key) => documents.entry(key).or_default().push(pane.session_id),
+                None => elsewhere.push(pane),
+            }
+        }
+        if crate::ssh::projects::is_remote(workspace_id) {
+            for pane in elsewhere {
+                match self.ssh_placement_key(&pane).await {
+                    Some(key) => {
+                        let shown = documents.entry(key).or_default();
+                        shown.push(pane.session_id);
+                    }
+                    None => tracing::debug!(
+                        session_id = pane.session_id,
+                        "No known worktree holds this pane; it keeps waiting"
+                    ),
+                }
+            }
+            return documents;
+        }
+        if elsewhere.is_empty() {
+            return documents;
+        }
         let workspaces = self.workspace_service.clone();
-        let workspace_id = record.workspace_id.clone();
-        let cwd = PathBuf::from(&record.cwd);
-        ferryx_foundation::task::spawn_blocking(move || {
-            let root = workspaces
+        let workspace_id = workspace_id.to_owned();
+        let found = ferryx_foundation::task::spawn_blocking(move || {
+            let Some(root) = workspaces
                 .catalog()
-                .ok()?
-                .workspaces
-                .get(&workspace_id)?
-                .repo_root
-                .clone();
-            let here = resolved(&root.join(cwd));
-            let main = resolved(&root);
+                .ok()
+                .and_then(|catalog| project_root(&catalog, &workspace_id))
+            else {
+                return Vec::new();
+            };
             // A folder that is no repository has only its main checkout.
             let listed = workspaces
                 .worktree_manager(&workspace_id, false)
                 .ok()
                 .and_then(|manager| manager.list_worktrees().ok())
                 .unwrap_or_default();
-            let deepest = listed
+            let listed: Vec<_> = listed
                 .into_iter()
                 .map(|worktree| (resolved(&worktree.path), worktree.path))
-                .filter(|(path, _)| here.starts_with(path))
-                .max_by_key(|(path, _)| path.components().count());
-            match deepest {
-                Some((path, named)) if path != main => {
-                    let named = named.to_string_lossy();
-                    Some(match slug_from_worktree_path(&named) {
-                        Some(slug) => format!("wt:{slug}"),
-                        None => format!("ext:{}", worktree_path_digest(&named)),
-                    })
-                }
-                _ => here.starts_with(&main).then(|| "main".to_owned()),
-            }
+                .collect();
+            let key = |pane: &PaneRecord| match &pane.worktree {
+                Some(worktree) => format!("wt:{}", worktree.slug),
+                None => worktree_key(&root, &listed, Path::new(&pane.cwd)),
+            };
+            let keyed = elsewhere.into_iter().map(|pane| (key(&pane), pane));
+            keyed.map(|(key, pane)| (key, pane.session_id)).collect()
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "Looking for the worktrees of panes failed");
+            Vec::new()
+        });
+        for (key, session_id) in found {
+            documents.entry(key).or_default().push(session_id);
+        }
+        documents
     }
 }
 
