@@ -1,5 +1,16 @@
-import type { Row } from "./transcript";
-import { advance, latestWindow, LIMIT, newer, newestAt, older, SEED, textAt, TICKS_PER_ROW } from "./transcriptWindow";
+import { rowText, type Row } from "./transcript";
+import {
+  advance,
+  latestWindow,
+  LIMIT,
+  LIMIT_CHARS,
+  newer,
+  newestAt,
+  older,
+  SEED,
+  textAt,
+  TICKS_PER_ROW,
+} from "./transcriptWindow";
 
 const ids = (rows: Row[]) => rows.map(row => Number(row.id));
 const expectContiguous = (rows: Row[]) => expect(ids(rows)).toEqual(ids(rows).map((_, i) => Number(rows[0]!.id) + i));
@@ -52,7 +63,7 @@ test("older pages past the window load in order and newer pages lead back to the
 test("a row dropped from the window comes back with what was streamed into it", () => {
   const { rows, ticks } = feed(latestWindow(0), 0, 3, true);
   const streamed = rows.at(-2)!;
-  expect(streamed.text.endsWith(" token39")).toBe(true);
+  expect(streamed.text).toBe(rowText(Number(streamed.id)));
   let paged = rows;
   for (let i = 0; i < 60; i++) paged = older(paged, ticks, "top");
   expect(paged.some(row => row.id === streamed.id)).toBe(false);
@@ -66,4 +77,29 @@ test("the row being streamed is finished in place when a full window cannot take
   const next = advance(rows, TICKS_PER_ROW, false);
   expect(next).toHaveLength(rows.length);
   expect(next.at(-1)!.text).toBe(textAt(SEED - 1, TICKS_PER_ROW));
+});
+
+test("a streamed row ends up as long as the same row read from history", () => {
+  const n = newestAt(TICKS_PER_ROW);
+  expect(textAt(n, TICKS_PER_ROW).length).toBeLessThan(textAt(n, 2 * TICKS_PER_ROW - 1).length);
+  expect(textAt(n, 2 * TICKS_PER_ROW - 1)).toBe(rowText(n));
+  expect(textAt(n, 2 * TICKS_PER_ROW)).toBe(rowText(n));
+});
+
+test("long rows are bounded by the text they hold, at whichever end the reader is not", () => {
+  const long = latestWindow(0).map(row => ({ ...row, text: "x".repeat(2_000) }));
+  const chars = (rows: Row[]) => rows.reduce((sum, row) => sum + row.text.length, 0);
+
+  const followed = advance(long, TICKS_PER_ROW, true);
+  expect(chars(followed)).toBeLessThanOrEqual(LIMIT_CHARS);
+  expect(Number(followed.at(-1)!.id)).toBe(newestAt(TICKS_PER_ROW));
+  expectContiguous(followed);
+
+  const readingUp = older(long, 0, "top");
+  expect(chars(readingUp)).toBeLessThanOrEqual(LIMIT_CHARS);
+  expect(Number(readingUp[0]!.id)).toBe(Number(long[0]!.id) - 50);
+  expectContiguous(readingUp);
+
+  expect(older(long, 0, "elsewhere")).toBe(long);
+  expect(advance(long, TICKS_PER_ROW, false)).toHaveLength(long.length);
 });
