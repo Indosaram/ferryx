@@ -440,7 +440,7 @@ describe("useRemoteSidebarModel", () => {
         actions={{ selectWorktree: () => undefined, toggleGroup: () => undefined }} />,
     );
     draw(synced!.model!);
-    expect(screen.getByTestId("sidebar-sync-status").textContent).toBe("Not synced: supervisor unreachable");
+    expect(screen.getByTestId("sidebar-sync-status").textContent).toBe("Reconnecting…");
     cleanup();
     draw(plain!.model!);
     expect(screen.queryByTestId("sidebar-sync-status")).toBeNull();
