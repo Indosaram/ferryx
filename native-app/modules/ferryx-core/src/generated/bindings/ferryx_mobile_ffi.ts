@@ -5354,7 +5354,8 @@ const FfiConverterTypeShellError = (() => {
 
 /**
  * An open, ordered, reliable byte transport JavaScript owns. It carries ciphertext only, and may
- * cut or join the bytes anywhere.
+ * cut or join the bytes anywhere. Calls arrive on threads of their own, one at a time for one
+ * carrier, and may block without holding up anything but other carriers.
  */
 export interface ByteCarrier {
     
@@ -5375,7 +5376,8 @@ export interface ByteCarrier {
 
 /**
  * An open, ordered, reliable byte transport JavaScript owns. It carries ciphertext only, and may
- * cut or join the bytes anywhere.
+ * cut or join the bytes anywhere. Calls arrive on threads of their own, one at a time for one
+ * carrier, and may block without holding up anything but other carriers.
  */
 export class ByteCarrierImpl extends UniffiAbstractObject implements ByteCarrier {
 
@@ -7679,7 +7681,8 @@ export interface TunnelLike {
  */
     close(asyncOpts_?: { signal: AbortSignal }): Promise<void>;
 /**
- * The next plaintext bytes, or nothing once the machine has finished the stream.
+ * The next plaintext bytes, or nothing once the stream is over. A read the caller abandons
+ * loses nothing: the bytes go to the next one.
  */
     read(asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ArrayBuffer | undefined>;
 /**
@@ -7743,7 +7746,8 @@ private constructor(pointer: UniffiHandle) {
     }
     
 /**
- * The next plaintext bytes, or nothing once the machine has finished the stream.
+ * The next plaintext bytes, or nothing once the stream is over. A read the caller abandons
+ * loses nothing: the bytes go to the next one.
  */
     async read(asyncOpts_?: { signal: AbortSignal }): Promise<ArrayBuffer | undefined> /*throws*/ {
     const __stack = uniffiIsDebug ? new Error().stack : undefined;
@@ -8159,7 +8163,7 @@ function uniffiEnsureInitialized() {
     if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_method_tunnel_close() !== 54049) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_method_tunnel_close");
     }
-    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_method_tunnel_read() !== 38049) {
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_method_tunnel_read() !== 63451) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_method_tunnel_read");
     }
     if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_method_tunnel_write() !== 14654) {
