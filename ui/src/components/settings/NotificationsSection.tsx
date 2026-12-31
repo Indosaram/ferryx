@@ -55,7 +55,7 @@ import {
 } from "../ui/select";
 import { Slider } from "../ui/slider";
 import { Switch } from "../ui/switch";
-import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
+import { SettingField, SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 
 type TestResult =
   | { tone: "success" | "warning"; message: string }
@@ -185,6 +185,7 @@ export function PhoneAlertsSettings({
   const prefSeqRef = useRef(0);
   const committedSeqRef = useRef(0);
   const [state, setState] = useState<PhoneAlertState | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [prefError, setPrefError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
@@ -194,6 +195,7 @@ export function PhoneAlertsSettings({
     hostPrefsRef.current = loaded;
     committedPrefsRef.current = loaded;
     setHostPrefs(loaded);
+    setFailure(null);
     setPrefError(null);
     setTestResult(null);
     prefSeqRef.current += 1;
@@ -213,6 +215,7 @@ export function PhoneAlertsSettings({
 
   const handleToggle = async (checked: boolean) => {
     setBusy(true);
+    setFailure(null);
     setPrefError(null);
     setTestResult(null);
     try {
@@ -223,7 +226,7 @@ export function PhoneAlertsSettings({
         phoneLoudness: hostPrefsRef.current.phoneLoudness,
       };
       setState(checked
-        ? await enablePhoneAlerts(request, currentPrefs, hostId)
+        ? await enablePhoneAlerts(request, currentPrefs, hostId, setFailure)
         : await disablePhoneAlerts(request, hostId));
     } finally {
       setBusy(false);
@@ -316,7 +319,9 @@ export function PhoneAlertsSettings({
     }
   };
 
-  const notice = state ? PHONE_ALERT_NOTICE[state] : undefined;
+  const notice = state === "error" && failure
+    ? `Phone alerts could not be turned on: ${failure}`
+    : state ? PHONE_ALERT_NOTICE[state] : undefined;
 
   return (
     <SettingsGroup title="Phone alerts" description="Alerts on this phone when an agent needs you, even with the app closed.">
@@ -368,13 +373,13 @@ export function PhoneAlertsSettings({
           onCheckedChange={(checked) => { void changePreferences({ phoneErrorEnabled: checked }); }}
         />
       </SettingRow>
-      <SettingRow label="Alert Loudness" description="Interruption level overrides for phone push alerts.">
-        <div className="flex flex-wrap items-center gap-2">
+      <SettingField label="Alert Loudness" description="Interruption level overrides for phone push alerts.">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           <Select
             value={hostPrefs.phoneLoudness.decision ?? "default"}
             onValueChange={(val) => changeLoudness("decision", val as "default" | AlertLoudness)}
           >
-            <SelectTrigger aria-label="Decision loudness" className="h-8 w-[140px] text-[12px]">
+            <SelectTrigger aria-label="Decision loudness" className="h-9 w-full text-[13px]">
               <SelectValue placeholder="Decision" />
             </SelectTrigger>
             <SelectContent>
@@ -387,7 +392,7 @@ export function PhoneAlertsSettings({
             value={hostPrefs.phoneLoudness.finished ?? "default"}
             onValueChange={(val) => changeLoudness("finished", val as "default" | AlertLoudness)}
           >
-            <SelectTrigger aria-label="Finished loudness" className="h-8 w-[140px] text-[12px]">
+            <SelectTrigger aria-label="Finished loudness" className="h-9 w-full text-[13px]">
               <SelectValue placeholder="Finished" />
             </SelectTrigger>
             <SelectContent>
@@ -400,7 +405,7 @@ export function PhoneAlertsSettings({
             value={hostPrefs.phoneLoudness.error ?? "default"}
             onValueChange={(val) => changeLoudness("error", val as "default" | AlertLoudness)}
           >
-            <SelectTrigger aria-label="Error loudness" className="h-8 w-[140px] text-[12px]">
+            <SelectTrigger aria-label="Error loudness" className="h-9 w-full text-[13px]">
               <SelectValue placeholder="Error" />
             </SelectTrigger>
             <SelectContent>
@@ -410,7 +415,7 @@ export function PhoneAlertsSettings({
             </SelectContent>
           </Select>
         </div>
-      </SettingRow>
+      </SettingField>
       {showPrivacySilence ? (
         <SettingRow
           label="Privacy silence"

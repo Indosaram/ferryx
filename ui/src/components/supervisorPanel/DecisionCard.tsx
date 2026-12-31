@@ -56,6 +56,10 @@ import { SUPERVISOR_COPY } from "./copy";
 import { StatusGlyph } from "./StatusGlyph";
 import type { DecisionCardProps } from "./types";
 
+/** A phone option reads like a list row: body text from the left edge, however many lines it takes. */
+const TOUCH_OPTION = "min-h-12 flex-1 items-baseline gap-2.5 rounded-xl px-3.5 py-3 text-left text-[15px] font-normal leading-[1.45]";
+const POINTER_OPTION = "min-h-8 flex-1 items-center justify-center gap-1.5 rounded-lg px-3 text-[13px] font-semibold";
+
 /** Copies `text`; true when the clipboard took it. */
 async function copyText(text: string): Promise<boolean> {
   try {
@@ -306,7 +310,7 @@ function InboxAskCard({
       <p
         className={cn(
           "leading-snug",
-          touch ? "text-xl font-bold tracking-[-0.01em] text-chat-foreground" : inShelf ? "text-[15px] font-semibold text-chat-foreground" : "text-[15px] font-semibold text-foreground",
+          touch ? "break-keep text-phone-title font-semibold text-chat-foreground [overflow-wrap:anywhere]" : inShelf ? "text-[15px] font-semibold text-chat-foreground" : "text-[15px] font-semibold text-foreground",
         )}
       >
         {question}
@@ -326,14 +330,14 @@ function InboxAskCard({
                 onAnswer(i);
               }}
               className={cn(
-                "inline-flex items-center justify-center gap-1.5 font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+                "inline-flex transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
                 touch
-                  ? "min-h-12 flex-1 rounded-xl bg-chat-border/45 px-3.5 text-phone-title text-chat-foreground hover:bg-chat-border/60"
-                  : "min-h-8 flex-1 rounded-lg border border-input bg-secondary px-3 text-[13px] text-foreground hover:bg-accent",
+                  ? cn(TOUCH_OPTION, "bg-chat-border/45 text-chat-foreground hover:bg-chat-border/60")
+                  : cn(POINTER_OPTION, "border border-input bg-secondary text-foreground hover:bg-accent"),
               )}
             >
               <span aria-hidden className="tabular-nums opacity-60">{`${i + 1}`}</span>
-              <span>{label}</span>
+              <span className={touch ? "min-w-0 break-keep [overflow-wrap:anywhere]" : undefined}>{label}</span>
             </button>
           ))}
         </div>
@@ -475,7 +479,7 @@ export function DecisionCard({
       <p
         className={cn(
           "leading-snug",
-          touch ? "text-xl font-bold tracking-[-0.01em] text-chat-foreground" : inShelf ? "text-[15px] font-semibold text-chat-foreground" : "text-[15px] font-semibold text-foreground",
+          touch ? "break-keep text-phone-title font-semibold text-chat-foreground [overflow-wrap:anywhere]" : inShelf ? "text-[15px] font-semibold text-chat-foreground" : "text-[15px] font-semibold text-foreground",
         )}
       >
         {question}
@@ -534,8 +538,8 @@ export function DecisionCard({
                 disabled={locked}
                 onClick={() => onAnswer(i)}
                 className={cn(
-                  "inline-flex items-center justify-center gap-1.5 font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
-                  touch ? "min-h-12 flex-1 rounded-xl px-3.5 text-phone-title" : "min-h-8 flex-1 rounded-lg px-3 text-[13px]",
+                  "inline-flex transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+                  touch ? TOUCH_OPTION : POINTER_OPTION,
                   primary
                     ? touch
                       ? "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90"
@@ -546,7 +550,7 @@ export function DecisionCard({
                 )}
               >
                 <span aria-hidden className="tabular-nums opacity-60">{`${i + 1}`}</span>
-                <span>{label}</span>
+                <span className={touch ? "min-w-0 break-keep [overflow-wrap:anywhere]" : undefined}>{label}</span>
                 {showShortcuts && !touch && primary ? (
                   <kbd aria-hidden className="hidden font-sans text-xs font-medium opacity-70 group-focus-within:inline">⏎</kbd>
                 ) : null}
