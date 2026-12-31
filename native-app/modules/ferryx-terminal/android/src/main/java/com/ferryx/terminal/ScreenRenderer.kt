@@ -54,7 +54,11 @@ internal class ScreenRenderer {
   /** Draws [screen], and [pending] at the cursor: what the keyboard is still composing. */
   fun draw(canvas: Canvas, height: Int, screen: Screen?, pending: String, cursorShown: Boolean) {
     canvas.drawColor(theme.background)
-    if (screen == null) return
+    // Typing before the first frame is shown too, at the top left.
+    if (screen == null) {
+      if (pending.isNotEmpty()) drawPending(canvas, pending, Cursor(0, 0, visible = false, blinking = false, CursorStyle.BAR))
+      return
+    }
     canvas.save()
     canvas.translate(0f, -hiddenHeight(screen, height).toFloat())
     for ((row, line) in screen.lines.withIndex()) drawBackgrounds(canvas, line, row)

@@ -61,7 +61,11 @@ final class ScreenRenderer {
   func draw(_ context: CGContext, bounds: CGRect, dirty: CGRect, screen: Screen?, pending: String, cursorShown: Bool) {
     context.setFillColor(theme.background)
     context.fill(dirty)
-    guard let screen else { return }
+    // Typing before the first frame is shown too, at the top left.
+    guard let screen else {
+      if !pending.isEmpty { drawPending(context, pending, at: Cursor(column: 0, row: 0, visible: false, blinking: false, style: .bar)) }
+      return
+    }
     context.saveGState()
     let hidden = hiddenHeight(screen, height: bounds.height)
     context.translateBy(x: 0, y: -hidden)

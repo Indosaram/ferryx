@@ -111,6 +111,8 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     generation++
     screen = null
     clearField()
+    // Also a keyboard that composed nothing remembers the other session's text until it starts over.
+    keyboard.restartInput(this)
     invalidate()
   }
 
