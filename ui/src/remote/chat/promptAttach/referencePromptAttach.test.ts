@@ -72,13 +72,13 @@ describe("ReferenceAnswerAttachmentStore add", () => {
 
   it("carries at most the server's per-turn file cap in one answer set", () => {
     const store = new ReferenceAnswerAttachmentStore();
-    // the server refuses the fifth file of a turn (`ATTACHMENT_MAX_FILES_PER_TURN`)
-    expect(PROMPT_ATTACH_MAX_FILES).toBe(4);
+    // the server refuses the ninth file of a turn (`ATTACHMENT_MAX_FILES_PER_TURN`)
+    expect(PROMPT_ATTACH_MAX_FILES).toBe(8);
     const full = [...Array(PROMPT_ATTACH_MAX_FILES)].map((_, index) => file(`f${index}.txt`, 1));
     expect(store.add(key(), full).added).toHaveLength(PROMPT_ATTACH_MAX_FILES);
     const over = store.add(key(), [file("one-more.txt", 1)]);
     expect(over.added).toHaveLength(0);
-    expect(over.refusals[0]?.reason).toContain("at most 4");
+    expect(over.refusals[0]?.reason).toContain("at most 8");
   });
 
   it("keeps the composer's byte budget across the whole answer set", () => {

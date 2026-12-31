@@ -277,7 +277,7 @@ pub enum EventReplay<T, S> {
 }
 
 pub const ATTACHMENT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-pub const ATTACHMENT_MAX_FILES_PER_TURN: usize = 4;
+pub const ATTACHMENT_MAX_FILES_PER_TURN: usize = 8;
 pub const ATTACHMENT_MAX_TURN_BYTES: u64 = 20 * 1024 * 1024;
 pub const ATTACHMENT_UNREFERENCED_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 

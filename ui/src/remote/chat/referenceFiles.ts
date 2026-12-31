@@ -75,9 +75,31 @@ export const REFERENCE_FILE_ROUTE_SUFFIX = "files";
 /** Longest accepted staged file name, in bytes (the scoped attachment rule). */
 export const REFERENCE_FILE_MAX_NAME_BYTES = 255;
 
-/** The sentence both chat surfaces show for a file over a limit or of a refused kind; null for any other refusal. */
-export function referenceFileLimitMessage(code: unknown): string | null {
-  if (code === "PAYLOAD_TOO_LARGE") return "That file is over the size limit for one message, so it wasn't attached.";
+/** Which bound a file went past, carried in a refusal's 'details' so the sentence can name it. */
+export interface ReferenceFileLimitDetails {
+  readonly limit: "fileBytes" | "fileCount" | "turnBytes";
+  readonly max: number;
+}
+
+/**
+ * The sentence both chat surfaces show for a file over a limit or of a refused kind; null for any
+ * other refusal. A host's own refusal does not say which bound was hit, so it names both.
+ */
+export function referenceFileLimitMessage(code: unknown, details?: unknown): string | null {
+  if (code === "PAYLOAD_TOO_LARGE") {
+    const { limit, max = 0 } = (details ?? {}) as Partial<ReferenceFileLimitDetails>;
+    const megabytes = Math.floor(max / (1024 * 1024));
+    switch (limit) {
+      case "fileCount":
+        return "One message takes up to " + max + " files. Send these first, then attach the rest.";
+      case "fileBytes":
+        return "That file is larger than " + megabytes + " MB, so it wasn't attached.";
+      case "turnBytes":
+        return "Files in one message can total up to " + megabytes + " MB, so that one wasn't attached.";
+      default:
+        return "Your computer didn't take that file: this message has too many files, or they are too large.";
+    }
+  }
   if (code === "UNSUPPORTED_MEDIA_TYPE") return "That kind of file can't be attached here.";
   return null;
 }
@@ -318,6 +340,8 @@ export function validateReferenceFileSize(
     throw new ReferenceFileError(
       "PAYLOAD_TOO_LARGE",
       "Staged file of " + sizeBytes + " bytes exceeds the " + limits.maxFileBytes + " byte limit",
+      false,
+      { limit: "fileBytes", max: limits.maxFileBytes } satisfies ReferenceFileLimitDetails,
     );
   }
 }
@@ -333,12 +357,16 @@ export function validateReferenceTurnBounds(
     throw new ReferenceFileError(
       "PAYLOAD_TOO_LARGE",
       "A turn may reference at most " + limits.maxFilesPerTurn + " staged files",
+      false,
+      { limit: "fileCount", max: limits.maxFilesPerTurn } satisfies ReferenceFileLimitDetails,
     );
   }
   if (turnBytes + sizeBytes > limits.maxTurnBytes) {
     throw new ReferenceFileError(
       "PAYLOAD_TOO_LARGE",
       "Staged files for a turn must stay within " + limits.maxTurnBytes + " bytes",
+      false,
+      { limit: "turnBytes", max: limits.maxTurnBytes } satisfies ReferenceFileLimitDetails,
     );
   }
 }

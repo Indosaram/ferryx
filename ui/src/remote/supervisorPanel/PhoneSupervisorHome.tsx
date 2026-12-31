@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode, type TouchEvent } from "react";
 
+import { useSoftKeyboardOpen } from "../../components/MobileKeyDock";
 import { SupervisorCallButton } from "../../components/supervisor/SupervisorCallButton";
 import { Composer } from "../../components/supervisorPanel/Composer";
 import { toComposerResult } from "../../components/supervisorPanel/composerResult";
@@ -181,7 +182,10 @@ function SubviewHeader({ title, onBack, action }: { title: string; onBack: () =>
 }
 
 export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
-  const { state, now, actions, headerAction, onOpenAccount, onOpenAppearance, resume, onStartSession } = props;
+  const { state, now, actions, headerAction, onOpenAccount, onOpenAppearance, onStartSession } = props;
+  // Nothing sits between the message box and an open keyboard.
+  const keyboardOpen = useSoftKeyboardOpen();
+  const resume = keyboardOpen ? null : props.resume;
   const scrollRef = useRef<HTMLDivElement>(null);
   const pull = usePullToRefresh(scrollRef, props.onRefresh);
   const pullContent = pullContentProps(pull);

@@ -1,6 +1,7 @@
 import { Bot, FolderGit2, Mail, Server } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
+import { useSoftKeyboardOpen } from "../../components/MobileKeyDock";
 import { cn } from "../../lib/cn";
 import { buildPanelView, needsYouCount } from "../../lib/supervisorPanel/model";
 import { MailUnreadBadge, remoteMailLabels } from "../RemoteMailSurface";
@@ -34,6 +35,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
   if (mail === undefined && mailMounted) setMailMounted(false);
   const keepMail = mailMounted && mail !== undefined;
   const showFleet = destination === "fleet" && fleet !== undefined;
+  const keyboardOpen = useSoftKeyboardOpen();
   const refresh = onRefresh ? () => onRefresh(destination) : undefined;
   const badgeCount =
     panel.state.kind === "ready" && !panel.state.snapshot.setupRequired
@@ -55,7 +57,8 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
       data-home={effectiveDestination === "worktrees" ? "panel-start" : showFleet ? "fleet" : showMail ? "mail" : "panel"}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen pt-[env(safe-area-inset-top)] px-safe"
     >
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      {/* The tab bar below owns the home-indicator inset, so a message box above it adds none. */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden [&_.pb-safe]:pb-0">
         {keepMail ? (
           <div data-testid="phone-home-mail-slot" className={cn("min-h-0 min-w-0 flex-1 flex-col", showMail ? "flex" : "hidden")}>
             {mail}
@@ -73,7 +76,9 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
       <nav
         data-testid="phone-home-nav"
         aria-label="Primary tabs"
-        className="relative flex shrink-0 items-center justify-around border-t border-chat-border/45 bg-chat-screen pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-2"
+        // Out of the way while typing, so the message box sits on the keyboard.
+        hidden={keyboardOpen}
+        className="relative flex shrink-0 [&[hidden]]:hidden items-center justify-around border-t border-chat-border/45 bg-chat-screen pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-2"
       >
         <button
           type="button"

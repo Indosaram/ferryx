@@ -667,7 +667,7 @@ mod tests {
         );
     }
 
-    /// The desktop stage path applies the same per-turn bounds the HTTP route does: four files
+    /// The desktop stage path applies the same per-turn bounds the HTTP route does: eight files
     /// and twenty megabytes for the turn, counted against what this pane's staging base already
     /// holds. Without this, a desktop pane could stage an unbounded set that the web client would
     /// have been refused.
@@ -684,7 +684,7 @@ mod tests {
             content_base64: base64::engine::general_purpose::STANDARD.encode(vec![b'a'; bytes]),
         };
 
-        // The first four files of a turn fit; the fifth is refused with the route's own code.
+        // The first eight files of a turn fit; the ninth is refused with the route's own code.
         for index in 0..ATTACHMENT_MAX_FILES_PER_TURN {
             let staged = stage_with_turn_bounds(
                 "host",
@@ -698,7 +698,7 @@ mod tests {
             );
         }
         let refused =
-            stage_with_turn_bounds("host", worktree, &payload("fifth.txt", 8), None).unwrap_err();
+            stage_with_turn_bounds("host", worktree, &payload("ninth.txt", 8), None).unwrap_err();
         assert_eq!(refused, ScopeErrorCode::PayloadTooLarge);
 
         // A file larger than the per-file cap is refused before anything is written.

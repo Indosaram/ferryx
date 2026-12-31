@@ -1,5 +1,6 @@
 import React, { useCallback, useImperativeHandle, useState } from "react";
 import { Plus } from "lucide-react";
+import { useSoftKeyboardOpen } from "../../components/MobileKeyDock";
 import { cn } from "../../lib/cn";
 import { CHAT_ATTACHMENTS_NOT_QUEUEABLE } from "../../lib/supervisorChatTypes";
 import type { ChatAttachment } from "./MobileChatComponents";
@@ -409,8 +410,11 @@ export const MobileChatComposer = React.forwardRef<
       thinkingControl={thinkingControl}
     />
   );
-  const formClass = keyboardOpen
-    ? dc.composerForm.replace(/\bpb-safe\b/g, "").trim()
+  // The keyboard covers the home indicator, so the message box sits right on top of it. Owners that
+  // do not report the keyboard (the supervisor chat) get the same layout.
+  const softKeyboardOpen = useSoftKeyboardOpen();
+  const formClass = keyboardOpen || softKeyboardOpen
+    ? dc.composerForm.replace(/\b(?:pb-safe|mb-2)\b/g, "").trim()
     : dc.composerForm;
 
   return (

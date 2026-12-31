@@ -56,7 +56,7 @@ fn producer_boundaries_roundtrip() {
             ATTACHMENT_MAX_TURN_BYTES,
             ATTACHMENT_UNREFERENCED_TTL_MS
         ),
-        (10_485_760, 4, 20_971_520, 86_400_000)
+        (10_485_760, 8, 20_971_520, 86_400_000)
     );
 }
 

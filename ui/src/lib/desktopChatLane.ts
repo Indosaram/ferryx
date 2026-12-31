@@ -86,7 +86,7 @@ import type { AttachmentMediaType, TargetRef } from "./scopedContracts";
  */
 export function describeFileRefusal(staging: Pick<DesktopChatFileStaging, "describe">, refusal: ReferenceFileError): ReferenceFileError {
   if (staging.describe) return staging.describe(refusal);
-  const limit = referenceFileLimitMessage(refusal.code);
+  const limit = referenceFileLimitMessage(refusal.code, refusal.details);
   return limit === null ? refusal : new ReferenceFileError(refusal.code, limit, refusal.retryable, refusal.details);
 }
 

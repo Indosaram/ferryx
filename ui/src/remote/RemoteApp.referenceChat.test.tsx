@@ -1207,7 +1207,7 @@ describe("reference chat lane (task 12)", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("chat-composer-attach-error")).toHaveTextContent(/over the size limit/i);
+      expect(screen.getByTestId("chat-composer-attach-error")).toHaveTextContent(/too many files, or they are too large/i);
     });
     // nothing was staged, so there is no chip and no mention, and the draft is untouched
     expect(screen.queryByTestId(/^attachment-preview-/)).not.toBeInTheDocument();

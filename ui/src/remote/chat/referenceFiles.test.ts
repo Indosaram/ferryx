@@ -703,4 +703,20 @@ describe("referenceFileLimitMessage", () => {
     expect(referenceFileLimitMessage("UNSUPPORTED_MEDIA_TYPE")).not.toBeNull();
     expect(referenceFileLimitMessage("TIMEOUT")).toBeNull();
   });
+
+  it("names the bound a file went past", () => {
+    const { maxFileBytes, maxFilesPerTurn, maxTurnBytes } = REFERENCE_FILE_LIMITS;
+    const shown = (check: () => void) => {
+      try {
+        check();
+      } catch (error) {
+        const refusal = error as ReferenceFileError;
+        return referenceFileLimitMessage(refusal.code, refusal.details);
+      }
+      return null;
+    };
+    expect(shown(() => validateReferenceTurnBounds(maxFilesPerTurn, 0, 1))).toContain("up to 8 files");
+    expect(shown(() => validateReferenceFileSize(maxFileBytes + 1))).toContain("larger than 10 MB");
+    expect(shown(() => validateReferenceTurnBounds(1, maxTurnBytes, 1))).toContain("total up to 20 MB");
+  });
 });

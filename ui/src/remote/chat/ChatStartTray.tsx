@@ -17,16 +17,21 @@ export function ChatStartTray({ workspace, checkout, host, onOpenWorkspaces, onO
   const place = [...new Set([workspace?.trim(), checkout?.trim()].filter(Boolean))].join(" · ");
   if (!place && !host && !onOpenTerminal) return null;
   const changeWorkspace = tr("Change workspace", "워크스페이스 바꾸기");
-  const item = cn("flex min-w-0 items-center gap-1.5", desktop ? "h-7" : "h-11");
-  const button = "rounded-md transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  const item = "flex h-7 min-w-0 items-center gap-1.5";
+  const icon = cn("shrink-0", desktop ? "size-4" : "size-3.5");
+  const button = cn(
+    "rounded-md transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+    // The row is short; the touch area still reaches 44px.
+    !desktop && "relative after:absolute after:inset-x-0 after:-top-1.5 after:-bottom-2.5",
+  );
   const placeBody = (
     <>
-      <Layers aria-hidden="true" className="size-4 shrink-0" />
+      <Layers aria-hidden="true" className={icon} />
       <span className="truncate">{place}</span>
     </>
   );
   return (
-    <div data-testid="chat-start-tray" className="mx-3 flex items-center gap-4 rounded-b-2xl bg-chat-surface-raised/50 px-3 text-xs text-chat-foreground-secondary">
+    <div data-testid="chat-start-tray" className={cn("mx-3 flex items-center rounded-b-2xl bg-chat-surface-raised/50 px-3 text-chat-foreground-secondary", desktop ? "gap-4 text-xs" : "gap-3 text-[11px]")}>
       {place ? (
         onOpenWorkspaces ? (
           <button type="button" data-testid="chat-start-workspace" aria-label={`${changeWorkspace}: ${place}`} title={changeWorkspace} onClick={onOpenWorkspaces} className={cn(item, button)}>
@@ -39,13 +44,13 @@ export function ChatStartTray({ workspace, checkout, host, onOpenWorkspaces, onO
       ) : null}
       {host ? (
         <span className={cn(item, "shrink-[99]")}>
-          <Laptop aria-hidden="true" className="size-4 shrink-0" />
+          <Laptop aria-hidden="true" className={icon} />
           <span className="truncate">{host}</span>
         </span>
       ) : null}
       {onOpenTerminal ? (
         <button type="button" data-testid="chat-start-terminal" onClick={onOpenTerminal} className={cn(item, button, "ml-auto shrink-0")}>
-          <Terminal aria-hidden="true" className="size-4 shrink-0" />
+          <Terminal aria-hidden="true" className={icon} />
           <span>{tr("Open terminal", "터미널 열기")}</span>
         </button>
       ) : null}

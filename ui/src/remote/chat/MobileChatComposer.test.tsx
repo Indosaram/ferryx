@@ -728,7 +728,7 @@ describe("composer capabilities and dictation", () => {
     expect(screen.getByTestId("mobile-chat-composer").className).toContain("pb-safe");
 
     rerender(<MobileChatComposer onSend={vi.fn()} keyboardOpen={true} />);
-    expect(screen.getByTestId("mobile-chat-composer").className).not.toContain("pb-safe");
+    expect(screen.getByTestId("mobile-chat-composer").className).not.toMatch(/pb-safe|mb-2/);
   });
 
   it("shows CHAT_ATTACHMENTS_NOT_QUEUEABLE offline and retains draft text and attachments", () => {

@@ -674,7 +674,6 @@ const MobileChatWorkspaceBody: React.FC<
   const desktop = density === "desktop";
   const dc = chatDensityClasses(density);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<MobileChatComposerHandle | null>(null);
   const bindComposer = useCallback(
     (handle: MobileChatComposerHandle | null) => {
@@ -799,21 +798,27 @@ const MobileChatWorkspaceBody: React.FC<
     setVisit((previous) => advanceVisit(previous, messages, isAtBottom));
   }, [messages, isAtBottom]);
 
+  // Set while a scroll to the end is on its way: positions it passes through are not the reader
+  // leaving the end. The reader's own scroll or a jump elsewhere clears it.
+  const headingToEndRef = useRef(false);
+  const leaveEnd = useCallback(() => {
+    headingToEndRef.current = false;
+  }, []);
+
   // Only a press on the pill animates; following a stream jumps, and reduced motion never animates.
+  // A virtualized stream always jumps: rows measured on the way would fight the animation.
+  // Only the stream itself scrolls, since scrollIntoView also moves the page under an iOS keyboard.
   const scrollToBottom = useCallback(
     (smooth = false) => {
-      const behavior: ScrollBehavior = smooth && !prefersReducedMotion() ? "smooth" : "auto";
-      if (useVirtualizedList && messages.length > 0) {
-        rowVirtualizer.scrollToIndex(messages.length - 1, { align: "end", behavior: "auto" });
-      }
-      if (messagesEndRef.current) {
-        messagesEndRef.current.scrollIntoView({
-          behavior,
-          block: "end",
-        });
-      }
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      if (el.scrollHeight - el.scrollTop - el.clientHeight > 1) headingToEndRef.current = true;
+      el.scrollTo({
+        top: el.scrollHeight,
+        behavior: smooth && !useVirtualizedList && !prefersReducedMotion() ? "smooth" : "auto",
+      });
     },
-    [useVirtualizedList, messages.length, rowVirtualizer],
+    [useVirtualizedList],
   );
 
   const minimapRafRef = useRef<number | null>(null);
@@ -829,7 +834,8 @@ const MobileChatWorkspaceBody: React.FC<
     if (!el) return;
 
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = distanceFromBottom < FOLLOW_THRESHOLD_PX;
+    if (distanceFromBottom <= 1) headingToEndRef.current = false;
+    const atBottom = headingToEndRef.current || distanceFromBottom < FOLLOW_THRESHOLD_PX;
     viewportRef.current = snapshotViewport(el.scrollTop, el.scrollHeight, el.clientHeight, messages);
     if (minimapVisible() && minimapRafRef.current === null) {
       minimapRafRef.current = window.requestAnimationFrame(() => {
@@ -1006,6 +1012,7 @@ const MobileChatWorkspaceBody: React.FC<
     );
     if (!key) return;
     event.preventDefault();
+    headingToEndRef.current = false;
     pageScrollCancelRef.current?.();
     pageScrollCancelRef.current = animatePageScroll(el, key, prefersReducedMotion(), {
       now: () => performance.now(),
@@ -1016,6 +1023,7 @@ const MobileChatWorkspaceBody: React.FC<
 
   const navigateToMessage = useCallback(
     (messageId: string) => {
+      headingToEndRef.current = false;
       if (shouldVirtualize) {
         const index = messageIndexById.get(messageId);
         if (index !== undefined) {
@@ -1033,7 +1041,9 @@ const MobileChatWorkspaceBody: React.FC<
   const threadFind = useThreadFind();
   const activeFindMessageId = threadFind?.active?.messageId;
   useEffect(() => {
-    if (!shouldVirtualize || !activeFindMessageId) return;
+    if (!activeFindMessageId) return;
+    headingToEndRef.current = false;
+    if (!shouldVirtualize) return;
     const index = messageIndexById.get(activeFindMessageId);
     if (index !== undefined) {
       rowVirtualizer.scrollToIndex(index, { align: "center" });
@@ -1326,6 +1336,8 @@ const MobileChatWorkspaceBody: React.FC<
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
+        onWheel={leaveEnd}
+        onPointerDown={leaveEnd}
         onKeyDown={handlePageKey}
         data-testid={streamTestId}
         role={streamRole}
@@ -1553,7 +1565,7 @@ const MobileChatWorkspaceBody: React.FC<
         )}
 
         {streamFooter}
-        <div ref={messagesEndRef} className="h-2 w-full" />
+        <div className="h-2 w-full" />
         </div>
       </div>
 

@@ -1646,8 +1646,8 @@ const CHAT_HELD_UNDO_MS = 5000;
 
 /** A file refusal as one plain sentence: the limit codes name the limit, nothing else leaks. */
 function chatAttachErrorMessage(error: unknown): string {
-  const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
-  return referenceFileLimitMessage(code) ?? userFacingError(error, { action: "attach that file" });
+  const { code, details } = (error && typeof error === "object" ? error : {}) as { code?: unknown; details?: unknown };
+  return referenceFileLimitMessage(code, details) ?? userFacingError(error, { action: "attach that file" });
 }
 
 /** The reference-chat page size for the newest read and for an older page. */

@@ -16,7 +16,7 @@ function makeMessages(count: number): MobileChatMessageProps[] {
 }
 
 describe("MobileChatWorkspace virtualization", () => {
-  const scrollIntoViewSpy = vi.fn();
+  const scrollToSpy = vi.fn();
   const originalClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
   const originalOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
   const originalOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
@@ -24,7 +24,7 @@ describe("MobileChatWorkspace virtualization", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    window.HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy;
+    window.HTMLElement.prototype.scrollTo = scrollToSpy;
   });
 
   afterEach(() => {
@@ -114,7 +114,7 @@ describe("MobileChatWorkspace virtualization", () => {
     await waitFor(() => {
       expect(screen.getByTestId("chat-virtual-list")).toBeInTheDocument();
     });
-    scrollIntoViewSpy.mockClear();
+    scrollToSpy.mockClear();
 
     const streamed: MobileChatMessageProps[] = [
       ...initial,
@@ -136,7 +136,7 @@ describe("MobileChatWorkspace virtualization", () => {
     );
 
     await waitFor(() => {
-      expect(scrollIntoViewSpy).toHaveBeenCalled();
+      expect(scrollToSpy).toHaveBeenCalled();
     });
   });
 
@@ -163,9 +163,9 @@ describe("MobileChatWorkspace virtualization", () => {
 
     // Clicking the scroll-to-latest pill re-pins to the bottom cleanly.
     const pill = await screen.findByTestId("scroll-to-latest-pill");
-    scrollIntoViewSpy.mockClear();
+    scrollToSpy.mockClear();
     fireEvent.click(pill);
-    expect(scrollIntoViewSpy).toHaveBeenCalled();
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 250_000, behavior: "auto" });
   });
 
   it("falls back to unvirtualized rendering in jsdom when viewport height is 0", () => {

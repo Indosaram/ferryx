@@ -467,7 +467,7 @@ describe("desktopChatLane file refusal wording", () => {
   it("shows the shared limit sentence on an ordinary pane and keeps the code and details", () => {
     const refusal = new ReferenceFileError("PAYLOAD_TOO_LARGE", "413 from host", false, { hostId: "h1" });
     const shown = describeFileRefusal({}, refusal);
-    expect(shown.message).toBe("That file is over the size limit for one message, so it wasn't attached.");
+    expect(shown.message).toBe("Your computer didn't take that file: this message has too many files, or they are too large.");
     expect(shown.code).toBe("PAYLOAD_TOO_LARGE");
     expect(shown.details).toEqual({ hostId: "h1" });
   });
