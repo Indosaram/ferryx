@@ -16,7 +16,7 @@
 
 use super::generation::{stamp_generation, PendingGeneration};
 use crate::daemon::protocol::PaneContinuityState;
-use crate::daemon::session_service::{LayoutKey, MAX_LAYOUT_BUCKETS};
+use crate::daemon::session_service::LayoutKey;
 use crate::remote::machine_protocol::{SharedLayout, WorkspaceView};
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
@@ -546,6 +546,10 @@ fn write_aside(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// A write that changes more documents than this is announced as one "read again": a window's
+/// event queue holds 64, and overflowing it would push out unrelated events.
+const MAX_ANNOUNCED_DOCUMENTS: usize = 32;
+
 /// One layout document that a write added, changed or removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutChange {
@@ -630,8 +634,8 @@ impl PaneContinuityStore {
                 directory.join(PANE_LAYOUTS_FILE_NAME),
                 Arc::clone(&writes_closed),
             )),
-            // One write can change every document.
-            layout_changes: broadcast::Sender::new(MAX_LAYOUT_BUCKETS),
+            // Changes that pile up past two such writes become one "read again", too.
+            layout_changes: broadcast::Sender::new(2 * MAX_ANNOUNCED_DOCUMENTS),
             records: Arc::new(Document::load(
                 directory.join(PANE_RECORDS_FILE_NAME),
                 Arc::clone(&writes_closed),
@@ -834,7 +838,11 @@ impl PaneContinuityStore {
         let updated = self
             .layouts
             .update_then(change, |before, after, (_, evicted)| {
-                for change in layout_changes(before, after, evicted.as_ref()) {
+                let mut changes = layout_changes(before, after, evicted.as_ref());
+                if changes.len() > MAX_ANNOUNCED_DOCUMENTS {
+                    changes = vec![LayoutChange::read_again()];
+                }
+                for change in changes {
                     // Nobody listens in a store without a daemon.
                     let _ = self.layout_changes.send(change);
                 }
@@ -842,7 +850,7 @@ impl PaneContinuityStore {
         Ok(updated.map(|(value, _)| value))
     }
 
-    /// Every layout document that a write changes from now on.
+    /// What the writes from now on change, and when every document is to be read again.
     pub fn subscribe_layout_changes(&self) -> broadcast::Receiver<LayoutChange> {
         self.layout_changes.subscribe()
     }

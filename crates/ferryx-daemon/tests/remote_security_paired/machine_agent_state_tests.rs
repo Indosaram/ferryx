@@ -1675,14 +1675,121 @@ async fn every_layout_write_is_announced_once_per_changed_document() {
                     "{write:?}"
                 );
             }
-            let changed: Vec<_> = changed
+            // The saved close hides the pane before the owner refuses it.
+            let hidden = matches!(write, LayoutWrite::RefusedClose).then(LayoutNews::read_again);
+            let changed: Vec<_> = hidden
                 .into_iter()
-                .map(|(workspace_id, key, revision)| {
+                .chain(changed.into_iter().map(|(workspace_id, key, revision)| {
                     LayoutNews::change(workspace_id, key, revision)
-                })
+                }))
                 .collect();
             assert_eq!(news.heard(sessions).await, changed, "{write:?}");
         }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_close_hides_its_layout_pane_from_views_before_the_owner_answers() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service().clone();
+        sessions
+            .put_layout_for("ws", None, 0, vec![leaf_tab("t", &local)])
+            .await
+            .map_err(|error| anyhow::anyhow!("seed: {error:?}"))?;
+        let mut news = LayoutNews::of(&sessions);
+        news.heard(&sessions).await;
+
+        let intents = sessions.close_intents_path();
+        std::fs::create_dir(&intents)?;
+        let unsaved = sessions.close_with(&local, true).await;
+        anyhow::ensure!(unsaved.is_err(), "the intent was not saved: {unsaved:?}");
+        assert!(news.heard(&sessions).await.is_empty(), "nothing was saved");
+        std::fs::remove_dir(&intents)?;
+
+        let mut held = fixture
+            .host
+            .session_service()
+            .hold_machine_closes_for_test();
+        let closing = tokio::spawn({
+            let sessions = sessions.clone();
+            async move {
+                sessions
+                    .close_with(&local, true)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        });
+        let (_, reply) = tokio::time::timeout(Duration::from_secs(30), held.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
+        assert_eq!(news.heard(&sessions).await, [LayoutNews::read_again()]);
+
+        let _ = reply.send(Ok(()));
+        tokio::time::timeout(Duration::from_secs(30), closing)
+            .await??
+            .map_err(anyhow::Error::msg)?;
+        // A send that outlives the user's answer still settles before the gate opens.
+        let host = fixture
+            .paired_service
+            .list()
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?
+            .remove(0);
+        sessions.close_send_finished_for_test(&host.host_id).await;
+        assert_eq!(
+            news.heard(&sessions).await,
+            [LayoutNews::change("ws", None, 2)]
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_close_of_a_pane_in_no_stored_layout_is_announced_as_read_again() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        for device in fixture.host_state.auth_manager.list_devices() {
+            fixture
+                .host_state
+                .auth_manager
+                .revoke_device(&device.id)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
+        let mut news = LayoutNews::of(sessions);
+        news.heard(sessions).await;
+        let mut window = sessions.remote_event_tx.subscribe();
+
+        let closed = sessions.close_with(&local, true).await;
+
+        anyhow::ensure!(closed.is_err(), "the owner refused: {closed:?}");
+        // Hidden when the close was saved, shown again by a task of its own.
+        for change in ["hidden", "shown again"] {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while window.recv().await?.event != "workspace_layout_changed" {}
+                Ok::<_, tokio::sync::broadcast::error::RecvError>(())
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("not announced: {change}"))??;
+        }
+        assert_eq!(
+            news.heard(sessions).await,
+            [LayoutNews::read_again(), LayoutNews::read_again()]
+        );
         Ok::<_, anyhow::Error>(())
     }
     .await;

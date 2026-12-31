@@ -384,14 +384,17 @@ async fn layout_changes_the_forwarder_missed_are_announced_as_one_read_again() {
     let mut news = LayoutNews::of(service);
     let mut phone = service.workspace_service.machine_events.subscribe();
     // Written without an await, so the forwarder cannot take any of them before the last one.
-    service
-        .pane_continuity
-        .update_layouts_blocking(|file| {
-            file.layouts = many_layouts(2 * MAX_LAYOUT_BUCKETS);
-            Ok::<_, std::convert::Infallible>(())
-        })
-        .expect("layouts written")
-        .expect("accepted");
+    // Each write is small enough to name its documents.
+    for count in [32, 64, 96] {
+        service
+            .pane_continuity
+            .update_layouts_blocking(|file| {
+                file.layouts = many_layouts(count);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .expect("layouts written")
+            .expect("accepted");
+    }
 
     // The marker of `heard` must come after the "read again", which covers what is still queued.
     let first = tokio::time::timeout(std::time::Duration::from_secs(30), phone.recv()).await;
@@ -400,11 +403,54 @@ async fn layout_changes_the_forwarder_missed_are_announced_as_one_read_again() {
         "inventoryInvalidated"
     );
     assert_eq!(news.heard(service).await, [LayoutNews::read_again()]);
-    service.put_layout("ws-300", 1, vec![]).await.expect("put");
+    service.put_layout("ws-90", 1, vec![]).await.expect("put");
     assert_eq!(
         news.heard(service).await,
-        [LayoutNews::change("ws-300", None, 2)]
+        [LayoutNews::change("ws-90", None, 2)]
     );
+}
+
+#[tokio::test]
+async fn a_large_layout_write_is_one_read_again_and_pushes_no_other_event_out() {
+    let server = service();
+    let service = &server.session_service;
+    let mut news = LayoutNews::of(service);
+    let mut window = service.remote_event_tx.subscribe();
+    server
+        .remote_state
+        .emit_desktop_event("paired-close-refused", serde_json::json!({}));
+    let raise = |documents: usize, revision: u64| {
+        service
+            .pane_continuity
+            .update_layouts_blocking(|file| {
+                for layout in &mut file.layouts[..documents] {
+                    layout.revision = revision;
+                }
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .expect("layouts written")
+            .expect("accepted");
+    };
+
+    service
+        .pane_continuity
+        .update_layouts_blocking(|file| {
+            file.layouts = many_layouts(200);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .expect("layouts written")
+        .expect("accepted");
+    assert_eq!(news.heard(service).await, [LayoutNews::read_again()]);
+    raise(33, 2);
+    assert_eq!(news.heard(service).await, [LayoutNews::read_again()]);
+    raise(32, 3);
+    let each: Vec<_> = (0..32)
+        .map(|index| LayoutNews::change(&format!("ws-{index}"), None, 3))
+        .collect();
+    assert_eq!(news.heard(service).await, each);
+
+    let first = window.try_recv().expect("the queue never overflowed");
+    assert_eq!(first.event, "paired-close-refused");
 }
 
 #[tokio::test]

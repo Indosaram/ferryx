@@ -265,11 +265,24 @@ impl DaemonSessionService {
         let path = self.close_intents_path();
         let store = Arc::clone(&self.pane_continuity);
         ferryx_foundation::blocking::run_blocking(move || {
+            let mut hides_more = false;
             // The successor of a handover owns the file.
             store
-                .while_writes_open(|| update(&path, change))
+                .while_writes_open(|| {
+                    update(&path, |intents| {
+                        let before = intents.len();
+                        change(intents);
+                        hides_more = intents.len() > before;
+                    })
+                })
                 .unwrap_or_else(|| Err("HANDED_OVER".into()))
-                .map_err(IpcError::internal)
+                .map_err(IpcError::internal)?;
+            // No document changed, but they are served without the pane from now on.
+            // `show_again` announces the opposite.
+            if hides_more {
+                store.announce_layouts_read_again();
+            }
+            Ok(())
         })
         .await
         .map_err(|error| error.to_string())
@@ -303,10 +316,7 @@ impl DaemonSessionService {
             request_id: uuid::Uuid::new_v4().to_string(),
             local_ids: vec![session_id.to_owned()],
         };
-        let saved = intent.clone();
-        self.change_intents(move |intents| intents.push(saved))
-            .await?;
-        self.answer_close(intent).await
+        self.defer_close(intent).await
     }
 
     /// Sends a saved close and answers the user within `CLOSE_ANSWER_BUDGET`. An owner that is
@@ -375,7 +385,7 @@ impl DaemonSessionService {
         sessions.retain(|id| !intents.iter().any(|intent| intent.names(id)));
     }
 
-    /// Saves a close of a pane that has no proxy here and sends it.
+    /// Saves a close and sends it.
     pub(super) async fn defer_close(&self, intent: CloseIntent) -> Result<(), String> {
         let saved = intent.clone();
         self.change_intents(move |intents| intents.push(saved))
@@ -565,11 +575,24 @@ impl DaemonSessionService {
     /// Raises the revision of every document that shows a refused pane, so that parked polls
     /// wake and views apply it although nothing stored changed.
     async fn show_again(&self, intent: &CloseIntent) {
+        let announced = self.raise_stored_layouts(intent).await;
+        self.layout_generation
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        self.raise_owner_layouts(intent).await;
+        // Last, so that a view reads the raised revisions.
+        if !announced {
+            self.pane_continuity.announce_layouts_read_again();
+        }
+    }
+
+    /// Whether a stored document showed the pane; the store has then announced it.
+    async fn raise_stored_layouts(&self, intent: &CloseIntent) -> bool {
         let store = Arc::clone(&self.pane_continuity);
         let wanted = intent.clone();
         let raised = ferryx_foundation::blocking::run_blocking(move || {
             store
                 .update_layouts_blocking(|file| {
+                    let mut any = false;
                     for layout in &mut file.layouts {
                         let shown = layout.tabs.iter().any(|tab| {
                             tab.pane_tree
@@ -578,19 +601,25 @@ impl DaemonSessionService {
                         });
                         if shown {
                             layout.revision = layout.revision.saturating_add(1);
+                            any = true;
                         }
                     }
-                    Ok::<_, std::convert::Infallible>(())
+                    Ok::<_, std::convert::Infallible>(any)
                 })
                 .map_err(|error| IpcError::internal(error.to_string()))
         })
         .await;
-        if let Err(error) = raised {
-            tracing::warn!(%error, "Could not show a refused pane again");
+        match raised {
+            Ok(Ok(any)) => any,
+            Err(error) => {
+                tracing::warn!(%error, "Could not show a refused pane again");
+                false
+            }
         }
-        self.layout_generation
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
-        // A target owns the documents of its project: saving one unchanged raises its revision.
+    }
+
+    /// A target owns the documents of its project: saving one unchanged raises its revision.
+    async fn raise_owner_layouts(&self, intent: &CloseIntent) {
         let Some(workspace) = intent.workspace_id.as_deref() else {
             return;
         };
