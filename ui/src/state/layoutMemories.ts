@@ -10,12 +10,14 @@ import {
   toSharedLayout,
   withAnswer,
   withEdit,
+  withShown,
   type LayoutSyncMemory,
   type ListWait,
   type PublishedContent,
   type SentLayout,
   type SharedLayout,
   type SharedTab,
+  type ShownPane,
   type UnshownSharedTab,
 } from "./layoutSync";
 import { forgetWithSnapshot } from "./workspaceSnapshotCache";
@@ -234,7 +236,8 @@ export function noteLayoutRemoval(action: WorkspaceAction, workspaceId: string, 
       entry.edited = { read: entry.loop.memory().mine, mine };
       entry.loop.localChanged();
     } else {
-      entry.memory = { ...memory, mine };
+      // The owner may have restarted a session since a loop read the layout.
+      entry.memory = { ...memory, mine, shownSince: withShown(memory.shownSince ?? [], memory.seen, last, now) };
       requestLayoutSave(workspaceId);
     }
     for (const listener of editListeners) listener({ workspaceId, worktreeKey });
@@ -342,6 +345,10 @@ function decodeLayoutMemory(value: unknown): Pick<SavedRecord, "memory" | "workt
     mine: decodeTabs(saved.mine),
     doubted: new Set(decodeList(saved.doubted, decodeText, "doubted")),
     named: new Set(decodeList(saved.named, decodeText, "named")),
+    ...(saved.shownSince === undefined ? {} : { shownSince: decodeList(saved.shownSince, (raw): ShownPane => {
+      const [key, backendSessionId] = Array.isArray(raw) ? raw : invalid("shownSince");
+      return [decodeText(key), decodeText(backendSessionId)];
+    }, "shownSince") }),
     unshown: decodeList(saved.unshown, (raw): UnshownSharedTab => {
       const { index, tab } = raw as Record<keyof UnshownSharedTab, unknown>;
       return { index: decodeCount(index), tab: decodeTabs([tab])[0] ?? invalid("unshown") };

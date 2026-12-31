@@ -91,6 +91,16 @@ const withoutSessions = (tabs: SharedTab[], isGone: (sessionId: string) => boole
 });
 const beside = (first: SharedPane, second: SharedPane): SharedPane => ({ type: "split", direction: "horizontal", ratio: 0.5, first, second });
 
+/** `validate_layout_tabs` of the daemon. */
+function isAccepted(tabs: SharedTab[]): boolean {
+  const isUnique = (ids: string[]) => new Set(ids).size === ids.length && ids.every((id) => id.trim());
+  const depth = (pane: SharedPane): number => (pane.type === "leaf" ? 1 : 1 + Math.max(depth(pane.first), depth(pane.second)));
+  return tabs.length <= 128 && isUnique(idsOf(tabs)) && tabs.every(({ paneTree }) => {
+    const ids = leavesOf(paneTree).map((leaf) => leaf.leafId);
+    return !paneTree || (isUnique(ids) && ids.length <= 32 && depth(paneTree) <= 16);
+  });
+}
+
 const OPS = [
   "open browser", "open browser", "open terminal", "open terminal", "close browser", "close browser", "close terminal", "close terminal",
   "close pane", "close without the layouts", "reorder", "reorder", "rename", "rename", "pin", "split", "split", "ratio", "ratio",
@@ -134,7 +144,8 @@ type Edit = {
 type OwnedSession = { name: string; id: string; isLive: boolean; isUnclaimed: boolean; isNamed: boolean; isRemoved: boolean; from?: string };
 const nameOf = (sessionId: string) => sessionId.replace(/-r\d+$/, "");
 
-type Flight = { isKilled: boolean; changed: string[] };
+/** A put: what its device knew when it left, and what it says of each tab otherwise than the owner's document did. */
+type Flight = { by: string; known: ReadonlySet<number>; isKilled: boolean; sent: SharedTab[]; onto: SharedTab[] };
 type Device = {
   id: string;
   isPaired: boolean;
@@ -149,6 +160,8 @@ type Device = {
   read: Set<number>;
   closing: Set<string>;
   applyWait: number;
+  /** How long each answer of the owner is on its way here at least. */
+  answerWait: number;
   loss: "answer" | "put" | null;
   flights: Set<Flight>;
   run: { edited: () => void; announced: () => void; panesChanged: () => void; end: () => Promise<void> } | null;
@@ -169,18 +182,27 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
   const openedTabs = new Set<string>();
   const closedTabs = new Set<string>();
   const closedSessions = new Set<string>();
-  /** The tabs of puts whose answer never came: the one known limit applies to them. */
-  const unansweredTabs = new Set<string>();
-  /** Edits of browser tabs, and of places between them, not sent yet when a restart left all browser tabs out. */
+  /** The puts whose answer never came: the known limit applies to what they changed. */
+  const unanswered: Flight[] = [];
+  /** Every tab a document ever held. */
+  const held = new Set<string>();
+  /** Browser tabs no document held yet when a restart left all browser tabs out. */
   const unrestored = new Set<string>();
+  /** Who closed a tab or a session. */
+  const closers = new Map<string, string>();
   /** Tabs that left the document with their last pane, so that whoever puts one back starts it anew. */
   const goneTabs = new Set<string>();
+  /** Edits of a tab that whoever made them closed before the owner had them. */
+  const givenUp = new Set<number>();
   const story: string[] = [];
 
   // The owner: `put_layout_for`, `remove_panes_of`, the placement and the long poll of the daemon.
   let doc: SharedLayout = { workspaceId: "x", worktreeKey: "main", revision: 0, tabs: [] };
   let generation = 0;
   let isDown = false;
+  /** For a while after its start the owner still restores panes, and its list is not complete. */
+  let restoresUntil = 0;
+  const isRestoring = () => Date.now() < restoresUntil;
   const sessions = new Map<string, OwnedSession>();
   const history = new Map<string, ReadonlySet<number>>();
   const polls = new Set<() => void>();
@@ -191,6 +213,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
   function write(tabs: SharedTab[], known: ReadonlySet<number>) {
     for (const tab of doc.tabs) if (tab.paneTree && !tabs.some((other) => other.id === tab.id)) goneTabs.add(tab.id);
     doc = { ...doc, revision: doc.revision + 1, tabs: wire(tabs) };
+    for (const tab of doc.tabs) held.add(tab.id);
     history.set(`${generation}/${doc.revision}`, new Set([...historyOf(doc.revision - 1), ...known]));
     for (const leaf of doc.tabs.flatMap((tab) => leavesOf(tab.paneTree))) {
       const session = sessionOf(leaf.backendSessionId);
@@ -205,6 +228,9 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
     edits.push({ id, by, field, target, value, before: new Set(known), isMove });
     return id;
   }
+
+  /** Only the panes of a paired machine are hidden by the daemon here from the moment they are closed. */
+  const isHidden = (device: Device, id: string) => device.isPaired && device.closing.has(nameOf(id));
 
   /** `restore_hidden`: a pane this device is still closing stays in the document until the owner ended it. */
   function restoreHidden(sent: SharedTab[], isHidden: (sessionId: string) => boolean): SharedTab[] {
@@ -228,8 +254,8 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
   }
 
   function put(device: Device, baseRevision: number, tabs: SharedTab[], known: ReadonlySet<number>) {
-    const isHidden = (id: string) => device.closing.has(nameOf(id));
-    const serve = () => wire({ ...doc, tabs: withoutSessions(doc.tabs, isHidden) });
+    const hides = (id: string) => isHidden(device, id);
+    const serve = () => wire({ ...doc, tabs: withoutSessions(doc.tabs, hides) });
     if (doc.revision !== baseRevision) return { layout: serve(), conflict: true };
     const current = tabs.map((tab) => ({
       ...tab,
@@ -240,7 +266,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
     const isHeldBack = (each: Edit) => each.by === device.id && each.field === "place"
       && placesOf(shown).has(each.target) && !placesOf(tabs).has(each.target);
     write(
-      withoutSessions(restoreHidden(current, isHidden), (id) => sessionOf(id)?.isRemoved === true),
+      withoutSessions(restoreHidden(current, hides), (id) => sessionOf(id)?.isRemoved === true),
       new Set([...known].filter((id) => !isHeldBack(edits[id]))),
     );
     return { layout: serve(), conflict: false };
@@ -296,8 +322,8 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
         });
         reach(device);
       }
-      const answer = wire({ ...doc, tabs: withoutSessions(doc.tabs, (id) => device.closing.has(nameOf(id))) });
-      await later(latency());
+      const answer = wire({ ...doc, tabs: withoutSessions(doc.tabs, (id) => isHidden(device, id)) });
+      await later(Math.max(latency(), device.answerWait));
       reach(device);
       return answer;
     },
@@ -305,20 +331,22 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
       reach(device);
       const { loss } = device;
       device.loss = null;
-      const flight: Flight = { isKilled: false, changed: [] };
-      device.flights.add(flight);
       const known = new Set(device.read);
+      const flight: Flight = { by: device.id, known, isKilled: false, sent: wire(tabs), onto: doc.tabs };
+      device.flights.add(flight);
       await later(latency());
       if (isDown) {
         device.flights.delete(flight);
         throw refused("MACHINE_SERVICE_UNAVAILABLE");
       }
-      flight.changed = tabs.filter((tab) => !deepEqualJson(tab, doc.tabs.find((other) => other.id === tab.id))).map((tab) => tab.id);
-      const answer = loss === "put" ? null : put(device, baseRevision, tabs, known);
-      await later(latency());
+      flight.onto = doc.tabs;
+      if (!isAccepted(tabs)) crashes.push(new Error(`the owner refuses ${canonicalJson(tabs)}`));
+      // Whoever goes offline, or loses the owner, meanwhile gets no answer.
+      const answer = loss === "put" || !device.isOnline ? null : put(device, baseRevision, tabs, known);
+      await later(Math.max(latency(), device.answerWait));
       device.flights.delete(flight);
-      if (!loss && !flight.isKilled) return answer!;
-      for (const id of flight.changed) unansweredTabs.add(id);
+      if (answer && !loss && device.isOnline && !isDown && !flight.isKilled) return answer;
+      unanswered.push(flight);
       if (flight.isKilled) await new Promise(() => {});
       throw refused("TIMEOUT");
     },
@@ -329,11 +357,13 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
     await later(latency());
     reach(device);
     const list = {
-      rows: [...sessions.values()].filter((session) => session.isLive && !device.closing.has(session.name)).map((session) => ({
-        sessionId: session.id, running: true, held: false, inWorktree: true, awaitsTab: !session.isNamed, unclaimed: session.isUnclaimed,
+      rows: [...sessions.values()].filter((session) => session.isLive && !isHidden(device, session.id)).map((session) => ({
+        // A pane being restored has no process yet.
+        sessionId: session.id, running: !(session.from && isRestoring()), held: Boolean(session.from) && isRestoring(), inWorktree: true,
+        awaitsTab: !isRestoring() && !session.isNamed, unclaimed: session.isUnclaimed,
         ...(session.from ? { recoveredFrom: session.from } : {}),
       })),
-      complete: true,
+      complete: !isRestoring(),
       ended: new Set([...asked].filter((id) => sessionOf(id)?.isLive === false)),
     };
     await later(latency());
@@ -362,13 +392,31 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
 
   /** Moves the panes here to the sessions the owner restored them as. */
   function followSessions(device: Device) {
+    for (const { backendSessionId } of Object.values(device.state.sessions)) {
+      const session = backendSessionId ? sessionOf(backendSessionId) : undefined;
+      if (session?.from && session.id !== backendSessionId) followSession(device, backendSessionId!, session.id);
+    }
+  }
+
+  function followSession(device: Device, from: string, to: string) {
     for (const pane of Object.values(device.state.sessions)) {
-      const session = pane.backendSessionId ? sessionOf(pane.backendSessionId) : undefined;
-      if (!session?.from || session.id === pane.backendSessionId) continue;
+      if (pane.backendSessionId !== from) continue;
       const action = planLocalPaneUpdate(pane, [{
-        sessionId: session.id, running: session.isLive, daemonEpoch: "7", continuity: { state: "restored", owned: true, recoveredFrom: session.from },
-      }], { from: pane.backendSessionId!, to: session.id });
+        sessionId: to, running: sessionOf(to)?.isLive === true, daemonEpoch: "7", continuity: { state: "restored", owned: true, recoveredFrom: from },
+      }], { from, to });
       if (action) dispatch(device, action);
+    }
+  }
+
+  /** Moves a pane to the session `shared` names in its place, unless its own has another place there (`applyDocument`). */
+  function followLeaves(device: Device, shared: SharedLayout) {
+    const named = new Set(shared.tabs.flatMap((tab) => leavesOf(tab.paneTree).map((leaf) => leaf.backendSessionId)));
+    const shown = new Map(readShared(device).flatMap((tab) => leavesOf(tab.paneTree).map((leaf) => [`${tab.id} ${leaf.leafId}`, leaf.backendSessionId] as const)));
+    for (const tab of shared.tabs) {
+      for (const leaf of leavesOf(tab.paneTree)) {
+        const from = shown.get(`${tab.id} ${leaf.leafId}`);
+        if (from && from !== leaf.backendSessionId && !named.has(from)) followSession(device, from, leaf.backendSessionId);
+      }
     }
   }
 
@@ -382,7 +430,9 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
     let waitingSince: SharedTab[] | null = null;
     const apply = (shared: SharedLayout): SharedTab[] | undefined => {
       if (isOver) return undefined;
-      followSessions(device);
+      // The local window waits for its own daemon's news; a paired one can have the document first.
+      if (device.isPaired) followLeaves(device, shared);
+      else followSessions(device);
       const { state } = device;
       const minted: Record<string, TerminalSession> = {};
       const resolve = createLeafSessionResolver(state.sessions, state.layout, shared, (backendSessionId) => {
@@ -500,15 +550,12 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
     if (isKilled) {
       for (const flight of device.flights) {
         flight.isKilled = true;
-        for (const id of flight.changed) unansweredTabs.add(id);
+        unanswered.push(flight);
       }
     } else await settled;
     device.run = null;
     if (!keepsBrowserTabs) {
-      const sent = historyOf(doc.revision);
-      for (const each of edits) {
-        if (each.by === device.id && !sent.has(each.id) && (each.field === "order" || openedTabs.has(each.target))) unrestored.add(`${each.field}: ${each.target}`);
-      }
+      for (const tab of readShared(device)) if (!tab.paneTree && !held.has(tab.id)) unrestored.add(tab.id);
     }
     // What App saves and reads back.
     saveBrowserSettings({ restoreTabsOnLaunch: keepsBrowserTabs });
@@ -543,7 +590,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
   const devices: Device[] = Array.from({ length: count }, (_, index) => ({
     id: `desk${index}`, isPaired: index > 0, isOnline: true, isMounted: index === 0 || index % 2 === 1, isBusy: false,
     state: createInitialState([row], `desk${index}`), order: [], snapshot: "[]", seen: new Set(), read: new Set(), closing: new Set(),
-    applyWait: 0, loss: null, flights: new Set(), run: null,
+    applyWait: 0, answerWait: 0, loss: null, flights: new Set(), run: null,
   }));
 
   /** One person's action on one device: what it does to the layout there, and what it asks for. */
@@ -568,7 +615,14 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
       if (old && old.pinned !== tab.pinned) note("pinned", tab.id, tab.pinned);
       if (tab.paneTree && !deepEqualJson(old?.paneTree, tab.paneTree)) note("tree", tab.id, shapeOf(tab));
     }
-    for (const tab of before) if (tab.paneTree && !after.some((other) => other.id === tab.id)) note("tree", tab.id, GONE);
+    for (const tab of before) {
+      if (!tab.paneTree || after.some((other) => other.id === tab.id)) continue;
+      const sent = historyOf(doc.revision);
+      for (const each of edits) {
+        if (each.by === device.id && each.target === tab.id && (each.field === "label" || each.field === "pinned") && !sent.has(each.id)) givenUp.add(each.id);
+      }
+      note("tree", tab.id, GONE);
+    }
     if (action.type === "REORDER_TAB") {
       // Of two neighbours that changed places either one can be the moved one.
       const from = idsOf(before).indexOf(action.tabId);
@@ -583,6 +637,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
   const closeSessions = (device: Device, ids: string[]) => {
     for (const id of ids) {
       closedSessions.add(nameOf(id));
+      closers.set(nameOf(id), device.id);
       device.closing.add(nameOf(id));
     }
     run(sendCloses(device));
@@ -608,6 +663,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
           session.id = `${session.name}-r${at}`;
         }
         isDown = false;
+        restoresUntil = Date.now() + 6_000;
         if (replaced.length > 0 && doc.revision > 0) {
           write(doc.tabs.map((tab) => ({
             ...tab, paneTree: tab.paneTree && mapLeaves(tab.paneTree, (leaf) => ({ ...leaf, backendSessionId: sessionOf(leaf.backendSessionId)?.id ?? leaf.backendSessionId })),
@@ -657,6 +713,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
         const tab = pick(browsers.filter((each) => !each.pinned), a);
         if (!tab) return null;
         closedTabs.add(tab.id);
+        closers.set(tab.id, who);
         edit(device, { type: "CLOSE_TAB", tabId: tab.id });
         return `${who} closes ${tab.id}`;
       }
@@ -682,6 +739,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
         if (!isBare) closeSessions(device, [leaf.backendSessionId]);
         else {
           closedSessions.add(nameOf(leaf.backendSessionId));
+          closers.set(nameOf(leaf.backendSessionId), who);
           endSession(nameOf(leaf.backendSessionId), false);
         }
         const moved = mover ? `${mover.id} moves pane ${leaf.backendSessionId} to its own tab term-${at}, while ` : "";
@@ -693,7 +751,6 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
         return `${who} moves ${tab.id} to ${b % tabs.length}`;
       }
       case "rename": {
-        // A terminal's own name stays in its window (customLabel): only a browser tab's travels.
         const tab = pick(browsers, a);
         if (!tab) return null;
         edit(device, { type: "RENAME_TAB", tabId: tab.id, label: `name-${at}` });
@@ -797,12 +854,29 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
   async function verdict(): Promise<{ wrong: string[]; excused: string[] }> {
     const wrong = crashes.map((error) => `crash: ${error instanceof Error ? error.stack : String(error)}`);
     const excused: string[] = [];
-    const hasUnrestoredOrder = [...unrestored].some((each) => kindOf(each) === "order");
-    const judge = (problem: string, ...tabs: string[]) => {
-      if (tabs.some((id) => unansweredTabs.has(id))) excused.push(problem);
-      // A move that is lost can show in the order of any two tabs.
-      else if (tabs.some((id) => unrestored.has(`${kindOf(problem)}: ${id}`)) || (kindOf(problem) === "order" && hasUnrestoredOrder)) excused.push(`not restored, ${problem}`);
+    /**
+     * An owner that never answered a put may have it or not. If another device writes next, the sender
+     * cannot tell: what it changed since in the same thing gives way, and what it first sent then stays
+     * when another device closed it, or comes back when another device changed it. Nothing else is excused.
+     */
+    const isInDoubt = (tabs: string[], own: Edit[], isTouched: (flight: Flight, tab: string) => boolean) => unanswered.some((flight) =>
+      tabs.some((tab) => isTouched(flight, tab)) && own.some((each) => each.by === flight.by && !flight.known.has(each.id)));
+    const isNewIn = ({ sent, onto }: Flight, id: string) => idsOf(sent).includes(id) && !idsOf(onto).includes(id);
+    /** Whether the tab has just what a put without an answer said, sent again after another device replaced it. */
+    const isSentAgain = (id: string, last: Edit[], read: (tab: SharedTab) => unknown) => unanswered.some((flight) => {
+      const [sent, now] = [flight.sent, doc.tabs].map((tabs) => tabs.find((tab) => tab.id === id));
+      return Boolean(sent && now) && deepEqualJson(read(sent!), read(now!)) && changes(read)(flight, id)
+        && last.every((each) => each.by !== flight.by && edits.some((own) => own.by === flight.by && own.target === id && flight.known.has(own.id) && each.before.has(own.id)));
+    });
+    const judge = (problem: string, tabs: string[], isExcused: boolean) => {
+      if (isExcused) excused.push(problem);
+      else if (tabs.some((id) => unrestored.has(id))) excused.push(`not restored, ${problem}`);
       else wrong.push(problem);
+    };
+    /** Whether `read` answers something else for the tab in the put than in the document it met. */
+    const changes = (read: (tab: SharedTab) => unknown) => (flight: Flight, id: string) => {
+      const [sent, onto] = [flight.sent, flight.onto].map((tabs) => tabs.find((tab) => tab.id === id));
+      return Boolean(sent) && (!onto || !deepEqualJson(read(sent!), read(onto)));
     };
 
     for (const device of devices) {
@@ -819,14 +893,17 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
       if (shown.length > 1) wrong.push(`session: ${session.name} is shown ${shown.length} times`);
       if (session.isLive && shown.some((leaf) => leaf.id !== session.id)) wrong.push(`session: ${session.name} is shown under an old id`);
       if (session.isLive === closedSessions.has(session.name)) wrong.push(`session: ${session.name} was ${session.isLive ? "" : "not "}closed`);
-      if (!session.isLive && shown.length > 0) judge(`returned: closed ${session.name}`, ...shown.map((leaf) => leaf.tab));
+      if (!session.isLive && shown.length > 0) judge(`returned: closed ${session.name}`, [], unanswered.some((flight) => flight.by !== closers.get(session.name)
+        && placesOf(flight.sent).has(session.name) && !placesOf(flight.onto).has(session.name)));
     }
     const ids = idsOf(doc.tabs);
     if (new Set(ids).size !== ids.length) wrong.push(`tabs: one is there twice in ${ids}`);
     for (const id of openedTabs) {
-      if (closedTabs.has(id) && ids.includes(id)) judge(`returned: ${id}`, id);
+      // One that is there although it was closed is as its sender had it: what others did to it went with the close.
+      if (closedTabs.has(id)) goneTabs.add(id);
+      if (closedTabs.has(id) && ids.includes(id)) judge(`returned: ${id}`, [id], unanswered.some((flight) => flight.by !== closers.get(id) && isNewIn(flight, id)));
       if (!closedTabs.has(id) && !ids.includes(id)) {
-        if (unrestored.has(`order: ${id}`)) excused.push(`not restored, lost: ${id}`);
+        if (unrestored.has(id)) excused.push(`not restored, lost: ${id}`);
         else wrong.push(`lost: ${id}`);
       }
     }
@@ -834,7 +911,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
 
     /** The edits nobody replaced knowingly. One alone has to be there; of several the first accepted one wins. */
     const standing = (field: Edit["field"], targets: string[], by = (_edit: Edit) => true) => {
-      const own = edits.filter((each) => each.field === field && targets.includes(each.target) && by(each));
+      const own = edits.filter((each) => each.field === field && targets.includes(each.target) && !givenUp.has(each.id) && by(each));
       return own.filter((each) => !own.some((other) => other.before.has(each.id)));
     };
     for (const tab of doc.tabs) {
@@ -843,20 +920,24 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
       const isGivenUp = goneTabs.has(tab.id) || tree.some((each) => each.value === GONE);
       for (const field of isGivenUp ? [] : ["label", "pinned"] as const) {
         const last = standing(field, [tab.id]);
-        if (last.length > 0 && !last.some((each) => each.value === tab[field])) {
-          judge(`${field}: ${tab.id} has ${String(tab[field])}, not ${last.map((each) => String(each.value)).join(" or ")}`, tab.id);
+        const read = (each: SharedTab) => each[field];
+        const value = read(tab);
+        if (last.length > 0 && !last.some((each) => each.value === value)) {
+          judge(`${field}: ${tab.id} has ${String(value)}, not ${last.map((each) => String(each.value)).join(" or ")}`,
+            [tab.id], isInDoubt([tab.id], last, changes(read)) || isSentAgain(tab.id, last, read));
         }
       }
       const shape = shapeOf(tab);
       if (tree.length === 1 && !isGivenUp && panesOf(tree[0].value) === panesOf(shape) && tree[0].value !== shape) {
-        judge(`ratio: ${tab.id} is ${shape}, not ${String(tree[0].value)}`, tab.id);
+        judge(`ratio: ${tab.id} is ${shape}, not ${String(tree[0].value)}`, [tab.id],
+          isInDoubt([tab.id], tree, changes(shapeOf)) || isSentAgain(tab.id, tree, shapeOf));
       }
     }
     for (const { tab, name } of leaves) {
       const people = standing("place", [name], (each) => each.by !== "owner");
       const place = people.length > 0 ? people : standing("place", [name]);
       const isThere = place[0]?.by === "owner" ? tab.startsWith(String(place[0].value)) : place[0]?.value === tab;
-      if (place.length === 1 && !isThere) judge(`place: ${name} is in ${tab}, not in ${String(place[0].value)}`, tab, String(place[0].value));
+      if (place.length === 1 && !isThere) judge(`place: ${name} is in ${tab}, not in ${String(place[0].value)}`, [tab], isInDoubt([tab], place, ({ sent, onto }) => placesOf(sent).get(name) !== placesOf(onto).get(name)));
     }
     const settledIds = ids.filter((id) => !goneTabs.has(id) && !standing("tree", [id]).some((each) => each.value === GONE));
     settledIds.forEach((first, index) => {
@@ -864,10 +945,12 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
         const [last, ...others] = standing("order", [first, second]);
         if (!last || others.length > 0) continue;
         const order = last.value as string[];
+        const isBefore = (tabs: SharedTab[]) => idsOf(tabs).indexOf(first) < idsOf(tabs).indexOf(second);
         // A move elsewhere at the same time may have taken a neighbour away.
         const isContested = edits.some((each) => each.field === "order" && each.isMove && each.by !== last.by && !each.before.has(last.id) && !last.before.has(each.id));
         if (isContested || !order.includes(first) || !order.includes(second)) continue;
-        if (order.indexOf(first) > order.indexOf(second)) judge(`order: ${second} is not before ${first} as ${last.by} left it`, first, second);
+        if (order.indexOf(first) > order.indexOf(second)) judge(`order: ${second} is not before ${first} as ${last.by} left it`,
+          [first, second], isInDoubt([first], [last], (flight) => isNewIn(flight, first) || isNewIn(flight, second) || isBefore(flight.sent) !== isBefore(flight.onto)));
       }
     });
 
@@ -878,14 +961,16 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
     }, { workspaceId: "x", worktreeSlug: null, worktreePath: null });
     const expected = doc.tabs.flatMap((tab) => {
       const panes = leavesOf(tab.paneTree);
-      return panes.map((leaf) => ({ sessionId: leaf.backendSessionId, label: panes.length === 1 ? tab.label : null }));
+      return panes.map((leaf) => ({
+        sessionId: leaf.backendSessionId, label: tab.label, ...(panes.length > 1 ? { split: true } : {}),
+      }));
     });
     if (!deepEqualJson(phone, expected)) wrong.push(`phone: lists ${JSON.stringify(phone)} for ${asked.join()}, not ${JSON.stringify(expected)}`);
     return { wrong, excused };
   }
 
   return {
-    devices, edit, readShared, story,
+    devices, edit, readShared, story, document: () => doc, open: follow,
     async start(tabs: SharedTab[] | null) {
       if (tabs) write(tabs, new Set());
       for (const tab of tabs ?? []) {
@@ -951,6 +1036,9 @@ async function shortest(seed: number, devices: number, steps: Step[], fails: (ou
   return playSteps(seed, devices, kept);
 }
 
+/** Which tabs were closed or changed is gone with the documents of an owner that lost them, so only these are counted apart. */
+const LOST_WITH_DOCUMENTS = ["returned", "lost", "label", "pinned", "ratio", "place", "order"];
+
 /** Plays `count` seeds from FROM on; throws with the shortest form of the first seed for each kind of failure. */
 async function sweep(count: number, extraOf: (seed: number) => readonly Op[], counted: readonly string[] = []) {
   const excused = new Map<string, number>();
@@ -991,10 +1079,203 @@ describe("several desktops and a phone on one layout", () => {
   });
 
   it("agree on every tab once all are back, whatever each did meanwhile", async () => {
-    // Odd seeds deliver every answer: there only the unsent edits of a restart without browser tabs are excused.
+    // Odd seeds lose an answer only when a device or the owner goes away before it arrives.
     const excused = await sweep(SEEDS, (seed) => (seed % 2 ? [] : LOSSES));
     console.info(`multi-device simulation: ${SEEDS} seeds from ${FROM}; excused after puts without an answer or restarts without browser tabs: ${JSON.stringify(excused)}`);
   }, 60_000 * Math.max(1, SEEDS / 200));
+
+  type Listed = [at: number, op: Op, device: number, gap: number, a: number, b: number];
+  const asSteps = (listed: Listed[]) => listed.map(([at, op, device, gap, a, b]): Step => ({ at, op, device, gap, a, b }));
+
+  /** Plays `listed` with a fast owner and expects that nothing went wrong. */
+  async function plays(count: number, listed: Listed[]) {
+    vi.setSystemTime(1_000_000);
+    const sim = simulation(1, count, { isQuick: true });
+    await sim.start(FIRST);
+    for (const each of asSteps(listed)) await sim.step(each);
+    await sim.settle();
+    const { wrong, excused } = await sim.verdict();
+    await sim.end();
+    expect([...sim.story, ...wrong, ...excused]).toEqual(sim.story);
+    return sim.story;
+  }
+
+  it("keep a resize made while the owner restarts and gives a pane of the tab a new id", async () => {
+    const story = await plays(2, [[1, "go offline", 1, 1_000, 0, 0], [2, "ratio", 1, 1_000, 0, 0], [3, "owner restarts", 0, 10_000, 0, 0], [4, "come back", 1, 1_000, 0, 0]]);
+    expect(story).toHaveLength(4);
+  });
+
+  it("keep a resize made offline in a tab where a pane was closed offline too", async () => {
+    const story = await plays(2, [[1, "split", 0, 5_000, 0, 1], [2, "go offline", 1, 1_000, 0, 0], [3, "ratio", 1, 1_000, 0, 0], [4, "close pane", 1, 1_000, 0, 1], [5, "come back", 1, 1_000, 0, 0]]);
+    expect(story).toHaveLength(5);
+  });
+
+  it("keep a pane the phone opened where it was moved, across an owner restart and the return of a desktop", async () => {
+    const story = await plays(2, [[1, "phone launch", 0, 12_000, 0, 0], [2, "go offline", 1, 1_000, 0, 0], [3, "split", 0, 2_000, 1, 0], [4, "detach pane", 0, 2_000, 1, 0],
+      [5, "owner restarts", 0, 10_000, 0, 0], [6, "come back", 1, 1_000, 0, 0]]);
+    expect(story).toHaveLength(6);
+  });
+
+  it.each<[string, Listed]>([
+    ["name", [4, "rename", 1, 1_000, 0, 0]],
+    ["pin", [4, "pin", 1, 1_000, 1, 0]],
+    ["order", [4, "reorder", 1, 1_000, 0, 3]],
+    ["ratio", [4, "ratio", 1, 1_000, 0, 0]],
+  ])("keep an offline change of the %s against an owner that came back with a lower revision", async (_what, change) => {
+    for (const between of [[], [[5, "restart", 1, 1_000, 0, 0]]] satisfies Listed[][]) {
+      const story = await plays(2, [[1, "open browser", 0, 2_000, 0, 0], [2, "open browser", 0, 2_000, 0, 0], [3, "go offline", 1, 1_000, 0, 0], change, ...between,
+        [6, "owner loses its documents", 0, 5_000, 0, 0], [7, "come back", 1, 1_000, 0, 0]]);
+      expect(story).toHaveLength(6 + between.length);
+    }
+  });
+
+  // The shortest steps that once failed, with the latencies of their seed.
+  const found: [what: string, seed: number, devices: number, steps: Listed[]][] = [
+    ["keep a resize that meets a restart of the owner", 461, 3, [
+      [28, "owner restarts", 0, 0, 885, 446], [37, "ratio", 0, 20000, 622, 27],
+    ]],
+    ["follow an owner that lost its documents and got to the same revision again", 768, 3, [
+      [0, "go offline", 2, 2000, 940, 849], [4, "owner loses its documents", 2, 6000, 276, 441], [20, "restart without browser tabs", 0, 0, 180, 982],
+      [25, "close terminal", 0, 20000, 401, 300], [36, "owner loses its documents", 2, 2000, 843, 351], [39, "open browser", 0, 50, 257, 816],
+    ]],
+    ["keep a pin on a tab that a desktop and the owner placed at once", 841, 4, [
+      [0, "come back", 0, 6000, 624, 372], [1, "close browser", 3, 700, 833, 551], [2, "ratio", 2, 310, 765, 775],
+      [4, "phone launch", 2, 2000, 551, 248], [5, "close pane", 1, 50, 590, 204], [6, "open terminal", 1, 0, 392, 56],
+      [7, "open terminal", 2, 2000, 101, 569], [8, "close terminal", 2, 0, 781, 972], [9, "phone launch", 2, 310, 448, 382],
+      [10, "phone launch", 0, 0, 438, 589], [11, "phone launch", 3, 50, 337, 973], [12, "ratio", 0, 6000, 588, 841], [33, "pin", 1, 0, 986, 233],
+    ]],
+    ["follow an owner that lost its documents several times", 1031, 4, [
+      [1, "phone launch", 2, 50, 130, 570], [3, "open browser", 0, 2000, 536, 519], [4, "pin", 0, 2000, 905, 560], [5, "pin", 3, 0, 61, 891],
+      [6, "owner loses its documents", 3, 6000, 122, 99], [10, "close terminal", 3, 6000, 104, 197],
+      [14, "owner loses its documents", 2, 700, 767, 911], [15, "pin", 1, 700, 711, 749], [16, "close terminal", 2, 50, 219, 587],
+      [18, "mount or park", 3, 700, 628, 887], [22, "close browser", 1, 310, 855, 824], [23, "come back", 2, 700, 223, 878],
+      [24, "owner loses its documents", 0, 6000, 684, 362], [27, "open terminal", 2, 2000, 143, 127],
+      [29, "owner loses its documents", 3, 700, 932, 202], [33, "open browser", 0, 700, 833, 359],
+    ]],
+    ["keep a moved phone pane in its tab", 4090, 4, [
+      [0, "slow apply", 3, 20000, 772, 242], [2, "phone launch", 2, 700, 153, 370], [3, "lose an answer", 0, 20000, 907, 674],
+      [5, "lose an answer", 0, 20000, 215, 102], [6, "reorder", 1, 310, 103, 0], [7, "kill", 3, 310, 318, 260], [8, "rename", 0, 50, 362, 687],
+      [9, "merge tabs", 1, 50, 874, 252], [10, "phone launch", 0, 700, 863, 968], [11, "close browser", 0, 700, 207, 662],
+      [12, "reorder", 3, 6000, 514, 178], [13, "slow apply", 3, 50, 781, 269], [16, "close without the layouts", 2, 6000, 185, 482],
+      [18, "phone launch", 2, 2000, 863, 39], [24, "owner restarts", 2, 2000, 598, 696], [38, "detach pane", 1, 50, 616, 22],
+    ]],
+    ["keep a pane closed in a parked layout that another desktop moved before an owner restart", 13943, 2, [
+      [0, "open browser", 1, 700, 785, 818], [2, "open terminal", 1, 2000, 245, 152], [3, "split", 1, 20000, 149, 749],
+      [6, "mount or park", 0, 0, 367, 296], [9, "open browser", 1, 700, 514, 614], [10, "restart without browser tabs", 1, 2000, 338, 130],
+      [12, "split", 1, 50, 158, 768], [13, "go offline", 0, 20000, 643, 298], [14, "merge tabs", 1, 310, 852, 773],
+      [18, "owner restarts", 1, 2000, 718, 563], [21, "come back", 0, 50, 727, 881], [22, "close without the layouts", 0, 50, 878, 834],
+    ]],
+    ["keep a pane closed that another desktop moved after several owner restarts", 16032, 4, [
+      [3, "open terminal", 0, 0, 784, 910], [4, "reorder", 1, 6000, 351, 264], [5, "pin", 0, 0, 721, 255], [6, "merge tabs", 1, 20000, 381, 545],
+      [7, "restart", 2, 2000, 810, 861], [9, "lose a put", 0, 2000, 526, 368], [10, "split", 0, 700, 782, 900],
+      [11, "close terminal", 2, 310, 29, 179], [12, "rename", 3, 50, 193, 213], [14, "kill", 1, 700, 77, 31],
+      [15, "restart without browser tabs", 3, 50, 410, 483], [16, "come back", 3, 6000, 366, 862], [17, "owner restarts", 1, 700, 882, 609],
+      [20, "rename", 0, 20000, 155, 357], [21, "owner restarts", 3, 50, 479, 871], [24, "kill", 0, 20000, 532, 778], [26, "split", 0, 310, 655, 722],
+      [28, "owner restarts", 2, 20000, 262, 318], [33, "owner restarts", 3, 2000, 244, 697], [34, "close without the layouts", 2, 0, 360, 855],
+    ]],
+    ["keep a pane closed whose close was only met by a lost put", 18718, 2, [
+      [1, "split", 0, 50, 360, 166], [5, "go offline", 0, 20000, 918, 76], [8, "lose a put", 0, 0, 316, 964],
+      [11, "close without the layouts", 1, 20000, 47, 681], [12, "close browser", 0, 20000, 19, 772], [31, "come back", 0, 50, 57, 1],
+      [34, "restart without browser tabs", 0, 20000, 114, 588],
+    ]],
+    ["keep a pane closed that the owner placed before this desktop could", 20795, 3, [
+      [19, "open terminal", 2, 50, 415, 300], [23, "go offline", 2, 310, 217, 446], [26, "close pane", 2, 20000, 663, 62],
+      [31, "come back", 2, 0, 796, 194], [33, "close without the layouts", 2, 6000, 823, 223],
+    ]],
+    ["keep browser tabs that a restart did not restore where they were when their neighbour moves", 3163, 3, [
+      [9, "close terminal", 2, 310, 214, 570], [15, "open terminal", 2, 50, 130, 503], [16, "phone launch", 1, 20000, 119, 533],
+      [19, "open browser", 1, 20000, 736, 348], [23, "restart without browser tabs", 1, 50, 146, 941], [36, "reorder", 1, 50, 334, 843],
+    ]],
+    ["keep browser tabs before the tab whose neighbour moved", 4785, 4, [
+      [2, "phone launch", 3, 0, 225, 912], [3, "detach pane", 1, 20000, 63, 841], [4, "go offline", 0, 310, 334, 796],
+      [14, "restart without browser tabs", 0, 6000, 834, 153], [16, "reorder", 0, 20000, 735, 641],
+    ]],
+    ["keep a move beside a tab that the last document lacked", 2841, 2, [
+      [0, "close without the layouts", 1, 310, 225, 738], [1, "restart without browser tabs", 0, 2000, 991, 861], [5, "split", 1, 310, 20, 654],
+      [6, "close pane", 1, 50, 935, 680], [7, "split", 0, 700, 32, 206], [8, "open terminal", 1, 6000, 555, 865],
+      [9, "go offline", 0, 20000, 684, 184], [10, "reorder", 0, 0, 743, 106], [23, "reorder", 0, 20000, 162, 863],
+    ]],
+    ["keep a pane closed that was moved and restarted before this desktop knew of either", 14295, 2, [
+      [0, "open terminal", 0, 2000, 683, 733], [2, "close browser", 0, 50, 14, 381], [3, "reorder", 0, 2000, 311, 740],
+      [4, "merge tabs", 0, 50, 759, 116], [5, "close terminal", 0, 0, 805, 470], [7, "split", 1, 2000, 412, 915],
+      [8, "ratio", 0, 20000, 964, 458], [9, "close without the layouts", 0, 310, 288, 182], [14, "close browser", 0, 0, 940, 803],
+      [15, "reorder", 1, 310, 140, 51], [16, "open terminal", 1, 0, 851, 689], [18, "pin", 1, 2000, 191, 211],
+      [22, "restart", 0, 700, 945, 47], [23, "open terminal", 1, 20000, 964, 614], [24, "reorder", 0, 2000, 965, 394],
+      [25, "rename", 1, 20000, 43, 116], [26, "slow apply", 1, 2000, 750, 605], [28, "restart without browser tabs", 0, 310, 449, 770],
+      [29, "restart without browser tabs", 1, 2000, 29, 5], [30, "split", 1, 700, 596, 510], [31, "merge tabs", 0, 700, 939, 671],
+      [32, "split", 0, 700, 119, 55], [33, "split", 0, 310, 946, 578], [35, "restart", 1, 50, 924, 220],
+      [36, "come back", 1, 700, 313, 391], [37, "owner restarts", 1, 2000, 444, 438], [38, "close without the layouts", 0, 310, 749, 582],
+    ]],
+    ["keep what was opened last at the end when an answer about a move was lost", 1001142, 2, [
+      [0, "open terminal", 1, 0, 113, 970], [2, "split", 0, 20000, 622, 105], [3, "open browser", 0, 2000, 810, 300],
+      [6, "reorder", 1, 310, 481, 929], [7, "split", 1, 700, 74, 341], [8, "go offline", 1, 0, 209, 85],
+      [9, "mount or park", 1, 6000, 797, 192], [10, "lose an answer", 0, 6000, 701, 3], [24, "open browser", 1, 700, 343, 249],
+    ]],
+  ];
+  it.each(found)("%s (seed %i)", async (_what, seed, devices, listed) => {
+    const { wrong, story } = await playSteps(seed, devices, asSteps(listed));
+    const counted = listed.some(([, op]) => op === "owner loses its documents") ? LOST_WITH_DOCUMENTS : [];
+    expect([...story, ...wrong.filter((problem) => !counted.includes(kindOf(problem)))]).toEqual(story);
+  });
+
+  it.each([
+    ["", async () => {}],
+    [", after a restart", async (sim: ReturnType<typeof simulation>) => { await sim.step({ at: 9, op: "restart", device: 1, a: 0, b: 0, gap: 1_000 }); }],
+  ] as const)("know their own put although its answer was lost%s", async (_when, between) => {
+    const changes: [what: string, first: WorkspaceAction, second: WorkspaceAction, isWrittenBetween: boolean, end: (tabs: SharedTab[]) => unknown, expected: unknown][] = [
+      ["a second name", { type: "RENAME_TAB", tabId: "web-a", label: "one" }, { type: "RENAME_TAB", tabId: "web-a", label: "two" }, false,
+        (tabs) => tabs.find((tab) => tab.id === "web-a")?.label, "two"],
+      ["the close of a new tab", { type: "ADD_TAB_WITH_SESSION", tab: { kind: "browser", id: "web-new", label: "new", browserId: "new", url: "https://new.test/" } },
+        { type: "CLOSE_TAB", tabId: "web-new" }, true, (tabs) => idsOf(tabs), ["web-a", "term-a", "web-b"]],
+    ];
+    for (const [what, first, second, isWrittenBetween, end, expected] of changes) {
+      const sim = simulation(1, 2, { isQuick: true });
+      await sim.start(FIRST);
+      const [other, device] = sim.devices;
+      device.answerWait = 2_000;
+      sim.edit(device, first);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sim.document().revision, what).toBe(2);
+      device.isOnline = false;
+      await vi.advanceTimersByTimeAsync(2_000);
+      if (isWrittenBetween) sim.edit(other, { type: "RENAME_TAB", tabId: "web-b", label: "other" });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await between(sim);
+      sim.edit(device, second);
+      device.answerWait = 0;
+      await sim.settle();
+      expect(end(sim.document().tabs), what).toEqual(expected);
+      for (const each of sim.devices) expect(sim.readShared(each), what).toEqual(sim.document().tabs);
+      await sim.end();
+    }
+  });
+
+  it("take in an answer that comes after the loop that asked was stopped", async () => {
+    const sim = simulation(1, 2, { isQuick: true });
+    await sim.start(FIRST);
+    const [other, device] = sim.devices;
+    device.answerWait = 5_000;
+    sim.edit(device, { type: "RENAME_TAB", tabId: "web-a", label: "one" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const ended = device.run!.end();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await ended;
+    device.isOnline = false;
+    device.answerWait = 0;
+    sim.edit(other, { type: "RENAME_TAB", tabId: "web-b", label: "other" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    sim.open(device);
+    sim.edit(device, { type: "RENAME_TAB", tabId: "web-a", label: "two" });
+    await sim.settle();
+    expect(sim.document().tabs.map((tab) => tab.label)).toEqual(["two", "term-a", "other"]);
+    await sim.end();
+  });
+
+  it("keep what was changed in a browser tab that a restart did not restore", async () => {
+    const story = await plays(2, [[1, "open browser", 0, 2_000, 0, 0], [2, "go offline", 1, 1_000, 0, 0], [3, "rename", 1, 0, 0, 0], [4, "pin", 1, 0, 2, 0],
+      [5, "reorder", 1, 1_000, 3, 0], [6, "restart without browser tabs", 1, 1_000, 0, 0], [7, "restart", 1, 1_000, 0, 0], [8, "close browser", 0, 1_000, 2, 0], [9, "come back", 1, 1_000, 0, 0]]);
+    expect(story).toHaveLength(9);
+  });
 
   const contests: [name: string, tabId: string, action: (by: string) => WorkspaceAction, read: (tab: SharedTab) => unknown, values: [first: unknown, second: unknown]][] = [
     ["name", "web-a", (by) => ({ type: "RENAME_TAB", tabId: "web-a", label: by }), (tab) => tab.label, ["desk0", "desk1"]],
@@ -1019,8 +1300,7 @@ describe("several desktops and a phone on one layout", () => {
   });
 
   it("still agree when the owner lost its documents", async () => {
-    // Which tabs were closed or changed is gone with the documents, so only these are counted apart.
-    const counts = await sweep(Math.ceil(SEEDS / 5), () => ["owner loses its documents"], ["returned", "lost", "label", "pinned", "ratio", "place", "order"]);
+    const counts = await sweep(Math.ceil(SEEDS / 5), () => ["owner loses its documents"], LOST_WITH_DOCUMENTS);
     console.info(`multi-device simulation: after an owner lost its documents: ${JSON.stringify(counts)}`);
   }, 60_000 * Math.max(1, SEEDS / 200));
 });
