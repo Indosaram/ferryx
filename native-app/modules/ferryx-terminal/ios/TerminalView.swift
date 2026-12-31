@@ -474,19 +474,34 @@ public final class TerminalView: ExpoView, UITextInput {
     "`": "~", "-": "_", "=": "+", "[": "{", "]": "}", "\\": "|", ";": ":", "'": "\"", ",": "<", ".": ">", "/": "?"
   ]
 
-  private static let commands: [(input: String, flags: UIKeyModifierFlags)] = {
+  private typealias Command = (input: String, flags: UIKeyModifierFlags)
+
+  private static let commands: [Command] = {
+    let control: [UIKeyModifierFlags] = [.control, [.control, .shift]]
+    let alternate: [UIKeyModifierFlags] = [.alternate, [.alternate, .shift]]
+    let both: [UIKeyModifierFlags] = [[.control, .alternate], [.control, .alternate, .shift]]
+    let modified: [UIKeyModifierFlags] = control + alternate + both
     let plain: [UIKeyModifierFlags] = [[], .shift]
-    let control = plain.map { $0.union(.control) }
-    let alternate = plain.map { $0.union(.alternate) }
-    let modified = control + alternate + plain.map { $0.union([.control, .alternate]) }
-    let special = ["\t"] + Array(cursorKeys.keys) + Array(fixedKeys.keys)
+    var commands: [Command] = []
+    var special: [String] = ["\t"]
+    special.append(contentsOf: cursorKeys.keys)
+    special.append(contentsOf: fixedKeys.keys)
+    for input in special {
+      for flags in plain + modified { commands.append((input, flags)) }
+    }
     // Without Ctrl or Alt, Enter and Backspace arrive as text.
-    let edits = ["\r", "\u{8}"]
-    let characters = "abcdefghijklmnopqrstuvwxyz0123456789 ".map(String.init) + Array(shifted.keys)
-    return special.flatMap { input in (plain + modified).map { (input, $0) } }
-      + edits.flatMap { input in modified.map { (input, $0) } }
+    for input in ["\r", "\u{8}"] {
+      for flags in modified { commands.append((input, flags)) }
+    }
+    var characters: [String] = "abcdefghijklmnopqrstuvwxyz0123456789 ".map { String($0) }
+    characters.append(contentsOf: shifted.keys)
+    for input in characters {
       // Ctrl+Shift+C is left to the system, for copying.
-      + characters.flatMap { input in (control + alternate).filter { input != "c" || $0 != [.control, .shift] }.map { (input, $0) } }
+      for flags in control + alternate where input != "c" || flags != [.control, .shift] {
+        commands.append((input, flags))
+      }
+    }
+    return commands
   }()
 
   public override var keyCommands: [UIKeyCommand]? {
