@@ -129,7 +129,10 @@ impl DaemonSessionService {
             return;
         };
         let Some(key) = self.placement_key(&record).await else {
-            tracing::debug!(session_id, "No known worktree holds this pane; it keeps waiting");
+            tracing::debug!(
+                session_id,
+                "No known worktree holds this pane; it keeps waiting"
+            );
             return;
         };
         let mut layout = self.layout_for(&record.workspace_id, Some(&key));
@@ -155,7 +158,10 @@ impl DaemonSessionService {
                 Ok(_) | Err(LayoutPutError::Unavailable) => return,
             }
         }
-        tracing::warn!(session_id, "The shared layout kept changing; the pane keeps waiting");
+        tracing::warn!(
+            session_id,
+            "The shared layout kept changing; the pane keeps waiting"
+        );
     }
 
     /// The document of the deepest worktree that holds the pane, named as the clients name it.
