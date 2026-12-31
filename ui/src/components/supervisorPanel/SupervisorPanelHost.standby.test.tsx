@@ -108,7 +108,9 @@ const chatComposer = () => screen.getByTestId("chat-composer-textarea");
 
 /** The workspace is the chat; the holder's work list sits in its Details sheet. */
 async function openWorkspaceDetails() {
-  fireEvent.click(await screen.findByTestId("supervisor-details-toggle"));
+  // The header is there while the panel loads and is drawn again with the chat.
+  await screen.findByTestId("chat-composer-textarea");
+  fireEvent.click(screen.getByTestId("supervisor-details-toggle"));
   return within(screen.getByTestId("supervisor-details")).findAllByTestId("work-row");
 }
 
