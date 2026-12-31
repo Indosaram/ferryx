@@ -76,6 +76,17 @@ pub(super) type LayoutKey = (String, Option<String>);
 // The counter lives outside the map so forgetting/evicting buckets cannot rewind recency.
 static LAYOUT_ACCESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Keeps the names people gave the tabs of `stored` where `tabs`, from a client that does not know
+/// them, says nothing about them.
+fn keep_names(tabs: &mut [SharedTab], stored: &[SharedTab]) {
+    for tab in tabs.iter_mut().filter(|tab| tab.custom_label.is_none()) {
+        tab.custom_label = stored
+            .iter()
+            .find(|other| other.id == tab.id)
+            .and_then(|other| other.custom_label.clone());
+    }
+}
+
 fn layout_key(workspace_id: &str, worktree_key: Option<&str>) -> LayoutKey {
     (workspace_id.to_owned(), worktree_key.map(str::to_owned))
 }
@@ -2467,6 +2478,7 @@ impl DaemonSessionService {
                     }
                     Err(error) => tracing::warn!(%error, "Could not read the pending closes"),
                 }
+                keep_names(&mut tabs, &current.tabs);
                 let removed = removed.lock();
                 recovery::remove_leaves(&mut tabs, &|session_id| {
                     removed.iter().any(|id| id == session_id)

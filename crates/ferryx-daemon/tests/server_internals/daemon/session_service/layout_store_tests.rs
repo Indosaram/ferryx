@@ -24,6 +24,7 @@ fn tab(id: &str, session: &str) -> SharedTab {
         kind: "terminal".into(),
         label: id.into(),
         pinned: false,
+        custom_label: None,
         pane_tree: Some(SharedPane::leaf(format!("leaf-{id}"), session)),
     }
 }
@@ -35,6 +36,7 @@ fn split_tab(id: &str) -> SharedTab {
         kind: "terminal".into(),
         label: id.into(),
         pinned: true,
+        custom_label: None,
         pane_tree: Some(SharedPane::Split {
             direction: SharedPaneDirection::Horizontal,
             ratio: 0.5,
@@ -116,6 +118,37 @@ async fn layout_store_drops_retired_changes_panes_instead_of_rejecting_them() {
     );
     assert_eq!(stored.tabs[1], tab("t4", "s4"));
     assert_eq!(service.layout("ws"), stored);
+}
+
+#[tokio::test]
+async fn layout_store_keeps_a_given_tab_name_that_an_older_client_leaves_out() {
+    let service = service().session_service;
+    let named = |name: Option<&str>| SharedTab {
+        custom_label: name.map(str::to_owned),
+        ..tab("t1", "s1")
+    };
+    let mut revision = 0;
+    for (sent, stored) in [
+        (Some("logs"), Some("logs")),
+        (None, Some("logs")),
+        (Some(""), Some("")),
+        (None, Some("")),
+    ] {
+        let layout = service
+            .put_layout("ws", revision, vec![named(sent), tab("t2", "s2")])
+            .await
+            .expect("publish");
+        assert_eq!(layout.tabs, [named(stored), tab("t2", "s2")]);
+        revision = layout.revision;
+    }
+    // An older client writes no such field, and a reader of its own document gets none.
+    let old = serde_json::json!({
+        "id": "t1", "kind": "terminal", "label": "t1", "pinned": false, "paneTree": null,
+    });
+    let read: SharedTab = serde_json::from_value(old).expect("an older tab");
+    assert_eq!(read.custom_label, None);
+    let written = serde_json::to_value(&read).expect("json");
+    assert_eq!(written.get("customLabel"), None);
 }
 
 // DaemonServer starts background tasks, so it needs a Tokio runtime.
@@ -850,6 +883,7 @@ fn standalone_tab(id: &str, kind: &str, url: Option<&str>, file: Option<&str>) -
         kind: kind.into(),
         label: id.into(),
         pinned: false,
+        custom_label: None,
         pane_tree: None,
     }
 }
@@ -1001,6 +1035,7 @@ fn layout_store_wire_shape_matches_the_contract() {
         kind: "terminal".into(),
         label: "shell".into(),
         pinned: false,
+        custom_label: None,
         pane_tree: Some(SharedPane::Split {
             direction: SharedPaneDirection::Vertical,
             ratio: 0.25,

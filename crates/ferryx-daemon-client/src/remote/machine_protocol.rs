@@ -964,6 +964,10 @@ pub struct SharedTab {
     pub kind: String,
     pub label: String,
     pub pinned: bool,
+    /// The name a person gave the tab, beside its automatic `label`; empty once it was taken back.
+    /// Absent where none was given, and from a writer that does not know the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_label: Option<String>,
     pub pane_tree: Option<SharedPane>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<SharedTabContent>,

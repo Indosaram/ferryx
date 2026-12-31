@@ -25,13 +25,14 @@ export function orderBySharedLayout<Tab extends { sessionId?: string | null }>(
 }
 
 /**
- * `tabs` in the order of the shared layout and under the names given there; a split tab's name goes
- * only to a pane without one. A running session the layout does not name stays, last, so work is
+ * `tabs` in the order of the shared layout and under the names given there. The name a person gave a
+ * tab goes to all its panes; the automatic one of a split tab only to a pane without one. A running session the layout does not name stays, last, so work is
  * never out of reach.
  */
 export function arrangeBySharedLayout<Tab extends {
   sessionId?: string | null;
   label: string;
+  givenName?: string;
   unnamed?: true;
   pane?: { unnamed?: true } | null;
 }>(
@@ -41,6 +42,7 @@ export function arrangeBySharedLayout<Tab extends {
   const places = new Map(panes.map((pane) => [pane.sessionId, pane]));
   const labelled = tabs.map((tab) => {
     const place = places.get(tab.sessionId ?? "");
+    if (place?.givenName) return { ...tab, label: place.givenName, givenName: place.givenName };
     const label = place?.label;
     if (!label || label === UNNAMED_TAB || label === tab.label) return tab;
     const named = !(tab.unnamed ?? tab.pane?.unnamed) && tab.label !== UNNAMED_TAB;

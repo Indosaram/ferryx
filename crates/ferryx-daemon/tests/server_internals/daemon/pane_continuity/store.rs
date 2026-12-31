@@ -58,6 +58,7 @@ fn layout(revision: u64) -> SharedLayout {
             kind: "terminal".into(),
             label: "tab".into(),
             pinned: false,
+            custom_label: None,
             pane_tree: Some(SharedPane::leaf("leaf", "session")),
         }],
     }

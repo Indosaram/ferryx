@@ -75,6 +75,10 @@ const rootRatio = (tab: SharedTab) => (tab.paneTree?.type === "split" ? tab.pane
 const placesOf = (tabs: SharedTab[]) => new Map(tabs.flatMap((tab) => leavesOf(tab.paneTree).map((leaf) => [nameOf(leaf.backendSessionId), tab.id] as const)));
 /** The panes of a tab and the ratio of its outer split: the same panes keep it, whoever arranged them. */
 const shapeOf = (tab: SharedTab) => canonicalJson([leavesOf(tab.paneTree).map((leaf) => nameOf(leaf.backendSessionId)).sort(), rootRatio(tab)]);
+/** The name a person can give a tab: a terminal's stands beside its automatic title, a browser tab has one name. */
+const givenNameOf = (tab: SharedTab) => (tab.paneTree ? tab.customLabel ?? "" : tab.label);
+/** A document as a window reads it back: a name taken back is no name. */
+const asRead = (tabs: SharedTab[]) => tabs.map(({ customLabel, ...tab }) => (customLabel ? { ...tab, customLabel } : tab));
 const panesOf = (shape: unknown) => canonicalJson((JSON.parse(String(shape)) as unknown[])[0]);
 
 function mapLeaves(pane: SharedPane, change: (leaf: Leaf) => SharedPane | null): SharedPane | null {
@@ -103,7 +107,7 @@ function isAccepted(tabs: SharedTab[]): boolean {
 
 const OPS = [
   "open browser", "open browser", "open terminal", "open terminal", "close browser", "close browser", "close terminal", "close terminal",
-  "close pane", "close without the layouts", "reorder", "reorder", "rename", "rename", "pin", "split", "split", "ratio", "ratio",
+  "close pane", "close without the layouts", "reorder", "reorder", "rename", "rename", "name terminal", "name terminal", "pin", "split", "split", "ratio", "ratio",
   "detach pane", "merge tabs", "go offline", "go offline", "come back", "come back", "come back", "slow apply", "slow apply", "restart", "restart without browser tabs",
   "mount or park", "owner restarts", "phone launch", "phone launch",
 ] as const;
@@ -167,7 +171,7 @@ type Device = {
   run: { edited: () => void; announced: () => void; panesChanged: () => void; end: () => Promise<void> } | null;
 };
 
-function simulation(seed: number, count: number, { isQuick = false } = {}) {
+function simulation(seed: number, count: number, { isQuick = false, dropsNames = false } = {}) {
   const random = randomFrom(seed ^ 0x5bd1e995);
   const latency = () => {
     const kind = random();
@@ -212,7 +216,9 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
 
   function write(tabs: SharedTab[], known: ReadonlySet<number>) {
     for (const tab of doc.tabs) if (tab.paneTree && !tabs.some((other) => other.id === tab.id)) goneTabs.add(tab.id);
-    doc = { ...doc, revision: doc.revision + 1, tabs: wire(tabs) };
+    // An owner of an earlier version does not know the field.
+    const kept = dropsNames ? tabs.map(({ customLabel: _dropped, ...tab }) => tab) : tabs;
+    doc = { ...doc, revision: doc.revision + 1, tabs: wire(kept) };
     for (const tab of doc.tabs) held.add(tab.id);
     history.set(`${generation}/${doc.revision}`, new Set([...historyOf(doc.revision - 1), ...known]));
     for (const leaf of doc.tabs.flatMap((tab) => leavesOf(tab.paneTree))) {
@@ -611,7 +617,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
     for (const tab of after) {
       const old = before.find((other) => other.id === tab.id);
       if (!old) note("order", tab.id, idsOf(after), action.type === "DETACH_PANE_TO_TAB");
-      if (old && old.label !== tab.label) note("label", tab.id, tab.label);
+      if (old && givenNameOf(old) !== givenNameOf(tab)) note("label", tab.id, givenNameOf(tab));
       if (old && old.pinned !== tab.pinned) note("pinned", tab.id, tab.pinned);
       if (tab.paneTree && !deepEqualJson(old?.paneTree, tab.paneTree)) note("tree", tab.id, shapeOf(tab));
     }
@@ -685,7 +691,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
     }
     if (device.isBusy) return null;
     // In a layout that is not on screen a tab can only be opened or closed.
-    if (!device.isMounted && ["reorder", "rename", "pin", "split", "ratio", "detach pane", "merge tabs"].includes(op)) return null;
+    if (!device.isMounted && ["reorder", "rename", "name terminal", "pin", "split", "ratio", "detach pane", "merge tabs"].includes(op)) return null;
     const tabs = readShared(device);
     const browsers = tabs.filter((tab) => tab.kind === "browser");
     const terminals = tabs.filter((tab) => tab.paneTree);
@@ -755,6 +761,13 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
         if (!tab) return null;
         edit(device, { type: "RENAME_TAB", tabId: tab.id, label: `name-${at}` });
         return `${who} renames ${tab.id} to name-${at}`;
+      }
+      case "name terminal": {
+        const tab = pick(terminals, a);
+        if (!tab) return null;
+        const label = tab.customLabel && b % 3 === 0 ? "" : `name-${at}`;
+        edit(device, { type: "RENAME_TAB", tabId: tab.id, label });
+        return label ? `${who} names ${tab.id} ${label}` : `${who} takes the name of ${tab.id} back`;
       }
       case "pin": {
         const tab = pick(tabs, a);
@@ -882,7 +895,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
     for (const device of devices) {
       const shown = readShared(device);
       const group = groupsOf(device.state).flat();
-      if (!deepEqualJson(shown, doc.tabs) || !deepEqualJson(group, idsOf(doc.tabs))) {
+      if (!deepEqualJson(shown, asRead(doc.tabs)) || !deepEqualJson(group, idsOf(doc.tabs))) {
         wrong.push(`differs: ${device.id} shows ${canonicalJson(shown)} in the order ${group}, the document holds ${canonicalJson(doc.tabs)}`);
       }
     }
@@ -920,7 +933,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
       const isGivenUp = goneTabs.has(tab.id) || tree.some((each) => each.value === GONE);
       for (const field of isGivenUp ? [] : ["label", "pinned"] as const) {
         const last = standing(field, [tab.id]);
-        const read = (each: SharedTab) => each[field];
+        const read = field === "label" ? givenNameOf : (each: SharedTab) => each.pinned;
         const value = read(tab);
         if (last.length > 0 && !last.some((each) => each.value === value)) {
           judge(`${field}: ${tab.id} has ${String(value)}, not ${last.map((each) => String(each.value)).join(" or ")}`,
@@ -962,7 +975,7 @@ function simulation(seed: number, count: number, { isQuick = false } = {}) {
     const expected = doc.tabs.flatMap((tab) => {
       const panes = leavesOf(tab.paneTree);
       return panes.map((leaf) => ({
-        sessionId: leaf.backendSessionId, label: tab.label, ...(panes.length > 1 ? { split: true } : {}),
+        sessionId: leaf.backendSessionId, label: tab.label, ...(tab.customLabel ? { givenName: tab.customLabel } : {}), ...(panes.length > 1 ? { split: true } : {}),
       }));
     });
     if (!deepEqualJson(phone, expected)) wrong.push(`phone: lists ${JSON.stringify(phone)} for ${asked.join()}, not ${JSON.stringify(expected)}`);
@@ -1118,6 +1131,7 @@ describe("several desktops and a phone on one layout", () => {
 
   it.each<[string, Listed]>([
     ["name", [4, "rename", 1, 1_000, 0, 0]],
+    ["name of a terminal", [4, "name terminal", 1, 1_000, 0, 1]],
     ["pin", [4, "pin", 1, 1_000, 1, 0]],
     ["order", [4, "reorder", 1, 1_000, 0, 3]],
     ["ratio", [4, "ratio", 1, 1_000, 0, 0]],
@@ -1211,6 +1225,16 @@ describe("several desktops and a phone on one layout", () => {
       [6, "reorder", 1, 310, 481, 929], [7, "split", 1, 700, 74, 341], [8, "go offline", 1, 0, 209, 85],
       [9, "mount or park", 1, 6000, 797, 192], [10, "lose an answer", 0, 6000, 701, 3], [24, "open browser", 1, 700, 343, 249],
     ]],
+    ["keep a tab in its place when the one moved around it was closed", 9526, 4, [
+      [0, "restart", 3, 0, 593, 793], [1, "name terminal", 3, 6000, 692, 569], [3, "reorder", 0, 700, 87, 514],
+      [4, "open browser", 2, 310, 387, 37], [5, "open terminal", 2, 700, 841, 105], [6, "go offline", 1, 2000, 450, 189],
+      [9, "kill", 3, 700, 745, 68], [10, "close without the layouts", 2, 2000, 708, 182], [14, "kill", 3, 0, 880, 199],
+      [15, "close terminal", 3, 2000, 33, 44], [16, "pin", 0, 20000, 684, 105], [17, "restart without browser tabs", 0, 2000, 439, 146],
+      [24, "close browser", 0, 700, 34, 314], [25, "mount or park", 2, 2000, 262, 886], [26, "close without the layouts", 3, 50, 368, 620],
+      [27, "lose a put", 3, 0, 947, 709], [29, "go offline", 0, 6000, 939, 11], [31, "restart without browser tabs", 2, 0, 359, 336],
+      [32, "reorder", 3, 310, 143, 824], [33, "go offline", 3, 20000, 156, 94], [34, "close browser", 2, 310, 22, 889],
+      [35, "open browser", 2, 0, 449, 63],
+    ]],
   ];
   it.each(found)("%s (seed %i)", async (_what, seed, devices, listed) => {
     const { wrong, story } = await playSteps(seed, devices, asSteps(listed));
@@ -1277,8 +1301,41 @@ describe("several desktops and a phone on one layout", () => {
     expect(story).toHaveLength(9);
   });
 
+  it("share the name a person gives a terminal tab, and that it was taken back", async () => {
+    const sim = simulation(1, 3, { isQuick: true });
+    await sim.start(FIRST);
+    const names = () => sim.devices.map((device) => {
+      const tab = device.state.layout.tabs.find((each) => each.id === "term-a");
+      return tab && "customLabel" in tab ? tab.customLabel : undefined;
+    });
+    sim.edit(sim.devices[1], { type: "RENAME_TAB", tabId: "term-a", label: "server logs" });
+    await sim.settle();
+    expect(names()).toEqual(["server logs", "server logs", "server logs"]);
+    expect(sim.document().tabs[1]).toMatchObject({ label: "term-a", customLabel: "server logs" });
+    sim.edit(sim.devices[0], { type: "RENAME_TAB", tabId: "term-a", label: "" });
+    await sim.settle();
+    expect(names()).toEqual([undefined, undefined, undefined]);
+    expect((await sim.verdict()).wrong).toEqual([]);
+    await sim.end();
+  });
+
+  it("keep a terminal's name at hand when the owner is too old to store it, without writing again and again", async () => {
+    const sim = simulation(1, 3, { isQuick: true, dropsNames: true });
+    await sim.start(FIRST);
+    sim.edit(sim.devices[0], { type: "RENAME_TAB", tabId: "term-a", label: "logs" });
+    sim.edit(sim.devices[1], { type: "RENAME_TAB", tabId: "term-a", label: "other logs" });
+    await sim.settle();
+    const { revision } = sim.document();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(sim.document().revision).toBe(revision);
+    expect(sim.readShared(sim.devices[0])[1].customLabel).toBe("logs");
+    expect(sim.readShared(sim.devices[1])[1].customLabel).toBe("other logs");
+    await sim.end();
+  });
+
   const contests: [name: string, tabId: string, action: (by: string) => WorkspaceAction, read: (tab: SharedTab) => unknown, values: [first: unknown, second: unknown]][] = [
     ["name", "web-a", (by) => ({ type: "RENAME_TAB", tabId: "web-a", label: by }), (tab) => tab.label, ["desk0", "desk1"]],
+    ["name of a terminal", "term-a", (by) => ({ type: "RENAME_TAB", tabId: "term-a", label: by }), (tab) => tab.customLabel, ["desk0", "desk1"]],
     ["ratio", "term-a", (by) => ({ type: "SET_PANE_RATIO", tabId: "term-a", path: "", ratio: by === "desk0" ? 0.3 : 0.7, isolated: true }), rootRatio, [0.3, 0.7]],
   ];
   it.each(contests)("take the %s that the owner accepted first when two change it", async (_name, tabId, action, read, values) => {

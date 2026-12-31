@@ -1,6 +1,7 @@
 import {
   type AgentProviderSession,
   type AgentProviderSessionKey,
+  type FileTab,
   createBrowserPaneContent,
   createDagPaneContent,
   createFilePaneContent,
@@ -87,6 +88,12 @@ export type SharedTab = {
   kind: string;
   label: string;
   pinned: boolean;
+  /**
+   * The name a person gave a terminal or file tab, beside its automatic `label`; empty once that name
+   * was taken back. Absent where none was given, and from an owner that does not keep names yet: it
+   * never means that a name was cleared.
+   */
+  customLabel?: string;
   /** `null` for non-terminal tabs: only terminal tabs carry a pane tree. */
   paneTree: SharedPane | null;
   /** What a standalone (non-terminal) tab shows. Never part of `paneTree`, which older clients read as a terminal. */
@@ -341,6 +348,8 @@ export function toSharedLayout(
       kind: tab.kind ?? "terminal",
       label: tab.label,
       pinned: tab.pinned === true,
+      // As long as the saved session keeps it.
+      ...((isTerminalTab(tab) || tab.kind === "file") && tab.customLabel ? { customLabel: tab.customLabel.slice(0, 200) } : {}),
     };
     if (!isTerminalTab(tab)) {
       const content = sharedTabContent(tab, workspaceRoot);
@@ -428,6 +437,13 @@ function sharedTabContent(
   return null;
 }
 
+/** `tab` under the name the document gives it. A document without one says nothing about the name here. */
+function withSharedName<Tab extends TerminalTab | FileTab>(tab: Tab, { customLabel }: SharedTab): Tab {
+  if (customLabel === undefined || customLabel === (tab.customLabel ?? "")) return tab;
+  const { customLabel: _replaced, ...unnamed } = tab;
+  return (customLabel ? { ...unnamed, customLabel } : unnamed) as Tab;
+}
+
 /** A tab this window has never shown, built from its content; `null` when it cannot be shown here. */
 function rebuildStandaloneTab(sharedTab: SharedTab, options: ApplySharedLayoutOptions): WorkspaceTab | null {
   const content = sharedTab.content;
@@ -444,10 +460,10 @@ function rebuildStandaloneTab(sharedTab: SharedTab, options: ApplySharedLayoutOp
     const remote = workspaceId && (isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId))
       ? { workspaceId, path, sessionId: null }
       : undefined;
-    return {
+    return withSharedName({
       ...base, kind: "file", path, backendSessionId: "", line: null, col: null,
       workspaceId, previewId: sharedTab.id, ...(remote ? { remote } : {}),
-    };
+    }, sharedTab);
   }
   if (content.paneKind === "remoteDesktop" && content.hostId) {
     return { ...base, kind: "remoteDesktop", hostId: content.hostId, sessionId: "" };
@@ -789,7 +805,8 @@ export function applySharedLayout(
       }
       if (isTerminalTab(existing)) continue;
       let existingLayout = currentLayout.layoutsByTabId?.[sharedTab.id];
-      const kept: WorkspaceTab = { ...existing, label: sharedTab.label || existing.label, pinned: sharedTab.pinned || undefined };
+      const labelled: WorkspaceTab = { ...existing, label: sharedTab.label || existing.label, pinned: sharedTab.pinned || undefined };
+      const kept = labelled.kind === "file" ? withSharedName(labelled, sharedTab) : labelled;
       const followed = options.follow?.has(sharedTab.id) ? followContent(kept, sharedTab, options) : null;
       if (followed && existingLayout?.contentsByLeafId) {
         existingLayout = {
@@ -938,11 +955,11 @@ function rebuildTab(
   const label = sharedTab.label || existing?.label || sharedTab.id;
   const pinned = sharedTab.pinned ? true : undefined;
   if (existing && isTerminalTab(existing)) {
-    return { ...existing, label, pinned, sessionId: keptTabSessionId(existing.sessionId, tabLayout, previous) };
+    return withSharedName({ ...existing, label, pinned, sessionId: keptTabSessionId(existing.sessionId, tabLayout, previous) }, sharedTab);
   }
   // A remote document that mints this tab still has to name a real session: a tab whose
   // `sessionId` stays empty has no pane the window can attach to.
-  return { kind: "terminal", id: sharedTab.id, label, sessionId: primaryTerminalSessionId(tabLayout), pinned };
+  return withSharedName({ kind: "terminal", id: sharedTab.id, label, sessionId: primaryTerminalSessionId(tabLayout), pinned }, sharedTab);
 }
 
 function rebuildPaneLayout(
@@ -1078,6 +1095,8 @@ export function decodeSharedLayout(value: unknown): SharedLayout {
     if (typeof tab.id !== "string" || !tab.id) invalid("layout.tab.id");
     if (typeof tab.label !== "string") invalid("layout.tab.label");
     if (typeof tab.pinned !== "boolean") invalid("layout.tab.pinned");
+    const { customLabel } = tab;
+    if (customLabel !== undefined && customLabel !== null && typeof customLabel !== "string") invalid("layout.tab.customLabel");
     // Compat: a retired Changes tab is dropped, as is a tab whose every leaf was one.
     if (tab.kind === RETIRED_CHANGES_KIND) return [];
     const hasPaneTree = tab.paneTree !== null && tab.paneTree !== undefined;
@@ -1088,6 +1107,7 @@ export function decodeSharedLayout(value: unknown): SharedLayout {
       kind: typeof tab.kind === "string" ? tab.kind : "terminal",
       label: tab.label,
       pinned: tab.pinned,
+      ...(typeof customLabel === "string" ? { customLabel } : {}),
       paneTree,
       ...decodeTabContent(tab.content),
     }];
@@ -1320,6 +1340,8 @@ export type LayoutSyncMemory = {
    * another window placed it.
    */
   shownSince?: readonly ShownPane[];
+  /** The owner answered a put without the names in it: it is of a version that does not keep them. */
+  dropsNames?: boolean;
   /**
    * Tabs of `mine` that the layout lacks since a restart did not restore them, though the document
    * can hold them. Nobody closed them, and what was changed in them is still to be sent.
@@ -1679,6 +1701,8 @@ export type LayoutMergeInput = {
   shownSince?: readonly ShownPane[];
   /** The document the edits go onto. */
   theirs: SharedTab[];
+  /** Whether the owner keeps the names people give tabs. One that does not is told only of new ones. */
+  keepsNames?: boolean;
   /** Whether a backend id means nothing outside this machine. */
   isLocalId?: (backendSessionId: string) => boolean;
   /** Asked about a pane that only this window has. */
@@ -1701,6 +1725,15 @@ export type MergedLayout = {
   /** Panes held back only because the owner could not say whether they still exist. */
   unconfirmed: ReadonlySet<string>;
 };
+
+const hasNames = (tabs: SharedTab[]) => tabs.some((tab) => tab.customLabel);
+
+/** `tab` with `customLabel`, or without the field. */
+function withName(tab: SharedTab, customLabel: string | undefined): SharedTab {
+  if (tab.customLabel === customLabel && (customLabel !== undefined || !("customLabel" in tab))) return tab;
+  const { customLabel: _replaced, ...unnamed } = tab;
+  return customLabel === undefined ? unnamed : { ...unnamed, customLabel };
+}
 
 /**
  * Whether `own`, made of `before`, gives a tab its splits and ratios rather than `their`, made of
@@ -1731,7 +1764,7 @@ const SHARED_LEAF_IDS: ReadonlySet<string> = new Set(["leaf-init", "leaf-replace
  * desktop may have opened that one: it keeps the pane, and a session opened here gets its own tab.
  */
 export function mergeLayouts({
-  base, isStart = false, seen, mine, offered = [], shownSince = [], theirs, isLocalId = () => false, confirm = () => "live",
+  base, isStart = false, seen, mine, offered = [], shownSince = [], theirs, keepsNames = true, isLocalId = () => false, confirm = () => "live",
   currentId = (id) => id, contested = new Map(), isOver = () => false,
 }: LayoutMergeInput): MergedLayout {
   const baseTabs = new Map((base ?? []).map((tab) => [tab.id, tab]));
@@ -1885,12 +1918,16 @@ export function mergeLayouts({
   // A tab the last document lacked has no place to compare with: beside one moved here it goes along.
   if (seen && moved.size > 0) for (const id of mineOrder) if (theirTabs.has(id) && !seenTabs.has(id) && !baseTabs.has(id)) moved.add(id);
 
+  const isNaming = keepsNames || theirs.some((tab) => tab.customLabel !== undefined);
+  /** The names that the document cannot hold; they stay in the view. */
+  const keptHere = new Map<string, string>();
+
   const fromTheirs = theirs.flatMap((their): SharedTab[] => {
     const own = mineTabs.get(their.id);
     // Placed here and by the owner at once: what was done to the tab since is measured from a new one.
     const isPlacedTwice = !seenTabs.has(their.id) && !baseTabs.has(their.id) && their.id.startsWith(OWNER_TAB_PREFIX);
     const asPlaced = (tab: SharedTab): SharedTab => ({
-      ...tab, pinned: false,
+      ...tab, pinned: false, customLabel: undefined,
       paneTree: mapPane(tab.paneTree, (leaf) => (isOwnerPlaced(paneKey(tab.id, leaf.leafId), leaf) ? leaf : null)),
     });
     const before = isPlacedTwice && own ? asPlaced(own) : seenTabs.get(their.id);
@@ -1898,7 +1935,17 @@ export function mergeLayouts({
     // A field only this window changed applies; one both changed is taken as the document has it.
     const mineOf = <Key extends keyof SharedTab>(field: Key): SharedTab[Key] =>
       own && before && known && !same(own[field], before[field]) && same(their[field], known[field]) ? own[field] : their[field];
-    const tab = { ...their, label: mineOf("label"), pinned: mineOf("pinned") };
+    const customLabel = (): string | undefined => {
+      const name = own?.customLabel ?? "";
+      const isRenamed = before !== undefined && name !== (before.customLabel ?? "");
+      if (own && isRenamed && (their.customLabel ?? "") === (known?.customLabel ?? "")) return name;
+      // A name given here that the document lacks, though nobody is known to have cleared it.
+      if (!name || their.customLabel || (their.customLabel !== undefined && known?.customLabel)) return their.customLabel;
+      if (isNaming) return name;
+      keptHere.set(their.id, name);
+      return their.customLabel;
+    };
+    const tab = withName({ ...their, label: mineOf("label"), pinned: mineOf("pinned") }, customLabel());
     if (!their.paneTree) {
       if (hadTabs.has(their.id) && !own) return [];
       const content = mineOf("content") ?? their.content;
@@ -1932,7 +1979,8 @@ export function mergeLayouts({
   tabs.push(...openedHere.flatMap(({ tab, existence }) => (existence === "live" ? [tab] : [])));
 
   const view = tabs.map((tab) => ({
-    ...tab,
+    // A cleared name is news only to a window that still has one.
+    ...withName(tab, keptHere.get(tab.id) ?? (mineTabs.get(tab.id)?.customLabel ? tab.customLabel : tab.customLabel || undefined)),
     paneTree: mapPane(tab.paneTree, (leaf) => {
       const key = paneKey(tab.id, leaf.leafId);
       const own = mineLeaves.get(key);
@@ -2085,7 +2133,7 @@ function asRestored(tabs: SharedTab[], last: SharedTab[], restored: SharedTab[])
     const formOf = <Key extends keyof SharedTab>(field: Key): SharedTab[Key] =>
       same(before[field], read[field]) ? now[field] : tab[field];
     return {
-      ...tab,
+      ...withName(tab, formOf("customLabel")),
       kind: formOf("kind"),
       label: formOf("label"),
       pinned: formOf("pinned"),
@@ -2251,6 +2299,7 @@ export function createLayoutSyncLoop({
   // that it arrived: an owner that lost documents can have it too.
   let unanswered: SentLayout[] = [];
   let shownSince: readonly ShownPane[] = [];
+  let dropsNames = resume?.dropsNames === true;
   let absent = resume?.absent ?? [];
   let lastMine: SharedTab[] = resume?.mine ?? [];
   // `resume` was not compared yet with the layout as it is now (see `takenUp`).
@@ -2357,7 +2406,7 @@ export function createLayoutSyncLoop({
   }
 
   function memory(): LayoutSyncMemory {
-    return { known, seen, unanswered, doubted, mine: lastMine, named, ...(shownSince.length > 0 ? { shownSince } : {}), ...(absent.length > 0 ? { absent } : {}) };
+    return { known, seen, unanswered, doubted, mine: lastMine, named, ...(shownSince.length > 0 ? { shownSince } : {}), ...(dropsNames ? { dropsNames } : {}), ...(absent.length > 0 ? { absent } : {}) };
   }
 
   function takeUp(now: SharedTab[], isRestored: boolean) {
@@ -2428,7 +2477,7 @@ export function createLayoutSyncLoop({
       return false;
     };
     const presumed = mergeLayouts({
-      ...since, isStart, mine: before, offered, shownSince, theirs, isLocalId, confirm: presume, isOver: presumeOver,
+      ...since, isStart, mine: before, offered, shownSince, theirs, keepsNames: !dropsNames, isLocalId, confirm: presume, isOver: presumeOver,
     });
     const due = questionWait === null;
     const asked = new Set([...questioned].filter((session) => due || !askedAbout.has(session)));
@@ -2469,7 +2518,7 @@ export function createLayoutSyncLoop({
     };
     const isOver = (session: string) => !live.has(session) && (hasEnded(session) || over.has(session)
       || [owner?.ended, owner?.crashed, owner?.lost].some((sessions) => sessions?.has(session)));
-    const merged = mergeLayouts({ ...since, isStart, mine, offered, shownSince, theirs, isLocalId, confirm, currentId, isOver });
+    const merged = mergeLayouts({ ...since, isStart, mine, offered, shownSince, theirs, keepsNames: !dropsNames, isLocalId, confirm, currentId, isOver });
     const placeable = owner && tabless(owner, merged.tabs, mine);
     // A first document adds every pane, but one that a tab may be about to name, here or on another desktop, waits for it.
     const unplaced = seed && owner?.complete && placesTabless?.() === true
@@ -2587,6 +2636,7 @@ export function createLayoutSyncLoop({
     const sent = conflict ? sentAs(unanswered, layout) : undefined;
     if (sent) recordOwn(layout, sent);
     if (!conflict) {
+      if (hasNames(tabs)) dropsNames = !hasNames(layout.tabs);
       record({ ...layout, tabs });
       measureFrom(mine);
       unread = true;
@@ -2714,7 +2764,7 @@ export function createLayoutSyncLoop({
       return;
     }
     const answered = mergeLayouts({
-      base: tabs, seen: mine, mine: now, shownSince, theirs: layout.tabs, isLocalId, confirm: rebased.confirm,
+      base: tabs, seen: mine, mine: now, shownSince, theirs: layout.tabs, keepsNames: !dropsNames, isLocalId, confirm: rebased.confirm,
     });
     const outcome = await show(layout, answered, now);
     if (outcome === "unshown") {

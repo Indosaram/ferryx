@@ -10025,6 +10025,7 @@ export const RemoteHostConnection: React.FC<{
   const sessionSheetTabs: RemoteTerminalTabInfo[] = orderBySharedLayout<RemoteTerminalTabInfo>([...sheetStripTabs.map((tab) => placedTab(tab.pane ?? {
     id: tab.key,
     label: tab.label,
+    ...(tab.givenName ? { givenName: tab.givenName } : {}),
     ...(tab.sessionId ? { sessionId: tab.sessionId } : {}),
     ...(tab.agentType ? { agentType: tab.agentType } : {}),
     ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),

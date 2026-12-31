@@ -440,7 +440,7 @@ async function layoutLeaves(
   return Array.isArray(tabs) ? tabs.flatMap((tab) => tab.leaves) : null;
 }
 
-type LayoutTab = { label: string | null; leaves: UnknownRecord[] };
+type LayoutTab = { label: string | null; givenName: string | null; leaves: UnknownRecord[] };
 
 /** The owner predates the shared layout route. */
 const NO_LAYOUT_ROUTE = "noLayoutRoute";
@@ -465,13 +465,17 @@ async function layoutTabs(
   const tabs = objectOf(objectOf(answer.data)?.layout)?.tabs;
   if (!Array.isArray(tabs)) return null;
   return tabs.map((tab) => {
-    const label = objectOf(tab)?.label;
-    return { label: typeof label === "string" && label ? label : null, leaves: leavesOf(objectOf(tab)?.paneTree) };
+    const textOf = (value: unknown) => (typeof value === "string" && value ? value : null);
+    const { label, customLabel, paneTree } = objectOf(tab) ?? {};
+    return { label: textOf(label), givenName: textOf(customLabel), leaves: leavesOf(paneTree) };
   });
 }
 
-/** One terminal pane of the shared layout, under its tab's name; `split` when the tab has other panes. */
-export type SharedTabPane = { sessionId: string; label: string | null; split?: true };
+/**
+ * One terminal pane of the shared layout, under its tab's automatic name; `givenName` is the one a
+ * person gave the tab. `split` when the tab has other panes.
+ */
+export type SharedTabPane = { sessionId: string; label: string | null; givenName?: string; split?: true };
 
 /**
  * The terminal panes of the selected worktree in the order every device shows them; null when the
@@ -491,9 +495,13 @@ export async function readSharedTabPanes(
     if (!Array.isArray(read)) return read;
     tabs.push(...read);
   }
-  return tabs.flatMap(({ label, leaves }) => leaves.flatMap(({ backendSessionId }) =>
+  return tabs.flatMap(({ label, givenName, leaves }) => leaves.flatMap(({ backendSessionId }) =>
     typeof backendSessionId === "string" && backendSessionId
-      ? [{ sessionId: backendSessionId, label, ...(leaves.length > 1 ? { split: true as const } : {}) }]
+      ? [{
+        sessionId: backendSessionId, label,
+        ...(givenName ? { givenName } : {}),
+        ...(leaves.length > 1 ? { split: true as const } : {}),
+      }]
       : []));
 }
 

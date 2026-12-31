@@ -92,6 +92,7 @@ fn tab(id: &str, session_id: &str) -> SharedTab {
         kind: "terminal".into(),
         label: id.into(),
         pinned: false,
+        custom_label: None,
         pane_tree: Some(SharedPane::leaf(id, session_id)),
     }
 }

@@ -120,6 +120,7 @@ fn owner_tab(record: &PaneRecord) -> SharedTab {
         kind: "terminal".into(),
         label: "Terminal".into(),
         pinned: false,
+        custom_label: None,
         pane_tree: Some(leaf),
         content: None,
     }

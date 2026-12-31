@@ -213,6 +213,7 @@ fn a_layout_leaf_without_a_record_is_listed_as_interrupted() {
                 kind: "terminal".into(),
                 label: "tab".into(),
                 pinned: false,
+                custom_label: None,
                 pane_tree: Some(SharedPane::leaf("leaf", "orphan")),
                 content: None,
             };
@@ -1248,6 +1249,7 @@ fn a_close_removes_the_pane_a_retry_opened_while_it_waited() {
                 kind: "terminal".into(),
                 label: "tab".into(),
                 pinned: false,
+                custom_label: None,
                 pane_tree: Some(SharedPane::leaf("leaf", "survivor")),
                 content: None,
             };
