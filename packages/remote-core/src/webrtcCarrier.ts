@@ -56,6 +56,12 @@ export interface DataChannelPort {
   close(): void;
 }
 
+/** A session description as the platform hands it back; `createOffer` is typed no narrower. */
+export interface SessionDescriptionPort {
+  type: "offer" | "answer" | "pranswer" | "rollback";
+  sdp?: string;
+}
+
 /** The part of an RTCPeerConnection this carrier uses. */
 export interface PeerConnectionPort {
   readonly iceConnectionState: string;
@@ -65,8 +71,8 @@ export interface PeerConnectionPort {
   addEventListener(type: string, listener: () => void): void;
   removeEventListener(type: string, listener: () => void): void;
   createDataChannel(label: string, init: { ordered: boolean }): DataChannelPort;
-  createOffer(): Promise<{ type: "offer"; sdp?: string }>;
-  setLocalDescription(description: { type: "offer"; sdp?: string }): Promise<void>;
+  createOffer(): Promise<SessionDescriptionPort>;
+  setLocalDescription(description: SessionDescriptionPort): Promise<void>;
   setRemoteDescription(description: { type: "answer"; sdp: string }): Promise<void>;
   close(): void;
 }
