@@ -4,13 +4,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import { PANE_CONTINUITY_CAPABILITY } from "../lib/types";
+import { worktreePathDigest } from "../state/layoutSync";
 import { workspaceViewStore } from "../state/workspaceViewSync";
 import type { PaneMark, PaneMarkRead } from "../lib/workspaceView";
 import { RemoteApp } from "./RemoteApp";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { sessionLeafIds, type SidebarFetch } from "./remoteSidebarSource";
 import { openRemoteSessionSwitcher } from "./testOpenTerminal";
-import { paneSelection, useRemotePaneMarks, WORKSPACE_VIEW_CAPABILITY, type RemotePaneMarksInput } from "./useRemotePaneMarks";
+import { paneSelection, useRemotePaneMarks, withWorktreePath, WORKSPACE_VIEW_CAPABILITY, type RemotePaneMarksInput } from "./useRemotePaneMarks";
 import { useRemoteSidebarModel, type RemoteSidebarMachine } from "./useRemoteSidebarModel";
 
 vi.mock("./chat/MobileChatWorkspace", () => ({ MobileChatWorkspace: () => <div /> }));
@@ -286,7 +287,7 @@ describe("useRemotePaneMarks", () => {
       daemonEpoch: null, title: null, running: true, agentType: null, providerSessionId: null, activityState: null,
     }, null, sidebar.result.current[0])!;
     expect(selection).toEqual(identity
-      ? { workspaceId: "alpha", worktreeSlug: "fix" }
+      ? { workspaceId: "alpha", worktreeSlug: "fix", worktreePath: path }
       : { workspaceId: "alpha", worktreeSlug: null, worktreePath: path });
 
     show(owner, { selection });
@@ -339,7 +340,22 @@ describe("paneSelection", () => {
       daemonEpoch: null, title: null, running: true, agentType: null, providerSessionId: null, activityState: null,
     };
 
-    expect(paneSelection(entry, null, sidebar.result.current[0])).toEqual({ workspaceId: "alpha", worktreeSlug: "fix" });
+    expect(paneSelection(entry, null, sidebar.result.current[0]))
+      .toEqual({ workspaceId: "alpha", worktreeSlug: "fix", worktreePath: path });
+  });
+
+  it.each([
+    ["a folder another project id left", ".ferryx-worktrees/old/fix", "fix"],
+    ["a slug no key can hold", ".ferryx-worktrees/alpha/fix/login", "fix/login"],
+  ])("reads the document of the folder for %s", async (_kind, folder, worktreeSlug) => {
+    const path = `${ROOT}/${folder}`;
+    const worktrees = [{ path: ROOT }, { path, identity: { wsId: "alpha", slug: worktreeSlug } }];
+    const owner = fakeOwner([], { worktrees, shownIn: `ext:${worktreePathDigest(path)}` });
+    const machines = [owner.machine];
+    const sidebar = renderHook(() => useRemoteSidebarModel({ machines }));
+    await waitFor(() => expect(sidebar.result.current[0]?.state).toBe("ok"));
+    const selection = withWorktreePath({ workspaceId: "alpha", worktreeSlug }, sidebar.result.current[0])!;
+    expect(await sessionLeafIds(owner.machine.fetchLike!, selection, "s1")).toEqual(new Set(["leaf"]));
   });
 });
 

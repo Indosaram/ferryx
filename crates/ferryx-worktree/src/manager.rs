@@ -1062,6 +1062,26 @@ impl WorktreeManager {
             .collect())
     }
 
+    /// Every checkout Git records for this repository, wherever it is, as Git spells its path and
+    /// resolved. `None` while the folder is no repository.
+    pub fn recorded_paths(&self) -> Result<Option<Vec<(PathBuf, PathBuf)>>, WorktreeError> {
+        if !self.git_backing()? {
+            return Ok(None);
+        }
+        let recorded = git_worktree_list(&self.repo_root)?;
+        Ok(Some(
+            recorded
+                .into_iter()
+                .filter(|worktree| !naming::is_retired_checkout(&self.repo_root, &worktree.path))
+                .map(|worktree| {
+                    let resolved = fs::canonicalize(&worktree.path);
+                    let resolved = resolved.unwrap_or_else(|_| worktree.path.clone());
+                    (worktree.path, resolved)
+                })
+                .collect(),
+        ))
+    }
+
     /// Live worktrees Git records for this repository whose checkout sits outside the root jail,
     /// such as ones Orca creates under `~/orca/workspaces`. They never join this workspace; the UI
     /// asks the user whether to import each as its own project. Only `git worktree list` is read;

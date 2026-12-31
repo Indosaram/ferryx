@@ -12,6 +12,7 @@ use crate::remote::machine_protocol::{
 };
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_foundation::scoped_contracts::Epoch;
+use ferryx_foundation::worktree_naming::worktree_layout_key;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -694,14 +695,15 @@ impl DaemonSessionService {
                 listed
                     .worktrees
                     .into_iter()
-                    .filter_map(|worktree| worktree.identity)
-                    .map(|identity| Some(format!("wt:{}", identity.slug))),
+                    .filter(|worktree| !worktree.root)
+                    .map(|worktree| Some(worktree_layout_key(&worktree.path, &row.workspace_id))),
             );
         }
         for worktree_key in keys {
             let read = run(Operation::LayoutGet {
                 workspace_id: row.workspace_id.clone(),
                 worktree_key: worktree_key.clone(),
+                worktree_folder: None,
                 after_revision: None,
             })
             .await;
@@ -719,6 +721,7 @@ impl DaemonSessionService {
             let saved = run(Operation::LayoutPut {
                 workspace_id: row.workspace_id.clone(),
                 worktree_key,
+                worktree_folder: None,
                 base_revision: layout.revision,
                 tabs: layout.tabs,
             })
@@ -839,6 +842,7 @@ impl DaemonSessionService {
         if let Operation::LayoutPut {
             workspace_id,
             worktree_key,
+            worktree_folder,
             tabs,
             ..
         } = &mut request.operation
@@ -853,6 +857,7 @@ impl DaemonSessionService {
                             operation: Operation::LayoutGet {
                                 workspace_id: workspace_id.clone(),
                                 worktree_key: worktree_key.clone(),
+                                worktree_folder: worktree_folder.clone(),
                                 after_revision: None,
                             },
                         },

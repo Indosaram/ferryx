@@ -49,6 +49,10 @@ pub struct PaneLayouts {
     /// removal cut off in between is finished later instead of leaving its layouts behind.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub removals: BTreeSet<String>,
+    /// Documents of no worktree that their project lists. Nobody can open one, so it counts for no
+    /// pane. Found out again by each daemon.
+    #[serde(skip)]
+    pub(crate) unlisted: BTreeSet<LayoutKey>,
 }
 
 impl Default for PaneLayouts {
@@ -57,6 +61,7 @@ impl Default for PaneLayouts {
             schema_version: PANE_CONTINUITY_SCHEMA_VERSION,
             layouts: Vec::new(),
             removals: BTreeSet::new(),
+            unlisted: BTreeSet::new(),
         }
     }
 }
@@ -285,6 +290,16 @@ trait ContinuityFile:
     /// What can be kept of a file that does not parse as a whole, or `None` for nothing.
     fn salvage(_bytes: &[u8]) -> Option<Self> {
         None
+    }
+}
+
+impl PaneLayouts {
+    /// The documents of worktrees that a window or phone can show.
+    pub(super) fn seen_documents(&self) -> impl Iterator<Item = &SharedLayout> {
+        self.layouts.iter().filter(|layout| {
+            let key = (layout.workspace_id.clone(), layout.worktree_key.clone());
+            key.1.is_some() && !self.unlisted.contains(&key)
+        })
     }
 }
 
@@ -605,8 +620,7 @@ fn dropped_sessions(
     let kept = leaf_sessions(next);
     let mut dropped = leaf_sessions(previous);
     dropped.retain(|id| !id.is_empty() && !kept.contains(id));
-    let worktrees = |layout: &&SharedLayout| layout.worktree_key.is_some();
-    for layout in after.layouts.iter().filter(worktrees) {
+    for layout in after.seen_documents() {
         if dropped.is_empty() {
             break;
         }

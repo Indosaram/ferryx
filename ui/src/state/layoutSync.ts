@@ -11,6 +11,7 @@ import {
   type PaneContent,
   type PaneContinuity,
   type PersistedWorkspaceSession,
+  type RegisteredProject,
   type TabPaneLayout,
   type TerminalSession,
   type TerminalTab,
@@ -251,24 +252,34 @@ export function worktreePathDigest(path: string): string {
   return high + low;
 }
 
-/** Mirrors `slug_from_worktree_path` of `worktree_naming.rs`. */
-function slugFromWorktreePath(path: string): string | undefined {
+/** The id a project has at the machine that owns it, which also names the folder of its worktrees. */
+export function ownerWorkspaceId(project: Pick<RegisteredProject, "workspaceId" | "remoteWorkspaceId"> | undefined): string | undefined {
+  return project?.remoteWorkspaceId ?? project?.workspaceId;
+}
+
+/** The folder that holds the worktrees of the project `workspaceId`. */
+const worktreeFolder = (workspaceId: string | undefined) =>
+  workspaceId?.startsWith("ssh:") ? `ssh-${workspaceId.slice(4, 16)}` : workspaceId;
+
+/** The slug of `path` when it is where the project `workspaceId` keeps a worktree of that slug. */
+function ownSlug(path: string, workspaceId: string | undefined): string | undefined {
   const parts = path.split(/[\\/]/);
   const start = Math.max(parts.lastIndexOf(".ferryx-worktrees"), parts.lastIndexOf(".orca-worktrees"));
   const below = start < 0 ? [] : parts.slice(start + 1).filter(Boolean);
-  if (below.length === 1) return below[0].startsWith("wt-") ? below[0].slice("wt-".length) : undefined;
-  return below.slice(1).join("/") || undefined;
+  return below.length === 2 && below[0] === worktreeFolder(workspaceId) ? below[1] : undefined;
 }
 
 /** The `worktreeKey` a document is bucketed under, or `undefined` for the workspace-level
- * document. Managed worktrees travel as their identity slug, the main checkout as `main`, and an
- * unmanaged external worktree as a digest. The rows of this desktop's own listing and of a saved
- * session carry no identity: the folder names the slug there, as it does for the daemon. A digest keeps
- * the path on the machine.
+ * document. Mirrors `worktree_layout_key` of `worktree_naming.rs`: the main checkout is `main`, a
+ * worktree in the folder of its own project `wt:<slug>`, and every other one a digest of its path. That
+ * includes a folder that another project id left behind, which can have the same slug, and a slug that a
+ * key cannot hold. A digest keeps the path on the machine. `workspaceId` is the project's id at its
+ * owner (`ownerWorkspaceId`); the owner gives an identity only to a worktree in its own folder.
  */
 export function wireWorktreeKey(
   worktree: Pick<Worktree, "identity" | "path"> | undefined,
-  repoRoot?: string | null,
+  repoRoot: string | null | undefined,
+  workspaceId: string | undefined,
 ): string | undefined {
   const isSafe = (slug: string | undefined) => typeof slug === "string" && WORKTREE_SLUG_PATTERN.test(slug) && !slug.includes("..");
   const named = worktree?.identity?.slug;
@@ -277,7 +288,7 @@ export function wireWorktreeKey(
   if (typeof path !== "string" || !path) return undefined;
   if (path === "." || (typeof repoRoot === "string" && repoRoot !== ""
     && (isSameWorktreePath(path, repoRoot) || canonicalWirePath(path) === canonicalWirePath(repoRoot)))) return "main";
-  const slug = slugFromWorktreePath(path);
+  const slug = ownSlug(path, workspaceId);
   if (isSafe(slug)) return `wt:${slug}`;
   return `ext:${worktreePathDigest(path)}`;
 }
@@ -1578,14 +1589,14 @@ export function ownerLayoutSessions(
     const slug = managedWorktreeSlug(pathBelow(path, root) ?? "");
     return slug !== null && keySlug(slug);
   };
-  const ownSlug = here === null ? null : managedWorktreeSlug(here);
-  const managed = (slug: string) => keySlug(slug) || (ownSlug !== null && (windows ? slug.toLowerCase() : slug) === ownSlug);
+  const managed = ({ wsId, slug }: { wsId: string; slug: string }) => keySlug(slug)
+    || here?.endsWith(comparable(`-worktrees/${worktreeFolder(wsId)}/${slug}`)) === true;
   return rows.map((row) => ({
     sessionId: row.target.sessionId,
     running: row.running,
     held: isHeldPane(row.continuity),
     recoveredFrom: row.continuity?.recoveredFrom,
-    inWorktree: row.worktree ? managed(row.worktree.slug) : placed(row.cwd),
+    inWorktree: row.worktree ? managed(row.worktree) : placed(row.cwd),
     background: row.continuity?.background,
     label: row.title,
     agentType: row.agentType,

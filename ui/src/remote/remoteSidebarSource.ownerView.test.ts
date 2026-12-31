@@ -30,7 +30,7 @@ describe("phone sidebar after the last desktop window closed", () => {
   };
 
   it("keeps the saved rows and follows the owner's order and marks", async () => {
-    let order = ["main", wireWorktreeKey(side, main.path)];
+    let order = ["main", wireWorktreeKey(side, main.path, "alpha")];
     let readAt: number | undefined;
     const load = () => loadRemoteSidebar(async (path) => {
       const answers: Record<string, unknown> = {
@@ -66,7 +66,7 @@ describe("phone sidebar after the last desktop window closed", () => {
       live: false, labels: ["Alpha", "Paired only"], paths: [main.path, side.path],
       unread: { [worktreeActivityKey("alpha", main.path)]: true },
     });
-    order = [wireWorktreeKey(side, main.path)!, "main"];
+    order = [wireWorktreeKey(side, main.path, "alpha")!, "main"];
     readAt = 2;
     expect(await shown()).toMatchObject({ paths: [side.path, main.path], unread: {} });
   });
@@ -167,7 +167,7 @@ describe("phone inventory sidebar", () => {
         view: {
           workspaceId: "alpha",
           revision: 1,
-          worktreeOrder: [wireWorktreeKey(side, main.path), "main"],
+          worktreeOrder: [wireWorktreeKey(side, main.path, "alpha"), "main"],
           marks: [{ leafId: "leaf", state: "unread", episodeId: "done:1" }],
         },
       },

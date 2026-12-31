@@ -76,7 +76,7 @@ pub(super) type LayoutKey = (String, Option<String>);
 // The counter lives outside the map so forgetting/evicting buckets cannot rewind recency.
 static LAYOUT_ACCESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn layout_key(workspace_id: &str, worktree_key: Option<&str>) -> LayoutKey {
+pub(super) fn layout_key(workspace_id: &str, worktree_key: Option<&str>) -> LayoutKey {
     (workspace_id.to_owned(), worktree_key.map(str::to_owned))
 }
 
@@ -1514,6 +1514,8 @@ pub struct DaemonSessionService {
     /// `pane_continuity`, so they survive a restart and a handover; eviction keeps at most
     /// MAX_LAYOUT_BUCKETS of them, and an evicted bucket starts again at revision 0.
     pub(super) layout_recency: LayoutRecency,
+    /// The document of a managed worktree by the digest of its path, which other versions name it by.
+    pub(super) digest_aliases: Mutex<HashMap<LayoutKey, String>>,
     /// Sessions closed with `removePanes`, including those that have no pane record.
     pub(super) close_pending: Arc<tokio::sync::Notify>,
     pub(super) close_gates: Mutex<HashMap<String, Arc<super::paired_close::CloseGate>>>,
@@ -2431,7 +2433,11 @@ impl DaemonSessionService {
         if self.recovery_unopened() {
             return Err(LayoutPutError::Unavailable);
         }
-        let key = layout_key(workspace_id, worktree_key);
+        let key = self.document_of(workspace_id, worktree_key).await;
+        let named_as = |layout: SharedLayout| SharedLayout {
+            worktree_key: worktree_key.map(str::to_owned),
+            ..layout
+        };
         let store = Arc::clone(&self.pane_continuity);
         let recency = Arc::clone(&self.layout_recency);
         let removed = Arc::clone(&self.removed_panes);
@@ -2497,10 +2503,13 @@ impl DaemonSessionService {
         .await;
         match written {
             Ok(Ok(Ok(layout))) => {
-                self.pane_records.mark_named(&layout).await;
-                Ok(layout)
+                let stored = layout_key(&layout.workspace_id, layout.worktree_key.as_deref());
+                if !self.pane_continuity.layouts().unlisted.contains(&stored) {
+                    self.pane_records.mark_named(&layout).await;
+                }
+                Ok(named_as(layout))
             }
-            Ok(Ok(Err(current))) => Err(LayoutPutError::Conflict(current)),
+            Ok(Ok(Err(current))) => Err(LayoutPutError::Conflict(named_as(current))),
             Ok(Err(error)) => {
                 tracing::warn!(%error, workspace_id, "Could not save a shared layout");
                 Err(LayoutPutError::Unavailable)
@@ -2591,6 +2600,7 @@ impl DaemonSessionService {
                 let before = file.layouts.len();
                 file.layouts
                     .retain(|layout| layout.workspace_id != workspace);
+                file.unlisted.retain(|key| key.0 != workspace);
                 Ok::<_, std::convert::Infallible>(before != file.layouts.len())
             });
             if matches!(forgotten, Ok(Ok(true))) {
@@ -2601,6 +2611,9 @@ impl DaemonSessionService {
         })
         .await;
         self.ssh_documents.lock().forget_workspace(workspace_id);
+        self.digest_aliases
+            .lock()
+            .retain(|key, _| key.0 != workspace_id);
         match forgotten {
             Ok(Ok(_)) | Ok(Err(PaneStoreError::HandedOver)) => Ok(()),
             Ok(Err(error)) => {

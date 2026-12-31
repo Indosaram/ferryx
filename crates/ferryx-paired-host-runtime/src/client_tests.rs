@@ -2840,6 +2840,7 @@ fn layout_operations_route_to_the_layout_capability() {
     let read = Operation::LayoutGet {
         workspace_id: "ws-1".into(),
         worktree_key: None,
+        worktree_folder: None,
         after_revision: None,
     };
     assert!(!read.is_mutation());
@@ -2860,6 +2861,7 @@ fn layout_operations_route_to_the_layout_capability() {
     let scoped = Operation::LayoutGet {
         workspace_id: "ws-1".into(),
         worktree_key: Some("wt:feature-a".into()),
+        worktree_folder: None,
         after_revision: None,
     };
     let route = scoped.route().expect("route succeeds");
@@ -2875,6 +2877,7 @@ fn layout_operations_route_to_the_layout_capability() {
     let poll = Operation::LayoutGet {
         workspace_id: "ws-1".into(),
         worktree_key: None,
+        worktree_folder: None,
         after_revision: Some(4),
     };
     let route = poll.route().expect("route succeeds");
@@ -2891,6 +2894,7 @@ fn layout_operations_route_to_the_layout_capability() {
     let write = Operation::LayoutPut {
         workspace_id: "ws-1".into(),
         worktree_key: None,
+        worktree_folder: None,
         base_revision: 4,
         tabs: vec![layout_tab("t1", "s1")],
     };
@@ -2926,6 +2930,7 @@ fn layout_operations_route_to_the_layout_capability() {
     let scoped_write = Operation::LayoutPut {
         workspace_id: "ws-1".into(),
         worktree_key: Some("wt:feature-a".into()),
+        worktree_folder: Some("ssh-0123456789ab".into()),
         base_revision: 1,
         tabs: vec![],
     };
@@ -2936,6 +2941,7 @@ fn layout_operations_route_to_the_layout_capability() {
     );
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
     assert_eq!(body["worktreeKey"], "wt:feature-a");
+    assert_eq!(body["worktreeFolder"], "ssh-0123456789ab");
     assert_eq!(body["baseRevision"], 1);
 }
 
@@ -3014,6 +3020,7 @@ fn layout_operations_carry_their_contract_kind_names() {
     let read = Operation::LayoutGet {
         workspace_id: "ws-1".into(),
         worktree_key: None,
+        worktree_folder: None,
         after_revision: None,
     };
     assert_eq!(
@@ -3024,6 +3031,7 @@ fn layout_operations_carry_their_contract_kind_names() {
     let poll = Operation::LayoutGet {
         workspace_id: "ws-1".into(),
         worktree_key: None,
+        worktree_folder: None,
         after_revision: Some(2),
     };
     assert_eq!(
@@ -3033,6 +3041,7 @@ fn layout_operations_carry_their_contract_kind_names() {
     let scoped = Operation::LayoutGet {
         workspace_id: "ws-1".into(),
         worktree_key: Some("main".into()),
+        worktree_folder: None,
         after_revision: None,
     };
     assert_eq!(
@@ -3042,6 +3051,7 @@ fn layout_operations_carry_their_contract_kind_names() {
     let write = Operation::LayoutPut {
         workspace_id: "ws-1".into(),
         worktree_key: None,
+        worktree_folder: None,
         base_revision: 2,
         tabs: vec![],
     };

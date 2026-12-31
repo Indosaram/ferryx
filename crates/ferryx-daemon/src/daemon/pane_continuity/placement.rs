@@ -13,7 +13,7 @@ use crate::daemon::ssh_layouts::target_path;
 use crate::remote::machine_protocol::{SharedLayout, SharedPane, SharedProviderSession, SharedTab};
 use crate::remote::workspace_catalog::Catalog;
 use crate::ssh::runtime::RemotePlatform;
-use ferryx_foundation::worktree_naming::{is_worktree_dir, slug_from_worktree_path};
+use ferryx_foundation::worktree_naming::{is_worktree_dir, worktree_layout_key};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -25,43 +25,12 @@ use tokio::time::Instant;
 const FIRST_PLACEMENT_RETRY: Duration = Duration::from_secs(5);
 const MAX_PLACEMENT_RETRY: Duration = Duration::from_secs(5 * 60);
 
-/// The spelling of a worktree path the clients hash; mirrors `canonicalWirePath` of `layoutSync.ts`.
-fn canonical_wire_path(path: &str) -> String {
-    let bytes = path.as_bytes();
-    let drive = bytes.len() > 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/');
-    if !drive && !path.starts_with(r"\\?\") {
-        return path.trim_end_matches('/').to_owned();
-    }
-    let plain = match path.strip_prefix(r"\\?\UNC\") {
-        Some(share) => format!(r"\\{share}"),
-        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
-    };
-    plain
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_lowercase()
-}
-
-/// Mirrors `worktreePathDigest` of `layoutSync.ts`: two seeded FNV-1a passes over UTF-16 units.
-fn worktree_path_digest(path: &str) -> String {
-    let canonical = canonical_wire_path(path);
-    let hash = |seed: u32| {
-        canonical.encode_utf16().fold(seed, |hash, unit| {
-            (hash ^ u32::from(unit)).wrapping_mul(0x0100_0193)
-        })
-    };
-    format!("{:08x}{:08x}", hash(0x811c_9dc5), hash(0x9e37_79b9))
-}
-
-fn resolved(path: &Path) -> PathBuf {
+pub(super) fn resolved(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `None` for a project that is not, or no longer, one of this machine.
-fn project_root(catalog: &Catalog, workspace_id: &str) -> Option<PathBuf> {
+pub(super) fn project_root(catalog: &Catalog, workspace_id: &str) -> Option<PathBuf> {
     let registered = catalog.workspaces.get(workspace_id);
     let desktop_only = || {
         let mut members = catalog.desktop_local_projects.iter().flatten();
@@ -74,7 +43,12 @@ fn project_root(catalog: &Catalog, workspace_id: &str) -> Option<PathBuf> {
 
 /// The document of the deepest worktree that holds `cwd`, named as the clients name it. The shell of
 /// a pane may have gone anywhere: outside the project it belongs to the main checkout.
-fn worktree_key(root: &Path, listed: &[(PathBuf, PathBuf)], cwd: &Path) -> String {
+fn worktree_key(
+    workspace_id: &str,
+    root: &Path,
+    listed: &[(PathBuf, PathBuf)],
+    cwd: &Path,
+) -> String {
     let here = resolved(&root.join(cwd));
     let deepest = listed
         .iter()
@@ -82,11 +56,7 @@ fn worktree_key(root: &Path, listed: &[(PathBuf, PathBuf)], cwd: &Path) -> Strin
         .max_by_key(|(path, _)| path.components().count());
     match deepest {
         Some((path, named)) if *path != resolved(root) => {
-            let named = named.to_string_lossy();
-            match slug_from_worktree_path(&named) {
-                Some(slug) => format!("wt:{slug}"),
-                None => format!("ext:{}", worktree_path_digest(&named)),
-            }
+            worktree_layout_key(&named.to_string_lossy(), workspace_id)
         }
         _ => "main".to_owned(),
     }
@@ -176,15 +146,17 @@ pub(crate) fn keep_one_place(
     tabs: &mut Vec<SharedTab>,
     records: &BTreeMap<String, PaneRecord>,
 ) {
-    if key.1.is_none() {
+    if key.1.is_none() || file.unlisted.contains(key) {
         return;
     }
+    let unlisted = &file.unlisted;
     let (placed, before) = (PanesOf::new(tabs, records), PanesOf::new(stored, records));
     let mut elsewhere = HashSet::new();
     for layout in file.layouts.iter_mut().filter(|layout| {
         layout.workspace_id == key.0
             && layout.worktree_key.is_some()
             && layout.worktree_key != key.1
+            && !unlisted.iter().any(|gone| is_layout_of(layout, gone))
     }) {
         let there = PanesOf::new(&layout.tabs, records);
         let gone = |id: &str| {
@@ -202,6 +174,68 @@ pub(crate) fn keep_one_place(
         let id = current_id_in(records, id);
         placed.daemon.contains(&id) && elsewhere.contains(&id)
     });
+}
+
+/// Moves the tabs of the document `from` into `to`, which is the one of the same worktree. A tab both
+/// have stays as it is in `to`, and a pane that a window placed in either keeps that tab. `None` when
+/// one document cannot hold them all.
+pub(super) fn join_documents(
+    file: &mut PaneLayouts,
+    from: &LayoutKey,
+    to: &LayoutKey,
+    records: &BTreeMap<String, PaneRecord>,
+) -> Option<SharedLayout> {
+    let position = |file: &PaneLayouts, key: &LayoutKey| {
+        let mut layouts = file.layouts.iter();
+        layouts.position(|layout| is_layout_of(layout, key))
+    };
+    let old = file.layouts[position(file, from)?].clone();
+    let current = position(file, to)
+        .map(|at| file.layouts[at].clone())
+        .unwrap_or_else(|| SharedLayout::empty_for(&to.0, to.1.as_deref()));
+    let (here, there) = (
+        PanesOf::new(&current.tabs, records),
+        PanesOf::new(&old.tabs, records),
+    );
+    let mut tabs = current.tabs.clone();
+    remove_leaves(&mut tabs, &|id| {
+        let id = current_id_in(records, id);
+        here.daemon.contains(&id) && there.window.contains(&id)
+    });
+    let mut moved = old.tabs;
+    remove_leaves(&mut moved, &|id| {
+        let id = current_id_in(records, id);
+        here.window.contains(&id) || (here.daemon.contains(&id) && !there.window.contains(&id))
+    });
+    for mut tab in moved {
+        let own = tab.id.clone();
+        let mut copy = 1;
+        let is_there = |id: &str| tabs.iter().any(|other| other.id == id);
+        if tab.pane_tree.is_none() && is_there(&own) {
+            continue;
+        }
+        while is_there(&tab.id) {
+            copy += 1;
+            tab.id = format!("{own}-{copy}");
+        }
+        tabs.push(tab);
+    }
+    if !validate_layout_tabs(&tabs) {
+        return None;
+    }
+    file.layouts.retain(|layout| !is_layout_of(layout, from));
+    keep_one_place(file, to, &current.tabs, &mut tabs, records);
+    let joined = SharedLayout {
+        // Later than both, so that a client of either reads it.
+        revision: current.revision.max(old.revision).saturating_add(1),
+        tabs,
+        ..current
+    };
+    match position(file, to) {
+        Some(at) => file.layouts[at] = joined.clone(),
+        None => file.layouts.push(joined.clone()),
+    }
+    Some(joined)
 }
 
 /// Whether the pane is there, or may be again, and no layout shows it yet.
@@ -563,19 +597,27 @@ impl DaemonSessionService {
         }
     }
 
-    /// The document of a pane on an SSH host without Ferryx. Only the main checkout is known by its
-    /// path here.
+    /// The document of a pane on an SSH host without Ferryx. Without the worktree it was opened in,
+    /// only the main checkout is known by its path here.
     async fn ssh_placement_key(&self, record: &PaneRecord) -> Option<String> {
-        if let Some(worktree) = &record.worktree {
-            return Some(format!("wt:{}", worktree.slug));
-        }
         let (store, workspace) = (self.ssh_store_path.clone(), record.workspace_id.clone());
         let (project, _) = ferryx_foundation::blocking::run_blocking(move || {
             crate::ssh::projects::resolve(&store, &workspace)
         })
         .await
         .ok()?;
-        if project.platform.unwrap_or(RemotePlatform::Posix) != RemotePlatform::Posix {
+        let platform = project.platform.unwrap_or(RemotePlatform::Posix);
+        if let Some(worktree) = &record.worktree {
+            let folder = crate::ssh::worktree::remote_ws_segment(&worktree.ws_id).ok()?;
+            let path = crate::ssh::worktree::remote_worktree_path(
+                platform,
+                &project.repo_root,
+                &folder,
+                &worktree.slug,
+            );
+            return Some(worktree_layout_key(&path, &record.workspace_id));
+        }
+        if platform != RemotePlatform::Posix {
             return None;
         }
         let in_main = |part: Component| match part {
@@ -632,18 +674,25 @@ impl DaemonSessionService {
                 return Vec::new();
             };
             // A folder that is no repository has only its main checkout.
-            let listed = workspaces
-                .worktree_manager(&workspace_id, false)
-                .ok()
+            let manager = workspaces.worktree_manager(&workspace_id, false).ok();
+            let listed = manager
+                .as_ref()
                 .and_then(|manager| manager.list_worktrees().ok())
                 .unwrap_or_default();
             let listed: Vec<_> = listed
                 .into_iter()
                 .map(|worktree| (resolved(&worktree.path), worktree.path))
                 .collect();
-            let key = |pane: &PaneRecord| match &pane.worktree {
-                Some(worktree) => format!("wt:{}", worktree.slug),
-                None => worktree_key(&root, &listed, Path::new(&pane.cwd)),
+            let opened_in = |pane: &PaneRecord| {
+                let worktree = pane.worktree.as_ref()?;
+                manager
+                    .as_ref()?
+                    .worktree_path_for(&worktree.ws_id, &worktree.slug)
+                    .ok()
+            };
+            let key = |pane: &PaneRecord| match opened_in(pane) {
+                Some(path) => worktree_layout_key(&path.to_string_lossy(), &workspace_id),
+                None => worktree_key(&workspace_id, &root, &listed, Path::new(&pane.cwd)),
             };
             let keyed = elsewhere.into_iter().map(|pane| (key(&pane), pane));
             keyed.map(|(key, pane)| (key, pane.session_id)).collect()
@@ -657,22 +706,5 @@ impl DaemonSessionService {
             documents.entry(key).or_default().push(session_id);
         }
         documents
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::worktree_path_digest;
-
-    /// The values `worktreePathDigest` of `layoutSync.ts` gives.
-    #[test]
-    fn an_external_worktree_has_the_key_the_clients_use() {
-        for (path, digest) in [
-            ("/repo/side/", "268c576ca5482ab0"),
-            ("/repo/\u{ac00}", "d46c87959b02b7b1"),
-            (r"\\?\C:\Repo\Side", "b2114a05b67cbde9"),
-        ] {
-            assert_eq!(worktree_path_digest(path), digest, "{path}");
-        }
     }
 }

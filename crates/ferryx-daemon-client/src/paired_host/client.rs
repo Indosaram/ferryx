@@ -90,11 +90,14 @@ pub enum Operation {
     },
     /// The host's shared layout document for one workspace (`layoutSyncV1`). With
     /// `after_revision` this long-polls until the host's revision is newer. `worktree_key`
-    /// selects one worktree bucket of that workspace.
+    /// selects one worktree bucket of that workspace, and `worktree_folder` names the folder that
+    /// holds a `wt:<slug>` worktree where it is not the one of the host's own project id.
     LayoutGet {
         workspace_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_folder: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_revision: Option<u64>,
     },
@@ -104,6 +107,8 @@ pub enum Operation {
         workspace_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_folder: Option<String>,
         base_revision: u64,
         tabs: Vec<m::SharedTab>,
     },
@@ -812,6 +817,7 @@ impl Operation {
             Self::LayoutGet {
                 workspace_id,
                 worktree_key,
+                worktree_folder,
                 after_revision,
             } => {
                 path = "workspace/layout";
@@ -819,6 +825,9 @@ impl Operation {
                 r.query.push(("workspaceId".into(), workspace_id.clone()));
                 if let Some(key) = worktree_key {
                     r.query.push(("worktreeKey".into(), key.clone()));
+                }
+                if let Some(folder) = worktree_folder {
+                    r.query.push(("worktreeFolder".into(), folder.clone()));
                 }
                 if let Some(revision) = after_revision {
                     r.query.push(("afterRevision".into(), revision.to_string()));
@@ -1230,6 +1239,7 @@ impl Operation {
             Self::LayoutPut {
                 workspace_id,
                 worktree_key,
+                worktree_folder,
                 base_revision,
                 tabs,
             } => {
@@ -1246,6 +1256,9 @@ impl Operation {
                 });
                 if let Some(key) = worktree_key {
                     body["worktreeKey"] = serde_json::Value::String(key.clone());
+                }
+                if let Some(folder) = worktree_folder {
+                    body["worktreeFolder"] = serde_json::Value::String(folder.clone());
                 }
                 r.body = Some(
                     serde_json::to_vec(&body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,

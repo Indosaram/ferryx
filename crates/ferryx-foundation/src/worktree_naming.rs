@@ -567,9 +567,118 @@ pub fn slug_from_worktree_path(path: &str) -> Option<String> {
     }
 }
 
+/// The spelling of a worktree path the clients hash; mirrors `canonicalWirePath` of `layoutSync.ts`.
+fn canonical_wire_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let drive = bytes.len() > 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if !drive && !path.starts_with(r"\\?\") {
+        return path.trim_end_matches('/').to_owned();
+    }
+    let path = path.replace('\\', "/").to_lowercase();
+    let plain = match path.strip_prefix("//?/unc/") {
+        Some(share) => format!("//{share}"),
+        None => path.strip_prefix("//?/").unwrap_or(&path).to_owned(),
+    };
+    plain.trim_end_matches('/').to_owned()
+}
+
+/// The folder below a managed worktree dir that holds the worktrees of a project. An SSH project's id
+/// is no folder name; its desktop shortens it.
+fn worktree_folder(workspace_id: &str) -> String {
+    match workspace_id.strip_prefix("ssh:") {
+        Some(id) => format!("ssh-{}", id.chars().take(12).collect::<String>()),
+        None => workspace_id.to_owned(),
+    }
+}
+
+/// Whether `wt:<slug>` is a key every client and daemon takes.
+fn is_key_slug(slug: &str) -> bool {
+    (1..=128).contains(&slug.len())
+        && !slug.contains("..")
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// `ext:` and a digest of a worktree path; mirrors `worktreePathDigest` of `layoutSync.ts`: two seeded
+/// FNV-1a passes over UTF-16 units.
+pub fn worktree_digest_key(path: &str) -> String {
+    let canonical = canonical_wire_path(path);
+    let hash = |seed: u32| {
+        canonical.encode_utf16().fold(seed, |hash, unit| {
+            (hash ^ u32::from(unit)).wrapping_mul(0x0100_0193)
+        })
+    };
+    format!("ext:{:08x}{:08x}", hash(0x811c_9dc5), hash(0x9e37_79b9))
+}
+
+/// The key of the shared layout of a worktree that is not the main checkout; mirrors
+/// `wireWorktreeKey` of `layoutSync.ts`. A worktree in the folder of its own project is `wt:<slug>`.
+/// Every other one has the digest of its path: a folder that another project id left behind can have
+/// the same slug, and a key cannot hold every slug.
+pub fn worktree_layout_key(path: &str, workspace_id: &str) -> String {
+    let parts = components(path);
+    let below: Vec<&str> = parts
+        .iter()
+        .rposition(|part| is_worktree_dir(part))
+        .map(|at| &parts[at + 1..])
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .filter(|part| !part.is_empty())
+        .collect();
+    if let [folder, slug] = below[..] {
+        if folder == worktree_folder(workspace_id) && is_key_slug(slug) {
+            return format!("wt:{slug}");
+        }
+    }
+    worktree_digest_key(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The table of `names for the project %s the worktree %s` in `layoutSync.test.ts`.
+    #[test]
+    fn a_worktree_has_the_key_the_clients_use() {
+        for (workspace, path, key) in [
+            ("ws", "/repo/.ferryx-worktrees/ws/feat-1", "wt:feat-1"),
+            ("ws", r"C:\repo\.ferryx-worktrees\ws\feat-1\", "wt:feat-1"),
+            ("ws", "/repo/.orca-worktrees/ws/old", "wt:old"),
+            (
+                "ssh:0123456789abcdef",
+                "/repo/.ferryx-worktrees/ssh-0123456789ab/feat",
+                "wt:feat",
+            ),
+            ("ws", "/repo/side/", "ext:268c576ca5482ab0"),
+            ("ws", "/repo/\u{ac00}", "ext:d46c87959b02b7b1"),
+            ("ws", r"\\?\C:\Repo\Side", "ext:b2114a05b67cbde9"),
+            ("ws", "/repo/wt/feat", "ext:a02f472d64efd099"),
+            ("ws", r"C:\Repo\wt\Feat", "ext:7b5d2652bc11432e"),
+            ("ws", r"\\?\c:\repo\wt\feat\", "ext:7b5d2652bc11432e"),
+            ("ws", r"\\?\UNC\Host\share\Feat", "ext:6502db4a08d97a26"),
+        ] {
+            assert_eq!(worktree_layout_key(path, workspace), key, "{path}");
+        }
+        let mut keys = std::collections::HashSet::new();
+        for path in [
+            "/repo/.ferryx-worktrees/old/feat-1",
+            "/repo/.orca-worktrees/wt-old",
+            "/repo/.ferryx-worktrees/ssh-0123456789ab/feat",
+            "/repo/.ferryx-worktrees/ws/fix/login",
+            "/repo/.ferryx-worktrees/ws/\u{b85c}\u{adf8}\u{c778}",
+            "/repo/.ferryx-worktrees/ws/a..b",
+            "/repo/.ferryx-worktrees/ws",
+        ] {
+            let key = worktree_layout_key(path, "ws");
+            assert!(key.starts_with("ext:"), "{path}");
+            assert!(keys.insert(key), "{path}");
+        }
+    }
 
     struct SettingsDir(PathBuf);
 

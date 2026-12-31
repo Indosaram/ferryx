@@ -8,7 +8,7 @@ import { listTerminalInventory, onWorkspaceLayoutChanged, type WorkspaceLayoutCh
 import type { RegisteredProject, Worktree } from "../lib/types";
 import { createLayoutDocument, epochOf, forgetAdoptedOwners, layoutContentRoot } from "./layoutDocument";
 import { documentSettled, hasDocumentLoop, onLayoutEdit, takeOverDocument } from "./layoutMemories";
-import { settledWithin, wireWorktreeKey } from "./layoutSync";
+import { ownerWorkspaceId, settledWithin, wireWorktreeKey } from "./layoutSync";
 import { readyPairedHost } from "./pairedProjectWorktrees";
 import { remoteHostStore } from "./remoteHostStore";
 import { showFollowed } from "./useLayoutSync";
@@ -129,7 +129,7 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
       }
       const host = ready && { hostId: ready.hostId, generation: ready.generation };
       for (const worktree of worktrees) {
-        const worktreeKey = wireWorktreeKey(worktree, project.repoRoot);
+        const worktreeKey = wireWorktreeKey(worktree, project.repoRoot, ownerWorkspaceId(project));
         const document = worktreeKey && { workspaceId, worktreeKey, project, worktree, worktrees, host };
         if (!document || isOnScreen(document)) continue;
         const key = keyOf(workspaceId, document.worktreeKey);

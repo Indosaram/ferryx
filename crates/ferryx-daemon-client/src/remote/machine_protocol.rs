@@ -1060,6 +1060,10 @@ pub struct LayoutPutRequest {
     /// document legacy clients write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_key: Option<String>,
+    /// The folder below the managed directory that holds a `wt:<slug>` worktree, where it is not the
+    /// one of this workspace id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_folder: Option<String>,
     pub base_revision: u64,
     pub tabs: Vec<SharedTab>,
 }

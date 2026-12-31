@@ -45,7 +45,7 @@ import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
 import { createLayoutState } from "./layout";
 import { captureLayoutRecords, setLayoutSaver, withLayoutRecords } from "./layoutMemories";
 import * as layoutDocument from "./layoutDocument";
-import { applySharedLayout, type SharedPane, type SharedTab } from "./layoutSync";
+import { applySharedLayout, worktreePathDigest, type SharedPane, type SharedTab } from "./layoutSync";
 import { remoteHostKey, remoteHostStore } from "./remoteHostStore";
 import { useLayoutSync, usePairedLayoutAdapter } from "./useLayoutSync";
 import { useParkedLayoutSync } from "./useParkedLayoutSync";
@@ -57,11 +57,13 @@ import {
   type WorkspaceAction, type WorkspaceState,
 } from "./workspaceStore";
 
+/** The id a project has at its owner: the name of its folder. */
+const idOf = (repoRoot: string) => repoRoot.split("/").at(-1)!;
 const row = (path: string, slug?: string): Worktree => ({
   path, head: "", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null,
-  ...(slug ? { identity: { wsId: "ws", slug } } : {}),
+  ...(slug ? { identity: { wsId: path.split("/").at(-2)!, slug } } : {}),
 });
-const featureOf = (repoRoot: string, slug = "feat") => `${repoRoot}/.ferryx-worktrees/ws/${slug}`;
+const featureOf = (repoRoot: string, slug = "feat") => `${repoRoot}/.ferryx-worktrees/${idOf(repoRoot)}/${slug}`;
 const rowsOf = (repoRoot: string) => [row(repoRoot), row(featureOf(repoRoot), "feat")];
 
 const X: RegisteredProject = { workspaceId: "x", repoRoot: "/repo/x" };
@@ -1038,6 +1040,61 @@ describe("saved tabs", () => {
     expect(local.ids("y", "wt:feat")).toEqual(["f"]);
   });
 
+  it("of two folders with one slug stay apart, parked and opened in turn, whichever is listed first", async () => {
+    const other = `${Y.repoRoot}/.ferryx-worktrees/old/feat`;
+    // The desktop's own listing names no identity.
+    const folders = [row(Y_FEATURE), row(other)];
+    const state = { ...createInitialState([row(Y.repoRoot), ...folders], "y"), worktreeLayouts: {
+      [Y_FEATURE]: layoutOf([web("new-a"), web("new-b")], Y.repoRoot), [other]: layoutOf([web("old-a"), web("old-b")], Y.repoRoot),
+    } } as WorkspaceState;
+    const saved = wire(serializeWorkspaceState("y", Y.repoRoot, state, null, Y));
+    const start = { saved, restores: true };
+    const app = await openWindow({ ...start, listed: { x: rowsOf(X.repoRoot), y: [row(Y.repoRoot), ...folders] } });
+    const second = await openWindow({
+      ...start, listed: { x: rowsOf(X.repoRoot), y: [row(Y.repoRoot), ...folders].reverse() }, modules: await anotherWindow(),
+    });
+    await advance(10_000);
+    app.show({ open: Y });
+    for (const path of [Y_FEATURE, other, Y_FEATURE, Y.repoRoot]) {
+      app.openWorktree(path);
+      await advance(10_000);
+    }
+    for (const window of [app, second]) {
+      expect(window.tabs("y", Y_FEATURE)).toEqual(["new-a", "new-b"]);
+      expect(window.tabs("y", other)).toEqual(["old-a", "old-b"]);
+    }
+    expect(local.ids("y", "wt:feat")).toEqual(["new-a", "new-b"]);
+    expect(local.ids("y", `ext:${worktreePathDigest(other)}`)).toEqual(["old-a", "old-b"]);
+  });
+
+  it.each([["still has its documents", true], ["forgot them", false]])("of a project removed and added again follow the daemon, which %s", async (_name, isKept) => {
+    const saved = await savedWith({ "y/main": [web("a"), split("t")], "y/wt:feat": [terminal("f")] });
+    savedFile = saved;
+    const app = await openWindow({ saved, running });
+    await advance(10_000);
+    app.dispatch("y", { type: "CLOSE_TAB", tabId: "a" });
+    await advance(5_000);
+    expect(local.ids("y", "main")).toEqual(["t"]);
+    app.show({ projects: [X] });
+    act(() => { clearWorkspaceSnapshot("y"); clearHmrWorkspaceState("y"); });
+    if (!isKept) {
+      for (const key of ["y/main", "y/wt:feat"]) local.documents.delete(key);
+      local.sessions = [];
+    }
+    await advance(5_000);
+    local.puts = [];
+    app.show({ projects: [X, Y] });
+    for (const time of [10_000, 70_000]) {
+      await advance(time);
+      act(() => { window.dispatchEvent(new Event("focus")); });
+    }
+    await advance(10_000);
+    expect(app.tabs("y", Y.repoRoot)).toEqual(isKept ? ["t"] : []);
+    expect(app.tabs("y", Y_FEATURE)).toEqual(isKept ? ["f"] : []);
+    expect(local.ids("y", "main")).toEqual(isKept ? ["t"] : []);
+    expect(local.puts).toEqual([]);
+  });
+
   it("are not published while their file cannot be read, and are once it can", async () => {
     savedFile = await savedWith({ "y/main": [web("a")], "y/wt:feat": [web("f")] });
     holdFile = async () => { throw new Error("unreadable"); };
@@ -1054,7 +1111,7 @@ describe("saved tabs", () => {
   });
 
   it("do not replace what a project got here while their file was read", async () => {
-    savedFile = await savedWith({ "y/main": [web("a")] });
+    savedFile = await savedWith({ "y/main": [web("a")], "y/wt:feat": [web("f")] });
     const held = gate();
     holdFile = () => held.opened;
     const app = await openWindow({ known: [X] });
@@ -1063,6 +1120,9 @@ describe("saved tabs", () => {
     await advance(10_000);
     expect(app.tabs("y", Y.repoRoot)).toEqual(["here"]);
     expect(local.ids("y", "main")).toEqual(["here"]);
+    // The worktree that got nothing has its saved tabs.
+    expect(app.tabs("y", Y_FEATURE)).toEqual(["f"]);
+    expect(local.ids("y", "wt:feat")).toEqual(["f"]);
   });
 
   it("are published again as soon as a new daemon that lost the documents is there", async () => {

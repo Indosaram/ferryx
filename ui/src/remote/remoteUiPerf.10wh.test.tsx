@@ -556,7 +556,7 @@ describe("10WH Wave 5 App Remote UI perf & bad-condition regressions", () => {
       expect(maxLayoutConcurrency).toBeLessThanOrEqual(8);
       expect(layoutRequests).toBeLessThan(20);
       // Keep wireWorktreeKey import verified
-      expect(wireWorktreeKey(worktrees[0]!, "/repos/alpha")).toBe("main");
+      expect(wireWorktreeKey(worktrees[0]!, "/repos/alpha", "alpha")).toBe("main");
     });
   });
 });

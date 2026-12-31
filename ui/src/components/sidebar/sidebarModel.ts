@@ -403,8 +403,8 @@ export function hubOrdersByOwner(
         return ranked.has(key) && (lifecycle?.state ?? "active") === "active" && !isPinnedLane(lifecycle);
       });
       if (dragged.length < 2) continue;
-      const repoRoot = projects.find((project) => project.workspaceId === memberId)?.repoRoot;
-      orders[memberId] = members.map((row) => ownerRowKey(row, repoRoot));
+      const project = projects.find((candidate) => candidate.workspaceId === memberId);
+      orders[memberId] = members.map((row) => ownerRowKey(row, project));
     }
   }
   return orders;

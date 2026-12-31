@@ -955,7 +955,7 @@ export function Sidebar({
     const moved = arrayMove([...rows], fromIndex, toIndex);
     const ownerKeysOf = (ordered: readonly Worktree[]) => ordered
       .filter((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId)
-      .map((row) => ownerRowKey(row, dedupedProjects.find((project) => project.workspaceId === movedWorkspaceId)?.repoRoot));
+      .map((row) => ownerRowKey(row, dedupedProjects.find((project) => project.workspaceId === movedWorkspaceId)));
     // Pins move rows on this desktop only, so they say nothing about the order the owner has.
     const unpinned = rows.filter((row) => !isPinnedLane(laneLifecycles?.[worktreeLifecycleKey(row, active.workspaceId, laneOwnerOf)]));
     void workspaceViewStore.reorder(movedWorkspaceId, ownerKeysOf(moved), ownerKeysOf(unpinned)).catch((error: unknown) => {

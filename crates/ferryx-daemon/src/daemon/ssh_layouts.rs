@@ -146,6 +146,13 @@ enum Forwarded<T> {
     Answer(T),
 }
 
+/// The folder an SSH project keeps its managed worktrees in. The target knows the project by an id of
+/// its own, whose folder can hold the same slug.
+fn folder_of(workspace_id: &str, worktree_key: Option<&str>) -> Option<String> {
+    worktree_key?.strip_prefix("wt:")?;
+    crate::ssh::worktree::remote_ws_segment(workspace_id).ok()
+}
+
 impl Target {
     async fn execute(&self, operation: Operation) -> Result<OperationResult, ClientError> {
         MachineClient::new()
@@ -981,6 +988,7 @@ impl DaemonSessionService {
                 .execute(Operation::LayoutPut {
                     workspace_id: remote_workspace.to_owned(),
                     worktree_key: layout.worktree_key.clone(),
+                    worktree_folder: folder_of(workspace_id, worktree_key.as_deref()),
                     base_revision: 0,
                     tabs,
                 })
@@ -1017,6 +1025,7 @@ impl DaemonSessionService {
                     .execute(Operation::LayoutPut {
                         workspace_id: remote_workspace.to_owned(),
                         worktree_key: worktree_key.clone(),
+                        worktree_folder: folder_of(workspace_id, worktree_key.as_deref()),
                         base_revision: layout.revision,
                         tabs,
                     })
@@ -1037,6 +1046,7 @@ impl DaemonSessionService {
                     .execute(Operation::LayoutPut {
                         workspace_id: remote_workspace.to_owned(),
                         worktree_key: worktree_key.clone(),
+                        worktree_folder: folder_of(workspace_id, worktree_key.as_deref()),
                         base_revision: layout.revision,
                         tabs: layout.tabs.clone(),
                     })
@@ -1100,6 +1110,7 @@ impl DaemonSessionService {
             .execute(Operation::LayoutGet {
                 workspace_id: remote.clone(),
                 worktree_key: worktree_key.map(str::to_owned),
+                worktree_folder: folder_of(workspace_id, worktree_key),
                 after_revision: None,
             })
             .await
@@ -1129,6 +1140,9 @@ impl DaemonSessionService {
         workspace_id: &str,
         worktree_key: Option<&str>,
     ) -> Option<m::SharedLayout> {
+        let asked = worktree_key.map(str::to_owned);
+        let (_, document) = self.document_of(workspace_id, worktree_key).await;
+        let worktree_key = document.as_deref();
         let mut layout = match self.forward_layout(workspace_id, worktree_key).await {
             Forwarded::Answer(layout) => layout,
             Forwarded::Local => {
@@ -1141,6 +1155,7 @@ impl DaemonSessionService {
                 return None;
             }
         };
+        layout.worktree_key = asked;
         self.hide_closing(&mut layout.tabs).await;
         Some(layout)
     }
@@ -1152,6 +1167,9 @@ impl DaemonSessionService {
         workspace_id: &str,
         worktree_key: Option<&str>,
     ) -> Option<m::SharedLayout> {
+        let asked = worktree_key.map(str::to_owned);
+        let (_, document) = self.document_of(workspace_id, worktree_key).await;
+        let worktree_key = document.as_deref();
         let mut read = self.forward_layout(workspace_id, worktree_key).await;
         let ask = match read {
             Forwarded::Unlinked => true,
@@ -1177,6 +1195,7 @@ impl DaemonSessionService {
             Forwarded::Local => self.local_layout(workspace_id, worktree_key).await,
             Forwarded::Unlinked | Forwarded::Unreachable => return None,
         };
+        layout.worktree_key = asked;
         self.hide_closing(&mut layout.tabs).await;
         Some(layout)
     }
@@ -1193,15 +1212,17 @@ impl DaemonSessionService {
         pending_leaves: &[String],
         timeout: Duration,
     ) -> Option<m::SharedLayout> {
+        let (_, document) = self.document_of(workspace_id, worktree_key).await;
         let mut layout = self
             .await_stored_layout(
                 workspace_id,
-                worktree_key,
+                document.as_deref(),
                 after_revision,
                 pending_leaves,
                 timeout,
             )
             .await?;
+        layout.worktree_key = worktree_key.map(str::to_owned);
         self.hide_closing(&mut layout.tabs).await;
         Some(layout)
     }
@@ -1295,6 +1316,7 @@ impl DaemonSessionService {
             let fetch = target.execute(Operation::LayoutGet {
                 workspace_id: remote.clone(),
                 worktree_key: worktree_key.map(str::to_owned),
+                worktree_folder: folder_of(workspace_id, worktree_key),
                 after_revision: Some(after_revision),
             });
             tokio::pin!(fetch);
@@ -1418,6 +1440,7 @@ impl DaemonSessionService {
                 .execute(Operation::LayoutGet {
                     workspace_id: remote.clone(),
                     worktree_key: worktree_key.map(str::to_owned),
+                    worktree_folder: folder_of(workspace_id, worktree_key),
                     after_revision: None,
                 })
                 .await;
@@ -1430,6 +1453,7 @@ impl DaemonSessionService {
             .execute(Operation::LayoutPut {
                 workspace_id: remote.clone(),
                 worktree_key: worktree_key.map(str::to_owned),
+                worktree_folder: folder_of(workspace_id, worktree_key),
                 base_revision,
                 tabs: sent,
             })

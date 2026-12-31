@@ -2,15 +2,15 @@
 // over this desktop's hub (`orderRowsByHolder`).
 import type { WorktreeOrder } from "../../lib/sidebarPersistence";
 import type { RegisteredProject } from "../../lib/tauri";
-import { worktreeIdentity, type Worktree } from "../../lib/types";
-import { wireWorktreeKey } from "../../state/layoutSync";
+import type { Worktree } from "../../lib/types";
+import { ownerWorkspaceId, wireWorktreeKey } from "../../state/layoutSync";
 import { applyWorktreeOrder, worktreeSortableId } from "./sidebarRows";
 
 export type OwnerOrders = Readonly<Record<string, readonly string[]>>;
 
 /** The machine-independent key of a row, the one the owner stores. */
-export function ownerRowKey(row: Worktree, repoRoot: string | undefined): string {
-  return wireWorktreeKey({ identity: worktreeIdentity(row), path: row.path }, repoRoot) ?? "";
+export function ownerRowKey(row: Worktree, project: RegisteredProject | undefined): string {
+  return wireWorktreeKey(row, project?.repoRoot, ownerWorkspaceId(project)) ?? "";
 }
 
 /**
@@ -31,9 +31,9 @@ export function applyOwnerOrder(
   for (const workspaceId of new Set(rows.map(memberOf))) {
     const keys = orders[workspaceId];
     if (!keys?.length) continue;
-    const repoRoot = projects.find((project) => project.workspaceId === workspaceId)?.repoRoot;
+    const project = projects.find((candidate) => candidate.workspaceId === workspaceId);
     const rank = new Map(keys.map((key, index) => [key, index]));
-    const rankOf = (row: Worktree) => (rank.get(ownerRowKey(row, repoRoot)) ?? keys.length) - (isPinned(row) ? keys.length + 1 : 0);
+    const rankOf = (row: Worktree) => (rank.get(ownerRowKey(row, project)) ?? keys.length) - (isPinned(row) ? keys.length + 1 : 0);
     const members = rows.filter((row) => memberOf(row) === workspaceId).sort((a, b) => rankOf(a) - rankOf(b));
     let at = 0;
     for (let index = 0; index < rows.length; index += 1) {
@@ -101,8 +101,8 @@ export function localOrdersByOwner(
       || id === row.path || id === `${row.workspaceId}:${row.path}`);
     for (const workspaceId of new Set(ordered.filter(wasOrdered).map(memberOf))) {
       if (!listed(workspaceId)) continue;
-      const repoRoot = projects.find((project) => project.workspaceId === workspaceId)?.repoRoot;
-      orders[workspaceId] = ordered.filter((row) => memberOf(row) === workspaceId).map((row) => ownerRowKey(row, repoRoot));
+      const project = projects.find((candidate) => candidate.workspaceId === workspaceId);
+      orders[workspaceId] = ordered.filter((row) => memberOf(row) === workspaceId).map((row) => ownerRowKey(row, project));
     }
   }
   return orders;
