@@ -437,21 +437,25 @@ async function layoutLeaves(
   worktreeKey: string | undefined,
 ): Promise<UnknownRecord[] | null> {
   const tabs = await layoutTabs(fetchLike, workspaceId, worktreeKey);
-  return tabs && tabs.flatMap((tab) => tab.leaves);
+  return Array.isArray(tabs) ? tabs.flatMap((tab) => tab.leaves) : null;
 }
 
 type LayoutTab = { label: string | null; leaves: UnknownRecord[] };
+
+/** The owner predates the shared layout route. */
+const NO_LAYOUT_ROUTE = "noLayoutRoute";
 
 async function layoutTabs(
   fetchLike: SidebarFetch,
   workspaceId: string,
   worktreeKey: string | undefined,
-): Promise<LayoutTab[] | null> {
+): Promise<LayoutTab[] | typeof NO_LAYOUT_ROUTE | null> {
   if (!worktreeKey) return [];
   const answer = await request(
     fetchLike,
     `/api/v1/workspace/layout?workspaceId=${encodeURIComponent(workspaceId)}&worktreeKey=${encodeURIComponent(worktreeKey)}`,
   ).catch(() => null);
+  if (answer?.status === 404) return NO_LAYOUT_ROUTE;
   if (!answer || !ok(answer)) return null;
   const leavesOf = (pane: unknown): UnknownRecord[] => {
     const node = objectOf(pane);
@@ -459,21 +463,24 @@ async function layoutTabs(
     return node.type === "leaf" ? [node] : [...leavesOf(node.first), ...leavesOf(node.second)];
   };
   const tabs = objectOf(objectOf(answer.data)?.layout)?.tabs;
-  if (!Array.isArray(tabs)) return [];
+  if (!Array.isArray(tabs)) return null;
   return tabs.map((tab) => {
     const label = objectOf(tab)?.label;
     return { label: typeof label === "string" && label ? label : null, leaves: leavesOf(objectOf(tab)?.paneTree) };
   });
 }
 
-/** One terminal pane of the shared layout; `label` is the tab's when the pane has the tab to itself. */
-export type SharedTabPane = { sessionId: string; label: string | null };
+/** One terminal pane of the shared layout, under its tab's name; `split` when the tab has other panes. */
+export type SharedTabPane = { sessionId: string; label: string | null; split?: true };
 
-/** The terminal panes of the selected worktree in the order every device shows them; null when unread. */
+/**
+ * The terminal panes of the selected worktree in the order every device shows them; null when the
+ * read failed, `noLayoutRoute` when the owner has no layout to read.
+ */
 export async function readSharedTabPanes(
   fetchLike: SidebarFetch,
   { workspaceId, worktreeSlug, worktreePath }: RemoteSidebarSelection,
-): Promise<SharedTabPane[] | null> {
+): Promise<SharedTabPane[] | typeof NO_LAYOUT_ROUTE | null> {
   // Without a slug the selection is an external worktree or the main checkout, whose path can be told too.
   const keys = worktreeSlug
     ? [wireWorktreeKey({ identity: { wsId: workspaceId, slug: worktreeSlug }, path: worktreePath ?? "" })]
@@ -481,12 +488,12 @@ export async function readSharedTabPanes(
   const tabs: LayoutTab[] = [];
   for (const key of keys) {
     const read = await layoutTabs(fetchLike, workspaceId, key);
-    if (!read) return null;
+    if (!Array.isArray(read)) return read;
     tabs.push(...read);
   }
   return tabs.flatMap(({ label, leaves }) => leaves.flatMap(({ backendSessionId }) =>
     typeof backendSessionId === "string" && backendSessionId
-      ? [{ sessionId: backendSessionId, label: leaves.length === 1 ? label : null }]
+      ? [{ sessionId: backendSessionId, label, ...(leaves.length > 1 ? { split: true as const } : {}) }]
       : []));
 }
 

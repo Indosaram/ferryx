@@ -59,6 +59,11 @@ function foregroundLabel(source: SessionLabelSource, contextLabel: string | null
   return folder ? `${name} · ${folder}` : name;
 }
 
+/** Whether the session is named by its title or conversation, not by what `sessionLabel` falls back to. */
+export function hasOwnName(source: SessionLabelSource, contextLabel?: string | null): boolean {
+  return explicitTitle(source, contextLabel) !== null || Boolean(source.threadTitle?.trim());
+}
+
 /**
  * A session's name: its own title when it says something, else the agent conversation's first
  * prompt, else the agent's name, else the program in its foreground (a shell at its prompt by

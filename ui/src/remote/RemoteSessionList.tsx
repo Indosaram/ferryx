@@ -11,6 +11,8 @@ import { isPathWithinWorktree, normalizeRemotePath, isListedPane } from "./remot
 import { RemoteSidebar, type RemoteSidebarPending, type RemoteSidebarSessionTarget, type RemoteSidebarTarget } from "./RemoteSidebar";
 import type { RemoteWorktreeRowActions } from "./useRemoteWorktreeActions";
 import { RemoteTerminalTabStrip, stripTabs, type RemoteStripTab } from "./RemoteTerminalTabStrip";
+import { hasOwnName } from "./sessionLabel";
+import type { SharedTabPane } from "./remoteSidebarSource";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 import { useOverlayHistory } from "./home/usePhoneNavigation";
 import { useDragDismiss } from "./useDragDismiss";
@@ -19,6 +21,8 @@ import { cn } from "../lib/cn";
 export type RemoteTerminalTabInfo = {
   id: string;
   label: string;
+  /** Set where `label` is only a fallback, so a split tab's shared name may take its place. */
+  unnamed?: true;
   activityState?: "working" | "waiting" | "done";
   /** True when the wire tab explicitly reported `activityState: "idle"` (distinct from omitted). */
   explicitIdle?: boolean;
@@ -73,6 +77,8 @@ export type RemoteContextOption = {
   tabId?: string | null;
   sessionId?: string | null;
   sessionLabel?: string;
+  /** Set where `sessionLabel` is only a fallback, as on a pane. */
+  unnamed?: true;
   attention?: "working" | "waiting" | "done";
   /** Declared agent metadata for a session row; `running` alone is not an activity state. */
   activityState?: "working" | "waiting" | "done";
@@ -450,6 +456,7 @@ export function normalizeRemoteWorkspaceState(value: unknown): RemoteWorkspaceMo
         worktreeLabel: session.worktreeLabel ?? null,
         sessionId: session.sessionId,
         sessionLabel: session.title ?? `Terminal ${index + 1}`,
+        ...(hasOwnName(session, session.worktreeLabel) ? {} : { unnamed: true as const }),
       });
     });
   }
@@ -702,6 +709,8 @@ type RemoteWorkspaceMirrorProps = {
   /** The terminal tab strip above the body; a phone shows it only beside the terminal, where the
    * top bar's session switcher would otherwise be the only way between panes. */
   showTabStrip?: boolean;
+  /** The shared layout's panes, for the strip's order and names. */
+  sharedPanes?: readonly SharedTabPane[];
   children?: ReactNode;
 };
 
@@ -979,6 +988,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
   pickerStatus,
   inline = false,
   showTabStrip = true,
+  sharedPanes,
   children,
 }) => {
   const desktopSidebar = useRemoteDesktopSidebar();
@@ -986,13 +996,14 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
   const inventory = useMemo(() => mirrorInventory(model, activeMachineId), [activeMachineId, model]);
   const tabs = useMemo(
     () => stripTabs(inventory, model.context.activeTabId ?? null, {
+      sharedPanes,
       workspaceId: model.context.workspaceId,
       worktreeSlug: model.context.worktreeSlug,
       worktreeLabel: model.context.worktreeLabel,
       activeMachineId,
       activeSessionId: model.context.activeTerminal?.sessionId ?? null,
     }),
-    [activeMachineId, inventory, model.context],
+    [activeMachineId, inventory, model.context, sharedPanes],
   );
 
   // A session that moved folders opens in its own worktree, so its option does not name the row

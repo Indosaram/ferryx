@@ -78,6 +78,39 @@ describe("RemoteTerminalTabStrip", () => {
 });
 
 describe("stripTabs", () => {
+  it("orders and names a session only the inventory knows by the shared layout", () => {
+    // Given: two open panes and one running session no pane shows
+    const inventory = {
+      projects: [{
+        machineId: null,
+        worktrees: [{
+          workspaceId: "ws",
+          slug: null,
+          entries: [
+            { kind: "pane", tab: { id: "t1", label: "one", sessionId: "s1" } },
+            { kind: "pane", tab: { id: "t2", label: "two", sessionId: "s2" } },
+            { kind: "session", key: "k3", label: "Terminal", sessionId: "s3", activity: null, active: false,
+              option: {}, selection: { workspaceId: "ws", worktreeSlug: null, sessionId: "s3" } },
+          ],
+        }],
+      }],
+      orphanPanes: [],
+    } as unknown as Parameters<typeof stripTabs>[0];
+
+    // When: the shared layout puts the unshown session first
+    const tabs = stripTabs(inventory, null, {
+      workspaceId: "ws",
+      worktreeSlug: null,
+      worktreeLabel: "main",
+      activeMachineId: null,
+      sharedPanes: [{ sessionId: "s3", label: "Build" }, { sessionId: "s2", label: "two" }, { sessionId: "s1", label: "one" }],
+    });
+
+    // Then: the strip follows that order and name
+    expect(tabs.map((row) => [row.sessionId, row.label, row.ariaLabel])).toEqual(
+      [["s3", "Build", "Build"], ["s2", "two", "two"], ["s1", "one", "one"]]);
+  });
+
   const panes: RemoteTerminalTabInfo[] = [
     { id: "leaf-1", label: "maho code - ferryx", sessionId: "sess-1" },
     { id: "leaf-2", label: "Terminal", sessionId: "sess-2" },

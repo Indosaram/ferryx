@@ -9,6 +9,8 @@ import { cn } from "../lib/cn";
 import { selectionOption, type RemoteInventoryActivityState, type RemoteInventoryModel } from "./remoteInventoryView";
 import type { RemoteContextOption, RemoteTerminalTabInfo } from "./RemoteSessionList";
 import { sessionLabels } from "./sessionLabel";
+import type { SharedTabPane } from "./remoteSidebarSource";
+import { arrangeBySharedLayout } from "./useSharedTabPanes";
 
 /** One strip tab: a pane the desktop has open, or a running session of this worktree. */
 export type RemoteStripTab = {
@@ -22,6 +24,8 @@ export type RemoteStripTab = {
   readonly active: boolean;
   readonly option: RemoteContextOption | null;
   readonly pane: RemoteTerminalTabInfo | null;
+  /** A pane-less row's flag; a pane carries its own. */
+  readonly unnamed?: true;
 };
 
 type StripContext = {
@@ -32,6 +36,8 @@ type StripContext = {
   /** The session the view shows. An account selection records the session id as the active tab,
       which never equals a desktop pane's own id, so a pane showing that session is the active one. */
   readonly activeSessionId?: string | null;
+  /** The shared layout's panes: the strip's order and names. */
+  readonly sharedPanes?: readonly SharedTabPane[];
 };
 
 function ariaLabel(label: string, foreignWorktree: string | null, activity: RemoteInventoryActivityState | null) {
@@ -56,8 +62,9 @@ function paneTab(tab: RemoteTerminalTabInfo, active: boolean, contextLabel: stri
 }
 
 /**
- * Every desktop pane in rendered inventory order, plus the running sessions of the attached
- * worktree that no pane shows yet; sessions of other worktrees live behind their sidebar row.
+ * Every desktop pane plus the running sessions of the attached worktree that no pane shows yet, in
+ * the shared layout's order (else the inventory's); sessions of other worktrees live behind their
+ * sidebar row.
  */
 export function stripTabs(inventory: RemoteInventoryModel, activeTabId: string | null, context: StripContext): RemoteStripTab[] {
   const tabs: RemoteStripTab[] = [];
@@ -82,19 +89,20 @@ export function stripTabs(inventory: RemoteInventoryModel, activeTabId: string |
             active: entry.active,
             option: selectionOption(entry.selection),
             pane: null,
+            ...(entry.option.unnamed || !entry.option.sessionLabel?.trim() ? { unnamed: true as const } : {}),
           });
         }
       }
     }
   }
   for (const tab of inventory.orphanPanes) tabs.push(paneTab(tab, paneActive(tab), context.worktreeLabel));
+  const arranged = arrangeBySharedLayout(tabs, context.sharedPanes ?? []);
   const resolvedLabels = sessionLabels(
-    tabs.map((tab) => ({ title: tab.label, agentType: tab.agentType, worktreeLabel: tab.pane?.worktreeLabel ?? null })),
+    arranged.map((tab) => ({ title: tab.label, agentType: tab.agentType, worktreeLabel: tab.pane?.worktreeLabel ?? null })),
     context.worktreeLabel,
   );
-  return tabs.map((tab, index) => {
+  return arranged.map((tab, index) => {
     const nextLabel = resolvedLabels[index] ?? tab.label;
-    if (nextLabel === tab.label) return tab;
     const foreign =
       tab.pane?.worktreeLabel && tab.pane.worktreeLabel !== context.worktreeLabel
         ? tab.pane.worktreeLabel

@@ -63,7 +63,7 @@ import {
 import { BUILD_STAMP } from "../lib/buildStamp";
 import { stripTabs } from "./RemoteTerminalTabStrip";
 import type { SharedTabPane } from "./remoteSidebarSource";
-import { arrangeBySharedLayout, useSharedTabPanes } from "./useSharedTabPanes";
+import { arrangeBySharedLayout, orderBySharedLayout, useSharedTabPanes } from "./useSharedTabPanes";
 import { sidebarAttentionByMachine } from "./remoteSidebarLive";
 import { isIosCompanion, isMobileCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
@@ -91,7 +91,7 @@ import {
 } from "../lib/chatLaunchTypes";
 import { ChatDensityProvider } from "./chat/ChatDensityContext";
 import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
-import { sessionLabel } from "./sessionLabel";
+import { hasOwnName, sessionLabel } from "./sessionLabel";
 import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
@@ -2313,6 +2313,7 @@ export function machineTabsFromInventory(
     return [{
       id: entry.sessionId,
       label: sessionLabel(entry, worktreeLabel),
+      ...(hasOwnName(entry, worktreeLabel) ? {} : { unnamed: true as const }),
       sessionId: entry.sessionId,
       ...(worktreeSlug ? { worktreeSlug } : {}),
       ...(worktreeLabel ? { worktreeLabel } : {}),
@@ -4808,6 +4809,7 @@ export const RemoteHostConnection: React.FC<{
                 {
                   id: sid,
                   label: targetSession.title ?? (resolvedAgentType ? harnessDescriptor(resolvedAgentType).label : "Terminal"),
+                  ...(hasOwnName(targetSession, contextLabel) ? {} : { unnamed: true as const }),
                   sessionId: sid,
                   ...(option.worktreeSlug ? { worktreeSlug: option.worktreeSlug } : {}),
                   ...(contextLabel ? { worktreeLabel: contextLabel } : {}),
@@ -4970,6 +4972,7 @@ export const RemoteHostConnection: React.FC<{
           id: created.sessionId,
           sessionId: created.sessionId,
           label: resolvedTitle,
+          ...(hasOwnName({ title: createdRow ? chatText(createdRow.title) : null }, contextLabel) ? {} : { unnamed: true as const }),
           agentType: resolvedAgentType,
           ...(option.worktreeSlug ? { worktreeSlug: option.worktreeSlug } : {}),
           ...(contextLabel ? { worktreeLabel: contextLabel } : {}),
@@ -8550,6 +8553,7 @@ export const RemoteHostConnection: React.FC<{
             id: tabId,
             sessionId: created.sessionId,
             label: "Continued",
+            unnamed: true,
             ...(chatAgentTypeRef.current ? { agentType: chatAgentTypeRef.current } : {}),
             ...(created.daemonEpoch ? { daemonEpoch: created.daemonEpoch } : {}),
           };
@@ -9993,6 +9997,7 @@ export const RemoteHostConnection: React.FC<{
     worktreeLabel: model.context.worktreeLabel,
     activeMachineId,
     activeSessionId: effectiveSessionId,
+    sharedPanes: sharedTabPanes,
   });
   // The phone's Sessions sheet lists what its home counts under this worktree: the home places a
   // session by its folder, so the strip alone misses shells another workspace id reported.
@@ -10017,19 +10022,20 @@ export const RemoteHostConnection: React.FC<{
     const place = tab.sessionId ? listedSessions?.placeOf(tab.sessionId) : null;
     return place ? { ...tab, worktreeLabel: place } : tab;
   };
-  const sessionSheetTabs: RemoteTerminalTabInfo[] = [...sheetStripTabs.map((tab) => placedTab(tab.pane ?? {
+  const sessionSheetTabs: RemoteTerminalTabInfo[] = orderBySharedLayout<RemoteTerminalTabInfo>([...sheetStripTabs.map((tab) => placedTab(tab.pane ?? {
     id: tab.key,
     label: tab.label,
     ...(tab.sessionId ? { sessionId: tab.sessionId } : {}),
     ...(tab.agentType ? { agentType: tab.agentType } : {}),
     ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),
-  })), ...sheetOnlySessions.map((session) => placedTab({
+  })), ...arrangeBySharedLayout<RemoteTerminalTabInfo>(sheetOnlySessions.map((session) => placedTab({
     id: `session:${session.sessionId}`,
     label: sessionLabel(session, model.context.worktreeLabel),
+    ...(hasOwnName(session, model.context.worktreeLabel) ? {} : { unnamed: true as const }),
     sessionId: session.sessionId,
     ...(session.agentType ? { agentType: session.agentType } : {}),
     ...(session.activityState ? { activityState: session.activityState } : {}),
-  }))];
+  })), sharedTabPanes)], sharedTabPanes);
   const activeSessionSheetTab = sheetStripTabs.find((tab) => tab.active);
   const activeSessionSheetId = activeSessionSheetTab
     ? (activeSessionSheetTab.pane?.id ?? activeSessionSheetTab.key)
@@ -10112,15 +10118,23 @@ export const RemoteHostConnection: React.FC<{
           activeRouteKind === "direct" ? "Direct" : CONNECTION_BADGE_LABEL[transport.type]
         }`,
       };
-  type UnusedChat = { sessionId: string; daemonEpoch: string; baseUrl: string; bearer: string; tunnel: typeof activeTunnelConnection };
+  type UnusedChat = {
+    sessionId: string;
+    daemonEpoch: string;
+    baseUrl: string;
+    bearer: string;
+    tunnel: typeof activeTunnelConnection;
+    /** The chat's own machine drops the closed pane from its layouts; an older one refuses the key. */
+    removePanes: boolean;
+  };
   /** End a chat that was replaced before anyone wrote to it, so its agent does not stay running. */
-  const closeUnusedChat = ({ sessionId, daemonEpoch, baseUrl, bearer, tunnel }: UnusedChat) => {
+  const closeUnusedChat = ({ sessionId, daemonEpoch, baseUrl, bearer, tunnel, removePanes }: UnusedChat) => {
     unusedLaunchedChatsRef.current.delete(sessionId);
     const path = `/api/v1/sessions/${encodeURIComponent(sessionId)}`;
     const init = {
       method: "DELETE",
       headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ requestId: newChatRequestId(), daemonEpoch }),
+      body: JSON.stringify({ requestId: newChatRequestId(), daemonEpoch, ...(removePanes ? { removePanes } : {}) }),
     };
     void (tunnel ? tunnel.transport.fetchLike(path, init) : remoteFetch(baseUrl, path, init)).then(
       ({ status }) => {
@@ -10134,7 +10148,14 @@ export const RemoteHostConnection: React.FC<{
     effectiveSessionId !== null && chatDaemonEpoch !== null && token && hostSupportsAgentLaunch &&
     unusedLaunchedChatsRef.current.has(effectiveSessionId) && chatTranscript.length === 0 &&
     chatQueued.length === 0 && chatStagedFiles.length === 0 && chatDraftText.trim() === ""
-      ? { sessionId: effectiveSessionId, daemonEpoch: chatDaemonEpoch, baseUrl: transportBaseUrl, bearer: token, tunnel: activeTunnelConnection }
+      ? {
+          sessionId: effectiveSessionId,
+          daemonEpoch: chatDaemonEpoch,
+          baseUrl: transportBaseUrl,
+          bearer: token,
+          tunnel: activeTunnelConnection,
+          removePanes: chatGateway?.capabilities.includes(PANE_CONTINUITY_CAPABILITY) === true,
+        }
       : null;
   const launchAgentChat = async (
     providerOverride?: HarnessId,
@@ -11178,6 +11199,7 @@ export const RemoteHostConnection: React.FC<{
         onBackToChat={() => setViewMode("chat")}
         // The phone switches sessions from the top bar's Sessions sheet only.
         showTabStrip={desktopSidebar}
+        sharedPanes={sharedTabPanes}
         creationError={initialAccountTarget || accountPreselection ? null : creationError}
       >
         {planLimitNotice ? (

@@ -10,22 +10,43 @@ const LAYOUT_EVENTS = new Set(["workspaceLayoutChanged", "inventoryInvalidated",
 /** The label a tab has until someone or its program names it. */
 const UNNAMED_TAB = "Terminal";
 
-/**
- * `tabs` in the order of the shared layout and under the names given there. A running session the
- * layout does not name stays, last, so work is never out of reach.
- */
-export function arrangeBySharedLayout<Tab extends { sessionId?: string | null; label: string }>(
+/** The first wait after a failed read; it doubles up to the longest. */
+const RETRY_FIRST_MS = 1_000;
+const RETRY_LONGEST_MS = 30_000;
+
+/** `tabs` in the order of the shared layout; a session it does not name goes last. */
+export function orderBySharedLayout<Tab extends { sessionId?: string | null }>(
   tabs: readonly Tab[],
   panes: readonly SharedTabPane[],
 ): Tab[] {
-  const places = new Map(panes.map((pane, index) => [pane.sessionId, { index, label: pane.label }]));
-  const placeOf = (tab: Tab) => places.get(tab.sessionId ?? "");
-  return tabs
-    .map((tab) => {
-      const label = placeOf(tab)?.label;
-      return label && label !== UNNAMED_TAB && label !== tab.label ? { ...tab, label } : tab;
-    })
-    .sort((a, b) => (placeOf(a)?.index ?? panes.length) - (placeOf(b)?.index ?? panes.length));
+  const places = new Map(panes.map((pane, index) => [pane.sessionId, index]));
+  const indexOf = (tab: Tab) => places.get(tab.sessionId ?? "") ?? panes.length;
+  return [...tabs].sort((a, b) => indexOf(a) - indexOf(b));
+}
+
+/**
+ * `tabs` in the order of the shared layout and under the names given there; a split tab's name goes
+ * only to a pane without one. A running session the layout does not name stays, last, so work is
+ * never out of reach.
+ */
+export function arrangeBySharedLayout<Tab extends {
+  sessionId?: string | null;
+  label: string;
+  unnamed?: true;
+  pane?: { unnamed?: true } | null;
+}>(
+  tabs: readonly Tab[],
+  panes: readonly SharedTabPane[],
+): Tab[] {
+  const places = new Map(panes.map((pane) => [pane.sessionId, pane]));
+  const labelled = tabs.map((tab) => {
+    const place = places.get(tab.sessionId ?? "");
+    const label = place?.label;
+    if (!label || label === UNNAMED_TAB || label === tab.label) return tab;
+    const named = !(tab.unnamed ?? tab.pane?.unnamed) && tab.label !== UNNAMED_TAB;
+    return place.split && named ? tab : { ...tab, label };
+  });
+  return orderBySharedLayout(labelled, panes);
 }
 
 /** Tells `onPanes` the panes of the worktree on screen as every device orders them; none until they were read. */
@@ -49,28 +70,49 @@ export function useSharedTabPanes(
     let stopped = false;
     let reading = false;
     let stale = false;
+    let retryDelay = RETRY_FIRST_MS;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     const read = async () => {
       stale = true;
       if (reading) return;
       reading = true;
+      clearTimeout(retry);
+      let failed = false;
       while (stale && !stopped) {
         stale = false;
-        // A failed read keeps the order shown; the owner's next event reads again.
+        // A failed read keeps the order shown.
         const next = await readSharedTabPanes(fetchLike, { workspaceId, worktreeSlug, worktreePath });
-        if (next && !stopped) {
+        failed = next === null;
+        if (next === "noLayoutRoute") retryDelay = RETRY_FIRST_MS;
+        if (Array.isArray(next) && !stopped) {
+          retryDelay = RETRY_FIRST_MS;
           onPanes((shown) => (JSON.stringify(shown) === JSON.stringify(next) ? shown : next));
         }
       }
       reading = false;
+      if (failed && !stopped) {
+        retry = setTimeout(() => void read(), retryDelay);
+        retryDelay = Math.min(retryDelay * 2, RETRY_LONGEST_MS);
+      }
     };
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      retryDelay = RETRY_FIRST_MS;
+      void read();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     const unsubscribe = current.subscribe((frame) => {
       const event = frameOf(frame);
       if (typeof event?.type !== "string" || !LAYOUT_EVENTS.has(event.type)) return;
-      if (typeof event.workspaceId !== "string" || event.workspaceId === workspaceId) void read();
+      if (typeof event.workspaceId === "string" && event.workspaceId !== workspaceId) return;
+      retryDelay = RETRY_FIRST_MS;
+      void read();
     });
     void read();
     return () => {
       stopped = true;
+      clearTimeout(retry);
+      document.removeEventListener("visibilitychange", onVisibility);
       unsubscribe();
     };
   }, [connection, onPanes, workspaceId, worktreePath, worktreeSlug]);

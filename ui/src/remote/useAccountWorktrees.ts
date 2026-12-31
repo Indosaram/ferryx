@@ -21,6 +21,7 @@ import { accountHomeRelayRoute, dialRelay } from "../lib/homeRelay";
 import { isOpaqueMachineId, machineDisplayLabel } from "../lib/machineLabel";
 import { revokeDrafts } from "./chat/composer/draftStorage";
 import { type RemoteContextOption } from "./RemoteSessionList";
+import { hasOwnName } from "./sessionLabel";
 import {
   applySessionActivity,
   acknowledgeSessionOutcome,
@@ -1295,6 +1296,7 @@ export function useAccountWorktrees(
         ...(matchedExternal?.worktreePath ? { worktreePath: matchedExternal.worktreePath } : {}),
         sessionId: entry.sessionId,
         sessionLabel: label,
+        ...(hasOwnName(entry, worktreeLabel) ? {} : { unnamed: true as const }),
         ...(entry.activityState ? { attention: entry.activityState } : {}),
         machineId: machine.machineId,
       };

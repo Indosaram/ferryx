@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SharedTabPane } from "./remoteSidebarSource";
 import type { RemoteSidebarMachine } from "./useRemoteSidebarModel";
@@ -14,6 +14,12 @@ describe("shared tab panes on a phone", () => {
     const tabs = [{ sessionId: "loose", label: "a" }, { sessionId: "second", label: "b" }, { sessionId: "first", label: "c" }];
     expect(arrangeBySharedLayout(tabs, [{ sessionId: "first", label: "Build" }, { sessionId: "second", label: "Terminal" }, { sessionId: "gone", label: "x" }]))
       .toEqual([{ sessionId: "first", label: "Build" }, { sessionId: "second", label: "b" }, { sessionId: "loose", label: "a" }]);
+  });
+
+  it("name each pane of a split tab by the tab only where the pane has no name of its own", () => {
+    const tabs = [{ sessionId: "named", label: "vim" }, { sessionId: "bare", label: "Terminal" }];
+    expect(arrangeBySharedLayout(tabs, [{ sessionId: "bare", label: "Build", split: true }, { sessionId: "named", label: "Build", split: true }]))
+      .toEqual([{ sessionId: "bare", label: "Build" }, { sessionId: "named", label: "vim" }]);
   });
 
   it("are read again when another device changes the layout of this project", async () => {
@@ -40,6 +46,144 @@ describe("shared tab panes on a phone", () => {
     act(() => emit(JSON.stringify({ type: "workspaceLayoutChanged", workspaceId: "other" })));
     expect(fetchLike).toHaveBeenCalledTimes(reads);
     act(() => emit(JSON.stringify({ type: "workspaceLayoutChanged", workspaceId: "ws" })));
-    await waitFor(() => expect(result.current).toEqual([{ sessionId: "two", label: null }, { sessionId: "one", label: null }]));
+    await waitFor(() => expect(result.current).toEqual(
+      [{ sessionId: "two", label: "split", split: true }, { sessionId: "one", label: "split", split: true }]));
+  });
+});
+
+describe("a failed shared layout read on a phone", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  type Answer = { status: number; body: string } | "offline";
+  const answered = (...ids: string[]): Answer =>
+    ({ status: 200, body: JSON.stringify({ layout: { tabs: ids.map((id) => tab(id, leaf(id))) } }) });
+  const failed: Answer = { status: 503, body: "" };
+  const panes = (...ids: string[]) => ids.map((id) => ({ sessionId: id, label: id }));
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+  async function mount(first: Answer) {
+    vi.useFakeTimers();
+    const owner = { answer: first };
+    const reads: string[] = [];
+    const fetchLike = vi.fn(async (path: string) => {
+      reads.push(path);
+      if (owner.answer === "offline") throw new Error("offline");
+      return { status: owner.answer.status, body: new TextEncoder().encode(owner.answer.body) };
+    });
+    let emit: (frame: unknown) => void = () => {};
+    const machine = {
+      machineId: "mac", connectionId: "1", fetchLike,
+      subscribe: (handler: (frame: unknown) => void) => { emit = handler; return () => {}; },
+    } as unknown as RemoteSidebarMachine;
+    const view = renderHook(({ workspaceId }) => {
+      const [shown, setShown] = useState<readonly SharedTabPane[]>([]);
+      const [selection, setSelection] = useState({ workspaceId, worktreeSlug: null as string | null });
+      if (selection.workspaceId !== workspaceId) setSelection({ workspaceId, worktreeSlug: null });
+      useSharedTabPanes(machine, selection, setShown);
+      return shown;
+    }, { initialProps: { workspaceId: "ws" } });
+    await advance(0);
+    return {
+      owner, reads, view,
+      changed: async () => {
+        act(() => emit(JSON.stringify({ type: "workspaceLayoutChanged" })));
+        await advance(0);
+      },
+    };
+  }
+
+  async function show(state: DocumentVisibilityState) {
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue(state);
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await advance(0);
+  }
+
+  it("is retried after 1 s, doubling to 30 s, until it succeeds", async () => {
+    const { owner, reads, view } = await mount("offline");
+    expect(reads).toHaveLength(1);
+    let expected = 1;
+    for (const delay of [1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+      owner.answer = expected % 2 ? failed : "offline";
+      await advance(delay - 1);
+      expect(reads).toHaveLength(expected);
+      await advance(1);
+      expect(reads).toHaveLength(++expected);
+    }
+    owner.answer = answered("b", "a");
+    await advance(30000);
+    expect(view.result.current).toEqual(panes("b", "a"));
+    await advance(600000);
+    expect(reads).toHaveLength(expected + 1);
+  });
+
+  it("is not retried once the owner answers 404", async () => {
+    const { reads, view } = await mount({ status: 404, body: "" });
+    await advance(600000);
+    expect(reads).toHaveLength(1);
+    expect(view.result.current).toEqual([]);
+  });
+
+  it.each([
+    ["is not JSON", "<html>"],
+    ["has no layout", "{}"],
+    ["has no tab list", JSON.stringify({ layout: { tabs: "gone" } })],
+  ])("keeps the order shown and is retried when the answer %s", async (_case, body) => {
+    const { owner, view, changed } = await mount(answered("b", "a"));
+    owner.answer = { status: 200, body };
+    await changed();
+    expect(view.result.current).toEqual(panes("b", "a"));
+    owner.answer = answered("a", "b");
+    await advance(1000);
+    expect(view.result.current).toEqual(panes("a", "b"));
+  });
+
+  it("is dropped when the selection changes", async () => {
+    const { owner, reads, view } = await mount(failed);
+    owner.answer = answered("a");
+    view.rerender({ workspaceId: "next" });
+    await advance(0);
+    const after = reads.length;
+    await advance(600000);
+    expect(reads).toHaveLength(after);
+    expect(reads.slice(1).every((path) => path.includes("workspaceId=next"))).toBe(true);
+  });
+
+  it.each(["an owner event", "showing the page", "a 404"])("waits 1 s again after %s", async (cause) => {
+    const { owner, reads, changed } = await mount(failed);
+    await advance(1000);
+    await advance(2000);
+    if (cause === "a 404") {
+      owner.answer = { status: 404, body: "" };
+      await advance(4000);
+      owner.answer = failed;
+      await changed();
+    } else if (cause === "an owner event") await changed();
+    else await show("visible");
+    const before = reads.length;
+    await advance(1000);
+    expect(reads).toHaveLength(before + 1);
+  });
+
+  it("is read once more when the page is hidden and shown again", async () => {
+    const { owner, reads, view } = await mount(answered("a"));
+    owner.answer = answered("b", "a");
+    await show("hidden");
+    expect(reads).toHaveLength(1);
+    await show("visible");
+    expect(reads).toHaveLength(2);
+    expect(view.result.current).toEqual(panes("b", "a"));
+  });
+
+  it("is read at once when the page is shown while a retry waits", async () => {
+    const { owner, reads, view } = await mount(failed);
+    await show("hidden");
+    owner.answer = answered("a");
+    await show("visible");
+    expect(view.result.current).toEqual(panes("a"));
+    await advance(600000);
+    expect(reads).toHaveLength(2);
   });
 });

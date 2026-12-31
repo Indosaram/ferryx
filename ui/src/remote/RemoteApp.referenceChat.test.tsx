@@ -5657,7 +5657,10 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     expect(JSON.stringify(starts()[0].body)).toContain("codex");
   });
 
-  it("restarts an unused new chat on the agent chosen in ModelReasoningSheet and closes the unused session", async () => {
+  it.each([
+    ["without", [], {}],
+    ["with", ["paneContinuityV1"], { removePanes: true }],
+  ] as const)("restarts an unused new chat on the agent chosen in ModelReasoningSheet and closes the unused session, %s pane continuity", async (_case, continuity, expected) => {
     localStorage.setItem("ferryx.mobile.preferredHarness.v1", "claude");
     const started: string[] = [];
     const sessionOf = (agentType: string) => `sess-${agentType}`;
@@ -5668,7 +5671,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
         daemonEpoch: DAEMON_EPOCH,
         referenceOwnerId: REFERENCE_OWNER_ID,
         platform: "linux",
-        capabilities: ["sessionAgentLaunchV1"],
+        capabilities: ["sessionAgentLaunchV1", ...continuity],
       },
       state: () => ({
         activeContext: {
@@ -5736,7 +5739,7 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     fireEvent.click(within(sheet).getByRole("button", { name: "OpenCode default" }));
 
     await waitFor(() => expect(started).toEqual(["claude", "opencode"]));
-    expect((await settleRequest(closed)).body).toMatchObject({ daemonEpoch: DAEMON_EPOCH });
+    expect((await settleRequest(closed)).body).toEqual({ requestId: expect.any(String), daemonEpoch: DAEMON_EPOCH, ...expected });
     expect(screen.queryByText("Your next chat uses OpenCode")).not.toBeInTheDocument();
     // The replaced chat's models stay filed under its own agent.
     const cached = JSON.parse(localStorage.getItem("ferryx.mobile.cachedModels.v2") ?? "{}") as Record<string, unknown>;

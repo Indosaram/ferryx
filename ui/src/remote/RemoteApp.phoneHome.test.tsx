@@ -10,6 +10,8 @@ import * as attachTunnelModule from "./attachTunnel";
 import type { FetchLikeInit, TunnelResponse, TunnelTransport, TunnelWebSocket } from "./attachTunnel";
 import { RemoteApp } from "./RemoteApp";
 import { requireSidebarRow } from "./remoteSidebarTestUtils";
+import { REMOTE_DESKTOP_SIDEBAR_QUERY } from "./RemoteSessionList";
+import { openRemoteSessionSwitcher, openRemoteTerminalView } from "./testOpenTerminal";
 
 vi.mock("./RemoteTerminal", () => ({ RemoteTerminal: () => <div data-testid="mock-remote-terminal" /> }));
 
@@ -67,6 +69,13 @@ let worktreeCreateCalls: Array<Record<string, unknown>> = [];
 let hubRunning = true;
 let hostCapabilities: string[] = ["sessionAgentLaunchV1"];
 let sessionsCompleteness: "complete" | "partial" = "complete";
+let extraSessions: Array<typeof SESSION & { cwd?: string }> = [];
+/** True serves the repo root as the daemon does: a checkout without a slug. */
+let rootCheckout = false;
+/** The row POST /api/v1/sessions answers with, over SESSION. */
+let createdRow: Record<string, unknown> = {};
+/** Tabs of the main checkout's shared layout as [name, session ids]; null serves no layout route. */
+let sharedTabs: Array<[string, string[]]> | null = null;
 
 beforeEach(() => {
   supervisorCalls = [];
@@ -75,6 +84,10 @@ beforeEach(() => {
   hubRunning = true;
   hostCapabilities = ["sessionAgentLaunchV1"];
   sessionsCompleteness = "complete";
+  extraSessions = [];
+  sharedTabs = null;
+  createdRow = {};
+  rootCheckout = false;
   clearStoredAccountSessionToken();
   clearStoredAccountOrigin();
   remoteHostStore.reset();
@@ -149,7 +162,12 @@ beforeEach(() => {
         if (path === "/api/v1/supervisor/pause") return json({ laneKey: "lane-1", paused: true, changed: true });
         return json({ ...SUPERVISOR, hub: { available: true, running: hubRunning } });
       }
-      if (path.startsWith("/api/v1/workspace/state")) return json(WORKSPACE_STATE);
+      if (path.startsWith("/api/v1/workspace/state")) return json(rootCheckout ? {
+        ...WORKSPACE_STATE,
+        projects: [{ ...WORKSPACE_STATE.projects[0], worktrees: [{ slug: null, label: "main" }] }],
+        activeContext: { ...WORKSPACE_STATE.activeContext, worktreeSlug: null },
+        sessions: [{ ...SESSION, worktree: null, cwd: "/Users/dev/ferryx" }],
+      } : WORKSPACE_STATE);
       if (path === "/api/v1/workspace/projects") {
         return json({
           revision: 1,
@@ -164,7 +182,7 @@ beforeEach(() => {
           worktrees: [
             {
               workspaceId: "ws-1",
-              identity: { wsId: "ws-1", slug: "main" },
+              identity: rootCheckout ? null : { wsId: "ws-1", slug: "main" },
               path: "/Users/dev/ferryx",
               head: "h1",
               branch: "refs/heads/main",
@@ -186,9 +204,16 @@ beforeEach(() => {
         if ((init?.method ?? "GET").toUpperCase() === "POST") {
           const parsed = typeof init?.body === "string" ? JSON.parse(init.body) : {};
           sessionCreateBodies.push(parsed);
-          return json({ ...SESSION, workspaceId: parsed.workspaceId ?? "ws-1", worktree: parsed.worktree ?? SESSION.worktree });
+          return json({ ...SESSION, workspaceId: parsed.workspaceId ?? "ws-1", worktree: parsed.worktree ?? SESSION.worktree, ...createdRow });
         }
-        return json({ revision: "1", completeness: sessionsCompleteness, sessions: [SESSION] });
+        return json({ revision: "1", completeness: sessionsCompleteness, sessions: [rootCheckout ? { ...SESSION, worktree: null, cwd: "/Users/dev/ferryx" } : SESSION, ...extraSessions] });
+      }
+      if (sharedTabs && path.startsWith("/api/v1/workspace/layout?")) {
+        const shown = new URL(path, "http://owner").searchParams.get("workspaceId") === "ws-1" ? sharedTabs : [];
+        const leaf = (id: string) => ({ type: "leaf", leafId: id, backendSessionId: id });
+        const tree = ([first, ...rest]: string[]): object =>
+          rest.length ? { type: "split", direction: "horizontal", ratio: 0.5, first: leaf(first!), second: tree(rest) } : leaf(first!);
+        return json({ layout: { tabs: shown.map(([label, ids]) => ({ label, paneTree: tree(ids) })) } });
       }
       if (path.startsWith("/api/v1/workspace/select")) return json({ ok: true });
       return { status: 404, headers: {}, body: new Uint8Array(0) };
@@ -226,6 +251,111 @@ afterEach(async () => {
 });
 
 describe("RemoteApp phone home", () => {
+  const shell = (sessionId: string, title: string) => ({ ...SESSION, sessionId, title, agentType: "",
+    foreground: { name: "zsh", shell: true }, target: { machineId: "mach-1", sessionId, daemonEpoch: "1" } });
+
+  async function openMain(slug: string | null = "main") {
+    render(<RemoteApp />);
+    const row = await waitFor(() => requireSidebarRow("ws-1", slug), { timeout: 3000 });
+    await act(async () => { fireEvent.click(row); });
+  }
+
+  /** A screen the test widens once the checkout is open in terminal view. */
+  function stubScreen() {
+    const listeners = new Set<(event: { matches: boolean }) => void>();
+    let wide = false;
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      media: query,
+      get matches() { return wide && query === REMOTE_DESKTOP_SIDEBAR_QUERY; },
+      addEventListener: (_: string, listener: (event: { matches: boolean }) => void) => { listeners.add(listener); },
+      removeEventListener: (_: string, listener: (event: { matches: boolean }) => void) => { listeners.delete(listener); },
+      addListener: () => {}, removeListener: () => {},
+    }));
+    return () => act(() => { wide = true; listeners.forEach((listener) => listener({ matches: true })); });
+  }
+
+  async function stripRows(widen: () => void) {
+    await screen.findByTestId("mobile-top-bar");
+    await act(async () => { openRemoteTerminalView(); });
+    widen();
+    const strip = await screen.findByRole("tablist", { name: "Terminal tabs" });
+    return () => within(strip).getAllByRole("tab");
+  }
+
+  async function sheetRows() {
+    await screen.findByTestId("mobile-topbar-session-switcher");
+    await act(async () => { openRemoteSessionSwitcher(); });
+    const sheet = await screen.findByRole("dialog", { name: "Sessions" });
+    return () => within(sheet).getAllByRole("button").filter((el) => el.dataset.testid?.startsWith("session-switcher-tab-"));
+  }
+
+  it("draws the tab strip of a wide screen in the shared order", async () => {
+    const widen = stubScreen();
+    extraSessions = [shell("term-2", "second")];
+    sharedTabs = [["Terminal", ["term-2"]], ["Terminal", ["term-1"]]];
+    await openMain();
+    const rows = await stripRows(widen);
+    await waitFor(() => expect(rows().map((el) => el.dataset.sessionId)).toEqual(["term-2", "term-1"]));
+  });
+
+  it.each([["sheet", sheetRows], ["strip", stripRows]] as const)(
+    "names the unnamed panes of a split tab by the tab in the %s, and keeps a real title",
+    async (_list, rowsOf) => {
+      const widen = stubScreen();
+      extraSessions = [shell("term-2", "Terminal"), shell("term-3", "vim notes")];
+      sharedTabs = [["Build", ["term-2", "term-1", "term-3"]]];
+      await openMain();
+      const rows = await rowsOf(widen);
+      await waitFor(() => expect(rows().map((el) => el.textContent)).toEqual([
+        expect.stringContaining("Build"), expect.stringContaining("Build"), expect.stringContaining("vim notes"),
+      ]));
+    });
+
+  it("names an unnamed shell outside the checkout folder by its split tab", async () => {
+    const widen = stubScreen();
+    rootCheckout = true;
+    extraSessions = [{ ...shell("term-2", "Terminal"), worktree: null, cwd: "/tmp" }];
+    sharedTabs = [["Build", ["term-2", "term-1"]]];
+    await openMain(null);
+    const rows = await stripRows(widen);
+    await waitFor(() => expect(rows().map((el) => [el.dataset.sessionId, el.textContent])).toEqual([
+      ["term-2", expect.stringContaining("Build")], ["term-1", expect.stringContaining("Build")],
+    ]));
+    expect(rows().map((el) => el.textContent).join()).not.toContain("Terminal");
+  });
+
+  it("names a just-started session by its split tab before the list has it", async () => {
+    createdRow = { sessionId: "term-9", target: { ...SESSION.target, sessionId: "term-9" }, title: undefined, threadTitle: undefined, agentType: "claude" };
+    sharedTabs = [["Build", ["term-1", "term-9"]]];
+    await openMain();
+    const newChat = await screen.findByTestId("mobile-topbar-new-chat");
+    await waitFor(() => expect(newChat).not.toBeDisabled());
+    await act(async () => { fireEvent.click(newChat); });
+    await waitFor(() => expect(sessionCreateBodies).not.toHaveLength(0));
+    const rows = await sheetRows();
+    await waitFor(() => expect(rows().map((el) => el.textContent)).toEqual([
+      expect.stringContaining("Build"), expect.stringContaining("Build"),
+    ]));
+  });
+
+  it("lists a session only the inventory knows in the shared order and under its shared name", async () => {
+    // A shell another workspace id reported, placed in this checkout by its folder.
+    extraSessions = [{ ...SESSION, sessionId: "term-2", title: "Terminal", agentType: "", workspaceId: "ws-other",
+      worktree: { wsId: "ws-other", slug: "main" }, cwd: "/Users/dev/ferryx",
+      target: { machineId: "mach-1", sessionId: "term-2", daemonEpoch: "1" } }];
+    sharedTabs = [["Tab term-2", ["term-2"]], ["Tab term-1", ["term-1"]]];
+    render(<RemoteApp />);
+    const row = await waitFor(() => requireSidebarRow("ws-1", "main"), { timeout: 3000 });
+    await act(async () => { fireEvent.click(row); });
+    await screen.findByTestId("mobile-topbar-session-switcher");
+    await act(async () => { openRemoteSessionSwitcher(); });
+    const sheet = await screen.findByRole("dialog", { name: "Sessions" });
+    await waitFor(() => {
+      const rows = within(sheet).getAllByRole("button").filter((el) => el.dataset.testid?.startsWith("session-switcher-tab-"));
+      expect(rows.map((el) => el.textContent)).toEqual([expect.stringContaining("Tab term-2"), expect.stringContaining("Tab term-1")]);
+    });
+  });
+
   it("opens on the Worktrees tab with only the Worktrees | Supervisor bottom tab bar and no Mail, Fleet, or Inbox", async () => {
     render(<RemoteApp />);
     const home = await screen.findByTestId("mobile-home");
