@@ -8,7 +8,7 @@ const VARIANTS = {
   // Installs beside the released app.
   development: { id: "com.ferryx.mobile.next", name: "Ferryx Next" },
   // Carries the device checks of modules/ferryx-core (see its qa/), beside everything else.
-  core: { id: "com.ferryx.mobile.next.core", name: "Ferryx Core" },
+  core: { id: "com.ferryx.mobile.next.core", name: "Ferryx Checks" },
   // Replaces the released app, so only a build signed with its key may use it.
   release: { id: "com.ferryx.mobile", name: "Ferryx" },
 } as const;
