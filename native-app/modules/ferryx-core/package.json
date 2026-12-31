@@ -10,7 +10,7 @@
   "codegenConfig": {
     "name": "FerryxCoreSpec",
     "type": "modules",
-    "jsSrcDir": "src/generated",
+    "jsSrcsDir": "src/generated",
     "android": {
       "javaPackageName": "com.ferryx.core"
     }
