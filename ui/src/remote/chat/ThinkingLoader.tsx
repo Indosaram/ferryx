@@ -49,10 +49,8 @@ export const ThinkingLoader: React.FC<{
   startedAt?: number | null;
   /** Delay in ms before visually revealing the shimmer (default 700; 0 shows immediately). */
   delayMs?: number;
-  /** Stands in for the rays, such as the agent's logo. */
-  mark?: React.ReactNode;
   className?: string;
-}> = ({ label, startedAt = null, delayMs = DEFAULT_THINKING_DELAY_MS, mark, className }) => {
+}> = ({ label, startedAt = null, delayMs = DEFAULT_THINKING_DELAY_MS, className }) => {
   const elapsed = useLiveStopwatch(startedAt, true);
   const [revealed, setRevealed] = useState(() => remainingDelay(delayMs, startedAt) === 0);
 
@@ -77,7 +75,7 @@ export const ThinkingLoader: React.FC<{
         className,
       )}
     >
-      {mark ?? <ThinkingRays />}
+      <ThinkingRays />
       <span className="work-shimmer-text whitespace-nowrap">{label}</span>
       {elapsed !== null && (
         <span data-testid="thinking-loader-elapsed" className="font-mono text-xs tabular-nums text-chat-foreground-tertiary">

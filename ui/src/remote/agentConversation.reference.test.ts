@@ -639,7 +639,7 @@ describe("revision 3 wire contract", () => {
         {
           role: "assistant",
           id: "turn-1",
-          meta: { provider: "claude", model: "opus", usage: { inputTokens: 3 } },
+          meta: { provider: "claude", model: "opus", usage: { inputTokens: 3, contextTokens: 3 } },
           parts: [
             {
               kind: "tool",
@@ -659,7 +659,11 @@ describe("revision 3 wire contract", () => {
         },
       ],
       composer: {
-        models: null,
+        models: {
+          current: "m",
+          choices: [{ id: "m", label: "M", efforts: ["low"], contextTokens: 200_000 }],
+          apply: "command",
+        },
         options: [],
         slashCommands: [{ name: "model", description: null }],
         followUp: { queue: true, steer: false },

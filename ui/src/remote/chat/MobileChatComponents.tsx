@@ -16,7 +16,6 @@ import {
   FileText,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
-import { HarnessLogo } from "../../components/supervisorChat/SupervisorModelPicker";
 import { MarkdownDocument } from "../../components/markdown/MarkdownDocument";
 import { haptic } from "../haptics";
 import { CrossfadeSlot } from "../motionPrimitives";
@@ -72,8 +71,6 @@ export type ActivityState = "thinking" | "running_tool" | "waiting_for_input" | 
 export interface ActivityIndicatorProps {
   state: ActivityState;
   label?: string;
-  /** The working agent: its logo leads the label. */
-  agentType?: string | null;
   /** When the working stretch began, epoch ms; without it the clock starts when this is first drawn. */
   startedAt?: number | null;
   /** Look-delay in ms before visually revealing the shimmer (default 700; 0 shows immediately). */
@@ -84,7 +81,6 @@ export interface ActivityIndicatorProps {
 export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
   state,
   label,
-  agentType = null,
   startedAt = null,
   delayMs = DEFAULT_THINKING_DELAY_MS,
   className,
@@ -111,7 +107,6 @@ export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
             label={config.text}
             startedAt={startedAt ?? drawnAt}
             delayMs={delayMs}
-            mark={agentType ? <HarnessLogo logo={agentType} className="size-5 shrink-0" /> : undefined}
           />
         ) : (
           <span className="inline-flex items-center gap-2">

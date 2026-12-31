@@ -312,6 +312,7 @@ fn reference_usage_if_any(
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        context_tokens: None,
     })
 }
 
@@ -406,6 +407,7 @@ pub(crate) fn reference_add_usage(
     held.output_tokens = reference_sum_count(held.output_tokens, next.output_tokens);
     held.cache_read_tokens = reference_sum_count(held.cache_read_tokens, next.cache_read_tokens);
     held.cache_write_tokens = reference_sum_count(held.cache_write_tokens, next.cache_write_tokens);
+    held.context_tokens = next.context_tokens.or(held.context_tokens);
 }
 
 pub(crate) fn reference_native_model(value: Option<&Value>) -> Option<&str> {
@@ -438,7 +440,21 @@ pub(crate) fn reference_note_turn_meta(
     if let Some(model) = model {
         meta.model = Some(model);
     }
-    if let Some(usage) = usage {
+    if let Some(mut usage) = usage {
+        // Codex counts cached input inside its input tokens; the other providers report it apart.
+        let cached = match provider {
+            ReferenceNativeHistoryKind::Codex => None,
+            _ => usage.cache_read_tokens,
+        };
+        usage.context_tokens = [
+            usage.input_tokens,
+            usage.output_tokens,
+            cached,
+            usage.cache_write_tokens,
+        ]
+        .into_iter()
+        .fold(None, reference_sum_count)
+        .filter(|held| *held > 0);
         reference_add_usage(&mut meta.usage, usage);
     }
 }
@@ -3985,6 +4001,11 @@ mod tests {
         assert_eq!(usage.output_tokens, Some(9));
         assert_eq!(usage.cache_read_tokens, Some(1));
         assert_eq!(usage.cache_write_tokens, Some(7));
+        assert_eq!(
+            usage.context_tokens,
+            Some(14),
+            "the context is what the newest call held, not the sum"
+        );
         let ReferencePart::Tool { status, input, .. } = assistant
             .parts
             .iter()

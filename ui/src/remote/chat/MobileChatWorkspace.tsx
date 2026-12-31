@@ -1101,7 +1101,7 @@ const MobileChatWorkspaceBody: React.FC<
   const contextUsage = useMemo(() => {
     const spent = latestReferenceTokenUsage(messages);
     if (!contextLimit && spent === null) return null;
-    return { usedTokens: spent?.totalTokens ?? 0, limitTokens: contextLimit, detail: spent?.detailLabel };
+    return { usedTokens: spent?.contextTokens, limitTokens: contextLimit, detail: spent?.detailLabel };
   }, [contextLimit, messages]);
   const resolvedHeaderSubtitle = headerSubtitle
     ? headerSubtitle
@@ -1481,7 +1481,6 @@ const MobileChatWorkspaceBody: React.FC<
                         }
                         activityLabel={msg.activityLabel}
                         activityStartedAt={index === lastAssistantIndex ? liveTurnStartedAt : null}
-                        agentType={agentType}
                         isStreaming={msg.isStreaming}
                         durationLabel={msg.durationLabel}
                         durationStartedAt={msg.durationStartedAt}
@@ -1525,7 +1524,6 @@ const MobileChatWorkspaceBody: React.FC<
                     }
                     activityLabel={msg.activityLabel}
                     activityStartedAt={index === lastAssistantIndex ? liveTurnStartedAt : null}
-                    agentType={agentType}
                     isStreaming={msg.isStreaming}
                     durationLabel={msg.durationLabel}
                     durationStartedAt={msg.durationStartedAt}
@@ -1548,7 +1546,7 @@ const MobileChatWorkspaceBody: React.FC<
             )}
             {unanswered && liveTurnState ? (
               <div data-testid="chat-unanswered-activity" className="py-2">
-                <ActivityIndicator state={liveTurnState} label={activityLabel} agentType={agentType} startedAt={liveTurnStartedAt} />
+                <ActivityIndicator state={liveTurnState} label={activityLabel} startedAt={liveTurnStartedAt} />
               </div>
             ) : null}
           </>

@@ -9,10 +9,10 @@ const LENGTH = 2 * Math.PI * RADIUS;
 /** How much of the model's context the conversation fills. */
 export function ComposerContextRing({ usage }: { readonly usage: ComposerContextUsage | null }) {
   if (usage === null) return null;
-  // Without a limit there is no share to draw: the ring stays empty and the tooltip has the counts.
-  const share = usage.limitTokens ? Math.min(1, usage.usedTokens / usage.limitTokens) : 0;
+  // Without both numbers there is no share to draw: the ring stays empty and the tooltip has the counts.
+  const share = usage.limitTokens && usage.usedTokens ? Math.min(1, usage.usedTokens / usage.limitTokens) : 0;
   const label = tr("Context used", "컨텍스트 사용량");
-  const amount = usage.limitTokens
+  const amount = usage.limitTokens && usage.usedTokens
     ? `${Math.round(share * 100)}% (${contextLabel(usage.usedTokens) ?? "0"} / ${contextLabel(usage.limitTokens)})`
     : null;
   const title = `${label}: ${[amount, usage.detail].filter(Boolean).join(" · ")}`;

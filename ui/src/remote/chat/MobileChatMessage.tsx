@@ -67,7 +67,6 @@ export interface MobileChatMessageProps {
   /** When the live turn began, epoch ms. */
   activityStartedAt?: number | null;
   /** The agent whose logo marks the live activity. */
-  agentType?: string | null;
   /** True while this assistant turn is receiving live streaming deltas. */
   isStreaming?: boolean;
   durationLabel?: string;
@@ -186,7 +185,6 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   activityState,
   activityLabel,
   activityStartedAt,
-  agentType,
   isStreaming = false,
   durationLabel: settledDurationLabel,
   durationStartedAt,
@@ -661,7 +659,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
 
           {activityState && activityState !== "idle" && (
             <div className="mt-2">
-              <ActivityIndicator state={activityState} label={activityLabel} agentType={agentType} startedAt={activityStartedAt} />
+              <ActivityIndicator state={activityState} label={activityLabel} startedAt={activityStartedAt} />
             </div>
           )}
 

@@ -1248,11 +1248,13 @@ function toReferenceTurnMeta(raw: unknown, detail: string): ReferenceTurnMeta | 
     const outputTokens = optionalCount(counts, "outputTokens", `${detail}.usage`);
     const cacheReadTokens = optionalCount(counts, "cacheReadTokens", `${detail}.usage`);
     const cacheWriteTokens = optionalCount(counts, "cacheWriteTokens", `${detail}.usage`);
+    const contextTokens = optionalCount(counts, "contextTokens", `${detail}.usage`);
     usage = {
       ...(inputTokens !== undefined ? { inputTokens } : {}),
       ...(outputTokens !== undefined ? { outputTokens } : {}),
       ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
       ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+      ...(contextTokens !== undefined ? { contextTokens } : {}),
     };
   }
   return {
@@ -1327,10 +1329,12 @@ function toReferenceComposer(raw: unknown, detail: string): ReferenceComposerCap
         if (!Array.isArray(item.efforts) || item.efforts.some((effort) => typeof effort !== "string")) {
           malformed(`${detail}.models.choices[${index}].efforts is not an array of strings`);
         }
+        const contextTokens = optionalCount(item, "contextTokens", `${detail}.models.choices[${index}]`);
         return {
           id: requireString(item, "id", `${detail}.models.choices[${index}]`),
           label: requireString(item, "label", `${detail}.models.choices[${index}]`),
           efforts: item.efforts as string[],
+          ...(typeof contextTokens === "number" ? { contextTokens } : {}),
         };
       }),
       apply: requireEnum(model, "apply", REFERENCE_MODEL_APPLIES, `${detail}.models`),

@@ -179,6 +179,8 @@ export interface ReferenceTokenUsage {
   readonly outputTokens?: number | null;
   readonly cacheReadTokens?: number | null;
   readonly cacheWriteTokens?: number | null;
+  /** What the turn's newest model call held; the counts above add up every call. */
+  readonly contextTokens?: number | null;
 }
 
 /** Turn metadata a rev3 native reader may attach. Absent means the reader recorded neither a model nor usage. */

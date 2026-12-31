@@ -777,7 +777,7 @@ describe("MobileChatWorkspace", () => {
       followUp: { queue: false, steer: false },
     });
     const messages: MobileChatMessageProps[] = [
-      { id: "a1", role: "assistant", content: "Done.", timestamp: 1, referenceMeta: { provider: "maho", model: "M", usage: { inputTokens: 40_000, cacheReadTokens: 10_000 } } },
+      { id: "a1", role: "assistant", content: "Done.", timestamp: 1, referenceMeta: { provider: "maho", model: "M", usage: { inputTokens: 80_000, cacheReadTokens: 10_000, contextTokens: 50_000 } } },
     ];
     const { rerender } = render(<MobileChatWorkspace messages={messages} onSendMessage={vi.fn()} composerCapabilities={capabilities(200_000)} />);
     expect(screen.getByTestId("composer-context-ring").title).toContain("25% (50K / 200K)");

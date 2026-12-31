@@ -384,6 +384,9 @@ pub struct ReferenceTokenUsage {
     pub cache_read_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
+    /// What the turn's newest model call held; the counts above add up every call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
 }
 
 /// Turn metadata a rev3 native reader may attach from provider records.
