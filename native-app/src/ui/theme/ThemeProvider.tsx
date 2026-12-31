@@ -1,3 +1,4 @@
+import { setStatusBarStyle } from "expo-status-bar";
 import { setBackgroundColorAsync } from "expo-system-ui";
 import { createContext, type ReactNode, useContext, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { Appearance, useColorScheme } from "react-native";
@@ -46,6 +47,8 @@ export function ThemeProvider({ storage, children }: { storage: ThemeStorage; ch
   const followsSystem = mode === "system" && (!document || themeScheme(document, "light") !== themeScheme(document, "dark"));
   const override = followsSystem ? "unspecified" : scheme;
   useLayoutEffect(() => Appearance.setColorScheme(override), [override]);
+  // After the override above: changing Android's night mode puts the status bar back to the system's look.
+  useEffect(() => setStatusBarStyle(scheme === "dark" ? "light" : "dark"), [scheme, override]);
   // Shows behind the app while it rotates and while the keyboard moves.
   useEffect(() => void setBackgroundColorAsync(colors.screen), [colors.screen]);
 

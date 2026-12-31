@@ -78,6 +78,7 @@ function Item({ action, shape, onSelect }: { action: MenuAction; shape: { index:
       colors={{
         textColor,
         selectedTextColor: textColor,
+        containerColor: colors.raised,
         selectedContainerColor: colors.control,
         disabledTextColor: colors.textTertiary,
       }}

@@ -428,7 +428,7 @@ export const pages = {
   sheets: { title: "Sheets", icon: "expand", Content: SheetsPage },
   questions: { title: "Questions", icon: "question", Content: QuestionsPage },
   fields: { title: "Text fields", icon: "edit", Content: FieldsPage },
-  feedback: { title: "Loading, errors and haptics", icon: "refresh", Content: FeedbackPage },
+  feedback: { title: "Feedback", icon: "refresh", Content: FeedbackPage },
   theme: { title: "Theme files", icon: "palette", Content: ThemePage },
 } satisfies Record<string, Page> as Record<PageName, Page>;
 export type PageName =

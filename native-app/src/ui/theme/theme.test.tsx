@@ -1,4 +1,5 @@
 import { act, renderHook } from "@testing-library/react-native";
+import { setStatusBarStyle } from "expo-status-bar";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ReactNode } from "react";
@@ -9,6 +10,8 @@ import { parseAnyThemeImport, parseThemeColor, resolveDocumentRoles, themeColors
 import { COLOR_TOKENS, contrast, DEFAULT_PALETTES, type Palette, themePalette } from "./palette";
 import { createMemoryThemeStorage, type ThemeStorage } from "./storage";
 import { THEME_IMPORT_ERROR, ThemeProvider, useTheme } from "./ThemeProvider";
+
+jest.mock("expo-status-bar", () => ({ ...jest.requireActual("expo-status-bar"), setStatusBarStyle: jest.fn() }));
 
 const names = Object.keys(COLOR_TOKENS) as (keyof typeof COLOR_TOKENS)[];
 const [nightfall, paper, vscode, broken, unknownColor] = sampleThemes.map(sample => sample.source) as [string, string, string, string, string];
@@ -103,6 +106,15 @@ test("a dark-only theme makes the system's own menus and keyboard dark too", asy
   expect(appearance).toHaveBeenLastCalledWith("dark");
   await act(() => result.current.clearTheme());
   expect(appearance).toHaveBeenLastCalledWith("unspecified");
+});
+
+test("the status bar takes dark or light icons from the theme, not from the system", async () => {
+  const statusBar = jest.mocked(setStatusBarStyle);
+  const { result } = await openTheme();
+  await act(() => result.current.setMode("light"));
+  expect(statusBar).toHaveBeenLastCalledWith("dark");
+  await act(() => void result.current.importTheme(nightfall));
+  expect(statusBar).toHaveBeenLastCalledWith("light");
 });
 
 test.each([

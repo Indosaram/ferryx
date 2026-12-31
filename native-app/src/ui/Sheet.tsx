@@ -20,7 +20,7 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   return (
-    <View style={scrolls ? styles.fill : { paddingBottom: Math.max(insets.bottom, space.l) }}>
+    <View style={scrolls ? styles.fill : { paddingBottom: Platform.OS === "ios" ? Math.max(insets.bottom, space.l) : insets.bottom + space.l }}>
       {/* iOS draws its own. */}
       {Platform.OS === "android" ? <View style={[styles.grabber, { backgroundColor: colors.inputBorder }]} /> : null}
       <View style={styles.header}>

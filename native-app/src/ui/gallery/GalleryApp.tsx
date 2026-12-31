@@ -1,6 +1,5 @@
 import { NavigationContainer, type InitialState } from "@react-navigation/native";
 import { createNativeStackNavigator, type NativeStackScreenProps } from "@react-navigation/native-stack";
-import { StatusBar } from "expo-status-bar";
 import { StyleSheet } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
@@ -72,7 +71,6 @@ function GalleryNavigation({ page }: { page?: PageName }) {
         <Stack.Screen name="DetentSheet" component={DetentSheet} options={sheet({ detents: [0.5, 1] })} />
         <Stack.Screen name="FieldSheet" component={FieldSheet} options={sheet()} />
       </Stack.Navigator>
-      <StatusBar style={theme.scheme === "dark" ? "light" : "dark"} />
     </NavigationContainer>
   );
 }
