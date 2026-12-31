@@ -25,6 +25,17 @@ function feed(rows: Row[], from: number, count: number, following: boolean) {
   return { rows, ticks };
 }
 
+/** Pages forward to the newest row, failing instead of looping forever when a page adds nothing. */
+function catchUp(rows: Row[], ticks: number, check: (rows: Row[]) => void = () => {}) {
+  while (Number(rows.at(-1)!.id) < newestAt(ticks)) {
+    const next = newer(rows, ticks);
+    expect(Number(next.at(-1)!.id)).toBeGreaterThan(Number(rows.at(-1)!.id));
+    rows = next;
+    check(rows);
+  }
+  return rows;
+}
+
 test("following the end keeps the newest rows and a bounded window", () => {
   const { rows, ticks } = feed(latestWindow(0), 0, 500, true);
   expect(rows.length).toBeLessThanOrEqual(LIMIT);
@@ -52,11 +63,10 @@ test("older pages past the window load in order and newer pages lead back to the
     expectContiguous(rows);
   }
   const { ticks } = feed(rows, 0, 30, false);
-  while (Number(rows.at(-1)!.id) < newestAt(ticks)) {
-    rows = newer(rows, ticks);
-    expect(rows.length).toBeLessThanOrEqual(LIMIT);
-    expectContiguous(rows);
-  }
+  rows = catchUp(rows, ticks, next => {
+    expect(next.length).toBeLessThanOrEqual(LIMIT);
+    expectContiguous(next);
+  });
   expect(rows.at(-1)!.text).toBe(textAt(newestAt(ticks), ticks));
 });
 
@@ -67,7 +77,7 @@ test("a row dropped from the window comes back with what was streamed into it", 
   let paged = rows;
   for (let i = 0; i < 60; i++) paged = older(paged, ticks, "top");
   expect(paged.some(row => row.id === streamed.id)).toBe(false);
-  while (Number(paged.at(-1)!.id) < newestAt(ticks)) paged = newer(paged, ticks);
+  paged = catchUp(paged, ticks);
   expect(paged.find(row => row.id === streamed.id)).toEqual(streamed);
 });
 
