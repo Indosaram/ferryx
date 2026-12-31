@@ -161,6 +161,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_shell_without_a_hand_off_is_unsupported_and_not_a_storage_failure() {
+        let error = refused(ShellError::Refused {
+            code: Some("ATTACHMENT_UNSUPPORTED".to_string()),
+            message: "attachments are handed over only on iOS and Android".to_string(),
+        });
+        assert_eq!(error.code, "MAIL_UNSUPPORTED");
+        assert_eq!(
+            error.message,
+            "attachments are handed over only on iOS and Android"
+        );
+    }
+
+    #[test]
     fn only_files_in_the_attachment_cache_are_handed_out() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ferryx_mail::host::attachment_cache_dir(dir.path());
