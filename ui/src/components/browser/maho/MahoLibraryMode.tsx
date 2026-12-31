@@ -83,9 +83,9 @@ export const LIBRARY_WINDOW_STEP = 100;
 const VIRTUALIZE_THRESHOLD = 60;
 const VIRTUAL_FALLBACK_LIMIT = 60;
 const HISTORY_SEARCH_DEBOUNCE_MS = 150;
-const DOWNLOAD_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-const DOWNLOAD_DATE_FMT = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
-const HISTORY_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+const DOWNLOAD_TIME_FMT = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
+const DOWNLOAD_DATE_FMT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
+const HISTORY_TIME_FMT = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", hour12: false });
 
 export type MahoLibraryCategory = "archive" | "downloads" | "spaces" | "media" | "bookmarks" | "history";
 

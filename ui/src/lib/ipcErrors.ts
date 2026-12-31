@@ -1,4 +1,4 @@
-import { resolveMailLanguage } from "../mail/app/i18n/language";
+import { appLanguage } from "../mail/app/i18n/language";
 import type { StructuredIpcError } from "./types";
 
 export function worktreeErrorMessage(error: StructuredIpcError) {
@@ -28,7 +28,7 @@ export function worktreeErrorMessage(error: StructuredIpcError) {
  * non-supervisor code (transport, paired host).
  */
 export function supervisorErrorMessage(error: StructuredIpcError): string {
-  const korean = resolveMailLanguage() === "ko";
+  const korean = appLanguage() === "ko";
   if (korean) {
     const said = SUPERVISOR_ERRORS_KO[error.code] ?? familySentenceKo(error.code);
     if (said) return said;

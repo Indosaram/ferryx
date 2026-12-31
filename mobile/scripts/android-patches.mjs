@@ -682,7 +682,7 @@ export const MAIL_WORK_KEEP_RULE = `-keep class com.ferryx.mobile.MailPeriodicWo
 `;
 
 // Names shown by MailSyncWork.kt and MailNoticeBridge.kt, English by default and Korean.
-export const MAIL_STRING_DIRS = ["values", "values-ko"];
+export const MAIL_STRING_DIRS = ["values"];
 
 /** Copies Android extension Kotlin templates (Share, Live Updates and, with `fcm`, FCM) into the generated project. */
 export function installAndroidExtensions(mobileRoot, genRoot, { fcm }) {

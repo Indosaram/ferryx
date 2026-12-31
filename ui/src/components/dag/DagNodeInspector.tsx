@@ -418,25 +418,25 @@ export function DagNodeInspector({
                     <div className="rounded bg-muted/30 p-2">
                       <span className="text-muted-foreground block text-[10px]">Input Tokens</span>
                       <span className="font-mono font-medium text-foreground">
-                        {node.runStats.inputTokens?.toLocaleString() ?? "-"}
+                        {node.runStats.inputTokens?.toLocaleString("en-US") ?? "-"}
                       </span>
                     </div>
                     <div className="rounded bg-muted/30 p-2">
                       <span className="text-muted-foreground block text-[10px]">Output Tokens</span>
                       <span className="font-mono font-medium text-foreground">
-                        {node.runStats.outputTokens?.toLocaleString() ?? "-"}
+                        {node.runStats.outputTokens?.toLocaleString("en-US") ?? "-"}
                       </span>
                     </div>
                     <div className="rounded bg-muted/30 p-2">
                       <span className="text-muted-foreground block text-[10px]">Total Tokens</span>
                       <span className="font-mono font-medium text-foreground">
-                        {node.runStats.totalTokens?.toLocaleString() ?? "-"}
+                        {node.runStats.totalTokens?.toLocaleString("en-US") ?? "-"}
                       </span>
                     </div>
                     <div className="rounded bg-muted/30 p-2">
                       <span className="text-muted-foreground block text-[10px]">Cache Read</span>
                       <span className="font-mono font-medium text-foreground">
-                        {node.runStats.cacheReadTokens?.toLocaleString() ?? "-"}
+                        {node.runStats.cacheReadTokens?.toLocaleString("en-US") ?? "-"}
                       </span>
                     </div>
                   </div>

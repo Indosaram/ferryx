@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MAIL_LANGUAGE_OVERRIDE_STORAGE_KEY } from "../../../../lib/storageKeys";
 import { parseMailBehaviorPrefs } from "../../hooks/useSettings";
-import { appLanguage, intlLocale, readMailLanguageOverride, resolveMailLanguage, writeMailLanguageOverride } from "../language";
+import { appLanguage, intlLocale, readMailLanguageOverride, resolveMailLanguage, tr, writeMailLanguageOverride } from "../language";
 
 function stubLanguages(languages: string[]) {
   vi.spyOn(navigator, "languages", "get").mockReturnValue(languages);
@@ -14,27 +14,20 @@ describe("mail language", () => {
     localStorage.clear();
   });
 
-  it("follows the app (system) language when the user made no explicit mail choice", () => {
+  it("is English on a Korean system", () => {
     stubLanguages(["ko-KR", "en-US"]);
-    expect(appLanguage()).toBe("ko");
-    expect(resolveMailLanguage()).toBe("ko");
-  });
-
-  it("uses the first supported app language and falls back to English", () => {
-    stubLanguages(["fr-FR", "ko"]);
-    expect(appLanguage()).toBe("ko");
-    stubLanguages(["fr-FR", "de-DE"]);
     expect(appLanguage()).toBe("en");
+    expect(resolveMailLanguage()).toBe("en");
   });
 
   it("keeps an explicit mail override over the app language", () => {
-    stubLanguages(["ko-KR"]);
-    writeMailLanguageOverride("en");
-    expect(localStorage.getItem(MAIL_LANGUAGE_OVERRIDE_STORAGE_KEY)).toBe("en");
-    expect(resolveMailLanguage()).toBe("en");
+    writeMailLanguageOverride("ko");
+    expect(localStorage.getItem(MAIL_LANGUAGE_OVERRIDE_STORAGE_KEY)).toBe("ko");
+    expect(resolveMailLanguage()).toBe("ko");
+    expect(tr("Open", "열기")).toBe("Open");
     writeMailLanguageOverride(null);
     expect(readMailLanguageOverride()).toBeNull();
-    expect(resolveMailLanguage()).toBe("ko");
+    expect(resolveMailLanguage()).toBe("en");
   });
 
   it("treats only a stored en/ko language pref as explicit", () => {

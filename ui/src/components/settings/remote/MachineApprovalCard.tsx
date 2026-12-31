@@ -48,7 +48,7 @@ function errorCode(err: unknown): string | null {
 
 function formatUnixSeconds(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "unknown";
-  return new Date(seconds * 1000).toLocaleString();
+  return new Date(seconds * 1000).toLocaleString("en-US");
 }
 
 /** Remaining lifetime as `Nm SSs`, for the live countdown beside the absolute deadline. */

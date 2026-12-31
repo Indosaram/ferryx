@@ -8,7 +8,7 @@ import { isNativeRendererUnavailable, subscribeNativeRendererAvailability } from
 import { NativeTerminalVisibilityProvider } from "../../lib/nativeTerminalVisibility";
 import { describeTerminal } from "../../lib/tauri";
 import type { TerminalSession } from "../../lib/types";
-import { resolveMailLanguage } from "../../mail/app/i18n/language";
+import { appLanguage } from "../../mail/app/i18n/language";
 import { CompatibilityTerminal } from "../CompatibilityTerminal";
 import { NativeTerminalPane } from "../NativeTerminalPane";
 
@@ -42,7 +42,7 @@ export function SupervisorTerminalView({ backendSessionId, onClose }: {
   readonly backendSessionId: string;
   readonly onClose: () => void;
 }) {
-  const copy = COPY[resolveMailLanguage()];
+  const copy = COPY[appLanguage()];
   const nativeUnavailable = useSyncExternalStore(subscribeNativeRendererAvailability, isNativeRendererUnavailable);
   // Read once per pane: a native attach carries the daemon epoch and incarnation it serves.
   const [session, setSession] = useState<TerminalSession | "gone" | null>(null);

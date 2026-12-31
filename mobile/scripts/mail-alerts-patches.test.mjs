@@ -26,9 +26,7 @@ describe("mail alerts", () => {
     const yml = "targets:\n  app:\n    sources:\n      - path: LaunchScreen.storyboard\n    info:\n      properties:\n        LSRequiresIPhoneOS: true\n    settings:\n      base:\n        A: 1\n";
     const patched = patchProjectYml(patchProjectYml(yml), "ABCDE12345");
     expect(patched.match(/- path: MailStrings\n/g)).toHaveLength(1);
-    for (const language of ["en", "ko"]) {
-      expect(read(`ios-templates/MailStrings/${language}.lproj/Localizable.strings`)).toContain('"mail_no_subject"');
-    }
+    expect(read("ios-templates/MailStrings/en.lproj/Localizable.strings")).toContain('"mail_no_subject"');
   });
 
   test("the sync work and periodic job are installed without Firebase", () => {
@@ -39,9 +37,7 @@ describe("mail alerts", () => {
       for (const name of ["MailPolicy", "MailSyncWork", "MailPeriodicWork"]) {
         expect(installed).toContain(path.join(gen, `app/src/main/java/com/ferryx/mobile/${name}.kt`));
       }
-      for (const directory of ["values", "values-ko"]) {
-        expect(existsSync(path.join(gen, "app/src/main/res", directory, "mail_strings.xml"))).toBe(true);
-      }
+      expect(existsSync(path.join(gen, "app/src/main/res", "values", "mail_strings.xml"))).toBe(true);
       expect(existsSync(path.join(gen, PUSH_BRIDGE_TARGET))).toBe(true);
       expect(readFileSync(path.join(gen, MAIL_WORK_PROGUARD), "utf8")).toContain("com.ferryx.mobile.MailPeriodicWork");
       expect(WORK_DEPENDENCY.startsWith("androidx.work:")).toBe(true);

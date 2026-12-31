@@ -6,17 +6,8 @@ export function isMailLanguage(value: unknown): value is MailLanguage {
   return value === "en" || value === "ko";
 }
 
-/**
- * The app's UI language. Ferryx has no language setting of its own, so its UI language is the one the
- * system reports to the webview (`navigator.languages`); the first supported entry wins, else English.
- */
+/** The app's UI language: English on every device, whatever language its system uses. */
 export function appLanguage(): MailLanguage {
-  if (typeof navigator === "undefined") return "en";
-  const preferred = navigator.languages?.length ? navigator.languages : [navigator.language];
-  for (const tag of preferred) {
-    const base = (tag ?? "").split("-")[0]?.toLowerCase();
-    if (isMailLanguage(base)) return base;
-  }
   return "en";
 }
 
@@ -50,13 +41,13 @@ export function resolveMailLanguage(override: MailLanguage | null = readMailLang
  */
 export function localized<T extends object>(copies: Readonly<Record<MailLanguage, T>>): T {
   return new Proxy(copies.en, {
-    get: (_target, key) => Reflect.get(copies[resolveMailLanguage()], key),
+    get: (_target, key) => Reflect.get(copies[appLanguage()], key),
   });
 }
 
 /** One phrase in the language current at the call: for words used in a single place. */
 export function tr(en: string, ko: string): string {
-  return resolveMailLanguage() === "ko" ? ko : en;
+  return appLanguage() === "ko" ? ko : en;
 }
 
 /** BCP 47 locale for Intl formatters in the given mail language. */

@@ -45,7 +45,7 @@ export function pairedDisplayName(host: HostEndpoint): string {
 
 /** An account `lastSeenAt` (Unix seconds) as a short local date. */
 export function formatLastSeen(lastSeenAtSecs: number): string {
-  return new Date(lastSeenAtSecs * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  return new Date(lastSeenAtSecs * 1000).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
 }
 
 const DOT_CLASS: Record<MachineState, string> = {

@@ -60,7 +60,7 @@ const VIRTUAL_FALLBACK_LIMIT = 40;
 
 const HISTORY_DATE_FORMAT = (() => {
   try {
-    return new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+    return new Intl.DateTimeFormat("en-US", { dateStyle: "short", timeStyle: "medium" });
   } catch {
     return null;
   }
@@ -74,7 +74,7 @@ function formatHistoryTimestamp(ms: number): string {
       // Fall through to Date.toLocaleString for out-of-range timestamps.
     }
   }
-  return new Date(ms).toLocaleString();
+  return new Date(ms).toLocaleString("en-US");
 }
 
 function computeWindowRange(total: number, scrollTop: number, viewportHeight: number): { start: number; end: number } {

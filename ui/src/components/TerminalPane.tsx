@@ -1129,7 +1129,7 @@ export function TerminalPane({
 
             {exitedAt !== null && !isRecoverableOutage && !isRecoveryBlocked ? (
               <time dateTime={new Date(exitedAt).toISOString()} className="min-w-0 truncate text-[12px] tabular-nums text-muted-foreground">
-                {new Date(exitedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                {new Date(exitedAt).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })}
               </time>
             ) : null}
 

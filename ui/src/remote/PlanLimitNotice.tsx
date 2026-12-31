@@ -24,7 +24,7 @@ function unixSecondsToIso(value: number): string {
   return new Date(value * 1000).toISOString();
 }
 
-const DATE_FORMAT = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const DATE_FORMAT = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" });
 
 function formatUnixSeconds(value: number): string {
   return DATE_FORMAT.format(new Date(value * 1000));

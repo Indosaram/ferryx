@@ -10,7 +10,7 @@ import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supe
 import { OverflowMenu, type MenuItem } from "../../components/supervisorPanel/controls";
 import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { SupervisorSidePanel, type SupervisorSidePanelTab } from "../../components/supervisorPanel/SupervisorSidePanel";
-import { resolveMailLanguage } from "../../mail/app/i18n/language";
+import { appLanguage } from "../../mail/app/i18n/language";
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import { phoneSupervisorSession, type SupervisorSessionOutcome, type SupervisorSessionVerb } from "../../lib/supervisorSession";
@@ -74,7 +74,7 @@ const WIDE_HEADER_BUTTON =
 
 /** The pill's sentence: where chat runs, or that the holder is unreachable and `held` messages wait on this device. */
 export function chatRouteText(route: PhoneChatRoute, held = 0): string {
-  const ko = resolveMailLanguage() === "ko";
+  const ko = appLanguage() === "ko";
   const holder = route.holder?.label ?? (ko ? "수퍼바이저 컴퓨터" : "Your supervisor's computer");
   if (route.holderReachable && route.holder) return ko ? `${holder}에서 실행 중` : `Running on ${holder}`;
   const away = ko ? `${holder} 연결 안 됨` : `${holder} unreachable`;
@@ -127,7 +127,7 @@ function PhoneChatView({
 }) {
   const { client } = routing;
   // Held messages go out on a timer while any wait, not only when the chat reads the holder.
-  const held = useHeldMessageDelivery(client, resolveMailLanguage());
+  const held = useHeldMessageDelivery(client, appLanguage());
   const wide = variant === "wide";
   const surfaceVariant = wide ? "desktop" : "mobile";
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId ?? null);
@@ -156,7 +156,7 @@ function PhoneChatView({
   const closeSheet = (open: boolean) => {
     if (!open) setSheet(null);
   };
-  const holderLabel = routing.holder?.label ?? (resolveMailLanguage() === "ko" ? "수퍼바이저 컴퓨터" : "your supervisor's computer");
+  const holderLabel = routing.holder?.label ?? (appLanguage() === "ko" ? "수퍼바이저 컴퓨터" : "your supervisor's computer");
   const buttonClass = wide ? WIDE_HEADER_BUTTON : cn(SHEET_BUTTON, fill && "bg-transparent px-2 text-chat-foreground-secondary");
   const openHarnessesSheet = () => {
     setInspectorTab("harnesses");
@@ -171,7 +171,7 @@ function PhoneChatView({
     }
   };
   const harnessButton = (
-    <button type="button" data-testid="phone-chat-open-harnesses" aria-label={resolveMailLanguage() === "ko" ? "하네스" : "Harnesses"} onClick={openHarnessesSheet} className={buttonClass}>
+    <button type="button" data-testid="phone-chat-open-harnesses" aria-label={appLanguage() === "ko" ? "하네스" : "Harnesses"} onClick={openHarnessesSheet} className={buttonClass}>
       <Cpu aria-hidden className="size-4" />
     </button>
   );
@@ -179,8 +179,8 @@ function PhoneChatView({
     <button
       type="button"
       data-testid="supervisor-details-toggle"
-      aria-label={resolveMailLanguage() === "ko" ? "세부 정보" : "Details"}
-      title={resolveMailLanguage() === "ko" ? "세부 정보" : "Details"}
+      aria-label={appLanguage() === "ko" ? "세부 정보" : "Details"}
+      title={appLanguage() === "ko" ? "세부 정보" : "Details"}
       aria-expanded={sheet === "inspector"}
       onClick={toggleInspector}
       className={cn(buttonClass, sheet === "inspector" && "bg-chat-row-hover text-chat-foreground")}
@@ -189,7 +189,7 @@ function PhoneChatView({
     </button>
   ) : null;
   // The phone screen is only the chat: that the holder is away is a message.
-  const ko = resolveMailLanguage() === "ko";
+  const ko = appLanguage() === "ko";
   const routeMessage = ko
     ? `지금 ${holderLabel}에 연결할 수 없습니다. 보낸 메시지는 보관했다가 연결되면 보냅니다.${held > 0 ? ` 이 기기에 ${held}개가 대기 중입니다.` : ""}`
     : `I can't reach ${holderLabel} right now. What you send is kept and goes when it's back.${held > 0 ? ` ${held} waiting here.` : ""}`;
@@ -222,14 +222,14 @@ function PhoneChatView({
 
   return (
     <section
-      aria-label={resolveMailLanguage() === "ko" ? "수퍼바이저 채팅" : "Supervisor chat"}
+      aria-label={appLanguage() === "ko" ? "수퍼바이저 채팅" : "Supervisor chat"}
       data-testid="phone-chat-panel"
       data-variant={variant}
       className={cn("flex min-w-0 flex-col gap-2", wide && !fill ? "mt-3" : null, fill && "min-h-0 flex-1 gap-0")}
     >
       {fill ? null : (
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h2 className="min-w-0 flex-1 truncate px-1 text-phone-title font-semibold text-chat-foreground">{resolveMailLanguage() === "ko" ? "채팅" : "Chat"}</h2>
+          <h2 className="min-w-0 flex-1 truncate px-1 text-phone-title font-semibold text-chat-foreground">{appLanguage() === "ko" ? "채팅" : "Chat"}</h2>
           {harnessButton}
         </div>
       )}
@@ -271,10 +271,10 @@ function PhoneChatView({
               {wide ? (
                 // The wide column has no room for more buttons: the menu must not leave the header.
                 <OverflowMenu
-                  label={resolveMailLanguage() === "ko" ? "수퍼바이저 메뉴" : "More supervisor actions"}
+                  label={appLanguage() === "ko" ? "수퍼바이저 메뉴" : "More supervisor actions"}
                   trigger={<Ellipsis aria-hidden className="size-4" />}
                   items={[
-                    { label: resolveMailLanguage() === "ko" ? "하네스" : "Harnesses", icon: <Cpu aria-hidden className="size-3.5" />, onSelect: openHarnessesSheet },
+                    { label: appLanguage() === "ko" ? "하네스" : "Harnesses", icon: <Cpu aria-hidden className="size-3.5" />, onSelect: openHarnessesSheet },
                     ...menuItems,
                   ]}
                 />
@@ -303,7 +303,7 @@ function PhoneChatView({
           computerLabel={holderLabel}
           readOnly={!routing.holderReachable}
           forceSheet
-          title={sheet === "harnesses" ? (resolveMailLanguage() === "ko" ? "하네스" : "Harnesses") : resolveMailLanguage() === "ko" ? "세부 정보" : "Details"}
+          title={sheet === "harnesses" ? (appLanguage() === "ko" ? "하네스" : "Harnesses") : appLanguage() === "ko" ? "세부 정보" : "Details"}
           testId={sheet === "harnesses" ? "phone-chat-harness-sheet" : "supervisor-details"}
           variant={surfaceVariant}
         />

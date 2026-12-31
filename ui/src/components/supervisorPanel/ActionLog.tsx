@@ -16,7 +16,7 @@ import type { ActionKind } from '../../lib/supervisorPanel/contract';
 import { cn } from '../../lib/cn';
 import { SUPERVISOR_COPY } from './copy';
 import type { ActionLogLine, ActionLogProps } from './types';
-import { localized, resolveMailLanguage, tr } from '../../mail/app/i18n/language';
+import { localized, appLanguage, tr } from '../../mail/app/i18n/language';
 
 const LINK =
   'rounded-sm text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
@@ -84,7 +84,7 @@ export function LogLine({ line, touch, onUndo }: { line: ActionLogLine; touch?: 
             type="button"
             aria-expanded={why}
             aria-controls={why ? basisId : undefined}
-            aria-label={`${resolveMailLanguage() === 'ko' ? '이유' : 'Why'}: ${line.summary}`}
+            aria-label={`${appLanguage() === 'ko' ? '이유' : 'Why'}: ${line.summary}`}
             onClick={() => setWhy((v) => !v)}
             className={cn(
               'inline-flex items-center gap-0.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
@@ -95,7 +95,7 @@ export function LogLine({ line, touch, onUndo }: { line: ActionLogLine; touch?: 
               aria-hidden
               className={cn('size-3 transition-transform motion-reduce:transition-none', why && 'rotate-90')}
             />
-            {resolveMailLanguage() === 'ko' ? '이유' : 'Why'}
+            {appLanguage() === 'ko' ? '이유' : 'Why'}
           </button>
           {line.undoable ? (
             <button
@@ -141,7 +141,7 @@ export function ActionLog({ entries, touch, onUndo }: ActionLogProps) {
             onClick={() => setAll((v) => !v)}
             className={cn(LINK, touch ? 'min-h-11 min-w-11 px-2 text-sm' : 'text-xs')}
           >
-            {resolveMailLanguage() === 'ko' ? (all ? '접기' : `전체 ${entries.length}개`) : all ? 'Less' : `All ${entries.length}`}
+            {appLanguage() === 'ko' ? (all ? '접기' : `전체 ${entries.length}개`) : all ? 'Less' : `All ${entries.length}`}
           </button>
         ) : null}
       </div>

@@ -1,6 +1,6 @@
 import { useRef, useSyncExternalStore } from "react";
 
-import { resolveMailLanguage, type MailLanguage } from "../mail/app/i18n/language";
+import { appLanguage, type MailLanguage } from "../mail/app/i18n/language";
 import { stopSupervisorQuestion } from "../lib/supervisorSession";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 
@@ -14,7 +14,7 @@ const COPY: Readonly<Record<MailLanguage, { title: string; cancel: string; stop:
  * The shared dialog moves focus in, keeps it there, closes on Escape and gives focus back to the
  * control that had it when the question opened.
  */
-export function StopSupervisorDialog({ language = resolveMailLanguage() }: { language?: MailLanguage }) {
+export function StopSupervisorDialog({ language = appLanguage() }: { language?: MailLanguage }) {
   const question = useSyncExternalStore(stopSupervisorQuestion.subscribe, stopSupervisorQuestion.current);
   const copy = COPY[language];
   const cancel = useRef<HTMLButtonElement>(null);

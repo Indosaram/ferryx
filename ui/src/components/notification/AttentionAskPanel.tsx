@@ -207,7 +207,7 @@ export function AttentionAskPanel({
   };
 
   const formatTime = (ms: number | null | undefined) =>
-    typeof ms === "number" ? new Date(ms).toLocaleString() : "No time information";
+    typeof ms === "number" ? new Date(ms).toLocaleString("en-US") : "No time information";
 
   return (
     <div className={className} data-testid="attention-ask">

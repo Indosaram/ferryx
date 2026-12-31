@@ -4,7 +4,7 @@
 // nothing restarts it until the owner starts it or writes to it.
 import { invoke } from "@tauri-apps/api/core";
 
-import { resolveMailLanguage, type MailLanguage } from "../mail/app/i18n/language";
+import { appLanguage, type MailLanguage } from "../mail/app/i18n/language";
 import { botTrouble, type BotTrouble } from "./supervisorBots";
 import { isStructuredIpcError, toIpcError } from "./tauri";
 import type { SupervisorFetch, SupervisorHttpResponse } from "../remote/remoteSupervisor";
@@ -57,7 +57,7 @@ export function askInApp(message: string): Promise<boolean> {
 
 export async function confirmStopSupervisor(
   confirm: (message: string) => Promise<boolean> = askInApp,
-  language: MailLanguage = resolveMailLanguage(),
+  language: MailLanguage = appLanguage(),
 ): Promise<boolean> {
   return confirm(STOP_SUPERVISOR_CONFIRM[language]);
 }

@@ -67,7 +67,7 @@ function errorMessage(error: unknown, fallback: string): string {
 function formatAuditTime(timestampMs: number): string {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return "—";
   try {
-    return new Date(timestampMs).toLocaleTimeString([], {
+    return new Date(timestampMs).toLocaleTimeString("en-US", {
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",

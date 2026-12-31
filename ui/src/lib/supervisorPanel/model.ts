@@ -14,7 +14,7 @@ import type { CanonicalDeliveryState, InboxAnswerPayload, TriageState } from "..
 import type { HoldItem, RankBand } from "./holdOrder";
 import { elapsedLabel } from "./timeFormat";
 import { isQueueReason, queueReasonPill } from "../queueReasons";
-import { localized, resolveMailLanguage, type MailLanguage } from "../../mail/app/i18n/language";
+import { localized, appLanguage, type MailLanguage } from "../../mail/app/i18n/language";
 import type {
   ActionEntry,
   ActionKind,
@@ -1205,7 +1205,7 @@ const DELIVERY_WORDS: Readonly<Record<MailLanguage, { sent: string; queued: (why
   ko: { sent: "보냄", queued: (why) => `대기(${why})`, failed: (why) => `실패(${why})`, unknown: "결과 알 수 없음(보관) \u2014 다시 보내지 마세요" },
 };
 
-export function deliveryPill(state: CanonicalDeliveryState, language: MailLanguage = resolveMailLanguage()): DeliveryPillView {
+export function deliveryPill(state: CanonicalDeliveryState, language: MailLanguage = appLanguage()): DeliveryPillView {
   const words = DELIVERY_WORDS[language];
   switch (state.state) {
     case "sent":

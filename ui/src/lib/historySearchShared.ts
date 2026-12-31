@@ -20,7 +20,7 @@ export function formatHistoryTimestamp(timestampMs: number | null | undefined): 
     return null;
   }
   try {
-    return new Date(timestampMs).toLocaleString([], {
+    return new Date(timestampMs).toLocaleString("en-US", {
       month: "short",
       day: "numeric",
       hour: "2-digit",

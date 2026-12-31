@@ -194,7 +194,7 @@ export function formatSince(since: number | null): string {
   if (since === null) return "never started";
   const date = new Date(since);
   if (Number.isNaN(date.getTime())) return "unknown";
-  return `since ${date.toLocaleTimeString()}`;
+  return `since ${date.toLocaleTimeString("en-US")}`;
 }
 
 /** Keeps a drifted copy table honest: every MH-4 code has a sentence. */

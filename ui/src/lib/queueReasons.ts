@@ -2,7 +2,7 @@
  * Why a queued message waits, in words. One table for the chat's queue row and the supervisor
  * panel's delivery pill, so every reason the daemon can name has one wording on every surface.
  */
-import { resolveMailLanguage, type MailLanguage } from "../mail/app/i18n/language";
+import { appLanguage, type MailLanguage } from "../mail/app/i18n/language";
 import queueReasonWords from "./queueReasons.json";
 
 /**
@@ -57,7 +57,7 @@ function wordsOf(code: string, language: MailLanguage): ReasonWords {
 }
 
 /** The short reason of the panel's delivery pill; an unknown code reads as a plain wait. */
-export function queueReasonPill(code: string, language: MailLanguage = resolveMailLanguage()): string {
+export function queueReasonPill(code: string, language: MailLanguage = appLanguage()): string {
   return wordsOf(code, language).pill;
 }
 
@@ -65,7 +65,7 @@ export function queueReasonPill(code: string, language: MailLanguage = resolveMa
  * The chat queue row's label for a waiting message, or null when the plain "Queued" says it.
  * An unknown code gets a general sentence, never the code itself.
  */
-export function queueReasonHold(code: string | null | undefined, language: MailLanguage = resolveMailLanguage()): string | null {
+export function queueReasonHold(code: string | null | undefined, language: MailLanguage = appLanguage()): string | null {
   if (!code) return null;
   return wordsOf(code, language).hold;
 }

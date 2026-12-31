@@ -29,7 +29,7 @@ import { AlertCircle, Check, Loader2, Send } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { haptic } from "../haptics";
 import { userFacingError } from "../userFacingError";
-import { resolveMailLanguage, tr } from "../../mail/app/i18n/language";
+import { appLanguage, tr } from "../../mail/app/i18n/language";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 import {
@@ -163,7 +163,7 @@ export function ReferencePromptCard({
   onOpenTerminal,
   className,
 }: ReferencePromptCardProps) {
-  const fallbackCopy = FALLBACK_COPY[resolveMailLanguage()];
+  const fallbackCopy = FALLBACK_COPY[appLanguage()];
   // A dialog no reader knows comes with the holder's English title; the card words it here.
   const prompt = useMemo(
     () =>

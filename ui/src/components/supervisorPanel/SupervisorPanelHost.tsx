@@ -24,7 +24,7 @@ import type { SupervisorCallResult, UnifiedSupervisorClient } from '../../lib/un
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
 import { supervisorHolderAwayText, useHeldMessageDelivery } from '../../lib/supervisorPaneChat';
-import { resolveMailLanguage, tr } from '../../mail/app/i18n/language';
+import { appLanguage, tr } from '../../mail/app/i18n/language';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
@@ -477,7 +477,7 @@ export function SupervisorPanelHost({
   const lease = useStandbyLease(adopt);
   // While the holder is out of reach, the supervisor chat holds messages here; the banner counts them
   // and they are offered to the holder again even while no chat is open.
-  const held = useHeldMessageDelivery(chat.client, resolveMailLanguage());
+  const held = useHeldMessageDelivery(chat.client, appLanguage());
   const retry = useCallback(() => {
     void refreshHub();
     reload();
@@ -771,7 +771,7 @@ export function SupervisorPanelHost({
             awayBot && holderFailure
               ? awayBotText(awayBot, holder, holderFailure)
               : readOnlySidebar
-                ? supervisorHolderAwayText(resolveMailLanguage())
+                ? supervisorHolderAwayText(appLanguage())
                 : null
           }
           className="min-h-0 flex-1"

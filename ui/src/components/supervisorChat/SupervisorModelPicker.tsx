@@ -2,7 +2,7 @@
 // models, then one logo per harness), a search field over every harness, the open harness's models
 // under their provider, and a vertical effort slider on the right. Choosing keeps the panel open.
 import * as SliderPrimitive from "@radix-ui/react-slider";
-import { resolveMailLanguage } from "../../mail/app/i18n/language";
+import { appLanguage } from "../../mail/app/i18n/language";
 import { Check, Search, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
@@ -43,7 +43,7 @@ const KO: Readonly<Record<string, string>> = {
   "Starred": "별표",
   "Default model": "기본 모델",
 };
-const tr = (text: string): string => (resolveMailLanguage() === "ko" ? (KO[text] ?? text) : text);
+const tr = (text: string): string => (appLanguage() === "ko" ? (KO[text] ?? text) : text);
 
 export type PickerHarness = CoreHarnessView & { readonly logo: string };
 
@@ -88,7 +88,7 @@ export function resolveEffort(model: HarnessModelView | null, picked: string | n
 
 /** How an effort level (spelled as the CLI takes it) reads in the composer; null is the model's own choice. */
 export function effortLabel(effort: string | null): string {
-  return effort === null ? tr("Default") : ((resolveMailLanguage() === "ko" ? KO_EFFORT_LABELS : EFFORT_LABELS)[effort] ?? effort);
+  return effort === null ? tr("Default") : ((appLanguage() === "ko" ? KO_EFFORT_LABELS : EFFORT_LABELS)[effort] ?? effort);
 }
 
 export function contextLabel(tokens: number | undefined): string | null {

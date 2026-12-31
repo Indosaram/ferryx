@@ -204,7 +204,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
                 <ol aria-label="Agent control audit" className="max-h-64 space-y-1 overflow-y-auto">
                   {settings.audit.slice(0, 50).map((record, index) => (
                     <li key={`${record.atMs}-${index}`} className="font-mono text-[12px] text-muted-foreground">
-                      {new Date(record.atMs).toLocaleString()} {record.deviceId} {record.op}
+                      {new Date(record.atMs).toLocaleString("en-US")} {record.deviceId} {record.op}
                       {record.sessionId ? ` ${record.sessionId}` : ""} {record.code}
                       {record.text ? ` "${record.text}"` : ""}
                     </li>
@@ -587,7 +587,7 @@ export function RemoteAccessSection({
                       </Badge>
                     </div>
                     <div className="text-[12px] text-muted-foreground">
-                      {dev.lastSeenAt ? `Last active ${new Date(dev.lastSeenAt).toLocaleString()}` : `Device ID: ${dev.id}`}
+                      {dev.lastSeenAt ? `Last active ${new Date(dev.lastSeenAt).toLocaleString("en-US")}` : `Device ID: ${dev.id}`}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">

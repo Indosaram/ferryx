@@ -1,7 +1,7 @@
 // The supervisor's words, shared by the desktop workspace, the sidebar panel, the wide remote
 // and the phone, so one thing has one name on every surface.
 
-import { localized, resolveMailLanguage } from '../../mail/app/i18n/language';
+import { localized, appLanguage } from '../../mail/app/i18n/language';
 
 const SUPERVISOR_EN = {
   title: 'Supervisor',
@@ -107,11 +107,11 @@ export const MEMORY_SYNC_COPY = {
 
 /** "Undone: <summary>" after an accepted undo. */
 export function undoneNotice(summary: string): string {
-  return resolveMailLanguage() === 'ko' ? `되돌렸습니다: ${summary}` : `Undone: ${summary}`;
+  return appLanguage() === 'ko' ? `되돌렸습니다: ${summary}` : `Undone: ${summary}`;
 }
 
 /** "Stopped <title>" after an accepted stop. */
 export function stoppedNotice(title: string): string {
-  return resolveMailLanguage() === 'ko' ? `중지했습니다: ${title}` : `Stopped ${title}`;
+  return appLanguage() === 'ko' ? `중지했습니다: ${title}` : `Stopped ${title}`;
 }
 

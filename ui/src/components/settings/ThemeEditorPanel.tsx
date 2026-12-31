@@ -260,7 +260,7 @@ export function ThemeEditorPanel({
       return;
     }
     if (css.length > THEME_CSS_MAX_LENGTH) {
-      setError(`Theme CSS must be ${THEME_CSS_MAX_LENGTH.toLocaleString()} characters or fewer.`);
+      setError(`Theme CSS must be ${THEME_CSS_MAX_LENGTH.toLocaleString("en-US")} characters or fewer.`);
       return;
     }
     setError(null);

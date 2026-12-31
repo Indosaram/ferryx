@@ -148,7 +148,7 @@ export function PasteConfirmDialog({
                   Confirm large paste
                 </DialogTitle>
                 <DialogDescription className="text-[12px] text-muted-foreground">
-                  This clipboard payload is {formatBytes(decision.bytes)} across {decision.lineCount.toLocaleString()} {decision.lineCount === 1 ? "line" : "lines"}.
+                  This clipboard payload is {formatBytes(decision.bytes)} across {decision.lineCount.toLocaleString("en-US")} {decision.lineCount === 1 ? "line" : "lines"}.
                 </DialogDescription>
               </div>
             </div>

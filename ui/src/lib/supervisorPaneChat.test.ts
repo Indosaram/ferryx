@@ -4,7 +4,6 @@ import { describe, expect, it, vi } from "vitest";
 import { createSupervisorChatClient } from "./supervisorChat";
 import type { ChatOp, SupervisorChatTransport, SupervisorMessageRecord } from "./supervisorChatTypes";
 import { revokeDrafts } from "../remote/chat/composer/draftStorage";
-import { writeMailLanguageOverride } from "../mail/app/i18n/language";
 import {
   cancelHeldMessage,
   carryOldDrafts,
@@ -176,16 +175,6 @@ describe("supervisor pane chat", () => {
     );
     expect(sent.ok).toBe(true);
     expect(heldMessageCount("default")).toBe(0);
-  });
-
-  it("names the app and phone origins in Korean and keeps product names", () => {
-    writeMailLanguageOverride("ko");
-    try {
-      expect([originLabel("desktop"), originLabel("phone"), originLabel("slack")]).toEqual(["앱", "휴대폰", "Slack"]);
-    } finally {
-      writeMailLanguageOverride(null);
-    }
-    expect(originLabel("desktop")).toBe("App");
   });
 
   it("carries an old thread draft once, filed by bot so a move keeps it", () => {

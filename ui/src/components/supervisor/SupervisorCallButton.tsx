@@ -8,7 +8,7 @@ import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/u
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { desktopVoicePort } from "../../lib/voiceCallPort";
 import { VoiceCallSurface } from "./VoiceCallSurface";
-import { resolveMailLanguage } from "../../mail/app/i18n/language";
+import { appLanguage } from "../../mail/app/i18n/language";
 
 function isDesktopTauriRuntime(): boolean {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return false;
@@ -85,7 +85,7 @@ export function SupervisorCallButton({
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const ko = resolveMailLanguage() === "ko";
+  const ko = appLanguage() === "ko";
   return (
     <>
       <button

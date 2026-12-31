@@ -270,7 +270,7 @@ function formatEditedAt(epochSeconds: number): string {
   if (!Number.isFinite(epochSeconds) || epochSeconds <= 0) return "Unknown time";
   const date = new Date(epochSeconds * 1000);
   if (Number.isNaN(date.getTime())) return "Unknown time";
-  return date.toLocaleString(undefined, {
+  return date.toLocaleString("en-US", {
     month: "short",
     day: "numeric",
     hour: "2-digit",

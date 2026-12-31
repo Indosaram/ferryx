@@ -5,7 +5,7 @@ import { ChevronLeft, Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { cn } from "../../lib/cn";
-import { resolveMailLanguage, tr } from "../../mail/app/i18n/language";
+import { appLanguage, tr } from "../../mail/app/i18n/language";
 import { requestOpenPane } from "../../lib/openPaneRequest";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { ContinuedPane, SupervisorThread, SupervisorTurn, ThreadDetail } from "../../lib/supervisorChatTypes";
@@ -63,7 +63,7 @@ export type SupervisorHistoryProps = {
 };
 
 export function historyMessages(turns: readonly SupervisorTurn[]): MobileChatMessageProps[] {
-  const labels = LABELS[resolveMailLanguage()];
+  const labels = LABELS[appLanguage()];
   return turns.map((turn) => {
     const at = Date.parse(turn.createdAt);
     const note =
@@ -98,7 +98,7 @@ export function threadMatches(thread: SupervisorThread, detail: ThreadDetail | u
 
 export function SupervisorHistory({ threadId = null, onThreadChange, client, variant, onClose, onOpenFile, onOpenExternal }: SupervisorHistoryProps) {
   const mobile = variant === "mobile";
-  const labels = LABELS[resolveMailLanguage()];
+  const labels = LABELS[appLanguage()];
   const [threads, setThreads] = useState<readonly SupervisorThread[] | null>(null);
   const [listError, setListError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);

@@ -20,7 +20,7 @@ export function isPromptTooLong(text: string): boolean {
 /** The visible count message for an over-limit draft: how much to cut, never the raw number alone. */
 export function promptLengthMessage(text: string): string {
   const over = text.length - MAX_PROMPT_LENGTH;
-  return `Message limit reached — ${text.length.toLocaleString()} of 120,000 characters. Remove at least ${over.toLocaleString()} characters.`;
+  return `Message limit reached — ${text.length.toLocaleString("en-US")} of 120,000 characters. Remove at least ${over.toLocaleString("en-US")} characters.`;
 }
 
 export interface PasteDecision {

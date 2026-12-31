@@ -53,7 +53,7 @@ import { TranscriptSection } from "./TranscriptSection";
 import { OrchestrationPanel } from "./OrchestrationPanel";
 import type { HubMessenger } from "../../lib/supervisorModel";
 import type { GlyphState } from "./types";
-import { localized, resolveMailLanguage, tr } from "../../mail/app/i18n/language";
+import { localized, appLanguage, tr } from "../../mail/app/i18n/language";
 import { CHAT_COPY } from "../../remote/chat/chatCopy";
 import { desktopSupervisorSession } from "../../lib/supervisorSession";
 
@@ -257,7 +257,7 @@ function useElementWidth<T extends HTMLElement>() {
 
 function connectionLabel(connection: SupervisorConnection | undefined, nowMs: number): string | null {
   if (!connection) return null;
-  const ko = resolveMailLanguage() === "ko";
+  const ko = appLanguage() === "ko";
   if (connection.error) return ko ? "수퍼바이저에 연결할 수 없습니다" : "Can't reach the supervisor";
   if (connection.updatedAtMs === null) return null;
   const age = nowMs - connection.updatedAtMs;
@@ -801,7 +801,7 @@ export function DesktopSupervisorWorkspace({
             voicePort={chatVoicePort}
             active={visible}
             readOnly={false}
-            holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? supervisorHolderAwayText(resolveMailLanguage()) : null)}
+            holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? supervisorHolderAwayText(appLanguage()) : null)}
           />
           <SupervisorSidePanel
             open={detailsOpen}
@@ -858,9 +858,9 @@ export function DesktopSupervisorWorkspace({
           <div className="flex gap-1 px-2.5 pb-2 pt-0.5" role="tablist" aria-label={tr("Filter sessions", "세션 필터")}>
             {(
               [
-                ["all", `${resolveMailLanguage() === "ko" ? "전체" : "All"} ${allSessions.length}`],
-                ["waiting", `${resolveMailLanguage() === "ko" ? "대기" : "Waiting"} ${waitingSessions.length}`],
-                ["running", `${resolveMailLanguage() === "ko" ? "실행 중" : "Running"} ${runningSessions.length}`],
+                ["all", `${appLanguage() === "ko" ? "전체" : "All"} ${allSessions.length}`],
+                ["waiting", `${appLanguage() === "ko" ? "대기" : "Waiting"} ${waitingSessions.length}`],
+                ["running", `${appLanguage() === "ko" ? "실행 중" : "Running"} ${runningSessions.length}`],
               ] as const
             ).map(([key, label]) => (
               <button

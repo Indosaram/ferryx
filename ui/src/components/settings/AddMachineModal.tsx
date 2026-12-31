@@ -199,7 +199,7 @@ export function installKeyErrorMessage(err: unknown): string {
 
 function formatExpiry(expiresAtSecs: number, nowMs: number): string {
   const minutes = Math.max(0, Math.round((expiresAtSecs * 1000 - nowMs) / 60_000));
-  const at = new Date(expiresAtSecs * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const at = new Date(expiresAtSecs * 1000).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
   return minutes >= 120 ? `at ${at}` : `in ${minutes} min (${at})`;
 }
 

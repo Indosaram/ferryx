@@ -31,7 +31,7 @@ export function estimateSummaryLine(result: SummaryDryRunResult): string {
     (sum, estimate) => sum + estimate.estimatedInputTokens + estimate.estimatedOutputTokens,
     0,
   );
-  const line = `${plural(result.sessionCount, "session")}, ${plural(newMessages, "new message")}, ~${tokens.toLocaleString()} tokens; at most ${usdLabel(result.estimatedDailyUsd)} a day (cap ${usdLabel(result.dailyCapUsd)}).`;
+  const line = `${plural(result.sessionCount, "session")}, ${plural(newMessages, "new message")}, ~${tokens.toLocaleString("en-US")} tokens; at most ${usdLabel(result.estimatedDailyUsd)} a day (cap ${usdLabel(result.dailyCapUsd)}).`;
   if (result.reason === "model_unavailable") return `${line} No summary model is available, so no pass would run.`;
   if (result.reason === "unknown_pricing") return `${line} Some sessions' model price is unknown and is not counted.`;
   return line;

@@ -23,7 +23,7 @@ import { cn } from "../lib/cn";
 import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
-import { resolveMailLanguage } from "../mail/app/i18n/language";
+import { appLanguage } from "../mail/app/i18n/language";
 import { isListedPane, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { sessionLabels } from "./sessionLabel";
 import { HOST_UNKNOWN, userFacingError } from "./userFacingError";
@@ -372,7 +372,7 @@ const PHONE_STATUS = {
 } as const satisfies Record<string, PhoneStatus>;
 
 function statusLabel(status: PhoneStatus): string {
-  return resolveMailLanguage() === "ko" ? status.ko : status.text;
+  return appLanguage() === "ko" ? status.ko : status.text;
 }
 
 function slotStatus(slot: SidebarRowLive["slot"]): PhoneStatus | null {

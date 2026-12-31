@@ -73,7 +73,7 @@ export function formatLastSeen(value: number | string | null | undefined): strin
   if (hours < 24) return `${hours}h ago`;
   const days = Math.floor(hours / 24);
   if (days < 14) return `${days}d ago`;
-  return new Date(ts).toLocaleDateString();
+  return new Date(ts).toLocaleDateString("en-US");
 }
 
 function statusDotClass(online: boolean, status: RemoteDesktopStatus): string {

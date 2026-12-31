@@ -36,7 +36,7 @@ function describe(failure: unknown): string {
 }
 
 function formatTime(ms: number | null): string {
-  return ms ? new Date(ms).toLocaleString() : "Never";
+  return ms ? new Date(ms).toLocaleString("en-US") : "Never";
 }
 
 function formatBytes(bytes: number): string {

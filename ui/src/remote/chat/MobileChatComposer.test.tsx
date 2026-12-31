@@ -12,7 +12,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, fireEvent } from "@testing-library/react";
 import { ChatDensityProvider } from "./ChatDensityContext";
 import { MobileChatComposer } from "./MobileChatComposer";
-import { writeMailLanguageOverride } from "../../mail/app/i18n/language";
 import type { VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
 import type { ReferenceFileReceipt } from "./referenceTypes";
 
@@ -492,19 +491,10 @@ describe("MobileChatComposer", () => {
       { id: "q1", text: "first", state: "queued" as const, reason: "SCREEN_UNRECOGNIZED" },
       { id: "q2", text: "second", state: "queued" as const, reason: "SOME_NEW_REASON" },
     ];
-    const { unmount } = render(<MobileChatComposer onSend={vi.fn()} queuedMessages={rows} />);
+    render(<MobileChatComposer onSend={vi.fn()} queuedMessages={rows} />);
     expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("Open the pane and look");
     expect(screen.getByTestId("queued-follow-up-q2")).not.toHaveTextContent("SOME_NEW_REASON");
     expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("not sent yet");
-    unmount();
-    writeMailLanguageOverride("ko");
-    try {
-      render(<MobileChatComposer onSend={vi.fn()} queuedMessages={rows} />);
-      expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("터미널을 열어 확인하세요");
-      expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("보내지 않고");
-    } finally {
-      writeMailLanguageOverride(null);
-    }
   });
 });
 

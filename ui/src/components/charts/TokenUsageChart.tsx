@@ -7,7 +7,7 @@ import { useChartWidth } from "./useChartWidth";
 /** Token counts per kind as horizontal bars: one run's breakdown, not a series over time. */
 export default function TokenUsageChart({ rows, height }: { rows: readonly TokenUsageRow[]; height: number }) {
   const [ref, width] = useChartWidth<HTMLDivElement>(360);
-  const summary = rows.map((row) => `${row.label} ${row.value.toLocaleString()} tokens`).join(", ");
+  const summary = rows.map((row) => `${row.label} ${row.value.toLocaleString("en-US")} tokens`).join(", ");
   return (
     <div ref={ref} role="img" aria-label={summary} data-testid="token-usage-chart" className="w-full">
       <BarChart

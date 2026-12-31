@@ -690,13 +690,13 @@ export function formatReferenceTimestamp(timestamp?: string | number | null): st
     const date = new Date(timestamp);
     return Number.isNaN(date.getTime())
       ? null
-      : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      : date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
   }
   const numeric = Number(timestamp);
   const date = Number.isNaN(numeric) ? new Date(timestamp) : new Date(numeric);
   return Number.isNaN(date.getTime())
     ? timestamp
-    : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    : date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
 }
 
 /**

@@ -99,7 +99,7 @@ export function ThemeCssEditor({ value, onChange }: ThemeCssEditorProps) {
           onKeyDown={handleKeyDown}
         />
         <div className="flex items-center justify-between border-t border-border bg-panel px-3 py-1 font-mono text-[13px] text-muted-foreground">
-          <span>CSS · {value.length.toLocaleString()} / {THEME_CSS_MAX_LENGTH.toLocaleString()}</span>
+          <span>CSS · {value.length.toLocaleString("en-US")} / {THEME_CSS_MAX_LENGTH.toLocaleString("en-US")}</span>
           <span>Ln {position.line}, Col {position.column}</span>
         </div>
       </div>
@@ -116,7 +116,7 @@ export function ThemeCssEditor({ value, onChange }: ThemeCssEditorProps) {
 
       {overLimit ? (
         <AlertText>
-          Theme CSS exceeds {THEME_CSS_MAX_LENGTH.toLocaleString()} characters.
+          Theme CSS exceeds {THEME_CSS_MAX_LENGTH.toLocaleString("en-US")} characters.
         </AlertText>
       ) : null}
 

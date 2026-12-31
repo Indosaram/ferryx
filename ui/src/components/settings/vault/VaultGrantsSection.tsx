@@ -93,7 +93,7 @@ export function VaultGrantsSection() {
                 </div>
                 <div className="break-all font-mono text-[12px] text-muted-foreground">{grant.principal}</div>
                 <div className="text-muted-foreground">
-                  {grant.usesLeft} uses left · until {new Date(grant.expiresAt * 1000).toLocaleString()}
+                  {grant.usesLeft} uses left · until {new Date(grant.expiresAt * 1000).toLocaleString("en-US")}
                 </div>
               </div>
               <MicroButton

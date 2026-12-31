@@ -102,7 +102,7 @@ function daysLeft(graceEndsAt: number | null, now: number): number | null {
 }
 
 function formatDeadline(unixSeconds: number): string {
-  return new Date(unixSeconds * 1000).toLocaleString();
+  return new Date(unixSeconds * 1000).toLocaleString("en-US");
 }
 
 function usagePercent(entitlement: BillingEntitlement): number {

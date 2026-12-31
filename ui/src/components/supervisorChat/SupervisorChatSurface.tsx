@@ -34,7 +34,7 @@ import type { VoiceCallPort } from "../../lib/voiceCall";
 import { setSupervisorChatLink, useSupervisorChatLink } from "../../lib/supervisorChatLink";
 import { confirmStopSupervisor, type SupervisorSessionOutcome, type SupervisorSessionVerb } from "../../lib/supervisorSession";
 import { SUPERVISOR_SERVED_BY } from "../../remote/chat/composer/draftStorage";
-import { resolveMailLanguage } from "../../mail/app/i18n/language";
+import { appLanguage } from "../../mail/app/i18n/language";
 import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import type { ComposerSettings } from "../../remote/chat/composer/ComposerSettingPills";
@@ -155,7 +155,7 @@ export function SupervisorChatSurface({
   className,
 }: SupervisorChatSurfaceProps) {
   const mobile = variant === "mobile";
-  const language = resolveMailLanguage();
+  const language = appLanguage();
   const labels = LABELS[language];
   const [sessions, setSessions] = useState<readonly SupervisorSession[]>([]);
   const clicked = useSupervisorChatLink();
