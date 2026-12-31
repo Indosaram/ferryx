@@ -50,6 +50,7 @@ const GATE = {
   bins: "cargo test --locked --manifest-path src-tauri/Cargo.toml --bins --no-fail-fast",
   fmt: `{ if [ -f Cargo.toml ]; then printf "%s\\n" Cargo.toml crates/ferryx-rd/Cargo.toml crates/ferryx-browser-engine/Cargo.toml crates/ferryx-vt/Cargo.toml crates/ferryx-host/Cargo.toml; else printf "%s\\n" src-tauri/Cargo.toml crates/*/Cargo.toml; fi; } | xargs -P "\${FERRYX_FMT_JOBS:-8}" -I{} sh -c '[ ! -f "$1" ] || (cd "$(dirname "$1")" && cargo fmt --all -- --check) || { echo "fmt failed: $1" >&2; exit 1; }' _ {}`,
   ui: "bun run --cwd ui build && bun run --cwd ui typecheck:test",
+  "native-app": "bun install --cwd native-app --frozen-lockfile && bun run --cwd native-app typecheck && bun run --cwd native-app test",
   policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs && bun scripts/crate-policy.mjs && bun test scripts/crate-policy.test.mjs && bun test scripts/check-mail-disclosures.test.mjs && python3 scripts/ci_native_tests_test.py",
 };
 const CRATE_ALSO = { "crates/ferryx-rd/Cargo.toml": "bash scripts/lib/cargo-test-run.sh --manifest-path crates/ferryx-rd/ferryx-rd-app/Cargo.toml --features agent --lib dispatch_contract" };
@@ -127,7 +128,7 @@ export const VT_RUST_CRATES = new Set([
 // vt-rust skips WebKit/FFmpeg/PipeWire/swap (~15s setup with cached Zig).
 export function jobMode(job) {
   if (!job) return "full";
-  if (job.group === "ui" || job.group === "policy") return "js";
+  if (job.group === "ui" || job.group === "native-app" || job.group === "policy") return "js";
   if (job.group === "fmt") return "fmt";
   if (job.group === "crates") {
     const base = job.id.replace(/-\d+$/, "");
@@ -164,6 +165,7 @@ export function jobList({ os, shards, crates, gha, integration = 8, uiShards = 4
     command("fmt", GATE.fmt),
     command("ui-build", GATE.ui, "ui"),
     ...uiTests,
+    command("native-app", GATE["native-app"]),
     command("policy", GATE.policy),
   ];
   // Only a GitHub build can be run elsewhere: its binaries embed the runner's checkout path.
@@ -223,7 +225,7 @@ const PACK_SECONDS = 900;
 // `full`) so a pure-Rust batch never pulls WebKit/FFmpeg/Zig/swap.
 function pack(queue, seconds) {
   const [head] = queue;
-  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "fmt" || j.group === "policy" || (j.group === "crates" && /-\d+$/.test(j.id));
+  const alone = j => j.attempts || j.group === "integration" || j.group === "ui" || j.group === "native-app" || j.group === "fmt" || j.group === "policy" || (j.group === "crates" && /-\d+$/.test(j.id));
   if (!head || !seconds || alone(head)) return queue.slice(0, 1);
   const headMode = jobMode(head);
   const cost = j => seconds[j.id] ?? 300;
@@ -659,10 +661,10 @@ async function onSandbox(provider, batch, ctx, alive) {
 const SUBMODULE_LIB = readFileSync(join(import.meta.dir, "../lib/batch-setup.sh"), "utf8");
 
 export function hostScript({ sha, shards, index, slug, jobs, deadline }) {
-  const needsUiBuild = !jobs || jobs.some(j => !["crates", "fmt", "policy", "ui"].includes(j.group));
+  const needsUiBuild = !jobs || jobs.some(j => !["crates", "fmt", "native-app", "policy", "ui"].includes(j.group));
   const needsUiDeps = needsUiBuild || jobs.some(j => j.group === "ui");
   const needsRootBun = needsUiBuild || jobs.some(j => j.group === "policy");
-  const needsSubmodules = !jobs || jobs.some(j => !["fmt", "policy", "ui"].includes(j.group));
+  const needsSubmodules = !jobs || jobs.some(j => !["fmt", "native-app", "policy", "ui"].includes(j.group));
   const needsNextest = !jobs || jobs.some(j => j.group === "crates");
   const payload = jobs
     ? packScript(jobs, deadline)

@@ -1,0 +1,4 @@
+[install]
+# React Native tooling looks packages up in one flat node_modules.
+linker = "hoisted"
+exact = true

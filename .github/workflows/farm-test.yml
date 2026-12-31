@@ -141,7 +141,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-cache-v1-${{ runner.os }}-${{ hashFiles('bun.lock', 'ui/bun.lock') }}
+          key: bun-cache-v1-${{ runner.os }}-${{ hashFiles('bun.lock', 'ui/bun.lock', 'native-app/bun.lock') }}
           restore-keys: |
             bun-cache-v1-${{ runner.os }}-
 

@@ -1,0 +1,35 @@
+import config from "./app.config";
+
+const env = process.env;
+beforeEach(() => {
+  process.env = { ...env };
+  delete process.env.FERRYX_APP_VARIANT;
+  delete process.env.FERRYX_ANDROID_VERSION_CODE;
+});
+afterAll(() => {
+  process.env = env;
+});
+
+test("a build without a variant gets the development id", () => {
+  expect(config().ios?.bundleIdentifier).toBe("com.ferryx.mobile.next");
+  expect(config().android?.package).toBe("com.ferryx.mobile.next");
+});
+
+test("the release variant keeps the id of the published app", () => {
+  process.env.FERRYX_APP_VARIANT = "release";
+  expect(config().ios?.bundleIdentifier).toBe("com.ferryx.mobile");
+  expect(config().android?.package).toBe("com.ferryx.mobile");
+});
+
+test("an unknown variant is refused", () => {
+  process.env.FERRYX_APP_VARIANT = "relase";
+  expect(config).toThrow("FERRYX_APP_VARIANT");
+});
+
+test("the version code is above every 1.x build and can be set", () => {
+  expect(config().android?.versionCode).toBeGreaterThan(1_999_999);
+  process.env.FERRYX_ANDROID_VERSION_CODE = "2000123";
+  expect(config().android?.versionCode).toBe(2_000_123);
+  process.env.FERRYX_ANDROID_VERSION_CODE = "12a";
+  expect(config).toThrow("FERRYX_ANDROID_VERSION_CODE");
+});

@@ -9,9 +9,58 @@
 # clone plus a shared worktree root. Those two paths come from scripts/host-paths.sh so no
 # real path is hardcoded here; override with FERRYX_CANONICAL_ROOT (the canonical clone itself,
 # not its parent) / FERRYX_WORKTREE_ROOT / FERRYX_TARGET_DIR.
+#
+# FERRYX_PROVISION_ANDROID=1 also installs what an Android build of native-app/ needs (about 5 GB);
+# FERRYX_PROVISION_ANDROID=only installs just that, without sudo and without touching anything else:
+#   ssh omarchy2 'FERRYX_PROVISION_ANDROID=only bash -s' < scripts/provision-linux-build-host.sh
 set -euo pipefail
 
 log() { printf '[provision] %s\n' "$*"; }
+
+# JDK, Android SDK and NDK, all in this user's home. A build uses them through
+# ~/tools/android-env.sh; no shell profile and no system package changes. The versions are the ones
+# React Native 0.88 pins (gradle/libs.versions.toml), and JDK 17 is what Expo SDK 58 asks for.
+provision_android() {
+  local jdk="$HOME/tools/jdk-17.0.21.1+2" sdk="$HOME/Android/Sdk" work
+  if [ "$(uname -m)" != x86_64 ]; then
+    log "Google ships the Android build tools and NDK for x86_64 Linux only: no Android toolchain on $(uname -m)"
+    return 1
+  fi
+  mkdir -p "$HOME/tools" "$sdk/cmdline-tools"
+  work=$(mktemp -d "$HOME/tools/.android.XXXXXX")
+  if [ ! -x "$jdk/bin/javac" ]; then
+    log "installing Temurin JDK 17.0.21.1"
+    curl -fsSLo "$work/jdk.tar.gz" 'https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz'
+    echo "0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4  $work/jdk.tar.gz" | sha256sum -c - >/dev/null
+    mkdir "$work/jdk"
+    tar -xzf "$work/jdk.tar.gz" -C "$work/jdk" --strip-components=1
+    rm -rf "$jdk"
+    mv "$work/jdk" "$jdk"
+  fi
+  if [ ! -x "$sdk/cmdline-tools/24.0/bin/sdkmanager" ]; then
+    log "installing the Android command-line tools 24.0"
+    curl -fsSLo "$work/tools.zip" https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip
+    echo "004febf4fc1c08a429c3a8bb9811ce5b48c69652  $work/tools.zip" | sha1sum -c - >/dev/null
+    unzip -q "$work/tools.zip" -d "$work"
+    rm -rf "$sdk/cmdline-tools/24.0"
+    mv "$work/cmdline-tools" "$sdk/cmdline-tools/24.0"
+  fi
+  rm -rf "$work"
+  log "installing the Android SDK packages"
+  # `yes` ends on a closed pipe, which pipefail would report as a failure.
+  { yes 2>/dev/null || true; } | JAVA_HOME="$jdk" "$sdk/cmdline-tools/24.0/bin/sdkmanager" --sdk_root="$sdk" --licenses >/dev/null
+  JAVA_HOME="$jdk" "$sdk/cmdline-tools/24.0/bin/sdkmanager" --sdk_root="$sdk" --install \
+    platform-tools 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1' >/dev/null
+  printf 'export JAVA_HOME=%q ANDROID_HOME=%q\nexport PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"\n' \
+    "$jdk" "$sdk" > "$HOME/tools/android-env.sh"
+  log "android: $("$jdk/bin/java" -version 2>&1 | head -n1); $(ls "$sdk/platforms" "$sdk/build-tools" "$sdk/ndk" "$sdk/cmake" | grep -v ':$' | xargs)"
+}
+
+case "${FERRYX_PROVISION_ANDROID:-0}" in
+  0|1) ;;
+  only) provision_android; exit ;;
+  *) log "FERRYX_PROVISION_ANDROID must be 0, 1 or only"; exit 2 ;;
+esac
 
 # host-paths.sh wants to run from the repo it describes. During provisioning the clone may
 # not exist yet, so resolve the roots from the override or the platform default instead:
@@ -366,7 +415,10 @@ else
   log "no $JANITOR_SRC in the canonical clone yet: disk janitor not installed"
 fi
 
+# 9. The Android toolchain for native-app/, on request.
+if [ "${FERRYX_PROVISION_ANDROID:-0}" = 1 ]; then provision_android; fi
+
 log "arch=$ZIG_ARCH rust-target=$RUST_TARGET no-default-features=${NO_DEFAULT_FEATURES:-0}"
-# 9. A first-build smoke test is deliberately NOT run here: it needs a worktree, and the
+# 10. A first-build smoke test is deliberately NOT run here: it needs a worktree, and the
 #    build-host rule keeps worktrees out of this script's scope. See AGENTS.md.
 log "done"
