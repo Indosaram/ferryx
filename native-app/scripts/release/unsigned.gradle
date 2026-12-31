@@ -2,12 +2,11 @@
 // produces unsigned artifacts and signing happens on the owner's machine (sign-android.mjs).
 allprojects {
   plugins.withId('com.android.application') {
+    // After app/build.gradle has run and before the variants and their bundle tasks exist.
     androidComponents.finalizeDsl { android ->
       android.buildTypes.release.signingConfig = null
-    }
-    // The crash QA build starts from an entry that can crash and hang on request.
-    if (findProperty('ferryxCrashQa') == 'true') {
-      afterEvaluate {
+      // The crash QA build starts from an entry that can crash and hang on request.
+      if (findProperty('ferryxCrashQa') == 'true') {
         react.entryFile = rootProject.file('../modules/ferryx-crash/qa/entry.ts')
       }
     }
