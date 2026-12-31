@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
   Download,
+  FileArchive,
   MonitorCog,
   RotateCcw,
   RotateCw,
@@ -36,11 +37,14 @@ import {
   type UpdateStatus,
 } from "../../lib/updater";
 import {
+  exportDiagnostics,
   getCliLauncherStatus,
   getDaemonSupervisor,
   installCliLauncher,
+  revealPath,
   setDaemonSupervisor,
   type DaemonSupervisorStatus,
+  type DiagnosticBundle,
 } from "../../lib/tauri";
 import { classifyNavigatorPlatform } from "../../lib/platform";
 import { saveAdvancedFeatures, useAdvancedFeatures } from "../../lib/advancedFeatures";
@@ -49,6 +53,7 @@ import type { CliLauncherStatus } from "../../lib/types";
 import { plainError, type PlainError } from "../../lib/userFacingError";
 
 import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
+import { SettingsTransferCard } from "./SettingsTransferCard";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
@@ -415,11 +420,98 @@ export function CliLauncherCard() {
   );
 }
 
+export function DiagnosticsCard() {
+  const [bundle, setBundle] = useState<DiagnosticBundle | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState<PlainError | null>(null);
+
+  const handleExport = async () => {
+    setExporting(true);
+    setError(null);
+    setBundle(null);
+    try {
+      setBundle(await exportDiagnostics());
+    } catch (err) {
+      setError(plainError(err, "Couldn't export diagnostics."));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleReveal = async (path: string) => {
+    setError(null);
+    try {
+      await revealPath(path);
+    } catch (err) {
+      setError(plainError(err, "Couldn't show the file."));
+    }
+  };
+
+  return (
+    <Card className="rounded-lg border border-border bg-card p-4">
+      <div className="flex items-center gap-2">
+        <FileArchive className="size-4 text-muted-foreground" />
+        <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em]">Diagnostics</h3>
+      </div>
+      <div className="mt-1 flex items-start justify-between gap-6">
+        <p className="max-w-[540px] text-[13px] leading-5 text-muted-foreground">
+          Save one zip with logs, session state, and settings to your Downloads folder, ready to attach to a bug
+          report. Known passwords, tokens, pairing codes, project paths, and terminal contents are masked. Nothing is
+          sent; look through the file before you share it.
+        </p>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => void handleExport()}
+          disabled={exporting}
+          className="h-7 shrink-0 px-2.5 text-[13px] font-medium"
+        >
+          {exporting ? "Exporting…" : "Export diagnostics"}
+        </Button>
+      </div>
+      {error ? (
+        <ErrorNote
+          error={error}
+          className="mt-3 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px]"
+        />
+      ) : null}
+      {bundle ? (
+        <div
+          role="status"
+          className="mt-3 flex items-start justify-between gap-6 border-t border-border pt-3 text-[13px] leading-5 text-muted-foreground"
+        >
+          <div className="min-w-0 space-y-0.5">
+            <div>
+              Saved to{" "}
+              <code className="selectable break-all font-mono text-foreground">{bundle.path}</code>
+            </div>
+            <div>
+              Original logs:{" "}
+              <code className="selectable break-all font-mono text-foreground">{bundle.logsDir}</code>
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void handleReveal(bundle.path)}
+            className="h-7 shrink-0 px-2.5 text-[13px] font-medium"
+          >
+            Show in folder
+          </Button>
+        </div>
+      ) : null}
+    </Card>
+  );
+}
+
 export function GeneralSection() {
   const { settings, updateSettings } = useGeneralSettings();
   const [managedExternally, setManagedExternally] = useState<boolean>(false);
   const [sidebarOpenStartup, setSidebarOpenStartup] = useState<boolean>(() => loadSidebarOpenStartup());
   const [revealOnWorktreeCreate, setRevealOnWorktreeCreate] = useState<boolean>(() => loadRevealOnWorktreeCreate());
+  const [settingsImports, setSettingsImports] = useState(0);
   const sidebarShowWorktrees = useSidebarShowWorktrees();
   const advancedFeatures = useAdvancedFeatures();
   const [supervisor, setSupervisor] = useState<DaemonSupervisorStatus | null>(null);
@@ -481,7 +573,7 @@ export function GeneralSection() {
         <SettingsGroup title="Startup and behavior">
           <SettingRow
             label="Confirm before closing a tab"
-            description="Ask before closing a terminal or browser tab from the tab bar, menu, or keyboard shortcut."
+            description="Ask before a tab or split pane closes while its shell or agent is still running. Closing several at once always asks."
           >
             <Switch
               id="general-confirm-close-tab"
@@ -628,7 +720,16 @@ export function GeneralSection() {
           ) : null}
         </SettingsGroup>
         <CliLauncherCard />
-        <SoftwareUpdateCard />
+        <SoftwareUpdateCard key={settingsImports} />
+        <SettingsTransferCard
+          onImported={() => {
+            // These switches read their value once; the others follow the stored setting.
+            setSidebarOpenStartup(loadSidebarOpenStartup());
+            setRevealOnWorktreeCreate(loadRevealOnWorktreeCreate());
+            setSettingsImports((count) => count + 1);
+          }}
+        />
+        <DiagnosticsCard />
       </div>
     </section>
   );

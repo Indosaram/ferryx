@@ -1,4 +1,4 @@
-import { clampRatio, MAX_PANE_RATIO, MIN_PANE_RATIO, type PaneDirection, type PaneNode } from "./paneTree";
+import { clampRatio, containsLeaf, MAX_PANE_RATIO, MIN_PANE_RATIO, type PaneDirection, type PaneNode } from "./paneTree";
 
 export type NormalizedRect = {
   x: number;
@@ -135,6 +135,34 @@ export function findDirectionalLeafId(
     if (better) best = { id, gap, overlap, centerDelta };
   }
   return best?.id ?? null;
+}
+
+/** Share of the resized split one keyboard resize step moves its divider by. */
+export const PANE_RESIZE_STEP = 0.05;
+
+/**
+ * The divider a keyboard resize of `leafId` moves, and its ratio after one step in `direction`:
+ * the nearest enclosing split along that axis. `null` when no split divides that axis.
+ */
+export function findPaneResize(
+  root: PaneNode,
+  leafId: string,
+  direction: PaneFocusDirection,
+): { path: string; ratio: number } | null {
+  const axis: PaneDirection = direction === "left" || direction === "right" ? "horizontal" : "vertical";
+  const step = direction === "left" || direction === "up" ? -PANE_RESIZE_STEP : PANE_RESIZE_STEP;
+  let resize: { path: string; ratio: number } | null = null;
+  let node = root;
+  let path = "";
+  while (node.type === "split") {
+    if (node.direction === axis) {
+      resize = { path, ratio: clampRatio(Number((clampRatio(node.ratio) + step).toFixed(4))) };
+    }
+    const branch = containsLeaf(node.first, leafId) ? "first" : "second";
+    path = path ? `${path}.${branch}` : branch;
+    node = node[branch];
+  }
+  return node.leafId === leafId ? resize : null;
 }
 
 export function areSplitsCollinearAdjacent(

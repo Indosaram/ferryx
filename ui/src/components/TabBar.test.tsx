@@ -10,6 +10,7 @@ import { saveBrowserSettings, setChromiumEngineAvailable } from "../lib/browserS
 import { clearSleepingSessions } from "../lib/sessionLifecycle";
 import { saveShortcutOverrides } from "../lib/shortcutOverrides";
 import { formatBindingLabel, isMacShortcutPlatform } from "../lib/shortcuts";
+import { createTerminalProfile } from "../lib/terminalProfiles";
 import type { SystemPermissionsStatus, WorkspaceTab } from "../lib/types";
 import { TabBar } from "./TabBar";
 import { SortableTab } from "./tab-dnd/SortableTab";
@@ -1263,6 +1264,29 @@ describe("TabBar", () => {
       Object.defineProperty(navigator, "platform", { value: originalPlatform, configurable: true });
       Object.defineProperty(navigator, "userAgent", { value: originalUserAgent, configurable: true });
     }
+  });
+
+  it("opens a new tab with a chosen terminal profile, or with Default", () => {
+    const work = createTerminalProfile({ name: "Work" });
+    const onAdd = vi.fn();
+    render(
+      <TabBar
+        groupId="group-profiles"
+        tabs={[terminalTab("tab-1", "main")]}
+        activeTabId="tab-1"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={onAdd}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+    const picked = findEntryRecursively(menuItems(), "Work");
+    act(() => nativeMenu.lastCall?.onAction(picked!.id));
+    expect(onAdd).toHaveBeenLastCalledWith(undefined, work.id);
+
+    act(() => nativeMenu.lastCall?.onAction("new-terminal-profile:default"));
+    expect(onAdd).toHaveBeenLastCalledWith(undefined, null);
   });
 
   describe("target host platform", () => {

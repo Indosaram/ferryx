@@ -24,7 +24,7 @@ describe("daemon update pending state", () => {
     expect(pending).toEqual({ runningVersion: "2026.1013.2", liveSessions: 3 });
     expect(canRestartPreviousTerminals(pending!)).toBe(true);
     expect(pendingUpdateMessage(pending!)).toBe(
-      "Update installed; 3 terminals still running on the previous version",
+      "Update installed. These terminals are on 2026.1013.2. 3 terminals are still on it.",
     );
     expect(restartConfirmMessage(3)).toContain("3 running terminals");
     expect(daemonUpdatePendingFrom({ code: "DAEMON_PROTOCOL_MISMATCH", details: {} })).toBeNull();

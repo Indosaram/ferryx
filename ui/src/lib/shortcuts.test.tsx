@@ -42,6 +42,15 @@ import {
 
 const TERMINAL_CHORD_CASES: readonly [string, ShortcutActionId, KeyboardEventInit][] = [
   ["new terminal tab", "tab.newTerminal", { key: "t", metaKey: true }],
+  ["new terminal tab in current directory", "tab.newTerminalAtCwd", { key: "ç", code: "KeyC", metaKey: true, altKey: true }],
+  ["duplicate tab", "tab.duplicate", { key: "k", metaKey: true, shiftKey: true }],
+  ["move tab left", "tab.moveLeft", { key: "”", code: "BracketLeft", metaKey: true, altKey: true, shiftKey: true }],
+  ["move tab right", "tab.moveRight", { key: "’", code: "BracketRight", metaKey: true, altKey: true, shiftKey: true }],
+  ["move tab right alias ctrl-shift-page-down", "tab.moveRight", { key: "PageDown", ctrlKey: true, shiftKey: true }],
+  ["resize terminal pane left", "terminal.resizeLeft", { key: "ArrowLeft", metaKey: true, ctrlKey: true }],
+  ["resize terminal pane right", "terminal.resizeRight", { key: "ArrowRight", metaKey: true, ctrlKey: true }],
+  ["resize terminal pane up", "terminal.resizeUp", { key: "ArrowUp", metaKey: true, ctrlKey: true }],
+  ["resize terminal pane down", "terminal.resizeDown", { key: "ArrowDown", metaKey: true, ctrlKey: true }],
   ["new chat tab", "tab.newChat", { key: "t", metaKey: true, altKey: true }],
   ["new chat tab with the macOS Option glyph", "tab.newChat", { key: "†", code: "KeyT", metaKey: true, altKey: true }],
   ["new browser tab", "tab.newBrowser", { key: "b", metaKey: true, shiftKey: true }],
@@ -70,6 +79,8 @@ const TERMINAL_CHORD_CASES: readonly [string, ShortcutActionId, KeyboardEventIni
   ["find in terminal", "terminal.search", { key: "f", metaKey: true }],
   ["toggle terminal copy mode", "terminal.copyMode", { key: " ", code: "Space", metaKey: true, shiftKey: true }],
   ["toggle terminal copy mode alias cmd-shift-x", "terminal.copyMode", { key: "x", metaKey: true, shiftKey: true }],
+  ["jump to previous prompt", "terminal.previousPrompt", { key: "ArrowUp", metaKey: true }],
+  ["jump to next prompt", "terminal.nextPrompt", { key: "ArrowDown", metaKey: true }],
   ["restart terminal pane", "terminal.restart", { key: "r", metaKey: true, shiftKey: true }],
   ["toggle sidebar", "sidebar.left.toggle", { key: "b", metaKey: true }],
   ["add project primary", "project.add", { key: "o", metaKey: true }],
@@ -379,8 +390,10 @@ describe("shortcut registry", () => {
   it("contains the required frontend actions with platform-aware Mod labels and aliases", () => {
     expect(SHORTCUTS.map((shortcut) => shortcut.id)).toEqual([
       "tab.newTerminal",
+      "tab.newTerminalAtCwd",
       "tab.newChat",
       "tab.newBrowser",
+      "tab.duplicate",
       "tab.reopenClosed",
       "tab.close",
       "browser.focusAddress",
@@ -400,6 +413,8 @@ describe("shortcut registry", () => {
       "browser.zoomReset",
       "tab.next",
       "tab.previous",
+      "tab.moveLeft",
+      "tab.moveRight",
       "tab.select1",
       "tab.select2",
       "tab.select3",
@@ -428,8 +443,14 @@ describe("shortcut registry", () => {
       "terminal.focusRight",
       "terminal.focusUp",
       "terminal.focusDown",
+      "terminal.resizeLeft",
+      "terminal.resizeRight",
+      "terminal.resizeUp",
+      "terminal.resizeDown",
       "terminal.search",
       "terminal.copyMode",
+      "terminal.previousPrompt",
+      "terminal.nextPrompt",
       "terminal.restart",
       "pane.toggleChatView",
       "voice.dictate",
@@ -620,11 +641,15 @@ describe("shortcut registry", () => {
   it.each(TERMINAL_CHORD_CASES)("routes %s when terminal is focused", (_label, actionId, eventInit) => {
     const handlers: Partial<Record<ShortcutActionId, ReturnType<typeof vi.fn>>> = {
       "tab.newTerminal": vi.fn(),
+      "tab.newTerminalAtCwd": vi.fn(),
+      "tab.duplicate": vi.fn(),
       "tab.newChat": vi.fn(),
       "tab.newBrowser": vi.fn(),
       "tab.close": vi.fn(),
       "tab.next": vi.fn(),
       "tab.previous": vi.fn(),
+      "tab.moveLeft": vi.fn(),
+      "tab.moveRight": vi.fn(),
       "tab.select1": vi.fn(),
       "tab.select2": vi.fn(),
       "tab.select3": vi.fn(),
@@ -652,8 +677,14 @@ describe("shortcut registry", () => {
       "terminal.focusRight": vi.fn(),
       "terminal.focusUp": vi.fn(),
       "terminal.focusDown": vi.fn(),
+      "terminal.resizeLeft": vi.fn(),
+      "terminal.resizeRight": vi.fn(),
+      "terminal.resizeUp": vi.fn(),
+      "terminal.resizeDown": vi.fn(),
       "terminal.search": vi.fn(),
       "terminal.copyMode": vi.fn(),
+      "terminal.previousPrompt": vi.fn(),
+      "terminal.nextPrompt": vi.fn(),
       "terminal.restart": vi.fn(),
       "sidebar.left.toggle": vi.fn(),
       "project.add": vi.fn(),
@@ -742,6 +773,30 @@ describe("shortcut registry", () => {
     fireEvent.keyDown(input, { key: " ", code: "Space", altKey: true, shiftKey: true });
     expect(handlers["voice.dictate"]).toHaveBeenCalledOnce();
     input.remove();
+  });
+
+  it("leaves the prompt-jump chords to text fields, from the router and the native menu", () => {
+    for (const isMac of [true, false]) {
+      const jump = vi.fn();
+      const { unmount } = renderHook(() => useShortcuts({ "terminal.previousPrompt": jump }, { isMac }));
+      const init = { key: "ArrowUp", code: "ArrowUp", metaKey: isMac, ctrlKey: !isMac, shiftKey: !isMac };
+      const field = document.createElement("textarea");
+      document.body.appendChild(field);
+      try {
+        expect(fireEvent.keyDown(field, init)).toBe(true);
+        expect(jump).not.toHaveBeenCalled();
+        expect(fireEvent.keyDown(window, init)).toBe(false);
+        expect(jump).toHaveBeenCalledOnce();
+      } finally {
+        field.remove();
+        unmount();
+      }
+
+      const items = buildNativeMenuTable(SHORTCUTS, { isMac, hasActiveWorktree: true }).flatMap((section) => section.items);
+      for (const id of ["terminal.previousPrompt", "terminal.nextPrompt"]) {
+        expect(items.find((item) => item.id === id)).toMatchObject({ enabled: true, shortcut: undefined });
+      }
+    }
   });
 
   // F_theme r8 new 2 / r9: in Browser mode Ctrl+T/W reach Maho from the omnibox or Command Bar
@@ -996,6 +1051,28 @@ describe("shortcut chord collision invariants", () => {
     });
     // terminal.copyMode (Mod+Shift+Space) shares its chord with nothing.
     expect(Object.values(collisions).flat()).not.toContain("terminal.copyMode");
+  });
+
+  it("pane resize, tab move, duplicate and current-directory chords are free on every platform and preset", () => {
+    const ids: readonly ShortcutActionId[] = [
+      "tab.newTerminalAtCwd", "tab.duplicate", "tab.moveLeft", "tab.moveRight",
+      "terminal.resizeLeft", "terminal.resizeRight", "terminal.resizeUp", "terminal.resizeDown",
+    ];
+    for (const isMac of [true, false]) {
+      for (const preset of ["default", "terminal-first"] as const) {
+        const resolved = resolvedShortcuts({}, preset, isMac, true);
+        const webRows = buildShortcutHelpGroups(resolved, isMac, true).flatMap((group) => group.shortcuts);
+        for (const id of ids) {
+          const shortcut = resolved.find((candidate) => candidate.id === id)!;
+          for (const binding of [shortcut.binding, ...(shortcut.aliases ?? [])]) {
+            expect(findConflict(id, binding, {}, isMac, preset), `${id} isMac=${isMac} ${preset}`).toBeNull();
+          }
+          expect(webRows.find((row) => row.id === id)).toMatchObject({ conflict: false });
+        }
+      }
+    }
+    expect(findConflict("tab.duplicate", { key: "c", mod: true }, {}, true)).toMatchObject({ kind: "reserved" });
+    expect(findConflict("tab.newTerminalAtCwd", { key: "v", control: true }, {}, false)).toMatchObject({ kind: "reserved" });
   });
 
   it("every colliding pair spans the browser/terminal surface split", () => {

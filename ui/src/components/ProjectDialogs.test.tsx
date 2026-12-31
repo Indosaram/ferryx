@@ -17,6 +17,9 @@ const dialog = vi.hoisted(() => ({
   open: vi.fn(),
 }));
 
+const toasts = vi.hoisted(() => ({ error: vi.fn() }));
+vi.mock("sonner", () => ({ toast: toasts }));
+
 const appWindow = vi.hoisted(() => ({ setFocus: vi.fn() }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => appWindow }));
 
@@ -1413,7 +1416,12 @@ describe("AddWorktreeDialog agent and typed ref", () => {
   });
 
   it("shows the backend ref error and keeps the dialog open", async () => {
-    native.createWorktree.mockRejectedValue({ code: "GIT_COMMAND_FAILED", message: "Unknown ref does-not-exist" });
+    // What the daemon sends when `git rev-parse` cannot resolve the base (WorktreeError::GitError).
+    native.createWorktree.mockRejectedValue({
+      code: "GIT_ERROR",
+      message: "Unknown ref does-not-exist",
+      details: { command: "git rev-parse --verify --end-of-options does-not-exist^{commit}", stderr: "fatal: Needed a single revision", exitCode: 128 },
+    });
     const onCreated = vi.fn();
     const onClose = vi.fn();
     await act(async () => {
@@ -1428,6 +1436,9 @@ describe("AddWorktreeDialog agent and typed ref", () => {
 
     expect(screen.getByRole("alert")).toHaveTextContent("Couldn't create the worktree from that branch or ref.");
     expect(screen.getByTestId("error-detail")).toHaveTextContent("Unknown ref does-not-exist");
+    expect(screen.getByRole("combobox", { name: "Base ref" })).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByRole("combobox", { name: "Base ref" })).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
     expect(onCreated).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
   });
@@ -1500,6 +1511,118 @@ describe("AddWorktreeDialog agent and typed ref", () => {
     expect(screen.getByTestId("error-detail")).toHaveTextContent("Invalid worktree setup command: Setup command must be a single line");
     expect(native.createWorktree).not.toHaveBeenCalled();
     expect(onCreated).not.toHaveBeenCalled();
+  });
+});
+
+describe("AddWorktreeDialog preview and creation failures", () => {
+  const project: RegisteredProject = { workspaceId: "orca-lite", repoRoot: "/repo/orca-lite", gitRoot: "/repo/orca-lite" };
+  const created = {
+    workspaceId: "orca-lite", path: "/repo/orca-lite/.ferryx-worktrees/orca-lite/login", head: "abc1234",
+    branch: "refs/heads/team/orca-lite/login", bare: false, detached: false, locked: null, prunable: null,
+  };
+  const typeSlug = (value: string) =>
+    fireEvent.change(screen.getByLabelText("Worktree slug"), { target: { value } });
+  const submit = async (name = "Create Worktree") => {
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+  };
+
+  beforeEach(() => {
+    toasts.error.mockReset();
+    native.listProjectRefs.mockResolvedValue({ branches: [{ name: "main", isCurrent: true }], tags: [] });
+  });
+
+  it("shows the branch and folder from the repository's settings before anything is created", async () => {
+    native.getWorktreeSettings.mockResolvedValue({
+      workspaceId: "orca-lite", branchPrefix: "team", worktreeDir: ".ferryx-worktrees", configuredPrefix: "team", setupCommand: null,
+    });
+    await act(async () => { render(<AddWorktreeDialog project={project} onClose={vi.fn()} onCreated={vi.fn()} />); });
+    expect(screen.queryByRole("group", { name: "Worktree preview" })).toBeNull();
+
+    typeSlug(" login ");
+
+    expect(screen.getByRole("group", { name: "Worktree preview" })).toBeInTheDocument();
+    expect(screen.getByTestId("worktree-preview-branch")).toHaveTextContent(/^team\/orca-lite\/login$/);
+    expect(screen.getByTestId("worktree-preview-folder")).toHaveTextContent(/^\/repo\/orca-lite\/\.ferryx-worktrees\/orca-lite\/login$/);
+    expect(native.createWorktree).not.toHaveBeenCalled();
+  });
+
+  it("previews a Windows folder with its own separators", async () => {
+    await act(async () => {
+      render(<AddWorktreeDialog project={{ ...project, repoRoot: "C:\\code\\app" }} onClose={vi.fn()} onCreated={vi.fn()} />);
+    });
+    typeSlug("fix/login");
+    expect(screen.getByTestId("worktree-preview-branch").textContent).toBe("ferryx/orca-lite/fix/login");
+    expect(screen.getByTestId("worktree-preview-folder").textContent).toBe("C:\\code\\app\\.ferryx-worktrees\\orca-lite\\fix\\login");
+  });
+
+  it("previews only the part it knows for a remote project", async () => {
+    ssh.useSshHosts.mockReturnValue({ hosts: [mockHost1] });
+    render(
+      <AddWorktreeDialog
+        project={{ workspaceId: "ssh:abc", repoRoot: "/srv/repo", gitRoot: "/srv/repo", target: { kind: "ssh", hostId: "host-1" } }}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+    typeSlug("login");
+    expect(screen.getByTestId("worktree-preview-branch").textContent).toBe("\u2026/login");
+    expect(screen.getByTestId("worktree-preview-folder").textContent).toBe("/srv/repo/\u2026/login");
+    expect(screen.getByRole("group", { name: "Worktree preview" })).toHaveTextContent("Dev Server");
+  });
+
+  it.each([
+    ["a taken branch", { code: "WORKTREE_ALREADY_EXISTS", message: "exists", details: { branch: "ferryx/orca-lite/login" } }, "ferryx/orca-lite/login"],
+    ["an unusable name", { code: "INVALID_NAMESPACE", message: "invalid", details: { reason: "slug contains invalid character ' '" } }, "That name can't be used"],
+  ])("points at the name field for %s and clears once it is edited", async (_case, error, text) => {
+    native.createWorktree.mockRejectedValue(error);
+    const onClose = vi.fn();
+    await act(async () => { render(<AddWorktreeDialog project={project} onClose={onClose} onCreated={vi.fn()} />); });
+    typeSlug("login");
+    await submit();
+
+    const field = screen.getByLabelText("Worktree slug");
+    expect(screen.getByRole("alert")).toHaveTextContent(text);
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    expect(field).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    typeSlug("login-2");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(field).not.toHaveAttribute("aria-invalid");
+  });
+
+  it("offers a retry of the same request when no field is at fault", async () => {
+    native.createWorktree
+      .mockRejectedValueOnce({ code: "GIT_ERROR", message: "disk full", details: { command: "git worktree add", stderr: "disk full", exitCode: 128 } })
+      .mockResolvedValueOnce(created);
+    const onCreated = vi.fn();
+    const onClose = vi.fn();
+    await act(async () => { render(<AddWorktreeDialog project={project} onClose={onClose} onCreated={onCreated} />); });
+    typeSlug("login");
+    await submit();
+    expect(screen.getByRole("alert")).toHaveTextContent("Git couldn't create the worktree.");
+    expect(screen.getByLabelText("Worktree slug")).not.toHaveAttribute("aria-invalid");
+
+    await submit("Try again");
+
+    expect(native.createWorktree).toHaveBeenCalledTimes(2);
+    expect(native.createWorktree.mock.calls[1]).toEqual(native.createWorktree.mock.calls[0]);
+    expect(onCreated).toHaveBeenCalledExactlyOnceWith(created);
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("does not report a created worktree that failed to open as a failed creation", async () => {
+    native.createWorktree.mockResolvedValue(created);
+    const onClose = vi.fn();
+    await act(async () => {
+      render(<AddWorktreeDialog project={project} onClose={onClose} onCreated={vi.fn().mockRejectedValue(new Error("pty"))} />);
+    });
+    typeSlug("login");
+    await submit();
+    expect(toasts.error).toHaveBeenCalledOnce();
+    expect(toasts.error.mock.calls[0][0]).toContain("The worktree was created");
+    expect(onClose).toHaveBeenCalledOnce();
   });
 });
 

@@ -21,6 +21,7 @@ import {
   type PublishedEnvironmentTheme,
 } from "./appearanceSettings";
 import { type ThemeMode } from "./contrastAudit";
+import { toast } from "sonner";
 import {
   getPlatformAccent,
   listEnvironmentThemes,
@@ -28,9 +29,16 @@ import {
   setTerminalAppearance,
   setTerminalThemePalette,
   type PlatformAccent,
+  type TerminalThemePaletteOverride,
 } from "./tauri";
 import { setBrowserAppearance } from "./browserTauri";
-import { themeColorToHex } from "./themePalettes";
+import { getActiveTerminalProfile, subscribeTerminalProfiles } from "./terminalProfiles";
+import {
+  ensureTerminalPaletteContrast,
+  TERMINAL_BODY_TEXT_MIN_CONTRAST,
+  terminalPaletteContrastRatio,
+  themeColorToHex,
+} from "./themePalettes";
 import { parseAnyThemeImport } from "./vscodeThemeImport";
 import {
   getThemeBackgroundStoreVersion,
@@ -49,7 +57,7 @@ let runtimeGeneration = 0;
 let draining = false;
 let terminalDrain: Promise<void> = Promise.resolve();
 export function _flushSettingsRuntimeBridgeForTest() { return terminalDrain; }
-type TerminalUpdate = { generation: number; appearance: "light" | "dark"; palette: ReturnType<typeof resolveActiveTerminalPalette>; paletteKey: string };
+type TerminalUpdate = { generation: number; appearance: "light" | "dark"; palette: TerminalThemePaletteOverride | null; paletteKey: string };
 let desiredTerminal: TerminalUpdate | null = null;
 let backgroundRequest = 0;
 let environmentRequest = 0;
@@ -83,6 +91,7 @@ export function _resetSettingsRuntimeBridgeForTest() {
   lastTerminalBackground = undefined;
   lastAppliedEnvRevision = null;
   lastBackgroundKey = undefined;
+  lastTerminalContrastKey = null;
   browserPushRequest = 0;
   lastPushedBrowserAppearanceKey = null;
   systemAccentRequest++;
@@ -107,10 +116,67 @@ function isDesktopShell() {
   return selectDesktopShell(Boolean((window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__));
 }
 
+/** The theme's terminal colors with those of the terminal profile in use on top. */
+function withProfileColors(palette: TerminalThemePaletteOverride | null): TerminalThemePaletteOverride | null {
+  const own: TerminalThemePaletteOverride = {};
+  const colors = getActiveTerminalProfile()?.colors;
+  for (const key of ["background", "foreground", "cursor", "selectionBackground"] as const) {
+    // Native terminal colors are opaque.
+    const hex = themeColorToHex(colors?.[key] ?? "")?.slice(0, 7);
+    if (hex) own[key] = hex;
+  }
+  return Object.keys(own).length > 0 ? { ...palette, ...own } : palette;
+}
+
+let lastTerminalContrastKey: string | null = null;
+
+/**
+ * Body-text contrast floor: below WCAG AA 4.5:1 the foreground is lifted to the floor and a
+ * warning is emitted once per palette change. A terminal profile's own colors are the user's
+ * explicit choice and are never adjusted.
+ */
+function pushTerminalContrast(
+  settings: AppearanceSettingsState,
+  palette: TerminalThemePaletteOverride | null,
+  warn: (message: string) => void,
+) {
+  const profile = getActiveTerminalProfile();
+  const profileHasBodyColors = Boolean(
+    themeColorToHex(profile?.colors?.background ?? "") || themeColorToHex(profile?.colors?.foreground ?? ""),
+  );
+  if (profileHasBodyColors) {
+    lastTerminalContrastKey = null;
+    return;
+  }
+  const resolved = resolveActiveTerminalPalette(settings);
+  const ratio = resolved ? terminalPaletteContrastRatio(resolved) : null;
+  const below = Boolean(resolved && ratio !== null && ratio < TERMINAL_BODY_TEXT_MIN_CONTRAST);
+  const key = `${settings.activeCustomThemeId ?? ""}:${JSON.stringify(resolved ?? null)}`;
+  if (below && resolved) {
+    const floored = ensureTerminalPaletteContrast(resolved);
+    if (palette) {
+      palette.background = floored.background;
+      palette.foreground = floored.foreground;
+      palette.cursor = floored.cursor;
+      palette.selectionBackground = floored.selectionBackground;
+    }
+    if (key !== lastTerminalContrastKey) {
+      warn(
+        `Terminal text contrast was ${ratio!.toFixed(2)}:1 with the active theme, below the WCAG AA 4.5:1 floor, so its text color was adjusted to stay readable.`,
+      );
+    }
+  }
+  lastTerminalContrastKey = key;
+}
+
 function pushTerminalAppearance(settings: AppearanceSettingsState) {
   if (!isDesktopShell() || !isPrimaryWindow()) return;
   const appearance = document.documentElement.dataset.theme === "light" ? "light" : "dark";
-  const palette = resolveActiveTerminalPalette(settings);
+  const palette = withProfileColors(resolveActiveTerminalPalette(settings));
+  pushTerminalContrast(settings, palette, (message) => {
+    console.warn(`Ferryx: ${message}`);
+    toast(message);
+  });
   desiredTerminal = { generation: runtimeGeneration, appearance, palette, paletteKey: JSON.stringify(palette) };
   if (!draining) terminalDrain = drainTerminal(lifecycle);
 }
@@ -396,6 +462,7 @@ export function installSettingsRuntimeBridge() {
     coordinate(current);
   };
   const unsubscribePreview = subscribeThemeDraftPreview(() => coordinate(loadAppearanceSettings()));
+  const unsubscribeProfiles = subscribeTerminalProfiles(() => pushTerminalAppearance(loadAppearanceSettings()));
   const unsubscribeBackgrounds = subscribeThemeBackgrounds(() => syncThemeBackground(loadAppearanceSettings()));
   const handleStorage = (event: StorageEvent) => {
     if (event.key === null || event.key === APPEARANCE_SETTINGS_STORAGE_KEY) coordinate(loadAppearanceSettings());
@@ -415,6 +482,7 @@ export function installSettingsRuntimeBridge() {
   uninstallListeners = () => {
     unsubscribeSystemTheme();
     unsubscribePreview();
+    unsubscribeProfiles();
     unsubscribeBackgrounds();
     window.removeEventListener("storage", handleStorage);
     window.removeEventListener("focus", handleFocus);

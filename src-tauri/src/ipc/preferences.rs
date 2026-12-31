@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 #[cfg(feature = "native-terminal")]
 use std::sync::Arc;
 
@@ -44,6 +45,20 @@ pub struct TerminalOverridesRequest {
     pub scrollback_compression: Option<bool>,
     #[serde(default)]
     pub persist_scrollback_across_reboots: Option<bool>,
+    pub scroll_on_output: Option<bool>,
+    #[serde(default)]
+    pub cursor_style: Option<String>,
+    #[serde(default)]
+    pub cursor_blink: Option<bool>,
+    #[serde(default)]
+    pub ligatures: Option<bool>,
+    #[serde(default)]
+    pub background_opacity: Option<f32>,
+    #[serde(default)]
+    pub padding: Option<u32>,
+    /// Environment variables of the terminal profile in use, for new local shells.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 impl From<TerminalOverridesRequest> for TerminalPreferenceOverrides {
@@ -56,6 +71,13 @@ impl From<TerminalOverridesRequest> for TerminalPreferenceOverrides {
             scrollback: request.scrollback,
             scrollback_compression: request.scrollback_compression,
             persist_scrollback_across_reboots: request.persist_scrollback_across_reboots,
+            scroll_on_output: request.scroll_on_output,
+            cursor_style: request.cursor_style,
+            cursor_blink: request.cursor_blink,
+            ligatures: request.ligatures,
+            background_opacity: request.background_opacity,
+            padding: request.padding,
+            env: request.env,
         }
     }
 }
@@ -181,6 +203,9 @@ pub async fn cmd_terminal_apply_overrides<R: Runtime>(
         }
     }
     rerender_native_sessions(&app, daemon_client.inner(), state.inner()).await?;
+    // The window backdrop carries the background opacity.
+    #[cfg(target_os = "macos")]
+    refresh_window_background(&app).await?;
     Ok(effective)
 }
 
@@ -232,7 +257,7 @@ async fn refresh_window_background<R: Runtime>(app: &AppHandle<R>) -> Result<(),
     let background = crate::native_terminal::renderer::RendererTheme::from(
         cached_terminal_preferences().as_ref(),
     )
-    .background;
+    .window_background();
     let (sender, receiver) = oneshot::channel();
     window
         .run_on_main_thread(move || {

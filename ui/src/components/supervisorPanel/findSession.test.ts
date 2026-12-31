@@ -7,7 +7,7 @@ import type { WorkspaceState } from "../../state/workspaceStore";
 import { resetPairedSessionOwnersForTest, resolvePairedSessionOwners, subscribePairedSessionOwners } from "../../lib/pairedSessionOwners";
 import { findSessionByBackendId, localBackendSessionId } from "./findSession";
 
-const state = (sessions: Record<string, { id: string; backendSessionId: string | null }>) =>
+const state = (sessions: Record<string, { id: string; backendSessionId: string | null; lastBackendSessionId?: string }>) =>
   ({ sessions }) as unknown as WorkspaceState;
 
 afterEach(() => resetPairedSessionOwnersForTest());
@@ -53,6 +53,15 @@ describe("findSessionByBackendId", () => {
       ["w2", state({ c: { id: "c", backendSessionId: "b-2" } })],
     ]);
     expect(found).toEqual({ workspaceId: "w2", sessionId: "c" });
+  });
+
+  it("finds the pane a session ended in, after any pane that runs it", () => {
+    const ended = { id: "a", backendSessionId: null, lastBackendSessionId: "b-1" };
+    expect(findSessionByBackendId("local:b-1", [["w1", state({ a: ended })]])).toEqual({ workspaceId: "w1", sessionId: "a" });
+    expect(findSessionByBackendId("local:b-1", [
+      ["w1", state({ a: ended })],
+      ["w2", state({ c: { id: "c", backendSessionId: "b-1" } })],
+    ])).toEqual({ workspaceId: "w2", sessionId: "c" });
   });
 
   it("returns null when no open pane runs the session", () => {

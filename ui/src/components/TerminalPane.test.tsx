@@ -485,8 +485,45 @@ describe("TerminalPane native routing contract", () => {
 
     expect(onOpenNewShell).toHaveBeenCalledWith("session-standby-starting");
     expect(screen.getByText("Starting shell...")).toBeInTheDocument();
-    expect(screen.queryByText("Shell exited")).toBeNull();
+    expect(screen.queryByText(/^Shell exited/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Open new shell" })).toBeNull();
+  });
+
+  it.each([
+    { kind: "shell", agent: { agentType: null, providerSession: null }, title: "Shell ready", hint: "Starts when you select this pane.", starting: "Starting shell..." },
+    { kind: "agent", agent: {}, title: "Session saved", hint: "Resumes when you select this pane.", starting: "Resuming session..." },
+  ])("shows a lazily restored $kind beside the focused pane as waiting, not dead", ({ kind, agent, title, hint, starting }) => {
+    const id = `session-lazy-${kind}`;
+    const session = createExitedSession({ id, backendSessionId: `standby:${id}`, ...agent });
+    // The start never settles, so the pane stays in its starting state for the assertions.
+    const start = vi.fn(() => new Promise<void>(() => undefined));
+    setSessionSleeping(id, true);
+    const pane = (active: boolean) => <TerminalPane session={session} active={active} onOpenNewShell={start} onReconnect={start} />;
+    const view = render(pane(false));
+
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(title);
+    expect(screen.getByText(hint)).toBeInTheDocument();
+    expect(start).not.toHaveBeenCalled();
+
+    view.rerender(pane(true));
+    expect(start).toHaveBeenCalledExactlyOnceWith(id);
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(starting);
+    expect(screen.queryByText(hint)).toBeNull();
+  });
+
+  it("shows a pane its machine is restoring as in progress, with or without a terminal", () => {
+    const continuity = { state: "restoring" as const, owned: true };
+    const view = render(<TerminalPane session={{ ...createSession(), continuity }} active={true} />);
+    const strip = screen.getByTestId("pane-restoring");
+    expect(strip).toHaveTextContent("Restoring this terminal...");
+    expect(strip.querySelector(".animate-spin")).not.toBeNull();
+
+    view.rerender(<TerminalPane session={createExitedSession({ continuity })} active={true} />);
+    const bar = screen.getByTestId("terminal-pane-overlay");
+    expect(bar).toHaveAttribute("data-pane-state", "reconnecting");
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Restoring this terminal...");
+    expect(bar.querySelector(".animate-spin")).not.toBeNull();
+    expect(screen.queryByText("Connection lost")).toBeNull();
   });
 
   it("shows a standby shell that nothing is starting as not running, with a way to start it", () => {
@@ -503,7 +540,7 @@ describe("TerminalPane native routing contract", () => {
     render(<TerminalPane session={standby} active={false} onOpenNewShell={onOpenNewShell} />);
 
     expect(screen.getByText("Shell not running")).toBeInTheDocument();
-    expect(screen.queryByText("Shell exited")).toBeNull();
+    expect(screen.queryByText(/^Shell exited/)).toBeNull();
     expect(onOpenNewShell).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Start shell" }));
     expect(onOpenNewShell).toHaveBeenCalledWith("session-standby-idle");
@@ -535,7 +572,7 @@ describe("TerminalPane native routing contract", () => {
       />,
     );
 
-    expect(screen.getByText("Shell exited")).toBeInTheDocument();
+    expect(screen.getByText("Shell exited, reason unknown")).toBeInTheDocument();
     expect(screen.queryByText("Not started yet")).toBeNull();
   });
   it.each([7, 37])("renders the failed shell exit code %s", (exitCode) => {
@@ -559,6 +596,28 @@ describe("TerminalPane native routing contract", () => {
       />,
     );
     expect(screen.getByRole("heading", { level: 2 }).textContent?.match(/\d+/g)).toBeNull();
+  });
+
+  it.each([
+    [{ kind: "normalExit" }, 7, "Shell exited on its own (code 7)"],
+    [{ kind: "userClosed" }, 1, "Shell was closed"],
+    [{ kind: "signalled", signal: 9 }, 1, "Shell was killed by SIGKILL (signal 9)"],
+    [{ kind: "oomKilled" }, 1, "Shell was killed: out of memory"],
+    [{ kind: "handover" }, null, "Shell exited after a Ferryx update, exit status lost"],
+    [{ kind: "crashed" }, -1073741819, "Shell crashed (code 0xC0000005)"],
+  ] as const)("names why the process ended: %o", (exitReason, exitCode, heading) => {
+    // An agent pane too: its process is known to have ended, so its connection was not lost.
+    for (const agent of [{ agentType: null, providerSession: null }, {}]) {
+      const view = render(
+        <TerminalPane
+          session={createExitedSession({ ...agent, exitCode, exitReason })}
+          active={true}
+          onOpenNewShell={vi.fn()}
+        />,
+      );
+      expect(screen.getByRole("heading", { level: 2 }).textContent).toBe(heading);
+      view.unmount();
+    }
   });
 
   it("calls reconnect once with the local session id and disables repeat activation while pending", () => {
@@ -735,7 +794,7 @@ describe("TerminalPane native routing contract", () => {
     expect(onOpenNewShell).toHaveBeenCalledOnce();
     expect(onOpenNewShell).toHaveBeenCalledWith("session-exited");
     expect(screen.queryByRole("button", { name: /reconnect/i })).toBeNull();
-    expect(screen.getByText("Shell exited")).toBeInTheDocument();
+    expect(screen.getByText("Shell exited, reason unknown")).toBeInTheDocument();
   });
 
   it("replaces an unknown stored backend failure on an exited shell pane with a plain sentence", () => {
@@ -753,7 +812,7 @@ describe("TerminalPane native routing contract", () => {
       />,
     );
 
-    expect(screen.getByText("Shell exited")).toBeInTheDocument();
+    expect(screen.getByText("Shell exited, reason unknown")).toBeInTheDocument();
     expect(screen.getByText("Recovery stopped for an unexpected reason.")).toBeInTheDocument();
     expect(screen.queryByText(/CWD does not exist/)).toBeNull();
     expect(screen.getByRole("button", { name: /open new shell/i })).toBeInTheDocument();
@@ -782,7 +841,7 @@ describe("TerminalPane native routing contract", () => {
     );
 
     expect(screen.getByText("Connection lost")).toBeInTheDocument();
-    expect(screen.queryByText("Shell exited")).toBeNull();
+    expect(screen.queryByText(/^Shell exited/)).toBeNull();
   });
 
   it("shows Session disconnected when session.agentType is null but activity identifies an agent", () => {
@@ -804,7 +863,7 @@ describe("TerminalPane native routing contract", () => {
 
     expect(screen.getByText("Connection lost")).toBeInTheDocument();
     expect(screen.getByText("Claude Code")).toBeInTheDocument();
-    expect(screen.queryByText("Shell exited")).toBeNull();
+    expect(screen.queryByText(/^Shell exited/)).toBeNull();
   });
 
   it("renders the exited shell overlay when lifecycle is exited even if backendSessionId is not null", () => {
@@ -819,7 +878,7 @@ describe("TerminalPane native routing contract", () => {
       />,
     );
 
-    expect(screen.getByText("Shell exited")).toBeInTheDocument();
+    expect(screen.getByText("Shell exited, reason unknown")).toBeInTheDocument();
   });
 
   it("renders retained recovery as a reconnecting spinner without declaring exit or offering manual retry", () => {
@@ -840,7 +899,7 @@ describe("TerminalPane native routing contract", () => {
 
     expect(screen.getByText("Reconnecting...")).toBeInTheDocument();
     expect(screen.queryByText("Owner daemon unavailable")).toBeNull();
-    expect(screen.queryByText("Shell exited")).toBeNull();
+    expect(screen.queryByText(/^Shell exited/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Retry session recovery" })).toBeNull();
     expect(onOpenNewShell).not.toHaveBeenCalled();
   });
@@ -911,7 +970,7 @@ describe("TerminalPane native routing contract", () => {
     expect(screen.queryByTestId("paired-terminal-unavailable")).toBeNull();
     expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-state", "disconnected");
     expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-paired", "true");
-    expect(screen.queryByText("Shell exited")).toBeNull();
+    expect(screen.queryByText(/^Shell exited/)).toBeNull();
     const btn = screen.getByRole("button", { name: "Open new shell" });
     expect(btn).toBeInTheDocument();
     fireEvent.click(btn);
@@ -991,7 +1050,7 @@ describe("TerminalPane native routing contract", () => {
 
       expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-paired", "true");
       expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-state", "reconnecting");
-      expect(screen.queryByText("Shell exited")).toBeNull();
+      expect(screen.queryByText(/^Shell exited/)).toBeNull();
       expect(screen.getByRole("heading", { name: "Reconnecting..." })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
 
@@ -1085,7 +1144,7 @@ describe("TerminalPane native routing contract", () => {
       />,
     );
 
-    expect(screen.getByText("Shell exited")).toBeInTheDocument();
+    expect(screen.getByText("Shell exited, reason unknown")).toBeInTheDocument();
     const reconnectBtn = screen.getByRole("button", { name: "Reconnect" });
     expect(reconnectBtn).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open new shell" })).toBeInTheDocument();
@@ -1216,7 +1275,7 @@ describe("TerminalPane native routing contract", () => {
 
     expect(onOpenNewShell).not.toHaveBeenCalled();
     expect(onReconnect).not.toHaveBeenCalled();
-    expect(screen.getByText("Shell exited")).toBeInTheDocument();
+    expect(screen.getByText("Shell exited, reason unknown")).toBeInTheDocument();
     const newShellBtn = screen.getByRole("button", { name: "Open new shell" });
     expect(newShellBtn).toBeInTheDocument();
     expect(newShellBtn).toBeEnabled();
@@ -1297,7 +1356,7 @@ describe("TerminalPane native routing contract", () => {
 
     expect(onOpenNewShell).not.toHaveBeenCalled();
     expect(onReconnect).not.toHaveBeenCalled();
-    expect(screen.getByText("Shell exited")).toBeInTheDocument();
+    expect(screen.getByText("Shell exited, reason unknown")).toBeInTheDocument();
     const newShellBtn = screen.getByRole("button", { name: "Open new shell" });
     expect(newShellBtn).toBeInTheDocument();
     expect(newShellBtn).toBeEnabled();

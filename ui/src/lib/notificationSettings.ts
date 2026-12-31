@@ -23,6 +23,7 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
   agentTaskComplete: true,
   terminalBell: false,
   oscNotifications: true,
+  notifyOnFinish: true,
   attentionFrame: true,
   includeMailInDockBadge: false,
   customSoundId: "system",
@@ -62,6 +63,7 @@ export function normalizeNotificationSettings(
     agentTaskComplete: typeof parsed.agentTaskComplete === "boolean" ? parsed.agentTaskComplete : base.agentTaskComplete,
     terminalBell: typeof parsed.terminalBell === "boolean" ? parsed.terminalBell : base.terminalBell,
     oscNotifications: typeof parsed.oscNotifications === "boolean" ? parsed.oscNotifications : base.oscNotifications,
+    notifyOnFinish: typeof parsed.notifyOnFinish === "boolean" ? parsed.notifyOnFinish : base.notifyOnFinish,
     attentionFrame: typeof parsed.attentionFrame === "boolean" ? parsed.attentionFrame : base.attentionFrame,
     includeMailInDockBadge:
       typeof parsed.includeMailInDockBadge === "boolean"
@@ -106,6 +108,13 @@ export function loadNotificationSettings(): NotificationSettings {
   return normalizeNotificationSettings(parsed, DEFAULT_NOTIFICATION_SETTINGS);
 }
 
+/** The stored settings, asked of the desktop app when it owns them and this window has not read them yet. */
+export async function readNotificationSettings(): Promise<NotificationSettings> {
+  return isDesktopShell(isTauriRuntime())
+    ? normalizeNotificationSettings(await fetchNotificationSettings())
+    : loadNotificationSettings();
+}
+
 let currentSettings: NotificationSettings = normalizeNotificationSettings(
   readLegacyLocalStorageSettings(),
   DEFAULT_NOTIFICATION_SETTINGS,
@@ -124,6 +133,7 @@ function settingsEqual(a: NotificationSettings, b: NotificationSettings): boolea
     && a.agentTaskComplete === b.agentTaskComplete
     && a.terminalBell === b.terminalBell
     && a.oscNotifications === b.oscNotifications
+    && a.notifyOnFinish === b.notifyOnFinish
     && a.attentionFrame === b.attentionFrame
     && a.includeMailInDockBadge === b.includeMailInDockBadge
     && a.customSoundId === b.customSoundId

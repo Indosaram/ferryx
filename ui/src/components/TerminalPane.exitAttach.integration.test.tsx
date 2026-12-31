@@ -196,7 +196,7 @@ describe("TerminalPane exit attach integration", () => {
       />,
     );
 
-    expect(screen.getByText("Shell exited")).toBeInTheDocument();
+    expect(screen.getByText("Shell exited, reason unknown")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /open new shell/i })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).toBeNull();
 

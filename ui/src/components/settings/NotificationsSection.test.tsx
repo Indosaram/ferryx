@@ -375,6 +375,10 @@ describe("NotificationsSection", () => {
     const mailBadgeToggle = screen.getByRole("switch", { name: "Include Mail in Dock Badge" });
     const privacyToggle = screen.getByRole("switch", { name: "Privacy Silence" });
     expect(oscToggle).toBeInTheDocument();
+    const finishToggle = screen.getByRole("switch", { name: "Finished Commands" });
+    expect(loadNotificationSettings().notifyOnFinish).toBe(true);
+    fireEvent.click(finishToggle);
+    expect(loadNotificationSettings().notifyOnFinish).toBe(false);
     expect(mailBadgeToggle).toBeInTheDocument();
     expect(privacyToggle).toBeInTheDocument();
 

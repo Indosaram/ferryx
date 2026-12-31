@@ -55,6 +55,7 @@ function UpdatePendingActions(props: {
   onRetry: () => void;
 }): JSX.Element {
   const [pending, setPending] = useState(props.initial);
+  const [deferred, setDeferred] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<PlainError | string | null>(null);
@@ -93,6 +94,16 @@ function UpdatePendingActions(props: {
     }
   };
 
+  if (deferred) {
+    return (
+      <div className="mt-2" data-testid="daemon-update-pending">
+        <div className="text-[12px] text-muted-foreground" data-testid="daemon-update-pending-deferred">
+          Restart later—each pane keeps running on the previous version until its terminal closes, and it reopens on this version.
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="mt-2 flex flex-col gap-2" data-testid="daemon-update-pending">
       <div className="text-[12px] text-muted-foreground" data-testid="daemon-update-pending-text">
@@ -114,10 +125,14 @@ function UpdatePendingActions(props: {
           </Button>
         </div>
       ) : (
-        <div>
+        <div className="flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" variant="secondary" className="h-7 text-[11px]"
             data-testid="daemon-restart-terminals" disabled={!enabled} onClick={() => setConfirming(true)}>
-            Restart terminals now
+            Restart now
+          </Button>
+          <Button type="button" size="sm" variant="ghost" className="h-7 text-[11px]"
+            data-testid="daemon-restart-later" disabled={busy} onClick={() => setDeferred(true)}>
+            Restart later
           </Button>
         </div>
       )}

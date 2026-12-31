@@ -66,7 +66,7 @@ describe("terminal search and native visibility integration", () => {
     fireEvent.change(screen.getByTestId("terminal-search-input"), { target: { value: "marker" } });
     await waitFor(() => expect(screen.getByText("1/1")).toBeInTheDocument());
     expect(state.invoke).toHaveBeenCalledWith("cmd_native_terminal_search", {
-      sessionId: "backend", query: "marker", caseSensitive: false,
+      sessionId: "backend", query: "marker", caseSensitive: false, regex: false,
     });
     await act(async () => rerender(<TerminalPane session={session} active searchOpen={false} />));
     expect(screen.getByTestId("terminal-native-viewport")).toHaveStyle({ top: "0px" });

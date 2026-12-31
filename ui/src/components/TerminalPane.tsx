@@ -44,6 +44,7 @@ import { toIpcError, type AgentContinueMode } from "../lib/tauri";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { TERMINAL_SEARCH_DOCK_HEIGHT } from "../lib/terminalSearchLayout";
 import type { TerminalSession } from "../lib/types";
+import { exitReasonCopy } from "../lib/exitReasonCopy";
 import { retryLocalPaneRestore, type LocalRecoveryAdmissionResult } from "../state/workspaceStore";
 import { localPaneSessionId } from "../lib/localPaneRebind";
 import { isUnadoptedPane, pairedPaneRetry } from "../lib/pairedPaneRebind";
@@ -325,7 +326,7 @@ export function TerminalPane({
 
   const affordance = getAgentReconnectAffordance(session, sessions);
   // A background service that has not answered yet is a transport-level outage, not a dead shell.
-  // Treat it as reconnecting so the pane never claims "Shell exited" for a session that is still
+  // Treat it as reconnecting so the pane never claims an exit for a session that is still
   // alive. An in-flight reconnect transaction (`affordance.isReconnecting`) already owns its own
   // progress affordance, so it is excluded here and keeps rendering the disabled retry button.
   const isLocalReconnecting =
@@ -345,7 +346,9 @@ export function TerminalPane({
     (isSshReconnecting || isSshDisconnected);
   const isLocalLost = !isSshSession && !isPairedEnded && !isStartFailed && !isRecoveryBlocked && !isRecoveryExited &&
     (isLocalReconnecting || isLocalDisconnected || (isPairedSession && session.backendSessionId !== null && session.lifecycle === "exited"));
-  const isConnectionLost = isSshLost || isLocalLost;
+  // The owner is starting this pane's process again: nothing has ended, whatever else the pane says.
+  const isRestoring = isPaneRestoring(session) && !isStartFailed && !isRecoveryBlocked && !isRecoveryExited;
+  const isConnectionLost = isSshLost || isLocalLost || (isExited && isRestoring);
   const isPairedUnavailableView =
     isPairedWorkspaceId(session.workspaceId) &&
     (!session.backendSessionId || session.remoteConnectionState === "expired") &&
@@ -372,14 +375,14 @@ export function TerminalPane({
 
   const isPending = pendingLocal || isSpawning || (isSshSession ? isSshReconnecting : affordance.isReconnecting || isLocalReconnecting);
   // A lazily restored shell carries a frontend-only standby id: no process runs and a new one
-  // starts on demand. Nothing crashed, so "Shell exited" told users the wrong story. Name the
-  // real state instead: starting, not running, or failed to start.
-  const isStandbyShell =
+  // starts on demand. Nothing crashed, so an exit notice told users the wrong story. Name the
+  // real state instead: starting, waiting for focus, not running, or failed to start.
+  const isStandby =
     !isSshSession &&
-    !isAgentSession &&
     isStandbyBackendSessionId(session.backendSessionId) &&
     !isLocalReconnecting &&
     !isLocalDisconnected;
+  const isStandbyShell = isStandby && !isAgentSession;
   // A local agent pane keeps its own reconnect actions; any other pane that never started offers one
   // action, starting it again.
   const offersStartRetry = isStartFailed && (isSshSession || !isAgentSession);
@@ -728,6 +731,16 @@ export function TerminalPane({
   // The gate both the status bar and the lazy-restore effect below use, declared first so the
   // effect's dependency list can name it.
   const canReplaceShell = canReplaceShellSession(session);
+  // An agent pane whose conversation was never captured has nothing to resume. Leaving it
+  // dead lost the pane after a crash; it gets its shell back in the same cwd instead (the agent
+  // label goes, because no conversation can come back with it). A pane that does hold a
+  // conversation but cannot resume it right now (a conflict, a pending claim) is left alone.
+  const resumesConversation = isAgentSession &&
+    (affordance.canReconnect || Boolean(session.providerSession || session.agentSessionId));
+  // A lazily restored pane beside the focused one: the effect below starts it once it is selected.
+  const startsOnFocus = isStandby && !active && !splitIntent && !isPending && !replacementError && !isRecoveryBlocked && !isRecoveryExited &&
+    sleepingSessionIds.has(session.id) && !isSessionAutoResumeHeld(session.id) &&
+    (resumesConversation ? affordance.canReconnect && Boolean(onReconnect) : canReplaceShell && Boolean(onOpenNewShell));
 
   useEffect(() => {
     // Lazy restore: only the pane the user is looking at may start its shell. A hidden tab
@@ -771,12 +784,7 @@ export function TerminalPane({
       }, delay);
     };
 
-    // An agent pane whose conversation was never captured has nothing to resume. Leaving it
-    // dead lost the pane after a crash; it gets its shell back in the same cwd instead (the agent
-    // label goes, because no conversation can come back with it). A pane that does hold a
-    // conversation but cannot resume it right now (a conflict, a pending claim) is left alone.
-    const nothingToResume = !session.providerSession && !session.agentSessionId;
-    if (isAgentSession && !(nothingToResume && !affordance.canReconnect)) {
+    if (resumesConversation) {
       if (!affordance.canReconnect || !onReconnect) return;
       autoResumeKeyRef.current = key;
       setPendingLocal(true);
@@ -816,7 +824,7 @@ export function TerminalPane({
       .finally(() => {
         if (mountedRef.current) setPendingLocal(false);
       });
-  }, [active, affordance.canReconnect, autoResumeRetryTick, canReplaceShell, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.agentSessionId, session.backendSessionId, session.backendUnavailableReason, session.id, session.providerSession, session.reconnectLifecycle, session.continuity]);
+  }, [active, affordance.canReconnect, autoResumeRetryTick, canReplaceShell, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, resumesConversation, session.backendSessionId, session.backendUnavailableReason, session.id, session.reconnectLifecycle, session.continuity]);
 
   const splitStatusShown = Boolean(splitIntent && session.reconnectLifecycle !== "idle");
   const [graceElapsed, setGraceElapsed] = useState(false);
@@ -1041,9 +1049,10 @@ export function TerminalPane({
           {retryPane ? <PaneRetryButton key={session.id} retry={retryPane} /> : null}
         </div>
       ) : null}
-      {isPaneRestoring(session) ? (
-        <div role="status" data-testid="pane-restoring" className="pointer-events-none absolute inset-x-0 top-0 z-20 border-b border-border bg-card px-3 py-1.5 text-[12px] text-muted-foreground">
-          {continuityNotice}
+      {isRestoring && (!isExited || statusBarHidden) ? (
+        <div role="status" data-testid="pane-restoring" className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center gap-2 border-b border-border bg-card px-3 py-1.5 text-[12px] text-muted-foreground">
+          <Loader2 className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          <span>{continuityNotice}</span>
         </div>
       ) : null}
       {unsavedNotice ? (
@@ -1260,7 +1269,9 @@ export function TerminalPane({
 
             <h2 id={titleId} className="min-w-[4rem] shrink-0 text-[12px] font-medium text-foreground">
               {isConnectionLost
-                ? isSshSession
+                ? isRestoring
+                  ? continuityNotice
+                  : isSshSession
                   ? sshInstallTitle(sshInstallPhase) ?? "Reconnecting..."
                   : session.reconnectLifecycle === "spawning" || session.reconnectLifecycle === "binding"
                     ? "Starting shell..."
@@ -1289,16 +1300,22 @@ export function TerminalPane({
                     ? "Couldn't start shell"
                     : isPending
                       ? "Starting shell..."
-                      : "Shell not running"
+                      : startsOnFocus
+                        ? "Shell ready"
+                        : "Shell not running"
                   : isPairedEnded
                     ? "Remote session ended"
+                  : isAgentSession && isPending
+                    ? resumesConversation ? "Resuming session..." : "Starting shell..."
+                  : startsOnFocus
+                    ? resumesConversation ? "Session saved" : "Shell ready"
+                  : session.exitReason
+                    ? exitReasonCopy("Shell", session.exitReason, session.exitCode)
                   : isAgentSession
                     ? "Connection lost"
                     : isPairedSession && !isRecoveryExited
                       ? "Connection lost"
-                    : session.exitCode != null && session.exitCode !== 0
-                    ? `Shell exited (code ${session.exitCode})`
-                    : "Shell exited"}
+                    : exitReasonCopy("Shell", null, session.exitCode)}
             </h2>
 
             {outageElapsed !== null && !isConnectionLost && !holder && !openElsewhere ? (
@@ -1307,7 +1324,7 @@ export function TerminalPane({
               </span>
             ) : null}
 
-            {exitedAt !== null && !isRecoverableOutage && !isRecoveryBlocked ? (
+            {exitedAt !== null && !isRecoverableOutage && !isRecoveryBlocked && !startsOnFocus && !(isStandby && isPending) ? (
               <time dateTime={new Date(exitedAt).toISOString()} className="min-w-0 truncate text-[12px] tabular-nums text-muted-foreground">
                 {new Date(exitedAt).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })}
               </time>
@@ -1315,6 +1332,12 @@ export function TerminalPane({
 
             {isAgentSession && !isConnectionLost ? (
               <p className="min-w-0 break-words text-[12px] text-muted-foreground">{agentName}</p>
+            ) : null}
+
+            {startsOnFocus && !isConnectionLost ? (
+              <p className="min-w-0 break-words text-[12px] text-muted-foreground">
+                {resumesConversation ? "Resumes when you select this pane." : "Starts when you select this pane."}
+              </p>
             ) : null}
 
             {replacementError && !isConnectionLost ? (

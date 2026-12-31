@@ -88,6 +88,19 @@ describe("DaemonSupervisionBanner", () => {
     });
   });
 
+  it("never blames the retired keeper: the crash refusal copy is a user action", async () => {
+    invokeMock.mockResolvedValueOnce({
+      banner: "no live PTY keeper is registered; the PTY keeper does not own new sessions",
+    });
+    render(<DaemonSupervisionBanner />);
+    const alert = await screen.findByTestId("daemon-supervision-banner");
+    expect(alert.textContent).toContain("Quit and reopen Ferryx to start it again.");
+    expect(alert.textContent).not.toMatch(/keeper/i);
+    const summary = alert.querySelector("summary");
+    expect(summary?.textContent).toBe("Details");
+    expect(summary?.textContent).not.toMatch(/keeper/i);
+  });
+
   it("stays hidden when status invocation rejects", async () => {
     invokeMock.mockRejectedValueOnce(new Error("ipc unavailable"));
     render(<DaemonSupervisionBanner />);

@@ -2052,13 +2052,13 @@ describe("App SSH project lifecycle", () => {
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
   });
 
-  it("closing the last SSH tab needs no confirmation, keeps it until the close is accepted without auto-reconnecting, and persists the empty layout", async () => {
+  it("closing the last SSH tab with the confirmation turned off keeps it until the close is accepted without auto-reconnecting, and persists the empty layout", async () => {
     vi.useFakeTimers();
     try {
       native.isTauriRuntime.mockReturnValue(true);
       seed([remote]);
       // The startup feature tip is a dialog too; keep it out so "no dialog" means no close confirmation.
-      saveGeneralSettings({ featureTipsEnabled: false });
+      saveGeneralSettings({ featureTipsEnabled: false, confirmCloseTab: false });
       const connectedStatus = {
         type: "remoteSessionDetailsOk" as const,
         legacyDirectSsh: false,

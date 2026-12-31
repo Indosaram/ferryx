@@ -1,7 +1,6 @@
-import { getMigratedItem } from "./storageKeys";
+import { FILE_LINK_EDITOR_STORAGE_KEY, getMigratedItem } from "./storageKeys";
 
 export type FileLinkEditor = "system" | "vscode" | "cursor" | "zed";
-const KEY = "ferryx.terminal.fileLinkEditor";
 
 export function parseFileLinkEditor(value: string | null): FileLinkEditor {
   switch (value) {
@@ -11,9 +10,9 @@ export function parseFileLinkEditor(value: string | null): FileLinkEditor {
 }
 
 export function loadFileLinkEditor(): FileLinkEditor {
-  return parseFileLinkEditor(getMigratedItem(KEY));
+  return parseFileLinkEditor(getMigratedItem(FILE_LINK_EDITOR_STORAGE_KEY));
 }
 
 export function saveFileLinkEditor(value: FileLinkEditor): void {
-  window.localStorage.setItem(KEY, value);
+  window.localStorage.setItem(FILE_LINK_EDITOR_STORAGE_KEY, value);
 }

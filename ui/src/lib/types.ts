@@ -412,6 +412,8 @@ export type TerminalSession = {
   processState?: SessionProcessState;
   lifecycle: TerminalLifecycle;
   exitCode?: number | null;
+  /** Why the process ended; absent when the daemon did not say. */
+  exitReason?: ExitReason | null;
   ownerId?: string | null;
   daemonEpoch?: string | null;
   lastOutputSequence?: string | null;
@@ -948,10 +950,16 @@ export type AttachTerminalResponse = {
   attachTuple?: PaneAttachTuple | null;
 };
 
+/** `ExitReason` in ferryx-daemon-protocol. */
+export type ExitReason =
+  | { kind: "normalExit" | "userClosed" | "oomKilled" | "handover" | "crashed" | "unknown" }
+  | { kind: "signalled"; signal: number };
+
 export type TerminalLifecyclePayload = {
   sessionId: string;
   state: "started" | "exited" | "failed";
   exitCode: number | null;
+  exitReason?: ExitReason | null;
   reason: string | null;
   /** Stable lifetime PTY incarnation string separate from owner daemonEpoch (INV-2, INV-5). */
   incarnation?: string | null;

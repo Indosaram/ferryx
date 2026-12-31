@@ -25,8 +25,18 @@ describe("generalSettings", () => {
   it("loads default settings when storage is empty", () => {
     const settings = loadGeneralSettings();
     expect(settings).toEqual(DEFAULT_GENERAL_SETTINGS);
-    expect(settings.confirmCloseTab).toBe(false);
+    expect(settings.confirmCloseTab).toBe(true);
     expect(settings.sessionRestorePolicy).toBe("lazy");
+  });
+
+  it("keeps a chosen close confirmation off, but not the off that older versions stored unasked", () => {
+    localStorage.setItem(GENERAL_SETTINGS_STORAGE_KEY, JSON.stringify({
+      confirmCloseTab: false, sessionRestorePolicy: "eager", featureTipsEnabled: false, starNagEnabled: true,
+    }));
+    expect(loadGeneralSettings()).toMatchObject({ confirmCloseTab: true, sessionRestorePolicy: "eager", featureTipsEnabled: false });
+
+    saveGeneralSettings({ confirmCloseTab: false });
+    expect(loadGeneralSettings()).toMatchObject({ confirmCloseTab: false, sessionRestorePolicy: "eager" });
   });
 
   it("normalizes malformed persisted settings", () => {
@@ -69,7 +79,7 @@ describe("generalSettings", () => {
         featureTipsEnabled: true,
         starNagEnabled: true,
       });
-      expect(JSON.parse(localStorage.getItem(GENERAL_SETTINGS_STORAGE_KEY) ?? "null")).toEqual(updated);
+      expect(JSON.parse(localStorage.getItem(GENERAL_SETTINGS_STORAGE_KEY) ?? "null")).toMatchObject(updated);
       expect(observed).toEqual(updated);
       expect(loadGeneralSettings()).toEqual(updated);
     } finally {
@@ -78,8 +88,8 @@ describe("generalSettings", () => {
   });
 
   it("resets settings back to default", () => {
-    saveGeneralSettings({ confirmCloseTab: true, sessionRestorePolicy: "eager" });
-    expect(loadGeneralSettings().confirmCloseTab).toBe(true);
+    saveGeneralSettings({ confirmCloseTab: false, sessionRestorePolicy: "eager" });
+    expect(loadGeneralSettings().confirmCloseTab).toBe(false);
 
     const reset = resetGeneralSettings();
     expect(reset).toEqual(DEFAULT_GENERAL_SETTINGS);

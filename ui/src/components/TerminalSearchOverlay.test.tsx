@@ -91,6 +91,7 @@ describe("TerminalSearchOverlay native session search", () => {
         sessionId: "backend-term-1",
         query: "error",
         caseSensitive: false,
+        regex: false,
       });
     });
 
@@ -115,6 +116,7 @@ describe("TerminalSearchOverlay native session search", () => {
         sessionId: "backend-term-1",
         query: "error",
         caseSensitive: false,
+        regex: false,
       });
     });
 
@@ -150,6 +152,55 @@ describe("TerminalSearchOverlay native session search", () => {
     await waitFor(() => {
       expect(screen.getByText("0/0")).toBeInTheDocument();
     });
+  });
+
+  it("reruns the query with the case and regex toggles and reports a broken pattern", async () => {
+    // Stands in for the native search: same flags, same typed refusal.
+    const lines = ["Error 42", "error 7", "err.r"];
+    tauriCoreMocks.invoke.mockImplementation(async (cmd: string, args?: any) => {
+      if (cmd !== "cmd_native_terminal_search") return undefined;
+      const source = args.regex ? args.query : args.query.replace(/[.\\+()]/g, "\\$&");
+      let pattern: RegExp;
+      try {
+        pattern = new RegExp(source, args.caseSensitive ? "" : "i");
+      } catch {
+        throw { code: "INVALID_ARGUMENT", message: "Invalid search pattern", details: {} };
+      }
+      const matches = lines.flatMap((line, row) => (pattern.test(line) ? [{ row, startCol: 0, endCol: 4 }] : []));
+      return { matches, totalMatches: matches.length };
+    });
+    render(<TerminalSearchOverlay sessionId="backend-term-1" onClose={vi.fn()} />);
+    const input = screen.getByTestId("terminal-search-input");
+    const matchCase = screen.getByRole("button", { name: "Match case" });
+    const useRegex = screen.getByRole("button", { name: "Use regular expression" });
+    expect(matchCase).toHaveAttribute("aria-pressed", "false");
+    expect(useRegex).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.change(input, { target: { value: "error" } });
+    expect(await screen.findByText("1/2")).toBeInTheDocument();
+    fireEvent.click(matchCase);
+    expect(await screen.findByText("1/1")).toBeInTheDocument();
+    expect(matchCase).toHaveAttribute("aria-pressed", "true");
+    expect(input).toHaveFocus();
+
+    fireEvent.click(matchCase);
+    fireEvent.change(input, { target: { value: "err.r" } });
+    expect(await screen.findByText("1/1")).toBeInTheDocument();
+    fireEvent.click(useRegex);
+    expect(await screen.findByText("1/3")).toBeInTheDocument();
+    expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_native_terminal_search", {
+      sessionId: "backend-term-1",
+      query: "err.r",
+      caseSensitive: false,
+      regex: true,
+    });
+
+    fireEvent.change(input, { target: { value: "(" } });
+    expect(await screen.findByText("Invalid regex")).toBeInTheDocument();
+    // The same text is a fine literal query.
+    fireEvent.click(useRegex);
+    expect(await screen.findByText("0/0")).toBeInTheDocument();
+    expect(screen.queryByText("Invalid regex")).not.toBeInTheDocument();
   });
 
   it("parses snake_case DTO matches gracefully", async () => {

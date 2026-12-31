@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SystemPermissionsStatus } from "../../lib/types";
+import { getActiveTerminalProfile, loadTerminalProfiles } from "../../lib/terminalProfiles";
 import { TerminalSection } from "./TerminalSection";
 
 const mockTauri = vi.hoisted(() => ({
@@ -35,7 +36,10 @@ beforeEach(() => {
   mockTauri.getSystemPermissionsStatus.mockImplementation(() => new Promise(() => {}));
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 
 describe("TerminalSection", () => {
   const defaultProps = {
@@ -49,6 +53,51 @@ describe("TerminalSection", () => {
     onOptionAsAlt: vi.fn(),
     onUseImported: vi.fn(),
   };
+
+  it("creates, edits, switches and deletes a terminal profile", () => {
+    render(<TerminalSection {...defaultProps} />);
+    fireEvent.click(screen.getByRole("button", { name: "New profile" }));
+
+    const edit = (label: string, value: string) => {
+      const field = screen.getByLabelText(label);
+      fireEvent.change(field, { target: { value } });
+      fireEvent.blur(field);
+    };
+    edit("Profile name", "Work");
+    edit("Start folder", "packages/app");
+    edit("Environment variables", "NODE_ENV=development");
+    edit("Background", "#101418");
+    const work = getActiveTerminalProfile();
+    expect(work).toMatchObject({
+      name: "Work",
+      cwd: "packages/app",
+      env: { NODE_ENV: "development" },
+      colors: { background: "#101418", foreground: null },
+    });
+
+    const picker = screen.getByLabelText("Profile in use");
+    fireEvent.change(picker, { target: { value: "" } });
+    expect(getActiveTerminalProfile()).toBeNull();
+    expect(screen.queryByLabelText("Profile name")).toBeNull();
+
+    fireEvent.change(picker, { target: { value: work!.id } });
+    expect(screen.getByLabelText("Profile name")).toHaveValue("Work");
+    fireEvent.click(screen.getByRole("button", { name: "Delete profile" }));
+    expect(loadTerminalProfiles()).toMatchObject({ activeProfileId: null, profiles: [] });
+  });
+
+  it("refuses a start folder outside the worktree and a line that is not a variable", () => {
+    render(<TerminalSection {...defaultProps} />);
+    fireEvent.click(screen.getByRole("button", { name: "New profile" }));
+
+    for (const [label, value] of [["Start folder", "../elsewhere"], ["Environment variables", "A=1\nnope"]]) {
+      const field = screen.getByLabelText(label);
+      fireEvent.change(field, { target: { value } });
+      fireEvent.blur(field);
+      expect(field).toHaveAttribute("aria-invalid", "true");
+    }
+    expect(getActiveTerminalProfile()).toMatchObject({ cwd: null, env: {} });
+  });
 
   it("renders Scrollback control and commits changes on blur or Enter", () => {
     const onScrollback = vi.fn();
@@ -127,6 +176,24 @@ describe("TerminalSection", () => {
       "aria-checked",
       "false",
     );
+  });
+
+  it("shows copy on select on, scroll on output off, and reports changes to each", () => {
+    const onCopyOnSelect = vi.fn();
+    const onScrollOnOutput = vi.fn();
+    render(
+      <TerminalSection {...defaultProps} onCopyOnSelect={onCopyOnSelect} onScrollOnOutput={onScrollOnOutput} />,
+    );
+
+    const copyOnSelect = screen.getByRole("switch", { name: /copy on select/i });
+    expect(copyOnSelect).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(copyOnSelect);
+    expect(onCopyOnSelect).toHaveBeenCalledExactlyOnceWith(false);
+
+    const scrollOnOutput = screen.getByRole("switch", { name: /scroll to bottom on output/i });
+    expect(scrollOnOutput).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(scrollOnOutput);
+    expect(onScrollOnOutput).toHaveBeenCalledExactlyOnceWith(true);
   });
 
   it("buffers font family changes and commits only on blur or Enter", () => {
@@ -230,6 +297,99 @@ describe("TerminalSection", () => {
 
     const customInput = screen.getByLabelText(/custom shell path/i);
     expect(customInput).toHaveValue("/opt/homebrew/bin/nu");
+  });
+
+  it("renders the appearance controls and reports each change", () => {
+    const onCursorStyle = vi.fn();
+    const onCursorBlink = vi.fn();
+    const onLigatures = vi.fn();
+    const onPadding = vi.fn();
+    const onBackgroundOpacity = vi.fn();
+    render(
+      <TerminalSection
+        {...defaultProps}
+        cursorStyle="block"
+        cursorBlink={false}
+        ligatures={false}
+        padding={4}
+        backgroundOpacity={0.9}
+        onCursorStyle={onCursorStyle}
+        onCursorBlink={onCursorBlink}
+        onLigatures={onLigatures}
+        onPadding={onPadding}
+        onBackgroundOpacity={onBackgroundOpacity}
+      />,
+    );
+
+    const cursorStyle = screen.getByLabelText(/cursor style/i);
+    expect(cursorStyle).toHaveValue("block");
+    fireEvent.change(cursorStyle, { target: { value: "underline" } });
+    expect(onCursorStyle).toHaveBeenCalledExactlyOnceWith("underline");
+
+    const cursorBlink = screen.getByRole("switch", { name: /blinking cursor/i });
+    expect(cursorBlink).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(cursorBlink);
+    expect(onCursorBlink).toHaveBeenCalledExactlyOnceWith(true);
+
+    const ligatures = screen.getByRole("switch", { name: /ligatures/i });
+    expect(ligatures).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(ligatures);
+    expect(onLigatures).toHaveBeenCalledExactlyOnceWith(true);
+
+    const padding = screen.getByLabelText(/^padding$/i);
+    expect(padding).toHaveValue(4);
+    fireEvent.change(padding, { target: { value: "16" } });
+    fireEvent.blur(padding);
+    expect(onPadding).toHaveBeenCalledExactlyOnceWith(16);
+
+    const opacity = screen.getByLabelText(/background opacity/i);
+    expect(opacity).toHaveValue(0.9);
+    fireEvent.change(opacity, { target: { value: "0.75" } });
+    fireEvent.blur(opacity);
+    expect(onBackgroundOpacity).toHaveBeenCalledExactlyOnceWith(0.75);
+  });
+
+  it("clamps padding and opacity to their supported ranges", () => {
+    const onPadding = vi.fn();
+    const onBackgroundOpacity = vi.fn();
+    render(
+      <TerminalSection
+        {...defaultProps}
+        padding={0}
+        backgroundOpacity={1}
+        onPadding={onPadding}
+        onBackgroundOpacity={onBackgroundOpacity}
+      />,
+    );
+
+    const padding = screen.getByLabelText(/^padding$/i);
+    fireEvent.change(padding, { target: { value: "128" } });
+    fireEvent.blur(padding);
+    expect(onPadding).toHaveBeenCalledExactlyOnceWith(64);
+
+    const opacity = screen.getByLabelText(/background opacity/i);
+    fireEvent.change(opacity, { target: { value: "0.05" } });
+    fireEvent.blur(opacity);
+    expect(onBackgroundOpacity).toHaveBeenCalledExactlyOnceWith(0.2);
+  });
+
+  it("warns about Ghostty keys Ferryx cannot honor", () => {
+    render(
+      <TerminalSection
+        {...defaultProps}
+        unsupportedGhosttyKeys={["window-padding-x", "font-feature"]}
+      />,
+    );
+
+    const warning = screen.getByRole("alert");
+    expect(warning).toHaveTextContent(/cannot honor these Ghostty keys/);
+    expect(warning).toHaveTextContent("window-padding-x, font-feature");
+  });
+
+  it("shows no unsupported-key warning when every imported key is honored", () => {
+    render(<TerminalSection {...defaultProps} unsupportedGhosttyKeys={[]} />);
+
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 

@@ -307,6 +307,58 @@ describe("TerminalSplitView group and pane rendering", () => {
     expect(horizontalLine?.querySelector('[data-divider-hit-area="true"]')).toHaveClass("-inset-y-1");
   });
 
+  describe("running an agent from a pane", () => {
+    const agents = [
+      { name: "claude", command: "claude", args: "--model 'big one'" },
+      { name: "codex", command: "codex", args: "" },
+      { name: "aider", command: "aider", args: "", available: false },
+      { name: "custom", command: " ", args: "" },
+    ];
+    const renderPanes = (offered: typeof agents | undefined) => {
+      const onSplitPane = vi.fn();
+      render(
+        <TerminalSplitView
+          layout={splitLayout()}
+          sessions={splitSessions()}
+          agents={offered}
+          defaultAgentId="codex"
+          onSplitPane={onSplitPane}
+        />,
+      );
+      return onSplitPane;
+    };
+
+    it("lists the launchable agents, default first, behind a visible toolbar button and starts one beside that pane", () => {
+      const onSplitPane = renderPanes(agents);
+      fireEvent.click(screen.getAllByRole("button", { name: "Run agent here" })[1]);
+
+      expect(nativeMenu.lastCall?.items.map((item) => item.label)).toEqual(["Codex (Default)", "Claude"]);
+      clickNativeMenuItem("agent:claude");
+      expect(onSplitPane).toHaveBeenCalledExactlyOnceWith("tab-1", "leaf-2", "horizontal", {
+        startup: { kind: "agentLaunch", command: "claude", args: ["--model", "big one"] },
+      });
+    });
+
+    it("offers the same agents in the pane's context menu", () => {
+      const onSplitPane = renderPanes(agents);
+      fireEvent.contextMenu(screen.getAllByTestId("pane-toolbar")[0]);
+
+      const submenu = nativeMenu.lastCall?.items.find((item) => item.label === "Run Agent Here");
+      expect((submenu?.items as Array<{ id: string }>).map((item) => item.id)).toEqual(["agent:codex", "agent:claude"]);
+      nativeMenu.lastCall?.onAction("agent:codex");
+      expect(onSplitPane).toHaveBeenCalledExactlyOnceWith("tab-1", "leaf-1", "horizontal", {
+        startup: { kind: "agentLaunch", command: "codex", args: [] },
+      });
+    });
+
+    it("shows no entry when no agent can be launched", () => {
+      renderPanes(agents.slice(2));
+      expect(screen.queryByRole("button", { name: "Run agent here" })).toBeNull();
+      fireEvent.contextMenu(screen.getAllByTestId("pane-toolbar")[0]);
+      expect(nativeMenu.lastCall?.items.some((item) => item.label === "Run Agent Here")).toBe(false);
+    });
+  });
+
   it("dispatches terminal-pane split actions from pane toolbar buttons", () => {
     const onSplitPane = vi.fn();
     render(

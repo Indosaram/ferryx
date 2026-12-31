@@ -1,5 +1,6 @@
 import type { ShortcutOverrides } from "../../lib/shortcutOverrides";
 import type { ShortcutActionId, ShortcutBinding, ShortcutPreset } from "../../lib/shortcuts";
+import type { TerminalCursorStyle } from "../../lib/terminalSettings";
 
 export type SectionId =
   | "account"
@@ -27,6 +28,15 @@ export interface TerminalSectionProps {
   scrollback?: number;
   scrollbackCompression?: boolean;
   persistScrollbackAcrossReboots?: boolean;
+  copyOnSelect?: boolean;
+  scrollOnOutput?: boolean;
+  cursorStyle?: TerminalCursorStyle;
+  cursorBlink?: boolean;
+  ligatures?: boolean;
+  padding?: number;
+  backgroundOpacity?: number;
+  /** Keys in the user's Ghostty config that Ferryx cannot honor. */
+  unsupportedGhosttyKeys?: string[];
   source: string;
   sourcePath: string | null;
   onFontFamily: (fontFamily: string) => void;
@@ -36,6 +46,13 @@ export interface TerminalSectionProps {
   onScrollback?: (scrollback: number) => void;
   onScrollbackCompression?: (enabled: boolean) => void;
   onPersistScrollbackAcrossReboots?: (enabled: boolean) => void;
+  onCopyOnSelect?: (enabled: boolean) => void;
+  onScrollOnOutput?: (enabled: boolean) => void;
+  onCursorStyle?: (style: TerminalCursorStyle) => void;
+  onCursorBlink?: (enabled: boolean) => void;
+  onLigatures?: (enabled: boolean) => void;
+  onPadding?: (padding: number) => void;
+  onBackgroundOpacity?: (opacity: number) => void;
   onUseImported: () => void;
 }
 

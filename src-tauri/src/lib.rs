@@ -2207,8 +2207,10 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                             event.event.as_str(),
                             crate::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL
                                 | crate::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION
+                                | crate::daemon::protocol::DAEMON_EVENT_COMMAND_FINISHED
                                 | crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA
                                 | crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED
+                                | crate::daemon::protocol::DAEMON_EVENT_SESSION_EXITED
                                 | crate::daemon::server::SUPERVISOR_PANEL_EVENT
                                 | crate::vault::broker_host::VAULT_APPROVALS_EVENT
                         ) {
@@ -3317,6 +3319,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         ipc::daemon_update::cmd_daemon_update_pending_status,
         ipc::daemon_update::cmd_daemon_restart_previous_terminals,
         ipc::daemon_update::cmd_daemon_supervision_status,
+        ipc::diagnostic_bundle::cmd_diagnostics_export,
         ipc::agent_integration::cmd_agent_integration_set,
         ipc::agent_integration::cmd_agent_guard_get,
         ipc::agent_integration::cmd_agent_guard_set,

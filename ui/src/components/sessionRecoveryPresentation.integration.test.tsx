@@ -335,7 +335,7 @@ describe("Session recovery presentation cross-flow integration matrix", () => {
       if (transport === "ssh") {
         expect(screen.getByRole("heading", { name: "Remote session exited" })).toBeInTheDocument();
       } else {
-        expect(screen.getByRole("heading", { name: "Shell exited" })).toBeInTheDocument();
+        expect(screen.getByRole("heading", { name: "Shell exited, reason unknown" })).toBeInTheDocument();
       }
 
       // Verify no automatic retry button is rendered for confirmed exits

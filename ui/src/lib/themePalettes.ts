@@ -1598,7 +1598,47 @@ export type TerminalThemePalette = Readonly<{
   selectionBackground: string;
 }>;
 
-/** Native terminal colors must be opaque: composite every authored alpha onto canvas. */
+/** WCAG 2.1 SC 1.4.3 AA floor for body text against its background. */
+export const TERMINAL_BODY_TEXT_MIN_CONTRAST = 4.5;
+
+/** Contrast ratio of the palette's body text (foreground on background), or null on invalid hex. */
+export function terminalPaletteContrastRatio(palette: Pick<TerminalThemePalette, "background" | "foreground">): number | null {
+  const background = parseColorToRgb(palette.background);
+  const foreground = parseColorToRgb(palette.foreground);
+  if (!background || !foreground) return null;
+  return contrastRatio(foreground, background);
+}
+
+/**
+ * Foreground that keeps body text readable: the theme's own foreground when it meets the AA
+ * floor, otherwise a mix of it towards whichever of black or white reads best on the background,
+ * stepped until the floor is met. Never changes the background.
+ */
+export function ensureTerminalPaletteContrast(
+  palette: TerminalThemePalette,
+  minContrast: number = TERMINAL_BODY_TEXT_MIN_CONTRAST,
+): TerminalThemePalette {
+  const background = parseColorToRgb(palette.background);
+  const foreground = parseColorToRgb(palette.foreground);
+  if (!background || !foreground) return palette;
+  if (contrastRatio(foreground, background) >= minContrast) return palette;
+  const black: ThemeRgbColor = { r: 0, g: 0, b: 0 };
+  const white: ThemeRgbColor = { r: 255, g: 255, b: 255 };
+  const target =
+    contrastRatio(black, background) >= contrastRatio(white, background) ? black : white;
+  for (let step = 1; step <= 20; step++) {
+    const candidate = rgbToHex(mixRgb(foreground, target, step / 20));
+    if (contrastRatio(parseColorToRgb(candidate)!, background) >= minContrast) {
+      return { ...palette, foreground: candidate };
+    }
+  }
+  return { ...palette, foreground: rgbToHex(target) };
+}
+
+/**
+ * The palette the t3code theme authored: roles mapped 1:1, composited opaque onto canvas.
+ * Readability is not adjusted here; `ensureTerminalPaletteContrast` applies the contrast floor.
+ */
 export function themeColorsToTerminalPalette(colors: ThemeColors): TerminalThemePalette {
   const canvas = parseThemeColor(colors.canvas)!;
   const solid = (value: string) => {

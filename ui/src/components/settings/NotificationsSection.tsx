@@ -39,6 +39,7 @@ import {
   requestNotificationPermission,
 } from "../../lib/tauri";
 import type { NotificationPermissionStatus } from "../../lib/types";
+import { showPermissionPreGuidance } from "../../lib/permissionPreGuidance";
 import { toastError } from "../../lib/toastError";
 import { plainError, type PlainError } from "../../lib/userFacingError";
 
@@ -526,6 +527,7 @@ export function NotificationsSection() {
     const preClickAuth = auth;
     setRequestNotice(null);
     try {
+      showPermissionPreGuidance("notifications", { repeat: preClickAuth === "denied" });
       const result = await requestNotificationPermission();
       await refreshPermission();
       if (result?.error) {
@@ -599,6 +601,7 @@ export function NotificationsSection() {
     try {
       let result = await probeNotificationDelivery(true, settings.customSoundId === "system" ? "system" : "silent");
       if (result?.outcome === "permission-required") {
+        showPermissionPreGuidance("notifications");
         const requested = await requestNotificationPermission();
         if (requested?.error) {
           await refreshPermission();
@@ -827,6 +830,20 @@ export function NotificationsSection() {
             disabled={!settings.enabled}
             onCheckedChange={(checked) =>
               updateSettings({ oscNotifications: checked })
+            }
+          />
+        </SettingRow>
+
+        <SettingRow
+          label="Finished Commands"
+          description="Notify when a command that ran for 10 seconds or more ends in a terminal you are not watching. The shell must have shell integration (OSC 133) turned on."
+        >
+          <Switch
+            aria-label="Finished Commands"
+            checked={settings.notifyOnFinish}
+            disabled={!settings.enabled}
+            onCheckedChange={(checked) =>
+              updateSettings({ notifyOnFinish: checked })
             }
           />
         </SettingRow>

@@ -14,6 +14,8 @@ import {
   resetNativeTerminalLifecycleForTest,
 } from "../lib/nativeTerminalLifecycle";
 import { attachNativeTerminalRebind, terminalEventBus } from "../lib/terminalEvents";
+import { TERMINAL_PROMPT_JUMP_EVENT } from "../lib/terminalPromptJump";
+import { saveTerminalSettings } from "../lib/terminalSettings";
 import { useShortcuts } from "../lib/shortcuts";
 import * as shortcutsModule from "../lib/shortcuts";
 import {
@@ -2517,6 +2519,44 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       ]);
       expect(actions[1]?.position).toEqual({ x: 42, y: 6 });
     });
+  });
+
+  it.each([
+    { copyOnSelect: true, selectionFinished: true, copies: 1 },
+    { copyOnSelect: false, selectionFinished: true, copies: 0 },
+    // A plain click leaves no selection behind.
+    { copyOnSelect: true, selectionFinished: false, copies: 0 },
+  ])("copies $copies time(s) on release with copyOnSelect=$copyOnSelect, selectionFinished=$selectionFinished", async ({
+    copyOnSelect,
+    selectionFinished,
+    copies,
+  }) => {
+    saveTerminalSettings({ copyOnSelect });
+    onTestFinished(() => localStorage.clear());
+    let finishRelease: ((receipt: unknown) => void) | undefined;
+    const release = new Promise((resolve) => {
+      finishRelease = resolve;
+    });
+    tauriCoreMocks.invoke.mockImplementation(async (cmd, args) =>
+      cmd === "cmd_native_terminal_mouse" && args.event.action === "Release" ? release : undefined,
+    );
+    const callsOf = (cmd: string) => tauriCoreMocks.invoke.mock.calls.filter(([command]) => command === cmd);
+    const { getByTestId } = await renderNative(
+      <NativeTerminalPane sessionId="term-session-1" session={createSession("term-session-1")} />,
+    );
+
+    fireEvent.pointerDown(getByTestId("native-terminal-pane"), { button: 0, pointerId: 3, clientX: 24, clientY: 36 });
+    fireEvent.pointerUp(window, { button: 0, pointerId: 3, clientX: 72, clientY: 36 });
+    await waitFor(() =>
+      expect(callsOf("cmd_native_terminal_mouse").map(([, args]) => args.event.action)).toContain("Release"),
+    );
+    expect(callsOf("cmd_native_terminal_copy_selection")).toHaveLength(0);
+
+    await act(async () => {
+      finishRelease!({ mouseTrackingEnabled: false, selectionFinished });
+      await release;
+    });
+    expect(callsOf("cmd_native_terminal_copy_selection")).toHaveLength(copies);
   });
 
   it("sends typed native focus and blur intent through IPC", () => {
@@ -5435,6 +5475,28 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       behavior: { type: "delta", rows: -3 },
       wheel: { position: { x: -10, y: -20 }, modifiers: { shift: false, ctrl: false, alt: false, superKey: false, capsLock: false, numLock: false } },
     });
+  });
+
+  it("jumps between shell prompts only in the pane the event names", async () => {
+    const session = createSession("term-session-prompts");
+    await renderNative(<NativeTerminalPane sessionId="term-session-prompts" session={session} />);
+    const jump = (sessionId: string, delta: number) => act(async () => {
+      window.dispatchEvent(new CustomEvent(TERMINAL_PROMPT_JUMP_EVENT, { detail: { sessionId, delta } }));
+    });
+    const scrollCalls = () => tauriCoreMocks.invoke.mock.calls
+      .filter(([command]) => command === "cmd_native_terminal_scroll")
+      .map(([, args]) => args);
+    tauriCoreMocks.invoke.mockClear();
+
+    await jump("another-session", -1);
+    expect(scrollCalls()).toEqual([]);
+
+    await jump("term-session-prompts", -1);
+    await jump("term-session-prompts", 1);
+    expect(scrollCalls()).toEqual([
+      { sessionId: "term-session-prompts", behavior: { type: "prompt", delta: -1 } },
+      { sessionId: "term-session-prompts", behavior: { type: "prompt", delta: 1 } },
+    ]);
   });
 
   it("shows, repositions, and drags the native scrollback thumb", async () => {

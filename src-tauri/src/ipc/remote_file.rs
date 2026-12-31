@@ -128,7 +128,7 @@ fn is_paired_workspace(workspace_id: &str) -> bool {
 }
 
 #[cfg(feature = "desktop")]
-fn resolve_download_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, IpcError> {
+pub(super) fn resolve_download_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, IpcError> {
     app.path()
         .download_dir()
         .or_else(|_| app.path().app_cache_dir())

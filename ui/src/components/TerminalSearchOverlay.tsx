@@ -1,8 +1,9 @@
-import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
+import { CaseSensitive, ChevronDown, ChevronUp, Regex, Search, X } from "lucide-react";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
-import { loadPairedHistory, onNativeTerminalHistoryRebuilt, scrollNativeTerminal } from "../lib/tauri";
+import { cn } from "../lib/cn";
+import { loadPairedHistory, onNativeTerminalHistoryRebuilt, scrollNativeTerminal, toIpcError } from "../lib/tauri";
 import { TERMINAL_SEARCH_DOCK_HEIGHT } from "../lib/terminalSearchLayout";
 import { IconButton } from "./ui/IconButton";
 
@@ -56,6 +57,9 @@ function parseSearchResponse(raw: unknown): NativeTerminalSearchMatch[] {
   return [];
 }
 
+const toggleClass = (pressed: boolean) =>
+  cn("size-5 rounded p-0", pressed ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground");
+
 export function TerminalSearchOverlay({
   docked = false,
   sessionId,
@@ -63,6 +67,9 @@ export function TerminalSearchOverlay({
   onFocusTerminal,
 }: TerminalSearchOverlayProps) {
   const [query, setQuery] = useState("");
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [regex, setRegex] = useState(false);
+  const [invalidRegex, setInvalidRegex] = useState(false);
   const [resultIndex, setResultIndex] = useState<number | null>(null);
   const [resultCount, setResultCount] = useState<number | null>(null);
   const [nativeMatches, setNativeMatches] = useState<NativeTerminalSearchMatch[]>([]);
@@ -93,6 +100,7 @@ export function TerminalSearchOverlay({
   // distance from the last one and the terminal does not scroll.
   const performNativeSearch = useCallback((searchQuery: string, refresh = false) => {
     const seq = ++requestSeq.current;
+    setInvalidRegex(false);
     if (!sessionId || !isTauri() || !searchQuery) {
       setResultIndex(null);
       setResultCount(searchQuery ? 0 : null);
@@ -103,7 +111,8 @@ export function TerminalSearchOverlay({
     void invoke<NativeTerminalSearchResult | Array<[number, number, number]>>("cmd_native_terminal_search", {
       sessionId,
       query: searchQuery,
-      caseSensitive: false,
+      caseSensitive,
+      regex,
     })
       .then((response) => {
         if (seq !== requestSeq.current) return;
@@ -129,18 +138,19 @@ export function TerminalSearchOverlay({
           setResultIndex(null);
         }
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (seq !== requestSeq.current) return;
+        setInvalidRegex(regex && toIpcError(error).code === "INVALID_ARGUMENT");
         shownRef.current = null;
         setNativeMatches([]);
         setResultCount(0);
         setResultIndex(null);
       });
-  }, [sessionId]);
+  }, [caseSensitive, regex, sessionId]);
 
-  // On session change (and initial mount) drop any counts/matches tied to the
-  // previous session, invalidate its in-flight request, and re-run the current
-  // query against the new session so the counter never shows stale results.
+  // On session or toggle change (and initial mount) drop any counts/matches tied to
+  // the previous search, invalidate its in-flight request, and re-run the current
+  // query so the counter never shows stale results.
   useEffect(() => {
     requestSeq.current += 1;
     shownRef.current = null;
@@ -224,6 +234,7 @@ export function TerminalSearchOverlay({
       // cannot repopulate counts/matches.
       requestSeq.current += 1;
       shownRef.current = null;
+      setInvalidRegex(false);
       setResultIndex(null);
       setResultCount(null);
       setNativeMatches([]);
@@ -270,7 +281,7 @@ export function TerminalSearchOverlay({
         }
       }}
     >
-      <div className="relative flex items-center">
+      <div className="relative flex min-w-0 items-center">
         <Search className="pointer-events-none absolute left-2 size-3 text-muted-foreground" />
         <input
           ref={inputRef}
@@ -281,12 +292,45 @@ export function TerminalSearchOverlay({
           value={query}
           onChange={(e) => handleQueryChange(e.target.value)}
           onKeyDown={handleKeyDown}
-          className="h-6 w-44 rounded border border-border bg-background pl-6 pr-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
+          className="h-6 w-44 min-w-0 rounded border border-border bg-background pl-6 pr-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
         />
       </div>
+      <IconButton
+        label="Match case"
+        aria-pressed={caseSensitive}
+        size="sm"
+        className={toggleClass(caseSensitive)}
+        onClick={() => {
+          setCaseSensitive((on) => !on);
+          inputRef.current?.focus();
+        }}
+      >
+        <CaseSensitive className="size-3" />
+      </IconButton>
+      <IconButton
+        label="Use regular expression"
+        aria-pressed={regex}
+        size="sm"
+        className={toggleClass(regex)}
+        onClick={() => {
+          setRegex((on) => !on);
+          inputRef.current?.focus();
+        }}
+      >
+        <Regex className="size-3" />
+      </IconButton>
       {resultCount !== null && query.length > 0 ? (
-        <span className="px-1 font-mono text-[10px] text-muted-foreground">
-          {resultCount === 0 ? "0/0" : `${(resultIndex ?? 0) + 1}/${resultCount}`}
+        <span
+          className={cn(
+            "whitespace-nowrap px-1 font-mono text-[10px]",
+            invalidRegex ? "text-destructive" : "text-muted-foreground",
+          )}
+        >
+          {invalidRegex
+            ? "Invalid regex"
+            : resultCount === 0
+              ? "0/0"
+              : `${(resultIndex ?? 0) + 1}/${resultCount}`}
         </span>
       ) : null}
       <IconButton

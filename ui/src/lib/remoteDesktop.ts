@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { RD_IME_MODE_STORAGE_KEY, RD_REMAP_CMD_TO_CTRL_STORAGE_KEY } from "./storageKeys";
 import { toIpcError } from "./tauri";
 import type { StructuredIpcError } from "./types";
 import { userFacingError } from "./userFacingError";
@@ -886,8 +887,7 @@ export function classifyWheelEvent(
 
 export type RdImeMode = "local" | "remote";
 
-export const RD_REMAP_CMD_TO_CTRL_STORAGE_KEY = "ferryx.rd.remapCmdToCtrl";
-export const RD_IME_MODE_STORAGE_KEY = "ferryx.rd.imeMode";
+export { RD_IME_MODE_STORAGE_KEY, RD_REMAP_CMD_TO_CTRL_STORAGE_KEY };
 
 export type RdInputPreferences = {
   remapCmdToCtrl: boolean;

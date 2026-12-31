@@ -32,6 +32,10 @@ const CODE_COPY: Record<string, CodeCopy> = {
   ACCOUNT_UNAVAILABLE: { message: "Your account can't be checked right now.", hint: "Try again in a few minutes." },
   UNAUTHORIZED: { message: "You were signed out.", hint: "Sign in again to continue." },
   FORBIDDEN: { message: "This account can't open that.", hint: "Check you're signed in with the right account." },
+  SESSION_NOT_GRANTED_TO_DEVICE: {
+    message: "This device isn't allowed to open that terminal.",
+    hint: "On the desktop, open the terminal you want to share, or approve this device under Settings > Remote, then try again.",
+  },
   MAIL_FAILED: { message: "We couldn't send the sign-in email.", hint: "Check the address and try again." },
   INVALID_EMAIL: { message: "That email address doesn't look right." },
   RATE_LIMITED: { message: "Too many attempts.", hint: "Wait a minute and try again." },

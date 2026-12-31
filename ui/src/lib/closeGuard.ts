@@ -37,8 +37,8 @@ export type CloseAssessment =
 
 type AssessmentContext = {
   state: WorkspaceState;
-  /** `true` when the user enabled "always confirm closing a tab". */
-  confirmAlways: boolean;
+  /** Whether closing a single tab or pane that still runs a session asks first (on by default). */
+  confirmSinglePane: boolean;
   runningSessionIds: ReadonlySet<string>;
   labelForTab: (tabId: string) => string;
 };
@@ -85,10 +85,7 @@ function sessionsForTarget(
   runningSessionIds: ReadonlySet<string>,
 ): TerminalSession[] {
   if (target.kind === "tab") return getLiveSessionsForTab(state, target.tabId);
-  // A split pane is closed without a prompt, exactly as the previous handler did: only a
-  // single-leaf tab (whose pane close is really a tab close) was ever gated.
   if (target.kind === "pane") {
-    if (getTabLayoutById(state, target.tabId)?.root.type !== "leaf") return [];
     const owned = ownedSessionsForTarget(state, target);
     const running = owned.filter((session) => runningSessionIds.has(session.id));
     if (running.length > 0) return running;
@@ -112,8 +109,10 @@ function ownedSessionsForTarget(state: WorkspaceState, target: CloseTarget): Ter
   };
   if (target.kind === "tab") return leafSessions(target.tabId);
   if (target.kind === "pane") {
-    if (getTabLayoutById(state, target.tabId)?.root.type !== "leaf") return [];
-    return leafSessions(target.tabId);
+    const tabLayout = getTabLayoutById(state, target.tabId);
+    if (tabLayout?.root.type === "leaf") return leafSessions(target.tabId);
+    const session = state.sessions[tabLayout?.sessionIdsByLeafId?.[target.leafId] ?? ""];
+    return session ? [session] : [];
   }
   const batch: TerminalSession[] = [];
   for (const tabId of getCloseBatchTabIds(state, target.tabId, target.mode)) batch.push(...leafSessions(tabId));
@@ -136,8 +135,8 @@ function targetExists(state: WorkspaceState, target: CloseTarget): boolean {
 
 /**
  * Whether closing `target` removes at most a single pane (closing one leaf of a split, or
- * closing a tab that only has a single pane left). Whole multi-pane tabs and multi-tab batches
- * destroy several panes at once and keep the live-session / running-agent guard.
+ * closing a tab that only has a single pane left). The user may turn the question off for these;
+ * whole multi-pane tabs and multi-tab batches destroy several panes at once and always ask.
  */
 function isSinglePaneClose(state: WorkspaceState, target: CloseTarget): boolean {
   if (target.kind === "pane") return true;
@@ -148,7 +147,8 @@ function isSinglePaneClose(state: WorkspaceState, target: CloseTarget): boolean 
 }
 
 /**
- * Decides whether closing `target` needs the user's confirmation, and why.
+ * Decides whether closing `target` needs the user's confirmation, and why. Only a close that ends
+ * a live session or a running agent ever asks.
  *
  * The batch case deliberately assesses the union of every tab in the batch: sessions shared
  * between tabs inside the batch survive a per-tab assessment but are destroyed by the batch,
@@ -158,7 +158,7 @@ function isSinglePaneClose(state: WorkspaceState, target: CloseTarget): boolean 
  * precisely what was assessed rather than a re-derived guess.
  */
 export function assessClose(context: AssessmentContext, target: CloseTarget): CloseAssessment {
-  const { state, confirmAlways, runningSessionIds, labelForTab } = context;
+  const { state, confirmSinglePane, runningSessionIds, labelForTab } = context;
   // A pane close is dispatched even when nothing can happen, because the store owns that
   // decision; a tab or batch close short-circuits like the previous handler did.
   // An empty batch is the same no-op the store performs, so it is not a refusal.
@@ -179,12 +179,12 @@ export function assessClose(context: AssessmentContext, target: CloseTarget): Cl
   ) {
     return { decision: "close", target };
   }
-  if (!confirmAlways && isSinglePaneClose(state, target)) {
+  if (!confirmSinglePane && isSinglePaneClose(state, target)) {
     return { decision: "close", target };
   }
   const liveSessions = dedupeByBackend(sessionsForTarget(state, target, runningSessionIds));
   const runningAgentCount = countRunningAgents(ownedSessionsForTarget(state, target), runningSessionIds);
-  if (!confirmAlways && liveSessions.length === 0 && runningAgentCount === 0) {
+  if (liveSessions.length === 0 && runningAgentCount === 0) {
     return { decision: "close", target };
   }
   const tabCount = target.kind === "batch" ? getCloseBatchTabIds(state, target.tabId, target.mode).length : 1;

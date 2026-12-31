@@ -608,6 +608,8 @@ describe("Activity Bar shell integration", () => {
       native.newTerminalMenuHandler?.();
       fireEvent.keyDown(window, { key: "d", metaKey: true });
       fireEvent.keyDown(window, { key: "d", metaKey: true, shiftKey: true });
+      fireEvent.keyDown(window, { key: "c", metaKey: true, altKey: true });
+      fireEvent.keyDown(window, { key: "k", metaKey: true, shiftKey: true });
       fireEvent.keyDown(window, { key: "1", ctrlKey: true });
     });
     expect(workspace.splitPane).not.toHaveBeenCalled();

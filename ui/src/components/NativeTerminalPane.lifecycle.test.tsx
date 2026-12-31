@@ -493,11 +493,12 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
   });
 
   it.each([
-    ["exited", "Terminal process exited"],
-    ["daemonDisconnected", "Reconnecting…"],
-  ] as const)("shows a %s stream end as its own state until a reattach succeeds", async (cause, label) => {
+    ["exited", "Terminal process exited, reason unknown", {}],
+    ["exited", "Terminal process was killed by SIGTERM (signal 15)", { exitCode: 1, exitReason: { kind: "signalled", signal: 15 } }],
+    ["daemonDisconnected", "Reconnecting…", {}],
+  ] as const)("shows a %s stream end as its own state until a reattach succeeds: %s", async (cause, label, exit) => {
     // Given: the stream listener is registered and the first attach completed.
-    let ended: ((event: { payload: { sessionId: string; cause: string } }) => void) | undefined;
+    let ended: ((event: { payload: { sessionId: string; cause: string; exitReason?: unknown } }) => void) | undefined;
     const registered = deferred(); const attached = deferred(); const reattaching = deferred(); const reattach = deferred();
     let attaches = 0;
     tauriListen.mockImplementation(async (event, handler) => {
@@ -516,7 +517,7 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
       expect(view.queryByTestId("native-terminal-stream-ended")).toBeNull();
 
       // When: the stream ends with this cause and the reattach is still in flight.
-      await act(async () => { ended!({ payload: { sessionId: id, cause } }); await reattaching.promise; });
+      await act(async () => { ended!({ payload: { sessionId: id, cause, ...exit } }); await reattaching.promise; });
 
       // Then: the pane names the cause, and it is a status rather than the attach error banner.
       const state = view.getByTestId("native-terminal-stream-ended");
