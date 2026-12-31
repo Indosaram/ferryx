@@ -102,18 +102,38 @@ export async function resetMobilePushSeqLedger(grant: string): Promise<void> {
   await invoke<void>("cmd_mobile_reset_push_seq_ledger", { grant: trimmedGrant });
 }
 
-/** The "Phone alerts" tap: asks for permission (only here) and registers the APNs token. */
+function failureReason(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  if (typeof error === "object" && error !== null && "message" in error) return String(error.message);
+  return "";
+}
+
+async function refusalReason(res: Response): Promise<string> {
+  const body = (await res.text().catch(() => "")).trim().slice(0, 140);
+  return body || `the computer answered HTTP ${res.status}`;
+}
+
+/**
+ * The "Phone alerts" tap: asks for permission (only here) and registers the APNs token.
+ * `onFailure` gets the reason behind an `"error"` result, when there is one to name.
+ */
 export async function enablePhoneAlerts(
   request: PushRequest,
   preferences: PhoneAlertPreferences,
   hostId: string,
+  onFailure?: (reason: string) => void,
 ): Promise<PhoneAlertState> {
   if (!isMobileCompanion()) return "unsupported";
+  const fail = (reason: string): PhoneAlertState => {
+    if (reason) onFailure?.(reason);
+    return "error";
+  };
   let registration: NativePushRegistration | null;
   try {
     registration = await requestNativePushPermission();
-  } catch {
-    return "error";
+  } catch (error) {
+    return fail(failureReason(error));
   }
   if (!registration?.token) return "error";
 
@@ -122,8 +142,8 @@ export async function enablePhoneAlerts(
   if (cachedGrant !== null) {
     try {
       prefetchedSealKeyB64 = await ensureMobilePushSealKey(cachedGrant);
-    } catch {
-      return "error";
+    } catch (error) {
+      return fail(failureReason(error));
     }
     if (!prefetchedSealKeyB64) return "error";
   }
@@ -143,7 +163,7 @@ export async function enablePhoneAlerts(
       ? { token: registration.token, sandbox: registration.sandbox, ...preferences, sealKeyB64: prefetchedSealKeyB64 }
       : { token: registration.token, sandbox: registration.sandbox, ...preferences };
     const res = await request("/api/v1/push/apns", jsonPost(apnsBody));
-    if (!res.ok) return "error";
+    if (!res.ok) return fail(await refusalReason(res));
     apnsRegistered = true;
 
     const rawBody = await res.text().catch(() => "");
@@ -172,8 +192,9 @@ export async function enablePhoneAlerts(
         await resetMobilePushSeqLedger(grant);
         const sealRes = await request("/api/v1/push/seal-key", jsonPost({ sealKeyB64 }));
         if (!sealRes.ok) {
+          const reason = await refusalReason(sealRes);
           await rollbackApns();
-          return "error";
+          return fail(reason);
         }
         writeCachedPushGrant(hostId, grant);
       } else {
@@ -182,9 +203,9 @@ export async function enablePhoneAlerts(
     }
     localStorage.setItem(remotePhoneAlertsStorageKey(hostId), "1");
     return "enabled";
-  } catch {
+  } catch (error) {
     await rollbackApns();
-    return "error";
+    return fail(failureReason(error));
   }
 }
 

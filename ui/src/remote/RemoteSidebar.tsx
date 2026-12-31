@@ -973,6 +973,52 @@ function PhoneMachineProjects({ section, model, sidebar, query, dimmed }: {
 }
 
 /**
+ * One spinner for every computer still loading: centered while nothing is listed yet, a slim row
+ * under the list after that. Past the grace period it says so once and offers one Retry for all.
+ */
+function PhoneListLoading({ machineIds, fill, sidebar }: {
+  readonly machineIds: readonly string[];
+  readonly fill: boolean;
+  readonly sidebar: RemoteSidebarProps;
+}) {
+  const [attempt, setAttempt] = useState(0);
+  const stalled = useBoundedRead(`sidebar.sections:${attempt}`, false) === "stalled";
+  const actionClasses = "min-h-11 rounded-lg px-3 text-sm font-medium text-chat-foreground hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  return (
+    <div
+      data-testid="remote-sidebar-loading"
+      className={cn("flex flex-col items-center justify-center gap-2 px-8 text-center", fill ? "flex-1 py-16" : "py-5")}
+    >
+      <div role="status" aria-label="Loading worktrees" className="flex flex-col items-center gap-3">
+        <LoaderCircle aria-hidden="true" className={cn("animate-spin text-chat-foreground-tertiary motion-reduce:animate-none", fill ? "size-6" : "size-4")} />
+        {stalled ? <p className="text-sm text-chat-foreground-secondary">Loading worktrees is taking longer than expected.</p> : null}
+      </div>
+      {stalled ? (
+        <div className="flex flex-wrap justify-center gap-2">
+          {sidebar.onRetrySection ? (
+            <button
+              type="button"
+              className={actionClasses}
+              onClick={() => {
+                setAttempt((count) => count + 1);
+                for (const machineId of machineIds) sidebar.onRetrySection?.(machineId);
+              }}
+            >
+              Retry
+            </button>
+          ) : null}
+          {sidebar.onViewConnectionDetails && machineIds[0] !== undefined ? (
+            <button type="button" className={actionClasses} onClick={() => sidebar.onViewConnectionDetails?.(machineIds[0]!)}>
+              View connection details
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
  * The phone Worktrees home: one flat scroller of thread rows under project headings. Machines
  * that cannot be reached collapse into one Offline row at the bottom instead of inline cards.
  */
@@ -985,19 +1031,13 @@ function PhoneThreadList({ sections, sidebar, query }: {
   const offline = sections.filter(isOfflineSection);
   const reachable = sections.filter((section) => section.state !== "loading" && !isOfflineSection(section));
   const listed = reachable.filter(hasProjects);
-  const empty = reachable.length > 0 && listed.length === 0 && !sections.some((section) => section.state === "loading");
+  const loadingIds = sections.filter((section) => section.state === "loading").map((section) => section.machineId);
+  const empty = reachable.length > 0 && listed.length === 0 && loadingIds.length === 0;
 
   return (
     <>
       {sidebar.status}
       {sections.map((section) => {
-        if (section.state === "loading") {
-          return (
-            <section key={section.machineId} data-sidebar-boundary="true" data-testid="remote-sidebar-section" data-machine-id={section.machineId} aria-label={section.label}>
-              <SectionState section={section} sidebar={sidebar} />
-            </section>
-          );
-        }
         if (!listed.includes(section) || !section.model) return null;
         return (
           <section key={section.machineId} data-sidebar-boundary="true" data-testid="remote-sidebar-section" data-machine-id={section.machineId} aria-label={section.label} className="flex flex-col">
@@ -1024,6 +1064,7 @@ function PhoneThreadList({ sections, sidebar, query }: {
           </section>
         );
       })}
+      {loadingIds.length > 0 ? <PhoneListLoading machineIds={loadingIds} fill={listed.length === 0} sidebar={sidebar} /> : null}
       {empty ? (
         <div data-testid="remote-sidebar-empty" className="flex flex-1 flex-col items-center justify-center gap-1 px-8 py-16 text-center">
           <p className="text-[15px] font-medium text-chat-foreground">No projects yet</p>

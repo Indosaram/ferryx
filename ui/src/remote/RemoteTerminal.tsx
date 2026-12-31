@@ -6,7 +6,6 @@ import { reconnectingText } from "../lib/supervisorConnection";
 
 import {
   hasActiveModifier,
-  isSoftKeyboardOpen,
   MobileKeyDock,
   useSoftKeyboardOpen,
   NO_DOCK_MODIFIERS,
@@ -14,6 +13,7 @@ import {
   type DockModifiers,
   type TerminalInputMode,
 } from "../components/MobileKeyDock";
+import { isSoftKeyboardOpen } from "../lib/softKeyboard";
 import {
   getMigratedItem,
   REMOTE_KEEP_SCREEN_ON_STORAGE_KEY,

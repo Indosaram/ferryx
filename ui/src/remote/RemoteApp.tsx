@@ -1,6 +1,6 @@
 import { ChevronDown, LoaderCircle, MailPlus, Plus } from "lucide-react";
 import { turnWithoutHubContext } from "../lib/hubContext";
-import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Toaster } from "../components/ui/sonner";
 import { StopSupervisorDialog } from "../components/StopSupervisorDialog";
 import { createCoalescedRunner } from "./coalescedRunner";
@@ -43,6 +43,8 @@ import {
   setCachedDirectRoute,
   setHostTransportPreference,
 } from "../state/remoteHostStore";
+import { useSoftKeyboardOpen } from "../components/MobileKeyDock";
+import { subscribeSoftKeyboard, visibleViewport } from "../lib/softKeyboard";
 import { MobileHostDrawer } from "./MobileHostDrawer";
 import {
   contextName,
@@ -383,11 +385,12 @@ import { paneSelection, useRemotePaneMarks, WORKSPACE_VIEW_CAPABILITY } from "./
 import { AccountButton } from "./home/AccountButton";
 import { HOME_HEADER_ICON } from "./home/PhoneHomeHeader";
 import { optionForSession } from "./home/phoneHomeModel";
+import { PhoneHomeLayer } from "./home/PhoneHomeLayer";
 import { PhoneHomeView } from "./home/PhoneHomeView";
 import { SupervisorSessionStrip } from "./home/SupervisorSessionStrip";
 import { usePhoneChatPresence } from "./supervisorChat/phoneChatPresence";
 import { usePhoneNavigation } from "./home/usePhoneNavigation";
-import { edgeSwipeHostSupported, useEdgeSwipeBack } from "./home/useEdgeSwipeBack";
+import { edgeSwipeHostSupported, useEdgeSwipeBack, type EdgeSwipeUnderlay } from "./home/useEdgeSwipeBack";
 import { usePhoneSupervisor } from "./home/usePhoneSupervisor";
 import { usePhonePanel, type PanelActionResult, type PanelState } from "./supervisorPanel/usePhonePanel";
 import { usePhoneBots } from "./supervisorPanel/phoneBots";
@@ -1674,6 +1677,8 @@ function chatAttachErrorText(picked: number, skipped: readonly string[], message
   return `Not attached: ${names}${more > 0 ? ` and ${more} more` : ""}. ${reasons}`;
 }
 
+const NO_CHAT_WARNINGS: readonly string[] = [];
+
 /** The reference-chat page size for the newest read and for an older page. */
 const CHAT_HISTORY_PAGE_LIMIT = 200;
 
@@ -2403,23 +2408,22 @@ export const RemoteHostConnection: React.FC<{
   /** The events effect's own recovery: re-dials a dead socket or re-reads state on a live one. */
   const eventsReconnectRef = useRef<(() => void) | null>(null);
   const creationSessionsRef = useRef<Set<string> | null>(null);
-  /* The one owner of the soft-keyboard layout: the root follows the visual viewport's height and
-     its offset, so iOS scrolling the layout viewport under the keyboard never hides the top bar or
-     the composer. No focused-field scrolling: the composer docks above the keyboard by layout. */
-  const [visualViewportBox, setVisualViewportBox] = useState(() =>
-    window.visualViewport ? { height: window.visualViewport.height, top: window.visualViewport.offsetTop } : null,
-  );
-  useEffect(() => {
-    const viewport = window.visualViewport;
-    if (!viewport) return;
-    const update = () => setVisualViewportBox({ height: viewport.height, top: viewport.offsetTop });
-    viewport.addEventListener("resize", update);
-    viewport.addEventListener("scroll", update);
-    return () => {
-      viewport.removeEventListener("resize", update);
-      viewport.removeEventListener("scroll", update);
+  /* The one owner of the soft-keyboard layout: the root follows the visible height and its offset,
+     so iOS scrolling the layout viewport under the keyboard never hides the top bar or the
+     composer. No focused-field scrolling: the composer docks above the keyboard by layout. Written
+     to the element, not to state: the height changes on every frame of the keyboard's slide. */
+  const [root, setRoot] = useState<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (!root) return;
+    const update = () => {
+      const box = visibleViewport();
+      if (!box) return;
+      Object.assign(root.style, { position: "fixed", left: "0px", right: "0px", top: `${box.top}px`, height: `${box.height}px` });
     };
-  }, []);
+    update();
+    return subscribeSoftKeyboard(update);
+  }, [root]);
+  const softKeyboardOpen = useSoftKeyboardOpen();
   const [hostDrawerOpen, setHostDrawerOpen] = useState(false);
   // Chat is the default at EVERY width: the terminal is a mode the user asks for, never the
   // landing surface of a phone or a desktop. One owner decides the mode, so no nested drawer
@@ -5974,6 +5978,7 @@ export const RemoteHostConnection: React.FC<{
     }
   };
   const phoneBack = phoneNav.back;
+  const phoneHomeLayerRef = useRef<EdgeSwipeUnderlay>(null);
   /** The worktree a phone tap is opening while its tunnel is acquired; shown at once on the Session screen. */
   const [phoneOpening, setPhoneOpening] = useState<string | null>(null);
   const openPhoneSessionRef = useRef<(option: AccountWorktreeOption) => void>(() => {});
@@ -5995,7 +6000,11 @@ export const RemoteHostConnection: React.FC<{
   }, [phoneBack, phoneSessionLost]);
   /* Edge swipe back on the Session screen, only where the app owns the left edge. */
   const [edgeSwipeHost] = useState(edgeSwipeHostSupported);
-  const sessionScreenRef = useEdgeSwipeBack({ enabled: phoneHome && edgeSwipeHost, onBack: phoneBack });
+  const sessionScreenRef = useEdgeSwipeBack({
+    enabled: phoneHome && edgeSwipeHost,
+    onBack: () => phoneBack({ instant: true }),
+    underlayRef: phoneHomeLayerRef,
+  });
   const activeMachineInventory = activeTunnelConnection
     ? accountDiscovery.sessionInventories[activeTunnelConnection.machine.machineId] ?? null
     : null;
@@ -8245,6 +8254,13 @@ export const RemoteHostConnection: React.FC<{
   const runningChatHarnessId: HarnessId | null = normalizedChatProvider
     ? harnessDescriptor(normalizedChatProvider).id
     : null;
+  /* The lane is reset by an effect, one render after the pane changes; until then its warnings
+     speak of the pane just left ("no conversation yet") and must not be shown for this one. */
+  const chatLaneTarget = chatLaneTargetRef.current;
+  const shownChatWarnings =
+    chatReferenceTarget !== null && chatLaneTarget !== null && !sameReferenceTarget(chatLaneTarget, chatReferenceTarget)
+      ? NO_CHAT_WARNINGS
+      : chatWarnings;
   /* An agent pane whose history has not been read yet is not an empty chat: its starters would
      stand in for a conversation that is still on its way. */
   const chatHistoryPending =
@@ -8253,8 +8269,8 @@ export const RemoteHostConnection: React.FC<{
     chatPage === null &&
     (chatGateway === null ||
       (chatReferenceTarget !== null &&
-        !chatWarnings.includes(CHAT_NOT_STARTED_WARNING) &&
-        !chatWarnings.includes(CHAT_UNAVAILABLE_WARNING)));
+        !shownChatWarnings.includes(CHAT_NOT_STARTED_WARNING) &&
+        !shownChatWarnings.includes(CHAT_UNAVAILABLE_WARNING)));
   const openModelSheet = useCallback(() => {
     setModelSheetHarness(runningChatHarnessId ?? preferredNewChatProvider);
     setModelSheetOpen(true);
@@ -8864,11 +8880,7 @@ export const RemoteHostConnection: React.FC<{
       enabled: chatVoiceConversation.status.available === true,
     };
   }, [chatVoiceConversation?.status, chatVoicePort]);
-  const mobileKeyboardOpen =
-    !desktopSidebar &&
-    visualViewportBox !== null &&
-    typeof window !== "undefined" &&
-    visualViewportBox.height < window.innerHeight - 120;
+  const mobileKeyboardOpen = softKeyboardOpen && !desktopSidebar;
 
   /** What the message box says while a prompt waits, so the user knows what typing does. */
   const chatComposerPlaceholder =
@@ -9792,7 +9804,11 @@ export const RemoteHostConnection: React.FC<{
     accountDiscovery.loading || accountStatuses.some((status) => status.status === "tunneling");
   // Once any worktree is listed, a computer still connecting is shown in its own section;
   // a page-level skeleton or "taking longer" banner above a full list is noise.
-  const accountInventoryBlocking = accountInventoryLoading && accountDiscovery.accountOptions.length === 0;
+  // The same goes while the list itself is showing its own loading state.
+  const accountInventoryBlocking =
+    accountInventoryLoading &&
+    accountDiscovery.accountOptions.length === 0 &&
+    !sidebarSections.some((section) => section.state === "loading");
   const failedStatuses = accountStatuses.filter((status) => status.status === "error");
   const failedMachineIds = failedStatuses.map((status) => status.machine.machineId);
   // Machines already rendered as their own sidebar section show a single per-machine status card
@@ -9841,10 +9857,8 @@ export const RemoteHostConnection: React.FC<{
         </div>
       ) : null}
       {accountInventoryBlocking && accountInventoryRead !== "stalled" ? (
-        <div role="status" aria-label="Loading worktrees" className="space-y-1.5 px-2 py-1">
-          {[0, 1, 2].map((row) => (
-            <div key={row} aria-hidden="true" className="h-11 rounded-lg bg-chat-surface-raised animate-pulse motion-reduce:animate-none" />
-          ))}
+        <div role="status" aria-label="Loading worktrees" className="flex justify-center px-2 py-16">
+          <LoaderCircle aria-hidden="true" className="size-6 animate-spin text-chat-foreground-tertiary motion-reduce:animate-none" />
         </div>
       ) : null}
       {accountInventoryBlocking && accountInventoryRead === "stalled" ? (
@@ -10780,11 +10794,14 @@ export const RemoteHostConnection: React.FC<{
   return (
     <DecisionFocusContext.Provider value={decisionFocusApi}>
     <SessionMuteContext.Provider value={sessionMute}>
-    <div className="flex h-[100dvh] min-h-0 min-w-0 flex-col overflow-hidden remote-app-root bg-background text-foreground" style={visualViewportBox ? { position: "fixed", insetInline: 0, top: visualViewportBox.top, height: visualViewportBox.height } : undefined}>
+    <div ref={setRoot} className="flex h-[100dvh] min-h-0 min-w-0 flex-col overflow-hidden remote-app-root bg-background text-foreground">
       <Toaster />
       <StopSupervisorDialog />
       {dueSendPrompt(localMailShown, pairedMail?.takesSchedules ? pairedMail : null)}
-      {showPhoneHome ? (
+      {/* The phone home stays mounted beneath the Session screen, which lies on top of it. */}
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      {phoneHome ? (
+        <PhoneHomeLayer ref={phoneHomeLayerRef} covered={!showPhoneHome}>
         <PhoneHomeView
           panel={{
             state: panelState,
@@ -10818,15 +10835,17 @@ export const RemoteHostConnection: React.FC<{
           destination={phoneNav.destination}
           onSelectTab={phoneNav.selectTab}
           worktrees={phoneWorktrees}
-          mail={localMail.transport && localMailAvailable ? mailPane("remote-phone", phoneNav.destination === "mail") : undefined}
+          mail={localMail.transport && localMailAvailable ? mailPane("remote-phone", showPhoneHome && phoneNav.destination === "mail") : undefined}
           mailUnreadCount={localMail.unread}
           onRefresh={() =>
             // The Worktrees list reads account discovery, so a pull re-probes each computer.
             Promise.allSettled(accountDiscovery.machines.map((machine) => accountDiscovery.retryMachine(machine.machineId)))
           }
         />
-      ) : (
-      <div ref={sessionScreenRef} data-testid="phone-session-screen" className="flex min-h-0 min-w-0 flex-1 flex-col">
+        </PhoneHomeLayer>
+      ) : null}
+      {showPhoneHome ? null : (
+      <div ref={sessionScreenRef} data-testid="phone-session-screen" className="relative z-[1] flex min-h-0 min-w-0 flex-1 flex-col bg-background">
       {desktopSidebar ? (
       <header className="flex h-7 min-h-11 [@media(pointer:coarse)]:h-14 shrink-0 items-center justify-between border-b border-chat-border bg-chat-surface px-2.5">
         <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
@@ -11376,8 +11395,8 @@ export const RemoteHostConnection: React.FC<{
                 warnings={
                   canLaunchChatOnPlainShell ||
                   chatTranscript.some((message) => !message.id.startsWith("pending-"))
-                    ? chatWarnings.filter((warning) => warning !== chatNoReaderText() && warning !== chatStaleWarning)
-                    : chatWarnings
+                    ? shownChatWarnings.filter((warning) => warning !== chatNoReaderText() && warning !== chatStaleWarning)
+                    : shownChatWarnings
                         // The first message is on its way: the reader can see the conversation starting.
                         .filter((warning) => warning !== CHAT_NOT_STARTED_WARNING || chatTranscript.length === 0)
                         .map((warning) => warning === CHAT_REFRESH_WARNING ? CHAT_LOAD_WARNING : warning)
@@ -11644,6 +11663,7 @@ export const RemoteHostConnection: React.FC<{
       </RemoteWorkspaceMirror>
       </div>
       )}
+      </div>
 
       {isAccountMode ? null : (
         <MobileHostDrawer

@@ -595,6 +595,16 @@ html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"][d
   --status-idle-on-container-rgb: 138 138 138;
 }
 
+/* The page behind the remote client shows for a moment below it while the soft keyboard slides
+   away; body would paint it with the desktop shell's colour. */
+body:has(.remote-app-root) {
+  background: #0a0a0a;
+}
+
+:root[data-theme="light"] body:has(.remote-app-root) {
+  background: #ffffff;
+}
+
 /* The remote client is a reading surface: transcript, errors and paths stay copyable even
    though the desktop shell disables selection on body. Controls keep the shell default. */
 .remote-app-root :where(p, li, pre, code, blockquote, td, th, dd, dt, h1, h2, h3, h4, h5, h6, [role="alert"], [role="status"], [role="log"]) {
