@@ -1,3 +1,4 @@
+use super::receive_window::ReceiveWindow;
 use super::*;
 use std::net::Ipv4Addr;
 use str0m::RtcConfig;
@@ -101,6 +102,15 @@ impl Peer {
             .map_or(0, |mut channel| channel.buffered_amount())
     }
 
+    /// Drives until the host's receive window has closed for good: the session reads nothing, so
+    /// once this much was acknowledged the driver has no credit left to give, and DATA waits.
+    async fn close_window(&mut self, window: &ReceiveWindow) {
+        self.drive(|peer| {
+            peer.acknowledged() >= STREAM_QUEUE_BYTES + INBOUND_HIGH_WATER && window.is_holding()
+        })
+        .await;
+    }
+
     fn acknowledged(&mut self) -> usize {
         // The channel's own opening message counts as unacknowledged at first.
         self.written.saturating_sub(self.unacknowledged())
@@ -193,6 +203,7 @@ impl Peer {
 
 struct PeerLink {
     peer: Peer,
+    window: Arc<ReceiveWindow>,
     host: DataChannelByteStream,
     host_driver: JoinSet<()>,
 }
@@ -212,12 +223,14 @@ async fn peer_link() -> PeerLink {
         written: 0,
         ended: false,
     };
+    let window = Arc::clone(&host.window);
     let mut host_driver = JoinSet::new();
     let opened = start_driver(&mut host_driver, host, vec![host_socket], HashSet::new());
     peer.drive(|peer| peer.channel.is_some()).await;
     let host = opened.await.expect("host channel");
     PeerLink {
         peer,
+        window,
         host,
         host_driver,
     }
@@ -252,57 +265,52 @@ async fn write_counted(
     Ok(())
 }
 
-/// A session that reads nothing for longer than the consent timeout keeps its link, holds a bounded number
-/// of bytes, and still gets every byte in order afterwards.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// A session that reads nothing for longer than the consent timeout keeps its link, holds a
+/// bounded number of bytes, and still gets every byte in order afterwards.
+#[tokio::test]
 async fn stalled_reader_keeps_the_link_and_every_byte() {
     const TOTAL: usize = 8 * 1024 * 1024;
-    let Link {
-        mut client,
-        mut client_driver,
+    let PeerLink {
+        mut peer,
+        window,
         mut host,
         mut host_driver,
-    } = link().await;
-    let data = Arc::new(pattern(TOTAL));
-    let (written_tx, written) = watch::channel(0);
-    let sent = Arc::clone(&data);
-    let writer = tokio::spawn(async move {
-        write_counted(&mut client, &sent, &written_tx)
-            .await
-            .map(|()| client)
-    });
+    } = peer_link().await;
+    let data = pattern(TOTAL);
+    peer.queue(&data, DATA_CHANNEL_CHUNK);
+    peer.close_window(&window).await;
 
-    // Consent expiry is the behavior under test. A driver ends when its side finds the link dead,
-    // unless bytes still wait for its session: then the stream ends early in the read below.
+    // Consent expiry is the behavior under test, so this waits it out.
     let hold = CONSENT_TIMEOUT + Duration::from_secs(5);
     let lost = tokio::time::timeout(hold, async {
         tokio::select! {
-            _ = client_driver.join_next() => "peer",
+            () = peer.run(|peer| peer.ended) => "peer",
             _ = host_driver.join_next() => "host",
         }
     })
     .await;
-    let taken = *written.borrow();
     assert!(
         lost.is_err(),
-        "{lost:?} lost the link behind a stalled reader after the peer sent {taken} bytes"
+        "{lost:?} lost the link behind a stalled reader"
     );
-    assert!(
-        taken > INBOUND_HIGH_WATER + STREAM_QUEUE_BYTES,
-        "the reader was held past the high-water mark: {taken}"
-    );
+    assert!(window.is_holding(), "the window stayed closed");
+    let taken = peer.acknowledged();
     assert!(
         taken < TOTAL / 2,
         "the host stops the peer instead of holding everything: {taken}"
     );
 
     let mut received = vec![0; TOTAL];
-    tokio::time::timeout(LIMIT, host.read_exact(&mut received))
-        .await
-        .expect("the transfer resumes")
-        .expect("the stream is intact");
-    assert!(received == *data, "bytes arrived out of order or damaged");
-    writer.await.unwrap().expect("every write succeeded");
+    let (read, ()) = tokio::time::timeout(LIMIT, async {
+        tokio::join!(
+            host.read_exact(&mut received),
+            peer.drive(|peer| peer.acknowledged() == TOTAL)
+        )
+    })
+    .await
+    .expect("the transfer resumes");
+    read.expect("the stream is intact");
+    assert!(received == data, "bytes arrived out of order or damaged");
 }
 
 /// The peer sends 10 MB without waiting for the echo, and the session starts late and reads in
@@ -377,6 +385,7 @@ async fn acknowledged_bytes_survive_the_peers_close() {
         mut peer,
         mut host,
         host_driver: _host_driver,
+        ..
     } = peer_link().await;
     let data = pattern(TOTAL);
     peer.queue(&data, DATA_CHANNEL_CHUNK);
@@ -385,4 +394,58 @@ async fn acknowledged_bytes_survive_the_peers_close() {
 
     let received = read_to_end(&mut host).await;
     assert!(received == data, "received {} of {TOTAL}", received.len());
+}
+
+/// A peer that closes its connection while DATA waits in the receive window loses only what was
+/// never acknowledged: the session gets an unbroken start of the stream, then its end.
+#[tokio::test]
+async fn closing_behind_a_closed_window_keeps_acknowledged_bytes() {
+    let PeerLink {
+        mut peer,
+        window,
+        mut host,
+        host_driver: _host_driver,
+    } = peer_link().await;
+    let data = pattern(4 * 1024 * 1024);
+    peer.queue(&data, DATA_CHANNEL_CHUNK);
+    peer.close_window(&window).await;
+    let (acknowledged, written) = (peer.acknowledged(), peer.written);
+    assert!(acknowledged < written, "DATA is waiting unacknowledged");
+    peer.close().await;
+
+    let received = read_to_end(&mut host).await;
+    assert!(
+        (acknowledged..=written).contains(&received.len()),
+        "received {}, acknowledged {acknowledged}, sent {written}",
+        received.len()
+    );
+    assert!(received == data[..received.len()], "a gap in the stream");
+}
+
+/// Closing only the DataChannel waits for its DATA (RFC 8831 section 6.7), so the bytes behind the
+/// closed window arrive too.
+#[tokio::test]
+async fn closing_the_channel_behind_a_closed_window_delivers_everything() {
+    let PeerLink {
+        mut peer,
+        window,
+        mut host,
+        host_driver: _host_driver,
+    } = peer_link().await;
+    let data = pattern(4 * 1024 * 1024);
+    peer.queue(&data, DATA_CHANNEL_CHUNK);
+    peer.close_window(&window).await;
+    let written = peer.written;
+    let channel = peer.channel.take().expect("open");
+    peer.rtc.direct_api().close_data_channel(channel);
+
+    let received = tokio::select! {
+        received = read_to_end(&mut host) => received,
+        () = peer.run(|_| false) => unreachable!("runs until the stream ends"),
+    };
+    assert!(
+        received == data[..written],
+        "received {} of {written}",
+        received.len()
+    );
 }
