@@ -7,6 +7,8 @@ import { rowsFrom, type Row } from "./transcript";
 
 const SEED = 10_000;
 const PAGE = 50;
+/** Rows kept while new ones arrive; the oldest go and are paged in again when they are wanted. */
+const RETAINED = 10_000;
 
 /** One change each from "legend", to find what a memory or frame difference comes from. */
 const VARIANTS = ["legend", "arrayswap", "norecycle", "noanchor", "flatlist", "plain", "const"] as const;
@@ -56,7 +58,7 @@ export function TranscriptScreen() {
       if (ticks % 40 === 0) {
         // The finished text moves into the data once, together with the row that follows it.
         const text = live.textOf(last.id, last.text);
-        setRows(current => [...current.slice(0, -1), { id: last.id, text }, ...rowsFrom(Number(last.id) + 1, 1)]);
+        setRows(current => [...current.slice(0, -1), { id: last.id, text }, ...rowsFrom(Number(last.id) + 1, 1)].slice(-RETAINED));
       } else if (variant === "arrayswap") {
         setRows(current => [...current.slice(0, -1), { id: last.id, text: `${current.at(-1)!.text} token${ticks}` }]);
       } else {
