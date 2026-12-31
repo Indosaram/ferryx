@@ -45,7 +45,7 @@ pub struct CarAccountMachine {
 }
 
 /// Persisted credentials for CarPlay, Android Auto, and native Live Voice V2.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(tag = "mode", rename_all = "camelCase")]
 pub enum CarCredentials {
     Direct {
@@ -73,8 +73,18 @@ pub enum CarCredentials {
     },
 }
 
+impl std::fmt::Debug for CarCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mode = match self {
+            Self::Direct { .. } => "CarCredentials::Direct",
+            Self::Account { .. } => "CarCredentials::Account",
+        };
+        formatter.debug_struct(mode).finish_non_exhaustive()
+    }
+}
+
 /// Cached per-machine device bearer token obtained by exchanging a grant inside a Noise IK tunnel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedDeviceToken {
     pub machine_id: String,
@@ -82,6 +92,16 @@ pub struct CachedDeviceToken {
     pub device_token: String,
     pub relay_origin: String,
     pub machine_attach_public_key: String,
+}
+
+impl std::fmt::Debug for CachedDeviceToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CachedDeviceToken")
+            .field("machine_id", &self.machine_id)
+            .field("enrollment_epoch", &self.enrollment_epoch)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Map of cached device tokens persisted in the `"device-tokens"` slot.
@@ -109,7 +129,7 @@ impl DeviceTokenCache {
 }
 
 /// Legacy `Application Support/Ferryx/carplay-credentials.json` format.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct LegacyCarPlayCredentialsFile {
     #[serde(rename = "baseURL")]
     base_url: String,

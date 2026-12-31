@@ -392,13 +392,24 @@ type UpstreamSlot = Arc<tokio::sync::Mutex<Option<SendRequest<ProxyBody>>>>;
 
 /// What `preview_start` answers. `url` carries the entry token in its fragment, which the
 /// browser never sends over the network.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct StartedPreview {
     pub site_id: String,
     pub port: u16,
     pub host: String,
     pub url: String,
+}
+
+impl std::fmt::Debug for StartedPreview {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StartedPreview")
+            .field("site_id", &self.site_id)
+            .field("port", &self.port)
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]

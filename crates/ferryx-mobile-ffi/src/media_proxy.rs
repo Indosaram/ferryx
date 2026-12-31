@@ -707,7 +707,7 @@ async fn start_entry_with_mux(
     Ok((entry, local_token))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaStreamStartRequest {
     #[serde(flatten)]
@@ -715,12 +715,23 @@ pub struct MediaStreamStartRequest {
     pub stream_token: String,
 }
 
-#[derive(Debug, Serialize, uniffi::Record)]
+#[derive(Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaStreamStarted {
     pub stream_id: String,
     pub port: u16,
     pub url: String,
+}
+
+/// `url` carries the local token.
+impl std::fmt::Debug for MediaStreamStarted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MediaStreamStarted")
+            .field("stream_id", &self.stream_id)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Starts a loopback HTTP Range proxy for one E2E-encrypted remote media stream. The keys and

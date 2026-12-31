@@ -26,7 +26,7 @@ pub enum SubscriptionAction {
     WatcherLost { reason: String, state: i64 },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum MailSignal {
     RegistrationNonce {
         nonce: String,
@@ -49,6 +49,16 @@ pub enum MailSignal {
     SealedEnvelope {
         envelope: SealedEnvelope,
     },
+}
+
+impl std::fmt::Debug for MailSignal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The registration nonce proves who holds the push token.
+        formatter
+            .debug_tuple("MailSignal")
+            .field(&self.kind())
+            .finish_non_exhaustive()
+    }
 }
 
 impl MailSignal {

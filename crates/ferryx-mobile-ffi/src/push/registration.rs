@@ -10,13 +10,23 @@ use crate::mail::keystore::MailPlatform;
 
 static GATE: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushToken {
     pub token: String,
     /// APNs sandbox token; always false for FCM.
     pub sandbox: bool,
     /// Whether the relay has this token.
     pub registered: bool,
+}
+
+impl std::fmt::Debug for PushToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PushToken")
+            .field("sandbox", &self.sandbox)
+            .field("registered", &self.registered)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct TokenStore {

@@ -61,3 +61,78 @@ pub mod push;
 pub mod push_seal;
 pub mod runtime;
 pub mod tunnel;
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use crate::car_bridge::credentials::{CachedDeviceToken, CarCredentials};
+    use crate::mail::alerts::{extension::ExtensionAccount, watches::Provider};
+    use crate::media_proxy::MediaStreamStarted;
+    use crate::preview_proxy::StartedPreview;
+    use crate::push::{registration::PushToken, signal::MailSignal};
+
+    #[test]
+    fn debug_output_names_no_secret() {
+        let secret = || "s3cr3t-value".to_string();
+        let printed = [
+            format!(
+                "{:?}",
+                ExtensionAccount {
+                    account_id: "account".into(),
+                    provider: Provider::Gmail,
+                    handle: secret(),
+                    client_id: secret(),
+                    client_secret: secret(),
+                    refresh_token: secret(),
+                    decisions: Default::default(),
+                }
+            ),
+            format!(
+                "{:?}",
+                CarCredentials::Direct {
+                    base_url: "https://host".into(),
+                    token: secret(),
+                    label: None,
+                }
+            ),
+            format!(
+                "{:?}",
+                CachedDeviceToken {
+                    machine_id: "m1".into(),
+                    enrollment_epoch: "1".into(),
+                    device_token: secret(),
+                    relay_origin: "https://relay".into(),
+                    machine_attach_public_key: "key".into(),
+                }
+            ),
+            format!(
+                "{:?}",
+                PushToken {
+                    token: secret(),
+                    sandbox: false,
+                    registered: true,
+                }
+            ),
+            format!("{:?}", MailSignal::RegistrationNonce { nonce: secret() }),
+            format!(
+                "{:?}",
+                MediaStreamStarted {
+                    stream_id: "stream".into(),
+                    port: 1,
+                    url: secret(),
+                }
+            ),
+            format!(
+                "{:?}",
+                StartedPreview {
+                    site_id: "site".into(),
+                    port: 1,
+                    host: "127.0.0.1:1".into(),
+                    url: secret(),
+                }
+            ),
+        ];
+        for text in printed {
+            assert!(!text.contains("s3cr3t"), "{text}");
+        }
+    }
+}

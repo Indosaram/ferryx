@@ -198,7 +198,7 @@ impl Alerts<'_> {
     /// By account ID.
     pub fn watches(&self) -> Result<BTreeMap<String, Watch>, AlertsError> {
         match std::fs::read(self.dir()?.join("watches.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(storage),
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(super::corrupt_state),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
             Err(error) => Err(storage(error)),
         }

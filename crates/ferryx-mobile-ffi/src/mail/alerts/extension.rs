@@ -13,7 +13,7 @@ use super::watches::{Provider, Watch};
 #[cfg(target_os = "ios")]
 use super::Alerts;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionAccount {
     pub account_id: String,
     pub provider: Provider,
@@ -24,6 +24,16 @@ pub struct ExtensionAccount {
     pub refresh_token: String,
     #[serde(flatten)]
     pub decisions: Decisions,
+}
+
+impl std::fmt::Debug for ExtensionAccount {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExtensionAccount")
+            .field("account_id", &self.account_id)
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The mail decisions the extension applies itself.

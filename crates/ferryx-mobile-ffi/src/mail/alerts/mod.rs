@@ -156,13 +156,22 @@ struct Deletion {
     collapse_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Pending {
     token: String,
     sent_at: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Pending")
+            .field("sent_at", &self.sent_at)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct State {
     wanted: bool,
@@ -191,6 +200,18 @@ struct State {
     slots: BTreeMap<String, String>,
     /// The version of the last sealed upload; each one is higher.
     envelope_version: u64,
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("State")
+            .field("wanted", &self.wanted)
+            .field("confirmed", &self.confirmed)
+            .field("last_checkin", &self.last_checkin)
+            .field("last_error", &self.last_error)
+            .finish_non_exhaustive()
+    }
 }
 
 impl State {
@@ -251,6 +272,15 @@ fn storage(error: impl std::fmt::Display) -> AlertsError {
     AlertsError::Storage(error.to_string())
 }
 
+/// Names a position only: serde quotes the value it rejects, and the stored state holds secrets.
+fn corrupt_state(error: serde_json::Error) -> AlertsError {
+    storage(format!(
+        "stored alert state is corrupt at line {} column {}",
+        error.line(),
+        error.column()
+    ))
+}
+
 fn gate() -> MutexGuard<'static, ()> {
     GATE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -301,7 +331,9 @@ impl<'a> Alerts<'a> {
     /// `None` on an installation that never used alerts.
     fn load(&self) -> Result<Option<State>, AlertsError> {
         match std::fs::read(self.dir()?.join("state.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(storage),
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(corrupt_state),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(storage(error)),
         }
