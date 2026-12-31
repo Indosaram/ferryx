@@ -33,7 +33,7 @@ export function signingCommand({ artifact, out, key, tools }) {
   const env = { FERRYX_STORE_PASSWORD: key.storePassword, FERRYX_KEY_PASSWORD: key.keyPassword };
   if (artifact.endsWith(".apk")) {
     const args = ["sign", "--ks", key.keystore, "--ks-key-alias", key.alias, "--ks-pass", "env:FERRYX_STORE_PASSWORD"];
-    return { program: tools.apksigner, args: [...args, "--key-pass", "env:FERRYX_KEY_PASSWORD", "--out", out, artifact], env };
+    return { program: tools.apksigner, args: [...args, "--key-pass", "env:FERRYX_KEY_PASSWORD", "--v4-signing-enabled", "false", "--out", out, artifact], env };
   }
   if (artifact.endsWith(".aab")) {
     const args = ["-keystore", key.keystore, "-storepass:env", "FERRYX_STORE_PASSWORD", "-keypass:env", "FERRYX_KEY_PASSWORD"];
