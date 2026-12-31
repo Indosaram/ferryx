@@ -7,6 +7,8 @@ import PackageDescription
 let package = Package(
   name: "FerryxTerminal",
   platforms: [.iOS("16.4")],
+  // A product gives Xcode the scheme of the same name, which runs the tests.
+  products: [.library(name: "FerryxTerminal", targets: ["FerryxTerminal"])],
   targets: [
     .target(name: "ExpoModulesCore", path: "Stubs"),
     .target(
