@@ -44,6 +44,7 @@ class TerminalViewInputTest {
   /** A layout: what each key types alone, and with the right Alt key held. */
   private val plain = mutableMapOf<Int, Int>()
   private val altGr = mutableMapOf<Int, Int>()
+  private val shifted = mutableMapOf<Int, Int>()
 
   @Before
   fun setUp() {
@@ -63,7 +64,8 @@ class TerminalViewInputTest {
       val code = event.keyCode
       val right = meta and KeyEvent.META_ALT_RIGHT_ON != 0
       val character = (if (right) altGr[code] else null) ?: plain[code] ?: 0
-      if (meta and SHIFT != 0 && character in 'a'.code..'z'.code) character - 32 else character
+      val shiftedCharacter = if (meta and SHIFT != 0) shifted[code] else null
+      shiftedCharacter ?: if (meta and SHIFT != 0 && character in 'a'.code..'z'.code) character - 32 else character
     }
     activity.setContentView(view)
     view.requestFocus()
@@ -250,6 +252,127 @@ class TerminalViewInputTest {
     val info = EditorInfo()
     view.onCreateInputConnection(info)
     assertEquals(0, info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
+  }
+
+  /** What is left on the program's line after the bytes received so far. */
+  private fun line(): String {
+    val line = StringBuilder()
+    for (event in events) for (char in event.removePrefix("input:")) if (char == '\u007F') line.setLength(line.length - 1) else line.append(char)
+    events.clear()
+    return line.toString()
+  }
+
+  @Test
+  fun altShiftedDigitsAreTheOnesOfTheLayout() {
+    shifted[KeyEvent.KEYCODE_7] = '/'.code
+    key(KeyEvent.KEYCODE_7, ALT or SHIFT)
+    assertEvents("input:\u001B/")
+  }
+
+  @Test
+  fun aCorrectedWordWithItsLineBreakIsSentNotPasted() {
+    language = "en_US"
+    keyboard.setComposingText("teh", 1)
+    keyboard.commitText("the\n", 1)
+    assertEvents("input:teh", "input:\u007F\u007Fhe\r")
+    keyboard.setComposingText("x", 1)
+    keyboard.commitText("rm -rf\n", 1)
+    assertEvents("input:x", "input:\u007F", "paste:rm -rf\n", message = "more than the word")
+    keyboard.commitText("ls\n", 1)
+    assertEvents("paste:ls\n", message = "nothing composing")
+  }
+
+  @Test
+  fun losingFocusKeepsWhatALatinKeyboardComposes() {
+    language = "fr_FR"
+    for (text in listOf("caf", "café")) keyboard.setComposingText(text, 1)
+    view.clearFocus()
+    assertEquals("café", line())
+  }
+
+  @Test
+  fun losingFocusNeverTakesSentTextBack() {
+    language = "en_US"
+    keyboard.setComposingText("ni", 1)
+    assertEvents("input:ni")
+    language = "ja_JP"
+    keyboard.setComposingText("niほん", 1)
+    view.clearFocus()
+    assertEvents()
+  }
+
+  @Test
+  fun heldLettersAreSentBeforeAPasteOverComposingText() {
+    language = "ko_KR"
+    keyboard.commitText("ㅎ", 1)
+    keyboard.setComposingText("ㄴ", 1)
+    assertEvents()
+    keyboard.commitText("a\nb", 1)
+    assertEvents("input:ㅎ", "paste:a\nb")
+  }
+
+  private fun compose(vararg texts: String) = texts.forEach { keyboard.setComposingText(it, 1) }
+
+  /** What Samsung Keyboard does after a pause when it is asked not to learn (SM-N981N). */
+  private fun pause() {
+    keyboard.finishComposingText()
+    keyboard.finishComposingText()
+    keyboard.setComposingRegion(0, 0)
+  }
+
+  @Test
+  fun aWordIsNotWrittenTwiceWhenTheKeyboardForgetsWhereItWas() {
+    language = "ko_KR"
+    compose("ㅇ", "이", "아", "안")
+    pause()
+    compose("안ㄴ", "안ㄴㆍ", "안녀", "안녕", "안녕ㅎ", "안녕히", "안녕하")
+    pause()
+    compose("안녕핫", "안녕하서", "안녕하세", "안녕하셍", "안녕하세요")
+    pause()
+    compose("안녕하세요ㄱ", "안녕하세요기", "안녕하세요가")
+    key(KeyEvent.KEYCODE_ENTER)
+    assertEquals("안녕하세요가\r", line())
+  }
+
+  @Test
+  fun aFinalConsonantMovesOnAfterAPause() {
+    language = "ko_KR"
+    compose("ㄷ", "다", "달")
+    pause()
+    compose("다라")
+    key(KeyEvent.KEYCODE_ENTER)
+    assertEquals("다라\r", line())
+  }
+
+  @Test
+  fun aWordThatIsDoneIsLeftAlone() {
+    language = "ko_KR"
+    val between = listOf<Pair<String, () -> Unit>>(
+      "space" to { keyboard.commitText(" ", 1) },
+      "Enter" to { key(KeyEvent.KEYCODE_ENTER) },
+      "cursor move" to { keyboard.setSelection(0, 0); keyboard.setSelection(view.field.length, view.field.length) }
+    )
+    for ((name, done) in between) {
+      view.reset()
+      events.clear()
+      compose("안")
+      keyboard.finishComposingText()
+      done()
+      keyboard.setComposingRegion(0, 0)
+      compose("안")
+      key(KeyEvent.KEYCODE_ENTER)
+      assertEquals(name, "안안", line().filter { it == '안' })
+    }
+    // Text that does not go on with the word is new text, also a single letter of the same consonant.
+    for ((next, result) in listOf("나" to "안나\r", "ㅇ" to "안ㅇ\r", "a" to "안a\r")) {
+      view.reset()
+      events.clear()
+      compose("안")
+      pause()
+      compose(next)
+      key(KeyEvent.KEYCODE_ENTER)
+      assertEquals(result, line())
+    }
   }
 
   @Test

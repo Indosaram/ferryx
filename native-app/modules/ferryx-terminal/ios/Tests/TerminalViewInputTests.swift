@@ -3,6 +3,29 @@ import UIKit
 import XCTest
 @testable import FerryxTerminal
 
+private final class Key: UIKey {
+  private let typed: String
+  private let plain: String
+  private let flags: UIKeyModifierFlags
+  init(_ typed: String, _ plain: String, _ flags: UIKeyModifierFlags) {
+    (self.typed, self.plain, self.flags) = (typed, plain, flags)
+    super.init()
+  }
+  required init?(coder: NSCoder) { fatalError("not used") }
+  override var characters: String { typed }
+  override var charactersIgnoringModifiers: String { plain }
+  override var modifierFlags: UIKeyModifierFlags { flags }
+}
+
+private final class Press: UIPress {
+  private let pressed: UIKey
+  init(_ pressed: UIKey) {
+    self.pressed = pressed
+    super.init()
+  }
+  override var key: UIKey? { pressed }
+}
+
 /// Edit sequences as UIKit makes them on the view, and the exact order of what JavaScript hears.
 final class TerminalViewInputTests: XCTestCase {
   private var view: TerminalView!
@@ -32,6 +55,12 @@ final class TerminalViewInputTests: XCTestCase {
     return true
   }
 
+  /// A key that has no command of its own: `typed` is what the layout makes of it with the modifiers
+  /// held, `plain` what it makes without.
+  private func press(_ typed: String, _ plain: String, _ flags: UIKeyModifierFlags) {
+    view.pressesBegan([Press(Key(typed, plain, flags))], with: nil)
+  }
+
   private func mark(_ text: String) {
     view.setMarkedText(text, selectedRange: NSRange(location: (text as NSString).length, length: 0))
   }
@@ -55,7 +84,6 @@ final class TerminalViewInputTests: XCTestCase {
     let chords: [(String, UIKeyModifierFlags, String)] = [
       ("c", .control, "\u{3}"), ("d", .control, "\u{4}"), ("c", [], ""), ("a", [.control, .shift], "\u{1}"),
       (" ", .control, "\u{0}"), ("[", .control, "\u{1B}"),
-      ("b", .alternate, "\u{1B}b"), ("b", [.alternate, .shift], "\u{1B}B"), (".", .alternate, "\u{1B}."),
       (UIKeyCommand.inputLeftArrow, .control, "\u{1B}[1;5D"), (UIKeyCommand.inputUpArrow, .alternate, "\u{1B}[1;3A"),
       (UIKeyCommand.inputRightArrow, [.control, .alternate], "\u{1B}[1;7C"),
       (UIKeyCommand.inputLeftArrow, .shift, "\u{1B}[D"), (UIKeyCommand.inputUpArrow, [.control, .shift], "\u{1B}[1;5A"),
@@ -67,6 +95,41 @@ final class TerminalViewInputTests: XCTestCase {
     }
     XCTAssertFalse(key("c", [.control, .shift]), "Ctrl+Shift+C is left for copying")
     XCTAssertFalse(key("c", .command))
+  }
+
+  func testOptionTypesWhatTheLayoutHasThere() {
+    for input in "abcdefghijklmnopqrstuvwxyz0123456789 " {
+      for flags in [[.alternate], [.alternate, .shift]] as [UIKeyModifierFlags] {
+        XCTAssertFalse(key(String(input), flags), "Option+\(input) was taken from the layout")
+      }
+    }
+    // German: Option+L is @, Option+Shift+7 a backslash.
+    press("@", "l", .alternate)
+    press("\\", "7", [.alternate, .shift])
+    assertEvents([])
+    XCTAssertTrue(key(UIKeyCommand.inputLeftArrow, .alternate))
+    XCTAssertTrue(key("\u{8}", .alternate))
+    XCTAssertTrue(key("\r", .alternate))
+    assertEvents(["input:\u{1B}[1;3D", "input:\u{7F}", "input:\r"])
+  }
+
+  func testOptionAsMeta() {
+    view.optionAsMeta = true
+    XCTAssertTrue(key("b", .alternate))
+    XCTAssertTrue(key("b", [.alternate, .shift]))
+    XCTAssertTrue(key("7", .alternate))
+    assertEvents(["input:\u{1B}b", "input:\u{1B}B", "input:\u{1B}7"])
+    press(".", ".", .alternate)
+    // A German layout: Shift+7 is a slash, which the key says itself.
+    press("/", "7", [.alternate, .shift])
+    assertEvents(["input:\u{1B}.", "input:\u{1B}/"])
+  }
+
+  func testShiftedCharactersComeFromTheLayout() {
+    // German: Ctrl+Shift+7 is Ctrl+/, which has no control character; Shift+ß is "?".
+    press("?", "ß", [.control, .shift])
+    press("[", "[", .control)
+    assertEvents(["input:\u{7F}", "input:\u{1B}"])
   }
 
   func testAChordComesAfterTheHeldSyllable() {
@@ -145,6 +208,68 @@ final class TerminalViewInputTests: XCTestCase {
     mark("ls")
     _ = view.resignFirstResponder()
     assertEvents(["input:ls"])
+  }
+
+  func testACorrectedWordWithItsLineBreakIsSentNotPasted() {
+    mark("teh")
+    view.insertText("the\n")
+    assertEvents(["input:teh", "input:\u{7F}\u{7F}he\r"])
+    mark("x")
+    view.insertText("rm -rf\n")
+    assertEvents(["input:x", "input:\u{7F}", "paste:rm -rf\n"], "more than the word")
+    view.insertText("ls\n")
+    assertEvents(["paste:ls\n"], "nothing marked")
+  }
+
+  private func line() -> String {
+    var line: [Unicode.Scalar] = []
+    for event in events {
+      for scalar in event.dropFirst("input:".count).unicodeScalars {
+        if scalar == "\u{7F}" { line.removeLast() } else { line.append(scalar) }
+      }
+    }
+    events = []
+    return String(String.UnicodeScalarView(line))
+  }
+
+  func testLosingFocusKeepsWhatALatinKeyboardMarks() {
+    language = "fr-FR"
+    mark("caf")
+    mark("café")
+    _ = view.resignFirstResponder()
+    XCTAssertEqual(line(), "café")
+  }
+
+  func testLosingFocusNeverTakesSentTextBack() {
+    mark("ni")
+    assertEvents(["input:ni"])
+    language = "ja-JP"
+    mark("niほん")
+    _ = view.resignFirstResponder()
+    assertEvents([])
+  }
+
+  func testHeldLettersAreSentBeforeAPasteOverMarkedText() {
+    language = "ko-KR"
+    view.insertText("ㅎ")
+    mark("ㄴ")
+    assertEvents([])
+    view.insertText("a\nb")
+    assertEvents(["input:ㅎ", "paste:a\nb"])
+  }
+
+  func testAVisibleFrameResolvesWithTheTimeItWasDrawn() {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+    window.addSubview(view)
+    view.frame = window.bounds
+    window.isHidden = false
+    let resolved = expectation(description: "drawn")
+    let asked = CACurrentMediaTime() * 1000
+    apply { value in
+      XCTAssertGreaterThanOrEqual(value as? Double ?? -1, asked)
+      resolved.fulfill()
+    }
+    wait(for: [resolved], timeout: 5)
   }
 
   func testSendingFlushesWhatIsComposedFirst() {

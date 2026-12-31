@@ -53,6 +53,9 @@ public final class TerminalView: ExpoView, UITextInput {
   var deviceLanguages: () -> [String] = { Locale.preferredLanguages }
   var clipboard: () -> String? = { UIPasteboard.general.string }
 
+  /// Option with a letter or digit is Meta. Off, it types what the keyboard layout has there.
+  var optionAsMeta = false
+
   private var cursorShown = true
   private var blink: Timer?
 
