@@ -3,7 +3,7 @@ import { fireEvent, render, screen } from "@testing-library/react-native";
 import { App } from "./App";
 
 const mockExtra = { internal: false };
-jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { extra: mockExtra } } }));
+jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { get extra() { return mockExtra; } } } }));
 
 // The list renders rows once the native side has reported its size.
 async function open(internal: boolean) {
