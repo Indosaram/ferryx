@@ -38,7 +38,7 @@ export function ChatStartTray({ workspace, checkout, host, onOpenWorkspaces, onO
         )
       ) : null}
       {host ? (
-        <span className={item}>
+        <span className={cn(item, "shrink-[99]")}>
           <Laptop aria-hidden="true" className="size-4 shrink-0" />
           <span className="truncate">{host}</span>
         </span>
