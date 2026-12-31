@@ -2,7 +2,7 @@ import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { StyleSheet, View } from "react-native";
 
 import { Button, List, Row, Sheet, space, Text, TextField } from "..";
-import type { GalleryParams } from "./GalleryApp";
+import type { GalleryParams } from "./screens";
 
 export function FitSheet({ navigation }: NativeStackScreenProps<GalleryParams, "FitSheet">) {
   return (

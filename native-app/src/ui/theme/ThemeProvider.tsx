@@ -1,3 +1,4 @@
+import { NavigationBar } from "expo-navigation-bar";
 import { setStatusBarStyle } from "expo-status-bar";
 import { setBackgroundColorAsync } from "expo-system-ui";
 import { createContext, type ReactNode, useContext, useEffect, useLayoutEffect, useMemo, useState } from "react";
@@ -47,9 +48,14 @@ export function ThemeProvider({ storage, children }: { storage: ThemeStorage; ch
   const followsSystem = mode === "system" && (!document || themeScheme(document, "light") !== themeScheme(document, "dark"));
   const override = followsSystem ? "unspecified" : scheme;
   useLayoutEffect(() => Appearance.setColorScheme(override), [override]);
-  // After the override above: changing Android's night mode puts the status bar back to the system's look.
+  // After the override above: changing Android's night mode puts both system bars back to the system's look.
   useEffect(() => {
-    if (Platform.OS === "android") setStatusBarStyle(scheme === "dark" ? "light" : "dark");
+    if (Platform.OS !== "android") return;
+    // Both name what is drawn on the bar: light icons and buttons on a dark theme.
+    const content = scheme === "dark" ? "light" : "dark";
+    setStatusBarStyle(content);
+    // The library's docs call this the bar's own color; on a phone it colors the buttons.
+    NavigationBar.setStyle(content);
   }, [scheme, override]);
   // Shows behind the app while it rotates and while the keyboard moves.
   useEffect(() => void setBackgroundColorAsync(colors.screen), [colors.screen]);

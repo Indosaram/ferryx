@@ -23,6 +23,12 @@ test("the release variant keeps the id of the published app", () => {
   expect(config().android?.package).toBe("com.ferryx.mobile");
 });
 
+test("only the internal build has the screens for its developers", () => {
+  expect(config().extra?.internal).toBe(true);
+  process.env.FERRYX_APP_VARIANT = "release";
+  expect(config().extra?.internal).toBe(false);
+});
+
 test("an unknown variant is refused", () => {
   process.env.FERRYX_APP_VARIANT = "relase";
   expect(config).toThrow("FERRYX_APP_VARIANT");

@@ -1,22 +1,34 @@
-import { DarkTheme, DefaultTheme, NavigationContainer } from "@react-navigation/native";
-import { StatusBar } from "expo-status-bar";
-import { StyleSheet, useColorScheme } from "react-native";
+import { NavigationContainer } from "@react-navigation/native";
+import { StyleSheet } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
+import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
 import { RootStack } from "./navigation/RootStack";
+import { createMemoryThemeStorage, navigationTheme, ThemeProvider, useTheme } from "./ui";
+
+const themeStorage = createMemoryThemeStorage();
 
 export function App() {
-  const dark = useColorScheme() === "dark";
   return (
     <GestureHandlerRootView style={styles.root}>
-      <KeyboardProvider>
-        <NavigationContainer theme={dark ? DarkTheme : DefaultTheme}>
-          <RootStack />
-        </NavigationContainer>
-        <StatusBar style="auto" />
-      </KeyboardProvider>
+      {/* The sheets' options read the insets above the navigator, which brings no provider of its own up there. */}
+      <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+        <KeyboardProvider>
+          <ThemeProvider storage={themeStorage}>
+            <Navigation />
+          </ThemeProvider>
+        </KeyboardProvider>
+      </SafeAreaProvider>
     </GestureHandlerRootView>
+  );
+}
+
+function Navigation() {
+  return (
+    <NavigationContainer theme={navigationTheme(useTheme())}>
+      <RootStack />
+    </NavigationContainer>
   );
 }
 

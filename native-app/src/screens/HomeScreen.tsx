@@ -1,51 +1,33 @@
-import { LegendList } from "@legendapp/list/react-native";
-import { useTheme } from "@react-navigation/native";
-import { StyleSheet, Text, View } from "react-native";
+import { type NavigationProp, useNavigation } from "@react-navigation/native";
+import { StyleSheet } from "react-native";
 import Animated, { FadeIn } from "react-native-reanimated";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { type RuntimeFact, runtimeFacts } from "../runtimeFacts";
+import { internalBuild } from "../internalBuild";
+import type { RootStackParamList } from "../navigation/RootStack";
+import { runtimeFacts } from "../runtimeFacts";
+import { List, Row } from "../ui";
 
 const facts = runtimeFacts();
 
 /** Placeholder until the machine list replaces it: shows what the build runs on. */
 export function HomeScreen() {
-  const insets = useSafeAreaInsets();
+  const navigation = useNavigation<NavigationProp<RootStackParamList>>();
   return (
     <Animated.View entering={FadeIn} style={styles.screen}>
-      <LegendList
+      <List
         testID="facts"
         data={facts}
-        keyExtractor={fact => fact.label}
+        keyOf={fact => fact.label}
         estimatedItemSize={52}
-        recycleItems
-        renderItem={({ item }) => <FactRow fact={item} />}
-        contentContainerStyle={{ paddingBottom: insets.bottom }}
+        renderItem={fact => <Row title={fact.label} value={fact.value} />}
+        header={
+          internalBuild() ? (
+            <Row testID="open-gallery" icon="palette" title="Component gallery" opens onPress={() => navigation.navigate("Gallery")} />
+          ) : undefined
+        }
       />
     </Animated.View>
   );
 }
 
-function FactRow({ fact }: { fact: RuntimeFact }) {
-  const { colors } = useTheme();
-  return (
-    <View style={[styles.row, { borderBottomColor: colors.border }]}>
-      <Text style={[styles.text, { color: colors.text }]}>{fact.label}</Text>
-      <Text style={[styles.text, { color: colors.text }]}>{fact.value}</Text>
-    </View>
-  );
-}
-
-const styles = StyleSheet.create({
-  screen: { flex: 1 },
-  row: {
-    minHeight: 52,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    flexDirection: "row",
-    justifyContent: "space-between",
-    gap: 16,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  text: { fontSize: 17 },
-});
+const styles = StyleSheet.create({ screen: { flex: 1 } });

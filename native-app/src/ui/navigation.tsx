@@ -2,6 +2,7 @@ import { DarkTheme, DefaultTheme, type Theme as NavigationTheme } from "@react-n
 import type { NativeStackHeaderItem, NativeStackNavigationOptions } from "@react-navigation/native-stack";
 import { Platform, StyleSheet, View } from "react-native";
 import { useReducedMotion } from "react-native-reanimated";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { IconButton } from "./Button";
 import { type IconName, icons } from "./icons";
@@ -32,14 +33,15 @@ function statusBar(scheme: Theme["scheme"]): NativeStackNavigationOptions {
 
 /**
  * Screen options of every native stack. Headers, transitions, the iOS back swipe and Android's back
- * gesture stay the platform's own; with reduced motion a screen fades instead of sliding.
+ * gesture stay the platform's own. With reduced motion nothing slides: iOS fades, and Android, whose
+ * fade looks like its default transition, cuts.
  */
 export function useStackOptions(): NativeStackNavigationOptions {
   const { colors, scheme } = useTheme();
   const reduced = useReducedMotion();
   return {
     ...statusBar(scheme),
-    animation: reduced ? "fade" : "default",
+    animation: reduced ? (Platform.OS === "android" ? "none" : "fade") : "default",
     contentStyle: { backgroundColor: colors.screen },
     headerBackButtonDisplayMode: "minimal",
     headerShadowVisible: false,
@@ -56,10 +58,16 @@ export const largeTitle: NativeStackNavigationOptions = { headerLargeTitleEnable
  */
 export function useSheetOptions(): (options?: { detents?: number[] }) => NativeStackNavigationOptions {
   const { colors, scheme } = useTheme();
+  const reduced = useReducedMotion();
+  const { bottom } = useSafeAreaInsets();
   return ({ detents } = {}) => ({
+    // At a part height Android's sheet runs on behind the navigation bar: a strip pinned to the
+    // visible bottom keeps rows from showing through the buttons.
+    unstable_sheetFooter:
+      detents && Platform.OS === "android" ? () => <View style={{ height: bottom, backgroundColor: colors.surface }} /> : undefined,
     ...statusBar(scheme),
     presentation: "formSheet",
-    animation: "default",
+    animation: reduced && Platform.OS === "android" ? "none" : "default",
     headerShown: false,
     sheetAllowedDetents: detents ?? "fitToContents",
     sheetGrabberVisible: true,

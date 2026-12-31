@@ -29,7 +29,7 @@ import {
 import { icons } from "../icons";
 import type { ColorName } from "../theme/palette";
 import type { TypeName } from "../tokens";
-import type { GalleryParams } from "./GalleryApp";
+import type { GalleryParams } from "./screens";
 import { sampleThemes } from "./sampleThemes";
 
 const nothing = () => {};

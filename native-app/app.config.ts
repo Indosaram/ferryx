@@ -43,12 +43,21 @@ export default function config(): ExpoConfig {
     version,
     icon: "./assets/icon.png",
     userInterfaceStyle: "automatic",
+    // Screens for people working on the app (the component gallery). Never in a store build.
+    extra: { internal: variant === "development" },
     ios: { bundleIdentifier: id, supportsTablet: true, buildNumber: process.env.FERRYX_IOS_BUILD_NUMBER },
     android: {
       package: id,
       versionCode: versionCode(),
+      predictiveBackGestureEnabled: true,
       adaptiveIcon: { foregroundImage: "./assets/icon-foreground.png", backgroundColor: BACKGROUND },
     },
-    plugins: [["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }], "./plugins/entitlements"],
+    plugins: [
+      ["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }],
+      "./plugins/entitlements",
+      "./plugins/predictive-back",
+      // Lets the button navigation bar take the app's theme instead of the system's.
+      ["expo-navigation-bar", { enforceContrast: false }],
+    ],
   };
 }
