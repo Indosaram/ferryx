@@ -76,7 +76,8 @@ final class TerminalViewInputTests: XCTestCase {
   }
 
   func testControlVPastesAfterTheHeldSyllable() {
-    UIPasteboard.general.string = "a\nb"
+    // A test bundle without an app is refused the system pasteboard.
+    view.clipboard = { "a\nb" }
     composeHan()
     XCTAssertTrue(key("v", .control))
     assertEvents(["input:한", "paste:a\nb"])

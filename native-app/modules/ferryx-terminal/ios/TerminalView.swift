@@ -51,6 +51,7 @@ public final class TerminalView: ExpoView, UITextInput {
   // What the view takes from the system; tests put their own in place.
   lazy var keyboardLanguage: () -> String? = { [unowned self] in textInputMode?.primaryLanguage }
   var deviceLanguages: () -> [String] = { Locale.preferredLanguages }
+  var clipboard: () -> String? = { UIPasteboard.general.string }
 
   private var cursorShown = true
   private var blink: Timer?
@@ -343,7 +344,7 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   public override func paste(_ sender: Any?) {
-    guard let text = UIPasteboard.general.string else { return }
+    guard let text = clipboard() else { return }
     paste(text: text)
   }
 
