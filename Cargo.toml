@@ -54,6 +54,7 @@ members = [
     "crates/ferryx-mail-watch",
     "crates/ferryx-mail",
     "crates/ferryx-mcp-server",
+    "crates/ferryx-mobile-ffi",
     "crates/ferryx-native-terminal-host",
     "crates/ferryx-native-terminal",
     "crates/ferryx-native-vt",

@@ -1,6 +1,9 @@
 #[cfg(test)]
 use std::path::Path;
 
+#[cfg(target_os = "ios")]
+use ferryx_mobile_ffi::car_bridge::CarStore;
+
 #[cfg(test)]
 #[derive(serde::Serialize)]
 struct CarPlayCredentialsFile<'a> {
@@ -81,14 +84,14 @@ pub(crate) fn clear_credentials_at(path: &Path) -> Result<(), String> {
 #[cfg(target_os = "ios")]
 #[tauri::command]
 pub async fn write_carplay_credentials(base_url: String, token: String) -> Result<(), String> {
-    let creds = crate::car_bridge::CarCredentials::Direct {
+    let creds = ferryx_mobile_ffi::car_bridge::CarCredentials::Direct {
         base_url,
         token,
         label: None,
     };
     tauri::async_runtime::spawn_blocking(move || {
-        crate::car_bridge::CarStore::ios()
-            .save_credentials(&creds)
+        CarStore::phone()
+            .and_then(|store| store.save_credentials(&creds))
             .map_err(|err| err.message)
     })
     .await
@@ -99,8 +102,8 @@ pub async fn write_carplay_credentials(base_url: String, token: String) -> Resul
 #[tauri::command]
 pub async fn clear_carplay_credentials() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        crate::car_bridge::CarStore::ios()
-            .clear_all()
+        CarStore::phone()
+            .and_then(|store| store.clear_all())
             .map_err(|err| err.message)
     })
     .await

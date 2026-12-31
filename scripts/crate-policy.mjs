@@ -21,6 +21,7 @@ export const FORBIDDEN = [
   ["crates/ferryx-relay", ["ferryx-mail-seal", "ferryx-mail-watch"], "the relay forwards sealed mail passwords and must not be able to open them"],
   ["crates/ferryx-mail-watch", ["ferryx", "tauri", "ferryx-account", "ferryx-relay"], "the mail watcher holds passwords on its own host and links neither the app nor the relay"],
   ["crates/ferryx-mail-seal", ["ferryx", "tauri", "ferryx-account", "ferryx-relay"], "the phone and the watcher share only the envelope"],
+  ["crates/ferryx-mobile-ffi", ["ferryx", "tauri"], "the React Native app links the phone cores and has no Tauri"],
   ["crates/ferryx-cli", [...WINDOW, "ferryx-account", "ferryx-relay", "ferryx-native-terminal", "ferryx-browser-desktop"], "the CLI crate stays headless and free of GUI or server crates"],
   ["src-tauri", ["ferryx-account", "ferryx-relay"], "production src-tauri shares contracts via ferryx-remote-core; server crates are dev-dependencies only"],
   ["crates/ferryx-hub-core", ["ferryx-hub-policy", "ferryx-hub-lanes", "ferryx-hub-supervisor", "ferryx-hub-chat", "ferryx-hub-ops", "ferryx-hub-voice", "ferryx-hub-sync", "ferryx-hub-engine", "ferryx-hub-checkpoint", "ferryx-hub-agent", "ferryx-hub-http", "ferryx-hub"], "ferryx-hub-core is the hub foundation layer"],
