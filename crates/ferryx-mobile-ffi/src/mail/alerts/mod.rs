@@ -138,7 +138,7 @@ pub struct MailboxSettings {
 }
 
 /// What the phone knows about an account's mailbox at the relay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhoneMailbox {
     /// `None` while the answer to its creation is outstanding.
     pub handle: Option<String>,
@@ -149,12 +149,22 @@ pub struct PhoneMailbox {
     pub watch_state_num: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+redacted_debug!(PhoneMailbox {
+    show: [collapse_id, fast, watch_state, watch_state_num],
+    hide: [handle]
+});
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Deletion {
     account_id: String,
     handle: Option<String>,
     collapse_id: String,
 }
+
+redacted_debug!(Deletion {
+    show: [account_id, collapse_id],
+    hide: [handle]
+});
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Pending {

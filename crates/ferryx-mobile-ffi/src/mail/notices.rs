@@ -29,15 +29,10 @@ pub struct ScheduledNotice {
     pub body: String,
 }
 
-impl std::fmt::Debug for ScheduledNotice {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ScheduledNotice")
-            .field("id", &self.id)
-            .field("due_at_ms", &self.due_at_ms)
-            .finish_non_exhaustive()
-    }
-}
+redacted_debug!(ScheduledNotice {
+    show: [id, due_at_ms],
+    hide: [title, body]
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, uniffi::Record)]
 pub struct NoticeSync {

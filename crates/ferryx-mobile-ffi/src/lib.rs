@@ -47,6 +47,25 @@
 
 uniffi::setup_scaffolding!();
 
+/// `Debug` for a type that holds secrets or private text: the `show` fields print, the `hide`
+/// fields only by name, and any other field not at all.
+macro_rules! redacted_debug {
+    ($type:ident { show: [$($shown:ident),*], hide: [$($hidden:ident),+] }) => {
+        impl std::fmt::Debug for $type {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter
+                    .debug_struct(stringify!($type))
+                    $(.field(stringify!($shown), &self.$shown))*
+                    $(.field(stringify!($hidden), &{
+                        let _ = &self.$hidden;
+                        "<redacted>"
+                    }))+
+                    .finish_non_exhaustive()
+            }
+        }
+    };
+}
+
 #[cfg(target_os = "android")]
 pub mod android;
 pub mod api;
