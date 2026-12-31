@@ -37,7 +37,9 @@ policy, whole-window notification focus gate, or remote waiting-only quick jump.
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib
   test_workspace_state_agent_activity_and_worktree_attention_rollup -- --nocapture`:
   **1 passed**, including real authenticated HTTP state retrieval and attention
-  for a worktree different from the active desktop selection.
+  for a worktree different from the active desktop selection. ("Active desktop selection" was the
+  single-mirror focus of the old model; superseded 2026-12-30 by per-device grants + independent
+  focus, under which attention visibility is evaluated per device.)
 - `bun run --cwd ui build`: **passed**, including TypeScript and Vite production
   bundle. An earlier run failed on another session's untracked
   `features/ferryx/control/client.ts` ES library mismatch; this session did not

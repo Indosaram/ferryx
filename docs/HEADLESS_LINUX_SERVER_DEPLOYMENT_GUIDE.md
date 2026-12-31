@@ -51,7 +51,7 @@ Ferryx maintains compatibility with earlier runtime and branch conventions. The 
 
 ### Build and Runtime Dependencies
 
-When building from source on Debian or Ubuntu hosts, install these packages:
+When building the desktop `ferryx` binary from source on Debian or Ubuntu hosts, install these packages plus the ones in the README's [Linux package list](../README.md#prerequisites) (Meson, Ninja, CMake and the remote desktop headers):
 
 ```bash
 sudo apt-get update
@@ -69,7 +69,7 @@ sudo apt-get install -y --no-install-recommends \
 ```
 
 Shared library requirements:
-`src-tauri/Cargo.toml:175-177` declares `gtk` and `webkit2gtk` as unconditional `cfg(target_os = "linux")` dependencies of the crate, so their `-sys` crates run `pkg-config` even when building only `--bin ferryx`.
+`gtk` and `webkit2gtk` are optional dependencies that the default `desktop` feature of `src-tauri/Cargo.toml` turns on, so their `-sys` crates run `pkg-config` in every build of `ferryx`. `ferryx-cli` built with `--no-default-features` leaves them, FFmpeg and the other desktop libraries out.
 These dependencies link shared libraries into the binary. Even though headless launch bypasses display initialization (`src-tauri/src/main.rs:35`), the compiled executable dynamically links against GTK 3 and WebKitGTK 4.1 (`src-tauri/tauri.conf.json:90-98`). The dynamic linker requires these runtime shared libraries (`libgtk-3.so.0`, `libwebkit2gtk-4.1.so.0`) on the host system at process startup.
 Package commands in this guide are external recommendations, not tested minimal package sets.
 
@@ -84,9 +84,9 @@ sudo apt-get install -y --no-install-recommends \
 ```
 
 For toolchains, install:
-* **Rust:** Stable toolchain (`rustc`, `cargo`).
-* **Bun:** Latest stable release (`oven-sh/setup-bun` or official installer).
-* **Zig:** Version `0.17.0` (`src-tauri/native_terminal/build_ghostty.rs:7`, `REQUIRED_ZIG_VERSION`), required to compile the vendored `native-terminal` Ghostty VT component.
+* **Rust:** rustup; `rust-toolchain.toml` pins 1.100.1, which rustup installs on first use (`src-tauri` needs at least 1.93).
+* **Bun:** 1.4 or newer (`oven-sh/setup-bun` or official installer). Node.js is not needed.
+* **Zig:** Exactly `0.17.0` (`REQUIRED_ZIG_VERSION` in `src-tauri/native_terminal/build_ghostty.rs`), required to compile the vendored Ghostty VT component, also for `ferryx-cli`. Download it from https://ziglang.org/download/; a package manager may carry another version, which the build refuses.
 
 ---
 
@@ -163,16 +163,21 @@ You can build either the main `ferryx` binary or the standalone `ferryx-cli` bin
    bun install --cwd ui --frozen-lockfile
    bun run --cwd ui build
    ```
-   The `native-terminal` feature is active by default (`src-tauri/Cargo.toml:49`).
-   Building the release binaries invokes `build_ghostty::build_ghostty_vt` (`src-tauri/build.rs:36`), which compiles the vendored Ghostty source.
-   The submodule must be initialized at the pinned commit (`src-tauri/native_terminal/build_ghostty.rs:6`, `EXPECTED_GHOSTTY_SHA`).
+   The two `bun install` lines and the UI build are only needed for the desktop `ferryx` binary.
+   Both binaries compile the vendored Ghostty source (`crates/ferryx-vt/build.rs`, which calls `build_ghostty::build_ghostty_vt`).
+   The submodule must be initialized at the pinned commit (`EXPECTED_GHOSTTY_SHA` in `src-tauri/native_terminal/build_ghostty.rs`).
 
-2. Compile the release binaries:
+2. Compile the headless `ferryx-cli`, which needs no FFmpeg or desktop libraries:
    ```bash
-   cargo build --manifest-path src-tauri/Cargo.toml --release --bin ferryx --bin ferryx-cli
+   cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin ferryx-cli
+   ```
+   Or compile the desktop `ferryx` binary. Its default `remote-desktop` feature links the pinned FFmpeg 9 SDK, which is prebuilt for `x86_64` Linux only; on `aarch64`, build FFmpeg with `scripts/build-ffmpeg-lgpl.sh` and set `FFMPEG_DIR` to its prefix instead of running the fetch:
+   ```bash
+   bun scripts/fetch-ffmpeg.mjs
+   cargo build --manifest-path src-tauri/Cargo.toml --release --bin ferryx
    ```
 
-3. Install the binaries into your system path:
+3. Install the binaries you built into your system path:
    ```bash
    sudo install -m 0755 target/release/ferryx /usr/local/bin/ferryx
    sudo install -m 0755 target/release/ferryx-cli /usr/local/bin/ferryx-cli

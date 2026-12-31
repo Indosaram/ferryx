@@ -56,7 +56,7 @@ curl -fsSL https://relay.ferryx.dev/install.sh | bash
 
 Local release assembly stages `ferryx-cli` beside the Linux AppImage and `.deb` (and, on macOS,
 as an arm64 binary), so the installer has a current artifact to fetch; it falls back to the
-GitHub release asset if the relay has no local copy. `cargo build --manifest-path src-tauri/Cargo.toml --release --bin ferryx-cli`
+GitHub release asset if the relay has no local copy. `cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin ferryx-cli`
 remains available for building from source.
 
 Every release publishes `SHA256SUMS.txt` beside the binaries, so a download can be checked with

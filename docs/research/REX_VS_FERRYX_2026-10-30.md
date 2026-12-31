@@ -22,7 +22,7 @@ the macOS app is invite-only (mailing-list waves) and every package URL answers
 | Server modes | personal, shared (`rex` group), login server (root, PAM, per-account servers) | per-user daemon only |
 | Remote access | Unix socket only by default; built-in Tailscale (tsnet), Tailscale Serve, tailnet address, or anonymous HTTP. No real auth yet ("SSH keys planned") | relay (relay.ferryx.dev) with PIN/account pairing, SSH remote hosts, Axum gateway |
 | Clients | macOS native (beta), web, iOS planned | Tauri desktop (macOS/Windows/Linux), remote web/mobile client |
-| Live session sharing | Built in "from the start" (marketing page) | Remote client bound to the active desktop session; no multi-user sharing |
+| Live session sharing | Built in "from the start" (marketing page) | Remote client bound to the active desktop session at the time of writing; no multi-user sharing (superseded 2026-12-30: per-device grants + independent focus, IS-4 — each remote device holds its own grant and focus) |
 | Rendering | Ghostty lineage (author), native scrollback/selection | libghostty-vt + WGPU native surfaces |
 | Automation surface | `rex` CLI, self-describing server API (`rex api list/describe/call`, JSON Schema in/out), Lua 5.1 scripts (`rex do`), Lua event subscriptions (`rex.on`) | Tauri IPC + daemon protocol; `src-tauri/src/cli` holds agent hooks; no public scripting API or schema discovery |
 | Agent integration | `rex skill setup` installs a skill + session-start hook for Claude Code and Codex (skill-only for OpenCode, Pi); agents can split panes, read screens, drive the app | Agent detection manifests (`src-tauri/src/agent_detect/manifests`), agent hooks (`src-tauri/src/cli/agent_hook.rs`), supervisor/hub |
@@ -147,9 +147,11 @@ parity check: `describe` output must be enough for an agent to form a valid call
 
 ### 4. Multi-user modes and live sharing - defer, design only
 
-Current Ferryx path: the remote gateway deliberately binds to the active desktop session and
-refuses others ("Forbidden: session is not the active desktop session", `remote/server.rs`).
-Sharing a live session with a second person is the opposite invariant. Team seats already exist
+Current Ferryx path: at the time of writing the remote gateway deliberately binds to the active desktop session and
+refuses others ("Forbidden: session is not the active desktop session", `remote/server.rs`). This single-mirror lock
+was superseded on 2026-12-30 by owner direction (IS-4): the gateway now issues per-device grants with independent
+per-device focus, so a remote device's focus no longer binds to or moves the desktop's session. Sharing a live session
+with a second person is still a separate, larger step. Team seats already exist
 in billing (`TEAM_MIN_SEATS`), so team sharing fits monetization.
 
 Plan: wait for the Rex invite and observe how sharing works (read-only vs read-write, identity,

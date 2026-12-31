@@ -5,8 +5,10 @@ over Tailscale and reached with `ssh`. It is useful when every machine in
 `scripts/pick-build-host.sh` is busy and a Linux build has to happen now. It is **not** a
 permanent build host: the sandbox suspends as soon as the Manus task goes idle, which drops SSH.
 
-Verified end to end on 2026-11-05: `ferryx-cli`, `ferryx-relay` and `ferryx-account` built in
-7m 10s and `ferryx-cli --version` printed `ferryx-cli 2026.1101.1`.
+Verified end to end on 2026-11-05 at `35e91ab`: `ferryx-cli`, `ferryx-relay` and `ferryx-account`
+built in 7m 10s and `ferryx-cli --version` printed `ferryx-cli 2026.1101.1`. The Rust, Ghostty and
+build commands below were updated on 2026-12-31 for the current toolchain pins and crate layout and
+have not been rerun on a sandbox.
 
 ## Machine
 
@@ -39,12 +41,11 @@ sudo apt-get install -y build-essential curl git unzip pkg-config libssl-dev cma
   protobuf-compiler rsync
 ```
 
-Rust. The repository pins no `rust-toolchain.toml`; `src-tauri/Cargo.toml` declares
-`rust-version = "1.89"`. 1.95.0 is the toolchain every other Ferryx build host already uses, and
-it is what this run built with:
+Rust. `rust-toolchain.toml` pins 1.100.1 for every Ferryx build host, and `src-tauri/Cargo.toml`
+declares `rust-version = "1.93"`. Install the pinned version:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.95.0 \
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 \
   --component clippy --component rustfmt
 ```
 
@@ -74,20 +75,20 @@ build needs before Zig is ever invoked:
 ```bash
 cd ~/src/ferryx
 git submodule update --init --depth 1 src-tauri/vendor/ghostty
-cd src-tauri/vendor/ghostty && git log --oneline -1   # 83fb95624 Bump version to 1.4.0
+git submodule status src-tauri/vendor/ghostty   # EXPECTED_GHOSTTY_SHA in src-tauri/native_terminal/build_ghostty.rs
 ```
 
 If the box checkout is a shallow export without submodule support, clone and move it instead:
 
 ```bash
-git clone --filter=blob:none https://github.com/ghostty-org/ghostty.git /tmp/ghostty
-cd /tmp/ghostty && git checkout 83fb95624b0439ee660c2679b43b38c8b63769cd
+git clone --filter=blob:none https://github.com/Indosaram/ghostty.git /tmp/ghostty
+cd /tmp/ghostty && git checkout 7645eb5efb3c147726fc2104f87f0ac2c49681ee
 rm -rf ~/src/ferryx/src-tauri/vendor/ghostty
 mv /tmp/ghostty ~/src/ferryx/src-tauri/vendor/ghostty
 ```
 
-Take the revision from `git submodule status` rather than the hash above; the hash is the pin
-recorded by `35e91ab`, the commit this run built.
+The hash is the pin on 2026-12-31. Take the one for your revision from `EXPECTED_GHOSTTY_SHA`; the
+build refuses any other. The pin lives in the Indosaram fork, not in `ghostty-org/ghostty`.
 
 ## 2. Vendor on the Mac and transfer
 
@@ -135,30 +136,17 @@ FFmpeg SDK is never linked — but do not copy the box's config back into the ch
 ## 3. Build the headless binaries
 
 ```bash
-cd ~/src/ferryx/src-tauri
-cargo build --offline --no-default-features \
-  --features hub-slack,hub-discord,hub-voice \
-  --features server --bin ferryx-cli --bin ferryx-relay --bin ferryx-account -j6
+cd ~/src/ferryx
+cargo build --offline --manifest-path src-tauri/Cargo.toml --no-default-features --bin ferryx-cli -j6
+cargo build --offline --manifest-path crates/ferryx-relay/Cargo.toml --bin ferryx-relay -j6
+cargo build --offline --manifest-path crates/ferryx-account/Cargo.toml --bin ferryx-account -j6
 ```
 
 Output lands in `~/src/ferryx/target/debug/`. Copy the three binaries somewhere durable before any
 cleanup; they are reproducible from the vendored directory in a few minutes.
 
-### Why the extra `--features` list
-
-`--no-default-features` alone does not compile at `35e91ab` (and still does not at local `HEAD`):
-
-```
-error[E0433]: cannot find `omo_client` in `meta`
-   --> src/hub_runtime/seed.rs:162:23
-```
-
-`crates/ferryx-hub-core/src/meta/mod.rs` gates `pub mod omo_client;` behind
-`#[cfg(any(feature = "hub-slack", feature = "hub-discord"))]`, while `hub_runtime/seed.rs` calls
-`ferryx_hub::meta::omo_client::workspace_root_from` with no gate and `hub_runtime` itself is
-unconditional in `lib.rs`. Enabling the three hub features keeps the module compiled and leaves
-`desktop`/`remote-desktop` off, which is the point of the headless build. Drop the workaround once
-the seed call is gated.
+No extra hub features are needed: `--no-default-features` leaves the hub, desktop and remote desktop
+out. Add `--features cli-full` for the hub, mail, calendar and cloud commands.
 
 ## 4. Verify
 

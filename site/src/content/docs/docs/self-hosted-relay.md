@@ -77,7 +77,7 @@ The repository provides two dedicated standalone server crates:
 
 ### Prerequisites
 
-- Rust stable (at least 1.82); Zig 0.17.0 and initialized repository submodules are also needed if you build `ferryx-cli` from `src-tauri`
+- Rust through rustup: `rust-toolchain.toml` pins 1.100.1 and rustup installs it on first use (the relay needs at least 1.89, `ferryx-cli` at least 1.93). Building `ferryx-cli` from `src-tauri` also needs Zig, exactly 0.17.0, and the initialized repository submodules
 - `pkg-config` and a C compiler. The standalone server crates (and `ferryx-cli` with `--no-default-features`) leave out the desktop GUI and remote desktop stacks, so GTK, WebKitGTK and FFmpeg are not needed
 
 ### Compilation

@@ -122,7 +122,10 @@ Reviewer: lead session (not a dag lane)
   `src-tauri/src/daemon/remote_ssh_gateway_qa.rs:39` asserting the terminal WebSocket upgrade
   is `403` without an active desktop selection, but observing `101`. This is either a lost
   session-lock gate or a fixture race and needs the remote lane's verdict; the test also spawns
-  a real `sshd` and emits BSM audit noise, so it is environment-heavy.
+  a real `sshd` and emits BSM audit noise, so it is environment-heavy. (Behavior change
+  2026-12-30: under per-device grants there is no single "active desktop selection"; a terminal
+  upgrade is admitted against the connecting device's own grant, so a bare 403-without-selection
+  is no longer the expected outcome.)
 - `dag::watcher::tests::test_dag_scan_runs_off_async_worker` (`src/dag/watcher.rs:382`,
   `async sentinel: SendError`) and
   `dag::watcher::tests::test_dag_watcher_recovers_after_silent_watch_loss`
