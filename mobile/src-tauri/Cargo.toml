@@ -18,6 +18,8 @@ tauri-plugin-opener = "=2.7.2"
 # `request_push_permission` returns a named struct, which a Tauri command must serialize.
 # Same major as the one `tauri` itself resolves to, so this adds no second copy.
 serde = { version = "1", features = ["derive"] }
+# The app's native cores.
+ferryx-mobile-ffi = { path = "../../crates/ferryx-mobile-ffi" }
 # Biometric secret hand-off (src/biometric): the phone seals the unlocked secret in Rust with the
 # same X25519 + HKDF-SHA256 + XChaCha20-Poly1305 versions the desktop crate locks.
 serde_json = "1"

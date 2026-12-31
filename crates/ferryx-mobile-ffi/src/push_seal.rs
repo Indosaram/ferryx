@@ -1,6 +1,6 @@
 //! Mobile decoder and replay ledger for E2EE sealed push notifications.
 //!
-//! Mirror of `src-tauri/src/remote/push_seal.rs`: AES-256-GCM with dedicated HKDF-SHA256 key
+//! Mirror of `crates/ferryx-remote-core/src/push_seal.rs`: AES-256-GCM with dedicated HKDF-SHA256 key
 //! derivation (`info = b"ferryx-push-seal-v1"`, implemented via `hmac` + `sha2` matching
 //! `src/biometric/mod.rs`), canonical binary AAD binding `(v, grant, id, kind, seq, structural_key)`,
 //! `MAX_SEALED_BYTES`, and [`SeqLedger`] replay protection with explicit [`SeqLedger::reset_grant`].
@@ -30,25 +30,19 @@ pub const NONCE_LEN: usize = 12;
 /// Dedicated HKDF-SHA256 `info` label separating push sealing from all other key domains.
 pub const PUSH_SEAL_INFO: &[u8] = b"ferryx-push-seal-v1";
 /// Dedicated HKDF-SHA256 `info` label for deriving the opaque structural key HMAC key.
-#[allow(dead_code)]
 pub const PUSH_SKEY_INFO: &[u8] = b"ferryx-push-skey-v1";
 /// Maximum recent message IDs retained per grant for duplicate replay detection.
 pub const MAX_RECENT_IDS: usize = 128;
 /// Shared iOS App Group Keychain service for E2EE push seal keys.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub const KEYCHAIN_SERVICE: &str = "com.ferryx.mobile.push-seal";
 /// Dedicated shared iOS Keychain access group suffix (`<TeamID>.com.ferryx.mobile.push-seal`),
 /// isolating push seal keys from the main app's private `com.ferryx.mobile` group.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub const KEYCHAIN_ACCESS_GROUP_SUFFIX: &str = "com.ferryx.mobile.push-seal";
 /// `Info.plist` key expanded by Xcode from `$(AppIdentifierPrefix)` into `<TeamID>.`.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub const INFO_PLIST_APP_IDENTIFIER_PREFIX_KEY: &str = "FerryxAppIdentifierPrefix";
 /// Legacy single-key Keychain account fallback.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub const KEYCHAIN_MASTER_KEY_ACCOUNT: &str = "master-key-v1";
 /// Per-grant Keychain account prefix (`"seal-key:<grant>"`).
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub const KEYCHAIN_SEAL_KEY_PREFIX: &str = "seal-key:";
 
 static LEDGER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -56,7 +50,6 @@ static LEDGER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Resolves the explicit shared iOS Keychain access group (`<TeamID>.com.ferryx.mobile.push-seal`)
 /// from the `Info.plist` `FerryxAppIdentifierPrefix` value. Returns `None` if absent, blank, or
 /// an unexpanded Xcode build variable (`$(...)`).
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub fn resolve_keychain_access_group(raw_prefix: Option<&str>) -> Option<String> {
     let trimmed = raw_prefix?.trim();
     if trimmed.is_empty() || trimmed.contains("$(") {
@@ -96,7 +89,6 @@ pub fn ios_keychain_access_group() -> Option<String> {
 
 /// Returns the Keychain account name for `grant` (`"seal-key:<grant>"`, or
 /// [`KEYCHAIN_MASTER_KEY_ACCOUNT`] when blank).
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub fn seal_key_account(grant: &str) -> String {
     let trimmed = grant.trim();
     if trimmed.is_empty() {
@@ -116,10 +108,6 @@ pub fn validate_grant(grant: &str) -> Result<String, String> {
 }
 
 /// Generates a fresh CSPRNG 32-byte push seal key encoded as base64url (no padding).
-#[cfg_attr(
-    not(any(target_os = "ios", target_os = "android", test)),
-    allow(dead_code)
-)]
 pub fn generate_seal_key_b64() -> String {
     let mut raw = Zeroizing::new([0u8; KEY_LEN]);
     OsRng.fill_bytes(raw.as_mut());
@@ -127,7 +115,6 @@ pub fn generate_seal_key_b64() -> String {
 }
 
 /// Storage abstraction for persisting per-grant 32-byte push seal keys across platforms/tests.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub trait SealKeyStore {
     fn load(&self, grant: &str) -> Result<Option<String>, String>;
     fn store(&self, grant: &str, seal_key_b64: &str) -> Result<(), String>;
@@ -135,7 +122,6 @@ pub trait SealKeyStore {
 
 /// Returns an existing valid 32-byte base64url seal key for `grant`, or generates and persists a
 /// new one.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub fn ensure_push_seal_key_with_store(
     store: &dyn SealKeyStore,
     grant: &str,
@@ -313,43 +299,8 @@ fn with_notification_tap_bridge<T>(
         &jni::objects::JObject<'static>,
     ) -> jni::errors::Result<T>,
 ) -> Result<T, String> {
-    use jni::objects::{JClass, JObject, JValue};
-    use jni::{JNIEnv, JavaVM};
-
-    const BRIDGE_CLASS: &str = "com.ferryx.mobile.NotificationTapBridge";
-    let context = ndk_context::android_context();
-    // SAFETY: ndk-context exposes the live JavaVM and Android application context.
-    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }
-        .map_err(|e| format!("Android JVM unavailable: {e}"))?;
-    let app_context = unsafe { JObject::from_raw(context.context().cast()) };
-    let mut guard = vm
-        .attach_current_thread()
-        .map_err(|e| format!("Android JNI attach failed: {e}"))?;
-    let env: &mut JNIEnv = &mut guard;
-    let outcome = (|| -> jni::errors::Result<T> {
-        let loader = env
-            .call_method(
-                &app_context,
-                "getClassLoader",
-                "()Ljava/lang/ClassLoader;",
-                &[],
-            )?
-            .l()?;
-        let class_name = env.new_string(BRIDGE_CLASS)?;
-        let class = env
-            .call_method(
-                &loader,
-                "loadClass",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                &[JValue::Object(&class_name)],
-            )?
-            .l()?;
-        work(env, &JClass::from(class), &app_context)
-    })();
-    outcome.map_err(|err| {
-        let _ = env.exception_clear();
-        err.to_string()
-    })
+    crate::android::with_class("com.ferryx.mobile.NotificationTapBridge", work)
+        .map_err(|error| error.to_string())
 }
 
 /// Ensures a 32-byte push seal key exists for `grant` in Android Keystore-sealed no-backup storage
@@ -553,7 +504,6 @@ pub fn structural_key(kind: &str, session_id: &str, action_type: &str) -> String
 
 /// Derives an opaque, deterministic coalescing token (`"sk:<32 lowercase hex chars>"`) for
 /// `raw_structural_key` under a dedicated HKDF-SHA256 subkey (`PUSH_SKEY_INFO`).
-#[allow(dead_code)]
 pub fn opaque_structural_key(master_key: &[u8; KEY_LEN], raw_structural_key: &str) -> String {
     use std::fmt::Write as _;
     let derived = derive_push_key(master_key, &[], PUSH_SKEY_INFO);
@@ -582,7 +532,6 @@ pub fn decode_key_b64(encoded: &str) -> Result<Zeroizing<[u8; KEY_LEN]>, PushSea
 }
 
 /// Seals `plaintext_json` with AES-256-GCM using a fresh CSPRNG 96-bit nonce (`OsRng`).
-#[allow(dead_code)]
 pub fn seal_push_envelope(
     master_key: &[u8; KEY_LEN],
     grant: &str,
@@ -705,7 +654,6 @@ pub fn unseal_with_ledger(
 }
 
 /// SHA-256 hex digest of a canonical AAD.
-#[allow(dead_code)]
 pub fn aad_sha256_hex(
     version: u8,
     grant: &str,
@@ -721,7 +669,6 @@ pub fn aad_sha256_hex(
 }
 
 /// Returns the sibling advisory lock path (`seq-ledger.lock`) for `ledger_path`.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub fn ledger_lock_path(ledger_path: &Path) -> PathBuf {
     ledger_path.with_extension("lock")
 }
@@ -736,7 +683,6 @@ impl Drop for LedgerLockGuard {
 
 /// Executes `f` while holding an exclusive advisory OS file lock (`flock` on Unix / `LockFileEx`
 /// on Windows) on the sibling `.lock` file next to `ledger_path`.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub fn with_ledger_lock<T, F>(ledger_path: &Path, f: F) -> Result<T, PushSealError>
 where
     F: FnOnce() -> Result<T, PushSealError>,

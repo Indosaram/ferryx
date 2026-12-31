@@ -4,7 +4,7 @@
 //! A secret is saved once on the phone (Keychain with `kSecAccessControlBiometryCurrentSet` on
 //! iOS, a `BiometricPrompt`-gated Keystore key on Android). When an agent asks for it, the phone
 //! unlocks it with a fresh biometric prompt and seals it right here in Rust, so the plaintext never
-//! crosses the Tauri IPC bridge into the webview: `secret_approve_and_seal` returns only the
+//! crosses into JavaScript: `secret_approve_and_seal` returns only the
 //! [`SealedSecretEnvelope`]. Platforms without a biometric store refuse with
 //! `BIOMETRIC_UNAVAILABLE`; nothing ever falls back to a plain file.
 //!
@@ -39,17 +39,27 @@ const NONCE_LEN: usize = 24;
 const MAX_SECRET_BYTES: usize = 8 * 1024;
 
 /// A typed refusal. Its `code` is what the webview branches on; no variant carries secret bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum BiometricError {
+    #[error("This device has no biometric secret store; secrets are never kept without one.")]
     Unavailable,
+    #[error("Biometric approval was cancelled.")]
     UserCancelled,
+    #[error("Biometrics are locked. Unlock the device with its passcode and try again.")]
     BiometryLocked,
+    #[error("No secret with this name is saved on this device.")]
     NotFound,
+    #[error("Secret names are 1-200 characters of A-Z, a-z, 0-9, '_', '-' or '.'.")]
     InvalidName,
+    #[error("The secret value must be 1 to 8192 bytes.")]
     InvalidValue,
+    #[error("The request carries a malformed key.")]
     InvalidKey,
+    #[error("This vault request cannot be approved from this app.")]
     InvalidApproval,
+    #[error("The request carries an unsafe key and was refused.")]
     LowOrderPoint,
+    #[error("The device secret store failed.")]
     StoreFailed,
 }
 
@@ -68,41 +78,20 @@ impl BiometricError {
             Self::StoreFailed => "SECRET_STORE_FAILED",
         }
     }
-
-    fn message(self) -> &'static str {
-        match self {
-            Self::Unavailable => {
-                "This device has no biometric secret store; secrets are never kept without one."
-            }
-            Self::UserCancelled => "Biometric approval was cancelled.",
-            Self::BiometryLocked => {
-                "Biometrics are locked. Unlock the device with its passcode and try again."
-            }
-            Self::NotFound => "No secret with this name is saved on this device.",
-            Self::InvalidName => {
-                "Secret names are 1-200 characters of A-Z, a-z, 0-9, '_', '-' or '.'."
-            }
-            Self::InvalidValue => "The secret value must be 1 to 8192 bytes.",
-            Self::InvalidKey => "The request carries a malformed key.",
-            Self::InvalidApproval => "This vault request cannot be approved from this app.",
-            Self::LowOrderPoint => "The request carries an unsafe key and was refused.",
-            Self::StoreFailed => "The device secret store failed.",
-        }
-    }
 }
 
-/// The structured error every biometric command rejects with: `{ code, message }`.
+/// The structured error every biometric Tauri command rejects with: `{ code, message }`.
 #[derive(Debug, Serialize)]
 pub struct CommandError {
     code: &'static str,
-    message: &'static str,
+    message: String,
 }
 
 impl From<BiometricError> for CommandError {
     fn from(error: BiometricError) -> Self {
         Self {
             code: error.code(),
-            message: error.message(),
+            message: error.to_string(),
         }
     }
 }
@@ -119,10 +108,6 @@ pub enum UnlockPrompt<'a> {
 }
 
 impl UnlockPrompt<'_> {
-    #[cfg_attr(
-        not(any(target_os = "ios", target_os = "android", test)),
-        allow(dead_code)
-    )]
     pub fn reason(&self) -> String {
         match self {
             Self::ShareSecret {
@@ -147,9 +132,9 @@ pub trait BiometricSecretBackend: Send + Sync {
     ) -> Result<Zeroizing<Vec<u8>>, BiometricError>;
 }
 
-/// The only thing `secret_approve_and_seal` returns to the webview. Field names match the
+/// The only thing `secret_approve_and_seal` returns to JavaScript. Field names match the
 /// desktop inbox's `SealedSecretEnvelope` exactly.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, uniffi::Record)]
 pub struct SealedSecretEnvelope {
     pub version: u8,
     pub sender_ephemeral_pubkey_b64: String,
@@ -330,16 +315,15 @@ fn platform_backend() -> &'static dyn BiometricSecretBackend {
 
 async fn on_store<T: Send + 'static>(
     work: impl FnOnce(&'static dyn BiometricSecretBackend) -> Result<T, BiometricError> + Send + 'static,
-) -> Result<T, CommandError> {
-    tauri::async_runtime::spawn_blocking(move || work(platform_backend()))
+) -> Result<T, BiometricError> {
+    crate::runtime::spawn_blocking(move || work(platform_backend()))
         .await
-        .map_err(|_| CommandError::from(BiometricError::StoreFailed))?
-        .map_err(CommandError::from)
+        .map_err(|_| BiometricError::StoreFailed)?
 }
 
 /// The names of the secrets saved on this device. Never their values.
-#[tauri::command]
-pub async fn secret_list_names() -> Result<Vec<String>, CommandError> {
+#[uniffi::export]
+pub async fn secret_list_names() -> Result<Vec<String>, BiometricError> {
     on_store(|backend| {
         let mut names = backend.list_names()?;
         names.retain(|name| name != approver::KEY_NAME);
@@ -348,14 +332,14 @@ pub async fn secret_list_names() -> Result<Vec<String>, CommandError> {
     .await
 }
 
-#[tauri::command]
-pub async fn secret_save(name: String, value: String) -> Result<(), CommandError> {
+#[uniffi::export]
+pub async fn secret_save(name: String, value: String) -> Result<(), BiometricError> {
     let value = Zeroizing::new(value);
     on_store(move |backend| save(backend, &name, value.as_bytes())).await
 }
 
-#[tauri::command]
-pub async fn secret_delete(name: String) -> Result<(), CommandError> {
+#[uniffi::export]
+pub async fn secret_delete(name: String) -> Result<(), BiometricError> {
     on_store(move |backend| {
         if !valid_secret_name(&name) {
             return Err(BiometricError::InvalidName);
@@ -365,24 +349,31 @@ pub async fn secret_delete(name: String) -> Result<(), CommandError> {
     .await
 }
 
-/// Unlocks `secret_name` and returns it sealed for the asking CLI. The plaintext stays in Rust.
-#[tauri::command]
+/// Which secret the asking CLI wants, and the keys it is sealed to and bound to.
+#[derive(uniffi::Record)]
+pub struct SecretRequest {
+    pub item_id: String,
+    pub secret_name: String,
+    pub recipient_ephemeral_pubkey_b64: String,
+    pub pinned_machine_attach_pubkey_b64: String,
+    #[uniffi(default = None)]
+    pub host_label: Option<String>,
+}
+
+/// Unlocks the secret and returns it sealed for the asking CLI. The plaintext stays in Rust.
+#[uniffi::export]
 pub async fn secret_approve_and_seal(
-    item_id: String,
-    secret_name: String,
-    recipient_ephemeral_pubkey_b64: String,
-    pinned_machine_attach_pubkey_b64: String,
-    host_label: Option<String>,
-) -> Result<SealedSecretEnvelope, CommandError> {
+    request: SecretRequest,
+) -> Result<SealedSecretEnvelope, BiometricError> {
     on_store(move |backend| {
         approve_and_seal(
             backend,
             &SealRequest {
-                item_id: &item_id,
-                secret_name: &secret_name,
-                recipient_ephemeral_pubkey_b64: &recipient_ephemeral_pubkey_b64,
-                pinned_machine_attach_pubkey_b64: &pinned_machine_attach_pubkey_b64,
-                host_label: host_label.as_deref().unwrap_or("your computer"),
+                item_id: &request.item_id,
+                secret_name: &request.secret_name,
+                recipient_ephemeral_pubkey_b64: &request.recipient_ephemeral_pubkey_b64,
+                pinned_machine_attach_pubkey_b64: &request.pinned_machine_attach_pubkey_b64,
+                host_label: request.host_label.as_deref().unwrap_or("your computer"),
             },
         )
     })

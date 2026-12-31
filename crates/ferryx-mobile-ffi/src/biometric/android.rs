@@ -8,8 +8,10 @@
 //! The Kotlin side reports a refusal by throwing `BiometricBridgeException` whose message is one
 //! of the codes in [`BiometricError::code`].
 use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
-use jni::{JNIEnv, JavaVM};
+use jni::JNIEnv;
 use zeroize::Zeroizing;
+
+use crate::android::{with_class, BridgeCallError};
 
 use super::{BiometricError, BiometricSecretBackend, UnlockPrompt};
 
@@ -17,33 +19,25 @@ const BRIDGE_CLASS: &str = "com.ferryx.mobile.BiometricSecretBridge";
 
 pub struct KeystoreBackend;
 
-/// The pending Java exception as a typed refusal, clearing it.
-fn take_exception(env: &mut JNIEnv) -> BiometricError {
-    let Ok(throwable) = env.exception_occurred() else {
-        return BiometricError::StoreFailed;
-    };
-    let _ = env.exception_clear();
-    let message = env
-        .call_method(&throwable, "getMessage", "()Ljava/lang/String;", &[])
-        .and_then(|value| value.l())
-        .ok()
-        .filter(|object| !object.is_null())
-        .and_then(|object| {
-            env.get_string(&JString::from(object))
-                .ok()
-                .map(String::from)
-        });
-    match message.as_deref() {
-        Some("USER_CANCELLED") => BiometricError::UserCancelled,
-        Some("BIOMETRY_LOCKED") => BiometricError::BiometryLocked,
-        Some("SECRET_NOT_FOUND") => BiometricError::NotFound,
-        Some("BIOMETRIC_UNAVAILABLE") => BiometricError::Unavailable,
-        Some("INVALID_SECRET_NAME") => BiometricError::InvalidName,
-        _ => BiometricError::StoreFailed,
+impl From<BridgeCallError> for BiometricError {
+    fn from(error: BridgeCallError) -> Self {
+        let BridgeCallError::Exception { message, .. } = error else {
+            return match error {
+                BridgeCallError::NotInitialized => Self::Unavailable,
+                _ => Self::StoreFailed,
+            };
+        };
+        match message.as_deref() {
+            Some("USER_CANCELLED") => Self::UserCancelled,
+            Some("BIOMETRY_LOCKED") => Self::BiometryLocked,
+            Some("SECRET_NOT_FOUND") => Self::NotFound,
+            Some("BIOMETRIC_UNAVAILABLE") => Self::Unavailable,
+            Some("INVALID_SECRET_NAME") => Self::InvalidName,
+            _ => Self::StoreFailed,
+        }
     }
 }
 
-/// Runs `work` with the bridge class and the application context on an attached thread.
 fn with_bridge<T>(
     work: impl for<'local> FnOnce(
         &mut JNIEnv<'local>,
@@ -51,43 +45,7 @@ fn with_bridge<T>(
         &JObject<'static>,
     ) -> jni::errors::Result<T>,
 ) -> Result<T, BiometricError> {
-    let context = ndk_context::android_context();
-    // SAFETY: ndk-context hands out the process JavaVM and the application context global
-    // reference that Tauri's activity registered; both outlive this call.
-    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }
-        .map_err(|_| BiometricError::Unavailable)?;
-    let app_context = unsafe { JObject::from_raw(context.context().cast()) };
-    let mut guard = vm
-        .attach_current_thread()
-        .map_err(|_| BiometricError::Unavailable)?;
-    let env: &mut JNIEnv = &mut guard;
-    let outcome = (|| {
-        // A native worker thread sees only the system class loader; app classes come from the
-        // context's loader.
-        let loader = env
-            .call_method(
-                &app_context,
-                "getClassLoader",
-                "()Ljava/lang/ClassLoader;",
-                &[],
-            )?
-            .l()?;
-        let name = env.new_string(BRIDGE_CLASS)?;
-        let class = env
-            .call_method(
-                &loader,
-                "loadClass",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                &[JValue::Object(&name)],
-            )?
-            .l()?;
-        work(env, &JClass::from(class), &app_context)
-    })();
-    match outcome {
-        Ok(value) => Ok(value),
-        Err(jni::errors::Error::JavaException) => Err(take_exception(env)),
-        Err(_) => Err(BiometricError::StoreFailed),
-    }
+    Ok(with_class(BRIDGE_CLASS, work)?)
 }
 
 impl BiometricSecretBackend for KeystoreBackend {

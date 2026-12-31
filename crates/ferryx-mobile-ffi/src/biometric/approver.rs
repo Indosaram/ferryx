@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{on_store, BiometricError, BiometricSecretBackend, CommandError, UnlockPrompt};
+use super::{on_store, BiometricError, BiometricSecretBackend, UnlockPrompt};
 
 /// Entry holding the approver id (16 bytes) and seed (32 bytes). Not a user secret: the secret
 /// commands refuse this name and leave it out of their list.
@@ -24,7 +24,7 @@ const ATTESTATION_DOMAIN: &[u8] = b"keyferryx-approval-attestation-v1\0";
 const MAX_PROMPT_CHARS: usize = 160;
 
 /// The public half the owner accepts on the machine.
-#[derive(Serialize)]
+#[derive(Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct ApproverIdentity {
     id: String,
@@ -32,34 +32,52 @@ pub struct ApproverIdentity {
 }
 
 /// Lets the same agent repeat the approved use.
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct GrantLimits {
     ttl_seconds: i64,
     max_uses: u32,
 }
 
+/// Secret text from JavaScript, wiped when Rust is done with it.
+type SecretText = Zeroizing<String>;
+
+uniffi::custom_type!(Uuid, String, {
+    remote,
+    lower: |id| id.to_string(),
+    try_lift: |id| Ok(Uuid::parse_str(&id)?),
+});
+uniffi::custom_type!(SecretText, String, {
+    remote,
+    lower: |text| text.to_string(),
+    try_lift: |text| Ok(Zeroizing::new(text)),
+});
+
 /// What the user chose for one approval.
-#[derive(Deserialize)]
+#[derive(Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Decision {
     /// The approval exactly as the machine sent it.
     approval: String,
     #[serde(default)]
+    #[uniffi(default = false)]
     interpreter_approved: bool,
     /// Lifetime of the lease in seconds; the machine's own default when absent.
     #[serde(default)]
+    #[uniffi(default = None)]
     ttl: Option<i64>,
     #[serde(default)]
+    #[uniffi(default = None)]
     grant: Option<GrantLimits>,
     /// The exact item text that answers a needed secret.
     #[serde(default)]
-    item: Option<Zeroizing<String>>,
+    #[uniffi(default = None)]
+    item: Option<SecretText>,
     host_label: String,
 }
 
 /// Wire form of the broker's `RemoteAttestation`.
-#[derive(Serialize)]
+#[derive(Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct Attestation {
     approval_id: Uuid,
@@ -205,14 +223,14 @@ fn sign(
 }
 
 /// Makes a new approver key, replacing any earlier one, and returns its public half.
-#[tauri::command]
-pub async fn vault_approver_create() -> Result<ApproverIdentity, CommandError> {
+#[uniffi::export]
+pub async fn vault_approver_create() -> Result<ApproverIdentity, BiometricError> {
     on_store(create).await
 }
 
 /// Signs one approval after a biometric prompt that names it.
-#[tauri::command]
-pub async fn vault_approver_sign(decision: Decision) -> Result<Attestation, CommandError> {
+#[uniffi::export]
+pub async fn vault_approver_sign(decision: Decision) -> Result<Attestation, BiometricError> {
     on_store(move |backend| sign(backend, &decision)).await
 }
 

@@ -1,0 +1,78 @@
+[package]
+name = "ferryx-mobile-ffi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+description = "The phone app's native cores behind one UniFFI interface, shared by the Expo and Tauri apps"
+license = "MIT"
+publish = false
+
+# The generator reads the staticlib (iOS) or cdylib (Android); `mobile/src-tauri` links the rlib.
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+# Exact: `uniffi-bindgen-react-native` 0.31.0-8 generates for the uniffi 0.31 contract only.
+uniffi = "=0.31.2"
+async-trait = "0.1"
+thiserror = "2.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Biometric secret hand-off (src/biometric): the phone seals the unlocked secret in Rust with the
+# same X25519 + HKDF-SHA256 + XChaCha20-Poly1305 versions the desktop crate locks.
+x25519-dalek = { version = "=2.0.1", features = ["static_secrets"] }
+chacha20poly1305 = "=0.10.1"
+aes-gcm = "=0.10.3"
+hmac = "=0.12.1"
+sha2 = "0.10"
+# Vault approver key (src/biometric/approver): signs approvals the vault broker verifies.
+ed25519-dalek = { version = "2.2", features = ["zeroize", "rand_core"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1.9", features = ["serde"] }
+base64 = "0.22"
+rand = "0.8"
+# Noise IK attach transport shared with the desktop. `snow` only names its transport state.
+ferryx-attach-core = { path = "../ferryx-attach-core" }
+snow = "0.9"
+ferryx-mail = { path = "../ferryx-mail" }
+ferryx-mail-core = { path = "../ferryx-mail-core" }
+# Fast alerts seal the mail password to the watcher's public key (src/mail/alerts/fast.rs).
+ferryx-mail-seal = { path = "../ferryx-mail-seal" }
+# Due times of scheduled mail notices, and the expiry of Google access tokens on Android.
+chrono = "0.4"
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+# The mail alert registry client (src/mail/alerts).
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+http = "1"
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "0.26"
+url = "2"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+security-framework = "3.7.0"
+security-framework-sys = "2.17"
+core-foundation = "0.10"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-authentication-services = { version = "0.3", default-features = false, features = ["std", "block2", "ASWebAuthenticationSession"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSError", "NSObject", "NSData", "NSPathUtilities", "NSValue"] }
+objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext"] }
+objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "block2", "UIViewController", "UIView", "UIWindow", "UIResponder", "UIApplication"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+# Not used directly. A floor for the copy ferryx-mail-core and lettre share: from 0.7.1 the Kotlin
+# component is the org.rustls Maven artifact scripts/android-patches.mjs adds to the Gradle build.
+rustls-platform-verifier = "0.7.1"
+
+[dev-dependencies]
+tempfile = "3.17"

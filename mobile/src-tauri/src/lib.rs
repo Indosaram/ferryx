@@ -25,8 +25,9 @@ pub mod mail;
 mod media_proxy;
 mod preview_proxy;
 mod push;
-mod push_seal;
 mod share;
+
+use ferryx_mobile_ffi::push_seal;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -153,13 +154,15 @@ pub fn run() {
             // the permission prompt on its own schedule; registration itself needs no gesture.
             #[cfg(target_os = "ios")]
             apns::register_at_launch(app.handle().clone());
-            // The platform certificate verifier needs the JVM before the first mail TLS connection.
+            // The native cores and TLS read the application context from here on.
             #[cfg(target_os = "android")]
             {
                 let ctx = ndk_context::android_context();
                 // SAFETY: tao fills ndk-context with the process JavaVM and a global reference to
                 // the application context before the app starts.
-                unsafe { ferryx_mail_core::tls::init_android_tls(ctx.vm(), ctx.context()) }?;
+                unsafe {
+                    ferryx_mobile_ffi::android::initialize_from_raw(ctx.vm(), ctx.context())
+                }?;
             }
             // A launch for a push or a refresh task starts no workers.
             #[cfg(target_os = "ios")]
