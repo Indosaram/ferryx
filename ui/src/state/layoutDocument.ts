@@ -118,7 +118,7 @@ function pendingLeafIds(tabs: SharedTab[]): string[] {
   return ids;
 }
 
-export function layoutSyncHostTransport(workspaceId: string, worktreeKey?: string): LayoutSyncTransport {
+function layoutSyncHostTransport(workspaceId: string, worktreeKey?: string): LayoutSyncTransport {
   // Leaves of the document held here that still wait for a pane: naming them in the next poll
   // gets an answer if the daemon renamed one since, without a new revision.
   let pending: string[] = [];

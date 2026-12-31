@@ -69,7 +69,7 @@ let worktreeCreateCalls: Array<Record<string, unknown>> = [];
 let hubRunning = true;
 let hostCapabilities: string[] = ["sessionAgentLaunchV1"];
 let sessionsCompleteness: "complete" | "partial" = "complete";
-let extraSessions: Array<typeof SESSION & { cwd?: string }> = [];
+let extraSessions: Array<Omit<typeof SESSION, "worktree"> & { worktree: (typeof SESSION)["worktree"] | null; cwd?: string }> = [];
 /** True serves the repo root as the daemon does: a checkout without a slug. */
 let rootCheckout = false;
 /** The row POST /api/v1/sessions answers with, over SESSION. */

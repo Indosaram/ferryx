@@ -2,8 +2,9 @@
 //! window shows that worktree. A desktop does the same for the worktree on its screen; the tab id
 //! is derived from the session, so both write the same tab.
 
-use super::records::{is_background, named_sessions, TAB_GRACE_MS};
-use super::store::{LayoutChange, PaneRecord, PaneState, PaneTab};
+use super::records::{current_id_in, is_background, named_sessions, TAB_GRACE_MS};
+use super::recovery::remove_leaves;
+use super::store::{LayoutChange, PaneLayouts, PaneRecord, PaneState, PaneTab};
 use crate::daemon::session_service::{
     bump_layout_generation, eviction_for, is_layout_of, store_bucket, touch_layout,
     validate_layout_tabs, DaemonSessionService, LayoutKey, MAX_SHARED_LAYOUT_TABS,
@@ -91,9 +92,12 @@ fn worktree_key(root: &Path, listed: &[(PathBuf, PathBuf)], cwd: &Path) -> Strin
     }
 }
 
+/// Starts the id of every leaf that the daemon placed.
+const OWNER_LEAF: &str = "pane:owner-";
+
 fn owner_tab(record: &PaneRecord) -> SharedTab {
     let mut leaf = SharedPane::leaf(
-        format!("pane:owner-{}", record.session_id),
+        format!("{OWNER_LEAF}{}", record.session_id),
         record.session_id.clone(),
     );
     if let SharedPane::Leaf {
@@ -119,6 +123,85 @@ fn owner_tab(record: &PaneRecord) -> SharedTab {
         pane_tree: Some(leaf),
         content: None,
     }
+}
+
+/// The current ids of the panes in some tabs.
+#[derive(Default)]
+struct PanesOf {
+    window: HashSet<String>,
+    /// Those that no leaf of a window shows there.
+    daemon: HashSet<String>,
+}
+
+impl PanesOf {
+    fn new(tabs: &[SharedTab], records: &BTreeMap<String, PaneRecord>) -> Self {
+        let mut panes = Self::default();
+        let mut left: Vec<_> = tabs
+            .iter()
+            .filter_map(|tab| tab.pane_tree.as_ref())
+            .collect();
+        while let Some(pane) = left.pop() {
+            match pane {
+                SharedPane::Split { first, second, .. } => left.extend([&**first, &**second]),
+                SharedPane::Leaf {
+                    leaf_id,
+                    backend_session_id,
+                    ..
+                } => {
+                    let by_daemon = leaf_id.starts_with(OWNER_LEAF);
+                    let placed = if by_daemon {
+                        &mut panes.daemon
+                    } else {
+                        &mut panes.window
+                    };
+                    if !backend_session_id.is_empty() {
+                        placed.insert(current_id_in(records, backend_session_id));
+                    }
+                }
+            }
+        }
+        panes.daemon.retain(|id| !panes.window.contains(id));
+        panes
+    }
+}
+
+/// Leaves each pane of `tabs`, which are about to replace `stored` in the document `key`, in one
+/// worktree of its project. The daemon places a pane where its shell runs, before a desktop that
+/// saved a tab for it in another worktree can publish that. The leaf of a window stays, with the
+/// name and the split of its tab; of two leaves of the daemon the one added now does.
+pub(crate) fn keep_one_place(
+    file: &mut PaneLayouts,
+    key: &LayoutKey,
+    stored: &[SharedTab],
+    tabs: &mut Vec<SharedTab>,
+    records: &BTreeMap<String, PaneRecord>,
+) {
+    if key.1.is_none() {
+        return;
+    }
+    let (placed, before) = (PanesOf::new(tabs, records), PanesOf::new(stored, records));
+    let mut elsewhere = HashSet::new();
+    for layout in file.layouts.iter_mut().filter(|layout| {
+        layout.workspace_id == key.0
+            && layout.worktree_key.is_some()
+            && layout.worktree_key != key.1
+    }) {
+        let there = PanesOf::new(&layout.tabs, records);
+        let gone = |id: &str| {
+            let id = current_id_in(records, id);
+            let is_new = placed.daemon.contains(&id) && !before.daemon.contains(&id);
+            there.daemon.contains(&id) && (placed.window.contains(&id) || is_new)
+        };
+        if there.daemon.iter().any(|id| gone(id)) {
+            remove_leaves(&mut layout.tabs, &gone);
+            layout.revision = layout.revision.saturating_add(1);
+        }
+        elsewhere.extend(there.window);
+    }
+    remove_leaves(tabs, &|id| {
+        let id = current_id_in(records, id);
+        placed.daemon.contains(&id) && elsewhere.contains(&id)
+    });
 }
 
 /// Whether the pane is there, or may be again, and no layout shows it yet.
@@ -453,8 +536,8 @@ impl DaemonSessionService {
                     tracing::debug!("Every shared layout shows an open pane");
                     return Err(());
                 }
-                // One revision for each tab: that is how a desktop tells a document that only the
-                // daemon wrote (`holdsOnlyOwnerTabs` in `layoutSync.ts`).
+                // One revision for each tab: that is how a desktop of an earlier version tells a
+                // document that only the daemon wrote.
                 next.revision = next.revision.saturating_add(added.len() as u64);
                 let evicted = store_bucket(file, position, next, eviction, &recency);
                 touch_layout(&recency, document.clone());

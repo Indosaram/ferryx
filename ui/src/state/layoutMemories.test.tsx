@@ -391,6 +391,7 @@ describe("a restart that loses or changes tabs nobody edited", () => {
     const before = await start(null);
     const saved = filter(before);
     before.quit();
+    clearWorkspaceSnapshot();
     await preloadWorkspaceSnapshots(["x"], saved, async () => native.listTerminalInventory(), async () => null);
     // The filter did apply.
     expect(idsOf(getWorkspaceSnapshot("x")!.layout.tabs)).not.toContain("a");

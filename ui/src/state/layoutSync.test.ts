@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { serializeWorkspaceState } from "../lib/sessionPersistence";
-
 import {
   createBrowserPaneContent,
   createDagPaneContent,
@@ -27,7 +25,6 @@ import {
   isValidSharedWorktreeKey,
   notePublished,
   publishedFor,
-  publishPersistedLayouts,
   recallPublished,
   settledWithin,
   sharedFileRelPath,
@@ -326,143 +323,6 @@ describe("createLayoutSyncLoop", () => {
     expect(puts).toContain(0);
   });
 
-  it("seeds only inactive local workspaces the daemon holds at revision 0", async () => {
-    const puts: Array<{ workspaceId: string; baseRevision: number; tabs: SharedTab[] }> = [];
-    const revisions: Record<string, number> = { idle: 0, newer: 3, active: 0, paired: 0 };
-    const transportFor = (workspaceId: string) => ({
-      get: async () => ({ ...emptyDoc(revisions[workspaceId]), workspaceId }),
-      put: async (baseRevision: number, tabs: SharedTab[]) => {
-        puts.push({ workspaceId, baseRevision, tabs });
-        return { layout: { workspaceId, revision: baseRevision + 1, tabs }, conflict: false };
-      },
-    });
-    const layout = splitLayout();
-    // What App hands over: the saved session, whose pane trees live on each tab.
-    const persisted = (workspaceId: string, kind?: string) => ({
-      ...serializeWorkspaceState(workspaceId, "/repo", {
-        workspaceId, worktrees: [], activeWorktreePath: null, layout,
-        sessions: { s1: session("s1", "b1"), s2: session("s2", "b2") },
-
-      }).workspaces[workspaceId],
-      target: kind ? { kind } : undefined,
-    });
-    const published = await publishPersistedLayouts(
-      [persisted("idle"), persisted("newer"), persisted("active"), persisted("paired", "pairedDaemon")],
-      transportFor,
-      "active",
-    );
-    expect(published).toEqual(["idle"]);
-    expect(puts).toHaveLength(1);
-    expect(puts[0].baseRevision).toBe(0);
-    // Two panes survive with their backend sessions.
-    expect(JSON.stringify(puts[0].tabs)).toContain("b1");
-    expect(JSON.stringify(puts[0].tabs)).toContain("b2");
-  });
-
-  it("publishes saved tabs under their worktree, beside the tab of a session a phone opened first", async () => {
-    const ownerTab: SharedTab = {
-      id: "tab:owner-phone", kind: "terminal", label: "Terminal", pinned: false,
-      paneTree: { type: "leaf", leafId: "pane:owner-phone", backendSessionId: "phone" },
-    };
-    const saved = (workspaceId: string) => ({
-      ...serializeWorkspaceState(workspaceId, "/repo", {
-        workspaceId, worktrees: [], activeWorktreePath: "/repo", layout: splitLayout(),
-        sessions: { s1: session("s1", "b1"), s2: session("s2", "b2") },
-      }).workspaces[workspaceId],
-    });
-    const seed = async (doc: Partial<SharedLayout>, open: string | null = null) => {
-      const puts: Array<{ key?: string; baseRevision: number; tabs: SharedTab[] }> = [];
-      const { layout, ...rest } = saved("seeded");
-      await publishPersistedLayouts(
-        [{ ...rest, layout, worktreeLayouts: { "/wt/side": layout, "/wt/unlisted": layout } }],
-        (workspaceId, key) => ({
-          get: async () => ({ ...emptyDoc(0), workspaceId, ...(key ? doc : {}) }),
-          put: async (baseRevision, tabs) => {
-            puts.push({ key, baseRevision, tabs });
-            return { layout: { workspaceId, revision: baseRevision + 1, tabs }, conflict: false };
-          },
-        }),
-        open,
-        { worktreesOf: () => [
-          { path: "/repo", identity: null },
-          { path: "/wt/side", identity: { wsId: "seeded", slug: "side" } },
-        ] },
-      );
-      return puts;
-    };
-
-    const keys = (puts: Awaited<ReturnType<typeof seed>>) => puts.map(({ key }) => key).sort();
-    expect(keys(await seed({}))).toEqual(["main", "wt:side", undefined]);
-    // The worktree on screen has its own loop; the others of that project do not.
-    expect(keys(await seed({}, "seeded"))).toEqual(["wt:side"]);
-
-    const [beside] = await seed({ revision: 1, tabs: [ownerTab] }, "seeded");
-    expect(beside.baseRevision).toBe(1);
-    for (const id of ["phone", "b1", "b2"]) expect(JSON.stringify(beside.tabs)).toContain(`"${id}"`);
-
-    // Someone edited the document since: what it lacks may have been closed there.
-    expect(await seed({ revision: 2, tabs: [ownerTab] }, "seeded")).toEqual([]);
-  });
-
-  it("skips redundant LayoutGet RPCs for confirmed workspaces and retries unreachable or re-added ones", async () => {
-    const getCounts: Record<string, number> = {};
-    const revisions: Record<string, number | null> = {
-      idle: 0,
-      newer: 4,
-      conflict: 0,
-      offline: null,
-    };
-    const transportFor = (workspaceId: string) => ({
-      get: async () => {
-        getCounts[workspaceId] = (getCounts[workspaceId] ?? 0) + 1;
-        const rev = revisions[workspaceId];
-        return rev === null ? null : { ...emptyDoc(rev), workspaceId };
-      },
-      put: async (baseRevision: number, tabs: SharedTab[]) => {
-        if (workspaceId === "conflict") {
-          return { layout: { workspaceId, revision: 2, tabs }, conflict: true };
-        }
-        return { layout: { workspaceId, revision: baseRevision + 1, tabs }, conflict: false };
-      },
-    });
-    const layout = splitLayout();
-    const persisted = (workspaceId: string) => ({
-      ...serializeWorkspaceState(workspaceId, "/repo", {
-        workspaceId, worktrees: [], activeWorktreePath: null, layout,
-        sessions: { s1: session("s1", "b1"), s2: session("s2", "b2") },
-      }).workspaces[workspaceId],
-    });
-    const confirmedPublished = new Set<string>();
-    const first = await publishPersistedLayouts(
-      [persisted("idle"), persisted("newer"), persisted("conflict"), persisted("offline")],
-      transportFor,
-      null,
-      { confirmedPublished },
-    );
-    expect(first).toEqual(["idle"]);
-    expect(getCounts).toEqual({ idle: 1, newer: 1, conflict: 1, offline: 1 });
-    expect(confirmedPublished).toEqual(new Set(["idle", "newer", "conflict"]));
-
-    // Second save: confirmed workspaces issue zero LayoutGet RPCs; offline retries.
-    revisions.offline = 3;
-    const second = await publishPersistedLayouts(
-      [persisted("idle"), persisted("newer"), persisted("conflict"), persisted("offline")],
-      transportFor,
-      null,
-      { confirmedPublished },
-    );
-    expect(second).toEqual([]);
-    expect(getCounts).toEqual({ idle: 1, newer: 1, conflict: 1, offline: 2 });
-    expect(confirmedPublished).toEqual(new Set(["idle", "newer", "conflict", "offline"]));
-
-    // Removing a workspace prunes it so re-adding re-checks the daemon once.
-    await publishPersistedLayouts([persisted("newer")], transportFor, null, { confirmedPublished });
-    expect(confirmedPublished).toEqual(new Set(["newer"]));
-    await publishPersistedLayouts([persisted("idle"), persisted("newer")], transportFor, null, { confirmedPublished });
-    expect(getCounts.idle).toBe(2);
-    expect(getCounts.newer).toBe(1);
-  });
-
   it("publishes a local change with the base revision it last saw", async () => {
     vi.useFakeTimers();
     try {
@@ -731,6 +591,19 @@ describe("wireWorktreeKey", () => {
     const paired = worktree("C:\\Users\\alice\\repo\\.ferryx-worktrees\\ws\\feat-1", { wsId: "ws", slug: "feat-1" });
     expect(wireWorktreeKey(desktop, "/Users/alice/repo")).toBe("wt:feat-1");
     expect(wireWorktreeKey(paired, "/Users/alice/repo")).toBe("wt:feat-1");
+  });
+
+  // The same names as the daemon gives them (`slug_from_worktree_path` in `worktree_naming.rs`).
+  it.each([
+    ["/repo/.ferryx-worktrees/ws/feat-1", "wt:feat-1"],
+    ["C:\\repo\\.ferryx-worktrees\\ws\\feat-1\\", "wt:feat-1"],
+    ["/repo/.orca-worktrees/ws/old", "wt:old"],
+    ["/repo/.orca-worktrees/wt-old", "wt:old"],
+  ])("names the managed worktree %s without an identity by its folder", (path, key) => {
+    expect(wireWorktreeKey({ path }, "/repo")).toBe(key);
+    expect(wireWorktreeKey({ path, identity: null }, "/repo")).toBe(key);
+    // Registered as a project of its own, it is that project's main checkout.
+    expect(wireWorktreeKey({ path }, path)).toBe("main");
   });
 
   it("names the main checkout `main` and never a path", () => {

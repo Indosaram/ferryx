@@ -7,6 +7,7 @@ pub mod predecessor_retire;
 #[path = "retained_recovery.rs"]
 mod retained_recovery;
 use crate::daemon::agent_state::AgentStateHub;
+use crate::daemon::pane_continuity::placement;
 use crate::daemon::pane_continuity::records::{
     PaneRecorder, RestoreSpawn, SpawnedPane, MAX_ENDED_RECORDS,
 };
@@ -2475,6 +2476,7 @@ impl DaemonSessionService {
                             .is_some_and(|record| record.remove_panes)
                 });
                 drop(removed);
+                placement::keep_one_place(file, &key, &current.tabs, &mut tabs, &records.records);
                 let next = SharedLayout {
                     workspace_id: key.0.clone(),
                     worktree_key: key.1.clone(),

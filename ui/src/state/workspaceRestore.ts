@@ -271,12 +271,12 @@ export async function preloadWorkspaceSnapshots(
       preloadedRestoreStateByWorkspace.set(workspaceId, null);
       continue;
     }
-    const preparedState = prepareDiskRestoredState(workspaceId, restoredState);
+    // What the window got for the project while the file was read is newer than the file.
+    const live = getWorkspaceSnapshot(workspaceId);
+    const isNewer = live !== null && hasAnyTabs(live);
+    const preparedState = isNewer ? live : prepareDiskRestoredState(workspaceId, restoredState);
     if (hasReconnectingLocalSession(preparedState)) pendingLocalReconcileWorkspaces.add(workspaceId);
-    setWorkspaceSnapshot(
-      workspaceId,
-      preparedState,
-    );
+    if (!isNewer) setWorkspaceSnapshot(workspaceId, preparedState);
     preloadedRestoreStateByWorkspace.set(workspaceId, preparedState);
     switchDebug("workspace.preload.snapshot", {
       workspaceId,

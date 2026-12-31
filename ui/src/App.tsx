@@ -377,10 +377,8 @@ import { describeLadderRow, listShortcutTargets, type ShortcutTarget } from "./s
 import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { useParkedLayoutSync } from "./state/useParkedLayoutSync";
-import { layoutSyncHostTransport } from "./state/layoutDocument";
 import { useUnsavedPanes } from "./state/useUnsavedPanes";
 import { captureLayoutRecords, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
-import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees, readyPairedHost } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
@@ -2809,24 +2807,6 @@ function WorkspaceApp({
   const cachedLoadedSessionRef = useRef<PersistedWorkspaceSession | null>(null);
   // Fingerprint of the last document that reached disk; an identical save is skipped.
   const lastSavedSessionFingerprintRef = useRef<string | null>(null);
-  // Inactive workspaces already confirmed to hold a daemon layout at revision > 0.
-  const publishedLayoutWorkspaceIdsRef = useRef<Set<string>>(new Set());
-  const publishedLayoutDaemonEpochRef = useRef<string | null>(null);
-  const listedWorktreesRef = useRef(rawInactiveProjectWorktrees);
-  listedWorktreesRef.current = rawInactiveProjectWorktrees;
-  const publishUnshownLayouts = useCallback((session: PersistedWorkspaceSession) => {
-    void publishPersistedLayouts(
-      Object.values(session.workspaces),
-      layoutSyncHostTransport,
-      activeProjectRef.current?.workspaceId ?? null,
-      {
-        confirmedPublished: publishedLayoutWorkspaceIdsRef.current,
-        worktreesOf: (workspaceId) => (stateRef.current.workspaceId === workspaceId
-          ? stateRef.current.worktrees
-          : listedWorktreesRef.current[workspaceId] ?? []),
-      },
-    ).catch((error) => console.error("Layout sync publish failed:", error));
-  }, [stateRef]);
   const persistSessionStrict = useCallback((workspaceId: string, repoRoot: string, currentState: WorkspaceState, current?: () => boolean, isShown = true) => {
     const records = captureLayoutRecords(workspaceId, currentState);
     return enqueueStrictPersistence(saveChainRef, async () => {
@@ -2853,28 +2833,8 @@ function WorkspaceApp({
         if (fingerprint === lastSavedSessionFingerprintRef.current) return;
         await saveSession(session);
         lastSavedSessionFingerprintRef.current = fingerprint;
-        // Layout sync: workspaces this window is not showing still have to reach the daemon, or
-        // a paired client could never sync them (it never publishes over revision 0).
-        if (isNativeRuntime && isPrimary) {
-          // A new local daemon epoch means the daemon may have restarted with fresh revision-0
-          // layouts, so re-check inactive workspaces once for the new epoch.
-          const activeEpoch = Object.values(currentState.sessions).find(
-            (candidate) => candidate.daemonEpoch,
-          )?.daemonEpoch ?? null;
-          if (activeEpoch && activeEpoch !== publishedLayoutDaemonEpochRef.current) {
-            if (publishedLayoutDaemonEpochRef.current !== null) {
-              publishedLayoutWorkspaceIdsRef.current.clear();
-            }
-            publishedLayoutDaemonEpochRef.current = activeEpoch;
-          }
-          publishUnshownLayouts(session);
-        }
     });
-  }, [isNativeRuntime, isPrimary, publishUnshownLayouts]);
-  // A saved worktree is published under the name its listing gives it, and that can come after the save.
-  useEffect(() => {
-    if (isNativeRuntime && isPrimary && cachedLoadedSessionRef.current) publishUnshownLayouts(cachedLoadedSessionRef.current);
-  }, [isNativeRuntime, isPrimary, publishUnshownLayouts, rawInactiveProjectWorktrees, state.worktrees]);
+  }, []);
   useEffect(() => {
     setLocalRecoveryPersistence((workspaceId, snapshot, current) => {
       const project = projectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);

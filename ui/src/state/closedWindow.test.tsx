@@ -13,6 +13,7 @@ import type { PersistedWorkspaceSession } from "../lib/types";
 import { moveClosedWindowPanes } from "./closedWindow";
 import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
 import { getLayoutMemory } from "./layoutMemories";
+import { remoteHostKey } from "./remoteHostStore";
 import { shownPanes } from "./shownPanes";
 import { createLayoutState } from "./layout";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
@@ -167,6 +168,19 @@ describe("moving the panes of a closed window", () => {
     expect(await move([{ workspaceId: "account:machine/there", repoRoot: "" }])).toMatchObject({ unknown: true, changed: false });
     expect(await move([])).toMatchObject({ unknown: false, changed: false });
     expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("does not take the placeholder of another machine for a paired project with the same id there", async () => {
+    tauriMocks.listTerminalSessions.mockResolvedValue([]);
+    const id = `daemon:${"a".repeat(64)}`;
+    const closed = saved({ [id]: [{ id: "theirs", backend: `daemon-session:${"b".repeat(64)}` }] });
+    closed.workspaces[id]!.remoteWorkspaceId = "there";
+    closed.workspaces[id]!.target = { kind: "pairedDaemon", hostId: remoteHostKey("https://relay.example", "machine") };
+    const move = (placeholder: string) => moveClosedWindowPanes(closed, id, async () => null, vi.fn(), {
+      openWorkspaceId: () => "open", projects: [{ workspaceId: placeholder, repoRoot: "" }],
+    });
+    expect(await move("account:machine/there")).toMatchObject({ unknown: true, changed: false });
+    expect(await move("account:other/there")).toMatchObject({ unknown: false, changed: false });
   });
 
   it("moves the panes of an SSH project folded into its paired twin, and lists it again", async () => {

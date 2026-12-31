@@ -10,7 +10,6 @@ import {
   type LayoutState,
   type PaneContent,
   type PaneContinuity,
-  type PersistedTab,
   type PersistedWorkspaceSession,
   type TabPaneLayout,
   type TerminalSession,
@@ -19,7 +18,6 @@ import {
   type WorkspaceTab,
 } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
-import { mapLimit } from "../lib/mapLimit";
 import { canonicalSessionId } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
@@ -253,21 +251,34 @@ export function worktreePathDigest(path: string): string {
   return high + low;
 }
 
+/** Mirrors `slug_from_worktree_path` of `worktree_naming.rs`. */
+function slugFromWorktreePath(path: string): string | undefined {
+  const parts = path.split(/[\\/]/);
+  const start = Math.max(parts.lastIndexOf(".ferryx-worktrees"), parts.lastIndexOf(".orca-worktrees"));
+  const below = start < 0 ? [] : parts.slice(start + 1).filter(Boolean);
+  if (below.length === 1) return below[0].startsWith("wt-") ? below[0].slice("wt-".length) : undefined;
+  return below.slice(1).join("/") || undefined;
+}
+
 /** The `worktreeKey` a document is bucketed under, or `undefined` for the workspace-level
  * document. Managed worktrees travel as their identity slug, the main checkout as `main`, and an
- * unmanaged external worktree as a digest - a raw path (or any part of one) never leaves the
- * machine.
+ * unmanaged external worktree as a digest. The rows of this desktop's own listing and of a saved
+ * session carry no identity: the folder names the slug there, as it does for the daemon. A digest keeps
+ * the path on the machine.
  */
 export function wireWorktreeKey(
   worktree: Pick<Worktree, "identity" | "path"> | undefined,
   repoRoot?: string | null,
 ): string | undefined {
-  const slug = worktree?.identity?.slug;
-  if (typeof slug === "string" && WORKTREE_SLUG_PATTERN.test(slug) && !slug.includes("..")) return `wt:${slug}`;
+  const isSafe = (slug: string | undefined) => typeof slug === "string" && WORKTREE_SLUG_PATTERN.test(slug) && !slug.includes("..");
+  const named = worktree?.identity?.slug;
+  if (isSafe(named)) return `wt:${named}`;
   const path = worktree?.path;
   if (typeof path !== "string" || !path) return undefined;
   if (path === "." || (typeof repoRoot === "string" && repoRoot !== ""
     && (isSameWorktreePath(path, repoRoot) || canonicalWirePath(path) === canonicalWirePath(repoRoot)))) return "main";
+  const slug = slugFromWorktreePath(path);
+  if (isSafe(slug)) return `wt:${slug}`;
   return `ext:${worktreePathDigest(path)}`;
 }
 
@@ -1183,176 +1194,6 @@ export type LayoutSyncTransport = {
   get: (afterRevision: number | null) => Promise<SharedLayout | null>;
   put: (baseRevision: number, tabs: SharedTab[]) => Promise<{ layout: SharedLayout; conflict: boolean }>;
 };
-
-type PersistedTabs = { tabs: ReadonlyArray<PersistedTab>; layoutsByTabId?: LayoutState["layoutsByTabId"] };
-
-/** The persisted shape of one workspace, as far as layout publishing needs it. */
-export type PersistedLayoutSource = {
-  workspaceId: string;
-  repoRoot?: string;
-  target?: { kind: string } | null;
-  activeWorktreePath?: string | null;
-  layout: PersistedTabs;
-  worktreeLayouts?: Record<string, PersistedTabs>;
-  terminalSessions: Record<string, {
-    backendSessionId?: string | null;
-    lastBackendSessionId?: string | null;
-    agentType?: string | null;
-    providerSession?: AgentProviderSession | null;
-  } | undefined>;
-};
-
-export type PublishPersistedLayoutsOptions = {
-  /**
-   * Documents already confirmed to hold a daemon layout at revision > 0 (or seeded): the
-   * workspace id, followed by the worktree key for the document of one worktree. Entries here skip the fresh-socket `LayoutGet` check on subsequent saves; workspaces that
-   * disappear from the iterable are pruned so re-added workspaces are checked again.
-   */
-  confirmedPublished?: Set<string>;
-  /** The listed worktrees of a workspace. A saved path no listing names yet waits for a later call. */
-  worktreesOf?: (workspaceId: string) => readonly Pick<Worktree, "identity" | "path">[];
-};
-
-/** One document a saved workspace fills. */
-type PersistedDocument = {
-  workspace: PersistedLayoutSource;
-  worktreeKey?: string;
-  layout: PersistedTabs;
-  contentRoot?: string;
-  confirmation: string;
-};
-
-function persistedDocuments(
-  workspace: PersistedLayoutSource,
-  isShown: boolean,
-  worktrees: readonly Pick<Worktree, "identity" | "path">[],
-): PersistedDocument[] {
-  const { workspaceId, repoRoot, activeWorktreePath, layout } = workspace;
-  const active = activeWorktreePath ? canonicalWirePath(activeWorktreePath) : null;
-  const saved = Object.entries(workspace.worktreeLayouts ?? {}).filter(([path]) => canonicalWirePath(path) !== active);
-  if (activeWorktreePath && !isShown) saved.push([activeWorktreePath, layout]);
-  const documents: PersistedDocument[] = isShown
-    ? []
-    : [{ workspace, layout, contentRoot: repoRoot, confirmation: workspaceId }];
-  for (const [path, tabs] of saved) {
-    const listed = worktrees.find((worktree) => canonicalWirePath(worktree.path) === canonicalWirePath(path));
-    const worktreeKey = wireWorktreeKey(listed, repoRoot);
-    if (!listed || !worktreeKey) continue;
-    documents.push({
-      workspace,
-      worktreeKey,
-      layout: tabs,
-      contentRoot: worktreeKey.startsWith("ext:") ? listed.path : repoRoot,
-      confirmation: `${workspaceId}\u0000${worktreeKey}`,
-    });
-  }
-  return documents;
-}
-
-/**
- * Whether only the owner wrote the document, one tab for each new session. Nobody closed or moved
- * anything in it, so saved tabs it lacks were never published rather than closed elsewhere.
- */
-function holdsOnlyOwnerTabs(doc: SharedLayout): boolean {
-  return doc.revision === doc.tabs.length && doc.tabs.every((tab) => tab.id.startsWith("tab:owner-"));
-}
-
-/**
- * Seeds the daemon with the saved layout of every worktree the window is not showing. Only a
- * document at revision 0, or one that holds nothing but tabs the daemon gave new sessions, is
- * written: any other may have come from another client, and it stays authoritative until this
- * window opens that worktree and syncs it. Paired workspaces and the open worktree of
- * `skipWorkspaceId` (which has its own loop) are left alone.
- * Returns the workspace ids that were published.
- */
-export async function publishPersistedLayouts(
-  workspaces: Iterable<PersistedLayoutSource>,
-  transportFor: (workspaceId: string, worktreeKey?: string) => LayoutSyncTransport,
-  skipWorkspaceId: string | null,
-  options?: PublishPersistedLayoutsOptions,
-): Promise<string[]> {
-  const workspaceList = Array.from(workspaces);
-  const confirmedPublished = options?.confirmedPublished;
-  if (confirmedPublished && confirmedPublished.size > 0) {
-    const presentIds = new Set(workspaceList.map((workspace) => workspace.workspaceId));
-    for (const id of confirmedPublished) {
-      if (!presentIds.has(id.split("\u0000")[0])) confirmedPublished.delete(id);
-    }
-  }
-  const documents = workspaceList
-    .filter((workspace) => workspace.target?.kind !== "pairedDaemon")
-    .flatMap((workspace) => persistedDocuments(
-      workspace,
-      workspace.workspaceId === skipWorkspaceId,
-      options?.worktreesOf?.(workspace.workspaceId) ?? [],
-    ));
-  // Each worktree is its own document, so the reads and seeds run side by side, a few at a time:
-  // each read opens its own daemon connection, so the fan-out stays bounded.
-  const outcomes = await mapLimit(
-    documents,
-    PUBLISH_LAYOUT_CONCURRENCY,
-    async ({ workspace, worktreeKey, layout, contentRoot, confirmation }): Promise<string | null> => {
-      if (confirmedPublished?.has(confirmation)) return null;
-      const transport = transportFor(workspace.workspaceId, worktreeKey);
-      const current = await transport.get(null);
-      if (!current) return null;
-      const wasSynced = worktreeKey !== undefined && publishedFor(workspace.workspaceId, worktreeKey) !== undefined;
-      if (current.revision !== 0 && (wasSynced || !holdsOnlyOwnerTabs(current))) {
-        confirmedPublished?.add(confirmation);
-        return null;
-      }
-      const sessions: Record<string, LayoutSyncSession> = {};
-      for (const [id, session] of Object.entries(workspace.terminalSessions)) {
-        sessions[id] = {
-          id,
-          backendSessionId: session?.backendSessionId ?? null,
-          lastBackendSessionId: session?.lastBackendSessionId ?? null,
-          agentType: session?.agentType ?? null,
-          providerSession: session?.providerSession ?? null,
-        };
-      }
-      // A saved session keeps each pane tree on its tab (`tab.terminal`, or the legacy pane
-      // fields); only an older save carries `layoutsByTabId`. Reading that map alone published
-      // every terminal tab of a current save with no panes.
-      const layoutsByTabId: Record<string, TabPaneLayout> = { ...(layout.layoutsByTabId ?? {}) };
-      for (const tab of layout.tabs) {
-        const pane = tab.terminal ?? tab;
-        if (!pane.paneTree || !pane.sessionIdsByLeafId) continue;
-        layoutsByTabId[tab.id] = {
-          root: pane.paneTree,
-          sessionIdsByLeafId: pane.sessionIdsByLeafId,
-          // A retired Changes leaf is dropped on restore, so it is never published either.
-          contentsByLeafId: pane.contentsByLeafId
-            ? Object.fromEntries(
-              Object.entries(pane.contentsByLeafId).filter(
-                (entry): entry is [string, PaneContent] => entry[1].kind !== RETIRED_CHANGES_KIND,
-              ),
-            )
-            : undefined,
-          activeLeafId: pane.activeLeafId ?? null,
-          expandedLeafId: pane.expandedLeafId ?? null,
-        };
-      }
-      const mine = toSharedLayout(
-        { tabs: layout.tabs, layoutsByTabId, activeTabId: null } as unknown as LayoutState,
-        sessions,
-        undefined,
-        contentRoot,
-      );
-      const { tabs } = mergeLayouts({ base: [], seen: [], mine, theirs: current.tabs });
-      if (tabs.length === 0) return null;
-      const result = await transport.put(current.revision, tabs);
-      // The daemon may have placed one more session meanwhile; the next call adds the tabs to that.
-      if (!result.conflict || (result.layout.revision > 0 && !holdsOnlyOwnerTabs(result.layout))) {
-        confirmedPublished?.add(confirmation);
-      }
-      return result.conflict ? null : workspace.workspaceId;
-    },
-  );
-  return [...new Set(outcomes.filter((id): id is string => id !== null))];
-}
-
-const PUBLISH_LAYOUT_CONCURRENCY = 4;
 
 /**
  * The content other than terminals that the last shared document a window held named: standalone

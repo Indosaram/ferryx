@@ -50,9 +50,12 @@ import { remoteHostKey, remoteHostStore } from "./remoteHostStore";
 import { useLayoutSync, usePairedLayoutAdapter } from "./useLayoutSync";
 import { useParkedLayoutSync } from "./useParkedLayoutSync";
 import { createOwnedWorkspaceAccess } from "./workspaceOwnerAccess";
-import { preloadWorkspaceSnapshots, resetWorkspaceRestore } from "./workspaceRestore";
+import { preloadWorkspaceSnapshots, resetWorkspaceRestore, useWorkspaceRestore } from "./workspaceRestore";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
-import { createInitialState, useWorkspaceStore, workspaceReducer, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
+import {
+  createInitialState, resetLocalRecoveryForTests, setLocalRecoveryPersistence, useWorkspaceStore, wakeLocalSessionRecovery, workspaceReducer,
+  type WorkspaceAction, type WorkspaceState,
+} from "./workspaceStore";
 
 const row = (path: string, slug?: string): Worktree => ({
   path, head: "", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null,
@@ -96,6 +99,11 @@ function gate() {
   return { open, opened };
 }
 
+const sessionsIn = (tabs: readonly SharedTab[]) => [...JSON.stringify(tabs).matchAll(/"backendSessionId":"([^"]+)"/g)].map(([, id]) => id);
+/** The tab the daemon gives a session that no window placed. */
+const ownerTab = (sessionId: string): SharedTab => ({ ...terminal(`tab:owner-${sessionId}`, leaf(`pane:owner-${sessionId}`, sessionId)), label: "Terminal" });
+const isOwnerTab = (tab: SharedTab) => tab.id.startsWith("tab:owner-");
+
 type Doc = { workspaceId: string; worktreeKey: string; revision: number; tabs: SharedTab[] };
 
 /** Every read of a document in flight, over all machines. */
@@ -130,7 +138,7 @@ function machine(hostId: string | null) {
     listed: () => new Map<string, string>([
       ...owner.sessions.map((id) => [id, "main"] as const),
       ...[...documents.values()].flatMap(({ worktreeKey, tabs }) =>
-        [...JSON.stringify(tabs).matchAll(/"backendSessionId":"([^"]+)"/g)].map(([, id]) => [id, worktreeKey] as const)),
+        sessionsIn(tabs).map((id) => [id, worktreeKey] as const)),
     ]),
     doc: (workspaceId: string, worktreeKey: string) => documents.get(keyOf(workspaceId, worktreeKey)),
     ids: (workspaceId: string, worktreeKey: string) => idsOf(documents.get(keyOf(workspaceId, worktreeKey))?.tabs ?? []),
@@ -183,7 +191,16 @@ function machine(hostId: string | null) {
       return { conflict: true, layout: wire(current ?? { workspaceId, worktreeKey, revision: 0, tabs: [] }) };
     }
     owner.puts.push(keyOf(workspaceId, worktreeKey));
-    owner.write(tabs, workspaceId, worktreeKey);
+    // As the daemon does: a pane that a window placed needs no tab of the owner's in another worktree.
+    const placed = new Set(sessionsIn(tabs.filter((tab) => !isOwnerTab(tab))));
+    const others = [...documents.values()].filter((doc) => doc.workspaceId === workspaceId && doc.worktreeKey !== worktreeKey);
+    const placedThere = new Set(others.flatMap((doc) => sessionsIn(doc.tabs.filter((tab) => !isOwnerTab(tab)))));
+    const without = (all: SharedTab[], gone: Set<string>) => all.filter((tab) => !isOwnerTab(tab) || !sessionsIn([tab]).some((id) => gone.has(id)));
+    owner.write(without(tabs, placedThere), workspaceId, worktreeKey);
+    for (const doc of others) {
+      const kept = without(doc.tabs, placed);
+      if (kept.length < doc.tabs.length) owner.write(kept, workspaceId, doc.worktreeKey);
+    }
     const layout = wire(documents.get(keyOf(workspaceId, worktreeKey)));
     await owner.holdAnswers;
     reached();
@@ -198,6 +215,8 @@ let hosts: Record<string, Machine>;
 /** Every native command a window sent. */
 let commands: string[];
 let savedFile: PersistedWorkspaceSession | null;
+/** Set while the saved session cannot be read, or its read waits. */
+let holdFile: (() => Promise<void>) | null;
 
 function answerPaired(host: Machine, machineId: string, { operation }: PairedHostOperationRequest): Promise<{ kind: string; data: unknown }> | { kind: string; data: unknown } {
   if (!host.online) throw new Error("connection lost");
@@ -240,7 +259,10 @@ async function answer(command: string, args: Record<string, unknown> = {}): Prom
     case "cmd_terminal_inventory": return { completeness: "complete", sessions: listed() };
     case "cmd_terminal_list": return listed();
     case "cmd_terminal_describe": return { sessionId, running: true, cwd: "/described", daemonEpoch: local.epoch };
-    case "cmd_session_load": return savedFile;
+    case "cmd_session_load": {
+      await holdFile?.();
+      return savedFile;
+    }
     case "cmd_paired_session_owner": return sessionId.slice("daemon-session:".length);
     case "cmd_paired_terminal_reattach":
       return `daemon-session:${(args.descriptor as { target: { sessionId: string } }).target.sessionId}`;
@@ -259,8 +281,19 @@ const advance = (ms = 1_000) => act(async () => { await vi.advanceTimersByTimeAs
 /** What one window is made of; another set of modules is another window. */
 const thisWindow = {
   captureLayoutRecords, clearHmrWorkspaceState, createOwnedWorkspaceAccess, getWorkspaceSnapshot, preloadWorkspaceSnapshots,
-  useLayoutSync, usePairedLayoutAdapter, useParkedLayoutSync, useWorkspaceStore, withLayoutRecords,
+  useLayoutSync, usePairedLayoutAdapter, useParkedLayoutSync, useWorkspaceRestore, useWorkspaceStore, wakeLocalSessionRecovery, withLayoutRecords,
 };
+
+/** The same modules once more, as another window has them. */
+async function anotherWindow(): Promise<typeof thisWindow> {
+  vi.resetModules();
+  const [store, sync, parked, access, restore, memories, hmr, snapshots] = await Promise.all([
+    import("./workspaceStore"), import("./useLayoutSync"), import("./useParkedLayoutSync"), import("./workspaceOwnerAccess"),
+    import("./workspaceRestore"), import("./layoutMemories"), import("./hmrWorkspaceState"), import("./workspaceSnapshotCache"),
+  ]);
+  expect(memories.captureLayoutRecords).not.toBe(captureLayoutRecords);
+  return { ...store, ...sync, ...parked, ...access, ...restore, ...memories, ...hmr, ...snapshots };
+}
 
 type Shown = {
   open: RegisteredProject;
@@ -274,20 +307,24 @@ type Start = Partial<Shown> & {
   saved?: PersistedWorkspaceSession | null;
   /** Projects that join the list only later are not read at the start. */
   known?: RegisteredProject[];
+  /** The sessions the daemon runs at the start; it can also be out of reach then. */
+  running?: () => { sessionId: string; daemonEpoch: string; running: boolean }[];
+  /** Whether a project that is opened is restored as App does it. */
+  restores?: boolean;
   /** Runs between the read of the saved session and the first render. */
   prepare?: () => void;
   modules?: typeof thisWindow;
 };
 
 /** A window of the app, with every project but the open one parked. */
-async function openWindow({ saved = null, known, prepare, modules = thisWindow, ...start }: Start = {}) {
+async function openWindow({ saved = null, known, running = () => [], restores = false, prepare, modules = thisWindow, ...start }: Start = {}) {
   const projects = start.projects ?? [X, Y];
   const initial: Shown = {
     open: X, projects, isRegistered: true,
     listed: Object.fromEntries([...projects, Y, P, Q].map((project) => [project.workspaceId, rowsOf(project.repoRoot)])),
     ...start,
   };
-  await modules.preloadWorkspaceSnapshots((known ?? projects).map((project) => project.workspaceId), saved, async () => [], async () => null);
+  await modules.preloadWorkspaceSnapshots((known ?? projects).map((project) => project.workspaceId), saved, async () => running(), async () => null);
   prepare?.();
   let renders = 0;
   const view = renderHook((shown: Shown) => {
@@ -298,6 +335,11 @@ async function openWindow({ saved = null, known, prepare, modules = thisWindow, 
     const live = () => store.activity.getState();
     const accessTo = (workspaceId: string) => modules.createOwnedWorkspaceAccess(workspaceId, {
       isMounted: () => live().workspaceId === workspaceId, getState: live, dispatch: store.dispatchWorkspaceAction,
+    });
+    const { restoreWorkspace } = store;
+    modules.useWorkspaceRestore({
+      workspaceId: shown.open.workspaceId, recoveredFromHmr: false, enabled: restores && shown.isRegistered, restoreWorkspace,
+      reconcileLocalSessions: () => modules.wakeLocalSessionRecovery(shown.open.workspaceId),
     });
     const adapter = modules.usePairedLayoutAdapter(shown.open);
     modules.useLayoutSync({
@@ -391,6 +433,7 @@ beforeEach(() => {
   commands = [];
   saves = [];
   savedFile = null;
+  holdFile = null;
   local = machine(null);
   // The document of the worktree on screen; without one, that window writes the first.
   local.write([], "x", "main");
@@ -415,6 +458,7 @@ afterEach(() => {
   forgetProcess();
   native.listeners.clear();
   setLayoutSaver(undefined);
+  resetLocalRecoveryForTests();
   resetPairedSessionOwnersForTest();
   resetPaneContinuitySupport();
   vi.useRealTimers();
@@ -897,6 +941,249 @@ describe("a project this window does not have open", () => {
   });
 });
 
+describe("saved tabs", () => {
+  const split = (id: string) => terminal(id, {
+    type: "split", direction: "horizontal", ratio: 0.3, first: leaf(`leaf-${id}`, `s-${id}`), second: leaf(`leaf-${id}-2`, `s-${id}-2`),
+  });
+  const running = () => [...local.listed().keys()].map((sessionId) => ({ sessionId, daemonEpoch: local.epoch, running: true }));
+
+  /** The session file of an app that kept no layout records, whose tabs are in no document. */
+  async function savedWith(tabs: Record<string, SharedTab[]>, projects = [X, Y]): Promise<PersistedWorkspaceSession> {
+    for (const [document, content] of Object.entries(tabs)) {
+      const [workspaceId, worktreeKey] = document.split("/");
+      local.write(content, workspaceId, worktreeKey);
+    }
+    const before = await openWindow({ projects });
+    await advance(10_000);
+    const saved = before.save();
+    before.quit();
+    for (const workspace of Object.values(saved.workspaces)) {
+      delete workspace.layoutMemory;
+      delete workspace.sharedContent;
+    }
+    local.documents.clear();
+    local.write([], "x", "main");
+    local.sessions = Object.values(tabs).flatMap(sessionsIn);
+    local.puts = [];
+    local.reads = [];
+    commands = [];
+    return saved;
+  }
+
+  it("reach a first document of every listed worktree with their panes, names and order", async () => {
+    const saved = await savedWith({ "y/main": [web("a", "Docs"), split("t")], "y/wt:feat": [terminal("f")], "x/wt:feat": [web("p")] });
+    const app = await openWindow({ saved, running });
+    await advance(10_000);
+    expect(local.doc("y", "main")?.tabs).toMatchObject([web("a", "Docs"), split("t")]);
+    expect(local.doc("y", "wt:feat")?.tabs).toMatchObject([terminal("f")]);
+    expect(local.ids("x", "wt:feat")).toEqual(["p"]);
+    expect([...local.puts].sort()).toEqual(["x/wt:feat", "y/main", "y/wt:feat"]);
+    // No window writes the document of a whole project any more.
+    expect([...local.documents.values()].map(({ worktreeKey }) => worktreeKey)).not.toContain("");
+    expect(app.tabs("y", Y.repoRoot)).toEqual(["a", "t"]);
+
+    await advance(61_000);
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await advance(10_000);
+    expect(local.puts).toHaveLength(3);
+  });
+
+  it("stay beside the tab the daemon gave a session of a phone", async () => {
+    const saved = await savedWith({ "y/main": [split("t")] });
+    local.write([ownerTab("s-phone")], "y", "main");
+    const app = await openWindow({ saved, running });
+    await advance(10_000);
+    expect(new Set(local.ids("y", "main"))).toEqual(new Set(["tab:owner-s-phone", "t"]));
+    expect(new Set(app.sessionsAt("y", Y.repoRoot))).toEqual(new Set(["s-phone", "s-t", "s-t-2"]));
+    expect(local.puts).toEqual(["y/main"]);
+  });
+
+  it("reach a document in which a phone opened and closed a session first", async () => {
+    const saved = await savedWith({ "y/main": [web("a"), split("t")] });
+    local.write([ownerTab("s-phone")], "y", "main");
+    local.write([], "y", "main");
+    const app = await openWindow({ saved, running });
+    await advance(10_000);
+    expect(local.doc("y", "main")).toMatchObject({ revision: 3, tabs: [web("a"), split("t")] });
+    expect(app.tabs("y", Y.repoRoot)).toEqual(["a", "t"]);
+  });
+
+  it("leave out a terminal that another desktop closed", async () => {
+    const saved = await savedWith({ "y/main": [terminal("one"), terminal("two")] });
+    local.sessions = ["s-one"];
+    local.write([terminal("one"), terminal("two")], "y", "main");
+    local.write([terminal("one")], "y", "main");
+    native.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "cmd_terminal_describe" && args?.sessionId === "s-two") {
+        throw Object.assign(new Error("closed"), { code: "SESSION_NOT_FOUND", details: { paneEnded: "closed" } });
+      }
+      return answer(command, args);
+    });
+    // The saved file is read before the daemon says which sessions there are.
+    const app = await openWindow({ saved, running: () => { throw new Error("starting"); } });
+    await advance(10_000);
+    expect(local.ids("y", "main")).toEqual(["one"]);
+    expect(app.tabs("y", Y.repoRoot)).toEqual(["one"]);
+    expect(local.puts).toEqual([]);
+  });
+
+  it("wait for a worktree that no listing names yet", async () => {
+    const saved = await savedWith({ "y/main": [web("a")], "y/wt:feat": [web("f")] });
+    const app = await openWindow({ saved, listed: { x: rowsOf(X.repoRoot), y: [row(Y.repoRoot)] } });
+    await advance(10_000);
+    expect(local.puts).toEqual(["y/main"]);
+    app.show({ listed: { x: rowsOf(X.repoRoot), y: rowsOf(Y.repoRoot) } });
+    await advance(10_000);
+    expect(local.puts).toEqual(["y/main", "y/wt:feat"]);
+    expect(local.ids("y", "wt:feat")).toEqual(["f"]);
+  });
+
+  it("are not published while their file cannot be read, and are once it can", async () => {
+    savedFile = await savedWith({ "y/main": [web("a")], "y/wt:feat": [web("f")] });
+    holdFile = async () => { throw new Error("unreadable"); };
+    await openWindow({ known: [X] });
+    await advance(300_000);
+    expect(local.doc("y", "main")).toBeUndefined();
+    expect(local.puts).toEqual([]);
+
+    holdFile = null;
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await advance(10_000);
+    expect(local.ids("y", "main")).toEqual(["a"]);
+    expect(local.ids("y", "wt:feat")).toEqual(["f"]);
+  });
+
+  it("do not replace what a project got here while their file was read", async () => {
+    savedFile = await savedWith({ "y/main": [web("a")] });
+    const held = gate();
+    holdFile = () => held.opened;
+    const app = await openWindow({ known: [X] });
+    act(() => setWorkspaceSnapshot("y", { ...createInitialState(rowsOf(Y.repoRoot), "y"), layout: layoutOf([web("here")]) }));
+    held.open();
+    await advance(10_000);
+    expect(app.tabs("y", Y.repoRoot)).toEqual(["here"]);
+    expect(local.ids("y", "main")).toEqual(["here"]);
+  });
+
+  it("are published again as soon as a new daemon that lost the documents is there", async () => {
+    const saved = await savedWith({ "y/main": [web("a"), terminal("t")], "y/wt:feat": [web("f")] });
+    await openWindow({ saved, running });
+    await advance(10_000);
+    local.documents.clear();
+    local.epoch = "8";
+    local.puts = [];
+    // What a window hears each time it is connected to a daemon.
+    act(() => local.announce({ workspaceId: null }));
+    await advance(10_000);
+    expect(local.ids("y", "main")).toEqual(["a", "t"]);
+    expect(local.ids("y", "wt:feat")).toEqual(["f"]);
+  });
+
+  it("are shown with what a pass changed when their project is opened, and its live session is connected", async () => {
+    const saved = await savedWith({ "y/main": [terminal("t")] });
+    for (const session of Object.values(saved.workspaces.y!.terminalSessions)) Object.assign(session!, { incarnation: "i-1", daemonEpoch: "7" });
+    let isThere = false;
+    native.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command !== "cmd_terminal_describe" || args?.sessionId !== "s-t") return answer(command, args);
+      if (!isThere) throw Object.assign(new Error("starting"), { code: "OWNER_UNAVAILABLE" });
+      return { sessionId: "s-t", running: true, cwd: Y.repoRoot, daemonEpoch: "7", incarnation: "i-1",
+        recoveryAuthority: { status: "running", incarnation: "i-1", daemonEpoch: "7" } };
+    });
+    setLocalRecoveryPersistence(async () => {});
+    const app = await openWindow({ saved, restores: true, running: () => { throw new Error("starting"); } });
+    act(() => local.write([terminal("t"), web("new")], "y", "main"));
+    await advance(10_000);
+    const shown = () => Object.values(app.stateOf("y")?.sessions ?? {}).find((session) => session.backendSessionId === "s-t");
+    expect(app.tabs("y", Y.repoRoot)).toEqual(["t", "new"]);
+    expect(shown()?.remoteConnectionState).toBe("reconnecting");
+
+    isThere = true;
+    app.show({ open: Y });
+    await advance(1_000);
+    expect(app.state().workspaceId).toBe("y");
+    expect(app.tabs("y", Y.repoRoot)).toEqual(["t", "new"]);
+    expect(shown()?.remoteConnectionState).not.toBe("reconnecting");
+    expect(shown()?.lifecycle).not.toBe("exited");
+  });
+
+  it("take the place of the tab the daemon gave their session in another worktree, from two desktops at once", async () => {
+    const saved = await savedWith({ "y/main": [split("t")] });
+    local.write([ownerTab("s-t"), ownerTab("s-other")], "y", "wt:feat");
+    const held = gate();
+    local.holdReads = held.opened;
+    const first = await openWindow({ saved, running });
+    const second = await openWindow({ saved, running, modules: await anotherWindow() });
+    local.holdReads = null;
+    held.open();
+    await advance(60_000);
+    expect(local.doc("y", "main")?.tabs).toMatchObject([split("t")]);
+    expect(local.ids("y", "wt:feat")).toEqual(["tab:owner-s-other"]);
+    for (const app of [first, second]) {
+      expect(app.sessionsAt("y", Y.repoRoot)).toEqual(["s-t", "s-t-2"]);
+      expect(app.sessionsAt("y", Y_FEATURE)).toEqual(["s-other"]);
+      expect(Object.values(app.stateOf("y")!.sessions).find((session) => session.backendSessionId === "s-t")?.lifecycle).not.toBe("exited");
+    }
+    expect(commands.filter((command) => /terminal_(close|kill|terminate)/.test(command))).toEqual([]);
+  });
+
+  it("of 30 projects reach every document once: owner away at first, a restart in the middle, two desktops", async () => {
+    const projects = Array.from({ length: 30 }, (_, index): RegisteredProject => ({ workspaceId: `p${index}`, repoRoot: `/repo/p${index}` }));
+    const listed = Object.fromEntries(projects.map((project) => [project.workspaceId, rowsOf(project.repoRoot)]));
+    const all = Object.fromEntries(projects.flatMap(({ workspaceId: id }) => [
+      [`${id}/main`, [web(`${id}-a`), split(`${id}-t`)]], [`${id}/wt:feat`, [terminal(`${id}-f`)]],
+    ])) as Record<string, SharedTab[]>;
+    for (const [document, tabs] of Object.entries(all)) {
+      const [workspaceId, worktreeKey] = document.split("/");
+      local.write(tabs, workspaceId, worktreeKey);
+    }
+    const start = { projects, listed, open: projects[0], running };
+    const before = await openWindow(start);
+    await advance(30_000);
+    const saved = before.save();
+    before.quit();
+    for (const workspace of Object.values(saved.workspaces)) {
+      delete workspace.layoutMemory;
+      delete workspace.sharedContent;
+    }
+    local.sessions = Object.values(all).flatMap(sessionsIn);
+    local.documents.clear();
+    local.puts = [];
+
+    local.online = false;
+    const early = await openWindow({ ...start, saved });
+    expect(local.puts).toEqual([]);
+    local.online = true;
+    // It gets through some of them only.
+    act(() => local.announce({ workspaceId: null }));
+    for (let turn = 0; turn < 1_000 && local.documents.size < 10; turn += 1) await advance(1);
+    const reached = local.documents.size;
+    expect(reached).toBeGreaterThanOrEqual(10);
+    const half = early.save();
+    early.quit();
+    expect(local.documents.size).toBeLessThan(60);
+
+    const held = gate();
+    local.holdReads = held.opened;
+    const first = await openWindow({ ...start, saved: half });
+    const second = await openWindow({ ...start, saved, modules: await anotherWindow() });
+    local.holdReads = null;
+    held.open();
+    await advance(120_000);
+    const contents = Object.fromEntries([...local.documents].map(([key, { tabs }]) => [key, tabs]));
+    expect(Object.keys(contents).sort()).toEqual(Object.keys(all).sort());
+    expect(contents).toMatchObject(all);
+    for (const { workspaceId, repoRoot } of projects) {
+      for (const app of [first, second]) {
+        expect(app.tabs(workspaceId, repoRoot)).toEqual([`${workspaceId}-a`, `${workspaceId}-t`]);
+        expect(app.tabs(workspaceId, featureOf(repoRoot))).toEqual([`${workspaceId}-f`]);
+      }
+    }
+    local.puts = [];
+    await advance(300_000);
+    expect(local.puts).toEqual([]);
+  });
+});
+
 describe("an owner that cannot be reached", () => {
   it.each([["for a read", false], ["for a put", true]])("settles the document after it returns: gone %s", async (_name, isPut) => {
     local.write([web("a")], "y", "wt:feat");
@@ -1123,13 +1410,7 @@ describe("an owner that keeps 256 documents", () => {
 it("follows edits of a second window in both, without an echo", async () => {
   local.write([web("a"), web("b")], "y", "wt:feat");
   const first = await openWindow();
-  vi.resetModules();
-  const [store, sync, parked, access, restore, memories, hmr, snapshots] = await Promise.all([
-    import("./workspaceStore"), import("./useLayoutSync"), import("./useParkedLayoutSync"), import("./workspaceOwnerAccess"),
-    import("./workspaceRestore"), import("./layoutMemories"), import("./hmrWorkspaceState"), import("./workspaceSnapshotCache"),
-  ]);
-  expect(memories.captureLayoutRecords).not.toBe(captureLayoutRecords);
-  const second = await openWindow({ modules: { ...store, ...sync, ...parked, ...access, ...restore, ...memories, ...hmr, ...snapshots } });
+  const second = await openWindow({ modules: await anotherWindow() });
   expect(second.tabs("y", Y_FEATURE)).toEqual(["a", "b"]);
 
   second.dispatch("y", { type: "CLOSE_TAB", tabId: "a" });

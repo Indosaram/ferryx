@@ -6,7 +6,7 @@ use ferryx_daemon::daemon::pane_continuity::store::{
 };
 use ferryx_daemon::daemon::server::DaemonServer;
 use ferryx_daemon::daemon::session_service::{
-    DaemonSessionService, MAX_LAYOUT_BUCKETS, MAX_SHARED_LAYOUT_TABS,
+    DaemonSessionService, LayoutPutError, MAX_LAYOUT_BUCKETS, MAX_SHARED_LAYOUT_TABS,
 };
 use ferryx_daemon::remote::machine_protocol::{SharedLayout, SharedPane, SharedTab};
 use std::{convert::Infallible, path::Path, process::Command, sync::Arc, time::Duration};
@@ -569,6 +569,114 @@ async fn a_desktop_that_places_a_pane_during_the_grace_period_leaves_one_leaf() 
             leaf("wt:side", "side", "adopted")
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_tab_takes_the_place_of_the_one_the_daemon_gave_its_pane_in_another_worktree() {
+    let host = Host::new();
+    let daemon = host.start();
+    let side = Some("wt:side");
+    let panes = ["p", "other"].map(|id| host.pane(id));
+    daemon.service.pane_records.adopt(panes.into()).await;
+    daemon.service.settle_pending_restores().await;
+    pass(GRACE * 2).await;
+    let mut leaves = daemon.leaves();
+    leaves.sort();
+    assert_eq!(leaves, [placed("main", "other"), placed("main", "p")]);
+    let given = daemon.service.layout_for("ws", MAIN);
+
+    // The document for a whole project is on nobody's screen.
+    daemon.put(None, vec![tab("desk", "p")]).await;
+    assert_eq!(daemon.service.layout_for("ws", MAIN), given);
+    daemon.put(None, vec![]).await;
+
+    // Two desktops publish the same saved tab: the second meets the document of the first.
+    let mut changes = daemon.service.pane_continuity.subscribe_layout_changes();
+    daemon.put(side, vec![tab("desk", "p")]).await;
+    let refused = daemon
+        .service
+        .put_layout_for("ws", side, 0, vec![tab("desk", "p")])
+        .await;
+    assert!(matches!(refused, Err(LayoutPutError::Conflict(_))));
+    let mut leaves = daemon.leaves();
+    leaves.sort();
+    let one_each = [placed("main", "other"), leaf("wt:side", "desk", "p")];
+    assert_eq!(leaves, one_each);
+    let left = daemon.service.layout_for("ws", MAIN);
+    assert_eq!(left.revision, given.revision + 1);
+    let mut announced: Vec<_> = std::iter::from_fn(|| changes.try_recv().ok())
+        .map(|change| (change.worktree_key, change.revision, change.dropped))
+        .collect();
+    announced.sort_by_key(|(key, ..)| key.clone());
+    assert_eq!(
+        announced,
+        [
+            (Some("main".into()), left.revision, vec![]),
+            (Some("wt:side".into()), 1, vec![])
+        ]
+    );
+
+    // A window that saved the daemon's tab too does not bring it back.
+    daemon.put(MAIN, given.tabs).await;
+    pass(GRACE * 6).await;
+    let mut leaves = daemon.leaves();
+    leaves.sort();
+    assert_eq!(leaves, one_each);
+    let record = daemon.service.pane_records.get("p").unwrap();
+    assert_eq!((record.state, record.tab), (PaneState::Running, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_pane_the_daemon_placed_leaves_a_tab_that_was_split_since() {
+    let host = Host::new();
+    let daemon = host.start();
+    let side = Some("wt:side");
+    let panes = ["p", "beside"].map(|id| host.pane(id));
+    daemon.service.pane_records.adopt(panes.into()).await;
+    let mut split = tab("tab:owner-p", "p");
+    split.pane_tree = Some(
+        serde_json::from_value(serde_json::json!({
+            "type": "split", "direction": "horizontal", "ratio": 0.5,
+            "first": SharedPane::leaf("pane:owner-p", "p"), "second": SharedPane::leaf("l2", "beside"),
+        }))
+        .unwrap(),
+    );
+    daemon.put(MAIN, vec![split]).await;
+    daemon.put(side, vec![tab("desk", "p")]).await;
+    let mut leaves = daemon.leaves();
+    leaves.sort();
+    assert_eq!(
+        leaves,
+        [
+            leaf("main", "tab:owner-p", "beside"),
+            leaf("wt:side", "desk", "p")
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tab_of_the_daemon_that_is_moved_to_another_worktree_is_only_there() {
+    let host = Host::new();
+    let daemon = host.start();
+    let side = Some("wt:side");
+    daemon
+        .service
+        .pane_records
+        .adopt(vec![host.pane("p")])
+        .await;
+    daemon.service.settle_pending_restores().await;
+    pass(GRACE * 2).await;
+    let given = daemon.service.layout_for("ws", MAIN);
+    daemon.put(side, given.tabs.clone()).await;
+    assert_eq!(daemon.leaves(), [placed("wt:side", "p")]);
+    // The desktop that moved it writes the document it took the tab from as well.
+    let late = daemon
+        .service
+        .put_layout_for("ws", MAIN, given.revision, vec![])
+        .await;
+    assert!(matches!(late, Err(LayoutPutError::Conflict(_))));
+    pass(GRACE * 6).await;
+    assert_eq!(daemon.leaves(), [placed("wt:side", "p")]);
 }
 
 #[tokio::test(start_paused = true)]

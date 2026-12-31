@@ -5,7 +5,7 @@ pub mod announce;
 pub mod generation;
 mod listing;
 pub(crate) use listing::end_processes;
-mod placement;
+pub(super) mod placement;
 pub mod records;
 pub mod recovery;
 pub mod resume;
