@@ -95,6 +95,9 @@ const native = {
   signalTerminal: vi.fn(),
   saveSession: vi.fn().mockResolvedValue(undefined),
   openNewWindow: vi.fn().mockResolvedValue("ws-clone"),
+  isPrimaryWindow: vi.fn(() => true),
+  onWorkspaceLayoutChanged: vi.fn<typeof import("./lib/tauri").onWorkspaceLayoutChanged>(async () => () => undefined),
+  layoutGet: vi.fn<typeof import("./lib/tauri").layoutGet>(async () => { throw new Error("no document"); }),
   loadSession: vi.fn().mockResolvedValue(null),
   clearSession: vi.fn().mockResolvedValue(undefined),
   listTerminalSessions: vi.fn().mockResolvedValue([]),
@@ -240,8 +243,15 @@ const workspace = {
 const exitApp = vi.fn(async (_code?: number) => undefined);
 vi.mock("@tauri-apps/plugin-process", () => ({ exit: (code?: number) => exitApp(code), relaunch: vi.fn() }));
 
+vi.mock("./lib/windowIdentity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./lib/windowIdentity")>()),
+  isPrimaryWindow: native.isPrimaryWindow,
+}));
+
 vi.mock("./lib/tauri", () => ({
   onPairedHostPanesChanged: vi.fn(async () => () => undefined),
+  onWorkspaceLayoutChanged: native.onWorkspaceLayoutChanged,
+  layoutGet: native.layoutGet,
   onPairedCloseRefused: vi.fn(async () => () => {}),
   isDemoMode: vi.fn(async () => false),
   listExternalWorktrees: vi.fn(async () => []),
@@ -4514,9 +4524,82 @@ describe("App project workspace flow", () => {
       worktrees: [{ path: "/repo/parked", head: "", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null }],
     });
     act(() => requestLayoutSave("parked"));
-    await waitFor(() => expect(savedRevision("parked")).toBe(1));
+    // A project that is not open is saved after 2 s.
+    await waitFor(() => expect(savedRevision("parked")).toBe(1), { timeout: 5_000 });
+    expect(native.saveSession.mock.lastCall?.[0].activeWorkspaceId).toBe("default");
+    // An app that closes earlier does not wait for that.
+    memory.become(2);
+    act(() => requestLayoutSave("parked"));
+    await act(async () => { await flushCloseGuards(); });
+    expect(savedRevision("parked")).toBe(2);
     expect(native.saveSession.mock.lastCall?.[0].activeWorkspaceId).toBe("default");
     memory.leave();
+  });
+
+  describe("a project that is not open", () => {
+    const main = { path: "/repo/parked", head: "", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null };
+    const tab = (id: string) => ({
+      id, kind: "browser", label: id, pinned: false, paneTree: null, content: { paneKind: "browser", url: `https://${id}.test/` },
+    });
+
+    async function startWithParked() {
+      native.isTauriRuntime.mockReturnValue(true);
+      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([
+        { workspaceId: "default", repoRoot: "/repo/main" }, { workspaceId: "parked", repoRoot: "/repo/parked" },
+      ]));
+      native.registerProject.mockImplementation(async ({ workspaceId, repoPath }: { workspaceId: string; repoPath: string }) => ({ workspaceId, repoRoot: repoPath }));
+      native.listWorktrees.mockResolvedValue([main]);
+      let document = { workspaceId: "parked", worktreeKey: "main", revision: 1, tabs: [tab("a")] };
+      native.layoutGet.mockImplementation(async (workspaceId, _after, worktreeKey) => {
+        if (workspaceId !== "parked" || worktreeKey !== "main") throw new Error("no document");
+        return document as never;
+      });
+      render(<App />);
+      const parkedIds = () => getWorkspaceSnapshot("parked")?.layout.tabs.map((shown) => shown.id);
+      await waitFor(() => expect(parkedIds()).toEqual(["a"]));
+      return {
+        parkedIds,
+        write: (...ids: string[]) => act(() => {
+          document = { ...document, revision: document.revision + 1, tabs: ids.map(tab) };
+          const [announce] = native.onWorkspaceLayoutChanged.mock.lastCall!;
+          announce({ hostId: null, workspaceId: "parked", worktreeKey: "main", revision: document.revision });
+        }),
+      };
+    }
+
+    afterEach(() => {
+      native.layoutGet.mockReset().mockRejectedValue(new Error("no document"));
+      native.listWorktrees.mockReset().mockResolvedValue([]);
+      clearWorkspaceSnapshot("parked");
+      native.isPrimaryWindow.mockReturnValue(true);
+    });
+
+    it("follows its document and is saved without being opened next", async () => {
+      const app = await startWithParked();
+      app.write("a", "b");
+      await waitFor(() => expect(app.parkedIds()).toEqual(["a", "b"]));
+      await waitFor(() => expect(native.saveSession.mock.lastCall?.[0].workspaces.parked?.layout.tabs
+        .map((saved: { id: string }) => saved.id)).toEqual(["a", "b"]), { timeout: 5_000 });
+      expect(native.saveSession.mock.lastCall?.[0].activeWorkspaceId).toBe("default");
+    });
+
+    it("follows its document in a second window, which leaves the save to the first", async () => {
+      native.isPrimaryWindow.mockReturnValue(false);
+      const app = await startWithParked();
+      const timers = vi.spyOn(globalThis, "setTimeout");
+      try {
+        app.write("a", "b");
+        await waitFor(() => expect(app.parkedIds()).toEqual(["a", "b"]));
+        const { requestLayoutSave } = await import("./state/layoutMemories");
+        timers.mockClear();
+        requestLayoutSave("parked");
+        expect(timers).not.toHaveBeenCalled();
+        requestLayoutSave("default");
+        expect(timers).toHaveBeenCalledTimes(1);
+      } finally {
+        timers.mockRestore();
+      }
+    });
   });
 
   it("conditionally mounts SettingsDialog and CommandPalette only when open", () => {

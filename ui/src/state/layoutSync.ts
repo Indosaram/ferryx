@@ -1447,7 +1447,16 @@ export type LayoutSyncLoopOptions = {
   onDocument?: (doc: SharedLayout) => void;
   /** `memory` holds a put that is about to be sent, or what its answer made of it, also after a stop. */
   onPut?: () => void;
+  /**
+   * Whether an owner that has no document any more dropped it to keep its store small. It then gets
+   * the document back once something changed here; without this it gets it back at once.
+   */
+  isEvicted?: () => Promise<boolean>;
+  /** Since when an incomplete list holds back the first document; shared by the loops of the document. */
+  listWait?: ListWait;
 };
+
+export type ListWait = { since: number | null };
 
 export type SentLayout = { revision: number; tabs: string; mine: SharedTab[] };
 
@@ -2210,6 +2219,8 @@ export function createLayoutSyncLoop({
   published,
   onDocument,
   onPut,
+  isEvicted,
+  listWait = { since: null },
 }: LayoutSyncLoopOptions): LayoutSyncLoop {
   // The document last read from or accepted by the owner; `null` until it answered once.
   let known: SharedLayout | null = null;
@@ -2254,8 +2265,6 @@ export function createLayoutSyncLoop({
   // The owner could not be read for a while, so an announcement may have been missed.
   let missedPanes = false;
   let placementDue = false;
-  // When an incomplete list first held back the first document.
-  let incompleteSince: number | null = null;
   // Puts not answered since the last recorded document: the owner may have saved any of them. One that
   // is still the owner's document is known by its content. A document another device wrote since is
   // merged as if none had arrived. A tab first sent with such a put then stays when that document lacks
@@ -2308,7 +2317,14 @@ export function createLayoutSyncLoop({
     if (!stopped) onDocument?.(doc);
     remembered(doc.tabs);
     unanswered = [];
-    if (doc.revision > 0) incompleteSince = null;
+    if (doc.revision > 0) listWait.since = null;
+  }
+
+  /** Whether this window changed anything since `doc`. */
+  function hasUnsent(doc: SharedLayout): boolean {
+    // A pane its owner did not confirm yet is no reason to write.
+    const confirm = (key: string): Existence => (doubted.has(key) ? "unknown" : "live");
+    return !same(mergeLayouts({ base: doc.tabs, seen, mine: lastMine, theirs: doc.tabs, isLocalId, confirm }).tabs, doc.tabs);
   }
 
   /** This window's own earlier write: what it showed then is what its edits since differ from. */
@@ -2600,13 +2616,13 @@ export function createLayoutSyncLoop({
     const { merged, mine } = rebased;
     const { tabs } = merged;
     if (first && rebased.owner?.complete) {
-      incompleteSince = null;
+      listWait.since = null;
     } else if (first) {
       // An owner may never get to a complete list. Then the panes shown here that its list names are
       // published; the others stay in this window and are asked about again.
-      if (rebased.owner) incompleteSince ??= Date.now();
-      if (!rebased.owner || incompleteSince === null || tabs.length === 0
-        || Date.now() - incompleteSince < INCOMPLETE_LIST_WAIT_MS) {
+      if (rebased.owner) listWait.since ??= Date.now();
+      if (!rebased.owner || listWait.since === null || tabs.length === 0
+        || Date.now() - listWait.since < INCOMPLETE_LIST_WAIT_MS) {
         askLater();
         return;
       }
@@ -2811,6 +2827,17 @@ export function createLayoutSyncLoop({
     const isLate = after === null ? known !== held : doc.revision >= after;
     if (known && isLate && doc.revision < known.revision) return "news";
     if (doc.revision === 0) {
+      if (known && known.revision > 0 && isEvicted && !hasUnsent(known)) {
+        let evicted: boolean;
+        try {
+          evicted = await isEvicted();
+        } catch (error) {
+          fail(error);
+          return "unjudged";
+        }
+        if (stopped) return "unjudged";
+        if (evicted && !hasUnsent(known)) return "same";
+      }
       // An owner without a document gets this window's: everything here is an addition to it. What
       // changed here since the start still counts against a first document from another window.
       if (known) seen = [];

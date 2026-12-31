@@ -16,7 +16,7 @@ import { backendSessionIdOf, isPairedSessionStale, LOCAL_HOST_ID, sessionAttenti
 import { effectiveSessionAttentionGroup, getSessionStatusSnapshot, startSessionStatusStore, subscribeSessionStatusStore, type SessionStatusSnapshot } from "../lib/sessionStatusStore";
 import { classifyTerminalTitleActivity, formatTabLabelFromTitle, isBareAgentTitle, normalizeTerminalTitle, parseAgentTitle } from "../lib/agentTitle";
 import { onPairedBrowserTitle } from "../lib/pairedBrowserTabs";
-import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrowser, navigateBrowser, onBrowserStateChanged, reloadBrowser, type BrowserReloadOptions, type BrowserSessionCreatedPayload } from "../lib/browserTauri";
+import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrowser, extractBrowserErrorCode, navigateBrowser, onBrowserStateChanged, reloadBrowser, type BrowserReloadOptions, type BrowserSessionCreatedPayload } from "../lib/browserTauri";
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import { registerWorktreeBrowserTab } from "../lib/worktreeBrowserBridge";
 import { browserStore } from "./browserStore";
@@ -1078,6 +1078,8 @@ export type WorkspaceAction =
   /** Adds rows, or replaces those with the same path; it never removes a worktree, tab or session. */
   | { type: "ADD_WORKTREES"; worktrees: readonly Worktree[] }
   | { type: "RESTORE_WORKSPACE"; state: WorkspaceState }
+  /** The layout of a worktree that is not on screen, and the sessions it adds or changes. */
+  | { type: "APPLY_PARKED_LAYOUT"; worktree: Worktree; layout: LayoutState; sessions: Record<string, TerminalSession> }
   | { type: "SELECT_WORKTREE"; path: string }
   | { type: "ADD_TAB_WITH_SESSION"; tab: WorkspaceTab; session?: TerminalSession; targetWorktreePath?: string; activate?: boolean; view?: PaneView; leafId?: string }
   | {
@@ -3802,16 +3804,7 @@ function useWorkspaceStoreCore({
       }
       const browserIds = new Set<string>();
       for (const layout of removedLayouts) {
-        for (const tab of layout.tabs) {
-          if (tab.kind === "browser") browserIds.add(tab.browserId);
-        }
-        for (const tabLayout of Object.values(layout.layoutsByTabId)) {
-          for (const content of Object.values(tabLayout.contentsByLeafId ?? {})) {
-            if (content.kind !== "browser") continue;
-            const browserId = content.browser?.browserId ?? content.browserId;
-            if (browserId) browserIds.add(browserId);
-          }
-        }
+        for (const browserId of browserIdsIn(layout)) browserIds.add(browserId);
       }
       // A pane that stays needs its row: without one it can be neither chosen nor saved.
       const heldPaths = new Map(stale.filter((session) => isRetained(session) && !isListed(session)).map((session) => {
@@ -5622,6 +5615,20 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         worktreeLayouts: action.state.worktreeLayouts ?? {},
         activityBySessionId: action.state.activityBySessionId ?? {},
       };
+    case "APPLY_PARKED_LAYOUT": {
+      const { path } = action.worktree;
+      const isListed = state.worktrees.some((worktree) => canonicalWorktreeKey(worktree.path) === canonicalWorktreeKey(path));
+      const key = findWorktreeLayoutEntry(state.worktreeLayouts ?? {}, path)?.[0] ?? path;
+      return {
+        ...state,
+        // The state of a project that is not open does not follow its listing.
+        worktrees: isListed ? state.worktrees : [...state.worktrees, action.worktree],
+        // Such a project keeps the worktree it opens with in `layout`.
+        layout: canonicalWorktreeKey(state.activeWorktreePath ?? "") === canonicalWorktreeKey(path) ? action.layout : state.layout,
+        worktreeLayouts: { ...state.worktreeLayouts, [key]: action.layout },
+        sessions: Object.keys(action.sessions).length > 0 ? { ...state.sessions, ...action.sessions } : state.sessions,
+      };
+    }
     case "ADD_WORKTREES": {
       const added = new Map(action.worktrees.map((worktree) => [worktree.path, worktree] as const));
       const worktrees = state.worktrees.map((worktree) => added.get(worktree.path) ?? worktree);
@@ -7713,6 +7720,30 @@ function collectBrowserIdsForTab(state: WorkspaceState, tabId: string): Set<stri
     }
   }
   return browserIds;
+}
+
+function browserIdsIn(layout: LayoutState): Set<string> {
+  const ids = new Set(layout.tabs.flatMap((tab) => (tab.kind === "browser" ? [tab.browserId] : [])));
+  for (const tabLayout of Object.values(layout.layoutsByTabId)) {
+    for (const content of Object.values(tabLayout.contentsByLeafId ?? {})) {
+      const browserId = content.kind === "browser" ? content.browser?.browserId ?? content.browserId : null;
+      if (browserId) ids.add(browserId);
+    }
+  }
+  return ids;
+}
+
+/** Releases the live objects of tabs that `before` had and `state`, the project's state now, has not. */
+export function releaseRemovedTabs(before: LayoutState, state: WorkspaceState): void {
+  for (const browserId of browserIdsIn(before)) {
+    if (isBrowserIdReferenced(state, browserId)) continue;
+    browserTabNavigation.forget(browserId);
+    // A tab that was never shown has no session.
+    void closeBrowser(browserId).catch((error: unknown) => {
+      if (extractBrowserErrorCode(error) !== "BROWSER_NOT_FOUND") console.warn("Failed to close browser webview:", browserId, error);
+    });
+  }
+  releaseOrphanPreviews(state);
 }
 
 function isBrowserIdReferenced(state: WorkspaceState, browserId: string): boolean {

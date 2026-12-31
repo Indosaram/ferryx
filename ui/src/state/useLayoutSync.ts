@@ -12,7 +12,7 @@ import type { RegisteredProject } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import { createLayoutDocument, forgetAdoptedOwners, layoutContentRoot, type LayoutDocument } from "./layoutDocument";
 import { takenUp, wireWorktreeKey, type LayoutSyncLoop } from "./layoutSync";
-import { forgetWorkspace, getLayoutMemory, getLayoutStart, layoutDocumentAt, setLayoutStart, updateLayoutMemory } from "./layoutMemories";
+import { forgetWorkspace, getLayoutMemory, getLayoutStart, layoutDocumentAt, setLayoutStart, takeOverDocument, updateLayoutMemory } from "./layoutMemories";
 import { remoteHostStore } from "./remoteHostStore";
 import { isWorkspaceUnread } from "./workspaceRestore";
 import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
@@ -54,7 +54,7 @@ export type UseLayoutSyncOptions = {
 };
 
 /** Brings the live objects of followed tabs to what their tab now names. */
-function showFollowed(
+export function showFollowed(
   before: WorkspaceState["layout"], after: WorkspaceState["layout"], followed: ReadonlySet<string>, onError: (error: unknown) => void,
 ): void {
   for (const tab of after.tabs) {
@@ -205,26 +205,36 @@ export function useLayoutSync({
   useEffect(() => {
     if (!enabled) return;
     if (isPaired && (!adapter || !remoteWorkspaceId)) return;
-    comparedRef.current = null;
     // Every async continuation below runs after this effect may have been torn down by a
     // workspace switch, a worktree switch or unmount; none of them may dispatch then.
     let cancelled = false;
     const document = documentOnScreen(() => !cancelled);
-    const { loop, leave } = document.openLoop({ wasAway: shownStartRef.current !== startKey, debounceMs });
-    runningRef.current = { document, loop };
-    void loop.start();
+    const wasAway = shownStartRef.current !== startKey;
+    let loop: LayoutSyncLoop | undefined;
+    let leave: (() => void) | undefined;
+    const open = () => {
+      if (cancelled) return;
+      comparedRef.current = null;
+      ({ loop, leave } = document.openLoop({ wasAway, debounceMs }));
+      runningRef.current = { document, loop };
+      void loop.start();
+    };
+    // Two loops never sync one document: a pass still over it ends first.
+    const ending = takeOverDocument({ workspaceId, worktreeKey: wireKey });
+    if (ending) void ending.then(open);
+    else open();
     // The owner may take its first document from here now, which no newer revision announces.
     const stopWatchingSupport = onPaneContinuityGained((gained) => {
       if (!isPaired || gained !== hostId) return;
-      loop.localChanged();
-      loop.panesChanged();
+      loop?.localChanged();
+      loop?.panesChanged();
     });
     // A pane opened by a phone, a tool or another desktop is in no document yet.
     let stopWatchingPanes: (() => void) | null = null;
     const isLocal = !project.target || project.target.kind === "local";
     const watchPanes = async () => {
-      if (isPaired) return onPairedHostPanesChanged((changed) => { if (changed === hostId) loop.panesChanged(); });
-      return isLocal ? onLocalPanesChanged(() => loop.panesChanged()) : null;
+      if (isPaired) return onPairedHostPanesChanged((changed) => { if (changed === hostId) loop?.panesChanged(); });
+      return isLocal ? onLocalPanesChanged(() => loop?.panesChanged()) : null;
     };
     void watchPanes().then((unlisten) => {
       if (cancelled) unlisten?.();
@@ -235,7 +245,7 @@ export function useLayoutSync({
       stopWatchingSupport();
       stopWatchingPanes?.();
       runningRef.current = null;
-      leave();
+      leave?.();
     };
   }, [adapter, debounceMs, enabled, isPaired, project.repoRoot, contentRoot, documentKey, startKey, hostId, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
 

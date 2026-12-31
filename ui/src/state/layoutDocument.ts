@@ -9,7 +9,7 @@ import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId } fr
 import { shellReplacementsSettled } from "../lib/shellReplacement";
 import { askAboutLastSession } from "../lib/sshRecovery";
 import { describeTerminal, layoutGet, layoutPut, listTerminalInventory, pairedTerminalReattach, toIpcError } from "../lib/tauri";
-import type { AgentProviderSession, PaneContinuity, RegisteredProject, TerminalSession } from "../lib/types";
+import type { AgentProviderSession, PaneContinuity, RegisteredProject, TerminalSession, Worktree } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
   applySharedLayout,
@@ -41,9 +41,11 @@ import {
   type SharedTab,
   type UnshownSharedTab,
 } from "./layoutSync";
+import { createLayoutState } from "./layout";
 import {
   getLayoutMemory,
   getLayoutStart,
+  listWaitOf,
   requestLayoutSave,
   runDocumentLoop,
   setLayoutStart,
@@ -210,6 +212,26 @@ function recordPublishedIds(sessions: WorkspaceState["sessions"], target: Map<st
   for (const id of Object.keys(sessions)) target.set(id, publishedIds(sessions[id]));
 }
 
+/** Of the daemon that listed these running sessions; `null` when that is not clear. */
+export function epochOf(epochs: Iterable<string | null | undefined>): string | null {
+  const [epoch, ...others] = new Set(epochs);
+  return others.length === 0 ? epoch ?? null : null;
+}
+
+/** For a worktree that no loop keeps on screen: what its panes attach to comes when it is opened. */
+export type ParkedScope = {
+  worktree: Worktree;
+  /** The worktrees the project has now. Its state can be older. */
+  worktrees: readonly Worktree[];
+  /** Of the daemon that owns the document; `isFresh` asks it now. */
+  ownerEpoch: (isFresh: boolean) => Promise<string | null>;
+  /**
+   * An owner that names no epoch, as the local daemon without a session, may have lost the document or
+   * dropped it for lack of room. It gets it back once: `false` the first time this is asked.
+   */
+  wasGivenBack: () => boolean;
+};
+
 /** What a layout document is about, and how the layout it belongs to is read and written. */
 export type LayoutDocumentScope = {
   project: RegisteredProject;
@@ -226,6 +248,8 @@ export type LayoutDocumentScope = {
   adapter: PairedDaemonProjectAdapter | null;
   /** Asked after every wait: once it is false nothing is read or written any more. */
   isCurrent: () => boolean;
+  /** Set for a worktree that is not on screen: its layout is written by itself, and no pane is attached. */
+  parked?: ParkedScope;
   /** A document changed the layout; `followed` are the tabs whose content came from it. */
   onShown?: (before: Layout, after: Layout, followed: ReadonlySet<string>) => void;
   onError?: (error: unknown) => void;
@@ -247,9 +271,10 @@ export type LayoutDocument = {
   /**
    * Makes the loop that syncs the document, resumed from what is stored about it. The caller starts
    * it, for good or for one pass, and calls `leave` in the end, which stops it and stores what it
-   * knows. `wasAway` says that the layout was off screen since its start was last recorded.
+   * knows. `wasAway` says that the layout was off screen since its start was last recorded. `handOver`
+   * ends a pass once the worktree is opened (see `takeOverDocument`).
    */
-  openLoop: (options: { wasAway: boolean; debounceMs?: number }) => { loop: LayoutSyncLoop; leave: () => void };
+  openLoop: (options: { wasAway: boolean; debounceMs?: number; handOver?: () => Promise<void> }) => { loop: LayoutSyncLoop; leave: () => void };
 };
 
 /** An external worktree lies outside the repository, so its document's file paths are relative to it. */
@@ -300,7 +325,7 @@ function hostSessions(sessions: WorkspaceState["sessions"]): (frontendSessionId:
  * closed by a remote change.
  */
 export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument {
-  const { project, worktreePath, wireKey, contentRoot, adapter } = scope;
+  const { project, worktreePath, wireKey, contentRoot, adapter, parked } = scope;
   const { workspaceId } = project;
   const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
   const isPaired = hostId !== null;
@@ -323,10 +348,27 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
 
   const isShown = (state: WorkspaceState): boolean =>
     worktreePath === null || isSameWorktreePath(state.activeWorktreePath ?? "", worktreePath);
-  const layoutIn = (state: WorkspaceState): Layout | undefined =>
+  const heldLayout = (state: WorkspaceState): Layout | undefined =>
     worktreePath === null || isShown(state)
       ? state.layout
       : state.worktreeLayouts?.[worktreeLayoutKey(state.worktreeLayouts, worktreePath)];
+  // A listed worktree that was never opened has no layout yet. One whose layout goes away later was
+  // left out by a listing, and nobody closed its tabs.
+  const opening = parked && scope.getState();
+  let emptyLayout = opening && !heldLayout(opening) ? createLayoutState() : undefined;
+  const layoutIn = (state: WorkspaceState): Layout | undefined => heldLayout(state) ?? emptyLayout;
+  /** Writes a parked layout; the layout on screen stays the same object. */
+  const writeParked = (worktree: Worktree, layout: Layout, sessions: WorkspaceState["sessions"]) => {
+    emptyLayout = undefined;
+    scope.dispatch({ type: "APPLY_PARKED_LAYOUT", worktree, layout, sessions });
+    requestLayoutSave(workspaceId);
+  };
+  /** Adds what the owner knows about sessions of `base`. */
+  const writeSessions = (base: WorkspaceState, sessions: WorkspaceState["sessions"]) => {
+    const layout = layoutIn(base);
+    if (!parked) scope.dispatch({ type: "RESTORE_WORKSPACE", state: { ...base, sessions: { ...base.sessions, ...sessions } } });
+    else if (layout) writeParked(parked.worktree, layout, sessions);
+  };
   /**
    * `state` with `layout` in this worktree. The document is bucketed per worktree, so the parked copy
    * of a shown worktree keeps the synced layout too: switching away and back must not fall back to a
@@ -371,8 +413,8 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
   let daemonEpoch: string | null = null;
   let isAnswered = false;
   const noteEpochs = (epochs: (string | null | undefined)[]) => {
-    const [epoch, ...others] = new Set(epochs);
-    listedEpoch = others.length === 0 ? epoch ?? null : null;
+    if (parked) return;
+    listedEpoch = epochOf(epochs);
     // The first document is asked for before the first list.
     if (isAnswered) daemonEpoch ??= listedEpoch;
   };
@@ -386,6 +428,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
   };
   const transport: LayoutSyncTransport = {
     get: async (afterRevision) => {
+      if (parked) listedEpoch ??= await parked.ownerEpoch(false).catch(() => null);
       const doc = await owner.get(afterRevision);
       if (doc && doc.revision > 0) {
         daemonEpoch = listedEpoch;
@@ -493,16 +536,15 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
           };
         }
         if (Object.keys(patched).length === 0) return;
-        scope.dispatch({
-          type: "RESTORE_WORKSPACE",
-          state: { ...base, sessions: { ...base.sessions, ...patched } },
-        });
+        writeSessions(base, patched);
       }).catch((error) => {
         if (!scope.isCurrent()) return;
         scope.onError?.(error);
       });
       return;
     }
+    // The paired watcher, or opening the worktree, moves a parked pane and settles one that is not listed.
+    if (parked && minted.size === 0) return;
     void adapter.sessions(remoteWorkspaceId).then(async (listed) => {
       if (!scope.isCurrent()) return;
       const rows = new Map(listed.sessions.map((row) => [row.target.sessionId, row]));
@@ -512,7 +554,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
       };
       // Panes the document moved to another host session keep their frontend session. None waits
       // for another's answer.
-      for (const [sessionId, hostSessionId] of moved) {
+      for (const [sessionId, hostSessionId] of parked ? [] : moved) {
         if (!scope.isCurrent()) return;
         const row = rows.get(hostSessionId);
         const session = currentBase()?.sessions[sessionId];
@@ -558,7 +600,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
         picks.push({ id, mintedBackend: mintedSession.backendSessionId, row, rebound });
       }
       // The list does not say what became of a pane it lacks; an owner that keeps records does.
-      if (hostId && paneContinuitySupport(hostId) === true) {
+      if (!parked && hostId && paneContinuitySupport(hostId) === true) {
         for (const pane of unlisted) {
           void settleLostPairedPane({ ...context, ownerFor: () => adapter }, project, pane);
         }
@@ -571,7 +613,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
         // There is nothing to attach to while the owner keeps a pane without a process; the
         // paired watcher attaches it once the owner's row runs.
         picks.map(async (pick) => {
-          if (!pick.row.running) return null;
+          if (parked || !pick.row.running) return null;
           const sessionId = await pairedTerminalReattach({ ...adapter.context, target: pick.row.target });
           const details = await describeTerminal(sessionId).catch(() => null);
           return { sessionId, incarnation: details?.incarnation ?? null };
@@ -619,10 +661,8 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
         };
       });
       if (Object.keys(patched).length === 0) return;
-      scope.dispatch({
-        type: "RESTORE_WORKSPACE",
-        state: { ...base, sessions: { ...base.sessions, ...patched } },
-      });
+      writeSessions(base, patched);
+      if (parked) return;
       // A row without a process may not say why: the owner is asked, and the answer shown.
       for (const { id, row } of picks) {
         const backendSessionId = patched[id]?.backendSessionId;
@@ -701,7 +741,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
   };
   const ownerSessions = async (asked: ReadonlySet<string>): Promise<OwnerSessionList | null> => {
     const started = Date.now();
-    const listedWorktrees = () => scope.getState()?.worktrees.map((worktree) => worktree.path) ?? [];
+    const listedWorktrees = () => (parked?.worktrees ?? scope.getState()?.worktrees ?? []).map((worktree) => worktree.path);
     if (!isPaired) {
       const listed = await listTerminalInventory();
       noteEpochs(listed.filter((row) => row.running !== false && !isPairedProxySessionId(row.sessionId)).map((row) => row.daemonEpoch));
@@ -850,7 +890,11 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     const next = withLayout(current, layout, sessions);
     lastLayout = layout;
     recordPublishedIds(sessions, lastIds);
-    scope.dispatch({ type: "RESTORE_WORKSPACE", state: next });
+    if (parked) {
+      writeParked(parked.worktree, layout, Object.fromEntries([...minted.keys(), ...moved.keys()].map((id) => [id, sessions[id]])));
+    } else {
+      scope.dispatch({ type: "RESTORE_WORKSPACE", state: next });
+    }
     scope.onShown?.(before, layout, followed);
     enrichDetached(minted, next, moved);
     return shownTabs;
@@ -887,13 +931,14 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     return parked.reduce((tabs, [before, after]) => withoutLost(tabs, shared(before), shared(after)), shared(start.first));
   };
 
-  const openLoop: LayoutDocument["openLoop"] = ({ wasAway, debounceMs }) => {
+  const openLoop: LayoutDocument["openLoop"] = ({ wasAway, debounceMs, handOver }) => {
     const held = getLayoutMemory(documentId);
     daemonEpoch = held?.memory.daemonEpoch ?? null;
     recall(held?.memory ?? null);
     const start = takeStart(held, wasAway);
     let hasLeft = false;
     let owesSave = false;
+    const listWait = listWaitOf(documentId);
     const running: DocumentLoop = {
       memory: () => ({ ...opened.memory(), unshown, daemonEpoch }),
       localChanged: () => opened.localChanged(),
@@ -901,6 +946,9 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
         const layout = layoutIn(saved);
         owesSave ||= layout !== undefined && layout !== readLayout;
       },
+      settled: () => opened.settled(),
+      handOver,
+      listWait,
     };
     const opened = createLayoutSyncLoop({
       resume: held?.memory,
@@ -945,6 +993,13 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
         if (!hasLeft) scope.onError?.(error);
       },
       debounceMs,
+      listWait,
+      ...(parked ? {
+        isEvicted: async () => {
+          listedEpoch = await parked.ownerEpoch(true);
+          return listedEpoch === null ? parked.wasGivenBack() : listedEpoch === daemonEpoch;
+        },
+      } : {}),
     });
     loop = opened;
     const leave = runDocumentLoop(documentId, worktreePath, running);

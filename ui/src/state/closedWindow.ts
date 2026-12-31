@@ -4,7 +4,7 @@ import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import type { LayoutState, PersistedWorkspaceSession, RegisteredProject, TerminalSession, TerminalSessionList, Worktree } from "../lib/types";
 import { withTimeout } from "../lib/withTimeout";
 import { createLayoutState, pruneTabWithoutSessions } from "./layout";
-import { hasSavedUnsentEdit, recallLayoutMemories, recallLayoutRecords } from "./layoutMemories";
+import { announceLayoutEdits, hasSavedUnsentEdit, recallLayoutMemories, recallLayoutRecords } from "./layoutMemories";
 import { isRecordedEnded, ownerHeldSessions } from "./ownerHeldSessions";
 import { canonicalPath, shownPanes, type ShownPane } from "./shownPanes";
 import { isWorkspaceUnread, OWNER_ANSWER_TIMEOUT_MS, prepareDiskRestoredState, readSavedWorkspace } from "./workspaceRestore";
@@ -163,6 +163,7 @@ export async function moveClosedWindowPanes(
     for (const { session } of open) left.delete(session.id);
     // Every pane wakes when it is opened, as a moved one does.
     setWorkspaceSnapshot(workspaceId, prepareDiskRestoredState(workspaceId, withoutPanes(saved, left), "lazy"));
+    announceLayoutEdits(workspaceId);
     wakeLocalSessionRecovery(workspaceId);
   } else if (!getWorkspaceSnapshot(workspaceId) || (ownState && isWorkspaceUnread(workspaceId))) {
     setWorkspaceSnapshot(workspaceId, ownState ? prepareDiskRestoredState(workspaceId, ownState)

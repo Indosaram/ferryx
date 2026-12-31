@@ -11,6 +11,7 @@ import {
   withAnswer,
   withEdit,
   type LayoutSyncMemory,
+  type ListWait,
   type PublishedContent,
   type SentLayout,
   type SharedLayout,
@@ -34,6 +35,12 @@ export type DocumentLoop = {
   localChanged: () => void;
   /** `state` is about to be saved with `memory`. */
   onSave?: (state: WorkspaceState) => void;
+  /** Resolves once no put is in flight. */
+  settled?: () => Promise<void>;
+  /** Of a pass: ends it for another loop, and resolves once that one can start. */
+  handOver?: () => Promise<void>;
+  /** Kept for the next loop of the document. */
+  listWait?: ListWait;
 };
 
 /** One worktree of a project; without a key, the workspace-level document. */
@@ -48,6 +55,8 @@ type Entry = {
   loop: DocumentLoop | null;
   /** The loop `memory` is from. A put it sent can still be answered. */
   leftBy: DocumentLoop | null;
+  /** See `listWait` in layoutSync.ts. It is not saved: a restart starts it again. */
+  listWait?: ListWait;
   /** An edit the loop did not read yet: `mine` stands for `read` until it reads again. */
   edited: { read: SharedTab[]; mine: SharedTab[] } | null;
 };
@@ -105,12 +114,31 @@ export function updateLayoutMemory(document: LayoutDocumentId, memory: LayoutMem
  * that another loop followed leaves nothing.
  */
 export function runDocumentLoop(document: LayoutDocumentId, worktreePath: string | null, loop: DocumentLoop): () => void {
-  addEntry(document, { worktreePath, memory: null, isRecalled: false, loop, leftBy: null, edited: null });
+  const { listWait } = loop;
+  addEntry(document, { worktreePath, memory: null, isRecalled: false, loop, leftBy: null, edited: null, listWait });
   return () => {
     const entry = entryOf(document);
     if (entry?.loop !== loop) return;
-    addEntry(document, { worktreePath, memory: currentOf(entry), isRecalled: false, loop: null, leftBy: loop, edited: null });
+    addEntry(document, { worktreePath, memory: currentOf(entry), isRecalled: false, loop: null, leftBy: loop, edited: null, listWait });
   };
+}
+
+export function listWaitOf(document: LayoutDocumentId): ListWait {
+  return entryOf(document)?.listWait ?? { since: null };
+}
+
+export function hasDocumentLoop(document: LayoutDocumentId): boolean {
+  return Boolean(entryOf(document)?.loop);
+}
+
+/** Ends a running pass over the document; `null` when there is none, so that another loop can start at once. */
+export function takeOverDocument(document: LayoutDocumentId): Promise<void> | null {
+  return entryOf(document)?.loop?.handOver?.() ?? null;
+}
+
+/** Resolves once the last loop of the document has its last answer. */
+export async function documentSettled(document: LayoutDocumentId): Promise<void> {
+  await entryOf(document)?.leftBy?.settled?.();
 }
 
 /**
@@ -188,7 +216,7 @@ const EDITS: ReadonlySet<WorkspaceAction["type"]> = new Set([
  */
 export function noteLayoutRemoval(action: WorkspaceAction, workspaceId: string, before: WorkspaceState, after: WorkspaceState): void {
   if (!EDITS.has(action.type)) return;
-  for (const entry of entries.get(workspaceId)?.values() ?? []) {
+  for (const [worktreeKey, entry] of entries.get(workspaceId) ?? []) {
     const from = layoutAt(before, entry);
     const to = layoutAt(after, entry);
     const memory = currentOf(entry);
@@ -205,10 +233,26 @@ export function noteLayoutRemoval(action: WorkspaceAction, workspaceId: string, 
       // The layout on screen is saved with this in any case.
       entry.edited = { read: entry.loop.memory().mine, mine };
       entry.loop.localChanged();
-      continue;
+    } else {
+      entry.memory = { ...memory, mine };
+      requestLayoutSave(workspaceId);
     }
-    entry.memory = { ...memory, mine };
-    requestLayoutSave(workspaceId);
+    for (const listener of editListeners) listener({ workspaceId, worktreeKey });
+  }
+}
+
+const editListeners = new Set<(document: LayoutDocumentId) => void>();
+
+/** Tells which document an edit changed, of the layout on screen too. */
+export function onLayoutEdit(listener: (document: LayoutDocumentId) => void): () => void {
+  editListeners.add(listener);
+  return () => { editListeners.delete(listener); };
+}
+
+/** Every document of a workspace that is remembered here may hold edits to send now. */
+export function announceLayoutEdits(workspaceId: string): void {
+  for (const worktreeKey of [...entries.get(workspaceId)?.keys() ?? []]) {
+    for (const listener of editListeners) listener({ workspaceId, worktreeKey });
   }
 }
 
@@ -328,10 +372,19 @@ export function hasSavedUnsentEdit(saved: PersistedWorkspaceSession, workspaceId
   return savedMemories(saved, workspaceId).some(({ memory }) => hasUnsentEdit(memory));
 }
 
+/** Whether anything of a document was seen or edited here, and not just looked for. */
+function isKnown(entry: Entry): boolean {
+  const memory = currentOf(entry);
+  return memory !== null && (memory.mine.length > 0 || memory.unanswered.length > 0 || (memory.known?.tabs.length ?? 0) > 0);
+}
+
 /** Takes in the memories saved for one workspace. What this window knows already is newer. */
 export function recallLayoutMemories(saved: PersistedWorkspaceSession, workspaceId: string): void {
   for (const { document, memory, worktreePath } of savedMemories(saved, workspaceId)) {
-    if (!entryOf(document)) addEntry(document, { memory, worktreePath, isRecalled: true, loop: null, leftBy: null, edited: null });
+    const here = entryOf(document);
+    // A pass that is still looking for the document must not answer for it any more; another loop does.
+    if (here && (isKnown(here) || (here.loop && !takeOverDocument(document)))) continue;
+    addEntry(document, { memory, worktreePath, isRecalled: true, loop: null, leftBy: null, edited: null });
   }
 }
 

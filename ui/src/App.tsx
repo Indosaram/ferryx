@@ -376,6 +376,7 @@ import { emptySidebarWorkspaceIds } from "./state/sidebarWorkspaceState";
 import { describeLadderRow, listShortcutTargets, type ShortcutTarget } from "./state/shortcutLadder";
 import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
+import { useParkedLayoutSync } from "./state/useParkedLayoutSync";
 import { layoutSyncHostTransport } from "./state/layoutDocument";
 import { useUnsavedPanes } from "./state/useUnsavedPanes";
 import { captureLayoutRecords, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
@@ -2887,27 +2888,37 @@ function WorkspaceApp({
     });
   }, [persistSessionStrict]);
 
+  // The saves of projects that are not open which still wait for their time.
+  const saveParkedNowRef = useRef<() => (Promise<void> | undefined)[]>(() => []);
   // A put, its answer and a pane closed in a parked layout change the saved records, not the layout shown.
   useEffect(() => {
-    const timers = new Map<string, ReturnType<typeof setTimeout>>();
+    const waiting = new Map<string, { timer: ReturnType<typeof setTimeout>; save: () => Promise<void> | undefined }>();
+    const isShownNow = (workspaceId: string) => (stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId) === workspaceId;
     setLayoutSaver((workspaceId) => {
-      if (timers.has(workspaceId)) return;
-      timers.set(workspaceId, setTimeout(() => {
-        timers.delete(workspaceId);
+      const isParked = !isShownNow(workspaceId);
+      // Every window follows the projects that are not open, and one of them saves those.
+      if (waiting.has(workspaceId) || (isParked && !isPrimary)) return;
+      const save = () => {
+        waiting.delete(workspaceId);
         const project = savedProjectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);
-        const shown = stateRef.current;
-        const isShown = (shown.workspaceId ?? activeProjectRef.current.workspaceId) === workspaceId;
-        const owned = isShown ? shown : getWorkspaceSnapshot(workspaceId);
+        const isShown = isShownNow(workspaceId);
+        const owned = isShown ? stateRef.current : getWorkspaceSnapshot(workspaceId);
         // A saved layout that was not read yet must not be replaced.
         if (!project || !owned || owned.worktrees.length === 0 || isWorkspaceUnread(workspaceId)) return;
-        void persistSession(workspaceId, project.repoRoot, owned, isShown);
-      }, 500));
+        return persistSession(workspaceId, project.repoRoot, owned, isShown);
+      };
+      waiting.set(workspaceId, { save, timer: setTimeout(() => void save(), isParked ? 2_000 : 500) });
+    });
+    saveParkedNowRef.current = () => [...waiting].filter(([workspaceId]) => !isShownNow(workspaceId)).map(([, { timer, save }]) => {
+      clearTimeout(timer);
+      return save();
     });
     return () => {
       setLayoutSaver(undefined);
-      for (const timer of timers.values()) clearTimeout(timer);
+      saveParkedNowRef.current = () => [];
+      for (const { timer } of waiting.values()) clearTimeout(timer);
     };
-  }, [persistSession, stateRef]);
+  }, [isPrimary, persistSession, stateRef]);
 
   // Layout sync: after a local layout change the host publishes it (300ms debounce) and every
   // window long-polls for remote changes. A remote document only reshapes this view.
@@ -3545,6 +3556,16 @@ function WorkspaceApp({
     (workspaceId: string, action: WorkspaceAction) => ownedWorkspaceAccess(workspaceId).dispatch(action),
     [ownedWorkspaceAccess],
   );
+  useParkedLayoutSync({
+    projects,
+    openWorkspaceId: activeProject.workspaceId,
+    isOpenRegistered: registeredProjectId === activeProject.workspaceId,
+    state,
+    listedWorktrees: rawInactiveProjectWorktrees,
+    getState: workspaceStateFor,
+    dispatch: dispatchToWorkspace,
+    enabled: isNativeRuntime,
+  });
 
   const refreshSessionIdentity = useCallback(
     (
@@ -4227,8 +4248,11 @@ function WorkspaceApp({
     const unregister = registerWindowCloseGuard(async () => {
       const snapshot = stateRef.current;
       const target = activeProjectRef.current;
-      if (snapshot.workspaceId !== undefined && snapshot.workspaceId !== target.workspaceId) return;
-      await persistSession(target.workspaceId, target.repoRoot, snapshot);
+      const isSwitching = snapshot.workspaceId !== undefined && snapshot.workspaceId !== target.workspaceId;
+      await Promise.all([
+        isSwitching ? undefined : persistSession(target.workspaceId, target.repoRoot, snapshot),
+        ...saveParkedNowRef.current(),
+      ]);
     });
     return unregister;
   }, [persistSession]);
