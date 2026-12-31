@@ -78,6 +78,9 @@ const INBOUND_QUEUE: usize = 32;
 /// Peer bytes held while the session is not reading; above it the receive window closes, so the
 /// peer's SCTP congestion control backs off instead of the host buffering without bound.
 const INBOUND_HIGH_WATER: usize = 1024 * 1024;
+/// Counted against [`INBOUND_HIGH_WATER`] for each message besides its bytes: about what queueing
+/// one costs, so a peer cannot fill memory with tiny messages.
+const MESSAGE_OVERHEAD: usize = 64;
 const NET_QUEUE: usize = 256;
 /// ICE sockets per address family (one per usable interface address).
 const MAX_SOCKETS_PER_FAMILY: usize = 4;
@@ -716,19 +719,7 @@ pub fn start_driver(
     discovery: HashSet<SocketAddr>,
 ) -> oneshot::Receiver<DataChannelByteStream> {
     let (opened_tx, opened_rx) = oneshot::channel();
-    let driver = Driver {
-        rtc,
-        sockets,
-        opened: Some(opened_tx),
-        channel: None,
-        inbound_tx: None,
-        outbound_rx: None,
-        pending_in: VecDeque::new(),
-        pending_in_bytes: 0,
-        pending_out: None,
-        peer_closed: false,
-        failed: false,
-    };
+    let driver = Driver::new(rtc, sockets, opened_tx);
     tasks.spawn(ferryx_foundation::task::boxed(
         driver.run(Arc::new(discovery)),
     ));
@@ -746,13 +737,34 @@ struct Driver {
     inbound_tx: Option<mpsc::Sender<Bytes>>,
     outbound_rx: Option<mpsc::Receiver<Bytes>>,
     pending_in: VecDeque<Bytes>,
-    pending_in_bytes: usize,
+    /// The [`held_cost`] of everything in `pending_in`.
+    pending_in_cost: usize,
     pending_out: Option<Bytes>,
     peer_closed: bool,
     failed: bool,
 }
 
 impl Driver {
+    fn new(
+        rtc: DirectRtc,
+        sockets: Vec<IceSocket>,
+        opened: oneshot::Sender<DataChannelByteStream>,
+    ) -> Self {
+        Self {
+            rtc,
+            sockets,
+            opened: Some(opened),
+            channel: None,
+            inbound_tx: None,
+            outbound_rx: None,
+            pending_in: VecDeque::new(),
+            pending_in_cost: 0,
+            pending_out: None,
+            peer_closed: false,
+            failed: false,
+        }
+    }
+
     async fn run(mut self, discovery: Arc<HashSet<SocketAddr>>) {
         let (net_tx, mut net_rx) = mpsc::channel(NET_QUEUE);
         let mut readers = JoinSet::new();
@@ -825,7 +837,7 @@ impl Driver {
                 permit = reserve_some(self.inbound_tx.clone()), if !self.pending_in.is_empty() => {
                     match (permit, self.pending_in.pop_front()) {
                         (Some(permit), Some(chunk)) => {
-                            self.pending_in_bytes -= chunk.len();
+                            self.pending_in_cost -= held_cost(&chunk);
                             permit.send(chunk);
                         }
                         _ => self.drop_inbound(),
@@ -862,7 +874,7 @@ impl Driver {
 
     /// How much more the peer may deliver before the session has to read.
     fn inbound_credit(&self) -> usize {
-        INBOUND_HIGH_WATER.saturating_sub(self.pending_in_bytes)
+        INBOUND_HIGH_WATER.saturating_sub(self.pending_in_cost)
     }
 
     async fn transmit(&self, transmit: Transmit) {
@@ -889,12 +901,16 @@ impl Driver {
     fn on_event(&mut self, event: Event) {
         match event {
             Event::ChannelOpen(id, _) => self.on_channel_open(id),
-            // After `drop_inbound` nobody is left to read it.
+            // An empty message adds nothing to a byte stream, and after `drop_inbound` nobody is
+            // left to read any.
             Event::ChannelData(data)
-                if Some(data.id) == self.channel && self.inbound_tx.is_some() =>
+                if Some(data.id) == self.channel
+                    && self.inbound_tx.is_some()
+                    && !data.data.is_empty() =>
             {
-                self.pending_in_bytes += data.data.len();
-                self.pending_in.push_back(Bytes::from(data.data));
+                let message = Bytes::from(data.data);
+                self.pending_in_cost += held_cost(&message);
+                self.pending_in.push_back(message);
             }
             Event::ChannelClose(id) if Some(id) == self.channel => self.peer_closed = true,
             // The remote DTLS connection or SCTP association closed.
@@ -968,9 +984,9 @@ impl Driver {
             return;
         };
         while let Some(chunk) = self.pending_in.pop_front() {
-            let len = chunk.len();
+            let cost = held_cost(&chunk);
             match inbound_tx.try_send(chunk) {
-                Ok(()) => self.pending_in_bytes -= len,
+                Ok(()) => self.pending_in_cost -= cost,
                 Err(mpsc::error::TrySendError::Full(chunk)) => {
                     self.pending_in.push_front(chunk);
                     return;
@@ -987,7 +1003,7 @@ impl Driver {
     fn drop_inbound(&mut self) {
         self.inbound_tx = None;
         self.pending_in.clear();
-        self.pending_in_bytes = 0;
+        self.pending_in_cost = 0;
     }
 
     /// Writes queued session bytes into the channel while SCTP has room; true if any moved.
@@ -1030,6 +1046,10 @@ impl Driver {
                     .is_none_or(|mut channel| channel.buffered_amount() == 0)
             })
     }
+}
+
+fn held_cost(message: &Bytes) -> usize {
+    message.len() + MESSAGE_OVERHEAD
 }
 
 async fn recv_some(rx: &mut Option<mpsc::Receiver<Bytes>>) -> Option<Bytes> {

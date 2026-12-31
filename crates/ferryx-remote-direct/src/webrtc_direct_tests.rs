@@ -1,6 +1,7 @@
 use super::receive_window::ReceiveWindow;
 use super::*;
 use std::net::Ipv4Addr;
+use str0m::channel::ChannelData;
 use str0m::RtcConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -448,4 +449,52 @@ async fn closing_the_channel_behind_a_closed_window_delivers_everything() {
         "received {} of {written}",
         received.len()
     );
+}
+
+/// A flood of one-byte messages closes the window by what holding them costs, long before their
+/// bytes would, and none is lost.
+#[tokio::test]
+async fn tiny_messages_close_the_window() {
+    const MESSAGES: usize = 40_000;
+    let PeerLink {
+        mut peer,
+        window,
+        mut host,
+        host_driver: _host_driver,
+    } = peer_link().await;
+    let data = pattern(MESSAGES);
+    peer.queue(&data, 1);
+    let held = INBOUND_QUEUE + INBOUND_HIGH_WATER / (1 + MESSAGE_OVERHEAD);
+    peer.drive(|peer| peer.acknowledged() > held && window.is_holding())
+        .await;
+
+    let mut received = vec![0; MESSAGES];
+    let (read, ()) = tokio::join!(
+        host.read_exact(&mut received),
+        peer.drive(|peer| peer.acknowledged() == MESSAGES)
+    );
+    read.expect("the stream is intact");
+    assert!(received == data, "bytes arrived out of order or damaged");
+}
+
+/// Empty messages carry nothing for a byte stream, so none is queued for the session. str0m
+/// cannot send one as browsers do, so the driver gets the events directly.
+#[test]
+fn empty_messages_are_not_held() {
+    let mut rtc = DirectRtc::build(ice_config(), Instant::now());
+    let id = rtc.sdp_api().add_channel("ferryx".into());
+    let (opened, _stream) = oneshot::channel();
+    let mut driver = Driver::new(rtc, Vec::new(), opened);
+    let (inbound_tx, _inbound) = mpsc::channel(1);
+    driver.channel = Some(id);
+    driver.inbound_tx = Some(inbound_tx);
+    for data in [&b""[..], b"one", b"", b""] {
+        driver.on_event(Event::ChannelData(ChannelData {
+            id,
+            binary: true,
+            data: data.to_vec(),
+        }));
+    }
+    assert_eq!(driver.pending_in, ["one"]);
+    assert_eq!(driver.pending_in_cost, held_cost(&driver.pending_in[0]));
 }
