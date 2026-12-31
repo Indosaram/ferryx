@@ -6,6 +6,7 @@
 // A directory is one build's set, so it must hold a profile of one kind for every bundle id.
 // Exit 1 names each missing entitlement, 2 is bad usage. macOS only (`security`, `plutil`).
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { APP_GROUP, CARPLAY_ENTITLEMENT, SIGN_TARGETS, TEAM_ID } from "./targets.mjs";
@@ -16,7 +17,12 @@ export function readProfile(file) {
   const extract = (key, format) =>
     execFileSync("/usr/bin/plutil", ["-extract", key, format, "-o", "-", "-"], { input: plist, encoding: "utf8" }).trim();
   const devices = plist.includes("<key>ProvisionedDevices</key>") ? JSON.parse(extract("ProvisionedDevices", "json")) : [];
+  // plutil cannot write data values as JSON, so the certificates are read one by one.
+  const certificates = Array.from({ length: Number(extract("DeveloperCertificates", "raw")) }, (_, index) =>
+    createHash("sha1").update(Buffer.from(extract(`DeveloperCertificates.${index}`, "raw"), "base64")).digest("hex").toUpperCase(),
+  );
   return {
+    certificates,
     name: extract("Name", "raw"),
     uuid: extract("UUID", "raw"),
     expires: extract("ExpirationDate", "raw"),
@@ -45,7 +51,9 @@ export function profileProblems(profile, { carplay = false, now = new Date() } =
 
   const problems = [];
   if (!entitlements["com.apple.security.application-groups"]?.includes(APP_GROUP)) {
-    problems.push(`missing entitlement com.apple.security.application-groups (${APP_GROUP})`);
+    problems.push(
+      `missing entitlement com.apple.security.application-groups (${APP_GROUP}): register the App Group, assign it to ${target.bundleId} and recreate the profile with create-profiles.mjs`,
+    );
   }
   if (target.push) {
     const wanted = profileKind(profile) === "development" ? "development" : "production";
