@@ -31,6 +31,8 @@ mkdir -p "$shim"
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v bun)" >"$shim/node"
 chmod +x "$shim/node"
 export PATH="$shim:$PATH" NODE_BINARY="$shim/node" CI=1 EXPO_NO_TELEMETRY=1 NODE_ENV=production LANG=en_US.UTF-8
+# A non-login shell on a Mac lacks Homebrew's bin, which also holds a real node: link pod alone.
+if [ "$native" = ios ] && ! command -v pod >/dev/null; then ln -sf /opt/homebrew/bin/pod "$shim/pod"; fi
 [ "$(node -p 'Boolean(process.versions.bun)')" = true ] || { echo "build-release: node is not Bun" >&2; exit 1; }
 echo "build-release: node is Bun $(bun --version)"
 
