@@ -265,8 +265,7 @@ fn read_json(path: &Path) -> Result<Value, String> {
     if len > JSON_MAX_BYTES {
         return Err("too large".to_string());
     }
-    serde_json::from_reader(std::io::BufReader::new(file))
-        .map_err(|_| "not valid JSON".to_string())
+    serde_json::from_reader(std::io::BufReader::new(file)).map_err(|_| "not valid JSON".to_string())
 }
 
 fn pretty(value: &Value) -> Result<String, IpcError> {
@@ -414,9 +413,7 @@ static FIELD_NAME: LazyLock<Regex> = LazyLock::new(|| rule(r"^[a-z][A-Za-z0-9]*$
 static WORD: LazyLock<Regex> = LazyLock::new(|| rule(r"^[A-Za-z][A-Za-z_-]{0,31}$"));
 
 fn is_system_path(path: &str) -> bool {
-    SYSTEM_PATH.is_match(path)
-        && !path.contains(char::is_whitespace)
-        && !JOINED_PATH.is_match(path)
+    SYSTEM_PATH.is_match(path) && !path.contains(char::is_whitespace) && !JOINED_PATH.is_match(path)
 }
 
 fn is_absolute_path(text: &str) -> bool {
@@ -925,10 +922,7 @@ mod tests {
                 r#"{"password":"a \"quoted\" one","code":"HOST_BUSY"}"#,
                 r#"{"password":"[redacted]","code":"HOST_BUSY"}"#,
             ),
-            (
-                "api_key = 'abc def' next=1",
-                "api_key = [redacted] next=1",
-            ),
+            ("api_key = 'abc def' next=1", "api_key = [redacted] next=1"),
             (
                 "run --token abc123 --verbose",
                 "run --token [redacted] --verbose",

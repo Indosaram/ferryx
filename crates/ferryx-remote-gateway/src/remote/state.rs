@@ -1,8 +1,8 @@
 use crate::remote::auth::{write_private_json, AuthManager};
 use crate::remote::backend::RemoteSessionBackend;
-use crate::remote::device_grants::DeviceGrantStore;
 use crate::remote::browser_admission::AdmissionController;
 use crate::remote::browser_backend::RemoteBrowserBackend;
+use crate::remote::device_grants::DeviceGrantStore;
 use crate::remote::protocol::{RemoteActiveDesktopSelection, RemoteEventMessage};
 use crate::terminal::TerminalService;
 use crate::worktree::WorkspaceRegistry;
@@ -1181,16 +1181,15 @@ impl RemoteGatewayState {
             .and_then(|path| path.parent())
             .map(PathBuf::from);
         let auth_manager = Arc::new(AuthManager::with_persistence(auth_path));
-        let device_grants = Arc::new(DeviceGrantStore::load(
-            identity_dir
-                .as_ref()
-                .map(|dir| dir.join(crate::remote::device_grants::DEVICE_GRANTS_FILE)),
-        ));
+        let device_grants =
+            Arc::new(DeviceGrantStore::load(identity_dir.as_ref().map(|dir| {
+                dir.join(crate::remote::device_grants::DEVICE_GRANTS_FILE)
+            })));
         // Grants of devices pruned while the daemon was down (idle expiry,
         // revocation journal) must not survive a restart either.
-        if let Err(error) = device_grants.retain_devices(&|device_id| {
-            auth_manager.live_device(device_id).is_some()
-        }) {
+        if let Err(error) =
+            device_grants.retain_devices(&|device_id| auth_manager.live_device(device_id).is_some())
+        {
             tracing::warn!("dropping grants of unpaired devices failed: {error}");
         }
         let agent_control_path = identity_dir
@@ -1843,11 +1842,10 @@ impl RemoteGatewayState {
                 .values()
                 .flat_map(|ids| ids.iter().cloned())
                 .collect();
-            if let Err(error) = self.device_grants.seed_pre_grant_device(
-                &device.id,
-                workspaces,
-                Some(session_ids),
-            ) {
+            if let Err(error) =
+                self.device_grants
+                    .seed_pre_grant_device(&device.id, workspaces, Some(session_ids))
+            {
                 tracing::warn!("seeding a pre-grant device's grant failed: {error}");
             }
         }

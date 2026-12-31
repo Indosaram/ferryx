@@ -85,9 +85,13 @@ pub enum ProgramStatusEvent {
     PromptStart(PromptKind),
     /// OSC 133;C: a command started running. `command` is the command line when the shell sent
     /// one, else empty; it is untrusted program text.
-    OutputStart { command: String },
+    OutputStart {
+        command: String,
+    },
     /// OSC 133;D: the command ended. `exit_code` is `None` when the shell sent none.
-    CommandEnd { exit_code: Option<i32> },
+    CommandEnd {
+        exit_code: Option<i32>,
+    },
     Reset,
 }
 

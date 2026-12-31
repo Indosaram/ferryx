@@ -2007,9 +2007,7 @@ impl PtyManager {
                         // allows for one has run out, and nothing further arrives. Left armed,
                         // the session would outlive the child it adopted forever; its exit is
                         // finalized as unknown, never a success.
-                        Ok(None)
-                            if exit_signalled.contains_key(&key) && session.is_adopted() =>
-                        {
+                        Ok(None) if exit_signalled.contains_key(&key) && session.is_adopted() => {
                             tearing_down.insert(key);
                             let m = manager.clone();
                             tokio::spawn(async move {

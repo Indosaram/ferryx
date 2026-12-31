@@ -91,16 +91,8 @@ impl ExitStatusWatch {
             tv_nsec: 0,
         };
         // SAFETY: `event` and `now` outlive the call, which returns without blocking.
-        let ready = unsafe {
-            libc::kevent(
-                self.0.as_raw_fd(),
-                std::ptr::null(),
-                0,
-                &mut event,
-                1,
-                &now,
-            )
-        };
+        let ready =
+            unsafe { libc::kevent(self.0.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &now) };
         if ready < 0 {
             return Err(io::Error::last_os_error());
         }

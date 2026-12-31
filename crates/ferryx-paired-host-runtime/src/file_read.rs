@@ -270,10 +270,7 @@ where
     if first.offset != 0 {
         return Err(invalid_response("paired host answered a different offset"));
     }
-    ferryx_foundation::remote_file_cache::ensure_within_limit_u64(
-        first.total_bytes,
-        max_bytes,
-    )?;
+    ferryx_foundation::remote_file_cache::ensure_within_limit_u64(first.total_bytes, max_bytes)?;
     let resolved_path = first.resolved_path;
     let total = first.total_bytes;
     let version = first.version;
@@ -831,7 +828,8 @@ async fn stream_open_reader_to_disk<L: DaemonLifecycle>(
     };
 
     // Declare guard before `file` so cancellation/drop closes the handle before unlinking.
-    let mut temp_guard = ferryx_foundation::remote_file_cache::TempFileGuard::new(temp_path.clone());
+    let mut temp_guard =
+        ferryx_foundation::remote_file_cache::TempFileGuard::new(temp_path.clone());
     let mut file = Some(file);
     let mut written: u64 = 0;
 
@@ -930,9 +928,7 @@ async fn stream_open_reader_to_disk<L: DaemonLifecycle>(
                     )
                 })?;
                 ferryx_foundation::remote_file_cache::publish_download_temp_file(
-                    &dir,
-                    &resolved,
-                    &temp_path,
+                    &dir, &resolved, &temp_path,
                 )
             }
         })

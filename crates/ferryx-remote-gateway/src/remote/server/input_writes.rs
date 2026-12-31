@@ -206,7 +206,9 @@ pub async fn ssh_remote_write(
         match crate::remote::input_ack::route_remote_write(control, session_id)? {
             Err(reason) => return Some(input_error_message(reason.as_str())),
             Ok(RemoteWriteRoute::Legacy { data, .. }) => {
-                if let Some(refusal) = input_fence_refusal_message(device, session_id, data.as_bytes()) {
+                if let Some(refusal) =
+                    input_fence_refusal_message(device, session_id, data.as_bytes())
+                {
                     return Some(refusal);
                 }
                 ssh_control(backend, session_id, control, true).await;
@@ -274,7 +276,8 @@ pub async fn local_remote_write(
             if generation != LOCAL_INPUT_GENERATION {
                 return None;
             }
-            if let Some(refusal) = input_fence_refusal_message(device, session_id, data.as_bytes()) {
+            if let Some(refusal) = input_fence_refusal_message(device, session_id, data.as_bytes())
+            {
                 return Some(refusal);
             }
             (data, None)
@@ -292,7 +295,8 @@ pub async fn local_remote_write(
             let Some(live_incarnation) = live_pty_incarnation(state, session_id) else {
                 return Some(input_error_message("SESSION_NOT_FOUND"));
             };
-            if let Some(refusal) = input_fence_refusal_message(device, session_id, data.as_bytes()) {
+            if let Some(refusal) = input_fence_refusal_message(device, session_id, data.as_bytes())
+            {
                 return Some(refusal);
             }
             if let Err(answer) =
@@ -395,7 +399,10 @@ mod tests {
             }
             other => panic!("expected held, got {other:?}"),
         }
-        assert_eq!(fence.holder("s-1").expect("holder").device, "device phone-1");
+        assert_eq!(
+            fence.holder("s-1").expect("holder").device,
+            "device phone-1"
+        );
     }
 
     /// The socket-level refusal helper answers the `inputHeld` frame for a held device and none
@@ -418,7 +425,10 @@ mod tests {
             other => panic!("expected inputHeld frame, got {other:?}"),
         };
         let value: serde_json::Value = serde_json::from_str(&text).expect("parse frame");
-        assert_eq!(value["type"], crate::remote::input_fence::INPUT_HELD_MESSAGE);
+        assert_eq!(
+            value["type"],
+            crate::remote::input_fence::INPUT_HELD_MESSAGE
+        );
         assert_eq!(value["code"], crate::remote::input_fence::INPUT_HELD_CODE);
         input_fence().lock().release(session, &phone_dev);
     }
@@ -437,7 +447,10 @@ mod tests {
                 crate::remote::input_fence::InputFenceVerdict::Admitted { acquired: false }
             ));
         }
-        assert_eq!(fence.holder("s-1").expect("holder").device, "desktop (4242)");
+        assert_eq!(
+            fence.holder("s-1").expect("holder").device,
+            "desktop (4242)"
+        );
     }
 
     /// A non-holder's interrupt goes through the same typing check and is refused, so the Ctrl-C
