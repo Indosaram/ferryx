@@ -9,7 +9,9 @@
 //! (runs the sample command with the body as its argument and returns the output).
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -90,7 +92,7 @@ async fn serve_direct(peer: Arc<Peer>, tcp: TcpStream) {
     let Ok(socket) = tokio_tungstenite::accept_async(tcp).await else {
         return;
     };
-    attach(peer, WebSocketByteStream::new(socket), "direct").await;
+    attach(peer, WebSocketByteStream::new(socket), "direct".to_string()).await;
 }
 
 /// Answers the first message with a forged second one and records everything the phone sends.
@@ -112,16 +114,19 @@ async fn serve_impostor(peer: Arc<Peer>, tcp: TcpStream) {
     peer.log(format_args!("IMPOSTOR closed, messages from the phone: {lengths:?} bytes"));
 }
 
-async fn attach<S>(peer: Arc<Peer>, carrier: S, session: &str)
+/// Boxed, so that `offer` -> `attach` -> `serve` -> `answer` -> `offer` has a nameable Send future.
+fn attach<S>(peer: Arc<Peer>, carrier: S, session: String) -> Pin<Box<dyn Future<Output = ()> + Send>>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let responder = AttachResponder::new(&peer.identity, MACHINE_ID, session, EPOCH)
-        .expect("responder");
-    match responder.accept(carrier, |_| true).await {
-        Ok((secure, _)) => serve(peer, secure_byte_stream(secure)).await,
-        Err(error) => peer.log(format_args!("REFUSED handshake, application bytes 0: {error}")),
-    }
+    Box::pin(async move {
+        let responder = AttachResponder::new(&peer.identity, MACHINE_ID, &session, EPOCH)
+            .expect("responder");
+        match responder.accept(carrier, |_| true).await {
+            Ok((secure, _)) => serve(peer, secure_byte_stream(secure)).await,
+            Err(error) => peer.log(format_args!("REFUSED handshake, application bytes 0: {error}")),
+        }
+    })
 }
 
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S) {
@@ -229,7 +234,7 @@ async fn offer(peer: &Arc<Peer>, body: &[u8]) -> Vec<u8> {
     tokio::spawn(async move {
         let mut driver = tokio::task::JoinSet::new();
         match start_driver(&mut driver, rtc, sockets, HashSet::new()).await {
-            Ok(stream) => attach(peer, stream, &id).await,
+            Ok(stream) => attach(peer, stream, id).await,
             Err(_) => peer.log("WEBRTC the channel never opened"),
         }
         let _ = driver.join_next().await;
