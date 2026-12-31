@@ -14,9 +14,7 @@ use crate::daemon::agent_state::{
 };
 #[cfg(any(unix, feature = "test-support"))]
 use crate::daemon::protocol::DaemonSessionDetails;
-#[cfg(feature = "test-support")]
-use crate::daemon::protocol::TerminalStartup;
-use crate::daemon::protocol::{uses_omo_store, AgentProviderSessionKey};
+use crate::daemon::protocol::{uses_omo_store, AgentProviderSessionKey, TerminalStartup};
 use crate::daemon::protocol::{
     AgentProviderSession, AgentStateReport, AgentStateReportLine, DaemonRemoteEvent,
     DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonStreamMessage, HistorySegmentWire,
