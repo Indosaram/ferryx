@@ -1,0 +1,18 @@
+{
+  "name": "ferryx-core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The phone app's Rust cores as a React Native module",
+  "license": "MIT",
+  "author": "Ferryx",
+  "homepage": "https://ferryx.dev",
+  "repository": "https://github.com/Indosaram/ferryx",
+  "codegenConfig": {
+    "name": "FerryxCoreSpec",
+    "type": "modules",
+    "jsSrcDir": "src/generated",
+    "android": {
+      "javaPackageName": "com.ferryx.core"
+    }
+  }
+}
