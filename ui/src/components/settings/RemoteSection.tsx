@@ -4,10 +4,9 @@ import { Radio } from "lucide-react";
 import type { MachineFilter, MachineProjectTarget, RemoteContext } from "../../lib/machineNavigation";
 import { DEFAULT_MACHINE_LABEL, pairedHostInventory, type ReconcileReport } from "../../lib/pairedHostInventory";
 import type { PairedHostContext } from "../../lib/pairedDaemonProject";
-import { MACHINE_STATUS_EXPLANATIONS } from "../../lib/machineStatus";
 import { bootstrapPairedHostReachability } from "../../lib/pairedHostReachability";
 import { bootstrapPairedHostRoute } from "../../lib/pairedHostRoute";
-import { extractIpcErrorMessage, useSshHosts, type SshHost } from "../../lib/sshHosts";
+import { useSshHosts, type SshHost } from "../../lib/sshHosts";
 import { hasSshTunnelCapability } from "../../lib/sshTunnels";
 import { isTailscaleProvisioned, syncTailscaleMachines, useTailscaleDiscovery, useTailscaleTargetsByHost } from "../../lib/tailscaleDiscovery";
 import { remoteHostStore, type HostEndpoint, type RemoteHostStore } from "../../state/remoteHostStore";
@@ -34,9 +33,11 @@ import { adoptAccountSession, adoptAccountSessionWithReport } from "../../lib/ac
 import { getAccountEnrollmentStatus, getAgentIntegration, toIpcError, type AccountEnrollmentStatus } from "../../lib/tauri";
 import { groupMachines, type MachineGroup } from "../../lib/machineGroups";
 import { useRemoteDesktopSupported } from "../../lib/remoteDesktop";
+import { plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { AUTO_PAIR_KEY, readAutoPairEnabled } from "./AccountSection";
-import { AddMachineModal, type AddMachineMethod } from "./AddMachineModal";
+import { AddMachineModal, getModalErrorMessage, type AddMachineMethod } from "./AddMachineModal";
 import { MicroButton, SettingsHeading } from "./primitives";
 import { AdvancedSection } from "./remote/AdvancedSection";
 import { CloudProvidersSection } from "./remote/CloudProvidersSection";
@@ -49,10 +50,8 @@ import { PairedMachineRow, pairedDisplayName, SshMachineRow, sshRowStatus } from
 import { SshTunnelsPanel } from "./remote/SshTunnelsPanel";
 import { ThisMachineSection } from "./remote/ThisMachineSection";
 import {
-  accountErrorMessage,
   CHECK_RESULT_CODES,
   defaultNegotiate,
-  describeAccountError,
   matchesQuery,
   mergePairedHosts,
   type MixedItem,
@@ -62,33 +61,58 @@ import { useSshTunnels } from "./remote/useSshTunnels";
 
 type RemoteTab = "machines" | "access" | "cloud" | "details";
 
-/** Account-wide failures a reconciliation pass can report, in the user's terms. */
-const REPAIR_BLOCKED_COPY: Record<string, string> = {
-  NOT_SIGNED_IN: "The daemon has no account session, so it could not re-pair anything. Sign in again.",
-  UNAUTHORIZED: "Your account session has expired. Sign in again to re-pair this machine.",
-  SESSION_EXPIRED: "Your account session has expired. Sign in again to re-pair this machine.",
-  SESSION_NOT_SAVED: "The daemon could not store your account session. Try signing in again.",
-  INVENTORY_UNAVAILABLE: "The local machine inventory is unavailable, so pairing could not be checked. Try again in a moment.",
-};
+/** Account-wide failures a reconciliation pass can report, in plain words. */
+function repairBlockedMessage(code: string): string {
+  switch (code) {
+    case "NOT_SIGNED_IN":
+      return tr(
+        "You aren't signed in yet. Sign in under Account, then try again.",
+        "아직 로그인되어 있지 않습니다. 계정에서 로그인한 뒤 다시 시도하세요.",
+      );
+    case "UNAUTHORIZED":
+    case "SESSION_EXPIRED":
+      return tr(
+        "Your account session has expired. Sign in again to pair this computer.",
+        "계정 세션이 만료되었습니다. 이 컴퓨터를 다시 연결하려면 로그인하세요.",
+      );
+    case "SESSION_NOT_SAVED":
+      return tr(
+        "Couldn't save your sign-in on this computer. Try signing in again.",
+        "이 컴퓨터에 로그인 정보를 저장하지 못했습니다. 다시 로그인해 보세요.",
+      );
+    case "INVENTORY_UNAVAILABLE":
+      return tr(
+        "Couldn't check your computers right now. Try again in a moment.",
+        "지금은 컴퓨터 목록을 확인할 수 없습니다. 잠시 후 다시 시도하세요.",
+      );
+    default:
+      return tr(
+        "Couldn't pair this computer again. Try again in a moment.",
+        "이 컴퓨터를 다시 연결하지 못했습니다. 잠시 후 다시 시도하세요.",
+      );
+  }
+}
 
 /**
- * Turns one reconciliation pass into the drawer's outcome line. Every branch names a code the
- * daemon produced, so the message is specific without inventing prose about a failure the UI
- * cannot see.
+ * Turns one reconciliation pass into the drawer's outcome line. Every branch maps a structured
+ * code into plain guidance without showing raw codes or inventing details the UI cannot see.
  */
 function describeReconcileReport(report: ReconcileReport | null, host: HostEndpoint): RepairFeedback {
   if (!report) {
     return {
       tone: "error",
       code: "PAIRED_HOST_UNAVAILABLE",
-      message: "Re-pairing did not complete. Check the connection to your account and try again.",
+      message: tr(
+        "Couldn't pair this computer again. Check your connection and try again.",
+        "이 컴퓨터를 다시 연결하지 못했습니다. 연결을 확인한 뒤 다시 시도하세요.",
+      ),
     };
   }
   if (report.blocked) {
     return {
       tone: "error",
       code: report.blocked,
-      message: REPAIR_BLOCKED_COPY[report.blocked] ?? `Re-pairing stopped: ${report.blocked}.`,
+      message: repairBlockedMessage(report.blocked),
     };
   }
   const skip = report.skipped.find((entry) => entry.machineId === host.machineId);
@@ -96,16 +120,37 @@ function describeReconcileReport(report: ReconcileReport | null, host: HostEndpo
     return {
       tone: "error",
       code: skip.code,
-      message: MACHINE_STATUS_EXPLANATIONS[skip.code] ?? `This machine could not be re-paired: ${skip.code}.`,
+      message: getModalErrorMessage(skip.code),
     };
   }
   if (report.paired.includes(host.hostId)) {
-    return { tone: "success", code: "PAIRED", message: "This machine was re-paired. Its credentials are up to date." };
+    return {
+      tone: "success",
+      code: "PAIRED",
+      message: tr(
+        "This computer is paired again and ready to use.",
+        "이 컴퓨터가 다시 연결되어 사용할 준비가 되었습니다.",
+      ),
+    };
   }
   if (host.machineId && report.alreadyUsable.includes(host.machineId)) {
-    return { tone: "success", code: "ALREADY_USABLE", message: "This machine is already paired with your account, so nothing needed to change." };
+    return {
+      tone: "success",
+      code: "ALREADY_USABLE",
+      message: tr(
+        "This computer is already paired with your account, so nothing needed to change.",
+        "이 컴퓨터는 이미 계정에 연결되어 있어 변경할 내용이 없습니다.",
+      ),
+    };
   }
-  return { tone: "neutral", code: "NO_CHANGE", message: "The account pass finished and left this machine as it was." };
+  return {
+    tone: "neutral",
+    code: "NO_CHANGE",
+    message: tr(
+      "Finished checking your account. No changes were needed for this computer.",
+      "계정 확인을 마쳤습니다. 이 컴퓨터에는 변경할 내용이 없습니다.",
+    ),
+  };
 }
 
 /** Account polling cadence while the Add Machine wizard is open or a machine awaits approval. */
@@ -156,11 +201,11 @@ export function RemoteSection({
   const remoteDesktopSupported = useRemoteDesktopSupported();
   // Declared first: the account-list effect below reports failures through this setter, so it
   // must exist before that effect is created (a later binding would be a TDZ error on render).
-  const [actionError, setActionErrorState] = useState<string | null>(null);
+  const [actionError, setActionErrorState] = useState<PlainError | string | null>(null);
   /* The structured reason behind `actionError`: the drawer renders it as a token so a caller
      asserts the cause instead of the sentence. */
   const [actionErrorKind, setActionErrorKind] = useState<string | null>(null);
-  const setActionError = useCallback((error: string | null, kind: string | null = null) => {
+  const setActionError = useCallback((error: PlainError | string | null, kind: string | null = null) => {
     setActionErrorState(error);
     setActionErrorKind(kind);
   }, []);
@@ -235,8 +280,9 @@ export function RemoteSection({
           endAccountSession();
           return;
         }
-        const message = accountErrorMessage(err);
-        if (message !== null) setActionError(message);
+        setActionError(
+          plainError(err, tr("Couldn't load your computers.", "컴퓨터 목록을 불러오지 못했습니다.")),
+        );
       });
     return () => {
       active = false;
@@ -266,7 +312,8 @@ export function RemoteSection({
         setAccountToken(null);
         return;
       }
-      setActionError(describe(describeAccountError(err)));
+      const next = plainError(err, tr("Couldn't refresh your computers.", "컴퓨터 목록을 새로 고치지 못했습니다."));
+      setActionError({ ...next, text: describe(next.text) });
     }
   };
 
@@ -482,12 +529,16 @@ export function RemoteSection({
         if (active) setAgentIntegrationEnabled(state.enabled);
       })
       .catch((err: unknown) => {
-        if (active) setActionError(extractIpcErrorMessage(err, "Failed to read the agent integration setting."));
+        if (active) {
+          setActionError(
+            plainError(err, tr("Couldn't load the agent integration setting.", "에이전트 연동 설정을 불러오지 못했습니다.")),
+          );
+        }
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [setActionError]);
 
   useEffect(() => {
     let active = true;
@@ -560,7 +611,9 @@ export function RemoteSection({
       await deleteCloudMachine(name);
       setCloudRefreshSignal((n) => n + 1);
     } catch (failure) {
-      setActionError(failure instanceof Error ? failure.message : String(failure));
+      setActionError(
+        plainError(failure, tr("Couldn't delete that cloud computer.", "클라우드 컴퓨터를 삭제하지 못했습니다.")),
+      );
     } finally {
       setDeletingCloudName(null);
     }
@@ -598,7 +651,12 @@ export function RemoteSection({
     if (!confirmForget) return;
     const current = state.hosts[confirmForget.hostId];
     if (current?.generation !== confirmForget.generation) {
-      setActionError("Credentials changed during this request. Refresh and retry.");
+      setActionError(
+        tr(
+          "Your computer list changed while this was running. Refresh and try again.",
+          "요청하는 동안 컴퓨터 목록이 바뀌었습니다. 새로 고친 뒤 다시 시도하세요.",
+        ),
+      );
       setConfirmForget(null);
       return;
     }
@@ -608,7 +666,7 @@ export function RemoteSection({
       if (await inventory.forget(confirmForget.hostId)) {
         setConfirmForget(null);
       } else {
-        setActionError("The native host operation failed.");
+        setActionError(tr("Couldn't forget this computer. Try again.", "이 컴퓨터 연결을 해제하지 못했습니다. 다시 시도하세요."));
       }
     } finally {
       setBusy(false);
@@ -630,7 +688,10 @@ export function RemoteSection({
     try {
       await revokeMachine(origin, token, target.machineRecordId);
     } catch (err: unknown) {
-      setActionError(describeAccountError(err), err instanceof AccountSessionError ? err.code : null);
+      setActionError(
+        plainError(err, tr("Couldn't remove this computer from your account.", "계정에서 이 컴퓨터를 제거하지 못했습니다.")),
+        err instanceof AccountSessionError ? err.code : null,
+      );
       setBusy(false);
       return;
     }
@@ -734,10 +795,13 @@ export function RemoteSection({
     ? {
         tone: tailscaleState.status === "error" ? ("alert" as const) : ("status" as const),
         message: tailscaleState.refreshing
-          ? "Discovering Tailscale machines…"
+          ? tr("Finding Tailscale computers…", "Tailscale 컴퓨터를 찾는 중…")
           : tailscaleState.status === "error"
-          ? tailscaleState.discoveryError?.message ?? tailscaleState.lastError ?? "Tailscale discovery failed."
-          : "No Tailscale machines discovered.",
+          ? userFacingError(
+              tailscaleState.discoveryError ?? tailscaleState.lastError,
+              { lead: tr("Couldn't check Tailscale computers.", "Tailscale 컴퓨터를 확인하지 못했습니다.") },
+            )
+          : tr("No Tailscale computers found.", "찾은 Tailscale 컴퓨터가 없습니다."),
       }
     : null;
   const retryTailscale = () => void syncTailscaleMachines().catch(() => undefined);
@@ -791,7 +855,7 @@ export function RemoteSection({
     );
   };
   const renderAliases = (label: string, hosts: readonly SshHost[]) => hosts.length === 0 ? undefined : (
-    <div role="list" aria-label={`SSH logins for ${label}`} className="space-y-2 border-l border-border/70 pl-3">
+    <div role="list" aria-label={tr(`SSH logins for ${label}`, `${label}의 SSH 로그인`)} className="space-y-2 border-l border-border/70 pl-3">
       {hosts.map((host) => renderSshRow(host))}
     </div>
   );
@@ -906,11 +970,14 @@ export function RemoteSection({
   const sessionExpired = !accountToken && expiredOrigin !== null && expiredOrigin === normalizedAccountOrigin;
 
   return (
-    <section aria-label="Remote">
+    <section aria-label={tr("Remote", "원격")}>
       <SettingsHeading
         icon={<Radio />}
-        title="Remote"
-        description="Connect to remote machines and control which devices can reach this computer."
+        title={tr("Remote", "원격")}
+        description={tr(
+          "Connect to other computers and control which devices can reach this one.",
+          "다른 컴퓨터에 연결하고 이 컴퓨터에 접근할 수 있는 기기를 관리합니다.",
+        )}
       />
 
       {!accountToken ? (
@@ -926,38 +993,48 @@ export function RemoteSection({
           <span className="min-w-0 flex-1">
             {sessionExpired ? (
               <>
-                Your account session expired. Already-paired machines stay connected, but new machines will not appear until you sign in again under{" "}
-                <span className="font-medium">Account</span>.
+                {tr(
+                  "Your account session expired. Already-paired computers stay connected, but new ones won't appear until you sign in again under",
+                  "계정 세션이 만료되었습니다. 이미 연결된 컴퓨터는 유지되지만 새 컴퓨터를 보려면 다음에서 다시 로그인하세요:",
+                )}{" "}
+                <span className="font-medium">{tr("Account", "계정")}</span>.
               </>
             ) : (
               <>
-                Not signed in. SSH machines still work; sign in under{" "}
-                <span className="font-medium text-foreground">Account</span> to auto-pair computers and connect from your phone.
+                {tr(
+                  "Not signed in. SSH computers still work; sign in under",
+                  "로그인되어 있지 않습니다. SSH 컴퓨터는 계속 사용할 수 있으며, 다음에서 로그인하면",
+                )}{" "}
+                <span className="font-medium text-foreground">{tr("Account", "계정")}</span>{" "}
+                {tr(
+                  "to auto-pair computers and connect from your phone.",
+                  "컴퓨터를 자동으로 연결하고 휴대폰에서 접속할 수 있습니다.",
+                )}
               </>
             )}
           </span>
           {onOpenAccount ? (
             <MicroButton type="button" variant="outline" onClick={onOpenAccount}>
-              Sign in
+              {tr("Sign in", "로그인")}
             </MicroButton>
           ) : null}
         </div>
       ) : null}
 
       <SegmentedControl<RemoteTab>
-        label="Remote sections"
+        label={tr("Remote sections", "원격 섹션")}
         value={activeTab}
         onChange={setActiveTab}
         options={[
           {
             value: "machines",
-            label: "Machines",
+            label: tr("Machines", "컴퓨터"),
             count: accountToken && pendingRequests.length > 0 ? pendingRequests.length : undefined,
             countTestId: "remote-pending-count",
           },
-          { value: "access", label: "This machine" },
-          { value: "cloud", label: "Cloud" },
-          { value: "details", label: "Advanced" },
+          { value: "access", label: tr("This machine", "이 컴퓨터") },
+          { value: "cloud", label: tr("Cloud", "클라우드") },
+          { value: "details", label: tr("Advanced", "고급") },
         ]}
       />
 
@@ -965,8 +1042,8 @@ export function RemoteSection({
         {activeTab === "machines" ? (
           <div className="space-y-7">
             {accountToken && pendingRequests.length > 0 ? (
-              <section aria-label="Machines waiting for approval" className="space-y-2">
-                <h2 className="px-1 text-[13px] font-semibold text-foreground">Waiting for approval</h2>
+              <section aria-label={tr("Machines waiting for approval", "승인 대기 중인 컴퓨터")} className="space-y-2">
+                <h2 className="px-1 text-[13px] font-semibold text-foreground">{tr("Waiting for approval", "승인 대기 중")}</h2>
                 {pendingRequests.map((request) => (
                   <MachineApprovalCard
                     key={request.requestId}
@@ -988,14 +1065,14 @@ export function RemoteSection({
                   data-testid="remote-machine-filter-pill"
                   className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 py-0.5 pl-2.5 pr-1 text-[12px] text-muted-foreground"
                 >
-                  Showing SSH machines
+                  {tr("Showing SSH machines", "SSH 컴퓨터만 표시 중")}
                   <button
                     type="button"
-                    aria-label="Show all machines"
+                    aria-label={tr("Show all machines", "모든 컴퓨터 표시")}
                     className="rounded-full px-1.5 py-0.5 font-medium text-foreground hover:bg-accent"
                     onClick={() => setMachineFilter("all")}
                   >
-                    Show all
+                    {tr("Show all", "모두 표시")}
                   </button>
                 </span>
               </div>

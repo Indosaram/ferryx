@@ -2,6 +2,7 @@
 // and held-draft clears go to this machine's daemon as agent-control team operations, with the
 // same camelCase bodies the phone posts to `POST /api/v1/agent-control/team/{op}`, plus the
 // request's `hostId` routing envelope for a pane on another machine.
+import { tr } from "../../mail/app/i18n/language";
 import { agentControlTeam, isStructuredIpcError, onSupervisorPanelEvent } from "../tauri";
 import type { UndoHandle } from "./contract";
 import { parseMutationFailedEvent, type AgentControlRequest, type MutationFailedEvent } from "./model";
@@ -48,7 +49,11 @@ export function desktopTriageReply(request: AgentControlRequest<unknown>, value:
 /** A refused operation keeps the daemon's wire code (`REQUEST_CONFLICT`, ...). */
 export function desktopTriageFailure(error: unknown): AgentControlSendResult {
   if (missingCommand(error)) {
-    return { ok: false, code: "UNSUPPORTED", message: "This build of Ferryx can't triage sessions yet." };
+    return {
+      ok: false,
+      code: "UNSUPPORTED",
+      message: tr("This build of Ferryx can't triage sessions yet.", "이 버전의 Ferryx에서는 아직 세션 정리를 지원하지 않습니다."),
+    };
   }
   if (isStructuredIpcError(error)) return { ok: false, code: error.code, message: error.message };
   return { ok: false, code: "SEND_FAILED", message: error instanceof Error ? error.message : String(error) };

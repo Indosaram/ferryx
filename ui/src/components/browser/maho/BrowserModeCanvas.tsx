@@ -46,6 +46,9 @@ import {
 } from "../../../state/browserStore";
 import type { HostEndpoint } from "../../../state/remoteHostStore";
 import { browserErrorText } from "../../../lib/browserErrorText";
+import { plainError, type PlainError } from "../../../lib/userFacingError";
+import { tr } from "../../../mail/app/i18n/language";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { isPrivateBrowserProfileId, PRIVATE_BROWSER_PROFILE } from "../../../lib/browserSettings";
 import { useShortcutOverrides, useShortcutPreset } from "../../../lib/shortcutOverrides";
 import { isMacShortcutPlatform, shortcutLabel } from "../../../lib/shortcuts";
@@ -480,7 +483,7 @@ export function BrowserModeCanvas({
   };
 
   const [installingCefForTabId, setInstallingCefForTabId] = useState<string | null>(null);
-  const [cefInstallError, setCefInstallError] = useState<string | null>(null);
+  const [cefInstallError, setCefInstallError] = useState<PlainError | string | null>(null);
   const [cefInstallProgress, setCefInstallProgress] = useState<{
     receivedBytes: number;
     totalBytes: number | null;
@@ -533,11 +536,11 @@ export function BrowserModeCanvas({
           }
           if (!canvasMountedRef.current) return;
           if (status.state !== "installed") {
-            setCefInstallError("The Chromium (CEF) browser engine could not be installed.");
+            setCefInstallError(tr("The Chromium (CEF) browser engine could not be installed.", "Chromium (CEF) 브라우저 엔진을 설치하지 못했습니다."));
             return;
           }
           if (status.inactive) {
-            setCefInstallError("Chromium (CEF) is installed but unavailable in this session. Check Settings > Browser.");
+            setCefInstallError(tr("Chromium (CEF) is installed but unavailable in this session. Check Settings > Browser.", "Chromium (CEF)이 설치되어 있지만 이 세션에서 사용할 수 없습니다. 설정 > 브라우저를 확인하세요."));
             return;
           }
           onRetrySession?.(browserId);
@@ -545,9 +548,7 @@ export function BrowserModeCanvas({
         .catch((error: unknown) => {
           if (!canvasMountedRef.current) return;
           setCefInstallError(
-            error instanceof Error && error.message
-              ? error.message
-              : "Could not install the Chromium (CEF) browser engine.",
+            plainError(error, tr("Couldn't install the Chromium (CEF) browser engine.", "Chromium (CEF) 브라우저 엔진을 설치하지 못했습니다.")),
           );
         })
         .finally(() => {
@@ -915,7 +916,7 @@ export function BrowserModeCanvas({
                             return (
                               <div
                                 className="maho-canvas__empty maho-canvas__empty--error"
-                                role="alert"
+                                role={cefInstallError ? undefined : "alert"}
                                 data-testid="browser-canvas-session-error"
                                 data-error-code={hydrationError}
                               >
@@ -927,9 +928,13 @@ export function BrowserModeCanvas({
                                     <h2 className="maho-canvas__session-error-title">
                                       {isInstallingThisPane ? progressText : "Tab session unavailable"}
                                     </h2>
-                                    <p className="maho-canvas__session-error-description">
-                                      {cefInstallError ?? errorDetail}
-                                    </p>
+                                    {cefInstallError ? (
+                                      <ErrorNote error={cefInstallError} className="maho-canvas__session-error-description" />
+                                    ) : (
+                                      <p className="maho-canvas__session-error-description">
+                                        {errorDetail}
+                                      </p>
+                                    )}
                                   </div>
                                   {isInstallingThisPane ? (
                                     <div

@@ -5,6 +5,7 @@ import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { cn } from "../lib/cn";
 import { formatPreviewBytes } from "../lib/filePreviewExtras";
 import type { FilePreviewAudioProps } from "../lib/filePreviewTypes";
+import { tr } from "../mail/app/i18n/language";
 import { formatMediaDuration, mediaFailure } from "./FilePreviewVideo";
 
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
@@ -83,7 +84,7 @@ export function FilePreviewAudio({
   if (!url) {
     return (
       <p data-testid="file-preview-audio-missing" className="px-4 py-6 text-sm text-muted-foreground">
-        This audio file has no preview stream.
+        {tr("This audio file has no preview stream.", "이 오디오 파일의 미리 보기 스트림이 없습니다.")}
       </p>
     );
   }
@@ -105,7 +106,7 @@ export function FilePreviewAudio({
               {payload.displayName}
             </p>
             <p className="font-mono text-[11px] text-muted-foreground">
-              {payload.mediaType ?? "audio"}
+              {payload.mediaType ?? tr("audio", "오디오")}
               {payload.byteLength > 0 ? ` · ${formatPreviewBytes(payload.byteLength)}` : ""}
               {duration !== null ? ` · ${formatMediaDuration(duration)}` : ""}
             </p>
@@ -139,7 +140,7 @@ export function FilePreviewAudio({
           <button
             type="button"
             data-testid="file-preview-audio-speed"
-            title="Cycle playback speed"
+            title={tr("Cycle playback speed", "재생 속도 변경")}
             onClick={cycleRate}
             className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 font-mono text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
           >
@@ -150,7 +151,7 @@ export function FilePreviewAudio({
             type="button"
             data-testid="file-preview-audio-loop"
             aria-pressed={loopEnabled}
-            title="Toggle loop"
+            title={tr("Toggle loop", "반복 재생 전환")}
             onClick={() => setLoopEnabled((v) => !v)}
             className={cn(
               "inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] hover:bg-accent hover:text-foreground",
@@ -158,7 +159,7 @@ export function FilePreviewAudio({
             )}
           >
             <Repeat className="size-3" aria-hidden />
-            Loop
+            {tr("Loop", "반복")}
           </button>
         </div>
       </div>

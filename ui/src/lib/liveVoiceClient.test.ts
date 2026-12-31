@@ -13,8 +13,12 @@ import {
   desktopLiveVoicePort,
   float32ToPcm16Le,
   getAttachedLiveVoicePort,
+  isLiveVoiceConnectionError,
+  isLiveVoiceReconnectableClose,
   LIVE_VOICE_IN_SAMPLE_RATE_HZ,
   LIVE_VOICE_OUT_SAMPLE_RATE_HZ,
+  liveVoiceClosePlainError,
+  liveVoicePlainError,
   mobileNativeLiveVoicePort,
   NATIVE_LIVE_VOICE_EVENT,
   pcm16LeToFloat32,
@@ -515,5 +519,35 @@ describe("mobileNativeLiveVoicePort", () => {
     attachLiveVoicePort(voicePort, livePort);
     expect(getAttachedLiveVoicePort(voicePort)).toBe(livePort);
     expect(Object.keys(voicePort)).toEqual(["status"]);
+  });
+
+  it("maps live voice errors and close reasons by code without leaking raw backend prose", () => {
+    const apiKeyErr = liveVoicePlainError(
+      { code: "invalid_api_key", message: "Incorrect API key provided: sk-***" },
+      "Couldn't start live voice.",
+    );
+    expect(apiKeyErr.text).toBe("The voice service rejected the saved API key. Check your voice settings.");
+    expect(apiKeyErr.detail).toContain("invalid_api_key");
+
+    expect(isLiveVoiceConnectionError({ code: "TRANSPORT_ERROR" })).toBe(true);
+    expect(isLiveVoiceConnectionError({ code: "UPSTREAM_STREAM_ERROR" })).toBe(true);
+    expect(isLiveVoiceConnectionError({ code: "invalid_api_key" })).toBe(false);
+    expect(isLiveVoiceConnectionError({ code: "SUPERVISOR_HOLDER_OUTDATED" })).toBe(false);
+    expect(isLiveVoiceConnectionError({ code: "SUPERVISOR_HOLDER_REPAIR_REQUIRED" })).toBe(false);
+    expect(isLiveVoiceConnectionError({ code: "UNAUTHORIZED" })).toBe(false);
+    expect(isLiveVoiceConnectionError({ code: "MACHINE_KEY_CHANGED" })).toBe(false);
+    expect(isLiveVoiceConnectionError({ code: "PLAN_LIMIT" })).toBe(false);
+
+    expect(isLiveVoiceReconnectableClose("upstream_closed")).toBe(true);
+    expect(isLiveVoiceReconnectableClose("client_stop")).toBe(false);
+    expect(isLiveVoiceReconnectableClose("device_revoked")).toBe(false);
+    expect(isLiveVoiceReconnectableClose("unauthorized")).toBe(false);
+    expect(isLiveVoiceReconnectableClose("repair_required")).toBe(false);
+    expect(isLiveVoiceReconnectableClose("update_required")).toBe(false);
+    expect(isLiveVoiceReconnectableClose("plan_limit")).toBe(false);
+
+    const revoked = liveVoiceClosePlainError("device_revoked");
+    expect(revoked.text).toBe("This device's access was revoked. Pair it again.");
+    expect(revoked.detail).toBe("device_revoked");
   });
 });

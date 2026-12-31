@@ -86,20 +86,24 @@ describe("VaultMcpSection", () => {
     expect(screen.getByRole("button", { name: "Remove the old mhc entry" })).toBeInTheDocument();
   });
 
-  it("reports a registration failure by its structured code and keeps the old state", async () => {
+  it("reports a plain registration failure and keeps the old state", async () => {
     vault.setVaultMcpRegistration.mockRejectedValue({ code: "CONFIG_UNPARSABLE", message: "claude config is not valid JSON" });
     render(<VaultMcpSection />);
     fireEvent.click(await screen.findByTestId("vault-mcp-switch-claude"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("CONFIG_UNPARSABLE");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't read that agent's configuration file.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("CONFIG_UNPARSABLE");
     expect(screen.getByTestId("vault-mcp-switch-claude")).toHaveAttribute("data-state", "unchecked");
   });
 
-  it("shows the structured failure and offers a retry when registration is unavailable", async () => {
+  it("shows a plain failure and offers a retry when registration is unavailable", async () => {
     vault.getVaultMcpRegistrations.mockRejectedValue({ code: "METHOD_NOT_AVAILABLE", message: "method is not available" });
     render(<VaultMcpSection />);
     await vi.waitFor(() =>
-      expect(screen.getByTestId("vault-mcp-unloaded")).toHaveTextContent("METHOD_NOT_AVAILABLE"),
+      expect(screen.getByTestId("vault-mcp-unloaded")).toHaveTextContent(
+        "This version of Ferryx doesn't support agent registration yet.",
+      ),
     );
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("METHOD_NOT_AVAILABLE");
     expect(screen.getByTestId("vault-mcp-retry")).toBeInTheDocument();
   });
 

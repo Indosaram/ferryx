@@ -21,13 +21,16 @@ import {
   type OrgInvite,
   type OrgMember,
 } from "../../lib/billingApi";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Progress } from "../ui/progress";
-import { AlertText, MicroButton, SettingRow, SettingsHeading } from "./primitives";
+import { MicroButton, SettingRow, SettingsHeading } from "./primitives";
 
 const DAY_MS = 86_400_000;
 const TEAM_MIN_SEATS = 3;
@@ -110,31 +113,97 @@ function usagePercent(entitlement: BillingEntitlement): number {
   return Math.min(100, Math.round((entitlement.machinesUsed / entitlement.machineLimit) * 100));
 }
 
-function errorText(error: BillingApiError): string {
+function billingPlainError(error: BillingApiError, lead: string): PlainError {
   if (error.code === "PLAN_COMING_SOON") {
-    return "Paid plans are coming soon. Only the Free plan is available right now.";
+    return {
+      text: tr(
+        "Paid plans are coming soon. Only the Free plan is available right now.",
+        "유료 요금제는 곧 출시됩니다. 지금은 무료 요금제만 사용할 수 있습니다.",
+      ),
+      detail: errorDetail(error),
+    };
   }
   if (error.code === "PLAN_LIMIT_REACHED") {
     const details = planLimitDetails(error.details);
     if (details) {
-      return `The ${details.plan ?? "current"} plan allows ${details.limit ?? "?"} machines and ${details.used ?? "?"} are registered. Remove a machine to continue.`;
+      return {
+        text: tr(
+          `The ${details.plan ?? "current"} plan allows ${details.limit ?? "?"} machines and ${details.used ?? "?"} are registered. Remove a machine to continue.`,
+          `${details.plan ?? "현재"} 요금제는 컴퓨터 ${details.limit ?? "?"}대까지 허용하며 현재 ${details.used ?? "?"}대가 등록되어 있습니다. 계속하려면 컴퓨터를 하나 제거하세요.`,
+        ),
+        detail: errorDetail(error),
+      };
     }
   }
   if (error.code === "REMOTE_SUSPENDED") {
     const details = suspensionDetails(error.details);
     if (details?.graceEndsAt) {
-      return `Remote access is stopped; the grace period ended ${formatDeadline(details.graceEndsAt)}.`;
+      const deadline = formatDeadline(details.graceEndsAt);
+      return {
+        text: tr(
+          `Remote access is stopped; the grace period ended ${deadline}.`,
+          `원격 접속이 중지되었습니다. 유예 기간이 ${deadline}에 종료되었습니다.`,
+        ),
+        detail: errorDetail(error),
+      };
     }
-    return "Remote access is stopped for this account.";
+    return {
+      text: tr("Remote access is stopped for this account.", "이 계정의 원격 접속이 중지되었습니다."),
+      detail: errorDetail(error),
+    };
   }
-  if (error.code === "ORG_ROLE_REQUIRED") return "Only the team owner can do that.";
+  if (error.code === "ORG_ROLE_REQUIRED") {
+    return {
+      text: tr("Only the team owner can do that.", "팀 소유자만 이 작업을 할 수 있습니다."),
+      detail: errorDetail(error),
+    };
+  }
   if (error.code === "BILLING_UNCONFIGURED") {
-    return "This account server has no billing configured. Contact the operator.";
+    return {
+      text: tr(
+        "This account server has no billing configured. Contact the operator.",
+        "이 계정 서버에는 결제가 설정되어 있지 않습니다. 관리자에게 문의하세요.",
+      ),
+      detail: errorDetail(error),
+    };
+  }
+  if (error.code === "ACCOUNT_SESSION_REQUIRED") {
+    return {
+      text: tr(
+        "Sign in to your account to manage your plan.",
+        "요금제를 관리하려면 계정에 로그인하세요.",
+      ),
+      detail: errorDetail(error),
+    };
   }
   if (error.code === "UNAUTHORIZED" || error.status === 401) {
-    return "Your account session expired. Sign in again in Account settings, then retry.";
+    return {
+      text: tr(
+        "Your account session expired. Sign in again in Account settings, then retry.",
+        "계정 세션이 만료되었습니다. 계정 설정에서 다시 로그인한 뒤 시도하세요.",
+      ),
+      detail: errorDetail(error),
+    };
   }
-  return error.message;
+  if (error.code === "REQUEST_TIMEOUT") {
+    return {
+      text: tr(
+        "The account server took too long to respond. Try again in a moment.",
+        "계정 서버 응답이 너무 오래 걸렸습니다. 잠시 후 다시 시도하세요.",
+      ),
+      detail: errorDetail(error),
+    };
+  }
+  if (error.code === "NETWORK_FAILED") {
+    return {
+      text: tr(
+        "Couldn't reach the account server. Check your connection and try again.",
+        "계정 서버에 연결하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+      ),
+      detail: errorDetail(error),
+    };
+  }
+  return plainError(error, lead);
 }
 
 export interface PlanSectionProps {
@@ -167,10 +236,10 @@ export function PlanSection({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<BillingApiError | null>(null);
   const [unavailable, setUnavailable] = useState(false);
-  const [actionError, setActionError] = useState<BillingApiError | null>(null);
+  const [actionError, setActionError] = useState<{ readonly error: BillingApiError; readonly lead: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [members, setMembers] = useState<readonly OrgMember[] | null>(null);
-  const [membersError, setMembersError] = useState<string | null>(null);
+  const [membersError, setMembersError] = useState<PlainError | null>(null);
   // Raw text drafts: clamping on every keystroke turns typing "10" into 20 and clearing into 2.
   // The value is clamped when applied (and the field is normalized on blur).
   const [packsText, setPacksText] = useState("0");
@@ -275,7 +344,13 @@ export function PlanSection({
         }
         const billingError = toBillingApiError(error);
         if (billingError.code === "REQUEST_ABORTED") return;
-        setMembersError(billingError.message);
+        setMembersError({
+          text: tr(
+            "Team members unavailable. Reopen this section to retry.",
+            "팀원 목록을 불러올 수 없습니다. 이 화면을 다시 열어 재시도하세요.",
+          ),
+          detail: errorDetail(billingError),
+        });
       }
     },
     [call],
@@ -302,7 +377,10 @@ export function PlanSection({
       await openExternalUrl(url);
     } catch (error) {
       if (accountGenerationRef.current !== currentAccountGen) return;
-      setActionError(toBillingApiError(error));
+      setActionError({
+        error: toBillingApiError(error),
+        lead: tr("Couldn't start checkout.", "결제를 시작하지 못했습니다."),
+      });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
         setBusy(false);
@@ -324,7 +402,10 @@ export function PlanSection({
       setRenewalNotice({ change: kind, limit: next.machineLimit });
     } catch (error) {
       if (accountGenerationRef.current !== currentAccountGen) return;
-      setActionError(toBillingApiError(error));
+      setActionError({
+        error: toBillingApiError(error),
+        lead: tr("Couldn't update your plan.", "요금제를 변경하지 못했습니다."),
+      });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
         setBusy(false);
@@ -336,7 +417,10 @@ export function PlanSection({
     try {
       await openExternalUrl(url);
     } catch (error) {
-      setActionError(toBillingApiError(error));
+      setActionError({
+        error: toBillingApiError(error),
+        lead: tr("Couldn't open the billing page.", "결제 페이지를 열지 못했습니다."),
+      });
     }
   };
 
@@ -354,7 +438,10 @@ export function PlanSection({
       await loadMembers();
     } catch (error) {
       if (accountGenerationRef.current !== currentAccountGen) return;
-      setActionError(toBillingApiError(error));
+      setActionError({
+        error: toBillingApiError(error),
+        lead: tr("Couldn't send the invitation.", "초대를 보내지 못했습니다."),
+      });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
         setBusy(false);
@@ -373,7 +460,10 @@ export function PlanSection({
       await loadMembers();
     } catch (error) {
       if (accountGenerationRef.current !== currentAccountGen) return;
-      setActionError(toBillingApiError(error));
+      setActionError({
+        error: toBillingApiError(error),
+        lead: tr("Couldn't remove the team member.", "팀원을 제거하지 못했습니다."),
+      });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
         setBusy(false);
@@ -383,8 +473,8 @@ export function PlanSection({
 
   if (unavailable) return null;
 
-  const limitDetails = actionError ? planLimitDetails(actionError.details) : null;
-  const stoppedDetails = actionError ? suspensionDetails(actionError.details) : null;
+  const limitDetails = actionError ? planLimitDetails(actionError.error.details) : null;
+  const stoppedDetails = actionError ? suspensionDetails(actionError.error.details) : null;
   const loadLimitDetails = loadError ? planLimitDetails(loadError.details) : null;
   const loadStoppedDetails = loadError ? suspensionDetails(loadError.details) : null;
   const graceDays = entitlement ? daysLeft(entitlement.graceEndsAt, now) : null;
@@ -411,21 +501,27 @@ export function PlanSection({
       ) : null}
 
       {loadError ? (
-        <Alert
+        <div
           data-testid="plan-error"
           data-code={loadError.code}
           data-limit={loadLimitDetails?.limit ?? undefined}
           data-used={loadLimitDetails?.used ?? undefined}
           data-grace-ends-at={loadStoppedDetails?.graceEndsAt ?? undefined}
-          className="flex flex-wrap items-start gap-2 rounded-md border border-border bg-card p-3 [&>svg]:static [&>svg~*]:pl-0"
+          className="flex flex-wrap items-start gap-2 rounded-md border border-border bg-card p-3"
         >
           <AlertTriangle
             className={`mt-0.5 size-3.5 shrink-0 ${
               loadError.code === "UNAUTHORIZED" ? "text-destructive" : "text-status-warning"
             }`}
           />
-          <AlertDescription className="min-w-0 text-[13px] leading-normal text-muted-foreground">
-            <p>{errorText(loadError)}</p>
+          <div className="min-w-0 flex-1 text-[13px] leading-normal text-muted-foreground">
+            <ErrorNote
+              error={billingPlainError(
+                loadError,
+                tr("Couldn't load your plan.", "요금제 정보를 불러오지 못했습니다."),
+              )}
+              className="text-[13px] leading-normal text-muted-foreground"
+            />
             <Button
               type="button"
               variant="outline"
@@ -434,10 +530,10 @@ export function PlanSection({
               disabled={loading}
               onClick={() => void load()}
             >
-              Retry
+              {tr("Retry", "다시 시도")}
             </Button>
-          </AlertDescription>
-        </Alert>
+          </div>
+        </div>
       ) : null}
 
       {entitlement ? (
@@ -538,19 +634,20 @@ export function PlanSection({
           ) : null}
 
           {actionError ? (
-            <Alert
+            <div
               data-testid="plan-action-error"
-              data-code={actionError.code}
+              data-code={actionError.error.code}
               data-limit={limitDetails?.limit ?? undefined}
               data-used={limitDetails?.used ?? undefined}
               data-grace-ends-at={stoppedDetails?.graceEndsAt ?? undefined}
-              className="mt-4 flex flex-wrap items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-3 [&>svg]:static [&>svg~*]:pl-0"
+              className="mt-4 flex flex-wrap items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-3"
             >
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
-              <AlertDescription className="min-w-0 text-[13px] leading-normal text-destructive">
-                {errorText(actionError)}
-              </AlertDescription>
-            </Alert>
+              <ErrorNote
+                error={billingPlainError(actionError.error, actionError.lead)}
+                className="flex-1 text-[13px] leading-normal"
+              />
+            </div>
           ) : null}
 
           <div className="mt-8 space-y-3">
@@ -712,9 +809,7 @@ export function PlanSection({
               {showMembers ? (
                 <>
                   {membersError ? (
-                    <AlertText>
-                      Team members unavailable. Reopen this section to retry.
-                    </AlertText>
+                    <ErrorNote error={membersError} className="text-[13px]" />
                   ) : null}
                   <Card
                     data-testid="plan-members-card"

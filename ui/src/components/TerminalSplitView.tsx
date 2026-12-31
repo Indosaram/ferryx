@@ -57,7 +57,9 @@ import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
 import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { createFileTabMenuHandlers } from "../lib/fileTabPaths";
 import { getFilePreview } from "../lib/filePreviewTabRegistry";
-import { revealPath, toIpcError } from "../lib/tauri";
+import { revealPath } from "../lib/tauri";
+import { plainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import {
   containsLeaf,
   isRedundantSplit as isRedundantPaneSplit,
@@ -2201,15 +2203,25 @@ const PaneLeafView = React.memo(function PaneLeafView({
         }
         // The pane keeps its original process: surface the failure as a toast with Retry instead
         // of closing the pane or overlaying a top strip.
-        const ipcError = toIpcError(error);
-        const message = ipcError.message.trim() || ipcError.code;
-        toast.error(message, {
+        const { text, detail } = plainError(
+          error,
+          tr("Couldn't restart the terminal.", "터미널을 다시 시작하지 못했습니다."),
+        );
+        toast.error(text, {
           id: toastId,
           duration: Infinity,
           action: {
-            label: "Retry",
+            label: tr("Retry", "다시 시도"),
             onClick: () => runRestartRef.current(),
           },
+          ...(detail
+            ? {
+                cancel: {
+                  label: tr("Copy details", "자세히 복사"),
+                  onClick: () => void copyTextToClipboard(detail),
+                },
+              }
+            : {}),
         });
       },
     ).finally(() => {
@@ -2303,6 +2315,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
       : isRemotePane
         ? onOpenNewShell
         : (onReconnectLocalSession ?? onOpenNewShell);
+  // Runs on a timer, so only the handlers that look for the pane's own session: the others start one.
+  const onAutoReconnect = isPairedPane || isRemotePane
+    ? remoteTargetOwned ? (isPairedPane ? onReconnectPairedSession : onReconnectSshSession) : undefined
+    : onReconnectLocalSession;
   const retryChatBinding = () => {
     // Only a pane whose spawn or reconnect failed is restarted; a slow one just gets a new wait.
     if (chatSpawnFailed && session) void onReconnect?.(session.id);
@@ -2705,6 +2721,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         searchOpen={searchOpen && !chatShown}
                         onCloseSearch={onCloseSearch}
                         onReconnect={onReconnect}
+                        onAutoReconnect={onAutoReconnect}
                         onRefreshSessionIdentity={onRefreshSessionIdentity}
                         onOpenNewShell={onOpenNewShell}
                         onBackendSessionUnavailable={onBackendSessionUnavailable}

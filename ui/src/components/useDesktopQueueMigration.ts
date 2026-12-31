@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { toast } from "./ui/sonner";
 import { desktopChatTargetFor, type DesktopChatIdentity } from "../lib/desktopChat";
 import { desktopChatIdentity, desktopChatIpcTransport } from "../lib/desktopChatIpc";
+import { tr } from "../mail/app/i18n/language";
 import { useLegacyFollowUpMigration, type SendQueueCall } from "../remote/chat/scheduledSendQueue";
 import type { TerminalSession } from "../lib/types";
 
@@ -42,6 +43,6 @@ export function useDesktopQueueMigration(sessions: Readonly<Record<string, Termi
     targets: panes.map((pane) => pane.target),
     call,
     enabled: identity !== null,
-    onRefused: (message) => toast.warning(message),
+    onRefused: () => toast.warning(tr("Couldn't move queued messages to that computer.", "대기 중인 메시지를 그 컴퓨터로 옮기지 못했습니다.")),
   });
 }

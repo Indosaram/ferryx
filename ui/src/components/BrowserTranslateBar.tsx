@@ -7,8 +7,9 @@ import {
   type PageTranslationSnapshot,
   type PageTranslationUnavailableReason,
 } from "../lib/browserPageTranslation";
-import { describeBrowserError } from "../lib/browserErrorText";
+import { plainBrowserError } from "../lib/browserErrorText";
 import { extractBrowserErrorCode } from "../lib/browserTauri";
+import type { PlainError } from "../lib/userFacingError";
 import { browserSessionOpening } from "../state/browserSessionHydration";
 import {
   getTranslationTargetLang,
@@ -16,15 +17,32 @@ import {
   SUPPORTED_LANGUAGES,
   type LanguageCode,
 } from "../mail/app/hooks/useTranslation";
+import { tr } from "../mail/app/i18n/language";
+import { ErrorNote } from "./ui/ErrorNote";
 
 export const PAGE_TRANSLATION_POLL_MS = 400;
 
-const UNAVAILABLE: Record<PageTranslationUnavailableReason, string> = {
-  engine: "On-device translation isn't available in this tab's engine.",
-  pair: "On-device translation doesn't support this language pair.",
-  model: "This engine couldn't get the on-device model for this language pair.",
-  "unknown-source": "Couldn't detect this page's language.",
-  "same-language": "This page is already in that language.",
+const UNAVAILABLE: Record<PageTranslationUnavailableReason, { en: string; ko: string }> = {
+  engine: {
+    en: "On-device translation isn't available in this tab's engine.",
+    ko: "이 탭의 엔진에서는 온디바이스 번역을 사용할 수 없습니다.",
+  },
+  pair: {
+    en: "On-device translation doesn't support this language pair.",
+    ko: "온디바이스 번역에서 지원하지 않는 언어 쌍입니다.",
+  },
+  model: {
+    en: "This engine couldn't get the on-device model for this language pair.",
+    ko: "이 언어 쌍의 온디바이스 번역 모델을 불러오지 못했습니다.",
+  },
+  "unknown-source": {
+    en: "Couldn't detect this page's language.",
+    ko: "이 페이지의 언어를 감지하지 못했습니다.",
+  },
+  "same-language": {
+    en: "This page is already in that language.",
+    ko: "이 페이지는 이미 해당 언어로 되어 있습니다.",
+  },
 };
 
 function languageName(code: string | null): string {
@@ -43,8 +61,10 @@ function statusText(snapshot: PageTranslationSnapshot | null): string {
       return "Detecting the page language…";
     case "idle":
       return `This page is in ${languageName(snapshot.sourceLang)}.`;
-    case "unavailable":
-      return UNAVAILABLE[snapshot.reason];
+    case "unavailable": {
+      const copy = UNAVAILABLE[snapshot.reason];
+      return tr(copy.en, copy.ko);
+    }
     case "downloading":
       return `Downloading the ${languageName(snapshot.sourceLang)} → ${languageName(snapshot.targetLang)} model…`;
     case "translating":
@@ -53,8 +73,8 @@ function statusText(snapshot: PageTranslationSnapshot | null): string {
       return `Translated from ${languageName(snapshot.sourceLang)} to ${languageName(snapshot.targetLang)}.`;
     case "failed":
       return snapshot.restorable
-        ? "Translation stopped before the whole page was translated."
-        : "Translation failed.";
+        ? tr("Translation stopped before the whole page was translated.", "페이지 전체를 번역하기 전에 번역이 중단되었습니다.")
+        : tr("Translation failed.", "번역에 실패했습니다.");
   }
 }
 
@@ -100,7 +120,7 @@ export function BrowserTranslateBar({
   onClose: () => void;
 }) {
   const [snapshot, setSnapshot] = useState<PageTranslationSnapshot | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [targetLang, setTargetLang] = useState<LanguageCode>(getTranslationTargetLang);
   const [loadsEnded, setLoadsEnded] = useState(0);
   const wasLoadingRef = useRef(loading);
@@ -115,16 +135,20 @@ export function BrowserTranslateBar({
         void runPageTranslation(browserId, request).then(
           (next) => {
             if (id === requestRef.current) {
-              setErrorMessage(null);
+              setError(null);
               setSnapshot(next);
             }
           },
-          (error: unknown) => {
+          (err: unknown) => {
             if (id !== requestRef.current) return;
-            const code = extractBrowserErrorCode(error);
+            const code = extractBrowserErrorCode(err);
             const opening = code === "BROWSER_NOT_FOUND" ? browserSessionOpening(browserId) : undefined;
             if (!opening) {
-              setErrorMessage(`Translation failed: ${describeBrowserError(error, { context: "Translate page", privateTab: privateTabRef.current })}`);
+              setError(plainBrowserError(err, {
+                lead: tr("Translation failed:", "번역에 실패했습니다."),
+                context: "Translate page",
+                privateTab: privateTabRef.current,
+              }));
               return;
             }
             void opening.then(
@@ -133,7 +157,11 @@ export function BrowserTranslateBar({
               },
               () => {
                 if (id === requestRef.current) {
-                  setErrorMessage(`Translation failed: ${describeBrowserError(error, { context: "Translate page", privateTab: privateTabRef.current })}`);
+                  setError(plainBrowserError(err, {
+                    lead: tr("Translation failed:", "번역에 실패했습니다."),
+                    context: "Translate page",
+                    privateTab: privateTabRef.current,
+                  }));
                 }
               },
             );
@@ -152,7 +180,7 @@ export function BrowserTranslateBar({
 
   useEffect(() => {
     setSnapshot(null);
-    setErrorMessage(null);
+    setError(null);
     if (!sessionReady) {
       requestRef.current += 1;
       return;
@@ -179,6 +207,9 @@ export function BrowserTranslateBar({
   const canTranslate = snapshot !== null && snapshot.phase !== "detecting" && !(snapshot.phase === "unavailable" && snapshot.reason === "engine");
   const progress = snapshot?.phase === "downloading" ? snapshot.progress : null;
 
+  const failedError: PlainError | null =
+    error ?? (snapshot?.phase === "failed" ? { text: statusText(snapshot), detail: snapshot.message.trim() || null } : null);
+
   return (
     <div
       role="region"
@@ -189,14 +220,21 @@ export function BrowserTranslateBar({
       className="flex items-center gap-2 border-b border-border bg-popover px-3 py-1.5 text-xs"
     >
       <Languages className="size-3.5 shrink-0" aria-hidden="true" />
-      <span
-        role="status"
-        className="min-w-0 flex-1 truncate"
-        data-testid="browser-translate-status"
-        title={snapshot?.phase === "failed" ? snapshot.message : undefined}
-      >
-        {errorMessage ?? statusText(snapshot)}
-      </span>
+      {failedError ? (
+        <ErrorNote
+          error={failedError}
+          data-testid="browser-translate-status"
+          className="min-w-0 flex-1 text-xs"
+        />
+      ) : (
+        <span
+          role="status"
+          className="min-w-0 flex-1 truncate"
+          data-testid="browser-translate-status"
+        >
+          {statusText(snapshot)}
+        </span>
+      )}
       {snapshot?.phase === "downloading" ? (
         <div
           role="progressbar"

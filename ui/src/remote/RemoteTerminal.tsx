@@ -1,7 +1,8 @@
 import type { CSSProperties } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronLeft, ChevronUp, ClipboardCopy, EllipsisVertical, Keyboard, Search, SendHorizontal, Sun, Type, X } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronUp, ClipboardCopy, EllipsisVertical, Keyboard, LoaderCircle, Search, SendHorizontal, Sun, Type, X } from "lucide-react";
+import { reconnectingText } from "../lib/supervisorConnection";
 
 import {
   hasActiveModifier,
@@ -65,7 +66,8 @@ import {
 } from "../lib/terminalLinkParser";
 import { withSymbolFontFallback } from "./terminalFonts";
 import { remoteSocketTarget, SocketTicketError } from "./remoteClient";
-import { userFacingError } from "./userFacingError";
+import { userFacingError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import { TerminalImagePasteError } from "./terminalImagePaste";
 import { clipboardTextToPaste } from "../lib/clipboardPaste";
 import { parseMachineAgentStateFrame } from "./remoteSessionInventory";
@@ -700,16 +702,37 @@ function runStyle(
   return style;
 }
 
-const BLOCKED_REASON_COPY: Record<string, string> = {
-  unauthorized: userFacingError({ code: "UNAUTHORIZED" }),
-  permission_denied: "Your computer refused access to this terminal.",
-  DIRECT_ROUTE_UNAVAILABLE: "No direct route to this computer is known. Switch the connection to Auto or Relay to continue.",
-  STALE_EPOCH: userFacingError({ code: "STALE_EPOCH" }),
-  STALE_GENERATION: "This terminal's connection changed or is still recovering. Retry to reconnect. Unsent input was discarded.",
-  SESSION_EXPIRED: userFacingError({ code: "SESSION_EXPIRED" }),
-  SESSION_OWNERSHIP_CHANGED: userFacingError({ code: "SESSION_OWNERSHIP_CHANGED" }),
-  ADMISSION_CONFLICT: "This terminal refused the connection. Retry to request fresh access.",
-};
+function blockedReasonCopy(reason: string): string | undefined {
+  switch (reason) {
+    case "unauthorized":
+      return userFacingError({ code: "UNAUTHORIZED" });
+    case "permission_denied":
+      return tr("Your computer refused access to this terminal.", "컴퓨터가 이 터미널 접근을 거부했습니다.");
+    case "DIRECT_ROUTE_UNAVAILABLE":
+      return tr(
+        "No direct route to this computer is known. Switch the connection to Auto or Relay to continue.",
+        "이 컴퓨터로 가는 직접 경로가 없습니다. 계속하려면 연결 방식을 자동 또는 중계로 바꾸세요.",
+      );
+    case "STALE_EPOCH":
+      return userFacingError({ code: "STALE_EPOCH" });
+    case "STALE_GENERATION":
+      return tr(
+        "This terminal's connection changed or is still recovering. Retry to reconnect. Unsent input was discarded.",
+        "터미널 연결이 바뀌었거나 복구 중입니다. 다시 시도해 연결하세요. 전송되지 않은 입력은 취소되었습니다.",
+      );
+    case "SESSION_EXPIRED":
+      return userFacingError({ code: "SESSION_EXPIRED" });
+    case "SESSION_OWNERSHIP_CHANGED":
+      return userFacingError({ code: "SESSION_OWNERSHIP_CHANGED" });
+    case "ADMISSION_CONFLICT":
+      return tr(
+        "This terminal refused the connection. Retry to request fresh access.",
+        "터미널이 연결을 거부했습니다. 다시 시도해 새로 연결하세요.",
+      );
+    default:
+      return undefined;
+  }
+}
 
 export const CONTROL_CONFLICT_BODY = "This terminal is already in use.";
 
@@ -824,14 +847,19 @@ export function terminalOutcomeCopy(
       return controlConflictCopy(outcome.blockedDetail, takeoverAvailable);
     }
     const base =
-      (outcome.blockedReason ? BLOCKED_REASON_COPY[outcome.blockedReason] : undefined) ??
-      "This terminal is blocked on your computer.";
+      (outcome.blockedReason ? blockedReasonCopy(outcome.blockedReason) : undefined) ??
+      tr("This terminal is blocked on your computer.", "컴퓨터에서 이 터미널이 차단되었습니다.");
     return base;
   }
   if (outcome.state === "affirmative_exit") {
-    return outcome.exitCode == null ? "This terminal has exited." : `This terminal has exited (code ${outcome.exitCode}).`;
+    return outcome.exitCode == null
+      ? tr("This terminal has exited.", "이 터미널이 종료되었습니다.")
+      : tr(
+          `This terminal has exited (code ${outcome.exitCode}).`,
+          `이 터미널이 종료되었습니다 (종료 코드 ${outcome.exitCode}).`,
+        );
   }
-  return "The terminal is reconnecting.";
+  return tr("The terminal is reconnecting.", "터미널을 다시 연결하는 중입니다.");
 }
 
 /** The host cuts each searched row's text here (`MAX_SEARCH_ROW_CHARS`). */
@@ -1566,12 +1594,12 @@ export function RemoteTerminal({
     if (token.type === "url") {
       void openHttpUrl(token.target).then((opened) => {
         if (!opened) {
-          setLinkOpenError("Could not open link.");
+          setLinkOpenError(tr("Could not open link.", "링크를 열지 못했습니다."));
         } else {
           setLinkOpenError(null);
         }
       }).catch(() => {
-        setLinkOpenError("Could not open link.");
+        setLinkOpenError(tr("Could not open link.", "링크를 열지 못했습니다."));
       });
       return true;
     }
@@ -3593,7 +3621,7 @@ export function RemoteTerminal({
 
   /** An image goes to the host first; its path is pasted only while this pane is still shown. */
   const pasteImage = async (image: Blob, upload: (image: Blob) => Promise<string>) => {
-    setImagePasteStatus("Sending the image to your computer...");
+    setImagePasteStatus(tr("Sending the image to your computer...", "이미지를 컴퓨터로 보내는 중..."));
     try {
       const path = await upload(image);
       if (!mountedRef.current) return;
@@ -3601,7 +3629,11 @@ export function RemoteTerminal({
       pasteText(path);
     } catch (error) {
       console.warn("terminal image paste failed", redactError(error));
-      setImagePasteStatus(error instanceof TerminalImagePasteError ? error.message : userFacingError(error, { action: "paste that image" }));
+      setImagePasteStatus(
+        error instanceof TerminalImagePasteError
+          ? error.message
+          : userFacingError(error, { lead: tr("Couldn't paste that image.", "이미지를 붙여넣지 못했습니다.") }),
+      );
     }
   };
 
@@ -3646,15 +3678,15 @@ export function RemoteTerminal({
   }, [lineMode]);
 
   const outcomeVisible = terminalOutcome?.state === "blocked" || terminalOutcome?.state === "affirmative_exit" || terminalOutcome?.generation === null;
-  const retryInSeconds = !connected && !outcomeVisible ? retryDelaySec : null;
+  const reconnecting = !connected && !outcomeVisible && retryDelaySec !== null;
   const connectionLabel = connected
     ? "Live"
     : terminalOutcome?.state === "blocked"
     ? "Blocked"
     : terminalOutcome?.state === "affirmative_exit"
     ? "Exited"
-    : retryInSeconds !== null
-    ? `Connecting · retry in ${retryInSeconds}s`
+    : reconnecting
+    ? reconnectingText()
     : "Connecting";
   const chip = "flex items-center gap-1.5 rounded-full border border-chat-border bg-chat-surface px-2 py-0.5 text-xs leading-tight";
   const iconButton = "flex size-7 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [@media(pointer:coarse)]:size-11";
@@ -3755,11 +3787,10 @@ export function RemoteTerminal({
         </button>
     </>
   );
-  const statusHidden = connected || (connectionNoticeShown && !outcomeVisible && retryInSeconds === null);
-  const canRetryNow = !connected && !outcomeVisible && retryInSeconds !== null;
+  const statusHidden = connected || (connectionNoticeShown && !outcomeVisible && !reconnecting);
   const hasPendingQuestions = pendingQuestionCount > 0 && Boolean(onJumpToPendingQuestions);
   // With its options hosted elsewhere and nothing to report, the header takes no row at all.
-  const headerRow = showTitleBar || (showKeyDock && !hostedOptions) || !statusHidden || canRetryNow || hasPendingQuestions;
+  const headerRow = showTitleBar || (showKeyDock && !hostedOptions) || !statusHidden || hasPendingQuestions;
 
   return (
     <div className={`flex min-h-0 flex-col overflow-hidden bg-terminal text-chat-foreground ${embedded ? "h-full flex-1" : "h-[100dvh]"}`}>
@@ -3815,19 +3846,13 @@ export function RemoteTerminal({
             role="status"
             className={statusHidden ? "sr-only" : `${chip} text-chat-foreground-secondary`}
           >
-            {connected ? null : <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />}
+            {connected ? null : reconnecting ? (
+              <LoaderCircle className="size-3 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            ) : (
+              <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+            )}
             {connectionLabel}
           </span>
-          {canRetryNow ? (
-            <button
-              type="button"
-              data-testid="remote-terminal-retry-now"
-              onClick={retryTerminal}
-              className="group inline-flex items-center focus-visible:outline-none [@media(pointer:coarse)]:min-h-11"
-            >
-              <span className="rounded-full bg-chat-surface-raised px-3 py-1 text-xs font-medium text-chat-foreground transition-colors group-hover:bg-chat-surface-hover group-focus-visible:ring-1 group-focus-visible:ring-ring">Retry now</span>
-            </button>
-          ) : null}
           {showKeyDock && !hostedOptions ? (
             <button
               type="button"
@@ -4272,7 +4297,10 @@ export function RemoteTerminal({
               <span>
                 {terminalOutcome && (terminalOutcome.state === "blocked" || terminalOutcome.state === "affirmative_exit")
                   ? terminalOutcomeCopy(terminalOutcome, canTakeOver)
-                  : "Connection status is unclear. Retry to reconnect to this terminal."}
+                  : tr(
+                      "Connection status is unclear. Retry to reconnect to this terminal.",
+                      "연결 상태를 확인할 수 없습니다. 다시 시도해 이 터미널에 연결하세요.",
+                    )}
               </span>
               {/* A shell that exited is finished: re-attaching it can only be refused, so the card offers
                   the way out (back to chat, where a new terminal starts) instead of Retry. */}

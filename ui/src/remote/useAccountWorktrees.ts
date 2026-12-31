@@ -15,7 +15,7 @@ import {
 import { getOrCreateAttachKey, type AttachKeyPair } from "./accountAttach";
 import { TunnelError, type TunnelResponse, type TunnelTransport } from "./attachTunnel";
 import { suggestDeviceName } from "./deviceIdentity";
-import { HOST_UNKNOWN, isHostUnknownError, userFacingCode, userFacingError } from "./userFacingError";
+import { HOST_UNKNOWN, isHostUnknownError, userFacingCode, userFacingError } from "../lib/userFacingError";
 import { getOrCreateInstallationId } from "../lib/storageKeys";
 import { accountHomeRelayRoute, dialRelay } from "../lib/homeRelay";
 import { isOpaqueMachineId, machineDisplayLabel } from "../lib/machineLabel";

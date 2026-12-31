@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import {
   clearSshPassword,
   deleteSshHost,
-  extractIpcErrorMessage,
   prepareSshIntegration,
   removeSshIntegration,
   setSshPassword,
@@ -11,6 +10,8 @@ import {
   type SshHost,
 } from "../../../lib/sshHosts";
 import { askSshMachineAgain } from "../../../lib/unusedSession";
+import { plainError, type PlainError } from "../../../lib/userFacingError";
+import { tr } from "../../../mail/app/i18n/language";
 import type { HostFormData } from "../AddMachineModal";
 import type { SshTestState } from "./MachineDrawer";
 import { sameConnection } from "./remoteModel";
@@ -20,6 +21,7 @@ import { useHostTunnels, type HostTunnelsSource } from "./useHostTunnels";
 export interface SshPasswordFeedback {
   tone: "success" | "error";
   message: string;
+  detail?: string | null;
 }
 
 /** SSH machine state and actions of the Remote section, moved out of RemoteSection unchanged. */
@@ -27,7 +29,7 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
   sshHosts: SshHost[];
   busy: boolean;
   setBusy: (busy: boolean) => void;
-  setActionError: (error: string | null, kind?: string | null) => void;
+  setActionError: (error: PlainError | string | null, kind?: string | null) => void;
   /**
    * The capabilities the connected daemon advertises. `undefined` means "not known yet" and
    * is treated exactly like an absent `sshTunnelV1`: the tunnel section explains itself and
@@ -118,12 +120,20 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       const summary = await testSshConnection(host);
       if (summary.reachable) void askSshMachineAgain(host.id);
       if (!isCurrentHost(host)) return;
+      const error = summary.reachable
+        ? null
+        : summary.diagnostic || summary.lastError
+          ? plainError(
+              summary.diagnostic ?? summary.lastError,
+              tr("Couldn't connect to this SSH machine.", "이 SSH 컴퓨터에 연결하지 못했습니다."),
+            )
+          : null;
       setSshTestResults(prev => ({
         ...prev,
         [host.id]: {
           testing: false,
           reachable: summary.reachable,
-          error: summary.lastError,
+          error,
           environment: summary.environment,
           stage: summary.diagnostic?.details?.stage,
         },
@@ -135,7 +145,7 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
         [host.id]: {
           testing: false,
           reachable: false,
-          error: extractIpcErrorMessage(err, "Connection test failed."),
+          error: plainError(err, tr("Couldn't test the SSH connection.", "SSH 연결을 테스트하지 못했습니다.")),
         },
       }));
     }
@@ -152,7 +162,9 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       setSshPreparedHosts(prev => ({ ...prev, [host.id]: true }));
     } catch (err) {
       if (!isCurrentHost(host) || !isCurrentOperation(operation)) return;
-      setActionError(extractIpcErrorMessage(err, "Agent integration preparation failed."));
+      setActionError(
+        plainError(err, tr("Couldn't prepare agent integration.", "에이전트 연동을 준비하지 못했습니다.")),
+      );
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
     }
@@ -173,7 +185,9 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       }));
     } catch (err) {
       if (!isCurrentHost(host) || !isCurrentOperation(operation)) return;
-      setActionError(extractIpcErrorMessage(err, "Agent integration removal failed."));
+      setActionError(
+        plainError(err, tr("Couldn't remove agent integration.", "에이전트 연동을 제거하지 못했습니다.")),
+      );
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
     }
@@ -188,7 +202,9 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       await updateSshHost({ ...host, disabled: !host.disabled });
     } catch (err) {
       if (!isCurrentOperation(operation)) return;
-      setActionError(extractIpcErrorMessage(err, "Failed to update SSH machine."));
+      setActionError(
+        plainError(err, tr("Couldn't update this SSH machine.", "이 SSH 컴퓨터를 업데이트하지 못했습니다.")),
+      );
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
     }
@@ -205,7 +221,9 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       setConfirmDeleteSshId(null);
     } catch (err) {
       if (!isCurrentOperation(operation)) return;
-      setActionError(extractIpcErrorMessage(err, "Failed to delete SSH machine."));
+      setActionError(
+        plainError(err, tr("Couldn't delete this SSH machine.", "이 SSH 컴퓨터를 삭제하지 못했습니다.")),
+      );
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
     }
@@ -225,7 +243,10 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
     try {
       await clearSshPassword(host);
       if (!isCurrentOperation(operation)) return;
-      setSshPasswordFeedback(prev => ({ ...prev, [host.id]: { tone: "success", message: "Saved password cleared." } }));
+      setSshPasswordFeedback(prev => ({
+        ...prev,
+        [host.id]: { tone: "success", message: tr("Saved password cleared.", "저장된 비밀번호를 삭제했습니다.") },
+      }));
       // The credential changed, so any earlier test result no longer describes this host.
       setSshTestResults(prev => {
         const next = { ...prev };
@@ -234,9 +255,10 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       });
     } catch (err) {
       if (!isCurrentOperation(operation)) return;
+      const failure = plainError(err, tr("Couldn't clear the saved password.", "저장된 비밀번호를 삭제하지 못했습니다."));
       setSshPasswordFeedback(prev => ({
         ...prev,
-        [host.id]: { tone: "error", message: extractIpcErrorMessage(err, "Failed to clear the saved password.") },
+        [host.id]: { tone: "error", message: failure.text, detail: failure.detail },
       }));
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
@@ -264,19 +286,25 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
     if (!editingSshHost || !editFormData || busy) return;
 
     if (!editFormData.hostname.trim()) {
-      setActionError("Hostname is required.");
+      setActionError(tr("Hostname is required.", "호스트 이름을 입력해 주세요."));
       return;
     }
     const portNum = editFormData.port.trim() ? Number(editFormData.port) : 22;
     if (isNaN(portNum) || portNum < 1 || portNum > 65535 || !Number.isInteger(portNum)) {
-      setActionError("Port must be an integer between 1 and 65535.");
+      setActionError(tr("Port must be an integer between 1 and 65535.", "포트는 1에서 65535 사이의 정수여야 합니다."));
       return;
     }
     const switchingToPassword = editFormData.authMethod === "password" && editingSshHost.authMethod !== "password";
     const newPassword = editFormData.authMethod === "password" ? editPassword : "";
     if (switchingToPassword && !newPassword) {
       // Saving here would store a password host with no credential and leave the machine unusable.
-      setActionError("Enter the SSH password to switch this machine to password authentication.", "password-required");
+      setActionError(
+        tr(
+          "Enter the SSH password to switch this machine to password authentication.",
+          "비밀번호 인증으로 전환하려면 SSH 비밀번호를 입력해 주세요.",
+        ),
+        "password-required",
+      );
       return;
     }
 
@@ -303,7 +331,12 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
         const summary = await testSshConnection(updated, newPassword);
         if (!isCurrentOperation(operation)) return;
         if (!summary.reachable) {
-          setActionError(summary.lastError || "SSH authentication failed.");
+          setActionError(
+            plainError(
+              summary.diagnostic ?? summary.lastError,
+              tr("Couldn't sign in with that SSH password.", "입력한 SSH 비밀번호로 로그인하지 못했습니다."),
+            ),
+          );
           return;
         }
         await updateSshHost(updated);
@@ -319,7 +352,9 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       setEditFormData(null);
     } catch (err) {
       if (!isCurrentOperation(operation)) return;
-      setActionError(extractIpcErrorMessage(err, "Failed to save SSH machine."));
+      setActionError(
+        plainError(err, tr("Couldn't save this SSH machine.", "이 SSH 컴퓨터를 저장하지 못했습니다.")),
+      );
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
     }

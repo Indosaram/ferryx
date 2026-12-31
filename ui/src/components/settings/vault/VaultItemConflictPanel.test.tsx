@@ -111,13 +111,15 @@ describe("Vault item conflict resolution and restore", () => {
     const { unmount } = render(<VaultSecretsSection />);
     await screen.findByTestId("vault-conflict-panel");
 
-    // Presence denied keeps the secret hidden and shows the structured error.
+    // Presence denied keeps the secret hidden and shows a plain error with detail behind Details.
     vault.revealVaultSecret.mockRejectedValueOnce({
       code: "PRESENCE_DENIED",
       message: "user presence was not confirmed",
     });
     fireEvent.click(screen.getByTestId("vault-conflict-reveal"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("PRESENCE_DENIED");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Confirmation was cancelled.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("PRESENCE_DENIED");
     expect(screen.queryByTestId("vault-conflict-revealed-secret")).toBeNull();
     expect(document.body.innerHTML).not.toContain("sk-live-SUPER-SECRET-VALUE");
 

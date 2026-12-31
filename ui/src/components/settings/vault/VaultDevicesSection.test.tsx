@@ -119,21 +119,25 @@ describe("VaultDevicesSection", () => {
     expect(await screen.findByTestId("vault-device-note")).toHaveTextContent("cannot decrypt anything written from now on");
   });
 
-  it("shows the structured failure and offers a retry when a build lacks device sync", async () => {
+  it("shows a plain failure and offers a retry when a build lacks device sync", async () => {
     vault.listVaultDevices.mockRejectedValue({ code: "METHOD_NOT_AVAILABLE", message: "method is not available" });
     render(<VaultDevicesSection />);
     await vi.waitFor(() =>
-      expect(screen.getByTestId("vault-devices-unloaded")).toHaveTextContent("METHOD_NOT_AVAILABLE"),
+      expect(screen.getByTestId("vault-devices-unloaded")).toHaveTextContent(
+        "This version of Ferryx doesn't support device sync yet.",
+      ),
     );
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("METHOD_NOT_AVAILABLE");
     expect(screen.getByTestId("vault-devices-retry")).toBeInTheDocument();
   });
 
-  it("reports a removal failure by its structured code", async () => {
+  it("reports a plain removal failure and keeps the code in Details", async () => {
     vault.removeSyncedMachine.mockRejectedValue({ code: "BROKER_BUSY", message: "another broker owns the lock" });
     render(<VaultDevicesSection />);
     fireEvent.click(await screen.findByTestId("vault-device-remove"));
     fireEvent.click(screen.getByTestId("vault-device-remove-confirm"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("BROKER_BUSY");
+    expect(await screen.findByRole("alert")).toHaveTextContent("The vault is busy with another operation.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("BROKER_BUSY");
   });
 
   it("no longer asks the owner to compare a join code", async () => {
@@ -172,10 +176,12 @@ describe("VaultDevicesSection", () => {
     );
   });
 
-  it("keeps an unexpected sync code as the code itself", async () => {
+  it("maps an unexpected sync code to a plain sentence and keeps the code in Details", async () => {
     vault.getVaultSyncStatus.mockResolvedValue(syncStatus([{ lastError: "RELAY_UNREACHABLE" }]));
     render(<VaultDevicesSection />);
-    expect(await screen.findByTestId("vault-sync-host-state")).toHaveTextContent("RELAY_UNREACHABLE");
+    const state = await screen.findByTestId("vault-sync-host-state");
+    expect(state).toHaveTextContent("Couldn't sync with that computer. Couldn't reach the relay.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("RELAY_UNREACHABLE");
   });
 
   it("says how to get a paired machine when there is none", async () => {
@@ -223,12 +229,20 @@ describe("VaultDevicesSection", () => {
     }
   });
 
-  it("reports a sync failure by its structured code and keeps the button usable", async () => {
+  it("reports a plain sync failure and keeps the button usable", async () => {
     vault.syncVaultNow.mockRejectedValue({ code: "VAULT_LOCKED", message: "broker is busy" });
     render(<VaultDevicesSection />);
     fireEvent.click(await screen.findByTestId("vault-sync-now"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("VAULT_LOCKED: broker is busy");
+    expect(await screen.findByRole("alert")).toHaveTextContent("The vault is busy with another operation.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("VAULT_LOCKED: broker is busy");
     await vi.waitFor(() => expect(screen.getByTestId("vault-sync-now")).toBeEnabled());
+  });
+
+  it("shows a reconnecting spinner instead of an error when sync polling loses touch with the service", async () => {
+    vault.getVaultSyncStatus.mockRejectedValue({ code: "DAEMON_UNAVAILABLE", message: "socket closed" });
+    render(<VaultDevicesSection />);
+    expect(await screen.findByTestId("supervisor-reconnecting")).toHaveTextContent("Reconnecting…");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("lets agents here use the vault of a paired machine", async () => {
@@ -321,7 +335,7 @@ describe("VaultDevicesSection", () => {
     const states = screen.getAllByTestId("vault-sync-host-state").map((el) => el.textContent);
     expect(states[0]).toMatch(/^Synced just now$/);
     expect(states[1]).toMatch(/^Synced 2m ago$/);
-    expect(states[2]).toBe("Sync timed out waiting for that machine to respond.");
+    expect(states[2]).toContain("Sync timed out waiting for that machine to respond.");
     expect(states[3]).toBe("Offline");
 
     // rotationPending warning banner

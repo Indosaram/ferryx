@@ -11,9 +11,12 @@ import {
 import { usePairedHostReachability } from "../../../lib/pairedHostReachability";
 import { pairedPathLabel, usePairedHostRoute } from "../../../lib/pairedHostRoute";
 import type { SshHost, SshTargetSummary } from "../../../lib/sshHosts";
+import { plainError, type PlainError } from "../../../lib/userFacingError";
+import { tr } from "../../../mail/app/i18n/language";
 import type { HostEndpoint } from "../../../state/remoteHostStore";
 import { Button } from "../../ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../ui/dropdown-menu";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { MicroButton } from "../primitives";
 
 export interface PairedStatusInput {
@@ -328,8 +331,8 @@ export function PairedMachineRow(props: PairedMachineRowProps) {
         ...(props.onOpenRemoteDesktop
           ? [{ label: "Open remote desktop", onSelect: props.onOpenRemoteDesktop, disabled: busy || host.authStatus !== "paired" }]
           : []),
-        { label: "Check capabilities", onSelect: props.onCheck, disabled: busy || !host.generation || !nativeReady },
-        { label: "Forget credentials…", onSelect: props.onForget, disabled: busy || !host.generation, destructive: true },
+        { label: tr("Check connection", "연결 확인"), onSelect: props.onCheck, disabled: busy || !host.generation || !nativeReady },
+        { label: tr("Forget computer…", "연결 해제…"), onSelect: props.onForget, disabled: busy || !host.generation, destructive: true },
         ...(props.onRemoveFromAccount
           ? [{ label: "Remove from account…", onSelect: props.onRemoveFromAccount, disabled: busy, destructive: true }]
           : []),
@@ -346,7 +349,7 @@ export interface SshMachineRowProps {
   host: SshHost;
   target?: SshTargetSummary;
   discoveryRefreshing: boolean;
-  test?: { testing?: boolean; reachable?: boolean; error?: string | null };
+  test?: { testing?: boolean; reachable?: boolean; error?: PlainError | string | null };
   prepared: boolean;
   canOpenProject: boolean;
   selected: boolean;
@@ -374,7 +377,7 @@ export function sshRowStatus(props: Pick<SshMachineRowProps, "host" | "target" |
     host: props.host,
     tailscaleTarget: props.target,
     discoveryRefreshing: props.discoveryRefreshing,
-    test: props.test,
+    test: props.test ? { testing: props.test.testing, reachable: props.test.reachable } : undefined,
     prepared: props.prepared,
     canOpenProject: props.canOpenProject,
   });
@@ -400,6 +403,7 @@ export function SshMachineRow(props: SshMachineRowProps) {
         return null;
     }
   })();
+  const testErrorText = typeof props.test?.error === "string" ? props.test.error : props.test?.error?.text;
   return (
     <MachineRow
       rowKey={`ssh:${host.id}`}
@@ -408,14 +412,20 @@ export function SshMachineRow(props: SshMachineRowProps) {
       kindLabel={host.source === "tailscale" ? "Tailscale · SSH" : "SSH"}
       pathChip={host.jumpHost ? "Jump host" : "Direct"}
       status={status}
-      statusTitle={props.test?.error || target?.lastError || status.label}
+      statusTitle={testErrorText || status.label}
       selected={props.selected}
       primary={action}
       disabledReason={reason}
       note={target?.diagnostic || props.aliases ? (
         <>
           {target?.diagnostic ? (
-            <p role="note" className="break-words text-[12px] text-muted-foreground">{target.diagnostic.details?.stage ?? target.diagnostic.code}: {target.diagnostic.message}</p>
+            <ErrorNote
+              error={plainError(
+                target.diagnostic,
+                tr("Couldn't reach this SSH machine.", "이 SSH 컴퓨터에 연결하지 못했습니다."),
+              )}
+              className="text-[12px] text-muted-foreground"
+            />
           ) : null}
           {props.aliases}
         </>

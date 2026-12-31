@@ -6,14 +6,48 @@ import {
   getT3StoreThemeStatus,
   installT3StoreThemeBackground,
   loadT3StoreCatalog,
+  type T3StoreError,
   type T3StoreTheme,
 } from "../../lib/t3ThemeStore";
 import type { ThemeDocumentV1 } from "../../lib/themeDocument";
 import { clearThemeDraftPreview, setThemeDraftPreview } from "../../lib/appearanceSettings";
 import { resolveDocumentRoles } from "../../lib/themePalettes";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { ThemePreviewCircles } from "./ThemePreviewCircles";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
+
+function describeStoreLoadError(err: T3StoreError): PlainError {
+  const detail = errorDetail(err);
+  switch (err.code) {
+    case "network":
+      return {
+        text: tr(
+          "Could not reach the t3code theme store. Check your connection and try again.",
+          "t3code 테마 스토어에 연결하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+        ),
+        detail,
+      };
+    case "http":
+      return {
+        text: tr(
+          "Couldn't load the t3code theme store right now. Try again in a moment.",
+          "지금은 t3code 테마 스토어를 불러오지 못했습니다. 잠시 후 다시 시도하세요.",
+        ),
+        detail,
+      };
+    case "empty":
+      return {
+        text: tr(
+          "No themes could be loaded from the t3code theme store.",
+          "t3code 테마 스토어에서 불러올 수 있는 테마가 없습니다.",
+        ),
+        detail,
+      };
+  }
+}
 
 export type T3ThemeStoreSectionProps = {
   activeThemeId?: string | null;
@@ -40,7 +74,7 @@ export function T3ThemeStoreSection({
   const [loaded, setLoaded] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
 
   async function handleLoad() {
     setLoading(true);
@@ -49,7 +83,7 @@ export function T3ThemeStoreSection({
     try {
       const result = await loadT3StoreCatalog();
       if (!result.ok) {
-        setError(result.error.message);
+        setError(describeStoreLoadError(result.error));
         return;
       }
       setThemes(result.themes);
@@ -58,7 +92,7 @@ export function T3ThemeStoreSection({
         setMessage(`Loaded ${result.themes.length} themes; ${result.skipped} could not be imported.`);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(plainError(err, tr("Couldn't load the t3code theme store.", "t3code 테마 스토어를 불러오지 못했습니다.")));
     } finally {
       setLoading(false);
     }
@@ -68,7 +102,7 @@ export function T3ThemeStoreSection({
     setError(null);
     const confirmed = onInstallThemes([theme.doc]);
     if (confirmed === false) {
-      setError(`Could not install ${theme.name}.`);
+      setError(tr(`Could not install ${theme.name}.`, `${theme.name} 테마를 설치하지 못했습니다.`));
       return;
     }
     setMessage(`Installed ${theme.name}.`);
@@ -77,7 +111,13 @@ export function T3ThemeStoreSection({
       void installT3StoreThemeBackground(theme).then((bgResult) => {
         setInstallingId((current) => (current === theme.id ? null : current));
         if (!bgResult.ok) {
-          setError(`Installed ${theme.name}, but there was a problem with its wallpaper: ${bgResult.message}`);
+          setError({
+            text: tr(
+              `Installed ${theme.name}, but its wallpaper couldn't be saved.`,
+              `${theme.name} 테마를 설치했지만 배경 이미지를 저장하지 못했습니다.`,
+            ),
+            detail: errorDetail(bgResult),
+          });
         }
       });
     }
@@ -135,9 +175,7 @@ export function T3ThemeStoreSection({
       </div>
 
       {error ? (
-        <p role="alert" className="text-[13px] text-destructive">
-          {error}
-        </p>
+        <ErrorNote error={error} className="text-[13px]" />
       ) : null}
       {message ? (
         <p role="status" className="text-[13px] text-muted-foreground">

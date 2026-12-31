@@ -33,6 +33,9 @@ import {
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
+import { toastError } from "../lib/toastError";
+import { tr } from "../mail/app/i18n/language";
+
 import type { ActivitySummary } from "../lib/activity";
 import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { cycleAppearanceTheme, openAppearanceSurface } from "../lib/appearanceCommands";
@@ -254,7 +257,7 @@ function copyPathWithToast(path: string, label = "Path"): void {
 
 function revealPathWithToast(path: string): void {
   void revealPath(path).catch((err: unknown) => {
-    toast.error(`Failed to reveal path: ${err instanceof Error ? err.message : String(err)}`);
+    toastError(err, tr("Couldn't open that folder.", "폴더를 열지 못했습니다."));
   });
 }
 

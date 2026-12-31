@@ -36,6 +36,9 @@ import { cn } from "../lib/cn";
 import { normalizeDesktopHistoryHit, normalizeHistoryQuery } from "../lib/historySearchShared";
 import { toIpcError } from "../lib/tauri";
 import { type StructuredIpcError } from "../lib/types";
+import { errorDetail, plainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
+import { ErrorNote } from "./ui/ErrorNote";
 
 export type AgentHistoryServices = {
   search: typeof searchAgentHistory;
@@ -588,7 +591,7 @@ export function AgentHistoryDialog({
           className="flex flex-wrap items-center gap-2 border-b border-border/80 bg-muted/10 px-5 py-2 text-[11px] text-muted-foreground"
         >
           <ShieldCheck className="size-3.5 shrink-0 text-primary" />
-          <span className="flex-1 min-w-[240px]">
+          <div className="flex-1 min-w-[240px]">
             Search uses an index kept only on this computer. It holds the text of agent transcripts,
             including any shell output an agent captured; nothing is uploaded.
             {coverage ? (
@@ -606,8 +609,13 @@ export function AgentHistoryDialog({
                 ) : null}
               </>
             ) : null}
-            {rebuildError ? <span className="text-destructive"> Rebuild failed: {rebuildError.message}</span> : null}
-          </span>
+            {rebuildError ? (
+              <ErrorNote
+                error={plainError(rebuildError, tr("Couldn't rebuild the search index.", "검색 인덱스를 다시 만들지 못했습니다."))}
+                className="mt-1 text-[11px]"
+              />
+            ) : null}
+          </div>
           <button
             type="button"
             onClick={() => void handleRebuild()}
@@ -622,21 +630,39 @@ export function AgentHistoryDialog({
         <div className="selectable flex min-h-0 flex-1 overflow-hidden text-xs">
           <div className="flex w-1/2 flex-col border-r border-border overflow-y-auto p-4">
             {searchError ? (
-              <div role="alert" className="mb-4 rounded-lg border border-destructive/35 bg-destructive/10 p-3 text-destructive">
+              <div className="mb-4 rounded-lg border border-destructive/35 bg-destructive/10 p-3 text-destructive">
                 <div className="flex items-start gap-2">
                   <AlertCircle className="mt-0.5 size-4 shrink-0" />
                   <div className="flex-1">
                     <div className="font-semibold">
-                      {searchSourceChanged ? "History changed during the search" : "Search failed"}
+                      {searchSourceChanged
+                        ? tr("History changed during the search", "검색하는 동안 기록이 바뀌었습니다")
+                        : tr("Search failed", "검색에 실패했습니다")}
                     </div>
-                    <div className="text-[11px] leading-relaxed text-destructive/90">{searchError.message}</div>
+                    <ErrorNote
+                      error={
+                        searchSourceChanged
+                          ? {
+                              text: tr(
+                                "History changed while searching. Try searching again.",
+                                "검색하는 동안 기록이 바뀌었습니다. 다시 검색하세요.",
+                              ),
+                              detail: errorDetail(searchError),
+                            }
+                          : plainError(
+                              searchError,
+                              tr("Couldn't search past conversations.", "이전 대화를 검색하지 못했습니다."),
+                            )
+                      }
+                      className="text-[11px] leading-relaxed text-destructive/90"
+                    />
                     {searchSourceChanged ? (
                       <button
                         type="button"
                         onClick={() => void handleSearch(true)}
                         className="mt-1.5 rounded-md border border-destructive/40 px-2 py-0.5 text-[11px] hover:bg-destructive/10"
                       >
-                        Search again
+                        {tr("Search again", "다시 검색")}
                       </button>
                     ) : null}
                   </div>
@@ -777,22 +803,34 @@ export function AgentHistoryDialog({
                 </div>
 
                 {messageError ? (
-                  <div role="alert" className="mb-3 rounded-lg border border-destructive/35 bg-destructive/10 p-2.5 text-destructive">
+                  <div className="mb-3 rounded-lg border border-destructive/35 bg-destructive/10 p-2.5 text-destructive">
                     <div className="flex items-start gap-2 text-xs">
                       <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
                       <div className="flex-1">
-                        <span>
-                          {messageSourceChanged
-                            ? "This conversation changed on disk while it was being read."
-                            : messageError.message}
-                        </span>
+                        <ErrorNote
+                          error={
+                            messageSourceChanged
+                              ? {
+                                  text: tr(
+                                    "This conversation changed on disk while it was being read.",
+                                    "읽는 동안 디스크에서 이 대화가 바뀌었습니다.",
+                                  ),
+                                  detail: errorDetail(messageError),
+                                }
+                              : plainError(
+                                  messageError,
+                                  tr("Couldn't load this conversation.", "이 대화를 불러오지 못했습니다."),
+                                )
+                          }
+                          className="text-xs"
+                        />
                         {messageSourceChanged ? (
                           <button
                             type="button"
                             onClick={handleReloadConversation}
-                            className="ml-2 rounded-md border border-destructive/40 px-2 py-0.5 text-[11px] hover:bg-destructive/10"
+                            className="mt-1.5 rounded-md border border-destructive/40 px-2 py-0.5 text-[11px] hover:bg-destructive/10"
                           >
-                            Reload conversation
+                            {tr("Reload conversation", "대화 다시 불러오기")}
                           </button>
                         ) : null}
                       </div>

@@ -3654,7 +3654,7 @@ describe("remote terminal grid contract", () => {
       act(() => {
         lateSocket.onmessage?.({ data: attachedFrame("99") } as MessageEvent);
       });
-      expect(connectionStatus()).toHaveTextContent("Connecting");
+      expect(connectionStatus()).toHaveTextContent("Reconnecting…");
     });
 
     it("onerror without close event immediately closes and nulls exact socket, retrying without duplicate timers or stale frame adoption", async () => {
@@ -3673,13 +3673,13 @@ describe("remote terminal grid contract", () => {
 
       // Exact socket must be closed immediately
       expect(ws1.close).toHaveBeenCalled();
-      expect(connectionStatus()).toHaveTextContent("Connecting");
+      expect(connectionStatus()).toHaveTextContent("Reconnecting…");
 
       // Late frame on errored socket must not be adopted
       act(() => {
         ws1.onmessage?.({ data: attachedFrame("50") } as MessageEvent);
       });
-      expect(connectionStatus()).toHaveTextContent("Connecting");
+      expect(connectionStatus()).toHaveTextContent("Reconnecting…");
 
       // Next dial succeeds on backoff
       await act(async () => {
@@ -4111,7 +4111,7 @@ describe("remote terminal grid contract", () => {
       view.unmount();
     });
 
-    it("holds pre-readiness typing for explicit Send after reconnect and offers Retry now during backoff", async () => {
+    it("holds pre-readiness typing for explicit Send after automatic reconnect without a Retry button", async () => {
       vi.useFakeTimers();
       vi.stubGlobal("WebSocket", MockWebSocket);
       const onInputDrop = vi.fn();
@@ -4125,8 +4125,8 @@ describe("remote terminal grid contract", () => {
       const ws1 = socket();
       act(() => ws1.onclose?.());
 
-      expect(screen.getByTestId("remote-terminal-retry-now")).toBeInTheDocument();
-      expect(connectionStatus()).toHaveTextContent(/Connecting · retry in \d+s/);
+      expect(screen.queryByTestId("remote-terminal-retry-now")).toBeNull();
+      expect(connectionStatus()).toHaveTextContent("Reconnecting…");
 
       fireEvent.keyDown(surface(), { key: "h" });
       fireEvent.keyDown(surface(), { key: "i" });
@@ -4135,7 +4135,7 @@ describe("remote terminal grid contract", () => {
       expect(screen.queryByTestId("remote-terminal-resend-dropped")).toBeNull();
 
       await act(async () => {
-        fireEvent.click(screen.getByTestId("remote-terminal-retry-now"));
+        await vi.advanceTimersByTimeAsync(2_000);
         await Promise.resolve();
       });
       const ws2 = socket();

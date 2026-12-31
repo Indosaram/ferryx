@@ -10,7 +10,9 @@ import { MobileSheet } from "../../remote/chat/MobileSheet";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
 import type { MemoryScope, MemorySync, SyncedMemory } from "../../lib/supervisorChatTypes";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
+import { ErrorNote } from "../ui/ErrorNote";
 import { MemorySyncStatus } from "./MemorySyncStatus";
 
 import { tr } from "../../mail/app/i18n/language";
@@ -45,12 +47,15 @@ export function availableMemoryScopes(threadId: string | null | undefined, proje
 
 /** The scope a stored memory belongs to, by its own binding fields. */
 function memoryScopeName(memory: SyncedMemory): string {
-  if (memory.scope === "thread" && memory.threadId) return "This thread";
-  if (memory.scope === "project") return memory.projectBinding ?? "This project";
+  if (memory.scope === "thread" && memory.threadId) return SCOPE_LABEL.thread;
+  if (memory.scope === "project") return memory.projectBinding ?? SCOPE_LABEL.project;
   return SCOPE_LABEL[memory.scope];
 }
 
-type LoadState = { readonly kind: "loading" } | { readonly kind: "ready"; readonly memories: readonly SyncedMemory[] } | { readonly kind: "error"; readonly message: string };
+type LoadState =
+  | { readonly kind: "loading" }
+  | { readonly kind: "ready"; readonly memories: readonly SyncedMemory[] }
+  | { readonly kind: "error"; readonly error: PlainError };
 
 export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding, threadId, variant, computer, embedded = false }: SyncedMemoryDrawerProps) {
   const mobile = variant === "mobile";
@@ -66,8 +71,8 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
   const [remembering, setRemembering] = useState(false);
   // A read or a write that could not reach the supervisor; the read is made again on a timer.
   const [lost, setLost] = useState(false);
-  const [rememberError, setRememberError] = useState<string | null>(null);
-  const [forgetError, setForgetError] = useState<string | null>(null);
+  const [rememberError, setRememberError] = useState<PlainError | null>(null);
+  const [forgetError, setForgetError] = useState<PlainError | null>(null);
   const [forgettingId, setForgettingId] = useState<string | null>(null);
   const requestRef = useRef(0);
   const scopeMenuRef = useRef<HTMLDivElement | null>(null);
@@ -88,7 +93,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
       setSync(result.value.sync ?? null);
       setAnsweredOn(result.value.answeredOn);
     } else if (!isSupervisorConnectionFailure(result.error)) {
-      setLoad({ kind: "error", message: result.error.message });
+      setLoad({ kind: "error", error: plainError(result.error, tr("Couldn't load memories.", "메모리를 불러오지 못했습니다.")) });
     }
   }, [client, filterScope, projectBinding, search, threadId]);
 
@@ -165,9 +170,9 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
       await refresh();
       return;
     }
-    // A secret-blocked refusal keeps the draft and shows the refusal message verbatim.
+    // A refusal keeps the draft and shows a plain error with details behind "Details".
     if (isSupervisorConnectionFailure(result.error)) setLost(true);
-    else setRememberError(result.error.message);
+    else setRememberError(plainError(result.error, tr("Couldn't save that memory.", "메모리를 저장하지 못했습니다.")));
   };
 
   const onForget = async (memoryId: string) => {
@@ -181,7 +186,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
       return;
     }
     if (isSupervisorConnectionFailure(result.error)) setLost(true);
-    else setForgetError(result.error.message);
+    else setForgetError(plainError(result.error, tr("Couldn't forget that memory.", "메모리를 삭제하지 못했습니다.")));
   };
 
   if (!open) return null;
@@ -235,9 +240,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
             {tr("Loading memories…", "메모리 불러오는 중…")}
           </p>
         ) : load.kind === "error" ? (
-          <p role="alert" data-testid="memory-load-error" className={cn("py-2 text-chat-danger", mobile ? "text-sm" : "text-xs")}>
-            {load.message}
-          </p>
+          <ErrorNote error={load.error} data-testid="memory-load-error" className={cn("py-2", mobile ? "text-sm" : "text-xs")} />
         ) : sync?.status.storeError ? null : load.memories.length === 0 ? (
           <p data-testid="memory-empty" className={cn("py-2 text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
             {search.trim() ? tr("No memories match this search.", "검색 결과가 없습니다.") : tr("No memories remembered yet.", "아직 저장된 메모리가 없습니다.")}
@@ -280,11 +283,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
             ))}
           </ul>
         )}
-        {forgetError ? (
-          <p role="alert" data-testid="memory-forget-error" className={cn("pt-1 text-chat-danger", mobile ? "text-sm" : "text-xs")}>
-            {forgetError}
-          </p>
-        ) : null}
+        <ErrorNote error={forgetError} data-testid="memory-forget-error" className={cn("pt-1", mobile ? "text-sm" : "text-xs")} />
       </div>
 
       <form onSubmit={(event) => void onRemember(event)} className="flex shrink-0 flex-col gap-2 border-t border-chat-border pt-2">
@@ -379,11 +378,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
             {tr("Remember", "기억하기")}
           </button>
         </div>
-        {rememberError ? (
-          <p role="alert" data-testid="memory-error" className={cn("text-chat-danger", mobile ? "text-sm" : "text-xs")}>
-            {rememberError}
-          </p>
-        ) : null}
+        <ErrorNote error={rememberError} data-testid="memory-error" className={mobile ? "text-sm" : "text-xs"} />
       </form>
     </div>
   );
@@ -398,8 +393,8 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
         open={open}
         onOpenChange={onOpenChange}
         title={tr("Synced memory", "동기화된 메모리")}
-        ariaLabel="Synced memory"
-        closeAriaLabel="Close synced memory"
+        ariaLabel={tr("Synced memory", "동기화된 메모리")}
+        closeAriaLabel={tr("Close synced memory", "동기화된 메모리 닫기")}
         testId="synced-memory-sheet"
         fullHeight
       >

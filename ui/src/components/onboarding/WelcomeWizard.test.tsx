@@ -613,7 +613,7 @@ describe("WelcomeWizard", () => {
       expect(props.onFinish).not.toHaveBeenCalled();
     });
 
-    it("keeps the step open with the backend error when creation fails", async () => {
+    it("keeps the step open with a plain error when creation fails", async () => {
       remoteCalls.createWorktree.mockRejectedValue({ code: "GIT_ERROR", message: "Git command failed" });
       const props = renderTry();
 
@@ -621,7 +621,13 @@ describe("WelcomeWizard", () => {
         fireEvent.click(screen.getByTestId("onboarding-try-create"));
       });
 
-      expect(screen.getByTestId("onboarding-try-error").textContent).toBe("Git command failed");
+      const err = screen.getByTestId("onboarding-try-error");
+      const visible = err.querySelector("span")?.textContent ?? "";
+      expect(visible).toBe("Could not create the worktree. Something went wrong. Try again.");
+      expect(visible).not.toContain("GIT_ERROR");
+      expect(visible).not.toContain("Git command failed");
+      expect(err.querySelector("details")?.hasAttribute("open")).toBe(false);
+      expect(within(err).getByTestId("error-detail").textContent).toBe("GIT_ERROR: Git command failed");
       expect(props.onTryWorktreeCreated).not.toHaveBeenCalled();
       expect(props.onFinish).not.toHaveBeenCalled();
     });
@@ -705,7 +711,12 @@ describe("WelcomeWizard", () => {
         "try-ferryx",
         ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => `try-ferryx-${n}`),
       ]);
-      expect(screen.getByTestId("onboarding-try-error").textContent).toBe("exists");
+      const err = screen.getByTestId("onboarding-try-error");
+      const visible = err.querySelector("span")?.textContent ?? "";
+      expect(visible).toBe("Could not create the worktree. Something went wrong. Try again.");
+      expect(visible).not.toContain("WORKTREE_ALREADY_EXISTS");
+      expect(visible).not.toContain("exists");
+      expect(within(err).getByTestId("error-detail").textContent).toBe("WORKTREE_ALREADY_EXISTS: exists");
       expect(props.onFinish).not.toHaveBeenCalled();
     });
 
@@ -721,7 +732,13 @@ describe("WelcomeWizard", () => {
       });
 
       expect(remoteCalls.createWorktree).toHaveBeenCalledTimes(1);
-      expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining("spawn failed"));
+      expect(toastMock.error).toHaveBeenCalledWith(
+        "The worktree was created, but the agent did not start. Something went wrong. Try again.",
+        expect.objectContaining({ action: expect.objectContaining({ label: "Copy details" }) }),
+      );
+      const [toastText] = toastMock.error.mock.calls[0] as [string];
+      expect(toastText).not.toContain("PTY_SPAWN_FAILED");
+      expect(toastText).not.toContain("spawn failed");
       expect(props.onStepCompleted).toHaveBeenCalledWith("try");
       expect(screen.getByTestId("onboarding-rail-phone").getAttribute("aria-current")).toBe("step");
     });
@@ -858,8 +875,10 @@ describe("WelcomeWizard", () => {
       const box = screen.getByTestId("onboarding-supervisor-status");
       expect(box.getAttribute("role")).toBe("alert");
       expect(box.textContent).toContain("The supervisor core can't run");
-      expect(screen.getByTestId("onboarding-supervisor-description").textContent).toContain("binary not found");
-      expect(screen.getByTestId("onboarding-supervisor-description").textContent).toContain("GOAL_LAUNCH_FAILED");
+      const description = screen.getByTestId("onboarding-supervisor-description").textContent ?? "";
+      expect(description).toBe("Nothing is decided automatically until it is fixed. Something went wrong. Try again.");
+      expect(box.textContent).not.toContain("binary not found");
+      expect(box.textContent).not.toContain("GOAL_LAUNCH_FAILED");
       expect(onStepCompleted).not.toHaveBeenCalled();
       fireEvent.click(screen.getByTestId("onboarding-next"));
       expect(onStepCompleted).not.toHaveBeenCalled();
@@ -899,9 +918,9 @@ describe("WelcomeWizard", () => {
         fireEvent.click(within(jobsRow).getByRole("button", { name: "Adopt 3 earlier jobs" }));
       });
       expect(ipc.invoke).toHaveBeenCalledWith("cmd_supervisor_adopt_all");
-      expect(screen.getByTestId("onboarding-supervisor-notice").textContent).toBe(
-        "Handed 2 jobs to the supervisor. 1 could not be handed over (LEGACY_GOAL_OFF).",
-      );
+      const noticeText = screen.getByTestId("onboarding-supervisor-notice").textContent ?? "";
+      expect(noticeText).toBe("Handed 2 jobs to the supervisor. 1 could not be handed over.");
+      expect(noticeText).not.toContain("LEGACY_GOAL_OFF");
       expect(screen.getByTestId("setup-checklist-earlier_jobs").getAttribute("data-state")).toBe("done");
     });
 
@@ -914,7 +933,10 @@ describe("WelcomeWizard", () => {
       await act(async () => {
         render(<WelcomeWizard {...createDefaultProps({ steps, initialStepIndex: 1, onStepCompleted })} />);
       });
-      expect(screen.getByTestId("onboarding-supervisor-unknown").textContent).toContain("UNKNOWN_COMMAND");
+      const unknownText = screen.getByTestId("onboarding-supervisor-unknown").textContent ?? "";
+      expect(unknownText).toContain("This version of the background service does not report supervisor setup yet.");
+      expect(unknownText).not.toContain("UNKNOWN_COMMAND");
+      expect(unknownText).not.toContain("unknown command");
       fireEvent.click(screen.getByTestId("onboarding-next"));
       expect(onStepCompleted).not.toHaveBeenCalled();
       expect(screen.getByTestId("onboarding-rail-try").getAttribute("aria-current")).toBe("step");

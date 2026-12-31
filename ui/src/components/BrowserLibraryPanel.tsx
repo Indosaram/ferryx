@@ -11,7 +11,6 @@ import {
   createBookmarkFolder,
   deleteBookmark,
   deleteHostHistoryUrl,
-  errorCode,
   listHostHistory,
   moveBookmark,
   onBrowserLibraryChanged,
@@ -20,9 +19,12 @@ import {
   type BookmarkTree,
   type HostHistoryEntry,
 } from "../lib/browserLibrary";
-import { browserErrorText } from "../lib/browserErrorText";
+import { browserErrorText, plainBrowserError } from "../lib/browserErrorText";
+import type { PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import { BrowserDownloadRow } from "./BrowserDownloadRow";
 import { useBrowserDownloadActions, useBrowserDownloads } from "./BrowserDownloadsShelf";
+import { ErrorNote } from "./ui/ErrorNote";
 
 export type BrowserLibraryView = "bookmarks" | "history" | "downloads";
 const LIBRARY_VIEWS: readonly BrowserLibraryView[] = ["bookmarks", "history", "downloads"];
@@ -124,7 +126,7 @@ export function BrowserLibraryPanel({ view, onViewChange, onOpen, onClose, now =
 
 /** Every download the registry still holds, live from `browser_download_updated`. */
 function DownloadsPage() {
-  const { downloads, loadErrorCode, loading } = useBrowserDownloads();
+  const { downloads, loadError, loading } = useBrowserDownloads();
   const { missingFileIds, actionErrors, handleCancel, handlePause, handleOpen, handleReveal } =
     useBrowserDownloadActions();
   const sorted = useMemo(() => [...downloads].sort((a, b) => b.createdAtMs - a.createdAtMs), [downloads]);
@@ -154,12 +156,13 @@ function DownloadsPage() {
 
   return (
     <div ref={scrollRef} className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-3" data-testid="browser-library-downloads">
-      {loadErrorCode ? (
-        <div className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
-          Could not read the download list. {browserErrorText(loadErrorCode)}
-        </div>
+      {loadError ? (
+        <ErrorNote
+          error={loadError}
+          className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px]"
+        />
       ) : null}
-      {sorted.length === 0 && !loading && !loadErrorCode ? (
+      {sorted.length === 0 && !loading && !loadError ? (
         <div className="py-6 text-center text-muted-foreground">No downloads yet.</div>
       ) : null}
       {virtualize && !useFallbackWindow ? (
@@ -281,13 +284,29 @@ const NewFolderControls = memo(function NewFolderControls({
   );
 });
 
+function bookmarkRecoveryNotice(kind: "recoveredFromBackup" | "resetCorrupt"): string {
+  return kind === "recoveredFromBackup"
+    ? tr(
+        "Bookmarks were restored from a backup copy after the saved file could not be read.",
+        "저장된 파일을 읽을 수 없어 백업 복사본에서 북마크를 복원했습니다.",
+      )
+    : tr(
+        "The bookmarks file was damaged and has been reset. Saved bookmarks start empty.",
+        "북마크 파일이 손상되어 초기화되었습니다. 저장된 북마크가 비어 있는 상태로 시작합니다.",
+      );
+}
+
 function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
-  const { tree, error: loadError } = useBookmarks();
+  const { tree, error: bookmarkError } = useBookmarks();
+  const recovery = bookmarkError === "recoveredFromBackup" || bookmarkError === "resetCorrupt"
+    ? bookmarkError
+    : null;
+  const loadError = recovery ? null : bookmarkError;
   const [folderId, setFolderId] = useState(BOOKMARK_BAR_ROOT);
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<{ id: string; title: string; url: string | null } | null>(null);
   const [activeMoveRowId, setActiveMoveRowId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const listRef = useRef<HTMLUListElement>(null);
   const folders = useMemo(() => folderOptions(tree), [tree]);
   const folderById = useMemo(() => {
@@ -296,12 +315,12 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
     return map;
   }, [tree.folders]);
 
-  const run = useCallback((action: () => Promise<unknown>, label: string) => {
-    void action().then(() => setError(null)).catch((err: unknown) => setError(`${label} failed: ${errorCode(err)}`));
+  const run = useCallback((action: () => Promise<unknown>, lead: string) => {
+    void action().then(() => setError(null)).catch((err: unknown) => setError(plainBrowserError(err, { lead })));
   }, []);
 
   const handleCreateFolder = useCallback((name: string) => {
-    run(() => createBookmarkFolder(name, folderId), "New folder");
+    run(() => createBookmarkFolder(name, folderId), tr("Couldn't create the folder.", "폴더를 만들지 못했습니다."));
   }, [folderId, run]);
 
   const terms = useMemo(() => query.trim().toLowerCase().split(/\s+/).filter(Boolean), [query]);
@@ -353,7 +372,7 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
           {editing.url !== null ? (
             <input aria-label="Bookmark URL" value={editing.url} onChange={(event) => setEditing({ ...editing, url: event.target.value })} className="h-7 flex-1 rounded border border-border bg-background px-2 font-mono" />
           ) : null}
-          <button type="button" onClick={() => { const edit = editing; setEditing(null); run(() => updateBookmark(edit.id, { title: edit.title, url: edit.url ?? undefined }), "Save"); }} className="rounded border border-border px-2 py-1 hover:bg-accent">Save</button>
+          <button type="button" onClick={() => { const edit = editing; setEditing(null); run(() => updateBookmark(edit.id, { title: edit.title, url: edit.url ?? undefined }), tr("Couldn't save the bookmark.", "북마크를 저장하지 못했습니다.")); }} className="rounded border border-border px-2 py-1 hover:bg-accent">Save</button>
           <button type="button" onClick={() => setEditing(null)} className="rounded px-2 py-1 hover:bg-accent">Cancel</button>
         </li>
       );
@@ -374,7 +393,7 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
           onKeyDown={lazyFolderPicker ? () => setActiveMoveRowId(id) : undefined}
           onChange={(event) => {
             const target = event.target.value;
-            if (target) run(() => moveBookmark(id, target), "Move");
+            if (target) run(() => moveBookmark(id, target), tr("Couldn't move the bookmark.", "북마크를 옮기지 못했습니다."));
           }}
           className="h-6 w-24 rounded border border-border bg-background text-[10px]"
         >
@@ -384,7 +403,7 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
             : null}
         </select>
         <button type="button" aria-label={`Edit ${title}`} onClick={() => setEditing({ id, title, url })} className="rounded p-1 hover:bg-accent"><Pencil className="size-3" /></button>
-        <button type="button" aria-label={`Delete ${title}`} onClick={() => run(() => deleteBookmark(id), "Delete")} className="rounded p-1 hover:bg-accent"><Trash2 className="size-3" /></button>
+        <button type="button" aria-label={`Delete ${title}`} onClick={() => run(() => deleteBookmark(id), tr("Couldn't delete the bookmark.", "북마크를 삭제하지 못했습니다."))} className="rounded p-1 hover:bg-accent"><Trash2 className="size-3" /></button>
       </li>
     );
   };
@@ -413,7 +432,22 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
           ))}
         </nav>
       ) : null}
-      {error || loadError ? <div role="alert" className="px-3 py-1 text-[11px] text-destructive">{error ?? `Bookmarks: ${loadError}`}</div> : null}
+      {recovery ? (
+        <div role="status" className="px-3 py-1 text-[11px] text-muted-foreground">
+          {bookmarkRecoveryNotice(recovery)}
+        </div>
+      ) : null}
+      {error ? (
+        <ErrorNote error={error} className="px-3 py-1 text-[11px]" />
+      ) : loadError ? (
+        <ErrorNote
+          error={{
+            text: `${tr("Couldn't load bookmarks.", "북마크를 불러오지 못했습니다.")} ${browserErrorText(loadError)}`,
+            detail: loadError,
+          }}
+          className="px-3 py-1 text-[11px]"
+        />
+      ) : null}
       <ul ref={listRef} aria-label="Bookmarks" className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
         {rows.length === 0 ? <li className="px-2 py-4 text-center text-muted-foreground">No bookmarks here.</li> : null}
         {virtualize && !useFallbackWindow ? (
@@ -454,7 +488,7 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
   const [loaded, setLoaded] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [range, setRange] = useState("hour");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const listRef = useRef<HTMLUListElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(LIBRARY_DEFAULT_VIEWPORT_HEIGHT);
@@ -486,7 +520,7 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
       .catch((err: unknown) => {
         if (seq !== requestSeqRef.current) return;
         setLoaded(true);
-        setError(`History failed: ${errorCode(err)}`);
+        setError(plainBrowserError(err, { lead: tr("Couldn't load browsing history.", "방문 기록을 불러오지 못했습니다.") }));
       });
   }, [debouncedQuery]);
 
@@ -526,7 +560,11 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
     if (!preset) return;
     const end = now();
     const task = preset.span === null ? clearHostHistory() : clearHostHistory(end - preset.span, end + 1);
-    void task.then(() => load()).catch((err: unknown) => setError(`Clear failed: ${errorCode(err)}`));
+    void task
+      .then(() => load())
+      .catch((err: unknown) =>
+        setError(plainBrowserError(err, { lead: tr("Couldn't clear browsing data.", "인터넷 사용 기록을 삭제하지 못했습니다.") })),
+      );
   };
 
   const { start: windowStart, end: windowEnd } = computeWindowRange(entries.length, scrollTop, viewportHeight);
@@ -549,7 +587,7 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
         </select>
         <button type="button" onClick={clearRange} className="rounded border border-border px-2 py-1 hover:bg-accent">Clear browsing data</button>
       </div>
-      {error ? <div role="alert" className="px-3 py-1 text-[11px] text-destructive">{error}</div> : null}
+      {error ? <ErrorNote error={error} className="px-3 py-1 text-[11px]" /> : null}
       <ul
         ref={listRef}
         aria-label="History"
@@ -574,7 +612,17 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
             <button
               type="button"
               aria-label={`Remove ${entry.title || entry.url} from history`}
-              onClick={() => void deleteHostHistoryUrl(entry.url).then(() => load()).catch((err: unknown) => setError(`Remove failed: ${errorCode(err)}`))}
+              onClick={() =>
+                void deleteHostHistoryUrl(entry.url)
+                  .then(() => load())
+                  .catch((err: unknown) =>
+                    setError(
+                      plainBrowserError(err, {
+                        lead: tr("Couldn't remove that history entry.", "방문 기록 항목을 삭제하지 못했습니다."),
+                      }),
+                    ),
+                  )
+              }
               className="rounded p-1 hover:bg-accent"
             >
               <Trash2 className="size-3" />

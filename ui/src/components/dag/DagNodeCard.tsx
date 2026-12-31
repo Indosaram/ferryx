@@ -2,6 +2,8 @@ import React, { useEffect, useRef } from "react";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../lib/contextMenu";
 import type { DagNodeSnapshot, DagNodeState } from "../../lib/dagTypes";
+import { userFacingError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { formatDurationMs, formatRouteText, getNodeStateGlyph } from "./dagViewUtils";
 
 export type DagNodeCardProps = {
@@ -196,7 +198,7 @@ export function DagNodeCard({
         ) : node.error ? (
           <span
             className="shrink-0 inline-flex items-center rounded border border-rose-500/40 bg-rose-500/15 px-1 py-0.5 text-[9px] font-medium text-rose-500"
-            title={node.error.message}
+            title={userFacingError(node.error, { lead: tr("This step failed.", "이 단계에 실패했습니다.") })}
           >
             error
           </span>

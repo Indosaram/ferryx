@@ -1,8 +1,10 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { localized, tr } from "../mail/app/i18n/language";
 import { toIpcError } from "./tauri";
 import type { StructuredIpcError } from "./types";
+import { userFacingError } from "./userFacingError";
 
 /** Remote desktop (ferryx-rd) bridge. Every command exists only in builds with the
  * `remote-desktop` feature except `cmd_rd_supported`, which callers check first. */
@@ -161,31 +163,57 @@ export type RdQualityPreset = {
   options: RdStreamOptions;
 };
 
+function qualityPreset(
+  id: RdQualityPresetId,
+  copy: Readonly<Record<"en" | "ko", { readonly label: string; readonly description: string }>>,
+  options: RdStreamOptions,
+): RdQualityPreset {
+  const labels = localized(copy);
+  return {
+    id,
+    get label() {
+      return labels.label;
+    },
+    get description() {
+      return labels.description;
+    },
+    options,
+  };
+}
+
 export const RD_QUALITY_PRESETS: readonly RdQualityPreset[] = [
-  {
-    id: "game",
-    label: "Game",
-    description: "Native scale · 50 Mbps pinned · display refresh",
-    options: { scalePermille: 1000, fps: 60, bitrate: 50_000_000, jpegQuality: 85, maxPresentFps: 0 },
-  },
-  {
-    id: "sharp",
-    label: "Sharp",
-    description: "Native scale · up to 60 fps",
-    options: { scalePermille: 1000, fps: 60, bitrate: 0, jpegQuality: 85, maxPresentFps: 60 },
-  },
-  {
-    id: "balanced",
-    label: "Balanced",
-    description: "Native scale · 30 fps",
-    options: { scalePermille: 1000, fps: 60, bitrate: 0, jpegQuality: 72, maxPresentFps: 30 },
-  },
-  {
-    id: "fast",
-    label: "Fast",
-    description: "75% scale · lower bandwidth",
-    options: { scalePermille: 750, fps: 30, bitrate: 4_000_000, jpegQuality: 55, maxPresentFps: 30 },
-  },
+  qualityPreset(
+    "game",
+    {
+      en: { label: "Game", description: "Native scale · 50 Mbps pinned · display refresh" },
+      ko: { label: "게임", description: "원본 해상도 · 50 Mbps 고정 · 디스플레이 주사율" },
+    },
+    { scalePermille: 1000, fps: 60, bitrate: 50_000_000, jpegQuality: 85, maxPresentFps: 0 },
+  ),
+  qualityPreset(
+    "sharp",
+    {
+      en: { label: "Sharp", description: "Native scale · up to 60 fps" },
+      ko: { label: "선명하게", description: "원본 해상도 · 최대 60 fps" },
+    },
+    { scalePermille: 1000, fps: 60, bitrate: 0, jpegQuality: 85, maxPresentFps: 60 },
+  ),
+  qualityPreset(
+    "balanced",
+    {
+      en: { label: "Balanced", description: "Native scale · 30 fps" },
+      ko: { label: "균형", description: "원본 해상도 · 30 fps" },
+    },
+    { scalePermille: 1000, fps: 60, bitrate: 0, jpegQuality: 72, maxPresentFps: 30 },
+  ),
+  qualityPreset(
+    "fast",
+    {
+      en: { label: "Fast", description: "75% scale · lower bandwidth" },
+      ko: { label: "빠르게", description: "75% 크기 · 낮은 대역폭" },
+    },
+    { scalePermille: 750, fps: 30, bitrate: 4_000_000, jpegQuality: 55, maxPresentFps: 30 },
+  ),
 ];
 
 export type RdVideoFrame = {
@@ -1365,25 +1393,44 @@ export async function onRdHostHandoffChanged(
   });
 }
 
-const RD_ERROR_MESSAGES: Record<string, string> = {
-  RD_UNSUPPORTED: "Remote desktop is not available in this build.",
-  RD_HOST_OFFLINE: "The machine is offline or unreachable.",
-  RD_HOST_DISABLED: "Remote desktop hosting is turned off on that machine.",
-  RD_AGENT_DISABLED: "Agent control of remote desktop is turned off on that machine.",
-  RD_INPUT_DISABLED: "Remote input is turned off on that machine.",
-  RD_CLIPBOARD_DISABLED: "Remote clipboard sharing is turned off on that machine.",
-  RD_DRIVER_BUSY: "Another agent currently holds control of that desktop.",
-  RD_HANDOFF_ACTIVE: "Agent control is paused while waiting for human handoff.",
-  RD_PERMISSION_REQUIRED: "The machine has not granted remote desktop access to this device.",
-  RD_REPAIR_REQUIRED: "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.",
-  RD_NOT_FOUND: "The remote desktop session no longer exists.",
-  RD_CONNECT_FAILED: "Could not connect to the remote desktop.",
-  RD_HOST_START_FAILED: "That machine's remote desktop host could not start.",
-};
+export const RD_ERROR_MESSAGES: Record<string, string> = localized<Record<string, string>>({
+  en: {
+    RD_UNSUPPORTED: "Remote desktop is not available in this build.",
+    RD_HOST_OFFLINE: "The machine is offline or unreachable.",
+    RD_HOST_DISABLED: "Remote desktop hosting is turned off on that machine.",
+    RD_AGENT_DISABLED: "Agent control of remote desktop is turned off on that machine.",
+    RD_INPUT_DISABLED: "Remote input is turned off on that machine.",
+    RD_CLIPBOARD_DISABLED: "Remote clipboard sharing is turned off on that machine.",
+    RD_DRIVER_BUSY: "Another agent currently holds control of that desktop.",
+    RD_HANDOFF_ACTIVE: "Agent control is paused while waiting for human handoff.",
+    RD_PERMISSION_REQUIRED: "The machine has not granted remote desktop access to this device.",
+    RD_REPAIR_REQUIRED: "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.",
+    RD_NOT_FOUND: "The remote desktop session no longer exists.",
+    RD_CONNECT_FAILED: "Could not connect to the remote desktop.",
+    RD_HOST_START_FAILED: "That machine's remote desktop host could not start.",
+  },
+  ko: {
+    RD_UNSUPPORTED: "이 버전에서는 원격 데스크톱을 사용할 수 없습니다.",
+    RD_HOST_OFFLINE: "그 컴퓨터가 오프라인이거나 연결할 수 없습니다.",
+    RD_HOST_DISABLED: "그 컴퓨터에서 원격 데스크톱 공유가 꺼져 있습니다.",
+    RD_AGENT_DISABLED: "그 컴퓨터에서 에이전트 원격 데스크톱 제어가 꺼져 있습니다.",
+    RD_INPUT_DISABLED: "그 컴퓨터에서 원격 입력이 꺼져 있습니다.",
+    RD_CLIPBOARD_DISABLED: "그 컴퓨터에서 원격 클립보드 공유가 꺼져 있습니다.",
+    RD_DRIVER_BUSY: "다른 에이전트가 그 데스크톱을 제어하고 있습니다.",
+    RD_HANDOFF_ACTIVE: "사용자 인계를 기다리는 동안 에이전트 제어가 일시 중지되었습니다.",
+    RD_PERMISSION_REQUIRED: "그 컴퓨터가 이 기기에 원격 데스크톱 접근을 허용하지 않았습니다.",
+    RD_REPAIR_REQUIRED: "이 컴퓨터는 Ferryx가 더 이상 지원하지 않는 방식으로 추가되었습니다. Ferryx 계정으로 다시 추가하세요.",
+    RD_NOT_FOUND: "원격 데스크톱 세션이 더 이상 존재하지 않습니다.",
+    RD_CONNECT_FAILED: "원격 데스크톱에 연결하지 못했습니다.",
+    RD_HOST_START_FAILED: "그 컴퓨터의 원격 데스크톱 호스트를 시작하지 못했습니다.",
+  },
+});
 
 /** User-facing text for a structured RD error, matched by code only. */
 export function rdErrorMessage(error: StructuredIpcError): string {
-  return RD_ERROR_MESSAGES[error.code] ?? error.message;
+  return RD_ERROR_MESSAGES[error.code] ?? userFacingError(error, {
+    lead: tr("Couldn't complete the remote desktop action.", "원격 데스크톱 작업을 완료하지 못했습니다."),
+  });
 }
 
 /**

@@ -73,35 +73,36 @@ describe("AddMachineModal - P05 structured per-status error UX", () => {
     expect(screen.queryByRole("button", { name: /Pair Machine/i })).toBeNull();
   });
 
-  it("getModalErrorMessage maps each specific error code to actionable UX guidance", () => {
-    expect(getModalErrorMessage("WRONG_RELAY")).toContain("Relay mismatch");
-    expect(getModalErrorMessage("INVALID_RELAY_ORIGIN")).toContain("Relay mismatch");
-    expect(getModalErrorMessage("DAEMON_UNAVAILABLE")).toContain("Remote daemon unavailable");
-    expect(getModalErrorMessage("HOST_UNAVAILABLE")).toContain("Remote daemon unavailable");
-    expect(getModalErrorMessage("STALE_HOST_GENERATION")).toContain("Credentials changed during this request");
-    expect(getModalErrorMessage("MACHINE_GRANT_REQUIRED")).toContain("Needs machine access");
+  it("getModalErrorMessage maps each specific error code to plain guidance and never returns error.message", () => {
+    expect(getModalErrorMessage("WRONG_RELAY")).toContain("different Ferryx servers");
+    expect(getModalErrorMessage("INVALID_RELAY_ORIGIN")).toContain("different Ferryx servers");
+    expect(getModalErrorMessage("DAEMON_UNAVAILABLE")).toContain("background service");
+    expect(getModalErrorMessage("HOST_UNAVAILABLE")).toContain("background service");
+    expect(getModalErrorMessage("STALE_HOST_GENERATION")).toContain("computer list changed");
+    expect(getModalErrorMessage("MACHINE_GRANT_REQUIRED")).toContain("needs permission to connect");
 
     const customErr: PairedHostError = {
       code: "CUSTOM_FAILURE",
       message: "Custom detailed reason from daemon",
       retryable: true,
     };
-    expect(getModalErrorMessage(customErr)).toBe("Custom detailed reason from daemon");
+    expect(getModalErrorMessage(customErr)).not.toContain("Custom detailed reason from daemon");
+    expect(getModalErrorMessage(customErr)).toContain("Couldn't connect that computer");
   });
 
-  it("maps WRONG_RELAY to relay mismatch advice", () => {
+  it("maps WRONG_RELAY to server mismatch advice", () => {
     const msg = getModalErrorMessage("WRONG_RELAY");
-    expect(msg).toMatch(/Relay mismatch/i);
+    expect(msg).toMatch(/different Ferryx servers/i);
   });
 
-  it("maps DAEMON_UNAVAILABLE to start-daemon advice", () => {
+  it("maps DAEMON_UNAVAILABLE to start-Ferryx advice", () => {
     const msg = getModalErrorMessage("DAEMON_UNAVAILABLE");
-    expect(msg).toMatch(/Remote daemon unavailable/i);
+    expect(msg).toMatch(/Start Ferryx on that computer/i);
   });
 
-  it("maps STALE_HOST_GENERATION to inventory refresh advice", () => {
+  it("maps STALE_HOST_GENERATION to list refresh advice", () => {
     const msg = getModalErrorMessage("STALE_HOST_GENERATION");
-    expect(msg).toMatch(/Credentials changed during this request/i);
+    expect(msg).toMatch(/Refresh the list/i);
   });
 });
 
@@ -129,7 +130,7 @@ describe("AddMachineModal - SSH connection and import", () => {
     });
     openPasteImport(() => {});
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Import Configuration" })); });
-    expect(screen.getByRole("alert")).toHaveTextContent(/Verify both machines use the same relay URL/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/different Ferryx servers/i);
   });
 
   it("keeps focus on the dialog container when Tab is pressed with every control disabled", async () => {

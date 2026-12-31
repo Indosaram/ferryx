@@ -273,8 +273,13 @@ describe("MahoBrowserChatPanel", () => {
       />,
     );
 
-    const alert = await screen.findByTestId("maho-browser-chat-error");
-    expect(alert).toHaveTextContent("daemon temporarily unavailable");
+    const alertBox = await screen.findByTestId("maho-browser-chat-error");
+    const alert = screen.getByRole("alert");
+    expect(alertBox).toContainElement(alert);
+    expect(alert.querySelector(":scope > span")).toHaveTextContent("Couldn't start browser workspace chat.");
+    expect(alert.querySelector(":scope > span")).not.toHaveTextContent("daemon temporarily unavailable");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("daemon temporarily unavailable");
+    expect(screen.getByTestId("error-detail").closest("details")).not.toHaveAttribute("open");
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     expect(spawnSession).not.toHaveBeenCalled();
   });

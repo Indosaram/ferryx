@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 
 import {
-  extractBrowserErrorCode,
   getDefaultBrowserStatus,
   makeDefaultBrowser,
   type DefaultBrowserStatus,
 } from "../../lib/browserTauri";
-import { AlertText, MicroButton, SettingRow, SettingsGroup } from "./primitives";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
+import { ErrorNote } from "../ui/ErrorNote";
+import { MicroButton, SettingRow, SettingsGroup } from "./primitives";
 
 function describe(status: DefaultBrowserStatus | null, note: string | null): string {
   if (note) return note;
@@ -24,11 +26,13 @@ function describe(status: DefaultBrowserStatus | null, note: string | null): str
 export function DefaultBrowserGroup() {
   const [status, setStatus] = useState<DefaultBrowserStatus | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [note, setNote] = useState<string | null>(null);
 
   const refresh = useCallback(() => {
-    return getDefaultBrowserStatus().then(setStatus, (failure: unknown) => setError(extractBrowserErrorCode(failure)));
+    return getDefaultBrowserStatus().then(setStatus, (failure: unknown) =>
+      setError(plainError(failure, tr("Couldn't check the default browser.", "기본 브라우저 상태를 확인하지 못했습니다."))),
+    );
   }, []);
 
   useEffect(() => {
@@ -38,7 +42,9 @@ export function DefaultBrowserGroup() {
         if (!cancelled) setStatus(next);
       },
       (failure: unknown) => {
-        if (!cancelled) setError(extractBrowserErrorCode(failure));
+        if (!cancelled) {
+          setError(plainError(failure, tr("Couldn't check the default browser.", "기본 브라우저 상태를 확인하지 못했습니다.")));
+        }
       },
     );
     return () => {
@@ -58,7 +64,9 @@ export function DefaultBrowserGroup() {
           setNote("Choose Ferryx as the web browser in the system settings that just opened.");
         }
         return refresh();
-      }, (failure: unknown) => setError(extractBrowserErrorCode(failure)))
+      }, (failure: unknown) =>
+        setError(plainError(failure, tr("Couldn't make Ferryx the default browser.", "Ferryx를 기본 브라우저로 설정하지 못했습니다."))),
+      )
       .finally(() => setBusy(false));
   };
 
@@ -82,9 +90,7 @@ export function DefaultBrowserGroup() {
             </MicroButton>
           )}
           {error ? (
-            <AlertText>
-              {error}
-            </AlertText>
+            <ErrorNote error={error} className="text-[13px]" />
           ) : null}
         </div>
       </SettingRow>

@@ -22,11 +22,13 @@ import {
   type QuotaSnapshot,
 } from "../../lib/agentAccounts";
 import { cn } from "../../lib/cn";
+import { userFacingError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import {
-  AlertText,
   FieldLabel,
   SettingRow,
   SettingsGroup,
@@ -48,6 +50,22 @@ const BADGE_TONE: Record<QuotaBadgeKind, string> = {
 const SELECT_CLASS =
   "h-8 rounded-md border border-input bg-background px-2 text-[13px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
+function quotaBadgeText(badge: ReturnType<typeof quotaBadge>): string {
+  if (badge.kind === "probeBlocked") {
+    if (badge.code === "INTERACTIVE_PROMPT_REQUIRED") {
+      return tr("Probe blocked · Sign-in needed", "조회 차단됨 · 로그인 필요");
+    }
+    return tr("Probe blocked", "조회 차단됨");
+  }
+  if (badge.kind === "probeError") {
+    if (badge.code === "PROBE_TIMEOUT" || badge.code === "TIMEOUT") {
+      return tr("Probe error · Timed out", "조회 오류 · 시간 초과");
+    }
+    return tr("Probe error", "조회 오류");
+  }
+  return badge.label;
+}
+
 export function QuotaStatusBadge({ quota }: { quota: QuotaSnapshot | null | undefined }) {
   const badge = quotaBadge(quota);
   return (
@@ -57,7 +75,7 @@ export function QuotaStatusBadge({ quota }: { quota: QuotaSnapshot | null | unde
       title={badge.detail ?? undefined}
       className={cn("inline-flex shrink-0 items-center rounded-xs px-1.5 py-0.5 text-[12px] font-medium leading-none", BADGE_TONE[badge.kind])}
     >
-      {badge.kind === "probeBlocked" || badge.kind === "probeError" ? `${badge.label} · ${badge.detail}` : badge.label}
+      {quotaBadgeText(badge)}
     </span>
   );
 }
@@ -81,8 +99,30 @@ function QuotaBar({ label, quota, pct, testId }: { label: string; quota: QuotaSn
   );
 }
 
-function errorText(action: string, code: string): string {
-  return `${action} failed: ${code}`;
+function agentAccountPlainError(error: unknown, lead: string): PlainError {
+  const code = accountErrorCode(error);
+  if (code === "ACCOUNT_NOT_FOUND") {
+    return {
+      text: `${lead} ${tr("That account no longer exists.", "그 계정은 더 이상 없습니다.")}`,
+      detail: code,
+    };
+  }
+  if (code === "INVALID_ACCOUNT_ID") {
+    return {
+      text: `${lead} ${tr("That account id isn't valid.", "계정 ID가 올바르지 않습니다.")}`,
+      detail: code,
+    };
+  }
+  if (code === "DUPLICATE_ACCOUNT_ID" || code === "ALREADY_EXISTS") {
+    return {
+      text: `${lead} ${tr("An account with that id already exists.", "같은 ID의 계정이 이미 있습니다.")}`,
+      detail: code,
+    };
+  }
+  return {
+    text: userFacingError({ code }, { lead }),
+    detail: code,
+  };
 }
 
 export function AgentAccountsSection({
@@ -94,8 +134,8 @@ export function AgentAccountsSection({
   now?: () => number;
 }) {
   const [view, setView] = useState<AgentAccountsView | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<PlainError | null>(null);
+  const [actionError, setActionError] = useState<PlainError | null>(null);
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [draftProvider, setDraftProvider] = useState<AccountProvider>("claude");
@@ -110,7 +150,12 @@ export function AgentAccountsSection({
       setView(next);
       setLoadError(null);
     } catch (error) {
-      setLoadError(accountErrorCode(error));
+      setLoadError(
+        agentAccountPlainError(
+          error,
+          tr("Couldn't load agent accounts.", "에이전트 계정을 불러오지 못했습니다."),
+        ),
+      );
     }
   }, [api]);
 
@@ -118,13 +163,13 @@ export function AgentAccountsSection({
     void reload();
   }, [reload]);
 
-  const run = async <T,>(key: string, action: string, task: () => Promise<T>, apply: (result: T) => void) => {
+  const run = async <T,>(key: string, lead: string, task: () => Promise<T>, apply: (result: T) => void) => {
     setBusy((prev) => new Set(prev).add(key));
     setActionError(null);
     try {
       apply(await task());
     } catch (error) {
-      setActionError(errorText(action, accountErrorCode(error)));
+      setActionError(agentAccountPlainError(error, lead));
     } finally {
       setBusy((prev) => {
         const next = new Set(prev);
@@ -145,8 +190,12 @@ export function AgentAccountsSection({
     });
 
   const setChain = (provider: AccountProvider, ids: readonly string[]) =>
-    void run(`chain:${provider}`, "Saving the fallback chain", () => api.setChain(provider, ids), (saved) =>
-      setView((prev) => (prev ? { ...prev, fallbackChains: { ...prev.fallbackChains, [provider]: saved } } : prev)),
+    void run(
+      `chain:${provider}`,
+      tr("Couldn't save the fallback chain.", "대체 순서를 저장하지 못했습니다."),
+      () => api.setChain(provider, ids),
+      (saved) =>
+        setView((prev) => (prev ? { ...prev, fallbackChains: { ...prev.fallbackChains, [provider]: saved } } : prev)),
     );
 
   const draftIdValid = isValidAccountId(draftId);
@@ -154,7 +203,7 @@ export function AgentAccountsSection({
     event.preventDefault();
     if (!draftIdValid) return;
     const label = draftLabel.trim();
-    void run("create", "Adding the account", () =>
+    void run("create", tr("Couldn't add the account.", "계정을 추가하지 못했습니다."), () =>
       api.upsert({
         id: draftId,
         provider: draftProvider,
@@ -180,14 +229,14 @@ export function AgentAccountsSection({
       />
 
       {loadError ? (
-        <AlertText className="mb-4 rounded-lg bg-destructive/10 px-3 py-2">
-          Couldn't load agent accounts: {loadError}
-        </AlertText>
+        <ErrorNote error={loadError} className="mb-4 rounded-lg bg-destructive/10 px-3 py-2 text-[13px]" />
       ) : null}
       {actionError ? (
-        <AlertText data-testid="agent-accounts-error" className="mb-4 rounded-lg bg-destructive/10 px-3 py-2">
-          {actionError}
-        </AlertText>
+        <ErrorNote
+          error={actionError}
+          data-testid="agent-accounts-error"
+          className="mb-4 rounded-lg bg-destructive/10 px-3 py-2 text-[13px]"
+        />
       ) : null}
 
       {ACCOUNT_PROVIDERS.map((provider) => {
@@ -228,7 +277,12 @@ export function AgentAccountsSection({
                             checked={profile.enabled}
                             disabled={busy.has(`toggle:${profile.id}`)}
                             onCheckedChange={(checked) =>
-                              void run(`toggle:${profile.id}`, "Switching the account", () => api.toggle(profile.id, checked), replaceProfile)
+                              void run(
+                                `toggle:${profile.id}`,
+                                tr("Couldn't update the account.", "계정 상태를 바꾸지 못했습니다."),
+                                () => api.toggle(profile.id, checked),
+                                replaceProfile,
+                              )
                             }
                           />
                         </span>
@@ -244,8 +298,11 @@ export function AgentAccountsSection({
                           aria-label={`Refresh quota for ${profile.label}`}
                           disabled={busy.has(`probe:${profile.id}`)}
                           onClick={() =>
-                            void run(`probe:${profile.id}`, "Refreshing quota", () => api.probeNow(profile.id), (lastQuota) =>
-                              replaceProfile({ ...profile, lastQuota }),
+                            void run(
+                              `probe:${profile.id}`,
+                              tr("Couldn't refresh quota.", "할당량을 새로 고치지 못했습니다."),
+                              () => api.probeNow(profile.id),
+                              (lastQuota) => replaceProfile({ ...profile, lastQuota }),
                             )
                           }
                         >
@@ -266,7 +323,7 @@ export function AgentAccountsSection({
                             onCheckedChange={(checked) =>
                               void run(
                                 `opt-in:${profile.id}`,
-                                "Saving the probe setting",
+                                tr("Couldn't save the probe setting.", "조회 설정을 저장하지 못했습니다."),
                                 () => api.upsert({ id: profile.id, provider: profile.provider, claudeUsageProbeOptIn: checked }),
                                 replaceProfile,
                               )
@@ -290,10 +347,15 @@ export function AgentAccountsSection({
                               size="sm"
                               disabled={busy.has(`delete:${profile.id}`)}
                               onClick={() =>
-                                void run(`delete:${profile.id}`, "Deleting the account", () => api.remove(profile.id), () => {
-                                  setConfirmDelete(null);
-                                  void reload();
-                                })
+                                void run(
+                                  `delete:${profile.id}`,
+                                  tr("Couldn't delete the account.", "계정을 삭제하지 못했습니다."),
+                                  () => api.remove(profile.id),
+                                  () => {
+                                    setConfirmDelete(null);
+                                    void reload();
+                                  },
+                                )
                               }
                             >
                               Confirm delete
@@ -372,7 +434,10 @@ export function AgentAccountsSection({
           </Button>
           {draftId !== "" && !draftIdValid ? (
             <p role="status" className="w-full text-[13px] text-destructive">
-              Use 1-64 letters, digits, - or _, starting with a letter or digit.
+              {tr(
+                "Use 1-64 letters, digits, - or _, starting with a letter or digit.",
+                "문자 또는 숫자로 시작하는 1~64자의 영문자, 숫자, -, _만 사용할 수 있습니다.",
+              )}
             </p>
           ) : null}
         </form>

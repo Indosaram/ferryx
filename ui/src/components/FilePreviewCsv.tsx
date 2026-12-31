@@ -2,10 +2,14 @@ import { ArrowDown, ArrowUp, ArrowUpDown, Search, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 
+import { ErrorNote } from "./ui/ErrorNote";
 import { toast } from "./ui/sonner";
 import { detectDelimiter, parseDelimited } from "../lib/csvParse";
 import { copyTextToClipboard } from "../lib/clipboard";
+import { toastError } from "../lib/toastError";
+import { errorDetail, type PlainError } from "../lib/userFacingError";
 import { useLineWindow } from "../lib/useLineWindow";
+import { tr } from "../mail/app/i18n/language";
 
 const DEFAULT_MAX_DISPLAY_ROWS = 5000;
 /** Tables with more body rows than this mount only the visible rows (plus overscan). */
@@ -51,7 +55,7 @@ export function FilePreviewCsv({
     column: number;
     rowValues: readonly string[];
   } | null>(null);
-  const [copyFailed, setCopyFailed] = useState(false);
+  const [copyError, setCopyError] = useState<PlainError | string | null>(null);
   const detailRef = useRef<HTMLDialogElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const resizeRef = useRef<{ col: number; startX: number; startWidth: number } | null>(null);
@@ -66,7 +70,7 @@ export function FilePreviewCsv({
   );
 
   useEffect(() => {
-    setCopyFailed(false);
+    setCopyError(null);
     if (selectedCell) detailRef.current?.showModal();
     else if (detailRef.current?.open) detailRef.current.close();
   }, [selectedCell]);
@@ -152,9 +156,9 @@ export function FilePreviewCsv({
     void copyTextToClipboard(cells.join("\t")).then(
       (ok) => {
         if (ok) toast.success(`Copied row ${rowNumber}`);
-        else toast.error("Could not copy row");
+        else toast.error(tr("Could not copy row.", "행을 복사하지 못했습니다."));
       },
-      () => toast.error("Could not copy row"),
+      (error) => toastError(error, tr("Could not copy row.", "행을 복사하지 못했습니다.")),
     );
   }, []);
 
@@ -450,9 +454,13 @@ export function FilePreviewCsv({
               <button
                 type="button"
                 onClick={() => {
+                  const message = tr(
+                    "Could not copy the cell. Select its contents to copy manually.",
+                    "셀을 복사하지 못했습니다. 내용을 선택해 직접 복사하세요.",
+                  );
                   void copyTextToClipboard(selectedCell.value).then(
-                    (copied) => setCopyFailed(!copied),
-                    () => setCopyFailed(true),
+                    (copied) => setCopyError(copied ? null : message),
+                    (error) => setCopyError({ text: message, detail: errorDetail(error) }),
                   );
                 }}
               >
@@ -462,9 +470,7 @@ export function FilePreviewCsv({
                 Close
               </button>
             </div>
-            {copyFailed && (
-              <p role="alert">Could not copy the cell. Select its contents to copy manually.</p>
-            )}
+            {copyError && <ErrorNote error={copyError} className="mt-2" />}
           </>
         )}
       </dialog>

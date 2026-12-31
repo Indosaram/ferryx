@@ -4,10 +4,14 @@ import type { RenderChatPaneArgs } from "./TerminalSplitView";
 import type { DesktopChatIdentity } from "../lib/desktopChat";
 import { desktopChatIdentity, desktopChatFileStagingTransport, desktopChatIpcTransport } from "../lib/desktopChatIpc";
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "../lib/desktopChatLane";
+import { openMachineSettings } from "../lib/browserExtensions";
 import { openExternal } from "../lib/externalLinks";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import { toIpcError } from "../lib/tauri";
+import { plainError, type PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import { ChatDensityProvider } from "../remote/chat/ChatDensityContext";
+import { ErrorNote } from "./ui/ErrorNote";
 
 export function LocalChatPane({
   leafId,
@@ -33,7 +37,7 @@ export function LocalChatPane({
   const chatSession = useMemo(() => (session.agentType || !agentType ? session : { ...session, agentType }), [session, agentType]);
   const { toolCallVisibility, announceLevel } = usePaneChatPreferences();
   const [identity, setIdentity] = useState<DesktopChatIdentity | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [attempt, setAttempt] = useState(0);
   const backendSessionId = chatSession.backendSessionId;
 
@@ -43,7 +47,11 @@ export function LocalChatPane({
     setError(null);
     void desktopChatIdentity().then(
       (value) => { if (current) setIdentity(value); },
-      (reason: unknown) => { if (current) setError(toIpcError(reason).message); },
+      (reason: unknown) => {
+        if (current) {
+          setError(plainError(toIpcError(reason), tr("Couldn't connect to this session.", "이 세션에 연결하지 못했습니다.")));
+        }
+      },
     );
     return () => { current = false; };
   }, [session.daemonEpoch, attempt]);
@@ -101,9 +109,9 @@ export function LocalChatPane({
 
   if (!identity) return (
     <section className="flex h-full flex-col items-center justify-center gap-3 p-6" aria-live="polite">
-      <p>{error ?? "Connecting to this session…"}</p>
-      {error ? <button type="button" onClick={() => setAttempt((value) => value + 1)}>Retry</button> : null}
-      <button type="button" onClick={onShowTerminal}>View terminal</button>
+      {error ? <ErrorNote error={error} /> : <p>{tr("Connecting to this session…", "이 세션에 연결하는 중…")}</p>}
+      {error ? <button type="button" onClick={() => setAttempt((value) => value + 1)}>{tr("Retry", "다시 시도")}</button> : null}
+      <button type="button" onClick={onShowTerminal}>{tr("View terminal", "터미널 보기")}</button>
     </section>
   );
   return (
@@ -115,6 +123,7 @@ export function LocalChatPane({
         active={active}
         onViewTerminal={onShowTerminal}
         onRestartPane={onRestartPane}
+        onOpenMachineSettings={openMachineSettings}
         identity={identity}
         transport={desktopChatIpcTransport}
         fileStaging={fileStaging}

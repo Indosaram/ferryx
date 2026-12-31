@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OPEN_SETTINGS_EVENT } from "../lib/browserExtensions";
 import type { TerminalSession } from "../lib/types";
-import { OUTAGE_NOTICE_GRACE_MS, TerminalPane } from "./TerminalPane";
+import { OUTAGE_NOTICE_GRACE_MS, PANE_RECONNECT_RETRY_DELAYS_MS, TerminalPane } from "./TerminalPane";
 
 vi.mock("./NativeTerminalPane", () => ({
   NativeTerminalPane: ({ session }: { session: TerminalSession }) => (
@@ -68,33 +69,72 @@ describe("TerminalPane docked status bar", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     };
     try {
-      render(<TerminalPane session={sshSession({ remoteConnectionState: "disconnected" })} active />);
+      render(
+        <TerminalPane
+          session={sshSession({
+            remoteConnectionState: "disconnected",
+            recoveryState: { phase: "blocked", reason: "PAIRED_HOST_UNAUTHORIZED" },
+          })}
+          active
+        />,
+      );
       const elapsed = screen.getByTestId("terminal-pane-outage-elapsed");
       act(() => { vi.advanceTimersByTime(2000); });
-      expect(elapsed).toHaveTextContent("for 2s");
+      expect(elapsed).toHaveTextContent("down 2s");
 
       act(() => setVisibility("hidden"));
       act(() => { vi.advanceTimersByTime(5000); });
-      expect(elapsed).toHaveTextContent("for 2s");
+      expect(elapsed).toHaveTextContent("down 2s");
 
       act(() => setVisibility("visible"));
-      expect(elapsed).toHaveTextContent("for 7s");
+      expect(elapsed).toHaveTextContent("down 7s");
     } finally {
       setVisibility("visible");
     }
   });
 
-  it("docks a recoverable disconnect at the top immediately and runs its primary action on Enter", () => {
+  it("says what an SSH computer's refusal can mean and leads to its settings", () => {
+    const opened = vi.fn();
+    window.addEventListener(OPEN_SETTINGS_EVENT, opened);
+    try {
+      render(<TerminalPane
+        session={sshSession({ remoteConnectionState: "disconnected", recoveryState: { phase: "blocked", reason: "auth_revoked" } })}
+        active
+        onRefreshSessionIdentity={vi.fn()}
+      />);
+      expect(screen.getByText(/security key changed/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Open machine settings" }));
+      expect((opened.mock.calls[0][0] as CustomEvent).detail).toMatchObject({ section: "remote" });
+    } finally {
+      window.removeEventListener(OPEN_SETTINGS_EVENT, opened);
+    }
+  });
+
+  it("docks a recoverable disconnect at the top immediately as reconnecting without Enter shortcut", () => {
+    const onAutoReconnect = vi.fn();
     const onReconnect = vi.fn();
-    render(<TerminalPane session={sshSession({ remoteConnectionState: "disconnected" })} active onReconnect={onReconnect} />);
+    render(
+      <TerminalPane
+        session={sshSession({ remoteConnectionState: "disconnected" })}
+        active
+        onAutoReconnect={onAutoReconnect}
+        onReconnect={onReconnect}
+      />,
+    );
     const bar = screen.getByTestId("terminal-pane-overlay");
 
     expect(bar).toHaveAttribute("data-pane-status-edge", "top");
-    expect(bar).toHaveAttribute("aria-keyshortcuts", "Enter");
+    expect(bar).not.toHaveAttribute("aria-keyshortcuts");
+    expect(bar).toHaveTextContent("Reconnecting...");
     expect(bar.querySelector("time")).toBeNull();
 
     fireEvent.keyDown(screen.getByTestId("native-terminal"), { key: "Enter" });
-    expect(onReconnect).toHaveBeenCalledWith("pane");
+    expect(onAutoReconnect).not.toHaveBeenCalled();
+    expect(onReconnect).not.toHaveBeenCalled();
+
+    act(() => { vi.advanceTimersByTime(PANE_RECONNECT_RETRY_DELAYS_MS[0]); });
+    expect(onAutoReconnect).toHaveBeenCalledWith("pane");
+    expect(onReconnect).not.toHaveBeenCalled();
   });
 
   it("keeps a final exit docked on the same top edge with its exit time, and Enter opens a new shell", () => {
@@ -145,18 +185,18 @@ describe("TerminalPane docked status bar", () => {
     }
     vi.stubGlobal("MutationObserver", RecordingMutationObserver);
     try {
-      const disconnected = sshSession({ remoteConnectionState: "disconnected" });
-      const view = render(<TerminalPane session={disconnected} active />);
+      const exited = { ...sshSession({ workspaceId: "ws-local" }), lifecycle: "exited" as const };
+      const view = render(<TerminalPane session={exited} active />);
       const bar = screen.getByTestId("terminal-pane-overlay");
 
       expect(observedTargets).toHaveLength(0);
       expect(bar).not.toHaveAttribute("aria-keyshortcuts");
 
-      view.rerender(<TerminalPane session={disconnected} active onReconnect={vi.fn()} />);
+      view.rerender(<TerminalPane session={exited} active onOpenNewShell={vi.fn()} />);
       expect(bar).toHaveAttribute("aria-keyshortcuts", "Enter");
       expect(observedTargets).toHaveLength(0);
 
-      view.rerender(<TerminalPane session={disconnected} active />);
+      view.rerender(<TerminalPane session={exited} active />);
       expect(bar).not.toHaveAttribute("aria-keyshortcuts");
       expect(observedTargets).toHaveLength(0);
     } finally {
@@ -194,6 +234,7 @@ describe("TerminalPane docked status bar", () => {
   });
 
   it("holds the status bar off screen during a brief disconnect of a previously live paired pane", () => {
+    const onAutoReconnect = vi.fn();
     const onReconnect = vi.fn();
     const pairedLive = sshSession({
       workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
@@ -201,7 +242,7 @@ describe("TerminalPane docked status bar", () => {
       remoteConnectionState: "connected",
       remoteGeneration: 1,
     });
-    const view = render(<TerminalPane session={pairedLive} active onReconnect={onReconnect} />);
+    const view = render(<TerminalPane session={pairedLive} active onAutoReconnect={onAutoReconnect} onReconnect={onReconnect} />);
     expect(screen.queryByTestId("terminal-pane-overlay")).toBeNull();
 
     // Brief disconnect within grace window leaves viewport top unchanged (no SIGWINCH) and does not intercept Enter.
@@ -214,6 +255,7 @@ describe("TerminalPane docked status bar", () => {
           remoteFailure: { kind: "disconnected", message: "OWNER_UNAVAILABLE" },
         }}
         active
+        onAutoReconnect={onAutoReconnect}
         onReconnect={onReconnect}
       />,
     );
@@ -224,6 +266,7 @@ describe("TerminalPane docked status bar", () => {
     expect(bar).not.toHaveAttribute("aria-keyshortcuts");
     expect(viewport).toHaveStyle({ top: "0px", bottom: "0px" });
     fireEvent.keyDown(screen.getByTestId("native-terminal"), { key: "Enter" });
+    expect(onAutoReconnect).not.toHaveBeenCalled();
     expect(onReconnect).not.toHaveBeenCalled();
 
     // Recovery inside the grace window clears the notice without ever docking.
@@ -232,17 +275,19 @@ describe("TerminalPane docked status bar", () => {
       <TerminalPane
         session={{ ...pairedLive, remoteConnectionState: "connected", remoteGeneration: 2 }}
         active
+        onAutoReconnect={onAutoReconnect}
         onReconnect={onReconnect}
       />,
     );
     expect(screen.queryByTestId("terminal-pane-overlay")).toBeNull();
     expect(viewport).toHaveStyle({ top: "0px", bottom: "0px" });
 
-    // A disconnect that outlives the grace window docks at the top and restores Enter-to-Reconnect.
+    // A disconnect that outlives the grace window docks at the top as reconnecting and auto-retries.
     view.rerender(
       <TerminalPane
         session={{ ...pairedLive, remoteConnectionState: "disconnected", remoteGeneration: 0 }}
         active
+        onAutoReconnect={onAutoReconnect}
         onReconnect={onReconnect}
       />,
     );
@@ -250,11 +295,16 @@ describe("TerminalPane docked status bar", () => {
     act(() => { vi.advanceTimersByTime(OUTAGE_NOTICE_GRACE_MS); });
     const dockedBar = screen.getByTestId("terminal-pane-overlay");
     expect(dockedBar).toHaveAttribute("data-pane-status-bar", "docked");
-    expect(dockedBar).toHaveAttribute("aria-keyshortcuts", "Enter");
+    expect(dockedBar).not.toHaveAttribute("aria-keyshortcuts");
     expect(viewport).toHaveStyle({ top: "36px", bottom: "0px" });
 
     fireEvent.keyDown(screen.getByTestId("native-terminal"), { key: "Enter" });
-    expect(onReconnect).toHaveBeenCalledExactlyOnceWith("pane");
+    expect(onAutoReconnect).not.toHaveBeenCalled();
+    expect(onReconnect).not.toHaveBeenCalled();
+
+    act(() => { vi.advanceTimersByTime(PANE_RECONNECT_RETRY_DELAYS_MS[0] - OUTAGE_NOTICE_GRACE_MS); });
+    expect(onAutoReconnect).toHaveBeenCalledExactlyOnceWith("pane");
+    expect(onReconnect).not.toHaveBeenCalled();
 
     // Once already docked, transitioning through blocked back to disconnected does not re-hide the bar.
     view.rerender(
@@ -273,6 +323,7 @@ describe("TerminalPane docked status bar", () => {
       <TerminalPane
         session={{ ...pairedLive, remoteConnectionState: "disconnected", recoveryState: null }}
         active
+        onAutoReconnect={onAutoReconnect}
         onReconnect={onReconnect}
       />,
     );
@@ -422,7 +473,13 @@ describe("TerminalPane docked status bar", () => {
       vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
         return this.tagName === "KBD" ? new DOMRect(0, top, 30, 16) : new DOMRect(0, 0, 600, 36);
       });
-      render(<TerminalPane session={sshSession({ remoteConnectionState: "disconnected" })} active onReconnect={vi.fn()} />);
+      render(
+        <TerminalPane
+          session={{ ...sshSession({ workspaceId: "ws-local" }), lifecycle: "exited" }}
+          active
+          onOpenNewShell={vi.fn()}
+        />,
+      );
       expect(screen.getByText("Enter").style.display).toBe(display);
     },
   );

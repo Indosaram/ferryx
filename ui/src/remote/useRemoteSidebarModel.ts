@@ -12,7 +12,8 @@ import { loadRemoteSidebar, SIDEBAR_OFFLINE, type RemoteSidebarResult, type Side
 import { normalizeRemotePath, type RemoteSessionInventory, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { LaneLifecycleModel } from "../lib/sidebarPersistence";
 import { isResyncBoundaryFrame } from "./remoteSupervisor";
-import { HOST_UNKNOWN, isHostUnknownError, userFacingError } from "./userFacingError";
+import { HOST_UNKNOWN, isHostUnknownError, userFacingError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import { applyLaneLifecycleModel, parsePanelFrame } from "./supervisorPanel/panelModel";
 
 export const SIDEBAR_CHANGED_FRAME = "sidebarChanged";
@@ -60,12 +61,17 @@ export type RemoteSidebarSection = {
 
 type Settled = Pick<RemoteSidebarSection, "state" | "model" | "error">;
 
-const UNREACHABLE_ERROR = { code: SIDEBAR_OFFLINE, message: "This computer is not reachable" } as const;
+function unreachableError(): { code: string; message: string } {
+  return {
+    code: SIDEBAR_OFFLINE,
+    message: tr("This computer is not reachable", "이 컴퓨터에 연결할 수 없습니다."),
+  };
+}
 
 /** A machine with no open connection: never fetched, so its state comes from presence alone. */
 function unconnected(machine: RemoteSidebarMachine, previous: Settled | undefined): Settled {
   const model = previous?.model ?? machine.fallback ?? null;
-  if (machine.unreachable) return { state: "offline", model, error: UNREACHABLE_ERROR };
+  if (machine.unreachable) return { state: "offline", model, error: unreachableError() };
   return model ? { state: "disconnected", model, error: null } : { state: "loading", model: null, error: null };
 }
 

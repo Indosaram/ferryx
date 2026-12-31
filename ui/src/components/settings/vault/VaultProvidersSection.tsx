@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
 
+import { ErrorNote } from "../../ui/ErrorNote";
 import { Input } from "../../ui/input";
-import { AlertText, MicroButton } from "../primitives";
+import { MicroButton } from "../primitives";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
 import {
   connectVaultProvider,
-  describeVaultError,
   disconnectVaultProvider,
+  extractVaultError,
   listVaultProviders,
   lockBitwarden,
   unlockBitwarden,
   type VaultProvider,
 } from "../../../lib/vault";
+import { tr } from "../../../mail/app/i18n/language";
 import { VAULT_PROVIDER_LABEL } from "./VaultItemFields";
 
 const PROGRAM = { onepassword: "op", bitwarden: "bw" } as const;
@@ -21,10 +24,13 @@ export function VaultProvidersSection() {
   const [loading, setLoading] = useState(true);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   const load = useCallback(
-    () => listVaultProviders().then(setProviders, (failure: unknown) => setError(describeVaultError(failure))),
+    () =>
+      listVaultProviders().then(setProviders, (failure: unknown) =>
+        setError(providerError(failure, tr("Couldn't load password managers.", "비밀번호 관리자 목록을 불러오지 못했습니다."))),
+      ),
     [],
   );
 
@@ -33,12 +39,12 @@ export function VaultProvidersSection() {
     return () => setPassword("");
   }, [load]);
 
-  const run = (action: () => Promise<void>) => {
+  const run = (action: () => Promise<void>, lead: string) => {
     if (busy) return;
     setBusy(true);
     setError(null);
     void action()
-      .then(load, (failure: unknown) => setError(describeVaultError(failure)))
+      .then(load, (failure: unknown) => setError(providerError(failure, lead)))
       .finally(() => {
         setPassword("");
         setBusy(false);
@@ -68,7 +74,12 @@ export function VaultProvidersSection() {
                   type="button"
                   variant="outline"
                   disabled={busy}
-                  onClick={() => run(() => disconnectVaultProvider(provider.kind))}
+                  onClick={() =>
+                    run(
+                      () => disconnectVaultProvider(provider.kind),
+                      tr("Couldn't disconnect the password manager.", "비밀번호 관리자 연결을 해제하지 못했습니다."),
+                    )
+                  }
                 >
                   Disconnect
                 </MicroButton>
@@ -76,14 +87,26 @@ export function VaultProvidersSection() {
                 <MicroButton
                   type="button"
                   disabled={busy || !provider.availablePath}
-                  onClick={() => run(() => connectVaultProvider(provider.kind))}
+                  onClick={() =>
+                    run(
+                      () => connectVaultProvider(provider.kind),
+                      tr("Couldn't connect the password manager.", "비밀번호 관리자를 연결하지 못했습니다."),
+                    )
+                  }
                 >
                   Connect
                 </MicroButton>
               )}
             </div>
             {provider.connected && provider.unlocked === true ? (
-              <MicroButton type="button" variant="outline" disabled={busy} onClick={() => run(lockBitwarden)}>
+              <MicroButton
+                type="button"
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  run(lockBitwarden, tr("Couldn't lock Bitwarden.", "Bitwarden을 잠그지 못했습니다."))
+                }
+              >
                 Lock
               </MicroButton>
             ) : null}
@@ -92,7 +115,10 @@ export function VaultProvidersSection() {
                 className="flex flex-wrap gap-2"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  run(() => unlockBitwarden(password));
+                  run(
+                    () => unlockBitwarden(password),
+                    tr("Couldn't unlock Bitwarden.", "Bitwarden 잠금을 해제하지 못했습니다."),
+                  );
                 }}
               >
                 <Input
@@ -112,9 +138,36 @@ export function VaultProvidersSection() {
           </div>
         ))}
       </div>
-      {error ? <AlertText>{error}</AlertText> : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
+}
+
+function providerError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "PROVIDER_LOCKED":
+      return {
+        text: tr("Unlock the password manager first.", "먼저 비밀번호 관리자의 잠금을 해제하세요."),
+        detail: errorDetail(failure),
+      };
+    case "NOT_CONNECTED":
+      return {
+        text: tr("Connect the password manager first.", "먼저 비밀번호 관리자를 연결하세요."),
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }
 
 function describeState(provider: VaultProvider): string {

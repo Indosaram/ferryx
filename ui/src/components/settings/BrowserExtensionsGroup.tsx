@@ -22,27 +22,52 @@ import {
   supportedBrowserProfiles,
   useBrowserSettings,
 } from "../../lib/browserSettings";
-import { extractBrowserErrorCode } from "../../lib/browserTauri";
 import { isStructuredIpcError } from "../../lib/tauri";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
+import { ErrorNote } from "../ui/ErrorNote";
 import { IconButton } from "../ui/IconButton";
 import { Select, SelectContent, SelectItem, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
-import { AlertText, FieldSelectTrigger, MicroButton, SettingRow, SettingsGroup } from "./primitives";
+import { FieldSelectTrigger, MicroButton, SettingRow, SettingsGroup } from "./primitives";
 
 type ExtensionChange = { kind: "enabled"; enabled: boolean } | { kind: "pinned"; pinned: boolean } | { kind: "remove" };
 
-function failureMessage(failure: unknown): string {
-  if (isStructuredIpcError(failure) && failure.message.trim()) return failure.message.trim();
-  return "Extensions could not be loaded";
+function failureMessage(failure: unknown): PlainError {
+  return plainError(failure, tr("Couldn't load extensions.", "확장 프로그램을 불러오지 못했습니다."));
 }
 
-function changeFailure(failure: unknown): { message: string; reason: string | null } {
-  if (isStructuredIpcError(failure)) {
-    const reason = typeof failure.details?.reason === "string" ? failure.details.reason : null;
-    if (reason === "cancelled") return { message: "Removal was cancelled", reason };
-    return { message: failure.message.trim() || failure.code, reason };
+function changeLead(kind: ExtensionChange["kind"]): string {
+  switch (kind) {
+    case "enabled":
+      return tr("Couldn't update that extension.", "확장 프로그램 상태를 변경하지 못했습니다.");
+    case "pinned":
+      return tr("Couldn't update toolbar pinning for that extension.", "확장 프로그램 고정 상태를 변경하지 못했습니다.");
+    case "remove":
+      return tr("Couldn't remove that extension.", "확장 프로그램을 제거하지 못했습니다.");
   }
-  return { message: extractBrowserErrorCode(failure), reason: null };
+}
+
+function changeFailure(failure: unknown, kind: ExtensionChange["kind"]): { error: PlainError; reason: string | null } {
+  const reason = isStructuredIpcError(failure) && typeof failure.details?.reason === "string"
+    ? failure.details.reason
+    : null;
+  if (reason === "cancelled") {
+    return {
+      error: { text: tr("Removal was cancelled.", "제거가 취소되었습니다."), detail: errorDetail(failure) },
+      reason,
+    };
+  }
+  if (reason === "engineNotInstalled") {
+    return {
+      error: {
+        text: tr("Install the Chromium engine first to manage extensions.", "확장 프로그램을 관리하려면 먼저 Chromium 엔진을 설치하세요."),
+        detail: errorDetail(failure),
+      },
+      reason,
+    };
+  }
+  return { error: plainError(failure, changeLead(kind)), reason };
 }
 
 function focusEngineInstall(): void {
@@ -61,7 +86,7 @@ function ExtensionRow({
 }: {
   extension: InstalledExtension;
   busy: boolean;
-  error: { message: string; reason: string | null } | null;
+  error: { error: PlainError; reason: string | null } | null;
   onOpen: (page: BrowserExtensionPage) => void;
   onChange: (change: ExtensionChange) => void;
 }) {
@@ -189,13 +214,13 @@ function ExtensionRow({
       ) : null}
 
       {error ? (
-        <AlertText
+        <div
           className="mt-2"
           data-testid="browser-extension-error"
           data-reason={error.reason ?? undefined}
         >
-          {error.message}
-        </AlertText>
+          <ErrorNote error={error.error} className="text-[13px]" />
+        </div>
       ) : null}
     </div>
   );
@@ -214,11 +239,11 @@ export function BrowserExtensionsGroup() {
 
   const [listing, setListing] = useState<BrowserExtensionListing | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [openError, setOpenError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
+  const [openError, setOpenError] = useState<PlainError | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [rowErrors, setRowErrors] = useState<Record<string, { message: string; reason: string | null }>>({});
+  const [rowErrors, setRowErrors] = useState<Record<string, { error: PlainError; reason: string | null }>>({});
 
   useEffect(() => {
     let cancelled = false;
@@ -274,7 +299,7 @@ export function BrowserExtensionsGroup() {
       setOpenError(null);
       void openBrowserExtensionPage(page, activeProfileId).catch((failure: unknown) => {
         setOpenError(
-          isStructuredIpcError(failure) && failure.message.trim() ? failure.message.trim() : extractBrowserErrorCode(failure),
+          plainError(failure, tr("Couldn't open the extension page.", "확장 프로그램 페이지를 열지 못했습니다.")),
         );
       });
     },
@@ -302,7 +327,7 @@ export function BrowserExtensionsGroup() {
             if (fresh.profile === profile) setListing(fresh);
           },
           (failure: unknown) => {
-            setRowErrors((errors) => ({ ...errors, [extensionId]: changeFailure(failure) }));
+            setRowErrors((errors) => ({ ...errors, [extensionId]: changeFailure(failure, next.kind) }));
           },
         )
         .finally(() => {
@@ -374,11 +399,10 @@ export function BrowserExtensionsGroup() {
 
       {error ? (
         <div
-          role="alert"
           className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2"
         >
           <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />
-          <p className="min-w-0 text-[13px] text-foreground" data-testid="browser-extensions-error">{error}</p>
+          <ErrorNote error={error} className="text-[13px] text-foreground" data-testid="browser-extensions-error" />
         </div>
       ) : null}
 
@@ -436,9 +460,7 @@ export function BrowserExtensionsGroup() {
       ) : null}
 
       {openError ? (
-        <AlertText className="mt-2" data-testid="browser-extensions-open-error">
-          {openError}
-        </AlertText>
+        <ErrorNote error={openError} className="mt-2 text-[13px]" data-testid="browser-extensions-open-error" />
       ) : null}
       </SettingsGroup>
     </div>

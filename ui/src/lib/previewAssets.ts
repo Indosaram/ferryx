@@ -3,7 +3,9 @@
  * `ReadAsset` (desktop command, phone ranged read). A reference travels as written, with the
  * chain of stylesheets that led to it; the host reads the parent files itself and decides.
  */
+import { tr } from "../mail/app/i18n/language";
 import { previewAnchorId } from "./previewMarkdown";
+import { userFacingError } from "./userFacingError";
 
 export type AssetData = { readonly mediaType: string; readonly bytes: Uint8Array };
 export type ReadAsset = (chain: readonly string[], signal: AbortSignal) => Promise<AssetData>;
@@ -82,12 +84,14 @@ export function createAssetLoader(read: ReadAsset): AssetLoader {
     let pending = cache.get(key);
     if (pending) return pending;
     if (cache.size >= ASSET_LIMITS.count) {
-      return Promise.reject(new AssetSkipped(`over the ${ASSET_LIMITS.count} asset limit`));
+      return Promise.reject(
+        new AssetSkipped(tr(`over the ${ASSET_LIMITS.count} asset limit`, `리소스 한도(${ASSET_LIMITS.count}개)를 초과했습니다`)),
+      );
     }
     pending = read(chain, controller.signal).then((asset) => {
-      if (asset.bytes.length > ASSET_LIMITS.fileBytes) throw new AssetSkipped("file is too large");
+      if (asset.bytes.length > ASSET_LIMITS.fileBytes) throw new AssetSkipped(tr("file is too large", "파일이 너무 큽니다"));
       if (total + asset.bytes.length > ASSET_LIMITS.totalBytes) {
-        throw new AssetSkipped("document assets are too large in total");
+        throw new AssetSkipped(tr("document assets are too large in total", "문서 리소스 전체 크기가 너무 큽니다"));
       }
       total += asset.bytes.length;
       return asset;
@@ -118,11 +122,6 @@ export function createAssetLoader(read: ReadAsset): AssetLoader {
 }
 
 export function assetFailureReason(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
-  if (typeof error === "object" && error !== null) {
-    const { message, code } = error as { message?: unknown; code?: unknown };
-    if (typeof message === "string" && message) return message;
-    if (typeof code === "string" && code) return code;
-  }
-  return "unavailable";
+  if (error instanceof AssetSkipped && error.message) return error.message;
+  return userFacingError(error);
 }

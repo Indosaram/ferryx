@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BrowserMediaCaptureIndicator, BrowserPermissionPrompts } from "./BrowserPermissionPrompt";
@@ -108,8 +108,10 @@ describe("BrowserPermissionPrompts", () => {
     fire("browser_permission_prompt", cameraPrompt);
     fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("An internal browser error occurred.");
-    expect(alert).not.toHaveTextContent("INTERNAL_ERROR");
+    const visible = alert.querySelector(":scope > span");
+    expect(visible).toHaveTextContent("An internal browser error occurred.");
+    expect(visible).not.toHaveTextContent("INTERNAL_ERROR");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("INTERNAL_ERROR: gone");
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByRole("alert")).toBeNull();
   });

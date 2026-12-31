@@ -5,7 +5,7 @@ import { TestProviders } from "../../../test/mocks";
 import * as api from "../../../api";
 // The Toast module exports no `toast`; the mocked `useToast` hands this one to every caller.
 const { toast } = vi.hoisted(() => ({ toast: vi.fn<(kind: string, message: string) => void>() }));
-vi.mock("../../ui/Toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("../../ui/Toast", async (importOriginal) => ({ ...await importOriginal<typeof import("../../ui/Toast")>(), useToast: () => ({ toast }) }));
 vi.mock("../../../api", () => ({
  listSignatures: vi.fn().mockResolvedValue([]), listTemplates: vi.fn().mockResolvedValue([]),
  deleteEmail: vi.fn().mockResolvedValue(undefined),

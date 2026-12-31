@@ -31,9 +31,11 @@ import {
   setAgentIntegration,
   type AgentDetection,
 } from "../../lib/tauri";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { localized, tr } from "../../mail/app/i18n/language";
 import { useModalDialog } from "../useModalDialog";
-import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Select, SelectContent, SelectItem, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -148,12 +150,20 @@ function AgentIcon({ name, className }: { name: string; className?: string }) {
   );
 }
 
-const VALIDATION_MESSAGES: Record<CustomAgentValidationError, string> = {
-  "empty-name": "Enter a name for the agent.",
-  "empty-command": "Enter the command Ferryx should run.",
-  "reserved-name": "That name is reserved for a built-in agent.",
-  "duplicate-name": "A custom agent with that name already exists.",
-};
+const VALIDATION_MESSAGES: Record<CustomAgentValidationError, string> = localized({
+  en: {
+    "empty-name": "Enter a name for the agent.",
+    "empty-command": "Enter the command Ferryx should run.",
+    "reserved-name": "That name is reserved for a built-in agent.",
+    "duplicate-name": "A custom agent with that name already exists.",
+  },
+  ko: {
+    "empty-name": "에이전트 이름을 입력해 주세요.",
+    "empty-command": "Ferryx가 실행할 명령을 입력해 주세요.",
+    "reserved-name": "기본 에이전트에 예약된 이름입니다.",
+    "duplicate-name": "같은 이름의 사용자 지정 에이전트가 이미 있습니다.",
+  },
+});
 
 type CustomAgentDraft = {
   name: string;
@@ -171,14 +181,6 @@ function ipcErrorCode(error: unknown): string | null {
     return typeof code === "string" ? code : null;
   }
   return null;
-}
-
-function ipcErrorMessage(error: unknown, fallback: string): string {
-  if (typeof error === "object" && error !== null && "message" in error) {
-    const message = (error as { message: unknown }).message;
-    if (typeof message === "string" && message) return message;
-  }
-  return fallback;
 }
 
 function GuardSelect<T extends string>({
@@ -214,13 +216,13 @@ function GuardSelect<T extends string>({
 function CommandGuardRows({ active }: { active: boolean }) {
   const [guard, setGuard] = useState<AgentGuardSettings | null>(null);
   const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [problem, setProblem] = useState<PlainError | string | null>(null);
 
-  const report = (err: unknown, fallback: string) =>
+  const report = (err: unknown, lead: string) =>
     setProblem(
       ipcErrorCode(err) === DAEMON_UPGRADE_REQUIRED
-        ? "Available after Ferryx restarts"
-        : ipcErrorMessage(err, fallback),
+        ? tr("Available after Ferryx restarts", "Ferryx를 다시 시작한 뒤 사용할 수 있습니다.")
+        : plainError(err, lead),
     );
 
   useEffect(() => {
@@ -230,7 +232,12 @@ function CommandGuardRows({ active }: { active: boolean }) {
         if (current) setGuard(settings);
       })
       .catch((err: unknown) => {
-        if (current) report(err, "Failed to read the command guard settings");
+        if (current) {
+          report(
+            err,
+            tr("Couldn't read the command guard settings.", "명령 보호 설정을 불러오지 못했습니다."),
+          );
+        }
       });
     return () => {
       current = false;
@@ -246,7 +253,10 @@ function CommandGuardRows({ active }: { active: boolean }) {
       setGuard(await setAgentGuard(next));
     } catch (err) {
       setGuard(previous);
-      report(err, "Failed to update the command guard settings");
+      report(
+        err,
+        tr("Couldn't update the command guard settings.", "명령 보호 설정을 변경하지 못했습니다."),
+      );
     } finally {
       setBusy(false);
     }
@@ -262,11 +272,7 @@ function CommandGuardRows({ active }: { active: boolean }) {
             Checks shell commands before an agent runs them, such as deleting files outside the
             project. Enforce blocks them or asks you first in Claude Code; other agents only get a
             warning. Changes apply to open panes too.
-            {problem ? (
-              <span role="alert" className="mt-1 block text-destructive">
-                {problem}
-              </span>
-            ) : null}
+            {problem ? <ErrorNote error={problem} className="mt-1 text-[13px]" /> : null}
           </>
         }
       >
@@ -301,7 +307,7 @@ function RemoveAgentIntegrationDialog({
   onConfirm,
 }: {
   busy: boolean;
-  error: string | null;
+  error: PlainError | null;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -332,9 +338,10 @@ function RemoveAgentIntegrationDialog({
             modified after installation are kept.
           </p>
           {error ? (
-            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[13px] text-destructive">
-              {error}
-            </div>
+            <ErrorNote
+              error={error}
+              className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[13px]"
+            />
           ) : null}
           <div className="flex justify-end gap-2">
             <button
@@ -364,7 +371,7 @@ export function AgentsSection() {
   const [settings, setSettings] = useState<AgentSettings>(loadAgentSettings);
   const [detections, setDetections] = useState<AgentDetection[]>([]);
   const [refreshing, setRefreshing] = useState(false);
-  const [detectionError, setDetectionError] = useState<string | null>(null);
+  const [detectionError, setDetectionError] = useState<PlainError | null>(null);
   const [expandedAgents, setExpandedAgents] = useState<Record<string, boolean>>({});
   const [draft, setDraft] = useState<CustomAgentDraft | null>(null);
   const [editingName, setEditingName] = useState<string | null>(null);
@@ -372,10 +379,10 @@ export function AgentsSection() {
   const [integrationEnabled, setIntegrationEnabled] = useState<boolean | null>(null);
   const [integrationBusy, setIntegrationBusy] = useState(false);
   const [integrationRestartNote, setIntegrationRestartNote] = useState(false);
-  const [integrationError, setIntegrationError] = useState<string | null>(null);
+  const [integrationError, setIntegrationError] = useState<PlainError | null>(null);
   const [removeDialogOpen, setRemoveDialogOpen] = useState(false);
   const [removeBusy, setRemoveBusy] = useState(false);
-  const [removeError, setRemoveError] = useState<string | null>(null);
+  const [removeError, setRemoveError] = useState<PlainError | null>(null);
   const [removeSummary, setRemoveSummary] = useState<string | null>(null);
 
   const targetKey = useMemo(() => detectionTargets(settings).join("\u0000"), [settings]);
@@ -388,7 +395,9 @@ export function AgentsSection() {
       setDetections(results);
     } catch (err) {
       // Keep the last successful detection results when refresh fails.
-      setDetectionError(err instanceof Error ? err.message : "Failed to detect installed agents");
+      setDetectionError(
+        plainError(err, tr("Couldn't check installed agents.", "설치된 에이전트를 확인하지 못했습니다.")),
+      );
     } finally {
       if (manual) setRefreshing(false);
     }
@@ -409,7 +418,15 @@ export function AgentsSection() {
         if (ipcErrorCode(err) === DAEMON_UPGRADE_REQUIRED) {
           setIntegrationRestartNote(true);
         } else {
-          setIntegrationError(ipcErrorMessage(err, "Failed to read agent state integration"));
+          setIntegrationError(
+            plainError(
+              err,
+              tr(
+                "Couldn't read agent state integration.",
+                "에이전트 상태 연동 설정을 불러오지 못했습니다.",
+              ),
+            ),
+          );
         }
       });
     return () => {
@@ -431,7 +448,15 @@ export function AgentsSection() {
         setIntegrationRestartNote(true);
       } else {
         setIntegrationEnabled(previous);
-        setIntegrationError(ipcErrorMessage(err, "Failed to update agent state integration"));
+        setIntegrationError(
+          plainError(
+            err,
+            tr(
+              "Couldn't update agent state integration.",
+              "에이전트 상태 연동 설정을 변경하지 못했습니다.",
+            ),
+          ),
+        );
       }
     } finally {
       setIntegrationBusy(false);
@@ -449,7 +474,9 @@ export function AgentsSection() {
       );
       setRemoveDialogOpen(false);
     } catch (err) {
-      setRemoveError(ipcErrorMessage(err, "Failed to remove agent integration"));
+      setRemoveError(
+        plainError(err, tr("Couldn't remove agent integration.", "에이전트 연동을 제거하지 못했습니다.")),
+      );
     } finally {
       setRemoveBusy(false);
     }
@@ -581,9 +608,7 @@ export function AgentsSection() {
                 </span>
               ) : null}
               {integrationError ? (
-                <span role="alert" className="mt-1 block text-destructive">
-                  {integrationError}
-                </span>
+                <ErrorNote error={integrationError} className="mt-1 text-[13px]" />
               ) : null}
               {removeSummary ? (
                 <span data-testid="agent-integration-remove-summary" className="mt-1 block text-foreground">
@@ -650,13 +675,10 @@ export function AgentsSection() {
         </div>
 
         {detectionError ? (
-          <Alert
-            variant="destructive"
-            className="mb-3 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
-          >
+          <div className="mb-3 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px] text-destructive">
             <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-            <AlertDescription className="text-[13px] leading-normal">{detectionError}</AlertDescription>
-          </Alert>
+            <ErrorNote error={detectionError} className="flex-1 text-[13px] leading-normal" />
+          </div>
         ) : null}
 
         <div className="divide-y divide-border border-y border-border">
@@ -928,15 +950,10 @@ export function AgentsSection() {
             </div>
 
             {draftError ? (
-              <Alert
-                variant="destructive"
-                className="flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
-              >
+              <div className="flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px] text-destructive">
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-                <AlertDescription className="text-[13px] leading-normal">
-                  {draftError}
-                </AlertDescription>
-              </Alert>
+                <ErrorNote error={draftError} className="flex-1 text-[13px] leading-normal" />
+              </div>
             ) : null}
 
             <div className="flex items-center justify-between gap-2">

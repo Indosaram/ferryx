@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { extractBrowserErrorCode } from "../../lib/browserTauri";
 import {
   describeGrantTarget,
   describeScopes,
@@ -11,19 +10,24 @@ import {
   setBrowserAgentSettings,
   type BrowserAgentOverview,
 } from "../../lib/browserAgent";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Switch } from "../ui/switch";
-import { AlertText, MicroButton, SettingRow, SettingsGroup } from "./primitives";
+import { MicroButton, SettingRow, SettingsGroup } from "./primitives";
 import { BrowserMcpRegistrationSection } from "./BrowserMcpRegistrationSection";
 
 /** Settings > Browser > Agent access: paired controllers, their site grants, and revocation. */
 export function BrowserAgentAccessGroup() {
   const [overview, setOverview] = useState<BrowserAgentOverview | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   const refresh = useCallback(
     () =>
-      getBrowserAgentOverview().then(setOverview, (failure: unknown) => setError(extractBrowserErrorCode(failure))),
+      getBrowserAgentOverview().then(setOverview, (failure: unknown) =>
+        setError(plainError(failure, tr("Couldn't load agent access settings.", "에이전트 접근 설정을 불러오지 못했습니다."))),
+      ),
     [],
   );
 
@@ -35,11 +39,11 @@ export function BrowserAgentAccessGroup() {
     };
   }, [refresh]);
 
-  const run = (action: () => Promise<unknown>) => {
+  const run = (action: () => Promise<unknown>, lead: string) => {
     setBusy(true);
     setError(null);
     void action()
-      .then(refresh, (failure: unknown) => setError(extractBrowserErrorCode(failure)))
+      .then(refresh, (failure: unknown) => setError(plainError(failure, lead)))
       .finally(() => setBusy(false));
   };
 
@@ -54,7 +58,12 @@ export function BrowserAgentAccessGroup() {
           aria-label="Require paired agents"
           checked={overview?.settings.requirePairing ?? true}
           disabled={busy || overview === null}
-          onCheckedChange={(checked) => run(() => setBrowserAgentSettings({ requirePairing: checked }))}
+          onCheckedChange={(checked) =>
+            run(
+              () => setBrowserAgentSettings({ requirePairing: checked }),
+              tr("Couldn't update agent pairing setting.", "에이전트 페어링 설정을 변경하지 못했습니다."),
+            )
+          }
         />
       </SettingRow>
       {controllers.length === 0 ? (
@@ -70,7 +79,12 @@ export function BrowserAgentAccessGroup() {
                 type="button"
                 variant="outline"
                 disabled={busy}
-                onClick={() => run(() => revokeBrowserAgent(controller.id))}
+                onClick={() =>
+                  run(
+                    () => revokeBrowserAgent(controller.id),
+                    tr("Couldn't remove that agent.", "해당 에이전트를 제거하지 못했습니다."),
+                  )
+                }
                 aria-label={`Remove ${controller.label}`}
               >
                 Remove
@@ -115,7 +129,12 @@ export function BrowserAgentAccessGroup() {
                         type="button"
                         variant="ghost"
                         disabled={busy}
-                        onClick={() => run(() => revokeBrowserAgent(controller.id, grant.origin))}
+                        onClick={() =>
+                          run(
+                            () => revokeBrowserAgent(controller.id, grant.origin),
+                            tr("Couldn't revoke site access.", "사이트 접근 권한을 취소하지 못했습니다."),
+                          )
+                        }
                         aria-label={`Revoke ${target} for ${controller.label}`}
                       >
                         Revoke access
@@ -129,9 +148,7 @@ export function BrowserAgentAccessGroup() {
         ))
       )}
       {error ? (
-        <AlertText className="px-3 pb-2">
-          {error}
-        </AlertText>
+        <ErrorNote error={error} className="px-3 pb-2 text-[13px]" />
       ) : null}
       <BrowserMcpRegistrationSection />
     </SettingsGroup>

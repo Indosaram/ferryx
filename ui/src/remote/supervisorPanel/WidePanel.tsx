@@ -83,7 +83,7 @@ export function WidePanel({
 
   let body: ReactNode;
   if (state.kind === "reconnecting") {
-    body = <SupervisorReconnecting fill />;
+    body = <SupervisorReconnecting fill error={state.error} onOpenMachines={null} />;
   } else if (state.kind !== "ready") {
     body = (
       <p data-testid="wide-panel-status" role="status" className="text-muted-foreground">

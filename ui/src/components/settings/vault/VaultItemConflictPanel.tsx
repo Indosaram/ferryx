@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Eye, EyeOff } from "lucide-react";
 
-import { AlertText, MicroButton } from "../primitives";
+import { MicroButton } from "../primitives";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
+import { tr } from "../../../mail/app/i18n/language";
+import { ErrorNote } from "../../ui/ErrorNote";
 import {
   extractVaultError,
   resolveVaultItem,
@@ -25,7 +28,7 @@ export type VaultItemConflictPanelProps = {
   versions: VaultItemVersionSummary[];
   deviceNames?: Record<string, string>;
   onResolved: (outcome: VaultResolveOutcome, mode: VaultResolveMode) => void;
-  onError?: (error: string) => void;
+  onError?: (error: PlainError) => void;
 };
 
 /**
@@ -48,7 +51,7 @@ export function VaultItemConflictPanel({
   const [busyMode, setBusyMode] = useState<string | null>(null);
   const [revealing, setRevealing] = useState(false);
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     if (revealedSecret === null) return;
@@ -78,9 +81,9 @@ export function VaultItemConflictPanel({
           onResolved(outcome, mode);
         },
         (failure: unknown) => {
-          const text = describe(failure);
-          setLocalError(text);
-          onError?.(text);
+          const err = conflictError(failure, tr("Couldn't resolve the versions.", "버전 충돌을 해결하지 못했습니다."));
+          setLocalError(err);
+          onError?.(err);
         },
       )
       .finally(() => setBusyMode(null));
@@ -95,7 +98,7 @@ export function VaultItemConflictPanel({
         (secret) => setRevealedSecret(secret),
         (failure: unknown) => {
           setRevealedSecret(null);
-          setLocalError(describe(failure));
+          setLocalError(conflictError(failure, tr("Couldn't reveal the secret.", "비밀 값을 표시하지 못했습니다.")));
         },
       )
       .finally(() => setRevealing(false));
@@ -261,7 +264,7 @@ export function VaultItemConflictPanel({
         )}
       </div>
 
-      {localError ? <AlertText>{localError}</AlertText> : null}
+      {localError ? <ErrorNote error={localError} className="text-[13px]" /> : null}
     </div>
   );
 }
@@ -278,7 +281,45 @@ function formatEditedAt(epochSeconds: number): string {
   });
 }
 
-function describe(failure: unknown): string {
-  const { code, message } = extractVaultError(failure);
-  return message === code ? code : `${code}: ${message}`;
+function conflictError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "USER_CANCELLED":
+    case "PRESENCE_DENIED":
+    case "APPROVAL_PRESENCE_DENIED":
+      return {
+        text: tr("Confirmation was cancelled.", "확인이 취소되었습니다."),
+        detail: errorDetail(failure),
+      };
+    case "POLICY_DENIED":
+      return {
+        text: tr("This action isn't allowed by your vault policy.", "보관함 정책에 따라 이 작업을 수행할 수 없습니다."),
+        detail: errorDetail(failure),
+      };
+    case "ITEM_NOT_FOUND":
+      return {
+        text: tr("That item no longer exists.", "그 항목은 더 이상 없습니다."),
+        detail: errorDetail(failure),
+      };
+    case "METHOD_NOT_AVAILABLE":
+    case "DAEMON_UPGRADE_REQUIRED":
+      return {
+        text: tr(
+          "This version of Ferryx doesn't support this yet. Update Ferryx and try again.",
+          "현재 Ferryx 버전에서는 이 기능을 지원하지 않습니다. Ferryx를 업데이트한 뒤 다시 시도하세요.",
+        ),
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }

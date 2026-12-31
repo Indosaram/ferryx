@@ -9,10 +9,12 @@ import {
   type PairedBrowserTabs,
 } from "../lib/pairedBrowserTabs";
 import { HEADLESS_BROWSER_ID_PREFIX, normalizeTabUrl, type BrowserSessionSummary } from "../remote/headlessBrowserApi";
-import { userFacingError } from "../remote/userFacingError";
+import { plainError, type PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import { remoteHostStore, selectHostList, type HostEndpoint } from "../state/remoteHostStore";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
+import { ErrorNote } from "./ui/ErrorNote";
 import { IconButton } from "./ui/IconButton";
 import { Input } from "./ui/input";
 
@@ -20,7 +22,7 @@ type OpenTab = (hostId: string, browserId: string, label: string) => void;
 
 function MachineTabs({ host, onOpen }: { host: HostEndpoint; onOpen: OpenTab }) {
   const [listing, setListing] = useState<PairedBrowserTabs | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -29,7 +31,7 @@ function MachineTabs({ host, onOpen }: { host: HostEndpoint; onOpen: OpenTab }) 
       const next = await listPairedBrowserTabs(host);
       if (live()) setListing(next);
     } catch (cause) {
-      if (live()) setError(userFacingError(cause, { action: "list its browser tabs" }));
+      if (live()) setError(plainError(cause, tr("Couldn't list its browser tabs.", "브라우저 탭을 불러오지 못했습니다.")));
     }
   }, [host]);
 
@@ -43,13 +45,13 @@ function MachineTabs({ host, onOpen }: { host: HostEndpoint; onOpen: OpenTab }) 
     };
   }, [host.online, load]);
 
-  const run = async (action: string, task: () => Promise<void>) => {
+  const run = async (lead: string, task: () => Promise<void>) => {
     setBusy(true);
     setError(null);
     try {
       await task();
     } catch (cause) {
-      setError(userFacingError(cause, { action }));
+      setError(plainError(cause, lead));
     } finally {
       setBusy(false);
     }
@@ -58,13 +60,13 @@ function MachineTabs({ host, onOpen }: { host: HostEndpoint; onOpen: OpenTab }) 
     event.preventDefault();
     const target = normalizeTabUrl(url);
     if (!target) return;
-    void run("open that page", async () => {
+    void run(tr("Couldn't open that page.", "페이지를 열지 못했습니다."), async () => {
       const tab = await openPairedBrowserTab(host, target);
       onOpen(host.hostId, tab.browserId, browserTabLabel({ ...tab, url: tab.url ?? target }));
     });
   };
   const close = (tab: BrowserSessionSummary) =>
-    run("close that tab", async () => {
+    run(tr("Couldn't close that tab.", "탭을 닫지 못했습니다."), async () => {
       await closePairedBrowserTab(host, tab.browserId);
       await load(() => true);
     });
@@ -75,7 +77,7 @@ function MachineTabs({ host, onOpen }: { host: HostEndpoint; onOpen: OpenTab }) 
       <h3 className="text-[12px] font-medium text-foreground">{name}</h3>
       {!host.online ? <p className="text-[12px] text-muted-foreground">Offline</p> : null}
       {host.online && !listing && !error ? <p role="status" className="text-[12px] text-muted-foreground">Loading tabs...</p> : null}
-      {error ? <p role="alert" className="text-[12px] text-status-warning">{error}</p> : null}
+      {error ? <ErrorNote error={error} className="text-status-warning" /> : null}
       {host.online && listing?.tabs.length === 0 ? (
         <p className="text-[12px] text-muted-foreground">
           No open tabs. Ferryx on that machine shares the browser tabs of the worktree it is showing.

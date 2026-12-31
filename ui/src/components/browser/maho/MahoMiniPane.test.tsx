@@ -57,7 +57,9 @@ vi.mock("../../../lib/browserTauri", async (importOriginal) => {
   };
 });
 
-vi.mock("../../ui/sonner", () => ({ toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() } }));
+const toastMocks = vi.hoisted(() => ({ info: vi.fn(), success: vi.fn(), error: vi.fn() }));
+vi.mock("sonner", () => ({ toast: toastMocks }));
+vi.mock("../../ui/sonner", () => ({ toast: toastMocks }));
 
 import {
   DEFAULT_SPACE_ID,
@@ -746,6 +748,9 @@ describe("MahoMiniPane as Peek's card", () => {
 
     lastBrowserPaneOnReload?.();
     await vi.waitFor(() => expect(vi.mocked(toast.error)).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(toast.error)).toHaveBeenCalledWith("Reload failed", { description: "Something went wrong." });
+    expect(vi.mocked(toast.error)).toHaveBeenCalledWith(
+      "Reload failed. Something went wrong. Try again.",
+      { action: { label: "Copy details", onClick: expect.any(Function) } },
+    );
   });
 });

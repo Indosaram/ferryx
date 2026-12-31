@@ -4,6 +4,7 @@
 // Nothing here touches a device or the network. The component owns a `VoiceCallPort` for that, so
 // the whole decision path runs in tests without a microphone, and the one part that cannot be
 // tested in jsdom (capture) is a single named seam.
+import { tr } from "../mail/app/i18n/language";
 import {
   CLOSED_RUN_STATES,
   goalEnvelope,
@@ -16,6 +17,7 @@ import {
   type UnifiedSupervisorClient,
   type UnifiedSupervisorView,
 } from "./unifiedSupervisor";
+import { userFacingError } from "./userFacingError";
 
 /** The subset of goal actions a spoken control word may produce. */
 export type VoiceControl = "pause" | "resume" | "cancel" | "approve";
@@ -379,8 +381,22 @@ export async function answerVoiceTurn(input: {
     const payload = intent.action === "pause" || intent.action === "cancel" ? { reason: "by voice" } : {};
     const result = await input.client.request(goalEnvelope("desktop", intent.goal, intent.action, payload));
     if (result.kind === "error") {
+      const verbKo: Record<VoiceControl, string> = {
+        pause: "일시 중지",
+        resume: "재개",
+        cancel: "취소",
+        approve: "승인",
+      };
+      const speech = result.code === "REVISION_CONFLICT"
+        ? tr("That goal changed while you spoke. Please try again.", "말씀하시는 동안 그 목표가 바뀌었습니다. 다시 시도해 주세요.")
+        : userFacingError(result, {
+            lead: tr(
+              `Couldn't ${CONTROL_VERB[intent.action]} that goal.`,
+              `그 목표를 ${verbKo[intent.action]}하지 못했습니다.`,
+            ),
+          });
       return {
-        speech: `The ${CONTROL_VERB[intent.action]} was refused: ${result.code}. ${result.message}`,
+        speech,
         // A stale revision means the goal moved; the caller refetches.
         mutated: result.code === "REVISION_CONFLICT",
         transcript,
@@ -393,7 +409,13 @@ export async function answerVoiceTurn(input: {
     submitEnvelope(newRequestId("desktop", "submit"), input.projectId, { text: transcript, doneWhen: "", verifier: "" }),
   );
   if (result.kind === "error") {
-    return { speech: `The supervisor refused it: ${result.code}. ${result.message}`, mutated: false, transcript };
+    return {
+      speech: userFacingError(result, {
+        lead: tr("Couldn't send that request to the supervisor.", "수퍼바이저에게 요청을 보내지 못했습니다."),
+      }),
+      mutated: false,
+      transcript,
+    };
   }
   const receipt = parseSubmitReceipt(result.value);
   const admitted = receipt.outcome === "admitted" || receipt.outcome === "awaiting_owner";

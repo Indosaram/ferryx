@@ -23,6 +23,9 @@ import type { Components } from "react-markdown";
 import { toast } from "./ui/sonner";
 import { cn } from "../lib/cn";
 import { copyTextToClipboard } from "../lib/clipboard";
+import { toastError } from "../lib/toastError";
+import { userFacingError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import {
   type FilePreviewMarkdownCapability,
   type FilePreviewTextProps,
@@ -605,7 +608,9 @@ export function FilePreviewText({
     } catch (error) {
       onFailure({
         reason: null,
-        message: `Could not copy ${payload.displayName}: ${errorMessage(error)}`,
+        message: userFacingError(error, {
+          lead: tr(`Couldn't copy ${payload.displayName}.`, `${payload.displayName} 내용을 복사하지 못했습니다.`),
+        }),
         details: null,
       });
     }
@@ -618,9 +623,9 @@ export function FilePreviewText({
       void copyTextToClipboard(ref).then(
         (ok) => {
           if (ok) toast.success(`Copied ${ref}`);
-          else toast.error("Failed to copy line reference");
+          else toast.error(tr("Failed to copy line reference", "줄 참조를 복사하지 못했습니다"));
         },
-        () => toast.error("Failed to copy line reference"),
+        (error) => toastError(error, tr("Couldn't copy the line reference.", "줄 참조를 복사하지 못했습니다.")),
       );
     },
     [displayPath, payload.displayName, payload.resolvedPath],
@@ -1073,15 +1078,6 @@ export function FilePreviewText({
       )}
     </div>
   );
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "object" && error !== null && "message" in error) {
-    const message = (error as { message?: unknown }).message;
-    if (typeof message === "string") return message;
-  }
-  return "unknown error";
 }
 
 function indexMatches(matches: readonly PreviewMatch[]): {

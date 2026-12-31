@@ -3,12 +3,16 @@ import { renderHook, act } from "@testing-library/react";
 import { useOptimisticMutation } from "../useOptimisticMutation";
 
 const mockToast = vi.fn();
-vi.mock("../../components/ui/Toast", () => ({
-  useToast: () => ({
-    toast: mockToast,
-  }),
-  Toaster: () => null,
-}));
+vi.mock("../../components/ui/Toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../components/ui/Toast")>();
+  return {
+    ...actual,
+    useToast: () => ({
+      toast: mockToast,
+    }),
+    Toaster: () => null,
+  };
+});
 
 describe("useOptimisticMutation", () => {
   beforeEach(() => {
@@ -72,7 +76,10 @@ describe("useOptimisticMutation", () => {
       expect(applyOptimistic).toHaveBeenCalledWith("param-val");
       expect(mutate).toHaveBeenCalledWith("param-val");
       expect(rollback).toHaveBeenCalledWith("param-val", error);
-      expect(mockToast).toHaveBeenCalledWith("error", "Action failed: Network offline");
+      expect(mockToast).toHaveBeenCalledWith("error", {
+        summary: "That action couldn't be completed.",
+        detail: "Network offline",
+      });
     } finally {
       process.off("unhandledRejection", handleUnhandledRejection);
     }
@@ -101,7 +108,10 @@ describe("useOptimisticMutation", () => {
     expect(applyOptimistic).toHaveBeenCalledWith("param-val");
     expect(mutate).toHaveBeenCalledWith("param-val");
     expect(rollback).toHaveBeenCalledWith("param-val", error);
-    expect(mockToast).toHaveBeenCalledWith("error", "Action failed: Network offline");
+    expect(mockToast).toHaveBeenCalledWith("error", {
+      summary: "That action couldn't be completed.",
+      detail: "Network offline",
+    });
   });
 
   it("invokes onSuccess with the data and variables after a successful mutation", async () => {

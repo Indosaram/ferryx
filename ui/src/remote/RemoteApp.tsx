@@ -436,10 +436,12 @@ import {
   relayE2EState,
   REPAIR_REQUIRED,
 } from "./relayE2E";
-import { userFacingError } from "./userFacingError";
+import { ErrorNote } from "../components/ui/ErrorNote";
+import { reconnectingText } from "../lib/supervisorConnection";
+import { errorDetail, plainError, userFacingCode, userFacingError, type PlainError } from "../lib/userFacingError";
 import { CHAT_ALLOW_RESEND_LABEL } from "../lib/desktopChat";
-import { CHAT_NO_AGENT, CHAT_NO_READER as CHAT_NO_READER_WARNING, chatRefusedWithoutAgent } from "../lib/chatHostRefusal";
-import { tr } from "../mail/app/i18n/language";
+import { chatNoAgentText, chatNoReaderText, chatRefusedWithoutAgent } from "../lib/chatHostRefusal";
+import { localized, tr } from "../mail/app/i18n/language";
 import { checkoutBadges, checkoutProjectLabel } from "./chat/checkoutBadges";
 import { uploadTerminalImage } from "./terminalImagePaste";
 import { tunnelSupervisorFetch } from "./home/machineSupervisorSources";
@@ -588,45 +590,62 @@ function parseDirectAgentStateEvent(raw: string) {
   }
 }
 
-const SELECTION_FAILURE_COPY: Record<SelectionFailureCode, string> = {
-  LIST_FAILED: "Your computer didn't answer. Try again.",
-  SERVER: "Your computer had a problem answering. Try again in a moment.",
-  SESSION_GONE: "That terminal has closed. Pick another session or start a new one.",
-  EPOCH_CHANGED: "That terminal was restarted on your computer. Open it again to continue.",
-  EPOCH_UNKNOWN: "Couldn't attach to that terminal yet. Try again in a moment.",
-  SSH_NO_TERMINAL: "No terminal is running in this SSH project. Open one on your computer first.",
-  EXTERNAL_WORKTREE_UNSUPPORTED: "Update Ferryx on your computer to open external Git worktrees.",
-  INVENTORY_INCOMPLETE: "Your computer is still listing its terminals. Try again in a moment.",
-  CREATE_FAILED: "Couldn't start a new terminal on your computer. Try again.",
-  SELECT_FAILED: "Your computer didn't accept that choice. Try again.",
-  AGENT_NOT_INSTALLED: "That agent isn't installed on your computer.",
-  AGENT_LAUNCH_UNSUPPORTED: "Your computer doesn't support launching that agent with those options.",
-  AGENT_LAUNCH_CAPABILITY_MISSING: "Update Ferryx on your computer to start a chat",
-  OUTCOME_UNKNOWN: "Your computer didn't confirm whether the chat started. It will not be started again on its own.",
-};
+const SELECTION_FAILURE_COPY: Record<SelectionFailureCode, string> = localized<Record<SelectionFailureCode, string>>({
+  en: {
+    LIST_FAILED: "Your computer didn't answer. Try again.",
+    SERVER: "Your computer had a problem answering. Try again in a moment.",
+    SESSION_GONE: "That terminal has closed. Pick another session or start a new one.",
+    EPOCH_CHANGED: "That terminal was restarted on your computer. Open it again to continue.",
+    EPOCH_UNKNOWN: "Couldn't attach to that terminal yet. Try again in a moment.",
+    SSH_NO_TERMINAL: "No terminal is running in this SSH project. Open one on your computer first.",
+    EXTERNAL_WORKTREE_UNSUPPORTED: "Update Ferryx on your computer to open external Git worktrees.",
+    INVENTORY_INCOMPLETE: "Your computer is still listing its terminals. Try again in a moment.",
+    CREATE_FAILED: "Couldn't start a new terminal on your computer. Try again.",
+    SELECT_FAILED: "Your computer didn't accept that choice. Try again.",
+    AGENT_NOT_INSTALLED: "That agent isn't installed on your computer.",
+    AGENT_LAUNCH_UNSUPPORTED: "Your computer doesn't support launching that agent with those options.",
+    AGENT_LAUNCH_CAPABILITY_MISSING: "Update Ferryx on your computer to start a chat",
+    OUTCOME_UNKNOWN: "Your computer didn't confirm whether the chat started. It will not be started again on its own.",
+  },
+  ko: {
+    LIST_FAILED: "컴퓨터가 응답하지 않았습니다. 다시 시도하세요.",
+    SERVER: "컴퓨터가 응답하는 중 문제가 생겼습니다. 잠시 후 다시 시도하세요.",
+    SESSION_GONE: "그 터미널은 닫혔습니다. 다른 세션을 고르거나 새로 시작하세요.",
+    EPOCH_CHANGED: "그 터미널은 컴퓨터에서 다시 시작되었습니다. 계속하려면 다시 여세요.",
+    EPOCH_UNKNOWN: "아직 그 터미널에 연결하지 못했습니다. 잠시 후 다시 시도하세요.",
+    SSH_NO_TERMINAL: "이 SSH 프로젝트에서 실행 중인 터미널이 없습니다. 먼저 컴퓨터에서 터미널을 여세요.",
+    EXTERNAL_WORKTREE_UNSUPPORTED: "외부 Git 워크트리를 열려면 컴퓨터의 Ferryx를 업데이트하세요.",
+    INVENTORY_INCOMPLETE: "컴퓨터가 아직 터미널 목록을 불러오는 중입니다. 잠시 후 다시 시도하세요.",
+    CREATE_FAILED: "컴퓨터에서 새 터미널을 시작하지 못했습니다. 다시 시도하세요.",
+    SELECT_FAILED: "컴퓨터가 그 선택을 수락하지 않았습니다. 다시 시도하세요.",
+    AGENT_NOT_INSTALLED: "그 에이전트는 컴퓨터에 설치되어 있지 않습니다.",
+    AGENT_LAUNCH_UNSUPPORTED: "컴퓨터가 해당 옵션으로 그 에이전트를 실행하는 기능을 지원하지 않습니다.",
+    AGENT_LAUNCH_CAPABILITY_MISSING: "채팅을 시작하려면 컴퓨터의 Ferryx를 업데이트하세요.",
+    OUTCOME_UNKNOWN: "컴퓨터가 채팅 시작 여부를 확인하지 못했습니다. 자동으로 다시 시작하지 않습니다.",
+  },
+});
 
 /** The refusal in plain words; an SSH project names the computer that reaches it, since that
  * computer - not the one that hosts the checkout - is the one that cannot start the terminal. */
 export function selectionErrorMessage(error: unknown, machineName?: string | null): string {
   const name = machineName?.trim();
   if (error instanceof SelectionFailure && error.code === "SSH_NO_TERMINAL" && name) {
-    return `${name} reaches this project over SSH and can't start a terminal there. Open the project under the computer that hosts it, or start a terminal there first.`;
+    return tr(
+      `${name} reaches this project over SSH and can't start a terminal there. Open the project under the computer that hosts it, or start a terminal there first.`,
+      `${name}은 SSH로 이 프로젝트에 접속하므로 거기서 터미널을 시작할 수 없습니다. 프로젝트가 있는 컴퓨터에서 열거나 거기서 터미널을 먼저 여세요.`,
+    );
   }
   if (error instanceof SelectionFailure && error.code === "AGENT_LAUNCH_CAPABILITY_MISSING") {
-    return `Update Ferryx on ${name || "your computer"} to start a chat`;
+    const target = name || tr("your computer", "컴퓨터");
+    return tr(
+      `Update Ferryx on ${target} to start a chat`,
+      `채팅을 시작하려면 ${target}의 Ferryx를 업데이트하세요.`,
+    );
   }
   if (error instanceof SelectionFailure) {
-    const detail = error.detail?.trim();
-    if (
-      (error.code === "AGENT_NOT_INSTALLED" || error.code === "AGENT_LAUNCH_UNSUPPORTED") &&
-      detail &&
-      detail !== error.code
-    ) {
-      return detail;
-    }
     return SELECTION_FAILURE_COPY[error.code];
   }
-  return userFacingError(error, { action: "open this worktree" });
+  return userFacingError(error, { lead: tr("Couldn't open this worktree.", "이 워크트리를 열지 못했습니다.") });
 }
 
 /** One plain sentence per picker failure cause, naming the computer that failed; machine codes
@@ -636,8 +655,17 @@ function pickerFailureMessage(status: {
   machine: { displayName: string; machineId: string; platform?: string };
 }): string {
   const code = status.errorCode ?? null;
-  if (code === "UNAUTHORIZED") return "You were signed out. Sign in again to see your worktrees.";
-  return userFacingError({ code: code ?? undefined }, { action: `load worktrees from ${machineDisplayLabel(status.machine)}` });
+  if (code === "UNAUTHORIZED") {
+    return tr(
+      "You were signed out. Sign in again to see your worktrees.",
+      "로그아웃되었습니다. 워크트리를 보려면 다시 로그인하세요.",
+    );
+  }
+  const machine = machineDisplayLabel(status.machine);
+  return userFacingError(
+    { code: code ?? undefined },
+    { lead: tr(`Couldn't load worktrees from ${machine}.`, `${machine}에서 워크트리를 불러오지 못했습니다.`) },
+  );
 }
 
 /** The worktree name a typed label becomes: lowercase letters, numbers and single dashes. */
@@ -722,23 +750,35 @@ const MACHINE_KEY_CHANGED_FAILURE: ReconnectFailure = {
 /** What the connection strip offers besides its sentence; null means no button helps right now. */
 type ReconnectAction =
   | { readonly kind: "sign-in"; readonly label: string }
-  | { readonly kind: "retry-machine"; readonly label: string }
-  | { readonly kind: "reconnect"; readonly label: string }
   | { readonly kind: "retry-direct"; readonly label: string }
   | { readonly kind: "use-relay"; readonly label: string };
 
 type ConnectionStripModel = {
   readonly text: string;
+  readonly spinner?: boolean;
   readonly action: ReconnectAction | null;
   /** A second, explicit choice; a forced direct route never falls back to the relay by itself. */
   readonly secondaryAction?: ReconnectAction;
 };
 
+/** Capped exponential backoff for transient account-tunnel reconnect failures. */
+const TUNNEL_AUTO_RETRY_BASE_MS = 3_000;
+const TUNNEL_AUTO_RETRY_MAX_MS = 30_000;
+const TUNNEL_RETRY_AFTER_CAP_MS = 300_000;
+
+function tunnelAutoRetryDelayMs(attempt: number, retryAfterSeconds?: number): number {
+  const backoffMs = Math.min(TUNNEL_AUTO_RETRY_MAX_MS, TUNNEL_AUTO_RETRY_BASE_MS * 2 ** Math.min(attempt, 4));
+  if (typeof retryAfterSeconds === "number" && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+    return Math.max(backoffMs, Math.min(TUNNEL_RETRY_AFTER_CAP_MS, Math.ceil(retryAfterSeconds * 1000)));
+  }
+  return backoffMs;
+}
+
 /**
- * The sentence and the single action a stalled connection offers. The reason decides both, so a
- * signed-out session never renders a useless "Reconnect" and an offline computer keeps the copy
- * that names it. Account mode passes a structured failure; a direct/paired link passes none and
- * reports only that its events socket has been down long enough to matter.
+ * The sentence and the single action a stalled connection offers. Transient loss (offline, dropped
+ * direct link, unreachable computer, transport error, rate limit) always shows only the reconnecting
+ * spinner while the app retries automatically. Failures waiting cannot fix (expired sign-in, changed
+ * security key, unlinked computer, plan limit, refused direct route) state the cause and action.
  */
 function connectionStrip(input: {
   readonly health: "connected" | "reconnecting" | "offline";
@@ -747,48 +787,54 @@ function connectionStrip(input: {
   readonly directLinkDown: boolean;
 }): ConnectionStripModel | null {
   if (input.health === "connected") return null;
-  if (input.health === "offline") {
-    return { text: "You're offline. Ferryx reconnects when you're back online.", action: null };
-  }
+  const reconnecting: ConnectionStripModel = { text: reconnectingText(), spinner: true, action: null };
+  if (input.health === "offline") return reconnecting;
   const failure = input.failure;
   if (failure === null) {
-    // No outcome recorded: either a reconnect is still running, or a direct link lost its socket.
-    return input.directLinkDown
-      ? { text: "The connection to your computer dropped.", action: { kind: "reconnect", label: "Reconnect" } }
-      : { text: `Reconnecting to ${input.machineName}...`, action: null };
+    // Transient reconnect in flight, or a direct/paired link whose events socket is retrying.
+    return input.directLinkDown ? reconnecting : reconnecting;
   }
-  const retry: ReconnectAction = { kind: "retry-machine", label: "Retry" };
-  const reconnect: ReconnectAction = { kind: "reconnect", label: "Reconnect" };
-  const signIn: ReconnectAction = { kind: "sign-in", label: "Sign in again" };
+  const signIn: ReconnectAction = { kind: "sign-in", label: tr("Sign in again", "다시 로그인") };
   switch (failure.code) {
     case "UNAUTHORIZED":
-      return { text: `Your session expired. Sign in again to reconnect to ${input.machineName}.`, action: signIn };
-    case "MACHINE_KEY_CHANGED":
       return {
-        text: `${input.machineName}'s security key changed. Sign in again to pair this phone with it.`,
+        text: tr(
+          `Your session expired. Sign in again to reconnect to ${input.machineName}.`,
+          `세션이 만료되었습니다. ${input.machineName}에 다시 연결하려면 다시 로그인하세요.`,
+        ),
         action: signIn,
       };
-    case "RATE_LIMITED":
+    case "MACHINE_KEY_CHANGED":
       return {
-        text: failure.retryAfterSeconds
-          ? `Too many reconnect attempts. Try ${input.machineName} again in ${failure.retryAfterSeconds}s.`
-          : `Too many reconnect attempts. Wait a moment, then try ${input.machineName} again.`,
-        action: { kind: "reconnect", label: "Retry" },
+        text: tr(
+          `${input.machineName}'s security key changed. Sign in again to pair this phone with it.`,
+          `${input.machineName}의 보안 키가 바뀌었습니다. 이 휴대폰을 다시 연결하려면 다시 로그인하세요.`,
+        ),
+        action: signIn,
       };
     case "DIRECT_ROUTE_UNAVAILABLE":
       return {
-        text: `No direct route to ${input.machineName} answered. Ferryx stays off the relay until you choose it.`,
-        action: { kind: "retry-direct", label: "Retry direct" },
-        secondaryAction: { kind: "use-relay", label: "Use relay" },
+        text: tr(
+          `No direct route to ${input.machineName} answered. Ferryx stays off the relay until you choose it.`,
+          `${input.machineName}의 직접 연결이 응답하지 않습니다. 직접 선택하기 전까지는 릴레이를 사용하지 않습니다.`,
+        ),
+        action: { kind: "retry-direct", label: tr("Retry direct", "직접 연결 다시 시도") },
+        secondaryAction: { kind: "use-relay", label: tr("Use relay", "릴레이 사용") },
       };
-    case "MACHINE_OFFLINE":
-      return { text: `${input.machineName} is offline.`, action: retry };
     case "MISSING_MACHINE":
-      return { text: `${input.machineName} is no longer linked to this account.`, action: signIn };
+      return {
+        text: tr(
+          `${input.machineName} is no longer linked to this account.`,
+          `${input.machineName} 연결이 이 계정에서 해제되었습니다.`,
+        ),
+        action: signIn,
+      };
     case "PLAN_LIMIT":
-      return { text: failure.message, action: null };
+      return { text: userFacingError({ code: "PLAN_LIMIT" }), action: null };
+    case "RATE_LIMITED":
+    case "MACHINE_OFFLINE":
     case "TRANSPORT_ERROR":
-      return { text: `Couldn't reconnect to ${input.machineName}.`, action: reconnect };
+      return reconnecting;
     default: {
       const unreachable: never = failure.code;
       return unreachable;
@@ -1059,11 +1105,18 @@ const CONNECTION_BADGE_LABEL: Record<CandidateEndpointType, string> = {
   lan: "on your local network",
   tailscale: "over Tailscale",
 };
-const CONNECTION_HEALTH_LABEL = {
-  connected: "Connected",
-  reconnecting: "Reconnecting...",
-  offline: "Offline",
-} as const;
+const CONNECTION_HEALTH_LABEL = localized({
+  en: {
+    connected: "Connected",
+    reconnecting: "Reconnecting...",
+    offline: "Offline",
+  },
+  ko: {
+    connected: "연결됨",
+    reconnecting: "다시 연결하는 중…",
+    offline: "오프라인",
+  },
+});
 
 function directCandidate(type: "lan" | "tailscale", value: unknown): CandidateEndpoint | null {
   const url = normalizeDirectCandidateOrigin(value);
@@ -1652,7 +1705,7 @@ function chatAttachFailure(error: unknown): { readonly message: string; readonly
   const { code, details } = (error && typeof error === "object" ? error : {}) as { code?: unknown; details?: unknown };
   const limit = referenceFileLimitMessage(code, details);
   return {
-    message: limit ?? userFacingError(error, { action: "attach that file" }),
+    message: limit ?? userFacingError(error, { lead: tr("Couldn't attach that file.", "파일을 첨부하지 못했습니다.") }),
     fileOnly: limit !== null && (details as { limit?: unknown } | undefined)?.limit !== "fileCount",
   };
 }
@@ -1664,7 +1717,10 @@ function chatAttachErrorText(picked: number, skipped: readonly string[], message
   if (picked === 1) return reasons;
   const more = skipped.length - CHAT_ATTACH_NAMES_SHOWN;
   const names = skipped.slice(0, CHAT_ATTACH_NAMES_SHOWN).join(", ");
-  return `Not attached: ${names}${more > 0 ? ` and ${more} more` : ""}. ${reasons}`;
+  return tr(
+    `Not attached: ${names}${more > 0 ? ` and ${more} more` : ""}. ${reasons}`,
+    `첨부하지 못한 파일: ${names}${more > 0 ? ` 외 ${more}개` : ""}. ${reasons}`,
+  );
 }
 
 /** The reference-chat page size for the newest read and for an older page. */
@@ -2872,7 +2928,7 @@ export const RemoteHostConnection: React.FC<{
       },
     };
   }, [directHostRows, heldPick, publishedModel]);
-  const [paneRetry, setPaneRetry] = useState<{ sessionId: string; pending: boolean; error: string | null } | null>(null);
+  const [paneRetry, setPaneRetry] = useState<{ sessionId: string; pending: boolean; error: PlainError | string | null } | null>(null);
   /** The pane being retried, under its current id. */
   const paneRetryInFlightRef = useRef<string | null>(null);
   const heldPickRef = useRef(heldPick);
@@ -3383,8 +3439,9 @@ export const RemoteHostConnection: React.FC<{
           current.filter((item) => item.browserId !== updated.browserId),
         );
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Failed to update browser handoff";
-        setHandoffErrorMessage(message);
+        setHandoffErrorMessage(
+          userFacingError(err, { lead: tr("Couldn't update the browser handoff.", "브라우저 전환을 업데이트하지 못했습니다.") }),
+        );
       } finally {
         setHandoffBusyBrowserId((current) => (current === browserId ? null : current));
       }
@@ -4126,8 +4183,25 @@ export const RemoteHostConnection: React.FC<{
     let retry: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
     let disposed = false;
+    let permanentStop = false;
     let connecting = false;
     let eventsOpened = false;
+    const NON_RETRYABLE_EVENTS_CODES = new Set([
+      "UNAUTHORIZED",
+      "FORBIDDEN",
+      "MACHINE_KEY_CHANGED",
+      "REPAIR_REQUIRED",
+      "DEVICE_REVOKED",
+      "E2E_REQUIRED",
+      "E2E_UNSUPPORTED",
+      "DAEMON_UPDATE_REQUIRED",
+      "DAEMON_UPGRADE_REQUIRED",
+      "UPDATE_REQUIRED",
+      "UNSUPPORTED",
+      "HOST_UNKNOWN",
+      "MISSING_MACHINE",
+      "PLAN_LIMIT",
+    ]);
     const abort = new AbortController();
     const onMessage = (raw: any) => {
       const text = typeof raw === "string"
@@ -4252,9 +4326,12 @@ export const RemoteHostConnection: React.FC<{
       if (selectionRequestAcceptedRef.current) void confirmSelection(pendingSelection);
     };
     const connect = async () => {
-      if (disposed || connecting) return;
+      if (disposed || permanentStop || connecting) return;
       connecting = true;
-      retry = null;
+      if (retry !== null) {
+        clearTimeout(retry);
+        retry = null;
+      }
       let current: WebSocket | TunnelWebSocket;
       try {
         if (activeTunnelConnection) {
@@ -4274,12 +4351,14 @@ export const RemoteHostConnection: React.FC<{
         if (error instanceof RelayRepairRequiredError) {
           // The relay only carries encrypted traffic and this device cannot encrypt to the host:
           // retrying cannot succeed, so surface the re-pair prompt and stop.
+          permanentStop = true;
           setRelayRepairErrorBase(transportBaseUrl);
           return;
         }
         if (isPermanentRelayE2EFailure(error)) {
           // A revoked device or a relay too old to carry ciphertext: retrying cannot succeed, so
           // stop and say why instead of re-dialing forever.
+          permanentStop = true;
           console.warn("Event socket connection refused", error);
           if (error.code === "UNAUTHORIZED") revokeHostDrafts();
           setRelayE2EStop({ base: transportBaseUrl, code: error.code });
@@ -4287,7 +4366,14 @@ export const RemoteHostConnection: React.FC<{
         }
         const limitState = planLimitStateFromError(error);
         if (limitState) {
+          permanentStop = true;
           handlePlanLimit(limitState);
+          return;
+        }
+        const errorCode = userFacingCode(error);
+        if (errorCode && NON_RETRYABLE_EVENTS_CODES.has(errorCode)) {
+          permanentStop = true;
+          console.warn("Event socket stopped on non-retryable error", error);
           return;
         }
         if (!activeTunnelConnection && transport.url !== relayUrl) rollbackTransport();
@@ -4337,6 +4423,7 @@ export const RemoteHostConnection: React.FC<{
         setEventsDownSince((since) => since ?? Date.now());
         const limitState = planLimitStateFromCloseEvent(event);
         if (limitState) {
+          permanentStop = true;
           handlePlanLimit(limitState);
           return;
         }
@@ -4349,9 +4436,12 @@ export const RemoteHostConnection: React.FC<{
       };
     };
     const recover = () => {
-      if (document.visibilityState === "hidden") return;
+      if (disposed || permanentStop || document.visibilityState === "hidden") return;
       if (!socket) {
-        if (retry !== null) clearTimeout(retry);
+        if (retry !== null) {
+          clearTimeout(retry);
+          retry = null;
+        }
         connect();
       } else {
         void refreshWorkspace();
@@ -4360,6 +4450,7 @@ export const RemoteHostConnection: React.FC<{
     // A socket held through a sleep or a lost network can be dead without ever reporting a close,
     // and then no state change arrives again. Its replacement opens with the current state.
     const replace = () => {
+      if (disposed || permanentStop) return;
       const held = socket;
       socket = null;
       held?.close();
@@ -5555,7 +5646,7 @@ export const RemoteHostConnection: React.FC<{
       return { ok: false, stale: false, message: setupHost.kind === "none" ? NO_HUB_HOST_MESSAGE : SEVERAL_HUB_HOSTS_MESSAGE };
     }
     const result = await phoneSupervisor.startHub(setupHost.machineId);
-    return result.kind === "ok" ? { ok: true } : { ok: false, stale: false, message: result.message, code: result.code };
+    return result.kind === "ok" ? { ok: true } : { ok: false, stale: false, message: userFacingError(result, { lead: tr("Couldn't turn on the supervisor.", "수퍼바이저를 켜지 못했습니다.") }), code: result.code };
   };
   // The account supervisor lease. The wide remote shows the archived goals to adopt and the
   // connector warnings above the panel; the phone screen is only the chat, so there
@@ -5830,6 +5921,26 @@ export const RemoteHostConnection: React.FC<{
       window.removeEventListener("offline", update);
     };
   }, []);
+  const tunnelAutoRetryAttemptRef = useRef(0);
+  useEffect(() => {
+    if (tunnelResume === "idle" || !activeTunnelConnection) {
+      tunnelAutoRetryAttemptRef.current = 0;
+      return;
+    }
+    if (tunnelResume !== "failed" || !tunnelResumeFailure || !browserOnline) return;
+    const code = tunnelResumeFailure.code;
+    if (code !== "MACHINE_OFFLINE" && code !== "TRANSPORT_ERROR" && code !== "RATE_LIMITED") return;
+    const delayMs = tunnelAutoRetryDelayMs(tunnelAutoRetryAttemptRef.current, tunnelResumeFailure.retryAfterSeconds);
+    const machineId = activeTunnelConnection.machine.machineId;
+    const timer = setTimeout(() => {
+      if (tunnelResumeInFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      tunnelAutoRetryAttemptRef.current = Math.min(tunnelAutoRetryAttemptRef.current + 1, 6);
+      if (code === "MACHINE_OFFLINE") void accountDiscoveryRef.current.retryMachine(machineId);
+      void resumeTunnel(true);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [activeTunnelConnection, browserOnline, resumeTunnel, tunnelResume, tunnelResumeFailure]);
   const [eventsDownLong, setEventsDownLong] = useState(false);
   useEffect(() => {
     if (eventsDownSince === null) {
@@ -5844,7 +5955,9 @@ export const RemoteHostConnection: React.FC<{
     : tunnelResume !== "idle" || eventsDownLong || directRouteFailure !== null
       ? "reconnecting"
       : "connected";
-  const connectionMachineName = activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : "your computer";
+  const connectionMachineName = activeTunnelConnection
+    ? machineDisplayLabel(activeTunnelConnection.machine)
+    : tr("your computer", "컴퓨터");
   /* Several failures can be known at once (a refused resume, a forced direct route that did not
      answer); the strip names the one with the highest precedence. A transient one waits out its
      grace so a blip never flashes; a stale or changed credential shows at once. */
@@ -5866,8 +5979,8 @@ export const RemoteHostConnection: React.FC<{
     && (connectionFailureGraceMs(rankedFailure.code) === 0 || graceElapsedFor === rankedFailure)
     ? rankedFailure
     : null;
-  /* A paired/direct link has no account outcome to report: its stall is the events socket being
-     down long enough to matter, and its one action is re-dialing that socket. */
+  /* A paired/direct link has no account outcome to report: its events socket retries automatically
+     with capped backoff while the strip shows the reconnecting spinner. */
   const connectionStripModel = rankedFailure !== null && visibleFailure === null
     ? null
     : connectionStrip({
@@ -5895,18 +6008,6 @@ export const RemoteHostConnection: React.FC<{
         handleSignOut();
         return;
       }
-      case "retry-machine": {
-        const machineId = activeTunnelConnection?.machine.machineId;
-        if (!machineId) return;
-        // Re-probe discovery so the next resume finds the machine online, then reconnect now.
-        void accountDiscovery.retryMachine(machineId);
-        void resumeTunnel(true);
-        return;
-      }
-      case "reconnect":
-        if (isAccountMode) void resumeTunnel(true);
-        else eventsReconnectRef.current?.();
-        return;
       case "retry-direct":
         setDirectRouteFailure(null);
         setRouteRaceAttempt((attempt) => attempt + 1);
@@ -5968,8 +6069,9 @@ export const RemoteHostConnection: React.FC<{
     if (paneRetryInFlightRef.current === sessionId) return;
     paneRetryInFlightRef.current = sessionId;
     setPaneRetry({ sessionId, pending: true, error: null });
-    let error: string | null = null;
+    let error: PlainError | string | null = null;
     let settledId = sessionId;
+    const retryLead = tr("Couldn't retry that terminal.", "터미널을 다시 시작하지 못했습니다.");
     try {
       const path = `/api/v1/sessions/${encodeURIComponent(sessionId)}/restore`;
       const init = { method: "POST", headers: { Authorization: `Bearer ${token}` } };
@@ -5977,14 +6079,28 @@ export const RemoteHostConnection: React.FC<{
         ? tunnelRawToResponse(await activeTunnelConnection.transport.fetchLike(path, init))
         : await remoteFetch(transportBaseUrl, path, init);
       if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as { error?: { code?: unknown; details?: unknown } } | null;
+        const body = (await response.json().catch(() => null)) as {
+          error?: { code?: unknown; details?: unknown; message?: unknown };
+        } | null;
         const code = typeof body?.error?.code === "string" ? body.error.code : null;
-        error = paneRetryRefusal(code, body?.error?.details, code ?? `HTTP ${response.status}`);
+        const rawFailure = {
+          code: code ?? undefined,
+          status: response.status,
+          message: typeof body?.error?.message === "string" ? body.error.message : `HTTP ${response.status}`,
+        };
+        if (code === "PANE_NOT_RESTORABLE" || code === "AGENT_SESSION_CONFLICT") {
+          error = {
+            text: paneRetryRefusal(code, body?.error?.details, userFacingError(rawFailure, { lead: retryLead })),
+            detail: errorDetail(rawFailure),
+          };
+        } else {
+          error = plainError(rawFailure, retryLead);
+        }
       } else {
         await refreshWorkspaceRef.current();
       }
     } catch (failure) {
-      error = failure instanceof Error ? failure.message : String(failure);
+      error = plainError(failure, retryLead);
     } finally {
       settledId = paneRetryInFlightRef.current ?? sessionId;
       paneRetryInFlightRef.current = null;
@@ -6265,7 +6381,10 @@ export const RemoteHostConnection: React.FC<{
     // Also outside the chat view and on an exited pane: an unknown or failed row must stay shown.
     enabled: chatGateway?.capabilities.includes(SEND_QUEUE_CAPABILITY) === true,
     pollMs: CHAT_QUEUE_POLL_MS,
-    onMigrationRefused: (_at, message) => setChatWarnings((prev) => withChatWarning(prev, message)),
+    onMigrationRefused: () => setChatWarnings((prev) => withChatWarning(
+      prev,
+      tr("Couldn't move queued messages to that computer.", "대기 중인 메시지를 그 컴퓨터로 옮기지 못했습니다."),
+    )),
   });
   // Every pane of this host with an on-device queue has it moved on connect, shown or not.
   const chatMigrationTargets: ReferenceTargetRef[] =
@@ -6281,7 +6400,10 @@ export const RemoteHostConnection: React.FC<{
     targets: chatMigrationTargets,
     call: chatQueueCall,
     enabled: chatGateway?.capabilities.includes(SEND_QUEUE_CAPABILITY) === true,
-    onRefused: (message) => setChatWarnings((prev) => withChatWarning(prev, message)),
+    onRefused: () => setChatWarnings((prev) => withChatWarning(
+      prev,
+      tr("Couldn't move queued messages to that computer.", "대기 중인 메시지를 그 컴퓨터로 옮기지 못했습니다."),
+    )),
   });
   /** Says why nothing happened right above the message box, where the press was; the notes at the
       top of the conversation are off screen for a reader at its end. */
@@ -6307,7 +6429,10 @@ export const RemoteHostConnection: React.FC<{
       const refusal =
         reply.code === "FORBIDDEN"
           ? CHAT_VIEW_ONLY_WARNING
-          : reply.message;
+          : userFacingError(
+              { code: reply.code },
+              { lead: tr("Couldn't update the message queue.", "메시지 대기열을 업데이트하지 못했습니다.") },
+            );
       chatQueueRefusalsRef.current.add(refusal);
       if (chatTargetRef.current && sameReferenceTarget(chatTargetRef.current, target)) showChatRefusal(refusal);
       else setChatWarnings((prev) => withChatWarning(prev, refusal));
@@ -6899,7 +7024,7 @@ export const RemoteHostConnection: React.FC<{
       setChatWarnings((prev) =>
         withChatWarning(
           prev.filter((warning) => warning !== CHAT_REFRESH_WARNING && warning !== CHAT_UNAVAILABLE_WARNING),
-          CHAT_NO_READER_WARNING,
+          chatNoReaderText(),
         ),
       );
       return;
@@ -7073,7 +7198,7 @@ export const RemoteHostConnection: React.FC<{
               warning !== CHAT_REFRESH_WARNING &&
               warning !== CHAT_UNAVAILABLE_WARNING &&
               warning !== CHAT_NOT_STARTED_WARNING &&
-              warning !== CHAT_NO_READER_WARNING &&
+              warning !== chatNoReaderText() &&
               warning !== CHAT_RETENTION_WARNING,
           );
           const next = chatRetentionTruncatedRef.current
@@ -7507,7 +7632,7 @@ export const RemoteHostConnection: React.FC<{
                 warning !== CHAT_SUBMIT_TOO_LONG_WARNING &&
                 warning !== CHAT_AMBIGUOUS_ANSWER_WARNING &&
                 warning !== CHAT_HELD_WARNING &&
-                warning !== CHAT_NO_AGENT &&
+                warning !== chatNoAgentText() &&
                 warning !== CHAT_OUTCOME_UNKNOWN_WARNING &&
                 warning !== SEND_QUEUE_UNSUPPORTED &&
                 warning !== CHAT_VIEW_ONLY_WARNING &&
@@ -7559,7 +7684,7 @@ export const RemoteHostConnection: React.FC<{
           : unknown
             ? isRow ? CHAT_ROW_OUTCOME_UNKNOWN_WARNING : CHAT_OUTCOME_UNKNOWN_WARNING
             : chatRefusedWithoutAgent(outcome)
-              ? isRow ? CHAT_ROW_NO_AGENT_WARNING : CHAT_NO_AGENT
+              ? isRow ? CHAT_ROW_NO_AGENT_WARNING : chatNoAgentText()
               : isRow ? CHAT_ROW_SEND_FAILED_WARNING : CHAT_SEND_FAILED_WARNING;
       setChatComposerNotice(refusal);
       setChatMessages((prev) => prev.filter((message) => message.id !== pending.id));
@@ -7663,7 +7788,9 @@ export const RemoteHostConnection: React.FC<{
       }
       if (!outcome.ok) {
         console.warn("Prompt answer refused", outcome.code);
-        setChatPromptError(userFacingError({ code: outcome.code }, { action: "send your answer" }));
+        setChatPromptError(
+          userFacingError({ code: outcome.code }, { lead: tr("Couldn't send your answer.", "답변을 보내지 못했습니다.") }),
+        );
         throw new ReferencePromptRefused(outcome.code, outcome.message);
       }
       setChatTypedAnswer(null);
@@ -8436,7 +8563,15 @@ export const RemoteHostConnection: React.FC<{
         return;
       }
       if (result.status === "rejected") {
-        setChatControlNotice({ status: "rejected", message: result.message ?? "Rejected." });
+        setChatControlNotice({
+          status: "rejected",
+          message: result.code === "START_ONLY"
+            ? tr("This option applies only when the session starts.", "이 옵션은 세션을 시작할 때만 적용됩니다.")
+            : userFacingError(
+                { code: result.code },
+                { lead: tr("Couldn't apply that setting.", "설정을 적용하지 못했습니다.") },
+              ),
+        });
         return;
       }
       setChatControlNotice({ status: "applied", message: "Applied." });
@@ -8790,7 +8925,7 @@ export const RemoteHostConnection: React.FC<{
 
   const [newWorktreeOpen, setNewWorktreeOpen] = useState(false);
   const [newWorktreeName, setNewWorktreeName] = useState("");
-  const [newWorktreeError, setNewWorktreeError] = useState<string | null>(null);
+  const [newWorktreeError, setNewWorktreeError] = useState<PlainError | string | null>(null);
   /** Why the open project cannot take a new worktree from here; the sheet shows only this. */
   const [newWorktreeRefusal, setNewWorktreeRefusal] = useState<string | null>(null);
   const [newWorktreeBusy, setNewWorktreeBusy] = useState(false);
@@ -8893,7 +9028,7 @@ export const RemoteHostConnection: React.FC<{
     if (!workspaceId || newWorktreeBusy) return;
     const slug = worktreeSlugFrom(newWorktreeName);
     if (!slug) {
-      setNewWorktreeError("Use letters, numbers or dashes.");
+      setNewWorktreeError(tr("Use letters, numbers or dashes.", "영문, 숫자, 하이픈(-)만 사용하세요."));
       return;
     }
     setNewWorktreeError(null);
@@ -8912,15 +9047,20 @@ export const RemoteHostConnection: React.FC<{
         }),
       });
       if (!response) {
-        setNewWorktreeError("Couldn't reach that computer. Check that Ferryx is running on it.");
+        setNewWorktreeError(
+          tr("Couldn't reach that computer. Check that Ferryx is running on it.", "그 컴퓨터에 연결하지 못했습니다. 그 컴퓨터에서 Ferryx가 실행 중인지 확인하세요."),
+        );
         return;
       }
       if (response.status < 200 || response.status >= 300) {
         console.warn("Worktree creation refused", response.status);
         setNewWorktreeError(
           response.status === 409
-            ? "A worktree with that name already exists."
-            : userFacingError({ status: response.status }, { action: "create the worktree" }),
+            ? tr("A worktree with that name already exists.", "같은 이름의 워크트리가 이미 있습니다.")
+            : plainError(
+                { status: response.status, message: `HTTP ${response.status}` },
+                tr("Couldn't create the worktree.", "워크트리를 만들지 못했습니다."),
+              ),
         );
         return;
       }
@@ -8943,7 +9083,7 @@ export const RemoteHostConnection: React.FC<{
       }
     } catch (error) {
       console.warn("Worktree creation failed", error);
-      setNewWorktreeError(userFacingError(error, { action: "create the worktree" }));
+      setNewWorktreeError(plainError(error, tr("Couldn't create the worktree.", "워크트리를 만들지 못했습니다.")));
     } finally {
       setNewWorktreeBusy(false);
     }
@@ -11001,7 +11141,7 @@ export const RemoteHostConnection: React.FC<{
                 Retry
               </button>
               {paneRetry?.sessionId === effectiveSessionId && paneRetry.error ? (
-                <span role="alert">{paneRetry.error}</span>
+                <ErrorNote error={paneRetry.error} />
               ) : null}
             </div>
           ) : null}
@@ -11016,6 +11156,13 @@ export const RemoteHostConnection: React.FC<{
           role="status"
           className="mx-3 mt-2 flex min-h-11 items-center gap-3 rounded-lg bg-chat-surface-raised px-3 py-2 text-sm text-chat-foreground"
         >
+          {connectionStripModel.spinner ? (
+            <LoaderCircle
+              aria-hidden="true"
+              data-testid="remote-connection-spinner"
+              className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
+            />
+          ) : null}
           <span className="min-w-0 flex-1">
             {connectionStripModel.text}
           </span>
@@ -11284,7 +11431,7 @@ export const RemoteHostConnection: React.FC<{
                 warnings={
                   canLaunchChatOnPlainShell ||
                   chatTranscript.some((message) => !message.id.startsWith("pending-"))
-                    ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING && warning !== chatStaleWarning)
+                    ? chatWarnings.filter((warning) => warning !== chatNoReaderText() && warning !== chatStaleWarning)
                     : chatWarnings
                         // The first message is on its way: the reader can see the conversation starting.
                         .filter((warning) => warning !== CHAT_NOT_STARTED_WARNING || chatTranscript.length === 0)
@@ -11385,7 +11532,7 @@ export const RemoteHostConnection: React.FC<{
                     : chatPaneBlock !== null && chatRefused?.sessionId === effectiveSessionId
                       ? chatPaneBlock === "starting"
                         ? CHAT_PANE_STARTING_WARNING
-                        : chatPaneBlock === "noAgent" ? (chatRefused?.keptInRow ? CHAT_ROW_NO_AGENT_WARNING : CHAT_NO_AGENT)
+                        : chatPaneBlock === "noAgent" ? (chatRefused?.keptInRow ? CHAT_ROW_NO_AGENT_WARNING : chatNoAgentText())
                         : `This terminal has ended, so nothing was sent. ${
                             canRetrySelectedPane
                               ? "Press Retry to bring it back."
@@ -11961,7 +12108,7 @@ export const RemoteHostConnection: React.FC<{
               {newWorktreeSlug ? `Will be created as ${newWorktreeSlug}` : "Letters, numbers and dashes."}
             </p>
             {newWorktreeError ? (
-              <p role="alert" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">{newWorktreeError}</p>
+              <ErrorNote error={newWorktreeError} className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground" />
             ) : null}
             <button
               type="submit"

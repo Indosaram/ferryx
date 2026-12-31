@@ -27,7 +27,6 @@ import {
 } from "../../lib/pairedHostInventory";
 import { isStructuredIpcError } from "../../lib/tauri";
 import {
-  extractIpcErrorMessage,
   formatSshTarget,
   getSshConfigPathOverride,
   importSshConfig,
@@ -52,13 +51,16 @@ import {
   type MachineRequestView,
 } from "../../remote/accountSession";
 import { safeRandomUUID } from "../../lib/uuid";
+import { errorDetail, plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
+import { appLanguage, intlLocale, tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
-import { AlertText, MicroButton } from "./primitives";
+import { MicroButton } from "./primitives";
 import { applySshTarget, hostnamePasteHandler, SshCommandField } from "./remote/SshCommandField";
 import { parseSshTarget, type ParsedSshTarget } from "../../lib/sshTarget";
 import { MachineApprovalCard, machineApprovalErrorMessage } from "./remote/MachineApprovalCard";
@@ -86,44 +88,102 @@ export const DEFAULT_SSH_FORM: HostFormData = {
   shell: "",
 };
 
-const explanations: Record<string, string> = {
-  NATIVE_CONTEXT_REQUIRED: "Native host inventory is unavailable. Use the desktop app with a compatible local daemon; browser mirror access cannot manage machines.",
-  PAIR_FAILED: "Could not pair. Check connectivity and daemon compatibility, then retry.",
-  MACHINE_GRANT_REQUIRED: "Needs machine access. This credential carries no machine grant. Pair again from a signed-in account; revoked credentials cannot reconnect.",
-  UNSUPPORTED_CAPABILITY: "This relay, remote daemon, or local daemon does not advertise the required machine capabilities. Upgrade compatible components.",
-  STALE_HOST_GENERATION: "Credentials changed during this request. Refresh the inventory and check capabilities again.",
-  PAIRED_HOST_UNAVAILABLE: "The native host operation failed. Check the relay and daemon versions, connectivity, and machine grant, then retry. Saved projects have not been removed.",
-  OFFLINE: "Machine is offline. Saved projects remain available in the workspace; reconnect to the owning daemon.",
-  UNCHECKED: "Check the remote machine capabilities before adding a project.",
-  READY: "Machine project capabilities verified.",
-};
+const MODAL_ERROR_CODES = new Set([
+  "WRONG_RELAY",
+  "INVALID_RELAY_ORIGIN",
+  "DAEMON_UNAVAILABLE",
+  "HOST_UNAVAILABLE",
+  "STALE_HOST_GENERATION",
+  "PAIRED_HOST_STALE_GENERATION",
+  "MACHINE_GRANT_REQUIRED",
+  "PAIRED_HOST_UNAUTHORIZED",
+  "UNAUTHORIZED",
+  "NATIVE_CONTEXT_REQUIRED",
+  "UNSUPPORTED_CAPABILITY",
+  "PAIRED_HOST_UNAVAILABLE",
+  "OFFLINE",
+  "UNCHECKED",
+  "READY",
+  "PAIR_FAILED",
+]);
 
-export function getModalErrorMessage(error: PairedHostError | string): string {
-  const code = typeof error === "string" ? error : error.code;
+function explanationFor(code: string): string | null {
   switch (code) {
     case "WRONG_RELAY":
     case "INVALID_RELAY_ORIGIN":
-      return `Relay mismatch. Verify both machines use the same relay origin (default: ${DEFAULT_RELAY_ORIGIN}).`;
+      return tr(
+        `Both computers are using different Ferryx servers. Check the server address in Settings > Account on both computers (default: ${DEFAULT_RELAY_ORIGIN}), then try again.`,
+        `두 컴퓨터가 서로 다른 Ferryx 서버를 사용하고 있습니다. 두 컴퓨터의 설정 > 계정에서 서버 주소(기본값: ${DEFAULT_RELAY_ORIGIN})를 확인한 뒤 다시 시도하세요.`,
+      );
     case "DAEMON_UNAVAILABLE":
     case "HOST_UNAVAILABLE":
-      return "Remote daemon unavailable. Start the daemon on the remote machine with 'ferryx-cli --daemon' and retry.";
+      return tr(
+        "The background service on that computer isn't responding. Start Ferryx on that computer and try again.",
+        "그 컴퓨터의 백그라운드 서비스가 응답하지 않습니다. 그 컴퓨터에서 Ferryx를 실행한 뒤 다시 시도하세요.",
+      );
     case "STALE_HOST_GENERATION":
     case "PAIRED_HOST_STALE_GENERATION":
-      return "Credentials changed during this request. Refresh the inventory and retry.";
+      return tr(
+        "Your computer list changed while this was running. Refresh the list and try again.",
+        "요청하는 동안 컴퓨터 목록이 바뀌었습니다. 목록을 새로 고친 뒤 다시 시도하세요.",
+      );
     case "MACHINE_GRANT_REQUIRED":
-      return explanations.MACHINE_GRANT_REQUIRED;
+      return tr(
+        "This computer needs permission to connect. Sign in to your Ferryx account and pair it again.",
+        "이 컴퓨터에 연결 권한이 필요합니다. Ferryx 계정에 로그인해 다시 연결하세요.",
+      );
     case "PAIRED_HOST_UNAUTHORIZED":
     case "UNAUTHORIZED":
-      return "Authorization rejected. Check machine permissions and retry.";
+      return tr(
+        "Your account session expired or access was denied. Sign in again and retry.",
+        "계정 세션이 만료되었거나 접근이 거부되었습니다. 다시 로그인한 뒤 시도하세요.",
+      );
     case "NATIVE_CONTEXT_REQUIRED":
-      return "Native host inventory is unavailable. Use the desktop app with a compatible local daemon.";
+      return tr(
+        "Computer management isn't available here. Open the Ferryx desktop app on this computer to manage machines.",
+        "여기서는 컴퓨터를 관리할 수 없습니다. 이 컴퓨터의 Ferryx 데스크톱 앱에서 관리하세요.",
+      );
+    case "UNSUPPORTED_CAPABILITY":
+      return tr(
+        "Update Ferryx on this computer and that computer, then try again.",
+        "이 컴퓨터와 그 컴퓨터의 Ferryx를 업데이트한 뒤 다시 시도하세요.",
+      );
+    case "PAIRED_HOST_UNAVAILABLE":
+      return tr(
+        "Couldn't reach that computer. Check your connection, update Ferryx if needed, and try again.",
+        "그 컴퓨터에 연결하지 못했습니다. 연결을 확인하고 필요하면 Ferryx를 업데이트한 뒤 다시 시도하세요.",
+      );
+    case "OFFLINE":
+      return tr(
+        "That computer is offline. Open Ferryx on it, then try again.",
+        "그 컴퓨터가 오프라인입니다. 그 컴퓨터에서 Ferryx를 연 뒤 다시 시도하세요.",
+      );
+    case "UNCHECKED":
+      return tr(
+        "Check the connection to that computer before adding a project.",
+        "프로젝트를 추가하기 전에 그 컴퓨터와의 연결을 확인하세요.",
+      );
+    case "READY":
+      return tr(
+        "That computer is ready for projects.",
+        "그 컴퓨터에 프로젝트를 추가할 준비가 되었습니다.",
+      );
     case "PAIR_FAILED":
+      return tr(
+        "Couldn't pair that computer. Check your connection, update Ferryx if needed, and try again.",
+        "그 컴퓨터를 연결하지 못했습니다. 연결을 확인하고 필요하면 Ferryx를 업데이트한 뒤 다시 시도하세요.",
+      );
     default:
-      if (typeof error === "object" && error.message && error.message !== code && error.message !== "PAIRED_HOST_UNAVAILABLE") {
-        return error.message;
-      }
-      return explanations[code] ?? "Could not pair. Check connectivity and daemon compatibility, then retry.";
+      return null;
   }
+}
+
+export function getModalErrorMessage(error: PairedHostError | string): string {
+  const code = typeof error === "string" ? error : error.code;
+  return explanationFor(code) ?? tr(
+    "Couldn't connect that computer. Check your connection and try again.",
+    "그 컴퓨터를 연결하지 못했습니다. 연결을 확인한 뒤 다시 시도하세요.",
+  );
 }
 
 export type VerifiedMachineResult =
@@ -142,39 +202,59 @@ export type VerifiedMachineResult =
 
 export type AddMachineMethod = "install" | "approve" | "ssh" | "import";
 
-const METHODS: ReadonlyArray<{ value: AddMachineMethod; title: string; description: string; Icon: LucideIcon }> = [
-  {
-    value: "install",
-    title: "Install command",
-    description: "Paste one command on the machine. It installs Ferryx and joins your account, no open ports.",
-    Icon: Download,
-  },
-  {
-    value: "approve",
-    title: "Approve a machine",
-    description: "Enter the code a machine printed after running ferryx-cli up.",
-    Icon: ShieldCheck,
-  },
-  {
-    value: "ssh",
-    title: "Connect with SSH",
-    description: "Host, user and key. Ferryx tests the connection before saving it.",
-    Icon: Terminal,
-  },
-  {
-    value: "import",
-    title: "Import SSH Config",
-    description: "Pick hosts from ~/.ssh/config or paste a config block.",
-    Icon: FileCode,
-  },
-];
+function getMethods(): ReadonlyArray<{ value: AddMachineMethod; title: string; description: string; Icon: LucideIcon }> {
+  return [
+    {
+      value: "install",
+      title: tr("Install command", "설치 명령"),
+      description: tr(
+        "Paste one command on that computer. It installs Ferryx and joins your account, with no open ports.",
+        "그 컴퓨터에 명령 하나만 붙여 넣으세요. 포트를 열지 않고 Ferryx를 설치하고 계정에 연결합니다.",
+      ),
+      Icon: Download,
+    },
+    {
+      value: "approve",
+      title: tr("Approve a machine", "컴퓨터 승인"),
+      description: tr(
+        "Enter the code shown after running ferryx-cli up on that computer.",
+        "그 컴퓨터에서 ferryx-cli up을 실행했을 때 표시된 코드를 입력하세요.",
+      ),
+      Icon: ShieldCheck,
+    },
+    {
+      value: "ssh",
+      title: tr("Connect with SSH", "SSH로 연결"),
+      description: tr(
+        "Host, user, and key. Ferryx tests the connection before saving it.",
+        "호스트, 사용자, 키를 입력합니다. 저장하기 전에 연결을 확인합니다.",
+      ),
+      Icon: Terminal,
+    },
+    {
+      value: "import",
+      title: tr("Import SSH Config", "SSH 설정 가져오기"),
+      description: tr(
+        "Pick computers from ~/.ssh/config or paste a config block.",
+        "~/.ssh/config에서 컴퓨터를 고르거나 설정 내용을 붙여 넣으세요.",
+      ),
+      Icon: FileCode,
+    },
+  ];
+}
 
-const METHOD_STEP_DESCRIPTION: Record<AddMachineMethod, string> = {
-  install: "Run this command on the machine you want to add.",
-  approve: "Enter the code shown on the machine you want to add.",
-  ssh: "Enter the connection details for the machine.",
-  import: "Import hosts from an SSH configuration.",
-};
+function getMethodStepDescription(method: AddMachineMethod): string {
+  switch (method) {
+    case "install":
+      return tr("Run this command on the computer you want to add.", "추가할 컴퓨터에서 이 명령을 실행하세요.");
+    case "approve":
+      return tr("Enter the code shown on the computer you want to add.", "추가할 컴퓨터에 표시된 코드를 입력하세요.");
+    case "ssh":
+      return tr("Enter the connection details for that computer.", "그 컴퓨터의 연결 정보를 입력하세요.");
+    case "import":
+      return tr("Import computers from an SSH configuration.", "SSH 설정에서 컴퓨터를 가져옵니다.");
+  }
+}
 
 function isAddMachineMethod(value: unknown): value is AddMachineMethod {
   return value === "install" || value === "approve" || value === "ssh" || value === "import";
@@ -184,23 +264,29 @@ function isAddMachineMethod(value: unknown): value is AddMachineMethod {
 export function installKeyErrorMessage(err: unknown): string {
   const code = err && typeof err === "object" && "code" in err ? (err as { code: unknown }).code : undefined;
   if (code === INSTALL_KEY_LIMIT) {
-    return "You already have 10 unused install keys. Wait for one to expire or revoke one, then try again.";
+    return tr(
+      "You already have 10 unused install keys. Wait for one to expire or revoke one, then try again.",
+      "사용하지 않은 설치 키가 이미 10개 있습니다. 하나가 만료되기를 기다리거나 폐기한 뒤 다시 시도하세요.",
+    );
   }
   if (code === PLAN_LIMIT_REACHED) {
-    return "Your plan's machine limit is reached. Remove a machine or upgrade before adding another.";
+    return tr(
+      "Your plan's machine limit is reached. Remove a machine or upgrade before adding another.",
+      "요금제의 컴퓨터 수 한도에 도달했습니다. 다른 컴퓨터를 추가하려면 기존 컴퓨터를 제거하거나 요금제를 업그레이드하세요.",
+    );
   }
-  if (code === "UNAUTHORIZED") return "Your account session expired. Sign in again.";
-  if (err && typeof err === "object" && "message" in err && typeof (err as { message: unknown }).message === "string") {
-    const message = (err as { message: string }).message.trim();
-    if (message) return message;
+  if (code === "UNAUTHORIZED") {
+    return tr("Your account session expired. Sign in again.", "계정 세션이 만료되었습니다. 다시 로그인하세요.");
   }
-  return "Failed to issue an install key.";
+  return userFacingError(err, { lead: tr("Couldn't create an install key.", "설치 키를 만들지 못했습니다.") });
 }
 
 function formatExpiry(expiresAtSecs: number, nowMs: number): string {
   const minutes = Math.max(0, Math.round((expiresAtSecs * 1000 - nowMs) / 60_000));
-  const at = new Date(expiresAtSecs * 1000).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
-  return minutes >= 120 ? `at ${at}` : `in ${minutes} min (${at})`;
+  const at = new Date(expiresAtSecs * 1000).toLocaleTimeString(intlLocale(appLanguage()), { hour: "2-digit", minute: "2-digit" });
+  return minutes >= 120
+    ? tr(`at ${at}`, `${at}에`)
+    : tr(`in ${minutes} min (${at})`, `${minutes}분 후 (${at})`);
 }
 
 /**
@@ -227,11 +313,13 @@ export function selectedHostsConfig(hosts: readonly SshHost[]): string {
   return lines.join("\n");
 }
 
-const SSH_AUTH_OPTIONS: ReadonlyArray<{ value: SshAuthMethod; label: string }> = [
-  { value: "agent", label: "SSH Agent" },
-  { value: "key", label: "Key File" },
-  { value: "password", label: "Password" },
-];
+function getSshAuthOptions(): ReadonlyArray<{ value: SshAuthMethod; label: string }> {
+  return [
+    { value: "agent", label: tr("SSH Agent", "SSH 에이전트") },
+    { value: "key", label: tr("Key File", "키 파일") },
+    { value: "password", label: tr("Password", "비밀번호") },
+  ];
+}
 
 const FOCUSABLE =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -395,9 +483,9 @@ function AddMachineWizard({
   const [selectedConfigHosts, setSelectedConfigHosts] = useState<ReadonlySet<string>>(() => new Set());
 
   // Status state
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [structuredError, setStructuredError] = useState<PairedHostError | null>(null);
-  const [systemConfigError, setSystemConfigError] = useState<string | null>(null);
+  const [systemConfigError, setSystemConfigError] = useState<PlainError | null>(null);
   const [successTarget, setSuccessTarget] = useState<{ target: MachineProjectTarget; name: string } | null>(null);
   const [importResult, setImportResult] = useState<{ count: number; hosts: SshHost[] } | null>(null);
 
@@ -450,7 +538,7 @@ function AddMachineWizard({
       .catch(err => {
         if (!stale && alive()) {
           setSystemConfig(null);
-          setSystemConfigError(extractIpcErrorMessage(err, "Could not read the system SSH configuration."));
+          setSystemConfigError(plainError(err, tr("Couldn't read the system SSH configuration.", "시스템 SSH 설정을 읽지 못했습니다.")));
         }
       });
     return () => {
@@ -459,7 +547,7 @@ function AddMachineWizard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [configPathOverride]);
 
-  const showError = (message: string, structured: PairedHostError | null = null) => {
+  const showError = (message: PlainError | string, structured: PairedHostError | null = null) => {
     setError(message);
     setStructuredError(structured);
   };
@@ -470,14 +558,14 @@ function AddMachineWizard({
   };
 
   // Structured IPC errors carry a stable `code`; keep it so the code-specific
-  // guidance below renders, and fall back to the plain message otherwise.
+  // guidance below renders, and keep the raw error only behind "Details".
   const reportError = (err: unknown, fallback: string) => {
-    if (isStructuredIpcError(err) && err.message.trim() !== "") {
+    if (isStructuredIpcError(err) && MODAL_ERROR_CODES.has(err.code)) {
       const structured: PairedHostError = { code: err.code, message: err.message, retryable: false };
-      showError(getModalErrorMessage(structured), structured);
+      showError({ text: getModalErrorMessage(structured), detail: errorDetail(err) }, structured);
       return;
     }
-    showError(extractIpcErrorMessage(err, fallback));
+    showError(plainError(err, fallback));
   };
 
   const goBack = () => {
@@ -486,15 +574,18 @@ function AddMachineWizard({
     setStep("choose");
   };
 
+  const methods = getMethods();
+  const sshAuthOptions = getSshAuthOptions();
+
   const handleMethodKeyDown = (e: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let next: number | null = null;
-    if (e.key === "ArrowDown" || e.key === "ArrowRight") next = (index + 1) % METHODS.length;
-    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = (index - 1 + METHODS.length) % METHODS.length;
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") next = (index + 1) % methods.length;
+    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = (index - 1 + methods.length) % methods.length;
     else if (e.key === "Home") next = 0;
-    else if (e.key === "End") next = METHODS.length - 1;
+    else if (e.key === "End") next = methods.length - 1;
     if (next === null) return;
     e.preventDefault();
-    setMethod(METHODS[next].value);
+    setMethod(methods[next].value);
     radioRefs.current[next]?.focus();
   };
 
@@ -503,12 +594,12 @@ function AddMachineWizard({
     if (busy) return;
 
     if (!sshForm.hostname.trim()) {
-      showError("Hostname or IP is required.");
+      showError(tr("Hostname or IP is required.", "호스트 이름 또는 IP를 입력하세요."));
       return;
     }
     const portNumber = sshForm.port.trim() ? Number(sshForm.port) : 22;
     if (isNaN(portNumber) || portNumber < 1 || portNumber > 65535 || !Number.isInteger(portNumber)) {
-      showError("Port must be an integer between 1 and 65535.");
+      showError(tr("Port must be an integer between 1 and 65535.", "포트는 1에서 65535 사이의 정수여야 합니다."));
       return;
     }
 
@@ -540,7 +631,13 @@ function AddMachineWizard({
       if (!alive()) return;
 
       if (!summary.reachable) {
-        showError(summary.lastError || "SSH connection test failed. Check host, credentials, and network reachability.");
+        showError({
+          text: tr(
+            "Couldn't connect over SSH. Check the address, login details, and network, then try again.",
+            "SSH로 연결하지 못했습니다. 주소, 로그인 정보, 네트워크를 확인한 뒤 다시 시도하세요.",
+          ),
+          detail: summary.lastError?.trim() || null,
+        });
         return;
       }
 
@@ -552,7 +649,7 @@ function AddMachineWizard({
           await setSshPassword(candidateHost, sshPassword);
         } catch (err) {
           if (!alive()) return;
-          reportError(err, "The machine was saved, but its SSH password could not be stored.");
+          reportError(err, tr("The computer was saved, but its SSH password couldn't be stored.", "컴퓨터는 저장되었지만 SSH 비밀번호를 저장하지 못했습니다."));
           return;
         }
         if (!alive()) return;
@@ -569,7 +666,7 @@ function AddMachineWizard({
       });
     } catch (err) {
       if (!alive()) return;
-      reportError(err, "SSH connection test failed.");
+      reportError(err, tr("Couldn't connect that SSH computer.", "SSH 컴퓨터에 연결하지 못했습니다."));
     } finally {
       setBusy(false);
     }
@@ -606,11 +703,11 @@ function AddMachineWizard({
         setImportResult({ count: importedHosts.length, hosts: importedHosts });
         onImportDone?.(importedHosts[0].id);
       } else {
-        showError("No hosts were found in that SSH configuration. Check the text and try again.");
+        showError(tr("No hosts were found in that SSH configuration. Check the text and try again.", "해당 SSH 설정에서 호스트를 찾지 못했습니다. 내용을 확인한 뒤 다시 시도하세요."));
       }
     } catch (err) {
       if (!alive()) return;
-      reportError(err, "Failed to import SSH configuration.");
+      reportError(err, tr("Couldn't import the SSH configuration.", "SSH 설정을 가져오지 못했습니다."));
       // Retains configText on failure!
     } finally {
       setBusy(false);
@@ -641,11 +738,11 @@ function AddMachineWizard({
         setImportResult({ count: importedHosts.length, hosts: importedHosts });
         onImportDone?.(importedHosts[0].id);
       } else {
-        showError("No hosts were found in the system SSH configuration.");
+        showError(tr("No hosts were found in the system SSH configuration.", "시스템 SSH 설정에서 호스트를 찾지 못했습니다."));
       }
     } catch (err) {
       if (!alive()) return;
-      reportError(err, "Failed to import system SSH configuration.");
+      reportError(err, tr("Couldn't import the system SSH configuration.", "시스템 SSH 설정을 가져오지 못했습니다."));
     } finally {
       setBusy(false);
     }
@@ -657,50 +754,57 @@ function AddMachineWizard({
       const selected = await open({
         multiple: false,
         directory: false,
-        title: "Select an SSH config file",
+        title: tr("Select an SSH config file", "SSH 설정 파일 선택"),
       });
       const chosen = Array.isArray(selected) ? selected[0] : selected;
       if (!chosen) return;
       setConfigPathOverrideState(chosen);
       setSshConfigPathOverride(chosen);
     } catch (err) {
-      reportError(err, "Failed to select configuration file.");
+      reportError(err, tr("Couldn't select a configuration file.", "설정 파일을 선택하지 못했습니다."));
     }
   };
 
-  const methodTitle = METHODS.find((m) => m.value === method)?.title ?? "";
+  const methodTitle = methods.find((m) => m.value === method)?.title ?? "";
   const showingResult = Boolean(successTarget || importResult);
 
   return (
     <>
       <div className="space-y-1 pr-8">
         <p className="text-[13px] font-medium text-muted-foreground">
-          {step === "choose" ? "Step 1 of 2" : `Step 2 of 2 · ${methodTitle}`}
+          {step === "choose"
+            ? tr("Step 1 of 2", "1/2단계")
+            : tr(`Step 2 of 2 · ${methodTitle}`, `2/2단계 · ${methodTitle}`)}
         </p>
-        <DialogTitle className="text-[16px]">Add Machine</DialogTitle>
+        <DialogTitle className="text-[16px]">{tr("Add Machine", "컴퓨터 추가")}</DialogTitle>
         <DialogDescription>
-          {step === "choose" ? "Choose a method. How do you want to connect?" : METHOD_STEP_DESCRIPTION[method]}
+          {step === "choose"
+            ? tr("Choose a method. How do you want to connect?", "연결 방법을 선택하세요.")
+            : getMethodStepDescription(method)}
         </DialogDescription>
       </div>
 
       <div ref={bodyRef} className="space-y-4">
         {error ? (
-          <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
+          <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
             <AlertCircle className="mt-0.5 size-4 shrink-0" />
             <div className="flex w-full flex-col gap-1">
-              <span className="break-words">{error}</span>
+              <ErrorNote error={error} className="text-[13px]" />
               {structuredError?.code === "WRONG_RELAY" || structuredError?.code === "INVALID_RELAY_ORIGIN" ? (
                 <span className="text-[13px] font-medium text-destructive/90">
-                  Action: Verify both machines use the same relay URL (default: {DEFAULT_RELAY_ORIGIN}).
+                  {tr(
+                    `Check that both computers use the same Ferryx server (default: ${DEFAULT_RELAY_ORIGIN}).`,
+                    `두 컴퓨터가 같은 Ferryx 서버를 사용하는지 확인하세요 (기본값: ${DEFAULT_RELAY_ORIGIN}).`,
+                  )}
                 </span>
               ) : structuredError?.code === "DAEMON_UNAVAILABLE" || structuredError?.code === "HOST_UNAVAILABLE" ? (
                 <span className="text-[13px] font-medium text-destructive/90">
-                  Action: Ensure &lsquo;ferryx-cli --daemon&rsquo; is running on the remote machine.
+                  {tr("Start Ferryx on that computer, then try again.", "그 컴퓨터에서 Ferryx를 실행한 뒤 다시 시도하세요.")}
                 </span>
               ) : structuredError?.code === "STALE_HOST_GENERATION" || structuredError?.code === "PAIRED_HOST_STALE_GENERATION" ? (
                 <div className="mt-1 flex items-center gap-2">
                   <span className="text-[13px] font-medium text-destructive/90">
-                    Action: Inventory changed.
+                    {tr("The computer list changed.", "컴퓨터 목록이 바뀌었습니다.")}
                   </span>
                   <MicroButton
                     type="button"
@@ -710,7 +814,7 @@ function AddMachineWizard({
                       clearError();
                     }}
                   >
-                    Refresh inventory
+                    {tr("Refresh list", "목록 새로 고침")}
                   </MicroButton>
                 </div>
               ) : null}
@@ -725,10 +829,16 @@ function AddMachineWizard({
               <CheckCircle2 className="size-10 text-status-success" />
             </div>
             <p className="text-[14px] font-medium text-foreground">
-              Machine &ldquo;{successTarget.name}&rdquo; connected and verified successfully!
+              {tr(
+                `Machine "${successTarget.name}" connected and verified successfully!`,
+                `"${successTarget.name}" 컴퓨터가 연결되고 확인되었습니다!`,
+              )}
             </p>
             <p className="text-[13px] text-muted-foreground">
-              The machine has been added to your inventory and capabilities have been verified.
+              {tr(
+                "This computer has been saved and is ready to use.",
+                "이 컴퓨터가 저장되어 바로 사용할 수 있습니다.",
+              )}
             </p>
             {onIssueInstallKey && successTarget.target.kind === "ssh" ? (
               <SshInstallOffer
@@ -750,10 +860,10 @@ function AddMachineWizard({
                   onClose();
                 }}
               >
-                Add Project
+                {tr("Add Project", "프로젝트 추가")}
               </Button>
               <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
-                Done
+                {tr("Done", "완료")}
               </Button>
             </div>
           </div>
@@ -764,14 +874,20 @@ function AddMachineWizard({
               <FileCode className="size-10 text-primary" />
             </div>
             <p className="text-[14px] font-medium text-foreground">
-              Imported {importResult.count} machine{importResult.count === 1 ? "" : "s"} into inventory
+              {tr(
+                `Imported ${importResult.count} machine${importResult.count === 1 ? "" : "s"}`,
+                `컴퓨터 ${importResult.count}대를 가져왔습니다`,
+              )}
             </p>
             <p className="mx-auto max-w-sm text-[13px] text-muted-foreground">
-              Imported machines are recorded as unchecked. Test the connection from machine details before adding remote projects.
+              {tr(
+                "Imported machines are recorded as unchecked. Test the connection from machine details before adding remote projects.",
+                "가져온 컴퓨터는 아직 연결이 확인되지 않았습니다. 원격 프로젝트를 추가하기 전에 컴퓨터 세부 정보에서 연결을 확인하세요.",
+              )}
             </p>
             <div className="flex justify-center gap-3 pt-2">
               <Button type="button" data-result-action disabled={busy} onClick={onClose}>
-                Done
+                {tr("Done", "완료")}
               </Button>
             </div>
           </div>
@@ -779,8 +895,8 @@ function AddMachineWizard({
 
         {!showingResult && step === "choose" ? (
           <>
-            <div role="radiogroup" aria-label="Connection methods" className="flex flex-col gap-1.5">
-              {METHODS.map(({ value, title, description, Icon }, index) => {
+            <div role="radiogroup" aria-label={tr("Connection methods", "연결 방법")} className="flex flex-col gap-1.5">
+              {methods.map(({ value, title, description, Icon }, index) => {
                 const selected = value === method;
                 const titleId = `${idPrefix}-${value}-title`;
                 const descriptionId = `${idPrefix}-${value}-description`;
@@ -826,7 +942,7 @@ function AddMachineWizard({
             </div>
             <div className="flex justify-end gap-2 border-t border-border pt-3">
               <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onClose}>
-                Cancel
+                {tr("Cancel", "취소")}
               </Button>
               <Button
                 type="button"
@@ -837,7 +953,7 @@ function AddMachineWizard({
                   setStep("details");
                 }}
               >
-                Continue
+                {tr("Continue", "계속")}
               </Button>
             </div>
           </>
@@ -867,25 +983,25 @@ function AddMachineWizard({
             <SshCommandField disabled={busy} onParsed={fillSshForm} />
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
-                <Label htmlFor="ssh-label" className="text-[13px] font-medium">Label</Label>
+                <Label htmlFor="ssh-label" className="text-[13px] font-medium">{tr("Label", "이름")}</Label>
                 <Input
                   id="ssh-label"
-                  aria-label="Label"
+                  aria-label={tr("Label", "이름")}
                   disabled={busy}
                   value={sshForm.label}
-                  placeholder={sshForm.hostname.trim() || "Defaults to the hostname"}
+                  placeholder={sshForm.hostname.trim() || tr("Defaults to the hostname", "비워 두면 호스트 이름 사용")}
                   onChange={e => setSshForm(f => ({ ...f, label: e.target.value }))}
                 />
               </div>
               <div className="space-y-1">
-                <Label htmlFor="ssh-hostname" className="text-[13px] font-medium">Hostname</Label>
+                <Label htmlFor="ssh-hostname" className="text-[13px] font-medium">{tr("Hostname", "호스트 이름")}</Label>
                 <Input
                   id="ssh-hostname"
-                  aria-label="Hostname"
+                  aria-label={tr("Hostname", "호스트 이름")}
                   disabled={busy}
                   required
                   value={sshForm.hostname}
-                  placeholder="IP or hostname"
+                  placeholder={tr("IP or hostname", "IP 또는 호스트 이름")}
                   autoComplete="off"
                   spellCheck={false}
                   onPaste={hostnamePasteHandler(fillSshForm)}
@@ -896,10 +1012,10 @@ function AddMachineWizard({
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
-                <Label htmlFor="ssh-username" className="text-[13px] font-medium">Username</Label>
+                <Label htmlFor="ssh-username" className="text-[13px] font-medium">{tr("Username", "사용자 이름")}</Label>
                 <Input
                   id="ssh-username"
-                  aria-label="Username"
+                  aria-label={tr("Username", "사용자 이름")}
                   disabled={busy}
                   value={sshForm.username}
                   placeholder="ubuntu"
@@ -907,10 +1023,10 @@ function AddMachineWizard({
                 />
               </div>
               <div className="space-y-1">
-                <Label htmlFor="ssh-port" className="text-[13px] font-medium">Port</Label>
+                <Label htmlFor="ssh-port" className="text-[13px] font-medium">{tr("Port", "포트")}</Label>
                 <Input
                   id="ssh-port"
-                  aria-label="Port"
+                  aria-label={tr("Port", "포트")}
                   disabled={busy}
                   value={sshForm.port}
                   placeholder="22"
@@ -920,18 +1036,18 @@ function AddMachineWizard({
             </div>
 
             <div className="space-y-1">
-              <Label htmlFor="ssh-auth-method" className="text-[13px] font-medium">Authentication method</Label>
+              <Label htmlFor="ssh-auth-method" className="text-[13px] font-medium">{tr("Authentication method", "인증 방식")}</Label>
               <Select
                 value={sshForm.authMethod}
                 disabled={busy}
                 onValueChange={value => { setSshForm(f => ({ ...f, authMethod: value as SshAuthMethod })); setSshPasswordInput(""); }}
               >
-                <SelectTrigger id="ssh-auth-method" aria-label="Authentication method" className="text-[13px]">
+                <SelectTrigger id="ssh-auth-method" aria-label={tr("Authentication method", "인증 방식")} className="text-[13px]">
                   {/* Explicit text: a bare SelectValue stays blank until the menu has opened once. */}
-                  <SelectValue>{SSH_AUTH_OPTIONS.find(option => option.value === sshForm.authMethod)?.label}</SelectValue>
+                  <SelectValue>{sshAuthOptions.find(option => option.value === sshForm.authMethod)?.label}</SelectValue>
                 </SelectTrigger>
                 <SelectContent container={dialogContainer}>
-                  {SSH_AUTH_OPTIONS.map(option => (
+                  {sshAuthOptions.map(option => (
                     <SelectItem key={option.value} value={option.value} className="text-[13px]">
                       {option.label}
                     </SelectItem>
@@ -941,10 +1057,10 @@ function AddMachineWizard({
             </div>
             {sshForm.authMethod === "key" ? (
               <div className="space-y-1">
-                <Label htmlFor="ssh-identity" className="text-[13px] font-medium">Identity File</Label>
+                <Label htmlFor="ssh-identity" className="text-[13px] font-medium">{tr("Identity File", "키 파일")}</Label>
                 <Input
                   id="ssh-identity"
-                  aria-label="Identity file"
+                  aria-label={tr("Identity file", "키 파일")}
                   disabled={busy}
                   value={sshForm.identityFile}
                   placeholder="~/.ssh/id_ed25519"
@@ -953,10 +1069,10 @@ function AddMachineWizard({
               </div>
             ) : null}
             {sshForm.authMethod === "password" ? <div className="space-y-1">
-              <Label htmlFor="ssh-password" className="text-[13px] font-medium">SSH password</Label>
+              <Label htmlFor="ssh-password" className="text-[13px] font-medium">{tr("SSH password", "SSH 비밀번호")}</Label>
               <Input id="ssh-password" type="password" autoComplete="off" required disabled={busy}
                 value={sshPassword} onChange={e => setSshPasswordInput(e.target.value)} />
-              <p className="text-[13px] text-muted-foreground">Kept in memory for connections, not saved in machine settings.</p>
+              <p className="text-[13px] text-muted-foreground">{tr("Kept in memory for connections, not saved in machine settings.", "연결하는 동안 메모리에만 보관되며 컴퓨터 설정에는 저장되지 않습니다.")}</p>
             </div> : null}
 
             {/* Advanced SSH fields collapsed per approved proposal */}
@@ -968,7 +1084,9 @@ function AddMachineWizard({
                 onClick={() => setShowAdvancedSsh(v => !v)}
               >
                 {showAdvancedSsh ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-                {showAdvancedSsh ? "Hide Advanced Options" : "Show Advanced Options (Key, Agent, Jump Host)"}
+                {showAdvancedSsh
+                  ? tr("Hide Advanced Options", "고급 옵션 숨기기")
+                  : tr("Show Advanced Options (Key, Agent, Jump Host)", "고급 옵션 보기 (키, 에이전트, 점프 호스트)")}
               </button>
             </div>
 
@@ -977,10 +1095,10 @@ function AddMachineWizard({
                 {sshForm.authMethod !== "key" ? (
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1">
-                      <Label htmlFor="ssh-identity" className="text-[13px] font-medium">Identity File</Label>
+                      <Label htmlFor="ssh-identity" className="text-[13px] font-medium">{tr("Identity File", "키 파일")}</Label>
                       <Input
                         id="ssh-identity"
-                        aria-label="Identity file"
+                        aria-label={tr("Identity file", "키 파일")}
                         disabled={busy}
                         value={sshForm.identityFile}
                         placeholder="~/.ssh/id_ed25519"
@@ -991,10 +1109,10 @@ function AddMachineWizard({
                 ) : null}
 
                 <div className="space-y-1">
-                  <Label htmlFor="ssh-jump-host" className="text-[13px] font-medium">Jump Host</Label>
+                  <Label htmlFor="ssh-jump-host" className="text-[13px] font-medium">{tr("Jump Host", "점프 호스트")}</Label>
                   <Input
                     id="ssh-jump-host"
-                    aria-label="Jump host"
+                    aria-label={tr("Jump host", "점프 호스트")}
                     disabled={busy}
                     value={sshForm.jumpHost}
                     placeholder="bastion.corp.net"
@@ -1003,13 +1121,13 @@ function AddMachineWizard({
                 </div>
 
                 <div className="space-y-1">
-                  <Label htmlFor="ssh-shell" className="text-[13px] font-medium">Shell</Label>
+                  <Label htmlFor="ssh-shell" className="text-[13px] font-medium">{tr("Shell", "셸")}</Label>
                   <Input
                     id="ssh-shell"
-                    aria-label="Remote shell"
+                    aria-label={tr("Remote shell", "원격 셸")}
                     disabled={busy}
                     value={sshForm.shell}
-                    placeholder="pwsh, cmd, wsl, zsh — leave empty for the machine default"
+                    placeholder={tr("pwsh, cmd, wsl, zsh — leave empty for the machine default", "pwsh, cmd, wsl, zsh — 비워 두면 기본 셸 사용")}
                     onChange={e => setSshForm(f => ({ ...f, shell: e.target.value }))}
                   />
                 </div>
@@ -1018,14 +1136,14 @@ function AddMachineWizard({
 
             <div className="flex items-center gap-2 border-t border-border pt-3">
               <Button type="button" variant="ghost" size="sm" className="text-[13px]" disabled={busy} onClick={goBack}>
-                Back
+                {tr("Back", "뒤로")}
               </Button>
               <span className="flex-1" />
               <Button type="button" variant="outline" size="sm" className="text-[13px]" disabled={busy} onClick={onClose}>
-                Cancel
+                {tr("Cancel", "취소")}
               </Button>
               <Button type="submit" size="sm" className="text-[13px]" disabled={busy}>
-                {busy ? "Testing & Connecting…" : "Connect SSH Machine"}
+                {busy ? tr("Testing & Connecting…", "연결 확인 중…") : tr("Connect SSH Machine", "SSH 컴퓨터 연결")}
               </Button>
             </div>
           </form>
@@ -1034,9 +1152,7 @@ function AddMachineWizard({
         {!showingResult && step === "details" && method === "import" ? (
           <div className="space-y-4">
             {systemConfigError ? (
-              <AlertText>
-                Could not read the system SSH configuration: {systemConfigError}
-              </AlertText>
+              <ErrorNote error={systemConfigError} className="text-[13px]" />
             ) : null}
             <div className="flex gap-2 border-b border-border/60 pb-2">
               <Button
@@ -1047,7 +1163,7 @@ function AddMachineWizard({
                 disabled={busy}
                 onClick={() => setImportSubMode("system")}
               >
-                System Config{systemConfig?.exists ? ` (${systemConfig.hosts.length})` : ""}
+                {tr("System Config", "시스템 설정")}{systemConfig?.exists ? ` (${systemConfig.hosts.length})` : ""}
               </Button>
               <Button
                 type="button"
@@ -1057,7 +1173,7 @@ function AddMachineWizard({
                 disabled={busy}
                 onClick={() => setImportSubMode("paste")}
               >
-                Paste Configuration
+                {tr("Paste Configuration", "설정 붙여 넣기")}
               </Button>
             </div>
 
@@ -1067,10 +1183,12 @@ function AddMachineWizard({
                   <div className="space-y-1 text-[13px]">
                     <div className="flex items-center justify-between">
                       <span className="font-medium text-foreground">
-                        {configPathOverride ? "Custom SSH Config" : "System SSH Config"}
+                        {configPathOverride
+                          ? tr("Custom SSH Config", "사용자 지정 SSH 설정")
+                          : tr("System SSH Config", "시스템 SSH 설정")}
                       </span>
                       <span className="font-mono text-[13px] text-muted-foreground">
-                        {systemConfig?.hosts.length ?? 0} hosts found
+                        {tr(`${systemConfig?.hosts.length ?? 0} hosts found`, `호스트 ${systemConfig?.hosts.length ?? 0}개 발견`)}
                       </span>
                     </div>
                     <p className="break-all text-[13px] text-muted-foreground">
@@ -1078,7 +1196,10 @@ function AddMachineWizard({
                     </p>
                     {systemConfig && !systemConfig.exists ? (
                       <p className="text-[13px] text-muted-foreground">
-                        No SSH config at that path. Choose another file, or paste a configuration.
+                        {tr(
+                          "No SSH config at that path. Choose another file, or paste a configuration.",
+                          "해당 경로에 SSH 설정 파일이 없습니다. 다른 파일을 선택하거나 설정 내용을 붙여 넣으세요.",
+                        )}
                       </p>
                     ) : null}
                   </div>
@@ -1091,10 +1212,10 @@ function AddMachineWizard({
                         size="sm"
                         className="text-[13px]"
                         disabled={busy}
-                        aria-label="Choose custom SSH config file"
+                        aria-label={tr("Choose custom SSH config file", "사용자 지정 SSH 설정 파일 선택")}
                         onClick={handleChooseConfigFile}
                       >
-                        Choose file…
+                        {tr("Choose file…", "파일 선택…")}
                       </Button>
                     ) : null}
                     {configPathOverride ? (
@@ -1109,7 +1230,7 @@ function AddMachineWizard({
                           setSshConfigPathOverride(null);
                         }}
                       >
-                        Use default
+                        {tr("Use default", "기본 파일 사용")}
                       </Button>
                     ) : null}
                   </div>
@@ -1117,9 +1238,9 @@ function AddMachineWizard({
 
                 {systemConfig && systemConfig.hosts.length > 0 ? (
                   <fieldset className="space-y-2" disabled={busy}>
-                    <legend className="sr-only">Hosts to import</legend>
+                    <legend className="sr-only">{tr("Hosts to import", "가져올 호스트")}</legend>
                     <div className="flex items-center justify-between">
-                      <span className="text-[13px] font-medium text-muted-foreground">Hosts to import</span>
+                      <span className="text-[13px] font-medium text-muted-foreground">{tr("Hosts to import", "가져올 호스트")}</span>
                       <MicroButton
                         type="button"
                         variant="ghost"
@@ -1132,7 +1253,9 @@ function AddMachineWizard({
                           )
                         }
                       >
-                        {chosenConfigHosts.length === systemConfig.hosts.length ? "Clear" : "Select All"}
+                        {chosenConfigHosts.length === systemConfig.hosts.length
+                          ? tr("Clear", "선택 해제")
+                          : tr("Select All", "모두 선택")}
                       </MicroButton>
                     </div>
                     <ul className="max-h-48 space-y-1 overflow-y-auto">
@@ -1141,7 +1264,7 @@ function AddMachineWizard({
                           <label className="flex items-center gap-2 rounded-md border border-border px-2 py-1.5 text-[13px]">
                             <input
                               type="checkbox"
-                              aria-label={`Import ${host.label}`}
+                              aria-label={tr(`Import ${host.label}`, `${host.label} 가져오기`)}
                               checked={selectedConfigHosts.has(host.id)}
                               disabled={busy}
                               onChange={() => toggleConfigHost(host.id)}
@@ -1161,21 +1284,23 @@ function AddMachineWizard({
 
                 <div className="flex items-center gap-2 border-t border-border pt-3">
                   <Button type="button" variant="ghost" size="sm" className="text-[13px]" disabled={busy} onClick={goBack}>
-                    Back
+                    {tr("Back", "뒤로")}
                   </Button>
                   <span className="flex-1" />
                   <Button type="button" variant="outline" size="sm" className="text-[13px]" disabled={busy} onClick={onClose}>
-                    Cancel
+                    {tr("Cancel", "취소")}
                   </Button>
                   <Button
                     type="button"
                     size="sm"
                     className="text-[13px]"
                     disabled={busy || chosenConfigHosts.length === 0}
-                    aria-label="Import selected system hosts"
+                    aria-label={tr("Import selected system hosts", "선택한 시스템 호스트 가져오기")}
                     onClick={handleImportSystemSelected}
                   >
-                    {busy ? "Importing…" : `Import Selected (${chosenConfigHosts.length})`}
+                    {busy
+                      ? tr("Importing…", "가져오는 중…")
+                      : tr(`Import Selected (${chosenConfigHosts.length})`, `선택 항목 가져오기 (${chosenConfigHosts.length})`)}
                   </Button>
                 </div>
               </>
@@ -1183,15 +1308,18 @@ function AddMachineWizard({
               <form className="space-y-3" onSubmit={handleImportTextSubmit}>
                 <div className="space-y-1">
                   <Label htmlFor="ssh-config-text" className="text-[13px] font-medium">
-                    SSH Configuration
+                    {tr("SSH Configuration", "SSH 설정")}
                   </Label>
                   <textarea
                     id="ssh-config-text"
-                    aria-label="SSH Configuration"
+                    aria-label={tr("SSH Configuration", "SSH 설정")}
                     disabled={busy}
                     rows={6}
                     className="w-full rounded-md border border-input bg-transparent p-2 font-mono text-[13px] shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-                    placeholder={"Host dev-box\n  HostName 10.0.0.1\n  User ubuntu\n  Port 22\n\nor a single command: ssh -J bastion ubuntu@10.0.0.1"}
+                    placeholder={tr(
+                      "Host dev-box\n  HostName 10.0.0.1\n  User ubuntu\n  Port 22\n\nor a single command: ssh -J bastion ubuntu@10.0.0.1",
+                      "Host dev-box\n  HostName 10.0.0.1\n  User ubuntu\n  Port 22\n\n또는 한 줄 명령: ssh -J bastion ubuntu@10.0.0.1",
+                    )}
                     value={configText}
                     onChange={e => setConfigText(e.target.value)}
                   />
@@ -1199,14 +1327,14 @@ function AddMachineWizard({
 
                 <div className="flex items-center gap-2 border-t border-border pt-3">
                   <Button type="button" variant="ghost" size="sm" className="text-[13px]" disabled={busy} onClick={goBack}>
-                    Back
+                    {tr("Back", "뒤로")}
                   </Button>
                   <span className="flex-1" />
                   <Button type="button" variant="outline" size="sm" className="text-[13px]" disabled={busy} onClick={onClose}>
-                    Cancel
+                    {tr("Cancel", "취소")}
                   </Button>
                   <Button type="submit" size="sm" className="text-[13px]" disabled={busy || !configText.trim()}>
-                    {busy ? "Importing…" : "Import Configuration"}
+                    {busy ? tr("Importing…", "가져오는 중…") : tr("Import Configuration", "설정 가져오기")}
                   </Button>
                 </div>
               </form>
@@ -1254,20 +1382,20 @@ function CommandBlock({ label, command, testId }: { label: string; command: stri
           variant="ghost"
           size="sm"
           className="h-7 shrink-0 px-2 text-[13px]"
-          aria-label={`Copy ${label}`}
+          aria-label={tr(`Copy ${label}`, `${label} 복사`)}
           onClick={handleCopy}
         >
           {copyState === "failed" ? (
             <>
-              <AlertCircle className="size-3" /> Copy failed
+              <AlertCircle className="size-3" /> {tr("Copy failed", "복사 실패")}
             </>
           ) : copyState === "copied" ? (
             <>
-              <Check className="size-3" /> Copied
+              <Check className="size-3" /> {tr("Copied", "복사됨")}
             </>
           ) : (
             <>
-              <Copy className="size-3" /> Copy
+              <Copy className="size-3" /> {tr("Copy", "복사")}
             </>
           )}
         </Button>
@@ -1296,7 +1424,7 @@ interface InstallStepProps {
 function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: InstallStepProps) {
   const [issued, setIssued] = useState<IssueInstallKeyResponse | null>(null);
   const [issuing, setIssuing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [baseline, setBaseline] = useState<ReadonlySet<string> | null>(null);
   // Drives the live expiry countdown; without it the "in N min" text freezes at issue time.
   const [now, setNow] = useState(() => Date.now());
@@ -1318,7 +1446,7 @@ function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: Ins
         setBaseline(new Set((machinesRef.current ?? []).map((m) => m.machineRecordId)));
       }
     } catch (err) {
-      if (mountedRef.current) setError(installKeyErrorMessage(err));
+      if (mountedRef.current) setError({ text: installKeyErrorMessage(err), detail: errorDetail(err) });
     } finally {
       issuingRef.current = false;
       if (mountedRef.current) setIssuing(false);
@@ -1352,67 +1480,76 @@ function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: Ins
     return (
       <div className="space-y-4">
         <p role="status" className="rounded-md border border-border bg-muted/40 p-3 text-[13px] text-muted-foreground">
-          Sign in to get an install command. Sign in from Settings &gt; Account, then add the machine again.
+          {tr(
+            "Sign in to get an install command. Sign in from Settings > Account, then add the machine again.",
+            "설치 명령을 받으려면 로그인하세요. 설정 > 계정에서 로그인한 뒤 컴퓨터를 다시 추가하세요.",
+          )}
         </p>
         <div className="flex items-center gap-2 border-t border-border pt-3">
-          <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
+          <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>{tr("Back", "뒤로")}</Button>
           <span className="flex-1" />
-          <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>Done</Button>
+          <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>{tr("Done", "완료")}</Button>
         </div>
       </div>
     );
   }
 
   const joined = newMachinesSince(baseline, accountMachines);
+  const joinedNames = joined.map((m) => m.displayName || m.machineId).join(", ");
   return (
     <div className="space-y-4">
       {error ? (
-        <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
+        <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
           <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          <span className="break-words">{error}</span>
+          <ErrorNote error={error} className="text-[13px]" />
         </div>
       ) : null}
 
       {issuing && !issued ? (
         <p role="status" className="flex items-center gap-2 text-[13px] text-muted-foreground">
           <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-          Creating an install key…
+          {tr("Creating an install key…", "설치 키를 만드는 중…")}
         </p>
       ) : null}
 
       {issued ? (
         <div data-testid="install-key-card" className="space-y-3">
-          <CommandBlock label="Linux and macOS" command={issued.installCommand.sh} testId="install-command-sh" />
-          <CommandBlock label="Windows PowerShell" command={issued.installCommand.ps1} testId="install-command-ps1" />
+          <CommandBlock label={tr("Linux and macOS", "Linux 및 macOS")} command={issued.installCommand.sh} testId="install-command-sh" />
+          <CommandBlock label={tr("Windows PowerShell", "Windows PowerShell")} command={issued.installCommand.ps1} testId="install-command-ps1" />
           <p
             data-testid="install-key-expiry"
             data-expired={expired ? "true" : "false"}
             data-remaining-ms={expiresAtMs === null ? undefined : Math.max(0, expiresAtMs - now)}
             className="text-[13px] text-muted-foreground"
           >
-            {expired ? "Single use. The key has expired; create a new one." : `Single use. The key expires ${formatExpiry(issued.expiresAt, now)}; it is shown only here.`}
+            {expired
+              ? tr("Single use. The key has expired; create a new one.", "1회용입니다. 키가 만료되었으니 새 키를 만드세요.")
+              : tr(
+                  `Single use. The key expires ${formatExpiry(issued.expiresAt, now)}; it is shown only here.`,
+                  `1회용입니다. 키는 ${formatExpiry(issued.expiresAt, now)} 만료되며 여기에서만 표시됩니다.`,
+                )}
           </p>
           {joined.length > 0 ? (
             <p role="status" data-testid="install-machine-joined" className="flex items-center gap-2 text-[13px] text-foreground">
               <CheckCircle2 className="size-4 text-status-success" aria-hidden="true" />
-              {joined.map((m) => m.displayName || m.machineId).join(", ")} joined your account.
+              {tr(`${joinedNames} joined your account.`, `${joinedNames} 컴퓨터가 계정에 연결되었습니다.`)}
             </p>
           ) : (
             <p role="status" data-testid="install-waiting" className="flex items-center gap-2 text-[13px] text-muted-foreground">
               <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-              Waiting for the machine to join…
+              {tr("Waiting for the machine to join…", "컴퓨터가 연결되기를 기다리는 중…")}
             </p>
           )}
         </div>
       ) : null}
 
       <div className="flex items-center gap-2 border-t border-border pt-3">
-        <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
+        <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>{tr("Back", "뒤로")}</Button>
         <span className="flex-1" />
         <Button type="button" variant="outline" size="sm" className="text-[13px]" disabled={issuing} onClick={() => { setNow(Date.now()); void issue(); }}>
-          {issuing ? "Creating…" : "New key"}
+          {issuing ? tr("Creating…", "생성 중…") : tr("New key", "새 키")}
         </Button>
-        <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>Done</Button>
+        <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>{tr("Done", "완료")}</Button>
       </div>
     </div>
   );
@@ -1430,7 +1567,7 @@ interface ApproveStepProps {
 function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMachineRequest, onBack, onDone }: ApproveStepProps) {
   const [code, setCode] = useState("");
   const [looking, setLooking] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [found, setFound] = useState<{ request: MachineRequestView; userCode: string } | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -1453,7 +1590,7 @@ function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMa
       const request = await onLookupMachineRequest(userCode);
       if (mountedRef.current) setFound({ request, userCode });
     } catch (err) {
-      if (mountedRef.current) setError(machineApprovalErrorMessage(err));
+      if (mountedRef.current) setError({ text: machineApprovalErrorMessage(err), detail: errorDetail(err) });
     } finally {
       if (mountedRef.current) setLooking(false);
     }
@@ -1463,12 +1600,15 @@ function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMa
     return (
       <div className="space-y-4">
         <p role="status" className="rounded-md border border-border bg-muted/40 p-3 text-[13px] text-muted-foreground">
-          Sign in to approve a machine. Sign in from Settings &gt; Account, then add the machine again.
+          {tr(
+            "Sign in to approve a machine. Sign in from Settings > Account, then add the machine again.",
+            "컴퓨터를 승인하려면 로그인하세요. 설정 > 계정에서 로그인한 뒤 다시 추가하세요.",
+          )}
         </p>
         <div className="flex items-center gap-2 border-t border-border pt-3">
-          <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
+          <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>{tr("Back", "뒤로")}</Button>
           <span className="flex-1" />
-          <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>Done</Button>
+          <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>{tr("Done", "완료")}</Button>
         </div>
       </div>
     );
@@ -1485,10 +1625,10 @@ function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMa
       ) : (
         <form className="space-y-3" onSubmit={handleLookup}>
           <div className="space-y-1">
-            <Label htmlFor="approve-user-code" className="text-[13px] font-medium">Approval code</Label>
+            <Label htmlFor="approve-user-code" className="text-[13px] font-medium">{tr("Approval code", "승인 코드")}</Label>
             <Input
               id="approve-user-code"
-              aria-label="Approval code"
+              aria-label={tr("Approval code", "승인 코드")}
               autoComplete="off"
               spellCheck={false}
               maxLength={9}
@@ -1499,26 +1639,28 @@ function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMa
               onChange={(e) => setCode(e.target.value)}
             />
             <p className="text-[13px] text-muted-foreground">
-              Run <code className="font-mono">ferryx-cli up</code> on the machine; it prints this code.
+              {tr("Run ", "그 컴퓨터에서 ")}
+              <code className="font-mono">ferryx-cli up</code>
+              {tr(" on that computer; it prints this code.", " 명령을 실행하면 이 코드가 표시됩니다.")}
             </p>
           </div>
           {error ? (
-            <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
+            <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
               <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-              <span className="break-words">{error}</span>
+              <ErrorNote error={error} className="text-[13px]" />
             </div>
           ) : null}
           <div className="flex justify-end">
             <Button type="submit" size="sm" className="text-[13px]" disabled={looking || !code.trim()}>
-              {looking ? "Looking up…" : "Find machine"}
+              {looking ? tr("Looking up…", "찾는 중…") : tr("Find machine", "컴퓨터 찾기")}
             </Button>
           </div>
         </form>
       )}
       <div className="flex items-center gap-2 border-t border-border pt-3">
-        <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
+        <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>{tr("Back", "뒤로")}</Button>
         <span className="flex-1" />
-        <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>Done</Button>
+        <Button type="button" size="sm" className="text-[13px]" onClick={onDone}>{tr("Done", "완료")}</Button>
       </div>
     </div>
   );
@@ -1529,34 +1671,46 @@ export const SSH_INSTALL_ONLINE_TIMEOUT_MS = 60_000;
 
 type SshInstallStage = "idle" | "issuing" | "installing" | "waiting" | "online" | "timeout" | "failed";
 
-const SSH_INSTALL_STAGES: ReadonlyArray<{ stage: SshInstallStage; label: string }> = [
-  { stage: "issuing", label: "Create install key" },
-  { stage: "installing", label: "Install Ferryx over SSH" },
-  { stage: "waiting", label: "Wait for the machine to come online" },
-];
+function getSshInstallStages(): ReadonlyArray<{ stage: SshInstallStage; label: string }> {
+  return [
+    { stage: "issuing", label: tr("Create install key", "설치 키 만들기") },
+    { stage: "installing", label: tr("Install Ferryx over SSH", "SSH로 Ferryx 설치") },
+    { stage: "waiting", label: tr("Wait for the machine to come online", "컴퓨터가 온라인이 되기를 기다리는 중") },
+  ];
+}
 
 /** Structured SSH_NODE_INSTALL_FAILED details: {stage, exitCode, stderrTail}. */
-function sshInstallFailure(err: unknown): { message: string; stage?: string; stderrTail?: string } {
+function sshInstallFailure(err: unknown): PlainError {
   if (err instanceof AccountSessionError) {
     // Issuing the install key failed; the account code decides the message.
-    return { message: installKeyErrorMessage(err) };
+    return { text: installKeyErrorMessage(err), detail: errorDetail(err) };
   }
   if (isStructuredIpcError(err)) {
     const details = (err.details ?? {}) as Record<string, unknown>;
     const stage = typeof details.stage === "string" ? details.stage : undefined;
-    const stderrTail = typeof details.stderrTail === "string" && details.stderrTail.trim() ? details.stderrTail : undefined;
+    const stderrTail = typeof details.stderrTail === "string" && details.stderrTail.trim() ? details.stderrTail.trim() : undefined;
     const exitCode = typeof details.exitCode === "number" ? details.exitCode : undefined;
     if (err.code === "SSH_NODE_INSTALL_FAILED") {
-      const where = stage ? ` during ${stage}` : "";
-      const exit = exitCode !== undefined ? ` (exit ${exitCode})` : "";
-      return { message: `Installing Ferryx failed${where}${exit}.`, stage, stderrTail };
+      const parts = [
+        err.code,
+        stage ? `stage=${stage}` : null,
+        exitCode !== undefined ? `exit=${exitCode}` : null,
+        stderrTail ?? null,
+      ].filter(Boolean);
+      return {
+        text: tr(
+          "Couldn't install Ferryx on that computer. Check that it can reach the internet and try again.",
+          "그 컴퓨터에 Ferryx를 설치하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도하세요.",
+        ),
+        detail: parts.join("\n"),
+      };
     }
-    return { message: err.message || err.code, stage, stderrTail };
+    return plainError(err, tr("Couldn't install Ferryx on that computer.", "그 컴퓨터에 Ferryx를 설치하지 못했습니다."));
   }
   if (err && typeof err === "object" && "code" in err) {
-    return { message: installKeyErrorMessage(err) };
+    return { text: installKeyErrorMessage(err), detail: errorDetail(err) };
   }
-  return { message: extractIpcErrorMessage(err, "Installing Ferryx failed.") };
+  return plainError(err, tr("Couldn't install Ferryx on that computer.", "그 컴퓨터에 Ferryx를 설치하지 못했습니다."));
 }
 
 interface SshInstallOfferProps {
@@ -1576,7 +1730,7 @@ interface SshInstallOfferProps {
 function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMachines, setBusy, alive }: SshInstallOfferProps) {
   const [stage, setStage] = useState<SshInstallStage>("idle");
   const [report, setReport] = useState<SshNodeInstallReport | null>(null);
-  const [failure, setFailure] = useState<{ message: string; stderrTail?: string } | null>(null);
+  const [failure, setFailure] = useState<PlainError | null>(null);
   const [failedAt, setFailedAt] = useState<SshInstallStage | null>(null);
 
   const machineRecordId = report?.enrolled?.machineRecordId ?? null;
@@ -1639,9 +1793,14 @@ function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMach
   if (stage === "idle") {
     return (
       <div className="mx-auto max-w-sm space-y-2 rounded-md border border-border bg-muted/20 p-3 text-left">
-        <p className="text-[13px] text-foreground">Also run Ferryx on this machine so you can reach it from any device on your account.</p>
+        <p className="text-[13px] text-foreground">
+          {tr(
+            "Also run Ferryx on this computer so you can reach it from any device on your account.",
+            "이 컴퓨터에도 Ferryx를 실행해 두면 계정의 모든 기기에서 연결할 수 있습니다.",
+          )}
+        </p>
         <Button type="button" size="sm" className="text-[13px]" onClick={() => void run()}>
-          Install Ferryx and add to account
+          {tr("Install Ferryx and add to account", "Ferryx 설치 후 계정에 추가")}
         </Button>
       </div>
     );
@@ -1650,7 +1809,7 @@ function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMach
   return (
     <div data-testid="ssh-install-progress" className="mx-auto max-w-sm space-y-2 rounded-md border border-border bg-muted/20 p-3 text-left">
       <ol className="space-y-1.5">
-        {SSH_INSTALL_STAGES.map(({ stage: s, label }) => {
+        {getSshInstallStages().map(({ stage: s, label }) => {
           const state = stageState(s);
           return (
             <li key={s} data-testid={`ssh-install-stage-${s}`} data-state={state} className="flex items-center gap-2 text-[13px]">
@@ -1671,31 +1830,36 @@ function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMach
       {stage === "online" ? (
         <p role="status" className="text-[13px] text-foreground">
           {report?.enrolled
-            ? `Ferryx ${report.version} is running and the machine joined your account.`
-            : `Ferryx ${report?.version ?? ''} is installed.`}
+            ? tr(
+                `Ferryx ${report.version} is running and this computer joined your account.`,
+                `Ferryx ${report.version}이(가) 실행 중이며 이 컴퓨터가 계정에 연결되었습니다.`,
+              )
+            : tr(
+                `Ferryx ${report?.version ?? ""} is installed.`,
+                `Ferryx ${report?.version ?? ""}이(가) 설치되었습니다.`,
+              )}
           {report && !report.service.supervised && report.service.reason
-            ? ` Not supervised: ${report.service.reason}.`
+            ? tr(
+                " It will need to be started again after a reboot.",
+                " 재부팅 후에는 다시 실행해야 합니다.",
+              )
             : ""}
         </p>
       ) : null}
       {stage === "timeout" ? (
         <p role="alert" className="text-[13px] text-destructive">
-          Ferryx was installed, but the machine did not come online within 60 seconds. Check the daemon on the machine, then Refresh.
+          {tr(
+            "Ferryx was installed, but that computer did not come online within 60 seconds. Open Ferryx on that computer, then refresh.",
+            "Ferryx를 설치했지만 60초 안에 그 컴퓨터가 온라인이 되지 않았습니다. 그 컴퓨터에서 Ferryx를 연 뒤 새로 고치세요.",
+          )}
         </p>
       ) : null}
       {stage === "failed" && failure ? (
-        <div role="alert" className="space-y-1 text-[13px] text-destructive">
-          <p>{failure.message}</p>
-          {failure.stderrTail ? (
-            <pre data-testid="ssh-install-stderr" className="max-h-28 overflow-auto whitespace-pre-wrap break-all rounded bg-destructive/10 p-2 font-mono text-[12px]">
-              {failure.stderrTail}
-            </pre>
-          ) : null}
-        </div>
+        <ErrorNote error={failure} className="text-[13px]" />
       ) : null}
       {stage === "failed" || stage === "timeout" ? (
         <Button type="button" variant="outline" size="sm" className="text-[13px]" onClick={() => void run()}>
-          Try again
+          {tr("Try again", "다시 시도")}
         </Button>
       ) : null}
     </div>

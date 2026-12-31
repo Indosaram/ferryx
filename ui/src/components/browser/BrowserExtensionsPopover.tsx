@@ -26,6 +26,9 @@ import {
   type InstalledExtension,
 } from "../../lib/browserExtensions";
 import { focusAppWebview } from "../../lib/browserTauri";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
+import { ErrorNote } from "../ui/ErrorNote";
 
 export const BROWSER_EXTENSIONS_LOCAL_CHANGED_EVENT = "ferryx:browser-extensions-local-changed";
 
@@ -52,16 +55,6 @@ function sortExtensions(extensions: readonly InstalledExtension[]): InstalledExt
     if (aEnabled !== bEnabled) return bEnabled - aEnabled;
     return a.name.localeCompare(b.name);
   });
-}
-
-function formatExtensionError(error: unknown): string {
-  if (error instanceof Error && error.message.trim()) return error.message;
-  if (typeof error === "string" && error.trim()) return error;
-  if (error && typeof error === "object" && "message" in error) {
-    const msg = (error as { message?: unknown }).message;
-    if (typeof msg === "string" && msg.trim()) return msg;
-  }
-  return "Could not update extensions.";
 }
 
 const EMPTY_PINNED_EXTENSIONS: InstalledExtension[] = [];
@@ -234,7 +227,7 @@ export function BrowserExtensionsPopover({
   const [engineSupported, setEngineSupported] = useState(true);
   const [engineInstalled, setEngineInstalled] = useState(true);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const loadExtensions = useCallback(async () => {
@@ -249,7 +242,7 @@ export function BrowserExtensionsPopover({
       setExtensions(listing.extensions);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
-      setError(formatExtensionError(err));
+      setError(plainError(err, tr("Couldn't load extensions.", "확장 프로그램을 불러오지 못했습니다.")));
     } finally {
       if (seq === requestSeqRef.current) {
         setLoading(false);
@@ -327,7 +320,7 @@ export function BrowserExtensionsPopover({
         if (seq === requestSeqRef.current) onCloseRef.current();
       })
       .catch((err: unknown) => {
-        if (seq === requestSeqRef.current) setError(formatExtensionError(err));
+        if (seq === requestSeqRef.current) setError(plainError(err, tr("Couldn't open the extension.", "확장 프로그램을 열지 못했습니다.")));
       });
   };
 
@@ -342,7 +335,7 @@ export function BrowserExtensionsPopover({
       dispatchLocalExtensionsChanged(profileId);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
-      setError(formatExtensionError(err));
+      setError(plainError(err, tr("Couldn't update extension pin.", "확장 프로그램 고정을 변경하지 못했습니다.")));
     } finally {
       setBusyId((current) => (current === ext.id ? null : current));
     }
@@ -359,7 +352,7 @@ export function BrowserExtensionsPopover({
       dispatchLocalExtensionsChanged(profileId);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
-      setError(formatExtensionError(err));
+      setError(plainError(err, tr("Couldn't update the extension.", "확장 프로그램을 업데이트하지 못했습니다.")));
     } finally {
       setBusyId((current) => (current === ext.id ? null : current));
     }
@@ -418,12 +411,10 @@ export function BrowserExtensionsPopover({
       </div>
 
       {error ? (
-        <div
-          role="alert"
-          className="border-b border-border bg-destructive/10 px-3 py-2 text-[11px] text-destructive"
-        >
-          {error}
-        </div>
+        <ErrorNote
+          error={error}
+          className="border-b border-border bg-destructive/10 px-3 py-2 text-[11px]"
+        />
       ) : null}
 
       <div className="max-h-64 overflow-y-auto py-1">

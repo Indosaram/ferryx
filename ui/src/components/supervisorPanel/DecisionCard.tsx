@@ -51,6 +51,7 @@ import {
   decisionShortcutIndex,
   useDecisionCardChrome,
 } from "../../remote/chat/DockedDecisionShelf";
+import { ErrorNote } from "../ui/ErrorNote";
 import { SUPERVISOR_COPY } from "./copy";
 import { StatusGlyph } from "./StatusGlyph";
 import type { DecisionCardProps } from "./types";
@@ -149,7 +150,9 @@ function GuardBanner({ guard, touch }: { guard: DecisionGuard; touch?: boolean }
         touch ? "px-3.5 py-2.5 text-phone-body" : "px-3 py-2 text-xs",
       )}
     >
-      <span className="font-semibold">{guard.kind === "blocked" ? "Blocked by a guard: " : "Check first: "}</span>
+      <span className="font-semibold">
+        {guard.kind === "blocked" ? tr("Blocked by a guard: ", "안전 가드에 의해 차단됨: ") : tr("Check first: ", "먼저 확인하세요: ")}
+      </span>
       {guard.message}
     </p>
   );
@@ -351,9 +354,11 @@ function InboxAskCard({
         </p>
       ) : null}
       {error ? (
-        <p role="alert" data-testid="decision-card-error" className={cn("text-status-warning", touch ? "text-sm" : "text-xs")}>
-          {error}
-        </p>
+        <ErrorNote
+          error={error}
+          data-testid="decision-card-error"
+          className={cn("text-status-warning", touch ? "text-sm" : "text-xs")}
+        />
       ) : null}
     </article>
   );
@@ -572,9 +577,11 @@ export function DecisionCard({
         </p>
       ) : null}
       {error ? (
-        <p role="alert" data-testid="decision-card-error" className={cn("text-status-warning", touch ? "text-sm" : "text-xs")}>
-          {error}
-        </p>
+        <ErrorNote
+          error={error}
+          data-testid="decision-card-error"
+          className={cn("text-status-warning", touch ? "text-sm" : "text-xs")}
+        />
       ) : null}
     </article>
   );

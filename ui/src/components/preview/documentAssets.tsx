@@ -7,13 +7,14 @@ import { ImageOff } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
-  assetFailureReason,
   classifyAssetReference,
   createAssetLoader,
   type AssetLoader,
   type ReadAsset,
 } from "../../lib/previewAssets";
 import { previewAnchorId } from "../../lib/previewMarkdown";
+import { userFacingError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 
 /** Keeps references as written: every one is classified before it reaches the DOM. */
 export function keepDocumentUrl(url: string): string {
@@ -65,7 +66,7 @@ export function DocumentImage({
     let alive = true;
     loader.url([src]).then(
       (url) => alive && setState({ src, loader, url }),
-      (error: unknown) => alive && setState({ src, loader, failure: assetFailureReason(error) }),
+      (error: unknown) => alive && setState({ src, loader, failure: userFacingError(error) }),
     );
     return () => {
       alive = false;
@@ -83,12 +84,12 @@ export function DocumentImage({
         loading="lazy"
         decoding="async"
         referrerPolicy="no-referrer"
-        onError={() => setState({ src, loader, failure: "the image could not be decoded or loaded" })}
+        onError={() => setState({ src, loader, failure: tr("The image couldn't be loaded.", "이미지를 불러오지 못했습니다.") })}
         className="my-2 inline-block h-auto max-w-full"
       />
     );
   }
-  const failure = current.failure ?? (kind === "local" || direct ? undefined : "unsupported address");
+  const failure = current.failure ?? (kind === "local" || direct ? undefined : tr("Unsupported image address.", "지원하지 않는 이미지 주소입니다."));
   return (
     <span
       ref={placeholder}
@@ -96,7 +97,7 @@ export function DocumentImage({
       className="my-1 inline-flex items-center gap-1.5 rounded-md border border-dashed border-border px-2 py-1 text-[11px] text-muted-foreground"
     >
       <ImageOff aria-hidden className="size-3.5" />
-      {failure ? `Image unavailable (${failure})` : "Loading image"}
+      {failure ? `${tr("Image unavailable", "이미지를 표시할 수 없습니다")} (${failure})` : tr("Loading image", "이미지 불러오는 중")}
       {alt ? ` - ${alt}` : null}
     </span>
   );

@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { extractBrowserErrorCode } from "../../lib/browserTauri";
 import {
   getBrowserMcpRegistrations,
   setBrowserMcpRegistration,
   type BrowserMcpRegistration,
 } from "../../lib/browserAgent";
-import { AlertText, MicroButton } from "./primitives";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
+import { ErrorNote } from "../ui/ErrorNote";
+import { MicroButton } from "./primitives";
 
 /**
  * Settings > Browser > Agent access: adds `ferryx-cli browser mcp` to (or removes it from) each
@@ -16,10 +18,13 @@ import { AlertText, MicroButton } from "./primitives";
 export function BrowserMcpRegistrationSection() {
   const [rows, setRows] = useState<BrowserMcpRegistration[] | null>(null);
   const [pending, setPending] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
 
   const load = useCallback(
-    () => getBrowserMcpRegistrations().then(setRows, (failure: unknown) => setError(extractBrowserErrorCode(failure))),
+    () =>
+      getBrowserMcpRegistrations().then(setRows, (failure: unknown) =>
+        setError(plainError(failure, tr("Couldn't read agent configs.", "에이전트 설정을 읽지 못했습니다."))),
+      ),
     [],
   );
 
@@ -35,9 +40,25 @@ export function BrowserMcpRegistrationSection() {
       .then((next) => {
         setRows(next);
         const left = enabled ? null : next.find((row) => row.agent === agent)?.legacyConfigPath;
-        if (left) setError(`Couldn't remove the old entry from ${left}. Check that the file can be written.`);
+        if (left) {
+          setError(
+            tr(
+              `Couldn't remove the old entry from ${left}. Check that the file can be written.`,
+              `${left}에서 이전 항목을 제거하지 못했습니다. 파일에 쓸 수 있는지 확인하세요.`,
+            ),
+          );
+        }
       })
-      .catch((failure: unknown) => setError(extractBrowserErrorCode(failure)))
+      .catch((failure: unknown) =>
+        setError(
+          plainError(
+            failure,
+            enabled
+              ? tr("Couldn't register browser tools for that agent.", "해당 에이전트에 브라우저 도구를 등록하지 못했습니다.")
+              : tr("Couldn't remove browser tools from that agent.", "해당 에이전트에서 브라우저 도구를 제거하지 못했습니다."),
+          ),
+        ),
+      )
       .finally(() => setPending(null));
   };
 
@@ -63,7 +84,7 @@ export function BrowserMcpRegistrationSection() {
                 <span className="text-muted-foreground">
                   {" "}
                   {row.errorCode
-                    ? `(config unreadable: ${row.errorCode})`
+                    ? tr("(config unreadable)", "(설정을 읽을 수 없음)")
                     : userModified
                       ? "(has its own ferryx-browser entry, left alone)"
                       : registered
@@ -100,9 +121,7 @@ export function BrowserMcpRegistrationSection() {
         })}
       </ul>
       {error ? (
-        <AlertText className="mt-1">
-          {error}
-        </AlertText>
+        <ErrorNote error={error} className="mt-1 text-[13px]" />
       ) : null}
     </div>
   );

@@ -18,7 +18,14 @@ import { reconcileMapRevision, type BrowserSubscribeOptions } from "./browserPro
 import { createRemoteInputQueue } from "./remoteInputQueue";
 import { useRemoteBrowser, type UseRemoteBrowserOptions } from "./useRemoteBrowser";
 import { useRemoteBrowserDriver } from "./useRemoteBrowserDriver";
-import { userFacingError } from "./userFacingError";
+import { ErrorNote } from "../components/ui/ErrorNote";
+import {
+  errorDetail,
+  isHostUnknownError,
+  plainError,
+  userFacingError,
+} from "../lib/userFacingError";
+import { localized, tr } from "../mail/app/i18n/language";
 import {
   BrowserRouteError,
   formatDownloadSize,
@@ -545,19 +552,23 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
         </form>
       )}
 
-      {(driver.error || imeError || actionError || browserError) && (
-        <div
-          data-testid="remote-browser-driver-error"
-          role="alert"
-          className="px-2 py-1.5 bg-chat-surface-raised border-b border-chat-border text-chat-danger text-xs flex flex-col gap-1"
-        >
-          <span>{userFacingError(driver.error ?? imeError ?? actionError ?? browserError)}</span>
-          <details className="text-chat-foreground-secondary">
-            <summary className={`cursor-pointer rounded ${focus}`}>Details</summary>
-            <span className="font-mono break-words">{(driver.error ?? imeError ?? actionError ?? browserError)?.message}</span>
-          </details>
-        </div>
-      )}
+      {(driver.error || imeError || actionError || browserError) && (() => {
+        const activeError = driver.error ?? imeError ?? actionError ?? browserError;
+        const activeErrorLead = driver.error
+          ? tr("Couldn't control the browser.", "브라우저를 제어하지 못했습니다.")
+          : imeError
+            ? tr("Couldn't send text to the page.", "페이지에 텍스트를 보내지 못했습니다.")
+            : actionError
+              ? tr("Couldn't complete that browser action.", "브라우저 동작을 완료하지 못했습니다.")
+              : tr("Couldn't connect to the browser.", "브라우저에 연결하지 못했습니다.");
+        return (
+          <ErrorNote
+            error={plainError(activeError, activeErrorLead)}
+            data-testid="remote-browser-driver-error"
+            className="px-2 py-1.5 bg-chat-surface-raised border-b border-chat-border text-chat-danger text-xs"
+          />
+        );
+      })()}
     </div>
   );
 
@@ -605,19 +616,31 @@ type NewTabPhase =
       /** The host has answered the install request (or this phone only follows another's). */
       answered: boolean;
     }
-  | { kind: "installFailed"; reason: string | null; message: string }
+  | { kind: "installFailed"; reason: string | null; text?: string; detail: string | null }
   | { kind: "offscreenUnsupported" };
 
-const INSTALL_FAILURE_COPY: Record<string, string> = {
-  diskFull: "Your computer doesn't have enough free disk space for the browser engine.",
-  network: "The engine download failed. Check your computer's internet connection.",
-  partial: "The engine download stopped before it finished.",
-  checksumMismatch: "The downloaded engine didn't pass verification, so it wasn't installed.",
-  badSignature: "The downloaded engine didn't pass verification, so it wasn't installed.",
-  unsigned: "The downloaded engine didn't pass verification, so it wasn't installed.",
-  unsupported: "No browser engine is published for your computer's platform.",
-  noWord: "Your computer stopped reporting on the install. Check that it's online, then try again.",
-};
+const INSTALL_FAILURE_COPY: Record<string, string> = localized({
+  en: {
+    diskFull: "Your computer doesn't have enough free disk space for the browser engine.",
+    network: "The engine download failed. Check your computer's internet connection.",
+    partial: "The engine download stopped before it finished.",
+    checksumMismatch: "The downloaded engine didn't pass verification, so it wasn't installed.",
+    badSignature: "The downloaded engine didn't pass verification, so it wasn't installed.",
+    unsigned: "The downloaded engine didn't pass verification, so it wasn't installed.",
+    unsupported: "No browser engine is published for your computer's platform.",
+    noWord: "Your computer stopped reporting on the install. Check that it's online, then try again.",
+  },
+  ko: {
+    diskFull: "컴퓨터에 브라우저 엔진을 설치할 저장 공간이 부족합니다.",
+    network: "엔진 다운로드에 실패했습니다. 컴퓨터의 인터넷 연결을 확인하세요.",
+    partial: "엔진 다운로드가 끝나기 전에 중단되었습니다.",
+    checksumMismatch: "다운로드한 엔진의 검증에 실패해 설치하지 않았습니다.",
+    badSignature: "다운로드한 엔진의 검증에 실패해 설치하지 않았습니다.",
+    unsigned: "다운로드한 엔진의 검증에 실패해 설치하지 않았습니다.",
+    unsupported: "이 컴퓨터 플랫폼용 브라우저 엔진이 제공되지 않습니다.",
+    noWord: "컴퓨터에서 설치 상태 보고가 중단되었습니다. 온라인 상태인지 확인한 뒤 다시 시도하세요.",
+  },
+});
 
 /** How often the install card reads the host's install state while it waits. */
 export const INSTALL_STATUS_POLL_MS = 3_000;
@@ -632,16 +655,25 @@ function openTabErrorText(error: Error): string {
   if (error instanceof BrowserRouteError) {
     switch (error.code) {
       case "BROWSER_UNAVAILABLE":
-        return "This computer can't open browser tabs from your phone yet. Update Ferryx on it, then try again.";
+        return tr(
+          "This computer can't open browser tabs from your phone yet. Update Ferryx on it, then try again.",
+          "이 컴퓨터는 아직 휴대폰에서 브라우저 탭을 열 수 없습니다. 그 컴퓨터의 Ferryx를 업데이트한 뒤 다시 시도하세요.",
+        );
       case "BROWSER_FORBIDDEN":
-        return "This phone is view-only, so it can't open tabs. Sign in with your Ferryx account to get control.";
+        return tr(
+          "This phone is view-only, so it can't open tabs. Sign in with your Ferryx account to get control.",
+          "이 휴대폰은 보기 전용이라 탭을 열 수 없습니다. 제어하려면 Ferryx 계정으로 로그인하세요.",
+        );
       case "BROWSER_URL_SCHEME_DENIED":
-        return "Only web addresses (http or https) can be opened.";
+        return tr(
+          "Only web addresses (http or https) can be opened.",
+          "웹 주소(http 또는 https)만 열 수 있습니다.",
+        );
       case "BROWSER_INVALID_REQUEST":
-        return "That address doesn't look right.";
+        return tr("That address doesn't look right.", "주소가 올바르지 않습니다.");
     }
   }
-  return userFacingError(error, { action: "open the tab" });
+  return userFacingError(error, { lead: tr("Couldn't open the tab.", "탭을 열지 못했습니다.") });
 }
 
 /**
@@ -723,7 +755,7 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
         }
         if (current.kind !== "installing") return;
         if (update.ok) finishInstall();
-        else setPhase({ kind: "installFailed", reason: update.reason, message: update.message });
+        else setPhase({ kind: "installFailed", reason: update.reason, detail: update.message || null });
       }),
     [subscribeEvents, finishInstall, setPhase],
   );
@@ -745,12 +777,12 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
       if (status && !status.installing) {
         const last = status.lastInstall;
         if (status.ready || last?.ok) finishInstall();
-        else if (last) setPhase({ kind: "installFailed", reason: last.reason, message: last.message });
-        else setPhase({ kind: "installFailed", reason: null, message: "The install stopped on your computer." });
+        else if (last) setPhase({ kind: "installFailed", reason: last.reason, detail: last.message || null });
+        else setPhase({ kind: "installFailed", reason: null, text: tr("The install stopped on your computer.", "컴퓨터에서 설치가 중단되었습니다."), detail: null });
         return;
       }
       if (polls >= INSTALL_STATUS_POLL_LIMIT) {
-        setPhase({ kind: "installFailed", reason: "noWord", message: "" });
+        setPhase({ kind: "installFailed", reason: "noWord", detail: null });
         return;
       }
       timer = setTimeout(() => void poll(), INSTALL_STATUS_POLL_MS);
@@ -787,10 +819,11 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
       } else if (code === "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED") {
         setPhase({ kind: "offscreenUnsupported" });
       } else if (code === "BROWSER_ENGINE_NOT_INSTALLED") {
-        setPhase({ kind: "installFailed", reason: "unsupported", message: "" });
+        setPhase({ kind: "installFailed", reason: "unsupported", detail: null });
       } else {
         console.warn("remote browser: the engine install request failed", err);
-        setPhase({ kind: "installFailed", reason: null, message: userFacingError(err) });
+        const plain = plainError(err, tr("The browser engine couldn't be installed.", "브라우저 엔진을 설치하지 못했습니다."));
+        setPhase({ kind: "installFailed", reason: null, text: plain.text, detail: isHostUnknownError(err) ? null : plain.detail });
       }
     }
   }, [request, finishInstall, setPhase]);
@@ -865,20 +898,20 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
     );
   } else if (phase.kind === "installFailed") {
     const retryable = phase.reason !== "unsupported";
+    const installErrorText =
+      (phase.reason && INSTALL_FAILURE_COPY[phase.reason]) ||
+      phase.text ||
+      tr("The browser engine couldn't be installed.", "브라우저 엔진을 설치하지 못했습니다.");
     body = (
       <section data-testid="remote-browser-engine-install-card" aria-labelledby="remote-browser-engine-title" className={card}>
         <h2 id="remote-browser-engine-title" className="text-base font-semibold text-chat-foreground">
-          The browser engine wasn't installed
+          {tr("The browser engine wasn't installed", "브라우저 엔진을 설치하지 못했습니다")}
         </h2>
-        <p role="alert" data-testid="remote-browser-engine-install-error" className="text-sm text-chat-danger">
-          {(phase.reason && INSTALL_FAILURE_COPY[phase.reason]) || "The browser engine couldn't be installed."}
-        </p>
-        {phase.message && (
-          <details className="text-xs text-chat-foreground-secondary">
-            <summary className={`cursor-pointer w-fit rounded ${focus}`}>Details</summary>
-            <span className="mt-1 block font-mono break-words">{phase.message}</span>
-          </details>
-        )}
+        <ErrorNote
+          error={{ text: installErrorText, detail: phase.detail }}
+          data-testid="remote-browser-engine-install-error"
+          className="text-sm text-chat-danger"
+        />
         <div className="flex flex-wrap gap-2">
           {retryable && (
             <button type="button" data-testid="remote-browser-engine-install-retry" onClick={() => void install()} className={primaryBtn}>
@@ -895,11 +928,13 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
     body = (
       <section data-testid="remote-browser-engine-unsupported" aria-labelledby="remote-browser-engine-title" className={card}>
         <h2 id="remote-browser-engine-title" className="text-base font-semibold text-chat-foreground">
-          Open the Ferryx app on your computer
+          {tr("Open the Ferryx app on your computer", "컴퓨터에서 Ferryx 앱을 여세요")}
         </h2>
         <p role="alert" className="text-sm text-chat-foreground-secondary">
-          This computer's browser engine can't run tabs without the Ferryx desktop app yet. Open the Ferryx desktop app on
-          your computer instead, and its browser tabs will show up here.
+          {tr(
+            "This computer's browser engine can't run tabs without the Ferryx desktop app yet. Open the Ferryx desktop app on your computer instead, and its browser tabs will show up here.",
+            "이 컴퓨터의 브라우저 엔진은 아직 Ferryx 데스크톱 앱 없이 탭을 실행할 수 없습니다. 대신 컴퓨터에서 Ferryx 데스크톱 앱을 열면 브라우저 탭이 여기에 표시됩니다.",
+          )}
         </p>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={() => setPhase({ kind: "form", error: null })} className={secondaryBtn}>
@@ -919,7 +954,10 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
         </h2>
         <p className="text-sm text-chat-foreground-secondary">
           {listFailed
-            ? "Couldn't load the browsers open on your computer. You can still open a new tab there."
+            ? tr(
+                "Couldn't load the browsers open on your computer. You can still open a new tab there.",
+                "컴퓨터에 열려 있는 브라우저를 불러오지 못했습니다. 여기에서 새 탭을 열 수는 있습니다.",
+              )
             : "No browser tab is open on your computer. Open one from here; it runs on your computer even when the Ferryx app is closed."}
         </p>
         <input
@@ -938,14 +976,14 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
           className={`w-full rounded-lg bg-chat-screen border border-chat-border text-chat-foreground text-base sm:text-sm px-3 ${touchTarget} ${focus}`}
         />
         {error && (
-          <div
-            role="alert"
+          <ErrorNote
+            error={{
+              text: openTabErrorText(error),
+              detail: isHostUnknownError(error) ? null : errorDetail(error),
+            }}
             data-testid="remote-browser-new-tab-error"
-            data-error-code={(error as { code?: string }).code}
             className="text-sm text-chat-danger"
-          >
-            {openTabErrorText(error)}
-          </div>
+          />
         )}
         <div className="flex flex-wrap gap-2">
           <button
@@ -993,7 +1031,9 @@ export const RemoteBrowserNoTab: React.FC<RemoteBrowserNoTabProps> = ({ headless
   return (
     <div data-testid="remote-browser-empty" className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center text-chat-foreground">
       <p className="text-sm">
-        {listFailed ? "Couldn't load the browsers open on your computer." : "No browser is open in this worktree on your computer."}
+        {listFailed
+          ? tr("Couldn't load the browsers open on your computer.", "컴퓨터에 열려 있는 브라우저를 불러오지 못했습니다.")
+          : "No browser is open in this worktree on your computer."}
       </p>
       <div className="flex flex-wrap items-center justify-center gap-2">
         {onRefresh && (

@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { toast } from "sonner";
+import { tr } from "../mail/app/i18n/language";
+import { toastError } from "./toastError";
 
 import {
   isBuiltInBrowserProfileId,
@@ -132,7 +134,7 @@ export function startBrowserRegistryBridge(
     fetchDeviceNames: fetchSyncDeviceDirectory,
   };
   const onRefusal = options.onRefusal ?? ((refusal: BrowserRegistryRefusal) => {
-    toast.error(refusal.message);
+    toastError(refusal, tr("Couldn't sync the browser change.", "브라우저 변경 사항을 동기화하지 못했습니다."));
   });
   const onRemoteTabClosed = (entry: BrowserArchiveEntry, liveBrowserId?: string) => {
     if (liveBrowserId) {

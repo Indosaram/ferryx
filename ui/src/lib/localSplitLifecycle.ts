@@ -16,6 +16,7 @@ import { continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUn
 import { nativeTerminalBindingKey, registerDurableNativeBinding, subscribeNativeTerminalPresentation } from "./nativeTerminalLifecycle";
 import { switchDebug } from "./switchDebug";
 import { matchesAttachTuple, createAttemptBudget, ATTEMPT_TOTAL_BUDGET_MS, STAGE_ATTACH_OR_LISTENER_MAX_MS, STAGE_CREATE_OR_STATUS_MAX_MS } from "./localSplitContract";
+import { tr } from "../mail/app/i18n/language";
 
 let persistBinding: ((session: LocalSplitSession) => Promise<void>) | undefined;
 let persistBindingWaiters: Array<() => void> = [];
@@ -125,7 +126,7 @@ export interface LocalSplitServices {
 function failure(stage: string): StructuredIpcError {
   return {
     code: "SPAWN_ATTEMPT_TIMEOUT",
-    message: "Shell startup was not confirmed. Retry to reconcile the same shell.",
+    message: tr("Couldn't confirm that the shell started. Try again.", "셸이 시작되었는지 확인하지 못했습니다. 다시 시도하세요."),
     details: { stage, delivery: "ambiguous" },
   };
 }

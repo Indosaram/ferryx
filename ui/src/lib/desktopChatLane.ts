@@ -36,7 +36,8 @@ import {
   type ReferenceTargetRef,
   type ReferenceTurn,
 } from "../remote/chat/referenceTypes";
-import { userFacingError } from "../remote/userFacingError";
+import { userFacingError } from "./userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import {
   DESKTOP_CHAT_AMBIGUOUS,
   DESKTOP_CHAT_EXITED,
@@ -66,7 +67,7 @@ import {
 } from "./desktopChat";
 import type { TerminalActivityState } from "./activity";
 import type { TerminalSession } from "./types";
-import { CHAT_NO_AGENT, CHAT_NO_READER, chatHostRefusalOf, chatRefusedWithoutAgent, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
+import { chatHostRefusalOf, chatNoAgentText, chatNoReaderText, chatRefusedWithoutAgent, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
 import {
   ReferenceFileError,
   referenceFileLimitMessage,
@@ -325,13 +326,15 @@ function sameHistoryPage(previous: ReferenceHistoryPage | null, next: ReferenceH
   );
 }
 
-const SEND_WARNINGS = [
-  CHAT_NO_AGENT,
-  DESKTOP_CHAT_SEND_FAILED,
-  DESKTOP_CHAT_OUTCOME_UNKNOWN,
-  DESKTOP_CHAT_VIEW_ONLY,
-  SEND_QUEUE_UNSUPPORTED,
-];
+function sendWarnings(): readonly string[] {
+  return [
+    chatNoAgentText(),
+    DESKTOP_CHAT_SEND_FAILED,
+    DESKTOP_CHAT_OUTCOME_UNKNOWN,
+    DESKTOP_CHAT_VIEW_ONLY,
+    SEND_QUEUE_UNSUPPORTED,
+  ];
+}
 const WORKSPACE_FILES_LIMIT = 40;
 
 /** Mutations are never aborted: an aborted submit could still have landed. They are fenced instead. */
@@ -453,9 +456,10 @@ export function useDesktopChat({
     if (lane.key !== key) return;
     // The host reads a chat by its agent; a pane with none would only ever be refused.
     if (registryRef.current === null && !readsWithoutAgent) {
-      patch(key, (prev) => prev.warnings.includes(CHAT_NO_READER)
+      const noReader = chatNoReaderText();
+      patch(key, (prev) => prev.warnings.includes(noReader)
         ? prev
-        : { ...prev, warnings: withWarning(prev.warnings.filter((warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED), CHAT_NO_READER) });
+        : { ...prev, warnings: withWarning(prev.warnings.filter((warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED), noReader) });
       return;
     }
     lane.reading = true;
@@ -481,8 +485,9 @@ export function useDesktopChat({
         }
       }
       patch(key, (prev) => {
-        let next: LaneState = prev.warnings.includes(CHAT_NO_READER)
-          ? { ...prev, warnings: prev.warnings.filter((warning) => warning !== CHAT_NO_READER) }
+        const noReader = chatNoReaderText();
+        let next: LaneState = prev.warnings.includes(noReader)
+          ? { ...prev, warnings: prev.warnings.filter((warning) => warning !== noReader) }
           : prev;
         if (history.ok) {
           const page = history.data;
@@ -531,8 +536,8 @@ export function useDesktopChat({
                 conflictWarning: null,
               };
             }
-          } else if (history.code === "CONTROL_CONFLICT" && history.message.trim().length > 0) {
-            const conflictMessage = history.message.trim();
+          } else if (history.code === "CONTROL_CONFLICT") {
+            const conflictMessage = userFacingError({ code: history.code });
             const baseWarnings = next.warnings.filter(
               (warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED && warning !== prev.conflictWarning,
             );
@@ -690,13 +695,21 @@ export function useDesktopChat({
     const staging = fileStagingRef.current;
     if (!staging) {
       patch(key, (prev) => ({ ...prev, attachError: new ReferenceFileError(
-        "UNSUPPORTED", `Local chat has no file staging route yet; attach the file by path in the terminal instead.`,
+        "UNSUPPORTED",
+        tr(
+          "Files can't be attached in local chat yet. Attach the file by path in the terminal instead.",
+          "로컬 채팅에서는 아직 파일을 첨부할 수 없습니다. 대신 터미널에서 경로로 파일을 첨부하세요.",
+        ),
       ) }));
       return;
     }
     if (!staging.capabilities.includes(DESKTOP_CHAT_FILE_CAPABILITY)) {
       patch(key, (prev) => ({ ...prev, attachError: new ReferenceFileError(
-        "UNSUPPORTED", `This host does not advertise ${DESKTOP_CHAT_FILE_CAPABILITY}; files cannot be staged.`,
+        "UNSUPPORTED",
+        tr(
+          "This computer doesn't support attaching files to chat yet. Update Ferryx on that computer.",
+          "이 컴퓨터는 아직 채팅에 파일 첨부를 지원하지 않습니다. 그 컴퓨터의 Ferryx를 업데이트하세요.",
+        ),
       ) }));
       return;
     }
@@ -713,7 +726,12 @@ export function useDesktopChat({
         });
         if (signal.aborted || !isCurrent(key)) {
           const cleaned = await staging.transport.cancel(t.target, receipt.receipt.attachmentId);
-          if (!cleaned) throw new ReferenceFileError("TIMEOUT", "The host did not confirm abandoned upload cleanup.");
+          if (!cleaned) {
+            throw new ReferenceFileError(
+              "TIMEOUT",
+              tr("That computer didn't confirm canceling the upload.", "그 컴퓨터가 업로드 취소를 확인하지 않았습니다."),
+            );
+          }
           return;
         }
         staged.push(receipt);
@@ -726,7 +744,8 @@ export function useDesktopChat({
       }
     } catch (error) {
       const refusal = error instanceof ReferenceFileError
-        ? error : new ReferenceFileError("UNSUPPORTED", error instanceof Error ? error.message : "File staging failed.");
+        ? error
+        : new ReferenceFileError("UNSUPPORTED", userFacingError(error, { lead: tr("Couldn't attach the file.", "파일을 첨부하지 못했습니다.") }));
       patch(key, (prev) => ({ ...prev, attachError: describeFileRefusal(staging, refusal) }));
     } finally {
       attachingKeys.current.delete(key);
@@ -743,14 +762,18 @@ export function useDesktopChat({
     if (!receipt || referenceDrafts.isUnknownHeld(t)) return;
     try {
       if (!await staging.transport.remove(t.target, attachmentId)) {
-        throw new ReferenceFileError("TIMEOUT", "The host did not confirm file removal.");
+        throw new ReferenceFileError(
+          "TIMEOUT",
+          tr("That computer didn't confirm removing the file.", "그 컴퓨터가 파일 제거를 확인하지 않았습니다."),
+        );
       }
       referenceDrafts.set(t, referenceDrafts.read(t).text.split(receipt.mentionText).join(""));
       revokePreviewRef.current(attachmentId);
       patch(key, (prev) => ({ ...prev, stagedFiles: prev.stagedFiles.filter((entry) => entry !== receipt), attachError: null }));
     } catch (error) {
       const refusal = error instanceof ReferenceFileError
-        ? error : new ReferenceFileError("UNSUPPORTED", error instanceof Error ? error.message : "File removal failed.");
+        ? error
+        : new ReferenceFileError("UNSUPPORTED", userFacingError(error, { lead: tr("Couldn't remove the file.", "파일을 제거하지 못했습니다.") }));
       patch(key, (prev) => ({ ...prev, attachError: describeFileRefusal(staging, refusal) }));
     }
   }, [patch]);
@@ -764,13 +787,19 @@ export function useDesktopChat({
     if (!staging) {
       throw new ReferenceFileError(
         "UNSUPPORTED",
-        "Local chat has no file staging route yet; attach the file by path in the terminal instead.",
+        tr(
+          "Files can't be attached in local chat yet. Attach the file by path in the terminal instead.",
+          "로컬 채팅에서는 아직 파일을 첨부할 수 없습니다. 대신 터미널에서 경로로 파일을 첨부하세요.",
+        ),
       );
     }
     if (!staging.capabilities.includes(DESKTOP_CHAT_FILE_CAPABILITY)) {
       throw new ReferenceFileError(
         "UNSUPPORTED",
-        `This host does not advertise ${DESKTOP_CHAT_FILE_CAPABILITY}; files cannot be staged.`,
+        tr(
+          "This computer doesn't support attaching files to chat yet. Update Ferryx on that computer.",
+          "이 컴퓨터는 아직 채팅에 파일 첨부를 지원하지 않습니다. 그 컴퓨터의 Ferryx를 업데이트하세요.",
+        ),
       );
     }
     const signal = laneRef.current.controller.signal;
@@ -815,10 +844,11 @@ export function useDesktopChat({
     if (outcome.ok) {
       referenceDrafts.settle(t, text);
       referenceDrafts.end(t, text);
+      const clearWarnings = sendWarnings();
       patch(key, (prev) => ({ ...prev,
         pending: prev.pending.map((entry) => (entry.id === echo.id ? { ...entry, sent: true } : entry)),
         stagedFiles: prev.stagedFiles.filter((entry) => !text.includes(entry.mentionText.trimEnd())),
-        warnings: prev.warnings.filter((warning) => !SEND_WARNINGS.includes(warning)),
+        warnings: prev.warnings.filter((warning) => !clearWarnings.includes(warning)),
       }));
       if (isCurrent(key)) void read();
       return true;
@@ -833,7 +863,7 @@ export function useDesktopChat({
         : unknown
           ? DESKTOP_CHAT_OUTCOME_UNKNOWN
           : chatRefusedWithoutAgent(outcome)
-            ? CHAT_NO_AGENT
+            ? chatNoAgentText()
             : DESKTOP_CHAT_SEND_FAILED;
     patch(key, (prev) => ({
       ...prev,
@@ -863,7 +893,7 @@ export function useDesktopChat({
       latest.prompt?.id === payload.promptId;
     if (!outcome.ok) {
       if (stillThisCard) {
-        const message = userFacingError({ code: outcome.code }, { action: "send your answer" });
+        const message = userFacingError({ code: outcome.code }, { lead: tr("Couldn't send your answer.", "답변을 보내지 못했습니다.") });
         patch(key, (prev) => ({ ...prev, promptError: message, hostRefusal: chatHostRefusalOf(outcome) ?? prev.hostRefusal }));
       }
       throw new DesktopChatRefusal(outcome.code, outcome.message);
@@ -1023,8 +1053,14 @@ export function useDesktopChat({
     // An exited pane keeps showing its rows: an unknown or failed one must stay visible.
     enabled: visible && queueKnown,
     pollMs,
-    onMigrationRefused: (at, message) =>
-      patch(referenceTargetKey(at), (prev) => ({ ...prev, warnings: withWarning(prev.warnings, message) })),
+    onMigrationRefused: (at) =>
+      patch(referenceTargetKey(at), (prev) => ({
+        ...prev,
+        warnings: withWarning(
+          prev.warnings,
+          tr("Couldn't move queued messages to that computer.", "대기 중인 메시지를 그 컴퓨터로 옮기지 못했습니다."),
+        ),
+      })),
   });
 
   /** Runs one queue request and says why when the host refuses it. */
@@ -1041,7 +1077,7 @@ export function useDesktopChat({
           ? DESKTOP_CHAT_VIEW_ONLY
           : missingQueue(reply)
             ? SEND_QUEUE_UNSUPPORTED
-            : reply.message;
+            : userFacingError({ code: reply.code }, { lead: tr("Couldn't update the message queue.", "메시지 대기열을 업데이트하지 못했습니다.") });
       patch(key, (prev) => ({
         ...prev,
         warnings: withWarning(prev.warnings, refusal),
@@ -1121,7 +1157,10 @@ export function useDesktopChat({
     if (change.apply === "start-only") {
       patch(key, (prev) => ({
         ...prev,
-        controlNotice: { status: "rejected", message: "This option applies only when the session starts." },
+        controlNotice: {
+          status: "rejected",
+          message: tr("This option applies only when the session starts.", "이 옵션은 세션이 시작될 때만 적용됩니다."),
+        },
       }));
       return;
     }
@@ -1139,14 +1178,20 @@ export function useDesktopChat({
         }).catch(() => {
           patch(key, (prev) => ({
             ...prev,
-            controlNotice: { status: "rejected", message: "The agent prompt did not take that choice." },
+            controlNotice: {
+              status: "rejected",
+              message: tr("The agent prompt did not take that choice.", "에이전트 질문이 그 선택을 받아들이지 않았습니다."),
+            },
           }));
         });
         return;
       }
       patch(key, (prev) => ({
         ...prev,
-        controlNotice: { status: "picker", message: "Answer the agent prompt to apply this." },
+        controlNotice: {
+          status: "picker",
+          message: tr("Answer the agent prompt to apply this.", "이 설정을 적용하려면 에이전트 질문에 답하세요."),
+        },
       }));
       return;
     }
@@ -1155,7 +1200,10 @@ export function useDesktopChat({
     if (controlUnknownRef.current.get(holdKey) === change.valueId) {
       patch(key, (prev) => ({
         ...prev,
-        controlNotice: { status: "unknown", message: "Unverified. This control was not applied again." },
+        controlNotice: {
+          status: "unknown",
+          message: tr("Unverified. This control was not applied again.", "확인되지 않았습니다. 이 설정은 다시 적용되지 않았습니다."),
+        },
       }));
       return;
     }
@@ -1164,7 +1212,7 @@ export function useDesktopChat({
     const requestId = newDesktopChatRequestId();
     patch(key, (prev) => ({
       ...prev,
-      controlNotice: { status: "pending", message: `Applying ${change.label}…` },
+      controlNotice: { status: "pending", message: tr(`Applying ${change.label}…`, `${change.label} 적용 중…`) },
     }));
     void desktopChatMutate(() =>
       transportRef.current(
@@ -1190,13 +1238,19 @@ export function useDesktopChat({
           controlUnknownRef.current.set(holdKey, change.valueId);
           patch(key, (prev) => ({
             ...prev,
-            controlNotice: { status: "unknown", message: "Unverified. This control was not applied again." },
+            controlNotice: {
+              status: "unknown",
+              message: tr("Unverified. This control was not applied again.", "확인되지 않았습니다. 이 설정은 다시 적용되지 않았습니다."),
+            },
           }));
           return;
         }
         patch(key, (prev) => ({
           ...prev,
-          controlNotice: { status: "rejected", message: outcome.message || "Rejected." },
+          controlNotice: {
+            status: "rejected",
+            message: userFacingError({ code: outcome.code }, { lead: tr("Couldn't apply that setting.", "설정을 적용하지 못했습니다.") }),
+          },
           hostRefusal: chatHostRefusalOf(outcome) ?? prev.hostRefusal,
         }));
         return;
@@ -1209,20 +1263,26 @@ export function useDesktopChat({
         controlUnknownRef.current.set(holdKey, change.valueId);
         patch(key, (prev) => ({
           ...prev,
-          controlNotice: { status: "unknown", message: "Unverified. This control was not applied again." },
+          controlNotice: {
+            status: "unknown",
+            message: tr("Unverified. This control was not applied again.", "확인되지 않았습니다. 이 설정은 다시 적용되지 않았습니다."),
+          },
         }));
         return;
       }
       if (classified.status === "rejected") {
         patch(key, (prev) => ({
           ...prev,
-          controlNotice: { status: "rejected", message: classified.message ?? "Rejected." },
+          controlNotice: {
+            status: "rejected",
+            message: tr("Couldn't apply that setting.", "설정을 적용하지 못했습니다."),
+          },
         }));
         return;
       }
       patch(key, (prev) => ({
         ...prev,
-        controlNotice: { status: "applied", message: "Applied." },
+        controlNotice: { status: "applied", message: tr("Applied.", "적용했습니다.") },
       }));
       void read();
     });

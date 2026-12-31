@@ -16,7 +16,7 @@ import {
 } from "../../schedule_handoff";
 import type { SendLaterItem } from "../../types";
 import { useConfirm } from "../ui/ConfirmDialog";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast } from "../ui/Toast";
 import { SchedulePicker } from "./SchedulePicker";
 
 const REFRESH_MS = 15_000;
@@ -33,7 +33,7 @@ export function useHandoffToast(): (outcome: HandoffOutcome) => void {
   const { toast } = useToast();
   return useCallback(
     (outcome: HandoffOutcome) => {
-      if (outcome.kind === "refused") toast("error", t("scheduleHandoff.refused", { reason: outcome.reason }));
+      if (outcome.kind === "refused") toast("error", errorToastMessage(outcome.reason, t("scheduleHandoff.refused")));
       else if (outcome.kind === "checking") toast("warning", t("scheduleHandoff.checking"));
       else if (outcome.kind === "owned" && outcome.state === "sent") toast("success", t("scheduleHandoff.sent"));
       else if (outcome.kind === "owned" && outcome.state === "sending") toast("warning", t("scheduleHandoff.sending"));

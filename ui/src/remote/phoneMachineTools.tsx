@@ -12,7 +12,7 @@ import type { SupervisorFrameBus } from "./home/machineSupervisorSources";
 import { PREVIEW_FORWARD_TARGET } from "./MobileDevPreviewSheet";
 import { remoteFetch } from "./remoteClient";
 import type { SupervisorFetch, SupervisorHttpResponse } from "./remoteSupervisor";
-import { userFacingError } from "./userFacingError";
+import { userFacingError } from "../lib/userFacingError";
 
 export const RESOURCES_PATH = "/api/v1/resources";
 export const ACCOUNT_LIST_PATH = "/api/v1/agent-accounts";

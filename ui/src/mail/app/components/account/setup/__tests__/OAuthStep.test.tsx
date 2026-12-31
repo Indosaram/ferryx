@@ -31,7 +31,8 @@ vi.mock("../../../ui", () => ({
   ),
 }));
 
-vi.mock("../../../ui/Toast", () => ({
+vi.mock("../../../ui/Toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../ui/Toast")>()),
   useToast: () => ({ toast: vi.fn() }),
 }));
 
@@ -116,7 +117,8 @@ describe("OAuthStep", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Sign in with Google" }));
 
-    expect(await screen.findByText("OAuth service unavailable")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("OAuth service unavailable");
   });
 
   it("advances via onSuccess when accounts-changed fires after browser approval", async () => {

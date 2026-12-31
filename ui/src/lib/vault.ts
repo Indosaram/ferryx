@@ -1,7 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+import { tr } from "../mail/app/i18n/language";
 import { listRemoteDevices } from "./tauri";
+import { userFacingError } from "./userFacingError";
 
 /**
  * Bridge to the daemon-hosted keyferryx broker.
@@ -268,27 +270,50 @@ export function extractVaultError(err: unknown): VaultError {
   return { code: FALLBACK_CODE, message: "The vault request failed." };
 }
 
-const VAULT_ERROR_MESSAGES: Record<string, string> = {
-  BROKER_UNAVAILABLE: "The vault service is not available right now.",
-  VAULT_UNAVAILABLE: "The vault needs the desktop app.",
-  VAULT_REQUEST_FAILED: "The vault request failed.",
-  INVALID_ARGUMENT: "That request is invalid or no longer waiting.",
-  SECRET_NOT_FOUND: "This phone's signing key is missing. Set up this phone again.",
-  USER_CANCELLED: "Approval cancelled.",
-  APPROVER_NOT_FOUND: "This phone is not accepted on the computer yet.",
-  APPROVAL_NOT_FOUND: "This request is no longer waiting.",
-  PROVIDER_LOCKED: "Unlock the password manager first.",
-  NOT_CONNECTED: "Connect the password manager first.",
-  PERMISSION_DENIED: "You do not have permission to do that.",
-};
-
-/** Stable code plus the broker's own message; never a guess derived from the message text. */
+/** Plain-language sentence for a vault error, branched strictly on its code; never `CODE: message`. */
 export function describeVaultError(err: unknown): string {
-  const { code, message } = extractVaultError(err);
-  if (message === code || !message) {
-    return VAULT_ERROR_MESSAGES[code] ?? code;
+  const { code } = extractVaultError(err);
+  switch (code) {
+    case "BROKER_UNAVAILABLE":
+      return tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다.");
+    case "VAULT_UNAVAILABLE":
+      return tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다.");
+    case "VAULT_REQUEST_FAILED":
+    case "VAULT_IPC_FAILED":
+      return tr("The vault request failed.", "보관함 요청을 처리하지 못했습니다.");
+    case "INVALID_ARGUMENT":
+      return tr("That request is invalid or no longer waiting.", "요청이 올바르지 않거나 더 이상 대기 중이 아닙니다.");
+    case "SECRET_NOT_FOUND":
+      return tr("This phone's signing key is missing. Set up this phone again.", "이 휴대폰의 서명 키가 없습니다. 이 휴대폰을 다시 설정하세요.");
+    case "USER_CANCELLED":
+    case "PRESENCE_DENIED":
+    case "APPROVAL_PRESENCE_DENIED":
+      return tr("Approval cancelled.", "승인이 취소되었습니다.");
+    case "APPROVER_NOT_FOUND":
+      return tr("This phone is not accepted on the computer yet.", "이 휴대폰이 아직 컴퓨터에서 허용되지 않았습니다.");
+    case "APPROVAL_NOT_FOUND":
+      return tr("This request is no longer waiting.", "이 요청은 더 이상 대기 중이 아닙니다.");
+    case "ITEM_NOT_FOUND":
+      return tr("That item no longer exists.", "그 항목은 더 이상 없습니다.");
+    case "PROVIDER_LOCKED":
+      return tr("Unlock the password manager first.", "먼저 비밀번호 관리자의 잠금을 해제하세요.");
+    case "NOT_CONNECTED":
+      return tr("Connect the password manager first.", "먼저 비밀번호 관리자를 연결하세요.");
+    case "PERMISSION_DENIED":
+      return tr("You do not have permission to do that.", "이 작업을 수행할 권한이 없습니다.");
+    case "POLICY_DENIED":
+      return tr("This action isn't allowed by your vault policy.", "보관함 정책에 따라 이 작업을 수행할 수 없습니다.");
+    case "METHOD_NOT_AVAILABLE":
+    case "DAEMON_UPGRADE_REQUIRED":
+      return tr("Update Ferryx on that computer and try again.", "그 컴퓨터에서 Ferryx를 업데이트한 뒤 다시 시도하세요.");
+    case "BROKER_BUSY":
+    case "VAULT_LOCKED":
+      return tr("The vault is busy with another operation. Try again shortly.", "보관함이 다른 작업을 처리하고 있습니다. 잠시 후 다시 시도하세요.");
+    case "KEYCHAIN_UNAVAILABLE":
+      return tr("The system keychain is locked or unavailable on this computer.", "이 컴퓨터의 시스템 키체인이 잠겨 있거나 사용할 수 없습니다.");
+    default:
+      return userFacingError(err, { lead: tr("The vault request failed.", "보관함 요청을 처리하지 못했습니다.") });
   }
-  return `${code}: ${message}`;
 }
 
 export function vaultErrorCode(err: unknown): string {
@@ -747,54 +772,111 @@ export function removeVaultDevice(deviceId: string): Promise<VaultRemovalResult>
 }
 
 /**
- * Translates typed sync/policy error codes into plain, actionable English.
- * Unknown codes stay verbatim so unexpected errors remain reportable.
+ * Translates typed sync/policy error codes into plain, actionable sentences in the app language.
+ * Unknown codes fall back to a plain sentence rather than exposing raw codes.
  */
 export function describeSyncErrorCode(code: string): string {
-  switch (code.trim()) {
+  const trimmed = code.trim();
+  switch (trimmed) {
     case "DEVICE_REMOVED":
-      return "Sync stopped: this vault removed that machine's device.";
+      return tr(
+        "Sync stopped: this vault removed that machine's device.",
+        "동기화가 중지되었습니다. 이 보관함에서 그 컴퓨터가 제거되었습니다.",
+      );
     case "HOST_VAULT_CHANGED":
-      return "Sync stopped: that machine has a different vault now.";
+      return tr(
+        "Sync stopped: that machine has a different vault now.",
+        "동기화가 중지되었습니다. 그 컴퓨터가 이제 다른 보관함을 사용합니다.",
+      );
     case "HOST_UNAVAILABLE":
-      return "Machine is unreachable right now. Sync will resume when it reconnects.";
+      return tr(
+        "Machine is unreachable right now. Sync will resume when it reconnects.",
+        "지금은 그 컴퓨터에 연결할 수 없습니다. 다시 연결되면 동기화가 재개됩니다.",
+      );
     case "HOST_UNSUPPORTED":
-      return "That machine is running an older Ferryx version that does not support this sync step.";
+      return tr(
+        "That machine is running an older Ferryx version that does not support this sync step.",
+        "그 컴퓨터의 Ferryx 버전이 오래되어 이 동기화 단계를 지원하지 않습니다. 그 컴퓨터에서 Ferryx를 업데이트하세요.",
+      );
     case "REPAIR_REQUIRED":
-      return "This machine needs to be re-paired before vault sync can continue.";
+      return tr(
+        "This machine needs to be re-paired before vault sync can continue.",
+        "보관함 동기화를 계속하려면 그 컴퓨터를 다시 페어링해야 합니다.",
+      );
     case "PAIRED_HOST_STALE_GENERATION":
-      return "Pairing changed on that machine. Re-pair it to resume sync.";
+      return tr(
+        "Pairing changed on that machine. Re-pair it to resume sync.",
+        "그 컴퓨터의 페어링이 변경되었습니다. 동기화를 재개하려면 다시 페어링하세요.",
+      );
     case "TIMEOUT":
-      return "Sync timed out waiting for that machine to respond.";
+      return tr(
+        "Sync timed out waiting for that machine to respond.",
+        "그 컴퓨터의 응답을 기다리다 동기화 시간이 초과되었습니다.",
+      );
     case "UNAUTHORIZED":
     case "POLICY_DENIED":
-      return "Sync was refused: this machine no longer has permission.";
+      return tr(
+        "Sync was refused: this machine no longer has permission.",
+        "동기화가 거부되었습니다. 이 컴퓨터에 더 이상 권한이 없습니다.",
+      );
     case "SYNC_NEEDS_KEY":
     case "SYNC_KEY_CHANGED":
-      return "Account sync needs your recovery secret to unlock synced data.";
+      return tr(
+        "Account sync needs your recovery secret to unlock synced data.",
+        "동기화된 데이터를 잠금 해제하려면 계정 동기화 복구 비밀 키가 필요합니다.",
+      );
     case "SYNC_NOT_SIGNED_IN":
-      return "Sign in to your Ferryx account to sync through the account mailbox.";
+      return tr(
+        "Sign in to your Ferryx account to sync through the account mailbox.",
+        "계정을 통해 동기화하려면 Ferryx 계정에 로그인하세요.",
+      );
     case "SYNC_OFFLINE":
     case "SYNC_NETWORK":
-      return "Account sync server is temporarily unreachable.";
+      return tr(
+        "Account sync server is temporarily unreachable.",
+        "계정 동기화 서버에 일시적으로 연결할 수 없습니다.",
+      );
     case "SYNC_QUOTA_EXCEEDED":
-      return "Account sync storage is full. Free space or turn off account sync.";
+      return tr(
+        "Account sync storage is full. Free space or turn off account sync.",
+        "계정 동기화 저장 공간이 가득 찼습니다. 공간을 확보하거나 계정 동기화를 끄세요.",
+      );
     case "POLICY_UNTRUSTED_SIGNER":
-      return "Refused a policy update signed by a removed or unrecognized device.";
+      return tr(
+        "Refused a policy update signed by a removed or unrecognized device.",
+        "제거되었거나 알 수 없는 기기가 서명한 정책 업데이트를 거부했습니다.",
+      );
     case "POLICY_BAD_SIGNATURE":
-      return "Refused a policy update whose device signature could not be verified.";
+      return tr(
+        "Refused a policy update whose device signature could not be verified.",
+        "기기 서명을 확인할 수 없는 정책 업데이트를 거부했습니다.",
+      );
     case "BROKER_BUSY":
     case "VAULT_LOCKED":
-      return "Vault is busy with another operation. Try syncing again shortly.";
+      return tr(
+        "Vault is busy with another operation. Try syncing again shortly.",
+        "보관함이 다른 작업을 처리하고 있습니다. 잠시 후 다시 동기화하세요.",
+      );
     case "KEYCHAIN_UNAVAILABLE":
-      return "OS keychain is locked or unavailable on this machine.";
+      return tr(
+        "OS keychain is locked or unavailable on this machine.",
+        "이 컴퓨터의 시스템 키체인이 잠겨 있거나 사용할 수 없습니다.",
+      );
     case "BATCH_TOO_LARGE":
-      return "A vault item is too large to sync in one batch.";
+      return tr(
+        "A vault item is too large to sync in one batch.",
+        "보관함 항목이 너무 커서 한 번에 동기화할 수 없습니다.",
+      );
     case "DEVICE_NOT_APPROVED":
     case "SYNC_UNAUTHENTICATED":
-      return "This device is not approved by that machine's vault.";
+      return tr(
+        "This device is not approved by that machine's vault.",
+        "이 기기는 그 컴퓨터의 보관함에서 승인되지 않았습니다.",
+      );
     default:
-      return code;
+      return userFacingError(trimmed ? { code: trimmed } : null, {
+        lead: tr("Couldn't sync with that computer.", "그 컴퓨터와 동기화하지 못했습니다."),
+      });
   }
 }
 

@@ -170,6 +170,10 @@ import { setSupervisorChatLink } from "./lib/supervisorChatLink";
 import { SupervisorTerminalView } from "./components/supervisorChat/SupervisorTerminalView";
 import { supervisorViewHandlers, supervisorViewTakes } from "./lib/supervisorViewShortcuts";
 import { isMachineUnreachable, projectConnectFailureCopy, recoveryReasonCopy, spawnFailureReason } from "./lib/recoveryReasonCopy";
+import { isSupervisorConnectionFailure, RECONNECT_RETRY_MS, reconnectingText } from "./lib/supervisorConnection";
+import { toastError } from "./lib/toastError";
+import { userFacingError } from "./lib/userFacingError";
+import { tr } from "./mail/app/i18n/language";
 import { machineLossCount, machineRefusalCount, machineSuccessCount, noteMachineAnswered, noteMachineAsked, noteMachineFailure, onMachineReturned, pairedMachineKey, sshMachineKey } from "./lib/machineContact";
 import { watchSshPaneContact } from "./state/sshPaneContact";
 import { usePairedHostReachability } from "./lib/pairedHostReachability";
@@ -184,7 +188,7 @@ import { useTipAndStarNag } from "./state/useTipAndStarNag";
 import { GettingStartedChecklist } from "./components/onboarding/GettingStartedChecklist";
 import { SetupProgressPanel } from "./components/onboarding/SetupProgressPanel";
 import { buildSetupProgress } from "./lib/setupProgress";
-import { DaemonConnectionBanner } from "./components/DaemonConnectionBanner";
+import { DAEMON_RECONNECTING_CODES, DaemonConnectionBanner } from "./components/DaemonConnectionBanner";
 import { DaemonSupervisionBanner } from "./components/DaemonSupervisionBanner";
 import { RemoteDesktopConsentDialog } from "./components/settings/remote/RemoteDesktopHostSection";
 import { GlobalRemoteDesktopCanvas, liveRemoteDesktopSessionCount } from "./components/remoteDesktop/GlobalRemoteDesktopCanvas";
@@ -285,7 +289,7 @@ import {
 } from "./lib/tauri";
 import * as tauriApi from "./lib/tauri";
 import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLifecycle";
-import { extractIpcErrorMessage, getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
+import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { isUnadoptedPane, retryUnadoptedPane, settleExitedPairedPane, settleLostPairedPane } from "./lib/pairedPaneRebind";
@@ -580,6 +584,15 @@ function registrationCooldownMs(failures: number): number {
   return Math.min(30_000 * 2 ** Math.max(0, failures - 2), 120_000);
 }
 
+function isDaemonReconnectingCode(code: string | undefined): boolean {
+  return code !== undefined && DAEMON_RECONNECTING_CODES.has(code);
+}
+
+/** How long to wait before retrying a local background-service registration that is still reconnecting. */
+function daemonReconnectDelayMs(failures: number): number {
+  return Math.min(RECONNECT_RETRY_MS * 2 ** Math.max(0, failures - 1), 30_000);
+}
+
 type RemoteRetryState = {
   workspaceId: string;
   failures: number;
@@ -623,14 +636,15 @@ function formatIpcErrorSummary(error: { code: string; message: string }): string
 // Terminals in a project whose registration failed cannot spawn (WORKSPACE_NOT_FOUND), so
 // the failure is shown with its reason and a retry instead of only reaching the console.
 export function reportLocalRegistrationFailure(project: RegisteredProject, error: unknown): void {
+  if (isDaemonReconnectingCode(toIpcError(error).code)) return;
   const name = project.repoRoot.split(/[\\/]/).filter(Boolean).pop() ?? project.workspaceId;
-  const reason = extractIpcErrorMessage(error, "UNKNOWN");
-  toast.error(`Couldn't open project "${name}"`, {
+  const summary = userFacingError(error);
+  toast.error(tr(`Couldn't open project "${name}"`, `"${name}" 프로젝트를 열지 못했습니다`), {
     id: `local-registration:${project.workspaceId}`,
-    description: `New terminals in this project will fail until it registers. ${reason}`,
+    description: `${tr("New terminals in this project won't open until it connects.", "프로젝트가 연결될 때까지 새 터미널을 열 수 없습니다.")} ${summary}`,
     duration: Infinity,
     action: {
-      label: "Retry",
+      label: tr("Retry", "다시 시도"),
       onClick: () => {
         void ensureLocalProjectsRegistered([project]);
       },
@@ -2109,7 +2123,7 @@ function WorkspaceApp({
         await resetWorktreeAgentState(worktree.path);
         toast.success("Agent state reset");
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Failed to reset agent state");
+        toastError(err, tr("Couldn't reset the agent state.", "에이전트 상태를 초기화하지 못했습니다."));
       }
     },
     [resetWorktreeAgentState],
@@ -2448,7 +2462,9 @@ function WorkspaceApp({
     }
     setRegisteredProjectId(null);
     suppressedRegistrationRuntimeErrorRef.current = null;
-    setRegistrationError(null);
+    // While the background service is away the notice spins on through each attempt.
+    setRegistrationError((current) =>
+      current?.workspaceId === activeProject.workspaceId && isDaemonReconnectingCode(current.code) ? current : null);
     const isPlaceholder =
       projects.length === 1 &&
       projects[0].workspaceId === DEFAULT_WORKSPACE_ID &&
@@ -2496,6 +2512,7 @@ function WorkspaceApp({
           });
           return;
         }
+        setRegistrationError(null);
         // The backend owns one workspace ID per canonical root and returns the
         // existing project when this root is already registered under another
         // ID, so adopt that ID instead of keeping a stale alias.
@@ -2639,7 +2656,7 @@ function WorkspaceApp({
       if (!isPaused || isMachineBack || hasSucceededSince) void refreshWorktreesRef.current({ allowCreate: false });
       return;
     }
-    if (isPaused || retryState?.dismissed) return;
+    if ((!isMachineBack && isPaused) || retryState?.dismissed) return;
     setRegistrationAttempt((attempt) => attempt + 1);
   }, []);
   useEffect(() => {
@@ -2648,12 +2665,22 @@ function WorkspaceApp({
     return () => window.removeEventListener("focus", onFocus);
   }, [retryRegistration]);
 
-  // Nothing announces that an SSH machine is back, so one that did not answer is asked again after
-  // the same cooldown the focus retry keeps.
+  // Nothing announces that an SSH machine or the local background service is back, so one that did
+  // not answer is asked again automatically after a capped backoff.
   useEffect(() => {
-    if (activeProject.target?.kind !== "ssh" || registrationError?.workspaceId !== activeProject.workspaceId ||
-        !isMachineUnreachable(registrationError)) return;
-    const timer = setTimeout(retryRegistration, registrationCooldownMs(registrationRetryStateRef.current?.failures ?? 1));
+    if (registrationError?.workspaceId !== activeProject.workspaceId) return;
+    const isSshUnreachable =
+      activeProject.target?.kind === "ssh" && isMachineUnreachable(registrationError);
+    const isLocalDaemonReconnecting =
+      activeProject.target?.kind !== "ssh" &&
+      activeProject.target?.kind !== "pairedDaemon" &&
+      isDaemonReconnectingCode(registrationError.code);
+    if (!isSshUnreachable && !isLocalDaemonReconnecting) return;
+    const failures = registrationRetryStateRef.current?.failures ?? 1;
+    const delayMs = isLocalDaemonReconnecting
+      ? daemonReconnectDelayMs(failures)
+      : registrationCooldownMs(failures);
+    const timer = setTimeout(() => retryRegistration(isLocalDaemonReconnecting), delayMs);
     return () => clearTimeout(timer);
   }, [activeProject.target?.kind, activeProject.workspaceId, registrationError, retryRegistration]);
 
@@ -5127,9 +5154,7 @@ function WorkspaceApp({
             adopt(project.workspaceId);
           })
           .catch((error: unknown) =>
-            toast.error("Could not open this session's folder as a project", {
-              description: error instanceof Error ? error.message : String(error),
-            }),
+            toastError(error, tr("Couldn't open this session's folder as a project.", "이 세션의 폴더를 프로젝트로 열지 못했습니다.")),
           );
         return;
       }
@@ -7790,7 +7815,9 @@ function WorkspaceApp({
         // The same activation a click on its Browser-mode row runs, so an errored row is brought
         // back before the canvas is asked to show it.
         selectActivityMode("browser");
-        void activateMahoTab(browserStore, resolved.browserId).catch(() => toast.error("Could not restore tab"));
+        void activateMahoTab(browserStore, resolved.browserId).catch((error: unknown) =>
+          toastError(error, tr("Couldn't restore the tab.", "탭을 복원하지 못했습니다.")),
+        );
         return;
       }
       toast.warning(`Browser tab for ${browserId} is not open in this window.`);
@@ -8469,7 +8496,13 @@ function WorkspaceApp({
     tauriApi.setGlobalHotkey(summonBinding).then(
       (status) => { if (!cancelled) setGlobalHotkeyStatus(hotkeyStatusLabel(status)); },
       (error: unknown) => {
-        if (!cancelled) setGlobalHotkeyStatus(`Unavailable: ${error instanceof Error ? error.message : String(error)}`);
+        if (!cancelled) {
+          setGlobalHotkeyStatus(
+            userFacingError(error, {
+              lead: tr("Couldn't register the global shortcut.", "전역 단축키를 등록하지 못했습니다."),
+            }),
+          );
+        }
       },
     );
     return () => { cancelled = true; };
@@ -8603,6 +8636,11 @@ function WorkspaceApp({
   const closeAccountProjectSessionsRef = useRef(closeAccountProjectSessions);
   closeAccountProjectSessionsRef.current = closeAccountProjectSessions;
   const activeMachineLabel = activeProjectHostLabel ?? "The machine";
+  const activeRegistrationReconnecting =
+    registrationError?.workspaceId === activeProject.workspaceId &&
+    (isDaemonReconnectingCode(registrationError.code) ||
+      isMachineUnreachable(registrationError) ||
+      isSupervisorConnectionFailure(registrationError));
   const activeRegistrationError = registrationError?.workspaceId === activeProject.workspaceId
     ? projectConnectFailureCopy(registrationError, activeMachineLabel)
     : undefined;
@@ -8631,18 +8669,22 @@ function WorkspaceApp({
     (sshInitializing || Boolean(activeRegistrationError));
 
   // Surface workspace-level errors via the unified Sonner toast stack instead of top banners.
-  // Until the paired machines are read at the start, nothing is known to be unavailable.
+  // Only warn when the background service answered and paired projects are turned off — never for
+  // mere loss of contact while nativeStatus is "unavailable" or still loading.
   const showPairedTerminalsUnavailableToast =
-    !activeRemoteHost && pairedTerminalsUnavailable && pairedInventory.nativeStatus !== undefined;
+    !activeRemoteHost && pairedTerminalsUnavailable && pairedInventory.nativeStatus === "ready";
   useEffect(() => {
     const toastId = "paired-terminals-unavailable";
     if (!showPairedTerminalsUnavailableToast) {
       toast.dismiss(toastId);
       return;
     }
-    toast.warning("Paired daemon terminal support is unavailable.", {
+    toast.warning(tr("Terminals on paired computers are turned off.", "페어링된 컴퓨터의 터미널이 꺼져 있습니다."), {
       id: toastId,
-      description: "Enable paired projects in Settings with a compatible native proxy. Saved tabs and panes are preserved.",
+      description: tr(
+        "Turn on paired projects in Settings to use them. Your saved tabs and panes are kept.",
+        "사용하려면 설정에서 페어링된 프로젝트를 켜세요. 저장된 탭과 창은 그대로 유지됩니다.",
+      ),
       duration: Infinity,
     });
     return () => {
@@ -8655,9 +8697,27 @@ function WorkspaceApp({
     activeProject.target?.kind !== "ssh" &&
     activeProject.target?.kind !== "pairedDaemon" &&
     registrationError?.workspaceId === activeProject.workspaceId;
+  const isLocalServiceReconnecting = showLocalRegistrationToast && isDaemonReconnectingCode(registrationError?.code);
+  useEffect(() => {
+    if (!isLocalServiceReconnecting) return;
+    const toastId = "daemon-reconnecting";
+    toast.custom(
+      () => (
+        <DaemonConnectionBanner
+          variant="toast"
+          error={{ code: "HOST_UNAVAILABLE", message: "" }}
+          onRetry={() => triggerManualRegistrationRetryRef.current()}
+        />
+      ),
+      { id: toastId, duration: Infinity },
+    );
+    return () => {
+      toast.dismiss(toastId);
+    };
+  }, [isLocalServiceReconnecting]);
   useEffect(() => {
     const toastId = "daemon-connection-error";
-    if (!showLocalRegistrationToast || !registrationError) {
+    if (!showLocalRegistrationToast || isLocalServiceReconnecting || !registrationError) {
       toast.dismiss(toastId);
       return;
     }
@@ -8705,7 +8765,7 @@ function WorkspaceApp({
       programmaticDismiss = true;
       toast.dismiss(toastId);
     };
-  }, [showLocalRegistrationToast, registrationError]);
+  }, [showLocalRegistrationToast, isLocalServiceReconnecting, registrationError]);
 
   const showDaemonUpgradeToast = !activeRemoteHost && isPrimary && accountProjects.sessionsKept.length > 0;
   useEffect(() => {
@@ -8933,7 +8993,9 @@ function WorkspaceApp({
           setCliInstalled(status.isInstalled);
           toast.success("The ferryx command is ready in your terminal.");
         })
-        .catch(() => toast.error("Could not install the ferryx command."));
+        .catch((error: unknown) =>
+          toastError(error, tr("Couldn't install the ferryx command.", "ferryx 명령을 설치하지 못했습니다.")),
+        );
       return;
     }
     if (action === "learn-cmd-j-palette") {
@@ -9214,11 +9276,13 @@ function WorkspaceApp({
         ) : showSshStatus && activeProject.target?.kind === "ssh" ? (
           <SshWorkspaceStatus
             hostLabel={getCachedSshHosts()?.find((host) => host.id === sshHostId)?.label ?? activeProject.target.hostId}
-            message={registeredProjectId !== activeProject.workspaceId ? "Connecting via SSH..."
-              : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? "Restoring workspace..."
-              : "Opening terminal..."}
-            error={activeRegistrationError ?? activeSshTabOperation?.error}
-            slowNotice={slowConnectNotice}
+            message={!activeSshTabOperation?.error && activeRegistrationReconnecting
+              ? reconnectingText()
+              : registeredProjectId !== activeProject.workspaceId ? tr("Connecting via SSH...", "SSH로 연결하는 중...")
+              : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? tr("Restoring workspace...", "작업 공간을 복원하는 중...")
+              : tr("Opening terminal...", "터미널을 여는 중...")}
+            error={activeSshTabOperation?.error ?? (activeRegistrationReconnecting ? undefined : activeRegistrationError)}
+            slowNotice={!activeSshTabOperation?.error && activeRegistrationReconnecting ? undefined : slowConnectNotice}
             onRetry={() => {
               if (activeSshTabOperation?.error) activeSshTabOperation.retry();
               else triggerManualRegistrationRetry();
@@ -9229,14 +9293,19 @@ function WorkspaceApp({
           <SshWorkspaceStatus
             testId="paired-workspace-status"
             hostLabel={activeProjectHostLabel ?? activeProject.target.hostId}
-            message={registeredProjectId !== activeProject.workspaceId
-              ? `Connecting to ${activeProjectHostLabel ?? activeProject.target.hostId}...`
-              : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? "Restoring workspace..."
-              : "Opening terminal..."}
-            error={activeSshTabOperation ? activeSshTabOperation.error : activeRegistrationError}
-            slowNotice={slowConnectNotice}
-            errorTitle={`Could not connect to ${activeProjectHostLabel ?? activeProject.target.hostId}`}
-            settingsLabel="Open Remote Settings"
+            message={!activeSshTabOperation?.error && activeRegistrationReconnecting
+              ? reconnectingText()
+              : registeredProjectId !== activeProject.workspaceId
+              ? tr(`Connecting to ${activeProjectHostLabel ?? activeProject.target.hostId}...`, `${activeProjectHostLabel ?? activeProject.target.hostId}에 연결하는 중...`)
+              : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? tr("Restoring workspace...", "작업 공간을 복원하는 중...")
+              : tr("Opening terminal...", "터미널을 여는 중...")}
+            error={activeSshTabOperation ? activeSshTabOperation.error : (activeRegistrationReconnecting ? undefined : activeRegistrationError)}
+            slowNotice={!activeSshTabOperation?.error && activeRegistrationReconnecting ? undefined : slowConnectNotice}
+            errorTitle={tr(
+              `Couldn't connect to ${activeProjectHostLabel ?? activeProject.target.hostId}`,
+              `${activeProjectHostLabel ?? activeProject.target.hostId}에 연결하지 못했습니다`,
+            )}
+            settingsLabel={tr("Open Remote Settings", "원격 설정 열기")}
             onRetry={() => {
               if (activeSshTabOperation?.error) activeSshTabOperation.retry();
               else triggerManualRegistrationRetry();

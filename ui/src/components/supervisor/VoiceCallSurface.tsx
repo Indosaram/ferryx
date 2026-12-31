@@ -5,19 +5,37 @@ import { cn } from "../../lib/cn";
 import {
   desktopLiveVoicePort,
   getAttachedLiveVoicePort,
+  isLiveVoiceConnectionError,
+  isLiveVoiceNormalCloseReason,
+  isLiveVoiceReconnectableClose,
+  liveVoiceClosePlainError,
+  liveVoicePlainError,
   liveVoiceProviderLabel,
   type LiveVoiceAudioChannel,
   type LiveVoicePort,
   type LiveVoiceProvider,
   type LiveVoiceServerEvent,
 } from "../../lib/liveVoiceClient";
+import { reconnectingText, useReconnectRetry } from "../../lib/supervisorConnection";
 import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
+import type { PlainError } from "../../lib/userFacingError";
 import { answerVoiceTurn, type VoiceCallPort, type VoiceCallStatus } from "../../lib/voiceCall";
+import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
+import { ErrorNote } from "../ui/ErrorNote";
 import { useModalDialog } from "../useModalDialog";
 import { PixelCallCanvas } from "./PixelCallCanvas";
 
 import { tr } from "../../mail/app/i18n/language";
-type Phase = "opening" | "unavailable" | "idle" | "listening" | "transcribing" | "thinking" | "speaking" | "error";
+type Phase =
+  | "opening"
+  | "reconnecting"
+  | "unavailable"
+  | "idle"
+  | "listening"
+  | "transcribing"
+  | "thinking"
+  | "speaking"
+  | "error";
 
 type Line = { id: number; itemId?: string; who: "owner" | "supervisor"; text: string };
 
@@ -73,7 +91,7 @@ export function VoiceCallSurface({
   const [toolStatus, setToolStatus] = useState<string | null>(null);
   const [decisionNotices, setDecisionNotices] = useState<DecisionNotice[]>([]);
   const [lines, setLines] = useState<Line[]>([]);
-  const [error, setError] = useState<string | null>(
+  const [error, setError] = useState<PlainError | string | null>(
     hasAnyPort ? null : tr("Voice is not configured here. Type below instead.", "여기에는 음성이 설정되어 있지 않습니다. 아래에 입력하세요."),
   );
   const [draft, setDraft] = useState("");
@@ -84,6 +102,7 @@ export function VoiceCallSurface({
   const busy = useRef(false);
   const liveChannelRef = useRef<LiveVoiceAudioChannel | null>(null);
   const liveSessionIdRef = useRef<string | null>(null);
+  const reconnectTargetRef = useRef<"live" | "turn" | null>(null);
   const clientRef = useRef(client);
   clientRef.current = client;
   const { dialogRef } = useModalDialog({ onEscape: onClose });
@@ -120,11 +139,38 @@ export function VoiceCallSurface({
     });
   }, []);
 
+  const teardownLiveRefs = useCallback(() => {
+    const channel = liveChannelRef.current;
+    const sessionId = liveSessionIdRef.current;
+    liveChannelRef.current = null;
+    liveSessionIdRef.current = null;
+    if (channel) {
+      void channel.close("client_stop").catch(() => undefined);
+    }
+    if (sessionId && resolvedLivePort) {
+      void resolvedLivePort.stopSession(sessionId).catch(() => undefined);
+    }
+  }, [resolvedLivePort]);
+
+  const enterReconnecting = useCallback(
+    (target: "live" | "turn") => {
+      reconnectTargetRef.current = target;
+      setToolStatus(null);
+      setError(null);
+      if (target === "live") {
+        teardownLiveRefs();
+      }
+      setPhase("reconnecting");
+    },
+    [teardownLiveRefs],
+  );
+
   const handleLiveEvent = useCallback(
     (event: LiveVoiceServerEvent) => {
       if (!alive.current) return;
       switch (event.type) {
         case "ready":
+          reconnectTargetRef.current = null;
           setLiveProvider(event.provider);
           setPhase("listening");
           setError(null);
@@ -171,19 +217,148 @@ export function VoiceCallSurface({
           clientRef.current?.refresh();
           break;
         case "error":
-          setError(event.message || event.code);
+          if (isLiveVoiceConnectionError({ code: event.code })) {
+            enterReconnecting("live");
+          } else {
+            setError(
+              liveVoicePlainError(
+                { code: event.code, message: event.message },
+                tr("The voice call ran into a problem.", "음성 통화 중 문제가 생겼습니다."),
+              ),
+            );
+          }
           break;
         case "closed":
           setToolStatus(null);
-          if (event.reason && event.reason !== "client_stop" && event.reason !== "normal") {
-            setError(event.reason);
+          if (isLiveVoiceNormalCloseReason(event.reason)) {
+            setPhase("idle");
+          } else if (isLiveVoiceReconnectableClose(event.reason)) {
+            enterReconnecting("live");
+          } else {
+            setError(liveVoiceClosePlainError(event.reason));
+            setPhase("error");
           }
-          setPhase("idle");
           break;
       }
     },
-    [applyCaptionDelta, applyCaptionDone],
+    [applyCaptionDelta, applyCaptionDone, enterReconnecting],
   );
+
+  const openTurnByTurn = useCallback(async () => {
+    if (!port) {
+      reconnectTargetRef.current = null;
+      setPhase("unavailable");
+      setError(tr("Voice is not configured here. Type below instead.", "여기에는 음성이 설정되어 있지 않습니다. 아래에 입력하세요."));
+      return;
+    }
+    try {
+      const next = await port.status();
+      if (!alive.current) return;
+      reconnectTargetRef.current = null;
+      setStatus(next);
+      setPhase(next.available ? "idle" : "unavailable");
+      if (!next.available) {
+        setError({
+          text: tr(
+            "Voice isn't available on this computer. Type below instead.",
+            "이 컴퓨터에서는 음성을 사용할 수 없습니다. 아래에 입력하세요.",
+          ),
+          detail: next.reason ?? null,
+        });
+      } else {
+        setError(null);
+      }
+    } catch (cause: unknown) {
+      if (!alive.current) return;
+      if (isLiveVoiceConnectionError(cause)) {
+        enterReconnecting("turn");
+        return;
+      }
+      reconnectTargetRef.current = null;
+      setPhase("unavailable");
+      setError(
+        liveVoicePlainError(
+          cause,
+          tr("Couldn't check whether voice is available.", "음성 사용 가능 여부를 확인하지 못했습니다."),
+        ),
+      );
+    }
+  }, [enterReconnecting, port]);
+
+  const connectLive = useCallback(async () => {
+    if (!resolvedLivePort) return;
+    try {
+      const session = await resolvedLivePort.startSession({
+        includePendingDecisions: true,
+        ...(threadId ? { threadId } : {}),
+      });
+      if (!alive.current) {
+        void resolvedLivePort.stopSession(session.sessionId).catch(() => undefined);
+        return;
+      }
+      liveSessionIdRef.current = session.sessionId;
+      reconnectTargetRef.current = null;
+      setLiveMode(true);
+      setLiveProvider(session.provider);
+      setError(null);
+      setPhase("listening");
+
+      const channel = await resolvedLivePort.openAudioChannel(session, {
+        onEvent: handleLiveEvent,
+        onError: (message, code) => {
+          if (!alive.current) return;
+          if (isLiveVoiceConnectionError({ code })) {
+            enterReconnecting("live");
+            return;
+          }
+          setError(
+            liveVoicePlainError(
+              { code, message },
+              tr("The voice call ran into a problem.", "음성 통화 중 문제가 생겼습니다."),
+            ),
+          );
+        },
+        onClose: (reason) => {
+          if (!alive.current) return;
+          if (isLiveVoiceNormalCloseReason(reason)) return;
+          if (isLiveVoiceReconnectableClose(reason)) {
+            enterReconnecting("live");
+            return;
+          }
+          setError(liveVoiceClosePlainError(reason));
+          setPhase("error");
+        },
+      });
+      // Torn down while the audio opened: a retry may already hold another call.
+      if (!alive.current || liveSessionIdRef.current !== session.sessionId) {
+        void channel.close("client_stop").catch(() => undefined);
+        void resolvedLivePort.stopSession(session.sessionId).catch(() => undefined);
+        return;
+      }
+      liveChannelRef.current = channel;
+    } catch (cause: unknown) {
+      if (!alive.current) return;
+      if (isLiveVoiceConnectionError(cause)) {
+        enterReconnecting("live");
+        return;
+      }
+      reconnectTargetRef.current = null;
+      setLiveMode(false);
+      setError(liveVoicePlainError(cause, tr("Couldn't start the voice call.", "음성 통화를 시작하지 못했습니다.")));
+      setPhase("error");
+    }
+  }, [enterReconnecting, handleLiveEvent, resolvedLivePort, threadId]);
+
+  useReconnectRetry(phase === "reconnecting", async () => {
+    if (!alive.current) return;
+    if (reconnectTargetRef.current === "live" && resolvedLivePort) {
+      await connectLive();
+      return;
+    }
+    if (reconnectTargetRef.current === "turn") {
+      await openTurnByTurn();
+    }
+  });
 
   useEffect(() => {
     const startedAt = Date.now();
@@ -195,34 +370,14 @@ export function VoiceCallSurface({
 
   useEffect(() => {
     alive.current = true;
+    reconnectTargetRef.current = null;
     setLiveMode(false);
     setLiveProvider(null);
     setToolStatus(null);
     setDecisionNotices([]);
 
-    const openTurnByTurn = () => {
-      if (!port) {
-        setPhase("unavailable");
-        setError("Voice is not configured here. Type below instead.");
-        return;
-      }
-      void port
-        .status()
-        .then((next) => {
-          if (!alive.current) return;
-          setStatus(next);
-          setPhase(next.available ? "idle" : "unavailable");
-          if (!next.available) setError(next.reason ?? tr("Voice is not available on this computer.", "이 컴퓨터에서는 음성을 사용할 수 없습니다."));
-        })
-        .catch((cause: unknown) => {
-          if (!alive.current) return;
-          setPhase("unavailable");
-          setError(cause instanceof Error ? cause.message : String(cause));
-        });
-    };
-
     if (!resolvedLivePort) {
-      openTurnByTurn();
+      void openTurnByTurn();
       return () => {
         alive.current = false;
         port?.stopRecording();
@@ -241,69 +396,20 @@ export function VoiceCallSurface({
       if (!alive.current) return;
 
       if (!capsAvailable) {
-        openTurnByTurn();
+        await openTurnByTurn();
         return;
       }
 
-      try {
-        const session = await resolvedLivePort.startSession({
-          includePendingDecisions: true,
-          ...(threadId ? { threadId } : {}),
-        });
-        if (!alive.current) {
-          void resolvedLivePort.stopSession(session.sessionId).catch(() => undefined);
-          return;
-        }
-        liveSessionIdRef.current = session.sessionId;
-        setLiveMode(true);
-        setLiveProvider(session.provider);
-        setError(null);
-        setPhase("listening");
-
-        const channel = await resolvedLivePort.openAudioChannel(session, {
-          onEvent: handleLiveEvent,
-          onError: (message) => {
-            if (!alive.current) return;
-            setError(message);
-          },
-          onClose: (reason) => {
-            if (!alive.current) return;
-            if (reason && reason !== "client_stop" && reason !== "normal") {
-              setError(reason);
-            }
-          },
-        });
-        if (!alive.current) {
-          void channel.close("client_stop").catch(() => undefined);
-          void resolvedLivePort.stopSession(session.sessionId).catch(() => undefined);
-          return;
-        }
-        liveChannelRef.current = channel;
-      } catch (cause: unknown) {
-        if (!alive.current) return;
-        const message = cause instanceof Error ? cause.message : String(cause);
-        setLiveMode(false);
-        setError(message);
-        setPhase("error");
-      }
+      await connectLive();
     })();
 
     return () => {
       alive.current = false;
-      const channel = liveChannelRef.current;
-      const sessionId = liveSessionIdRef.current;
-      liveChannelRef.current = null;
-      liveSessionIdRef.current = null;
-      if (channel) {
-        void channel.close("client_stop").catch(() => undefined);
-      }
-      if (sessionId) {
-        void resolvedLivePort.stopSession(sessionId).catch(() => undefined);
-      }
+      teardownLiveRefs();
       port?.stopRecording();
       port?.stopPlayback();
     };
-  }, [handleLiveEvent, port, resolvedLivePort, threadId]);
+  }, [connectLive, openTurnByTurn, port, resolvedLivePort, teardownLiveRefs]);
 
   const askSupervisor = useCallback(
     async (text: string): Promise<string> => {
@@ -350,12 +456,15 @@ export function VoiceCallSurface({
       setPhase("idle");
     } catch (cause) {
       if (!alive.current) return;
-      const message = cause instanceof Error ? cause.message : String(cause);
-      if (message === "nothing-recorded") {
+      const code =
+        cause && typeof cause === "object" && typeof (cause as { code?: unknown }).code === "string"
+          ? (cause as { code: string }).code
+          : null;
+      if (code === "NOTHING_RECORDED" || (cause instanceof Error && cause.message === "nothing-recorded")) {
         setPhase("idle");
         return;
       }
-      setError(message);
+      setError(liveVoicePlainError(cause, tr("Couldn't complete the voice turn.", "음성 입력을 처리하지 못했습니다.")));
       setPhase("error");
     } finally {
       busy.current = false;
@@ -412,7 +521,11 @@ export function VoiceCallSurface({
         if (delivered) return;
       } catch (cause) {
         if (!alive.current) return;
-        setError(cause instanceof Error ? cause.message : String(cause));
+        if (isLiveVoiceConnectionError(cause)) {
+          enterReconnecting("live");
+          return;
+        }
+        setError(liveVoicePlainError(cause, tr("Couldn't send your message.", "메시지를 보내지 못했습니다.")));
         return;
       }
       // Fall through to turn-by-turn supervisor text if the active channel does not support typed_text.
@@ -425,7 +538,7 @@ export function VoiceCallSurface({
         setPhase("listening");
       } catch (cause) {
         if (!alive.current) return;
-        setError(cause instanceof Error ? cause.message : String(cause));
+        setError(liveVoicePlainError(cause, tr("Couldn't get a reply.", "응답을 받지 못했습니다.")));
       } finally {
         busy.current = false;
       }
@@ -442,36 +555,45 @@ export function VoiceCallSurface({
       setPhase(port && status?.available ? "idle" : "unavailable");
     } catch (cause) {
       if (!alive.current) return;
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(liveVoicePlainError(cause, tr("Couldn't get a reply.", "응답을 받지 못했습니다.")));
       setPhase("error");
     } finally {
       busy.current = false;
     }
   };
 
-  const orbBusy = liveMode ? phase === "opening" : phase === "opening" || phase === "transcribing" || phase === "thinking";
-  const orbLabel = liveMode
-    ? phase === "speaking"
-      ? "Interrupt"
-      : tr("Listening", "듣는 중")
-    : phase === "speaking"
-      ? tr("Stop speaking", "말하기 중지")
-      : phase === "listening"
-        ? tr("Stop listening", "듣기 중지")
-        : tr("Start talking", "말하기 시작");
-  const hintText = liveMode
-    ? phase === "speaking"
-      ? tr("Tap to interrupt.", "탭하면 끼어들 수 있습니다.")
-      : tr("Live voice is on. Speak naturally.", "실시간 음성이 켜졌습니다. 자연스럽게 말하세요.")
-    : phase === "listening"
-      ? tr("Speak. It stops when you pause.", "말하세요. 말이 멈추면 녹음이 끝납니다.")
-      : phase === "speaking"
-        ? tr("Tap to interrupt.", "탭하면 끼어들 수 있습니다.")
-        : phase === "unavailable"
-          ? tr("Speech is not configured here. Type below instead.", "여기에는 음성이 설정되어 있지 않습니다. 아래에 입력하세요.")
-          : 'Tap and speak a task, or say "status".';
+  const orbBusy = liveMode
+    ? phase === "opening" || phase === "reconnecting"
+    : phase === "opening" || phase === "reconnecting" || phase === "transcribing" || phase === "thinking";
+  const orbLabel =
+    phase === "reconnecting"
+      ? reconnectingText()
+      : liveMode
+        ? phase === "speaking"
+          ? tr("Interrupt", "끼어들기")
+          : tr("Listening", "듣는 중")
+        : phase === "speaking"
+          ? tr("Stop speaking", "말하기 중지")
+          : phase === "listening"
+            ? tr("Stop listening", "듣기 중지")
+            : tr("Start talking", "말하기 시작");
+  const hintText =
+    phase === "reconnecting"
+      ? reconnectingText()
+      : liveMode
+        ? phase === "speaking"
+          ? tr("Tap to interrupt.", "탭하면 끼어들 수 있습니다.")
+          : tr("Live voice is on. Speak naturally.", "실시간 음성이 켜졌습니다. 자연스럽게 말하세요.")
+        : phase === "listening"
+          ? tr("Speak. It stops when you pause.", "말하세요. 말이 멈추면 녹음이 끝납니다.")
+          : phase === "speaking"
+            ? tr("Tap to interrupt.", "탭하면 끼어들 수 있습니다.")
+            : phase === "unavailable"
+              ? tr("Speech is not configured here. Type below instead.", "여기에는 음성이 설정되어 있지 않습니다. 아래에 입력하세요.")
+              : tr('Tap and speak a task, or say "status".', '탭해서 작업을 말하거나 "status"라고 말하세요.');
 
-  const hasStatusTray = lines.length > 0 || error !== null || toolStatus !== null || decisionNotices.length > 0;
+  const hasStatusTray =
+    lines.length > 0 || error !== null || toolStatus !== null || decisionNotices.length > 0 || phase === "reconnecting";
 
   return (
     <div className="fixed inset-0 z-50 flex items-stretch justify-center bg-[#0000009e] md:items-center md:p-4">
@@ -527,6 +649,7 @@ export function VoiceCallSurface({
 
         {hasStatusTray ? (
           <div className="flex max-h-48 shrink-0 flex-col gap-1.5 overflow-y-auto border-t border-[#171a20] bg-[#0b0d10] px-5 py-3 scrollbar-sleek">
+            {phase === "reconnecting" ? <SupervisorReconnecting className="text-[#d8e1f0]" /> : null}
             {toolStatus ? (
               <p
                 role="status"
@@ -546,14 +669,19 @@ export function VoiceCallSurface({
               >
                 <CheckCircle2 className="size-3.5 shrink-0" aria-hidden />
                 <span>
-                  Resolved approval for {notice.sessionRef} (option #{notice.optionIndex + 1})
+                  {tr(
+                    `Resolved approval for ${notice.sessionRef} (option #${notice.optionIndex + 1})`,
+                    `${notice.sessionRef}의 승인을 처리했습니다 (선택 #${notice.optionIndex + 1})`,
+                  )}
                 </span>
               </p>
             ))}
             {error ? (
-              <p role="alert" data-testid="voice-call-error" className="text-left text-xs leading-snug text-destructive">
-                {error}
-              </p>
+              <ErrorNote
+                error={error}
+                data-testid="voice-call-error"
+                className="text-left text-xs leading-snug text-destructive"
+              />
             ) : null}
             {lines.length > 0 ? (
               <ol data-testid="voice-call-transcript" className="flex flex-col gap-1.5 text-left">
@@ -607,7 +735,7 @@ export function VoiceCallSurface({
             className="inline-flex h-11 w-11 shrink-0 items-center justify-center gap-1.5 rounded-[10px] bg-[#232730] text-[#fafafa] transition-colors hover:bg-[#2d323e] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-[34px] md:w-auto md:rounded-lg md:px-3 md:text-[12.5px] md:font-semibold"
           >
             {muted ? <Mic className="size-4 md:size-3.5" aria-hidden /> : <MicOff className="size-4 md:size-3.5" aria-hidden />}
-            <span className="hidden md:inline">{muted ? "Unmute" : "Mute"}</span>
+            <span className="hidden md:inline">{muted ? tr("Unmute", "음소거 해제") : tr("Mute", "음소거")}</span>
           </button>
           <button
             type="button"

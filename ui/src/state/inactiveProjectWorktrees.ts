@@ -17,6 +17,8 @@ import { listPairedProjectWorktrees } from "./pairedProjectWorktrees";
 import { remoteHostStore } from "./remoteHostStore";
 import { updateListingFailures, worktreeListingFailureStore } from "./worktreeListingFailures";
 import { isAccountPlaceholderWorkspaceId } from "../lib/effectiveProjects";
+import { userFacingError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 
 /** The root of a project whose git state is not known stands in for a listing, never against one. */
 const keepsListedRows = (isRootAlone: boolean, held: readonly unknown[] | undefined): boolean =>
@@ -79,10 +81,9 @@ async function listSshProject(
 }
 
 function describeListingError(error: unknown): string {
-  if (error && typeof error === "object" && typeof (error as { message?: unknown }).message === "string") {
-    return (error as { message: string }).message;
-  }
-  return String(error);
+  return userFacingError(error, {
+    lead: tr("Couldn't load worktrees.", "워크트리 목록을 불러오지 못했습니다."),
+  });
 }
 
 /**

@@ -17,6 +17,7 @@ import {
   resetBrowserSyncKey,
   syncBrowserNow,
   type BrowserSyncDevice,
+  type BrowserSyncError,
   type BrowserSyncMeta,
   type BrowserSyncStatus,
   type SyncedDeviceTabs,
@@ -27,12 +28,43 @@ import {
   removeSyncedMachine,
 } from "../../lib/vault";
 import { copyTextToClipboard } from "../../lib/clipboard";
+import { errorDetail, plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
-import { AlertText, SettingRow, SettingsGroup } from "./primitives";
+import { SettingRow, SettingsGroup } from "./primitives";
 
-function describe(failure: unknown): string {
-  return browserSyncErrorText(extractBrowserErrorCode(failure));
+function syncError(failure: unknown, lead: string): PlainError {
+  const code = extractBrowserErrorCode(failure);
+  if (code === "DAEMON_UPGRADE_REQUIRED") {
+    return {
+      text: tr(
+        "Update the Ferryx background service to remove synced devices.",
+        "동기화된 기기를 제거하려면 Ferryx 백그라운드 서비스를 업데이트하세요.",
+      ),
+      detail: errorDetail(failure),
+    };
+  }
+  const mapped = browserSyncErrorText(code);
+  if (mapped !== code) {
+    return { text: mapped, detail: errorDetail(failure) };
+  }
+  return plainError(failure, lead);
+}
+
+function syncLastErrorText(lastError: BrowserSyncError): string {
+  if (lastError.code === "DAEMON_UPGRADE_REQUIRED") {
+    return tr(
+      "Update the Ferryx background service to remove synced devices.",
+      "동기화된 기기를 제거하려면 Ferryx 백그라운드 서비스를 업데이트하세요.",
+    );
+  }
+  const mapped = browserSyncErrorText(lastError.code);
+  if (mapped !== lastError.code) return mapped;
+  return userFacingError(lastError, {
+    lead: tr("Couldn't sync browser data.", "브라우저 데이터를 동기화하지 못했습니다."),
+  });
 }
 
 function formatTime(ms: number | null): string {
@@ -64,7 +96,7 @@ export function BrowserSyncGroup() {
   const [removalNotice, setRemovalNotice] = useState<string | null>(null);
   const [deleteServerData, setDeleteServerData] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -90,7 +122,7 @@ export function BrowserSyncGroup() {
         setRemoteTabs([]);
       }
     } catch (failure) {
-      setError(describe(failure));
+      setError(syncError(failure, tr("Couldn't load sync status.", "동기화 상태를 불러오지 못했습니다.")));
     }
   }, []);
 
@@ -104,11 +136,11 @@ export function BrowserSyncGroup() {
     };
   }, [refresh]);
 
-  const run = (operation: () => Promise<void>) => {
+  const run = (operation: () => Promise<void>, lead: string) => {
     setBusy(true);
     setError(null);
     void operation()
-      .catch((failure: unknown) => setError(describe(failure)))
+      .catch((failure: unknown) => setError(syncError(failure, lead)))
       .finally(() => {
         setBusy(false);
         void refresh();
@@ -118,7 +150,7 @@ export function BrowserSyncGroup() {
   if (status === null) {
     return error ? (
       <SettingsGroup title="Sync">
-        <AlertText data-testid="sync-error">{error}</AlertText>
+        <ErrorNote error={error} data-testid="sync-error" className="text-[13px]" />
       </SettingsGroup>
     ) : null;
   }
@@ -127,11 +159,18 @@ export function BrowserSyncGroup() {
     run(async () => {
       const outcome = await enableBrowserSync(deviceName.trim() || "This device");
       if (outcome.outcome === "created" && outcome.recoverySecret) setShownSecret(outcome.recoverySecret);
-    });
+    }, tr("Couldn't turn on sync.", "동기화를 켜지 못했습니다."));
 
   const copySecret = (secret: string) => {
     void copyTextToClipboard(secret).then((copied) => {
-      if (!copied) setError("The clipboard isn't available. Write the secret down instead.");
+      if (!copied) {
+        setError(
+          tr(
+            "The clipboard isn't available. Write the secret down instead.",
+            "클립보드를 사용할 수 없습니다. 대신 복구 암호를 직접 적어 두세요.",
+          ),
+        );
+      }
     });
   };
 
@@ -141,7 +180,7 @@ export function BrowserSyncGroup() {
   return (
     <SettingsGroup title="Sync" description={description}>
       {error ? (
-        <AlertText data-testid="sync-error" className="mb-3">{error}</AlertText>
+        <ErrorNote error={error} data-testid="sync-error" className="mb-3 text-[13px]" />
       ) : null}
 
       {removalNotice ? (
@@ -195,7 +234,7 @@ export function BrowserSyncGroup() {
                   if (outcome.outcome === "created" && outcome.recoverySecret) {
                     setShownSecret(outcome.recoverySecret);
                   }
-                })
+                }, tr("Couldn't switch sync to this account.", "이 계정으로 동기화를 전환하지 못했습니다."))
               }
             >
               Switch sync to this account
@@ -205,7 +244,12 @@ export function BrowserSyncGroup() {
               variant="outline"
               data-testid="sync-disconnect-account"
               disabled={busy}
-              onClick={() => run(() => disableBrowserSync(false))}
+              onClick={() =>
+                run(
+                  () => disableBrowserSync(false),
+                  tr("Couldn't turn off sync.", "동기화를 끄지 못했습니다."),
+                )
+              }
             >
               Turn off sync for previous account
             </Button>
@@ -232,7 +276,7 @@ export function BrowserSyncGroup() {
                 run(async () => {
                   await recoverBrowserSync(secretInput);
                   setSecretInput("");
-                })
+                }, tr("Couldn't unlock sync with that recovery secret.", "복구 암호로 동기화를 잠금 해제하지 못했습니다."))
               }
             >
               Use secret
@@ -276,7 +320,7 @@ export function BrowserSyncGroup() {
               status.state === "pausedOldApp" || status.pausedByOldApp
                 ? browserSyncErrorText("BROWSER_SYNC_PAUSED_OLD_APP")
                 : status.lastError
-                  ? browserSyncErrorText(status.lastError.code)
+                  ? syncLastErrorText(status.lastError)
                   : `Last synced: ${formatTime(status.lastSyncAt)}`
             }
           >
@@ -284,7 +328,12 @@ export function BrowserSyncGroup() {
               data-testid="sync-now"
               variant="outline"
               disabled={busy || !status.hasKey || status.state === "pausedOldApp" || Boolean(status.pausedByOldApp)}
-              onClick={() => run(async () => void (await syncBrowserNow()))}
+              onClick={() =>
+                run(
+                  async () => void (await syncBrowserNow()),
+                  tr("Couldn't sync right now.", "지금 동기화하지 못했습니다."),
+                )
+              }
             >
               <RefreshCw className="mr-1 size-3.5" /> Sync now
             </Button>
@@ -311,7 +360,7 @@ export function BrowserSyncGroup() {
                     run(async () => {
                       await recoverBrowserSync(secretInput);
                       setSecretInput("");
-                    })
+                    }, tr("Couldn't unlock sync with that recovery secret.", "복구 암호로 동기화를 잠금 해제하지 못했습니다."))
                   }
                 >
                   Use secret
@@ -403,7 +452,7 @@ export function BrowserSyncGroup() {
                                     }
                                     throw failure;
                                   }
-                                })
+                                }, tr("Couldn't remove that device.", "해당 기기를 제거하지 못했습니다."))
                               }
                             >
                               Confirm remove
@@ -484,7 +533,12 @@ export function BrowserSyncGroup() {
                       if (action === "secret") setShownSecret(await getBrowserSyncRecoverySecret());
                       else if (action === "reset") setShownSecret(await resetBrowserSyncKey());
                       else await disableBrowserSync(deleteServerData);
-                    });
+                    },
+                    action === "secret"
+                      ? tr("Couldn't show the recovery secret.", "복구 암호를 표시하지 못했습니다.")
+                      : action === "reset"
+                        ? tr("Couldn't reset the sync key.", "동기화 키를 재설정하지 못했습니다.")
+                        : tr("Couldn't turn off sync.", "동기화를 끄지 못했습니다."));
                   }}
                 >
                   {confirming === "secret" ? "Show" : confirming === "reset" ? "Reset key" : "Turn off"}

@@ -1,21 +1,55 @@
 import { createPairedDaemonProjectAdapter, PairedOperationError, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
 import { remoteHostStore } from "../state/remoteHostStore";
+import { tr } from "../mail/app/i18n/language";
+import { errorDetail, userFacingError, type PlainError } from "./userFacingError";
 import { safeRandomUUID } from "./uuid";
 import { isManagedBranchPrefix, worktreeIdentity, type RegisteredProject, type Worktree } from "./types";
 
+export function pairedCodeMessage(code: string): string | null {
+  switch (code) {
+    case "PAIRED_HOST_UNAVAILABLE":
+      return tr("That computer is offline. Open Ferryx on it and try again.", "그 컴퓨터가 오프라인입니다. 그 컴퓨터에서 Ferryx를 연 뒤 다시 시도하세요.");
+    case "PAIRED_OWNER_REQUIRED":
+      return tr("This worktree belongs to a paired computer that isn't available here. Reopen the project and try again.", "이 워크트리는 여기에서 사용할 수 없는 연결된 컴퓨터에 속해 있습니다. 프로젝트를 다시 연 뒤 시도하세요.");
+    case "STALE_HOST_GENERATION":
+      return tr("That computer's pairing changed. Reopen this dialog and try again.", "그 컴퓨터의 연결 정보가 바뀌었습니다. 이 대화 상자를 다시 열고 시도하세요.");
+    case "REVISION_CONFLICT":
+      return tr("The remote state changed. Review a fresh deletion preview before deleting.", "원격 상태가 바뀌었습니다. 삭제하기 전에 최신 미리보기를 다시 확인하세요.");
+    case "WORKSPACE_BUSY":
+      return tr("The project still has open sessions. Close them on that computer first.", "이 프로젝트에 열려 있는 세션이 있습니다. 먼저 그 컴퓨터에서 세션을 닫으세요.");
+    case "DIRTY_WORKTREE":
+      return tr("The remote worktree has uncommitted changes. Safe deletion was refused.", "원격 워크트리에 커밋되지 않은 변경 사항이 있어 안전 삭제가 거부되었습니다.");
+    case "UNMERGED_BRANCH":
+      return tr("The remote branch is unmerged. Safe deletion was refused.", "원격 브랜치가 병합되지 않아 안전 삭제가 거부되었습니다.");
+    case "UNSUPPORTED_CAPABILITY":
+      return tr("Update Ferryx on that computer to use this action.", "이 작업을 사용하려면 그 컴퓨터의 Ferryx를 업데이트하세요.");
+    case "MUTATION_PENDING":
+      return tr("The previous request is still being checked. Try again in a moment.", "이전 요청을 아직 확인하고 있습니다. 잠시 후 다시 시도하세요.");
+    case "CROSS_HOST_RESULT":
+    case "INVALID_NAMESPACE":
+    case "INVALID_RESPONSE":
+      return tr("Couldn't verify that computer's response. Reopen this dialog and try again.", "그 컴퓨터의 응답을 확인할 수 없습니다. 이 대화 상자를 다시 열고 시도하세요.");
+    default:
+      return null;
+  }
+}
+
 export function pairedActionMessage(cause: unknown): string {
-  if (!(cause instanceof PairedOperationError)) return cause instanceof Error ? cause.message : "The paired operation failed.";
-  const messages: Record<string, string> = {
-    PAIRED_HOST_UNAVAILABLE: "The owning machine is offline. No Local or SSH fallback was attempted.",
-    STALE_HOST_GENERATION: "The machine pairing changed. Reopen this dialog to use the current pairing.",
-    REVISION_CONFLICT: "The remote state changed. Review a fresh deletion preview before deleting.",
-    WORKSPACE_BUSY: "The project still has live sessions. Close them explicitly on the owning machine first.",
-    DIRTY_WORKTREE: "The remote worktree has uncommitted changes. Safe deletion was refused.",
-    UNMERGED_BRANCH: "The remote branch is unmerged. Safe deletion was refused.",
-    UNSUPPORTED_CAPABILITY: "This action is not supported by the owning machine.",
-  };
-  const message = messages[cause.code] ?? `The owning machine reported ${cause.code}.`;
-  return cause.ambiguous ? `${message} Outcome unresolved; reconcile request ${cause.requestId ?? "unknown"}. Do not resend the mutation.` : message;
+  const lead = tr("Couldn't complete the action on that computer.", "그 컴퓨터에서 작업을 완료하지 못했습니다.");
+  if (!(cause instanceof PairedOperationError)) return userFacingError(cause, { lead });
+  const message = pairedCodeMessage(cause.code) ?? userFacingError(cause, { lead });
+  return cause.ambiguous
+    ? `${message} ${tr("Ferryx couldn't confirm whether the change finished. Try again to check its status before repeating it.", "변경이 완료되었는지 확인하지 못했습니다. 다시 시도해 상태를 먼저 확인하세요.")}`
+    : message;
+}
+
+export function pairedActionPlainError(cause: unknown): PlainError {
+  const base = errorDetail(cause);
+  const requestId = cause instanceof PairedOperationError && cause.ambiguous && cause.requestId
+    ? `request ${cause.requestId}`
+    : null;
+  const detail = [base, requestId].filter(Boolean).join(" — ") || null;
+  return { text: pairedActionMessage(cause), detail };
 }
 
 /** Captures ownership at dialog open; switching the selected machine cannot reroute a mutation. */

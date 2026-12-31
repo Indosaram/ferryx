@@ -1,6 +1,9 @@
 import { useEffect, useReducer, useRef, useState } from "react";
 import { safeRandomUUID } from "../../../lib/uuid";
+import { plainError, type PlainError } from "../../../lib/userFacingError";
+import { tr } from "../../../mail/app/i18n/language";
 import { Button } from "../../../components/ui/button";
+import { ErrorNote } from "../../../components/ui/ErrorNote";
 import { Input } from "../../../components/ui/input";
 import { Label } from "../../../components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui/select";
@@ -19,7 +22,7 @@ export function DesignFeedback({ session, identity, targets, maskPreview }: Desi
   const [, render] = useReducer(n => n + 1, 0);
   const [armed, setArmed] = useState(false), [preview, setPreview] = useState(false);
   const [targetKey, setTargetKey] = useState(""), [note, setNote] = useState("");
-  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false), [error, setError] = useState<PlainError | null>(null), [status, setStatus] = useState("");
   const [imageUrl, setImageUrl] = useState<string>();
   const toggle = useRef<HTMLButtonElement>(null), noteInput = useRef<HTMLInputElement>(null);
   useEffect(() => session.subscribe(() => { render(); if (session.capture) { setPreview(true); setArmed(false); } }), [session]);
@@ -30,9 +33,10 @@ export function DesignFeedback({ session, identity, targets, maskPreview }: Desi
   }, [session.capture]);
   useEffect(() => { maskPreview(preview); if (preview) noteInput.current?.focus(); return () => maskPreview(false); }, [preview, maskPreview]);
   useEffect(() => () => { void session.cancel().catch(e => console.error("Design cancellation failed", e)); }, [session, identity.browserId, identity.webviewLabel, identity.generation, identity.viewportRevision]);
-  const run = async (action: () => Promise<void>) => { setBusy(true); setError(""); try { await action(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); } };
-  const cancel = () => run(async () => { await session.cancel(); setPreview(false); setArmed(false); toggle.current?.focus(); });
-  const begin = (mode: "element" | "rectangle") => run(async () => { await session.begin(identity, mode); setArmed(true); setStatus(""); });
+  const run = async (lead: string, action: () => Promise<void>) => { setBusy(true); setError(null); try { await action(); } catch (e) { setError(plainError(e, lead)); } finally { setBusy(false); } };
+  const cancel = () => run(tr("Couldn't cancel design feedback.", "디자인 피드백을 취소하지 못했습니다."), async () => { await session.cancel(); setPreview(false); setArmed(false); toggle.current?.focus(); });
+  const begin = (mode: "element" | "rectangle") => run(tr("Couldn't start selection mode.", "선택 모드를 시작하지 못했습니다."), async () => { await session.begin(identity, mode); setArmed(true); setStatus(""); });
+  const displayError = error ?? (session.error ? plainError(session.error, tr("Couldn't capture the selection.", "선택 영역을 캡처하지 못했습니다.")) : null);
   return <section aria-label="Design feedback" className="min-w-0 text-foreground" onKeyDown={e => { if (e.key === "Escape" && !busy) { e.stopPropagation(); void cancel(); } }}>
     <div className="flex flex-wrap items-center gap-2">
       <Button ref={toggle} size="sm" variant="outline" data-testid="design-mode-toggle" aria-pressed={armed} disabled={busy} onClick={() => void (armed ? cancel() : begin("element"))}>Design mode</Button>
@@ -55,15 +59,15 @@ export function DesignFeedback({ session, identity, targets, maskPreview }: Desi
       {session.draft && <p className="text-xs text-muted-foreground">Confirmed for {session.draft.target.hostId} / {session.draft.target.backendSessionId}. The note and attachment are locked.</p>}
       <div className="flex flex-wrap justify-end gap-2">
         <Button variant="ghost" size="sm" disabled={busy} onClick={() => void cancel()}>Cancel</Button>
-        {!session.draft && <Button size="sm" disabled={busy || !targets.some(t => JSON.stringify(t.target) === targetKey && t.supportsImages)} onClick={() => void run(async () => {
+        {!session.draft && <Button size="sm" disabled={busy || !targets.some(t => JSON.stringify(t.target) === targetKey && t.supportsImages)} onClick={() => void run(tr("Couldn't prepare this feedback.", "피드백을 준비하지 못했습니다."), async () => {
           const chosen = targets.find(t => JSON.stringify(t.target) === targetKey && t.supportsImages);
           if (!chosen) throw new Error("TARGET_EXPIRED");
           await session.confirm(chosen.target, note, safeRandomUUID());
         })}>{busy ? "Transferring image..." : "Confirm draft"}</Button>}
-        <Button data-testid="design-send" size="sm" disabled={busy || !session.draft || !!status} onClick={() => void run(async () => { const receipt = await session.send(); setStatus(receipt.stage); })}>{busy ? "Sending..." : "Send feedback"}</Button>
+        <Button data-testid="design-send" size="sm" disabled={busy || !session.draft || !!status} onClick={() => void run(tr("Couldn't send design feedback.", "디자인 피드백을 보내지 못했습니다."), async () => { const receipt = await session.send(); setStatus(receipt.stage); })}>{busy ? "Sending..." : "Send feedback"}</Button>
       </div>
     </div>}
-    {(error || session.error) && <p role="alert" className="py-2 text-xs text-destructive">{error || session.error?.message}</p>}
+    {displayError && <ErrorNote error={displayError} className="py-2" />}
     {status && <p role="status" className="py-2 text-xs">Delivery: {status}</p>}
   </section>;
 }

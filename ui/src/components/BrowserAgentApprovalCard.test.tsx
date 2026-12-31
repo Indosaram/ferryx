@@ -183,8 +183,9 @@ describe("BrowserAgentApprovalCard", () => {
     render(<BrowserAgentApprovalCard />);
     fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("That approval request is no longer active.");
-    expect(alert).not.toHaveTextContent("BROWSER_APPROVAL_NOT_FOUND");
+    expect(alert.querySelector(":scope > span")).toHaveTextContent("That approval request is no longer active.");
+    expect(alert.querySelector(":scope > span")).not.toHaveTextContent("BROWSER_APPROVAL_NOT_FOUND");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("BROWSER_APPROVAL_NOT_FOUND: expired");
     expect(screen.getByTestId("browser-agent-approval")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByRole("alert")).toBeNull();
@@ -212,7 +213,12 @@ describe("BrowserAgentApprovalCard", () => {
     await act(async () => agent.listener?.([grant]));
     await act(async () => fail({ code: "BROWSER_APPROVAL_NOT_FOUND", message: "expired" }));
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(toastError).toHaveBeenCalledExactlyOnceWith("That approval request is no longer active.");
+    expect(toastError).toHaveBeenCalledExactlyOnceWith(
+      "That approval request is no longer active.",
+      expect.objectContaining({
+        action: expect.objectContaining({ label: "Copy details" }),
+      }),
+    );
   });
 
   it("makes native page views yield while a request is pending so they cannot paint over the card", async () => {

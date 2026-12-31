@@ -24,7 +24,9 @@ import {
 } from "./useRemoteBrowser";
 import { RemoteBrowserKeyboard } from "./RemoteBrowserKeyboard";
 import type { RemoteInput } from "./remoteInputQueue";
-import { userFacingError } from "./userFacingError";
+import { ErrorNote } from "../components/ui/ErrorNote";
+import { errorDetail, userFacingError } from "../lib/userFacingError";
+import { localized, tr } from "../mail/app/i18n/language";
 
 export const BROWSER_FOCUS_RING = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
@@ -94,15 +96,26 @@ export function buildRemoteInputRefusal(err: unknown): RemoteInputRefusal {
   };
 }
 
-const REFUSAL_COPY: Record<string, string> = {
-  LETTERBOX_MARGIN: "That tap was outside the page.",
-  BROWSER_INVALID_REFERENCE: "That page element is no longer there.",
-  PAYLOAD_TOO_LARGE: "That is too much to send at once.",
-  KEY_NOT_ALLOWED: "That key can't be sent to the page.",
-  PERMISSION_DENIED: "Running a script on this page needs approval on the computer.",
-  UNSUPPORTED: "The page can't take that kind of input.",
-  COMMAND_FAILED: "That didn't go through.",
-};
+const REFUSAL_COPY: Record<string, string> = localized({
+  en: {
+    LETTERBOX_MARGIN: "That tap was outside the page.",
+    BROWSER_INVALID_REFERENCE: "That page element is no longer there.",
+    PAYLOAD_TOO_LARGE: "That is too much to send at once.",
+    KEY_NOT_ALLOWED: "That key can't be sent to the page.",
+    PERMISSION_DENIED: "Running a script on this page needs approval on the computer.",
+    UNSUPPORTED: "The page can't take that kind of input.",
+    COMMAND_FAILED: "That didn't go through.",
+  },
+  ko: {
+    LETTERBOX_MARGIN: "페이지 바깥쪽을 탭했습니다.",
+    BROWSER_INVALID_REFERENCE: "그 페이지 요소는 더 이상 없습니다.",
+    PAYLOAD_TOO_LARGE: "한 번에 보내기에는 내용이 너무 큽니다.",
+    KEY_NOT_ALLOWED: "이 키는 페이지로 보낼 수 없습니다.",
+    PERMISSION_DENIED: "이 페이지에서 스크립트를 실행하려면 컴퓨터에서 승인이 필요합니다.",
+    UNSUPPORTED: "이 페이지에서는 해당 입력을 지원하지 않습니다.",
+    COMMAND_FAILED: "요청을 처리하지 못했습니다.",
+  },
+});
 
 /** One plain sentence for a refusal; the raw code and server reason belong in diagnostics only. */
 export function describeRemoteInputRefusal(refusal: RemoteInputRefusal): string {
@@ -792,22 +805,26 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
         )}
 
         {status === "closed" && (
-          <div className="absolute inset-0 bg-chat-screen/80 flex flex-col items-center justify-center gap-3 p-4 z-20">
-            <p
-              role="status"
+          <div
+            data-error-code={(error as { code?: string } | null)?.code}
+            className="absolute inset-0 bg-chat-screen/80 flex flex-col items-center justify-center gap-3 p-4 z-20"
+          >
+            <ErrorNote
+              error={
+                error
+                  ? { text: userFacingError(error), detail: errorDetail(error) }
+                  : tr("The connection to your computer dropped.", "컴퓨터와의 연결이 끊겼습니다.")
+              }
               data-testid="remote-browser-closed-message"
-              data-error-code={(error as { code?: string } | null)?.code}
-              className="text-chat-foreground text-center"
-            >
-              {error ? userFacingError(error) : "The connection to your computer dropped."}
-            </p>
+              className="text-center text-sm text-chat-foreground"
+            />
             <button
               ref={reconnectButtonRef}
               type="button"
               onClick={reconnect}
               className={`min-h-11 px-5 bg-chat-primary text-chat-primary-foreground hover:brightness-110 rounded text-sm font-medium transition-colors ${BROWSER_FOCUS_RING}`}
             >
-              Reconnect
+              {tr("Reconnect", "다시 연결")}
             </button>
           </div>
         )}

@@ -8,8 +8,11 @@
  */
 import { ArrowLeft, ChevronDown, Play, Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ErrorNote } from "../components/ui/ErrorNote";
 import { Switch } from "../components/ui/switch";
 import { cn } from "../lib/cn";
+import { plainError, type PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import { MobileChatMessage } from "./chat/MobileChatMessage";
 import { MobileSheet } from "./chat/MobileSheet";
 import {
@@ -276,7 +279,7 @@ export interface RemoteSearchSheetProps {
 type SearchState =
   | { readonly kind: "idle" }
   | { readonly kind: "loading" }
-  | { readonly kind: "failed" }
+  | { readonly kind: "failed"; readonly error: PlainError }
   | { readonly kind: "ready"; readonly page: RemoteHistorySearchPage };
 
 function Snippet({ hit }: { readonly hit: RemoteHistoryHit }) {
@@ -316,7 +319,7 @@ export function RemoteSearchSheet({
     | { readonly kind: "idle" }
     | { readonly kind: "loading" }
     | { readonly kind: "unavailable" }
-    | { readonly kind: "failed"; readonly code: string; readonly message: string }
+    | { readonly kind: "failed"; readonly code: string; readonly error: PlainError }
     | {
         readonly kind: "ready";
         readonly messages: readonly RemoteHistoryConversationMessage[];
@@ -363,8 +366,13 @@ export function RemoteSearchSheet({
         limit: PAGE_LIMIT,
       }, controller.signal);
       if (!controller.signal.aborted) setState({ kind: "ready", page });
-    } catch {
-      if (!controller.signal.aborted) setState({ kind: "failed" });
+    } catch (err: unknown) {
+      if (!controller.signal.aborted) {
+        setState({
+          kind: "failed",
+          error: plainError(err, tr("Couldn't search right now.", "지금은 검색할 수 없습니다.")),
+        });
+      }
     }
   }, [available, humanOnly, provider, query, search, tagValid, trimmedTag]);
 
@@ -434,8 +442,11 @@ export function RemoteSearchSheet({
       } catch (err: unknown) {
         if (!controller.signal.aborted) {
           const code = err instanceof HistorySearchError ? err.code : "HISTORY_READ_FAILED";
-          const message = err instanceof Error ? err.message : "Couldn't load that conversation.";
-          setDetailState({ kind: "failed", code, message });
+          setDetailState({
+            kind: "failed",
+            code,
+            error: plainError(err, tr("Couldn't load that conversation.", "대화를 불러오지 못했습니다.")),
+          });
         }
       }
       return;
@@ -455,8 +466,11 @@ export function RemoteSearchSheet({
     } catch (err: unknown) {
       if (!controller.signal.aborted) {
         const code = err instanceof HistorySearchError ? err.code : "HISTORY_READ_FAILED";
-        const message = err instanceof Error ? err.message : "Couldn't load that conversation.";
-        setDetailState({ kind: "failed", code, message });
+        setDetailState({
+          kind: "failed",
+          code,
+          error: plainError(err, tr("Couldn't load that conversation.", "대화를 불러오지 못했습니다.")),
+        });
       }
     }
   }, [onOpenHit, readByEntryKey, readConversation, resolveSessionId]);
@@ -480,8 +494,11 @@ export function RemoteSearchSheet({
     } catch (err: unknown) {
       if (!controller.signal.aborted) {
         const code = err instanceof HistorySearchError ? err.code : "HISTORY_READ_FAILED";
-        const message = err instanceof Error ? err.message : "Couldn't load more messages.";
-        setDetailState({ kind: "failed", code, message });
+        setDetailState({
+          kind: "failed",
+          code,
+          error: plainError(err, tr("Couldn't load more messages.", "메시지를 더 불러오지 못했습니다.")),
+        });
       }
     }
   }, [detailState, readByEntryKey, selectedHit]);
@@ -536,9 +553,13 @@ export function RemoteSearchSheet({
             </p>
           ) : null}
           {detailState.kind === "failed" ? (
-            <p role="alert" data-testid="remote-search-detail-error" data-error-code={detailState.code} className="py-4 text-sm text-chat-foreground">
-              {detailState.message} ({detailState.code})
-            </p>
+            <div data-error-code={detailState.code} className="py-4">
+              <ErrorNote
+                error={detailState.error}
+                data-testid="remote-search-detail-error"
+                className="text-sm text-chat-foreground"
+              />
+            </div>
           ) : null}
           {detailState.kind === "ready" ? (
             <div ref={detailMessagesRef} className="space-y-2">
@@ -639,7 +660,7 @@ export function RemoteSearchSheet({
           </form>
           <div className="pb-2">
             {state.kind === "loading" ? <p role="status" className="px-2 py-3 text-sm text-chat-foreground-secondary">Searching…</p> : null}
-            {state.kind === "failed" ? <p role="alert" className="px-2 py-3 text-sm text-chat-foreground">Couldn't search right now. Try again.</p> : null}
+            {state.kind === "failed" ? <ErrorNote error={state.error} className="px-2 py-3 text-sm text-chat-foreground" /> : null}
             {state.kind === "ready" ? (
               <>
                 <p data-testid="remote-search-coverage" className="px-2 py-1 text-xs text-chat-foreground-secondary">

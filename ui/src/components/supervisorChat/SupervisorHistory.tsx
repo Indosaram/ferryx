@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "../../lib/cn";
 import { appLanguage, tr } from "../../mail/app/i18n/language";
 import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
 import { requestOpenPane } from "../../lib/openPaneRequest";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { ContinuedPane, SupervisorThread, SupervisorTurn, ThreadDetail } from "../../lib/supervisorChatTypes";
@@ -15,6 +16,7 @@ import type { MobileChatMessageProps } from "../../remote/chat/MobileChatMessage
 import { MobileChatWorkspace } from "../../remote/chat/MobileChatWorkspace";
 import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 
 const LABELS = {
   en: {
@@ -47,7 +49,7 @@ const LABELS = {
 
 type Continuing =
   | { readonly threadId: string; readonly state: "opening" }
-  | { readonly threadId: string; readonly state: "refused"; readonly message: string }
+  | { readonly threadId: string; readonly state: "refused"; readonly error: PlainError }
   | { readonly threadId: string; readonly state: "opened"; readonly pane: ContinuedPane };
 
 /** Threads whose messages are read at the same time while searching. */
@@ -68,8 +70,15 @@ export function historyMessages(turns: readonly SupervisorTurn[]): MobileChatMes
   const labels = LABELS[appLanguage()];
   return turns.map((turn) => {
     const at = Date.parse(turn.createdAt);
-    const note =
-      turn.status === "error" ? (turn.error ?? labels.failed) : turn.status === "cancelled" ? labels.stopped : null;
+    const footerSlot =
+      turn.status === "error" ? (
+        <ErrorNote
+          error={{ text: labels.failed, detail: turn.error ?? null }}
+          className="text-xs text-chat-foreground-secondary"
+        />
+      ) : turn.status === "cancelled" ? (
+        <p className="text-xs text-chat-foreground-secondary">{labels.stopped}</p>
+      ) : undefined;
     return {
       id: turn.turnId,
       role: turn.role,
@@ -81,7 +90,7 @@ export function historyMessages(turns: readonly SupervisorTurn[]): MobileChatMes
         type: attachment.mediaType,
         url: attachment.url,
       })),
-      footerSlot: note ? <p className="text-xs text-chat-foreground-secondary">{note}</p> : undefined,
+      footerSlot,
       turnTestId: "chat-history-turn",
       turnStatus: turn.status,
     };
@@ -102,13 +111,13 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
   const mobile = variant === "mobile";
   const labels = LABELS[appLanguage()];
   const [threads, setThreads] = useState<readonly SupervisorThread[] | null>(null);
-  const [listError, setListError] = useState<string | null>(null);
+  const [listError, setListError] = useState<PlainError | null>(null);
   // The list, or a chat's messages, could not be asked for; both are asked for again on a timer.
   const [lost, setLost] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [query, setQuery] = useState("");
   const [details, setDetails] = useState<ReadonlyMap<string, ThreadDetail>>(new Map());
-  const [unread, setUnread] = useState<ReadonlyMap<string, string>>(new Map());
+  const [unread, setUnread] = useState<ReadonlyMap<string, PlainError>>(new Map());
   const [selectedId, setSelectedId] = useState<string | null>(threadId);
   const clientRef = useRef<SupervisorChatClient | null>(client);
   const [continuing, setContinuing] = useState<Continuing | null>(null);
@@ -126,7 +135,11 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
     if (clientRef.current !== client) return;
     setLost(!result.ok && isSupervisorConnectionFailure(result.error));
     if (result.ok) setThreads(result.value.threads);
-    setListError(result.ok || isSupervisorConnectionFailure(result.error) ? null : result.error.message);
+    setListError(
+      result.ok || isSupervisorConnectionFailure(result.error)
+        ? null
+        : plainError(result.error, tr("Couldn't load earlier chats.", "이전 대화를 불러오지 못했습니다.")),
+    );
   }, [client]);
   useEffect(() => {
     clientRef.current = client;
@@ -161,7 +174,11 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
       });
       setUnread((current) => {
         const next = new Map(current);
-        for (const [id, read] of reads) if (!read.ok && !isSupervisorConnectionFailure(read.error)) next.set(id, read.error.message);
+        for (const [id, read] of reads) {
+          if (!read.ok && !isSupervisorConnectionFailure(read.error)) {
+            next.set(id, plainError(read.error, tr("Couldn't load this chat.", "이 대화를 불러오지 못했습니다.")));
+          }
+        }
         return next;
       });
       if (reads.some(([, read]) => !read.ok && isSupervisorConnectionFailure(read.error))) setLost(true);
@@ -223,9 +240,11 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
       {lost ? <SupervisorReconnecting className="px-2" /> : null}
       {listError || unread.size > 0 ? (
         <div className="flex flex-col items-start gap-1">
-          <p role="alert" data-testid="chat-history-error" className={cn("text-chat-danger", textSm)}>
-            {listError ?? labels.unread(unread.size)}
-          </p>
+          <ErrorNote
+            error={listError ?? labels.unread(unread.size)}
+            data-testid="chat-history-error"
+            className={textSm}
+          />
           <Button type="button" size="sm" variant="outline" onClick={retry} className={cn(mobile && "min-h-11")}>
             {labels.retry}
           </Button>
@@ -275,7 +294,14 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
       return;
     }
     if (!result.ok) {
-      setContinuing({ threadId: id, state: "refused", message: result.error.userMessage ?? result.error.message });
+      const error: PlainError =
+        result.error.code === "PANE_AGENT_NOT_INSTALLED"
+          ? {
+              text: tr("That agent isn't installed on this computer.", "이 컴퓨터에 해당 에이전트가 설치되어 있지 않습니다."),
+              detail: errorDetail(result.error),
+            }
+          : plainError(result.error, tr("Couldn't continue this chat in a pane.", "패널에서 이 대화를 이어서 열지 못했습니다."));
+      setContinuing({ threadId: id, state: "refused", error });
       return;
     }
     setContinuing({ threadId: id, state: "opened", pane: result.value });
@@ -297,9 +323,11 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
         {shownContinue?.state === "opening" ? labels.opening : labels.continue}
       </Button>
       {shownContinue?.state === "refused" ? (
-        <p role="alert" data-testid="chat-history-continue-refused" className={cn("text-chat-danger", textSm)}>
-          {shownContinue.message}
-        </p>
+        <ErrorNote
+          error={shownContinue.error}
+          data-testid="chat-history-continue-refused"
+          className={textSm}
+        />
       ) : null}
       {shownContinue?.state === "opened" ? (
         <p role="status" data-testid="chat-history-continued" className={cn("text-chat-foreground-secondary", textSm)}>
@@ -332,9 +360,13 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
       emptyState={
         !detail && lost ? (
           <SupervisorReconnecting fill />
+        ) : !detail && unread.has(selected.threadId) ? (
+          <div className="py-6 text-center">
+            <ErrorNote error={unread.get(selected.threadId) ?? null} className={textSm} />
+          </div>
         ) : (
           <p role="status" className={cn("py-6 text-center text-chat-foreground-tertiary", textSm)}>
-            {detail ? labels.noMessages : (unread.get(selected.threadId) ?? labels.loading)}
+            {detail ? labels.noMessages : labels.loading}
           </p>
         )
       }

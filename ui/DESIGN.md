@@ -299,7 +299,7 @@ compact scale; phone changes are gated on the remote root or the existing touch/
   `backdrop-blur` on opaque surfaces, no decorative shadows on the dark opaque UI.
 - **Copy.** Sentence case. Plain language; machines are "computer". No raw codes, enums, session
   ids or CLI commands on screen. Every user-visible error goes through
-  `ui/src/remote/userFacingError.ts`. An empty state always offers its next action as a button.
+  `ui/src/lib/userFacingError.ts`. An empty state always offers its next action as a button.
   Actionable failures stay visible inline; a toast is a confirmation, never the only record.
 - **Toasts.** On phones the Toaster sits top-center below `safe-area-inset-top`, clear of the tab
   bar, composer and keyboard.

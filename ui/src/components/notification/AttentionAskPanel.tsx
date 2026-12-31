@@ -10,6 +10,9 @@ import {
   type AgentHistoryProvider,
 } from "../../lib/agentHistory";
 import type { PromptAction } from "../../lib/attentionTypes";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
+import { ErrorNote } from "../ui/ErrorNote";
 import {
   PromptActionControls,
   type PromptActionControlsProps,
@@ -185,7 +188,7 @@ export function AttentionAskPanel({
   const [result, setResult] = useState<AttentionAskResult | null>(null);
   const [asked, setAsked] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   const range = rangeOf(rangeId);
 
@@ -200,7 +203,7 @@ export function AttentionAskPanel({
       setAsked(query);
     } catch (caught) {
       setResult(null);
-      setError(caught instanceof Error ? caught.message : String(caught));
+      setError(plainError(caught, tr("Couldn't search past conversations.", "이전 대화를 검색하지 못했습니다.")));
     } finally {
       setBusy(false);
     }
@@ -265,11 +268,7 @@ export function AttentionAskPanel({
         </button>
       </form>
 
-      {error ? (
-        <p role="alert" className="px-3 pb-2 text-[11px] text-destructive">
-          {error}
-        </p>
-      ) : null}
+      {error ? <ErrorNote error={error} className="px-3 pb-2 text-[11px]" /> : null}
 
       {result && result.evidence.length === 0 ? (
         <p role="status" className="px-3 pb-3 text-[11px] text-muted-foreground">

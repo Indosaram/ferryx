@@ -784,9 +784,9 @@ export function referenceTaskResultMeta(task: ReferenceTaskResult): string {
 export type ReferenceOlderState = "idle" | "loading" | "failed";
 
 export function referenceOlderControlLabel(state: ReferenceOlderState): string {
-  if (state === "loading") return "Loading earlier messages…";
-  if (state === "failed") return "Couldn't load earlier messages — retry";
-  return "Earlier messages";
+  if (state === "loading") return tr("Loading earlier messages…", "이전 메시지 불러오는 중…");
+  if (state === "failed") return tr("Couldn't load earlier messages — retry", "이전 메시지를 불러오지 못했습니다 — 다시 시도");
+  return tr("Earlier messages", "이전 메시지");
 }
 
 const REFERENCE_TASK_STATUS_ICONS: Record<

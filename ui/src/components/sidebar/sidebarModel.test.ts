@@ -247,7 +247,7 @@ describe("buildSidebarModel", () => {
       projects: [paired], activeProjectId: undefined, inactiveProjectWorktrees: {}, listingFailures: { "daemon:site": "reset by peer" },
     }));
 
-    expect(model.projects[0]?.status).toEqual({ kind: "failure", label: "Unavailable", title: "Couldn't load worktrees: reset by peer" });
+    expect(model.projects[0]?.status).toEqual({ kind: "failure", label: "Unavailable", title: "Couldn't load worktrees." });
     expect(buildSidebarModel(fixture({ projects: [] }))).toMatchObject({ projects: [], emptyState: "noProjects" });
   });
 

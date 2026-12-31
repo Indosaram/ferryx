@@ -4,8 +4,11 @@ import { Clock, Pause, Play, Trash2, Zap } from "lucide-react";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../lib/contextMenu";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import type { CronJob } from "./cronClient";
 
 export type CronJobBusyAction = "pause" | "resume" | "trigger" | "delete" | null;
@@ -14,7 +17,7 @@ export interface CronJobRowProps {
   readonly job: CronJob;
   readonly selected: boolean;
   readonly busyAction: CronJobBusyAction;
-  readonly error: string | null;
+  readonly error: PlainError | string | null;
   readonly notice: string | null;
   readonly onSelect: (jobId: string) => void;
   readonly onPause: (jobId: string) => void;
@@ -213,9 +216,7 @@ export function CronJobRow({
       </div>
 
       {job.error ? (
-        <p role="alert" className="text-xs text-destructive">
-          {job.error}
-        </p>
+        <ErrorNote error={plainError(job.error, tr("The last run failed.", "마지막 실행에 실패했습니다."))} />
       ) : null}
 
       {notice ? (
@@ -224,11 +225,7 @@ export function CronJobRow({
         </p>
       ) : null}
 
-      {error ? (
-        <p role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
-      ) : null}
+      {error ? <ErrorNote error={error} /> : null}
     </article>
   );
 }

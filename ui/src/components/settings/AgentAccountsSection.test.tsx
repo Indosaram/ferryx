@@ -85,8 +85,10 @@ describe("AgentAccountsSection", () => {
     expect(badge("codex-zero")).toHaveAttribute("data-kind", "fresh");
     expect(badge("codex-stale")).toHaveAttribute("data-kind", "stale");
     expect(badge("codex-off")).toHaveTextContent("Probe disabled");
-    expect(badge("codex-blocked")).toHaveTextContent("Probe blocked · INTERACTIVE_PROMPT_REQUIRED");
-    expect(badge("codex-error")).toHaveTextContent("Probe error · PROBE_TIMEOUT");
+    expect(badge("codex-blocked")).toHaveTextContent("Probe blocked · Sign-in needed");
+    expect(badge("codex-blocked")).not.toHaveTextContent("INTERACTIVE_PROMPT_REQUIRED");
+    expect(badge("codex-error")).toHaveTextContent("Probe error · Timed out");
+    expect(badge("codex-error")).not.toHaveTextContent("PROBE_TIMEOUT");
 
     expect(within(card("codex-zero")).getByTestId("quota-five-hour")).toHaveTextContent("0%");
     expect(within(card("codex-zero")).getByTestId("quota-weekly")).toHaveTextContent("40%");
@@ -184,7 +186,7 @@ describe("AgentAccountsSection", () => {
     );
   });
 
-  it("shows the account error code without the raw message", async () => {
+  it("shows a plain account error with the code only in details and without the raw message", async () => {
     const api = fakeApi(view);
     api.toggle.mockRejectedValue({ code: "NOT_FOUND", message: "/Users/someone/.ferryx/agent-accounts.json", details: { code: "ACCOUNT_NOT_FOUND" } });
     render(<AgentAccountsSection api={api} now={() => NOW} />);
@@ -194,7 +196,9 @@ describe("AgentAccountsSection", () => {
       fireEvent.click(screen.getByRole("switch", { name: "Enable Codex Zero" }));
     });
     const alert = await screen.findByTestId("agent-accounts-error");
-    expect(alert).toHaveTextContent("ACCOUNT_NOT_FOUND");
+    expect(alert.querySelector("span")).toHaveTextContent("Couldn't update the account. That account no longer exists.");
+    expect(alert.querySelector("span")).not.toHaveTextContent("ACCOUNT_NOT_FOUND");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("ACCOUNT_NOT_FOUND");
     expect(alert).not.toHaveTextContent("/Users");
   });
 });

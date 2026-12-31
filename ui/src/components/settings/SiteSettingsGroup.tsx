@@ -5,10 +5,12 @@ import {
   onSitePermissionsChanged,
   revokeSitePermission,
   SITE_PERMISSION_LABELS,
-  sitePermissionErrorCode,
   type SitePermission,
 } from "../../lib/browserSitePermissions";
-import { AlertText, MicroButton, SettingRow, SettingsGroup } from "./primitives";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
+import { ErrorNote } from "../ui/ErrorNote";
+import { MicroButton, SettingRow, SettingsGroup } from "./primitives";
 
 interface SiteEntry {
   profile: string;
@@ -33,7 +35,7 @@ export function groupSitePermissions(entries: SitePermission[]): SiteEntry[] {
 /** Settings > Browser > Site settings: review and revoke remembered site permissions. */
 export function SiteSettingsGroup() {
   const [entries, setEntries] = useState<SitePermission[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   const refresh = useCallback(() => {
     void listSitePermissions().then(
@@ -41,7 +43,8 @@ export function SiteSettingsGroup() {
         setEntries(next);
         setError(null);
       },
-      (failure: unknown) => setError(sitePermissionErrorCode(failure)),
+      (failure: unknown) =>
+        setError(plainError(failure, tr("Couldn't load site permissions.", "사이트 권한 목록을 불러오지 못했습니다."))),
     );
   }, []);
 
@@ -55,7 +58,9 @@ export function SiteSettingsGroup() {
         else cleanup = unlisten;
       },
       (failure: unknown) => {
-        if (!disposed) setError(sitePermissionErrorCode(failure));
+        if (!disposed) {
+          setError(plainError(failure, tr("Couldn't watch for site permission changes.", "사이트 권한 변경 사항을 감지하지 못했습니다.")));
+        }
       },
     );
     return () => {
@@ -66,7 +71,7 @@ export function SiteSettingsGroup() {
 
   const revoke = (permission: Pick<SitePermission, "profile" | "origin"> & { kind?: SitePermission["kind"] }) => {
     void revokeSitePermission(permission.profile, permission.origin, permission.kind).then(refresh, (failure: unknown) =>
-      setError(sitePermissionErrorCode(failure)),
+      setError(plainError(failure, tr("Couldn't update site permissions.", "사이트 권한을 변경하지 못했습니다."))),
     );
   };
 
@@ -77,9 +82,7 @@ export function SiteSettingsGroup() {
       description="Camera, microphone, screen sharing, notifications, location and clipboard decisions you asked Ferryx to remember. Sites without a decision are asked every time."
     >
       {error ? (
-        <AlertText className="px-3 py-2">
-          {error}
-        </AlertText>
+        <ErrorNote error={error} className="px-3 py-2 text-[13px]" />
       ) : null}
       {entries !== null && sites.length === 0 ? (
         <div className="px-3 py-2 text-[13px] text-muted-foreground" data-testid="site-settings-empty">

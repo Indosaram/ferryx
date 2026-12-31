@@ -83,7 +83,9 @@ describe("AccountStep", () => {
     );
 
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("daemon rejected session");
+    expect(alert.querySelector("span")?.textContent).toContain("Could not link this computer to your account.");
+    expect(alert.querySelector("span")?.textContent).not.toContain("daemon rejected session");
+    expect(screen.getByTestId("error-detail").textContent).toContain("daemon rejected session");
     expect(onLinked).not.toHaveBeenCalled();
     expect(screen.getByTestId("onboarding-account").dataset.phase).toBe("error");
 

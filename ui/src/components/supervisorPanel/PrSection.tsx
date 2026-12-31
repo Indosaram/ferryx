@@ -20,9 +20,10 @@ import {
   type PrLaneView,
   type PullRequestRowView,
 } from '../../lib/supervisorPanel/prLane';
+import { ErrorNote } from '../ui/ErrorNote';
 import type { TouchProps } from './types';
 
-import { tr } from "../../mail/app/i18n/language";
+import { localized, tr } from "../../mail/app/i18n/language";
 export interface PrSectionProps extends TouchProps {
   view: PrLaneView;
   actions: PanelActions;
@@ -34,13 +35,22 @@ export interface PrSectionProps extends TouchProps {
 
 const CHECK_ORDER: readonly PrCheckItemState[] = ['failing', 'cancelled', 'pending', 'neutral', 'passing'];
 
-const CHECK_STATE_LABEL: Record<PrCheckItemState, string> = {
-  failing: 'failing',
-  cancelled: 'cancelled',
-  pending: 'running',
-  neutral: 'neutral',
-  passing: 'passing',
-};
+const CHECK_STATE_LABEL: Record<PrCheckItemState, string> = localized({
+  en: {
+    failing: 'failing',
+    cancelled: 'cancelled',
+    pending: 'running',
+    neutral: 'neutral',
+    passing: 'passing',
+  },
+  ko: {
+    failing: '실패',
+    cancelled: '취소됨',
+    pending: '실행 중',
+    neutral: '중립',
+    passing: '통과',
+  },
+});
 
 /** Checks with failing ones first; the order inside a state is GitHub's. */
 export function orderChecks(checks: readonly PrCheck[]): PrCheck[] {
@@ -53,13 +63,22 @@ export function prLaneStatusText(status: PrLaneStatus): string | null {
     case 'ok':
       return null;
     case 'no_pull_request':
-      return 'No pull request is open for this branch.';
+      return tr('No pull request is open for this branch.', '이 브랜치에 열려 있는 풀 리퀘스트가 없습니다.');
     case 'tool_missing':
-      return "GitHub's command line tool (gh) is not installed here, so pull requests cannot be read.";
+      return tr(
+        "GitHub's command line tool (gh) is not installed here, so pull requests cannot be read.",
+        '이 컴퓨터에 GitHub CLI(gh)가 설치되어 있지 않아 풀 리퀘스트를 읽을 수 없습니다.',
+      );
     case 'unauthenticated':
-      return 'GitHub is not signed in on this computer, so pull requests cannot be read.';
+      return tr(
+        'GitHub is not signed in on this computer, so pull requests cannot be read.',
+        '이 컴퓨터에서 GitHub에 로그인되어 있지 않아 풀 리퀘스트를 읽을 수 없습니다.',
+      );
     case 'query_error':
-      return `GitHub could not be read just now (${status.code}).`;
+      return tr(
+        "Couldn't read GitHub right now. Try again in a moment.",
+        '지금은 GitHub를 읽지 못했습니다. 잠시 후 다시 시도하세요.',
+      );
   }
 }
 
@@ -131,9 +150,11 @@ function FailingCheck({
         ) : null}
       </div>
       {error ? (
-        <p role="alert" data-testid={`pr-check-error-${row.number}-${index}`} className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}>
-          {error}
-        </p>
+        <ErrorNote
+          error={error}
+          data-testid={`pr-check-error-${row.number}-${index}`}
+          className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}
+        />
       ) : null}
     </li>
   );
@@ -160,7 +181,7 @@ function PrChecks({ row, checks, actions, touch }: { row: PullRequestRowView; ch
       {counts.length > 0 || truncated ? (
         <span className={cn('text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>
           {counts.join(' · ')}
-          {truncated ? `${counts.length > 0 ? ' · ' : ''}more checks on GitHub` : ''}
+          {truncated ? `${counts.length > 0 ? ' · ' : ''}${tr('more checks on GitHub', 'GitHub에 추가 검사 있음')}` : ''}
         </span>
       ) : null}
     </div>
@@ -198,8 +219,8 @@ function PrRow({ row, actions, touch, checks }: { row: PullRequestRowView; actio
           <span className="block truncate font-medium text-foreground">{row.title}</span>
           <span className="block truncate text-xs text-muted-foreground">
             {row.label} · {row.laneLabel}
-            {row.draft ? ' · Draft' : ''}
-            {row.reviewRequested ? ' · Review asked' : ''}
+            {row.draft ? tr(' · Draft', ' · 초안') : ''}
+            {row.reviewRequested ? tr(' · Review asked', ' · 리뷰 요청됨') : ''}
           </span>
         </span>
         <CheckBadge row={row} touch={touch} />
@@ -219,9 +240,11 @@ function PrRow({ row, actions, touch, checks }: { row: PullRequestRowView; actio
       </div>
       {checks && checks.length > 0 ? <PrChecks row={row} checks={checks} actions={actions} touch={touch} /> : null}
       {error ? (
-        <p role="alert" data-testid={`pr-error-${row.number}`} className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}>
-          {error}
-        </p>
+        <ErrorNote
+          error={error}
+          data-testid={`pr-error-${row.number}`}
+          className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}
+        />
       ) : null}
     </li>
   );
@@ -239,14 +262,23 @@ export function PrSection({ view, actions, touch, checks, status }: PrSectionPro
     return (
       <section aria-label={tr("Pull requests", "풀 리퀘스트")} className="flex flex-col gap-2" data-testid="supervisor-prs">
         <h2 className={cn('font-medium text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>{tr("Pull requests", "풀 리퀘스트")}</h2>
-        <p
-          role={status.kind === 'no_pull_request' ? 'status' : 'alert'}
-          data-testid="supervisor-prs-status"
-          data-status={status.kind}
-          className={cn(status.kind === 'no_pull_request' ? 'text-muted-foreground' : 'text-status-warning', touch ? 'text-sm' : 'text-xs')}
-        >
-          {statusText}
-        </p>
+        {status.kind === 'query_error' ? (
+          <div data-testid="supervisor-prs-status" data-status={status.kind}>
+            <ErrorNote
+              error={{ text: statusText, detail: status.code }}
+              className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}
+            />
+          </div>
+        ) : (
+          <p
+            role={status.kind === 'no_pull_request' ? 'status' : 'alert'}
+            data-testid="supervisor-prs-status"
+            data-status={status.kind}
+            className={cn(status.kind === 'no_pull_request' ? 'text-muted-foreground' : 'text-status-warning', touch ? 'text-sm' : 'text-xs')}
+          >
+            {statusText}
+          </p>
+        )}
       </section>
     );
   }

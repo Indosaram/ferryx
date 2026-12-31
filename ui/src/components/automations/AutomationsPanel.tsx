@@ -2,7 +2,10 @@ import { Loader2, Plus, RotateCw } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useState, type FormEvent } from "react";
 
 import { cn } from "../../lib/cn";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import {
@@ -24,12 +27,6 @@ export interface AutomationsPanelProps {
   readonly className?: string;
 }
 
-function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.trim()) return error.message;
-  if (typeof error === "string" && error.trim()) return error;
-  return "Request failed. Please try again.";
-}
-
 function upsertJob(list: readonly CronJob[], next: CronJob): CronJob[] {
   const index = list.findIndex((item) => item.id === next.id);
   if (index === -1) return [next, ...list];
@@ -45,17 +42,17 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<PlainError | null>(null);
 
   const [runsLoading, setRunsLoading] = useState(false);
-  const [runsError, setRunsError] = useState<string | null>(null);
+  const [runsError, setRunsError] = useState<PlainError | null>(null);
 
   const [installingId, setInstallingId] = useState<string | null>(null);
-  const [presetErrors, setPresetErrors] = useState<Record<string, string>>({});
+  const [presetErrors, setPresetErrors] = useState<Record<string, PlainError>>({});
   const [presetNotices, setPresetNotices] = useState<Record<string, string>>({});
 
   const [busyJobAction, setBusyJobAction] = useState<Record<string, CronJobBusyAction>>({});
-  const [jobErrors, setJobErrors] = useState<Record<string, string>>({});
+  const [jobErrors, setJobErrors] = useState<Record<string, PlainError>>({});
   const [jobNotices, setJobNotices] = useState<Record<string, string>>({});
 
   // Custom job creation form state
@@ -64,7 +61,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
   const [jobIdInput, setJobIdInput] = useState("");
   const [sessionKeyInput, setSessionKeyInput] = useState("");
   const [creating, setCreating] = useState(false);
-  const [createError, setCreateError] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<PlainError | string | null>(null);
   const [createNotice, setCreateNotice] = useState<string | null>(null);
 
   const scheduleFieldId = useId();
@@ -80,7 +77,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
         const fetched = await client.listRuns(jobId ? { jobId, limit: 50 } : { limit: 50 });
         setRuns(fetched);
       } catch (error) {
-        setRunsError(errorMessage(error));
+        setRunsError(plainError(error, tr("Couldn't load run history.", "실행 기록을 불러오지 못했습니다.")));
       } finally {
         setRunsLoading(false);
       }
@@ -101,7 +98,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
       setJobs(fetchedJobs);
       setRuns(fetchedRuns);
     } catch (error) {
-      setLoadError(errorMessage(error));
+      setLoadError(plainError(error, tr("Couldn't load automations.", "자동화 목록을 불러오지 못했습니다.")));
     } finally {
       setLoading(false);
     }
@@ -166,7 +163,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
     } catch (error) {
       setPresetErrors((prev) => ({
         ...prev,
-        [preset.id]: errorMessage(error),
+        [preset.id]: plainError(error, tr("Couldn't install this preset.", "이 프리셋을 설치하지 못했습니다.")),
       }));
     } finally {
       setInstallingId((current) => (current === preset.id ? null : current));
@@ -181,11 +178,11 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
     const expression = scheduleInput.trim();
     const prompt = promptInput.trim();
     if (!expression) {
-      setCreateError("Schedule expression is required.");
+      setCreateError(tr("Schedule expression is required.", "일정 표현식을 입력해 주세요."));
       return;
     }
     if (!prompt) {
-      setCreateError("Prompt is required.");
+      setCreateError(tr("Prompt is required.", "프롬프트를 입력해 주세요."));
       return;
     }
 
@@ -207,7 +204,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
       setSessionKeyInput("");
       setCreateNotice(`Scheduled ${created.id}`);
     } catch (error) {
-      setCreateError(errorMessage(error));
+      setCreateError(plainError(error, tr("Couldn't create this job.", "이 작업을 만들지 못했습니다.")));
     } finally {
       setCreating(false);
     }
@@ -238,7 +235,10 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
       setJobs((prev) => upsertJob(prev, updated));
       setJobNotices((prev) => ({ ...prev, [jobId]: "Paused" }));
     } catch (error) {
-      setJobErrors((prev) => ({ ...prev, [jobId]: errorMessage(error) }));
+      setJobErrors((prev) => ({
+        ...prev,
+        [jobId]: plainError(error, tr("Couldn't pause this job.", "이 작업을 일시정지하지 못했습니다.")),
+      }));
     } finally {
       setJobBusy(jobId, null);
     }
@@ -252,7 +252,10 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
       setJobs((prev) => upsertJob(prev, updated));
       setJobNotices((prev) => ({ ...prev, [jobId]: "Resumed" }));
     } catch (error) {
-      setJobErrors((prev) => ({ ...prev, [jobId]: errorMessage(error) }));
+      setJobErrors((prev) => ({
+        ...prev,
+        [jobId]: plainError(error, tr("Couldn't resume this job.", "이 작업을 다시 시작하지 못했습니다.")),
+      }));
     } finally {
       setJobBusy(jobId, null);
     }
@@ -271,7 +274,10 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
       setJobNotices((prev) => ({ ...prev, [jobId]: "Triggered" }));
       void loadRuns(selectedJobId ?? jobId);
     } catch (error) {
-      setJobErrors((prev) => ({ ...prev, [jobId]: errorMessage(error) }));
+      setJobErrors((prev) => ({
+        ...prev,
+        [jobId]: plainError(error, tr("Couldn't run this job.", "이 작업을 실행하지 못했습니다.")),
+      }));
     } finally {
       setJobBusy(jobId, null);
     }
@@ -288,7 +294,10 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
         void loadRuns(null);
       }
     } catch (error) {
-      setJobErrors((prev) => ({ ...prev, [jobId]: errorMessage(error) }));
+      setJobErrors((prev) => ({
+        ...prev,
+        [jobId]: plainError(error, tr("Couldn't delete this job.", "이 작업을 삭제하지 못했습니다.")),
+      }));
     } finally {
       setJobBusy(jobId, null);
     }
@@ -324,12 +333,10 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
       </div>
 
       {loadError ? (
-        <div
-          role="alert"
-          className="rounded-xl border border-destructive/50 bg-card px-3.5 py-2.5 text-xs text-destructive"
-        >
-          {loadError}
-        </div>
+        <ErrorNote
+          error={loadError}
+          className="rounded-xl border border-destructive/50 bg-card px-3.5 py-2.5"
+        />
       ) : null}
 
       {loading && presets.length === 0 && jobs.length === 0 ? (
@@ -465,11 +472,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
                 </p>
               ) : null}
 
-              {createError ? (
-                <p role="alert" className="text-xs text-destructive">
-                  {createError}
-                </p>
-              ) : null}
+              {createError ? <ErrorNote error={createError} /> : null}
             </form>
           </section>
 

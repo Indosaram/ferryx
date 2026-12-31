@@ -3,7 +3,10 @@ import { useRef, useState } from "react";
 
 import { rememberPromptedExternalWorktrees, setExternalWorktreePromptMuted } from "../lib/externalWorktrees";
 import { registerProject, type ExternalWorktree, type RegisteredProject } from "../lib/tauri";
+import { plainError, type PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import { deriveWorkspaceId } from "./ProjectDialogs";
+import { ErrorNote } from "./ui/ErrorNote";
 import { useModalDialog } from "./useModalDialog";
 
 export type ExternalWorktreeImportDialogProps = {
@@ -17,15 +20,6 @@ export type ExternalWorktreeImportDialogProps = {
   onLater: () => void;
   onClose: () => void;
 };
-
-function errorMessage(cause: unknown): string {
-  if (cause instanceof Error && cause.message) return cause.message;
-  if (typeof cause === "object" && cause !== null) {
-    const message = (cause as { message?: unknown }).message;
-    if (typeof message === "string" && message) return message;
-  }
-  return "Could not import this worktree.";
-}
 
 function branchLabel(worktree: ExternalWorktree): string {
   if (worktree.branch) return worktree.branch.replace(/^refs\/heads\//, "");
@@ -42,7 +36,7 @@ export function ExternalWorktreeImportDialog({ workspaceId, worktrees, projects,
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [dontAskAgain, setDontAskAgain] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [failures, setFailures] = useState<Record<string, string>>({});
+  const [failures, setFailures] = useState<Record<string, PlainError>>({});
   const busyRef = useRef(false);
   const applyDontAskAgain = () => {
     if (dontAskAgain) setExternalWorktreePromptMuted(workspaceId, true);
@@ -74,7 +68,7 @@ export function ExternalWorktreeImportDialog({ workspaceId, worktrees, projects,
     busyRef.current = true;
     setBusy(true);
     const imported: RegisteredProject[] = [];
-    const failed: Record<string, string> = {};
+    const failed: Record<string, PlainError> = {};
     const known = [...projects];
     for (const worktree of worktrees) {
       if (!selected.has(worktree.path)) continue;
@@ -86,7 +80,10 @@ export function ExternalWorktreeImportDialog({ workspaceId, worktrees, projects,
         imported.push(project);
         known.push(project);
       } catch (cause) {
-        failed[worktree.path] = errorMessage(cause);
+        failed[worktree.path] = plainError(
+          cause,
+          tr("Couldn't import this worktree.", "이 워크트리를 가져오지 못했습니다."),
+        );
       }
     }
     // Failed imports stay unanswered so they are offered again; everything else is settled.
@@ -148,11 +145,11 @@ export function ExternalWorktreeImportDialog({ workspaceId, worktrees, projects,
                       {worktree.createdByOrca ? <span className="ml-1.5 text-[10px] text-muted-foreground">Orca</span> : null}
                     </span>
                     <span className="block break-all font-mono text-[11px] text-muted-foreground">{worktree.path}</span>
-                    {failures[worktree.path] ? (
-                      <span role="alert" className="block text-[11px] text-destructive">{failures[worktree.path]}</span>
-                    ) : null}
                   </span>
                 </label>
+                {failures[worktree.path] ? (
+                  <ErrorNote error={failures[worktree.path]} className="mt-1 pl-5 text-[11px]" />
+                ) : null}
               </li>
             ))}
           </ul>

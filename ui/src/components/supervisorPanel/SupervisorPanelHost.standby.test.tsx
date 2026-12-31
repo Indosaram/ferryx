@@ -305,12 +305,29 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
   });
 
-  it.each(LAYOUTS)("shows the spinner and the archived goals on a standby not paired to the holder (%s)", async (layout) => {
+  it.each(LAYOUTS)("asks to pair again and shows archived goals on a standby not paired to the holder (%s)", async (layout) => {
     setHub(standbyHub({ holderPaired: false, holderPairing: "not paired to holder" }));
     renderHost(layout);
     expect(await screen.findByTestId("supervisor-standby")).toBeInTheDocument();
-    expectOnlySpinner();
+    const banner = await screen.findByTestId("supervisor-reconnecting");
+    expect(banner).toHaveAttribute("data-action", "pair");
+    expect(banner).toHaveTextContent("Pair the supervisor's computer again.");
+    expect(screen.getByTestId("supervisor-open-machine-settings")).toBeInTheDocument();
     expect(screen.queryAllByTestId("work-row")).toHaveLength(0);
+  });
+
+  it.each(LAYOUTS)("asks to update Ferryx on an outdated holder (%s)", async (layout) => {
+    setHub(standbyHub({
+      holderView: {
+        reachedAtMs: 42,
+        error: { code: "SUPERVISOR_HOLDER_OUTDATED", message: "old" },
+      },
+    }));
+    renderHost(layout);
+    const banner = await screen.findByTestId("supervisor-reconnecting");
+    expect(banner).toHaveAttribute("data-action", "update");
+    expect(banner).toHaveTextContent("Update Ferryx on the supervisor's computer.");
+    expect(screen.getByTestId("supervisor-open-machine-settings")).toBeInTheDocument();
   });
 
   it.each(LAYOUTS)("shows the spinner and the archived goals when an older daemon sends no holder view (%s)", async (layout) => {

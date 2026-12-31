@@ -14,7 +14,11 @@ import {
   type SignInProvider,
 } from "../lib/browserTauri";
 import { BROWSER_ENGINE_CHANGED_EVENT } from "../lib/browserExtensions";
+import { plainBrowserError } from "../lib/browserErrorText";
+import { errorDetail, type PlainError } from "../lib/userFacingError";
 import type { BrowserTab } from "../lib/types";
+import { tr } from "../mail/app/i18n/language";
+import { ErrorNote } from "./ui/ErrorNote";
 
 /** Emitted by the backend while the Chromium engine downloads. */
 const INSTALL_PROGRESS_EVENT = "browser_engine_install_progress";
@@ -56,12 +60,48 @@ function idpHostOf(url: string): string | null {
   return null;
 }
 
-function errorText(err: unknown): string {
-  if (err && typeof err === "object" && typeof (err as { message?: unknown }).message === "string") {
-    const message = ((err as { message: string }).message).trim();
-    if (message) return message;
+function engineInstallError(err: unknown): PlainError {
+  const failure = parseBrowserEngineFailure(err);
+  const detail = errorDetail(err);
+  switch (failure.reason) {
+    case "diskFull":
+      return {
+        text: tr(
+          "The Chromium engine couldn't be installed because the disk is full.",
+          "디스크 공간이 부족해 Chromium 엔진을 설치하지 못했습니다.",
+        ),
+        detail,
+      };
+    case "network":
+      return {
+        text: tr(
+          "The Chromium engine couldn't be downloaded. Check your connection and try again.",
+          "Chromium 엔진을 내려받지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요.",
+        ),
+        detail,
+      };
+    case "versionMismatch":
+      return {
+        text: tr(
+          "The Chromium engine couldn't be installed because the package version doesn't match.",
+          "패키지 버전이 맞지 않아 Chromium 엔진을 설치하지 못했습니다.",
+        ),
+        detail,
+      };
+    case "oversized":
+      return {
+        text: tr(
+          "The Chromium engine package was larger than expected and couldn't be installed.",
+          "Chromium 엔진 패키지가 예상보다 커서 설치하지 못했습니다.",
+        ),
+        detail,
+      };
+    default:
+      return plainBrowserError(err, {
+        lead: tr("The Chromium engine couldn't be installed:", "Chromium 엔진을 설치하지 못했습니다."),
+        context: "Install Chromium engine",
+      });
   }
-  return String(err);
 }
 
 function progressText(progress: InstallProgress | null): string {
@@ -85,7 +125,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState<"install" | "authSession" | null>(null);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [dismissedUrl, setDismissedUrl] = useState<string | null>(null);
   // Bumped on every plan request so a late plan of an earlier page is ignored.
   const generation = useRef(0);
@@ -147,7 +187,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
   const stale = () => currentUrl.current !== pageUrl;
 
   /** Shows why `failed` did not work and offers the next action, or the decline menu. */
-  const fail = (failed: HandoffAction, message: string) => {
+  const fail = (failed: HandoffAction, message: PlainError | string) => {
     setError(message);
     // Actions are not offered while one runs, so `offered` is current here.
     const rest = offered.filter((action) => action !== failed);
@@ -181,17 +221,16 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
               window.dispatchEvent(new CustomEvent(BROWSER_ENGINE_CHANGED_EVENT));
               if (stale()) return;
               if (status.state !== "installed") {
-                fail(action, "The Chromium engine is not available on this system.");
+                fail(action, tr("The Chromium engine is not available on this system.", "이 시스템에서는 Chromium 엔진을 사용할 수 없습니다."));
               } else if (status.inactive) {
-                fail(action, "The Chromium engine is installed but cannot run in this session.");
+                fail(action, tr("The Chromium engine is installed but cannot run in this session.", "Chromium 엔진이 설치되어 있지만 이 세션에서는 실행할 수 없습니다."));
               } else {
                 openChromiumTab(action.url);
               }
             },
             (err: unknown) => {
               if (stale()) return;
-              const failure = parseBrowserEngineFailure(err);
-              fail(action, failure.message ?? `The Chromium engine could not be installed (${failure.reason ?? failure.code}).`);
+              fail(action, engineInstallError(err));
             },
           )
           .finally(() => setBusy(null));
@@ -203,11 +242,21 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
             (result) => {
               if (stale()) return;
               if (result.outcome === "completed") hide();
-              else if (result.outcome === "unavailable") fail(action, result.reason);
+              else if (result.outcome === "unavailable") {
+                fail(action, {
+                  text: tr("macOS sign-in isn't available right now.", "지금은 macOS 로그인을 사용할 수 없습니다."),
+                  detail: result.reason?.trim() || null,
+                });
+              }
               // Cancelled: the tab stays as it is and the bar stays offered.
             },
             (err: unknown) => {
-              if (!stale()) fail(action, errorText(err));
+              if (!stale()) {
+                fail(action, plainBrowserError(err, {
+                  lead: tr("macOS sign-in failed:", "macOS 로그인에 실패했습니다."),
+                  context: "Sign in with macOS",
+                }));
+              }
             },
           )
           .finally(() => setBusy(null));
@@ -218,7 +267,12 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
             if (!stale()) hide();
           },
           (err: unknown) => {
-            if (!stale()) setError(errorText(err));
+            if (!stale()) {
+              setError(plainBrowserError(err, {
+                lead: tr("Couldn't open your default browser:", "기본 브라우저를 열지 못했습니다."),
+                context: "Open in default browser",
+              }));
+            }
           },
         );
         return;
@@ -290,7 +344,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
           </button>
         </>
       )}
-      {error ? <span className="text-destructive">{error}</span> : null}
+      {error ? <ErrorNote error={error} className="basis-full text-[11px]" /> : null}
       {declined && menuOpen ? (
         // Rendered in flow (not as a floating popover) so the bar grows and the native page
         // view, which DOM cannot cover, moves below it.

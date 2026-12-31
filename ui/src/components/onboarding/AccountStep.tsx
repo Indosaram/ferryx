@@ -2,8 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { adoptAccountSession } from "../../lib/accountPairing";
 import { getAccountEnrollmentStatus, type AccountEnrollmentStatus } from "../../lib/tauri";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { getConfiguredAccountOrigin, getStoredAccountSessionToken } from "../../remote/accountSession";
 import { AccountSignIn } from "../settings/AccountSignIn";
+import { ErrorNote } from "../ui/ErrorNote";
 import { WizardRow, WizardRowList, WizardStatus } from "./WizardPrimitives";
 
 /**
@@ -34,7 +37,7 @@ type Phase =
   | { kind: "linking" }
   | { kind: "linked" }
   | { kind: "signed-out" }
-  | { kind: "error"; message: string };
+  | { kind: "error"; error: PlainError };
 
 export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.Element {
   const accountOrigin = origin ?? getConfiguredAccountOrigin();
@@ -53,13 +56,10 @@ export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.E
       onLinkedRef.current?.();
     } catch (error) {
       if (!mountedRef.current) return;
-      const message =
-        error instanceof Error
-          ? error.message
-          : typeof error === "object" && error !== null && "message" in error && typeof error.message === "string"
-            ? error.message
-            : "Could not link this computer to your account.";
-      setPhase({ kind: "error", message });
+      setPhase({
+        kind: "error",
+        error: plainError(error, tr("Could not link this computer to your account.", "이 컴퓨터를 계정에 연결하지 못했습니다.")),
+      });
     }
   }, [accountOrigin]);
 
@@ -100,30 +100,30 @@ export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.E
 
   const status =
     phase.kind === "linked"
-      ? <WizardStatus tone="success" label="Linked" />
+      ? <WizardStatus tone="success" label={tr("Linked", "연결됨")} />
       : phase.kind === "error"
-        ? <WizardStatus tone="warning" label="Link failed" />
-        : <WizardStatus tone="neutral" label={phase.kind === "linking" ? "Linking…" : "Checking…"} />;
+        ? <WizardStatus tone="warning" label={tr("Link failed", "연결 실패")} />
+        : <WizardStatus tone="neutral" label={phase.kind === "linking" ? tr("Linking…", "연결하는 중…") : tr("Checking…", "확인하는 중…")} />;
 
   return (
     <div data-testid="onboarding-account" data-phase={phase.kind} className="space-y-3">
       <WizardRowList>
         <WizardRow
           testId="onboarding-account-this-computer"
-          title="This computer"
-          description="Linked computers show up in the worktree picker on your phone."
+          title={tr("This computer", "이 컴퓨터")}
+          description={tr("Linked computers show up in the worktree picker on your phone.", "연결된 컴퓨터는 휴대폰의 워크트리 선택 화면에 표시됩니다.")}
           status={status}
         />
       </WizardRowList>
       {phase.kind === "error" ? (
-        <div role="alert" className="flex items-center justify-between gap-2 text-[12px] text-status-warning">
-          <span>{phase.message}</span>
+        <div className="flex items-start justify-between gap-2 text-[12px] text-status-warning">
+          <ErrorNote error={phase.error} className="text-status-warning" />
           <button
             type="button"
             className="shrink-0 underline hover:text-foreground"
             onClick={() => void link()}
           >
-            Retry
+            {tr("Retry", "다시 시도")}
           </button>
         </div>
       ) : null}

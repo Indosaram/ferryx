@@ -106,10 +106,10 @@ export type SupervisorPanelHostProps = {
 };
 
 /** `actions` with every write that could not reach the supervisor reported to `onLost`. */
-function watchLostWrites(actions: PanelActions, onLost: () => void): PanelActions {
+function watchLostWrites(actions: PanelActions, onLost: (error?: unknown) => void): PanelActions {
   const watch = async (call: Promise<PanelActionResult>): Promise<PanelActionResult> => {
     const result = await call;
-    if (!result.ok && isSupervisorConnectionFailure(result)) onLost();
+    if (!result.ok && isSupervisorConnectionFailure(result)) onLost(result);
     return result;
   };
   const { handOffPr } = actions;
@@ -131,10 +131,10 @@ function watchLostWrites(actions: PanelActions, onLost: () => void): PanelAction
  * lifecycle requests (and memory writes) go to the holder too, and one that could not reach it
  * makes the panel reconnect like any other write.
  */
-export function watchClientLostWrites(client: UnifiedSupervisorClient, onLost: () => void): UnifiedSupervisorClient {
+export function watchClientLostWrites(client: UnifiedSupervisorClient, onLost: (error?: unknown) => void): UnifiedSupervisorClient {
   const watch = async (call: Promise<SupervisorCallResult>): Promise<SupervisorCallResult> => {
     const result = await call;
-    if (result.kind === 'error' && isSupervisorConnectionFailure(result)) onLost();
+    if (result.kind === 'error' && isSupervisorConnectionFailure(result)) onLost(result);
     return result;
   };
   return {
@@ -191,6 +191,7 @@ export function SupervisorPanelHost({
   const [heardAtMs, setHeardAtMs] = useState<number | null>(null);
   // The last read got no answer, or a write could not reach the supervisor: read again until it does.
   const [lost, setLost] = useState(false);
+  const [lastError, setLastError] = useState<unknown>(null);
   // The lease (role and holder) the panel in `snapshot` was read under; null until a read lands.
   // A view read under another holder is never shown as the current one's.
   const [readKey, setReadKey] = useState<string | null>(null);
@@ -250,16 +251,20 @@ export function SupervisorPanelHost({
           return;
         }
         setLost(false);
+        setLastError(null);
         setReadKey(leaseKeyNowRef.current);
         setHeardAtMs(nowRef.current());
         setSnapshot(pending.reduce(applyPanelEvent, initial));
       },
-      () => {
+      (err) => {
         if (disposed) return;
         // What arrived meanwhile is in the next read, which the retry below makes.
         loaded = true;
         early.length = 0;
-        if (!isStale()) setLost(true);
+        if (!isStale()) {
+          setLastError(err);
+          setLost(true);
+        }
       },
     );
 
@@ -343,11 +348,15 @@ export function SupervisorPanelHost({
         if (reloadSeq.current !== seq) return;
         setSnapshot(next);
         setLost(false);
+        setLastError(null);
         setReadKey(leaseKeyNowRef.current);
         setHeardAtMs(nowRef.current());
       },
-      () => {
-        if (reloadSeq.current === seq) setLost(true);
+      (err) => {
+        if (reloadSeq.current === seq) {
+          setLastError(err);
+          setLost(true);
+        }
       },
     );
     refreshPrs();
@@ -365,7 +374,10 @@ export function SupervisorPanelHost({
     if (!event.sessionRef) void refreshHubRef.current();
     void reload();
   };
-  const onLost = useCallback(() => setLost(true), []);
+  const onLost = useCallback((err?: unknown) => {
+    if (err !== undefined) setLastError(err);
+    setLost(true);
+  }, []);
   const actions = useMemo(
     () => watchLostWrites(actionsFor({ openSession: onFocusSession, onChanged: () => void reload() }), onLost),
     [actionsFor, onFocusSession, reload, onLost],
@@ -445,6 +457,14 @@ export function SupervisorPanelHost({
   const awayBot = bot?.heldBy ? bot.name : null;
   const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
   const reconnecting = standbyCard || lost || (holderShown && Boolean(hub.hub.holderView?.error));
+  const unpairedError =
+    isStandbyRole(hub.hub.role) && hub.hub.holderPairing && hub.hub.holderPairing !== 'paired'
+      ? {
+          code: 'SUPERVISOR_HOLDER_REPAIR_REQUIRED',
+          ...(bot?.heldBy ? { details: { hostLabel: bot.heldBy } } : {}),
+        }
+      : undefined;
+  const reconnectingError = unpairedError ?? (holderShown ? hub.hub.holderView?.error : undefined) ?? lastError;
   // Writes for another machine's supervisor wait until it answers again.
   const readOnly = reconnecting && (holderShown || awayBot !== null);
   useReconnectRetry(reconnecting && isVisible, () => Promise.all([refreshHub(), reload()]));
@@ -516,7 +536,7 @@ export function SupervisorPanelHost({
         messengers={hub.hub.role === 'standby' ? undefined : hub.hub.messengers}
         transcript={transcript}
         voicePort={awayBot ? null : resolvedVoicePort}
-        connection={{ updatedAtMs: heardAtMs, reconnecting }}
+        connection={{ updatedAtMs: heardAtMs, reconnecting, error: reconnectingError }}
         trafficLightClearancePx={trafficLightClearancePx}
         holder={holderShown ? <HolderAdopt lease={lease} adoptable={[]} /> : null}
         menuItems={holderShown ? holderMenuItems(hub.hub, lease) : undefined}
@@ -704,6 +724,7 @@ export function SupervisorPanelHost({
           active={isVisible}
           readOnly={false}
           reconnecting={reconnecting}
+          reconnectingError={reconnectingError}
           className="min-h-0 flex-1"
         />
         <SupervisorSidePanel
@@ -741,12 +762,12 @@ export function SupervisorPanelHost({
         // Another computer holds the account supervisor lease and this one cannot show it yet: it
         // never offers to turn a second supervisor on.
         <div className="flex min-h-full flex-col gap-3">
-          <SupervisorReconnecting fill />
+          <SupervisorReconnecting fill error={reconnectingError} />
           <AdoptableGoalsCard hub={hub.hub} here={here} adoptArchived={adopt} />
         </div>
       ) : shownSnapshot ? (
         <div className="flex flex-col gap-3">
-          {reconnecting ? <SupervisorReconnecting /> : null}
+          {reconnecting ? <SupervisorReconnecting error={reconnectingError} /> : null}
           <LeaseNotices hub={hub.hub} here={here} />
           {adoptRow}
           {call ? (
@@ -763,7 +784,7 @@ export function SupervisorPanelHost({
         </div>
       ) : reconnecting ? (
         <div className="flex min-h-full flex-col">
-          <SupervisorReconnecting fill />
+          <SupervisorReconnecting fill error={reconnectingError} />
         </div>
       ) : (
         <p className="text-muted-foreground">{tr("Loading supervisor…", "수퍼바이저 불러오는 중…")}</p>

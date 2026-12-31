@@ -8,9 +8,12 @@ import {
   type DownloadStatus,
 } from "../lib/browserTauri";
 import { pauseBrowserDownload } from "../lib/browserSystem";
-import { browserErrorText, describeBrowserError, logBrowserError } from "../lib/browserErrorText";
+import { logBrowserError, plainBrowserError } from "../lib/browserErrorText";
+import { errorDetail, type PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import { AlertCircle, Download, X } from "lucide-react";
 import { BrowserDownloadRow } from "./BrowserDownloadRow";
+import { ErrorNote } from "./ui/ErrorNote";
 
 export { extractDownloadName, formatBytes, sanitizeDownloadFilename } from "./BrowserDownloadRow";
 
@@ -64,8 +67,10 @@ export function isMissingFilePathError(error: unknown): boolean {
 export function useBrowserDownloads(refreshToken = 0) {
   const [downloads, setDownloads] = useState<DownloadRecord[]>([]);
   const [loadErrorCode, setLoadErrorCode] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<PlainError | null>(null);
   // Apart from the read's error: a list that loads does not bring live updates back.
   const [listenerErrorCode, setListenerErrorCode] = useState<string | null>(null);
+  const [listenerError, setListenerError] = useState<PlainError | null>(null);
   const [loading, setLoading] = useState(false);
   // Overlapping list reads can resolve out of order; only the newest request may apply.
   const fetchSeqRef = useRef(0);
@@ -79,10 +84,12 @@ export function useBrowserDownloads(refreshToken = 0) {
       if (seq !== fetchSeqRef.current) return;
       setDownloads((current) => mergeDownloadRecords(current, records));
       setLoadErrorCode(null);
+      setLoadError(null);
     } catch (error) {
       if (seq === fetchSeqRef.current) {
         logBrowserError("downloads-list", error);
         setLoadErrorCode(extractBrowserErrorCode(error));
+        setLoadError(plainBrowserError(error, { lead: tr("Couldn't read the download list.", "다운로드 목록을 불러오지 못했습니다.") }));
       }
     }
   }, []);
@@ -118,6 +125,7 @@ export function useBrowserDownloads(refreshToken = 0) {
         if (!disposed) {
           logBrowserError("downloads-listener", error);
           setListenerErrorCode(extractBrowserErrorCode(error));
+          setListenerError(plainBrowserError(error, { lead: tr("Couldn't read the download list.", "다운로드 목록을 불러오지 못했습니다.") }));
         }
       });
 
@@ -138,17 +146,25 @@ export function useBrowserDownloads(refreshToken = 0) {
 
   const clearLoadError = useCallback(() => {
     setLoadErrorCode(null);
+    setLoadError(null);
     setListenerErrorCode(null);
+    setListenerError(null);
   }, []);
 
-  return { downloads, loadErrorCode: loadErrorCode ?? listenerErrorCode, clearLoadError, loading };
+  return {
+    downloads,
+    loadError: loadError ?? listenerError,
+    loadErrorCode: loadErrorCode ?? listenerErrorCode,
+    clearLoadError,
+    loading,
+  };
 }
 
 /** Cancel, pause/resume, open and reveal for download rows, with each row's last error. A row can
  * belong to a private tab and its errors name the file, so every failure is logged by code only. */
 export function useBrowserDownloadActions() {
   const [missingFileIds, setMissingFileIds] = useState<Set<string>>(() => new Set());
-  const [actionErrors, setActionErrors] = useState<Record<string, { seq: number; message: string }>>({});
+  const [actionErrors, setActionErrors] = useState<Record<string, { seq: number; error: PlainError | string }>>({});
   const actionSeqRef = useRef<Record<string, number>>({});
   const lastSuccessSeqRef = useRef<Record<string, number>>({});
 
@@ -163,12 +179,12 @@ export function useBrowserDownloadActions() {
     });
   };
 
-  const setActionError = (id: string, seq: number, message: string) => {
+  const setActionError = (id: string, seq: number, error: PlainError | string) => {
     if (seq < (lastSuccessSeqRef.current[id] ?? 0)) return;
     setActionErrors((prev) => {
       const existing = prev[id];
       if (existing && seq < existing.seq) return prev;
-      return { ...prev, [id]: { seq, message } };
+      return { ...prev, [id]: { seq, error } };
     });
   };
 
@@ -179,7 +195,7 @@ export function useBrowserDownloadActions() {
       lastSuccessSeqRef.current[id] = Math.max(lastSuccessSeqRef.current[id] ?? 0, seq);
       clearActionError(id, seq);
     } catch (error) {
-      setActionError(id, seq, describeBrowserError(error, { context: "Cancel download", privateTab: true }));
+      setActionError(id, seq, plainBrowserError(error, { context: "Cancel download", privateTab: true }));
     }
   };
 
@@ -190,7 +206,7 @@ export function useBrowserDownloadActions() {
       lastSuccessSeqRef.current[id] = Math.max(lastSuccessSeqRef.current[id] ?? 0, seq);
       clearActionError(id, seq);
     } catch (error) {
-      setActionError(id, seq, describeBrowserError(error, { context: pause ? "Pause download" : "Resume download", privateTab: true }));
+      setActionError(id, seq, plainBrowserError(error, { context: pause ? "Pause download" : "Resume download", privateTab: true }));
     }
   };
 
@@ -208,9 +224,12 @@ export function useBrowserDownloadActions() {
       if (isMissingFilePathError(error)) {
         setMissingFileIds((prev) => new Set(prev).add(record.id));
         logBrowserError("open-download", error, { privateTab: true });
-        setActionError(record.id, seq, "File missing on disk");
+        setActionError(record.id, seq, {
+          text: tr("File missing on disk.", "디스크에 파일이 없습니다."),
+          detail: errorDetail(error),
+        });
       } else {
-        setActionError(record.id, seq, describeBrowserError(error, { context: "Open download", privateTab: true }));
+        setActionError(record.id, seq, plainBrowserError(error, { context: "Open download", privateTab: true }));
       }
     }
   };
@@ -222,13 +241,13 @@ export function useBrowserDownloadActions() {
       lastSuccessSeqRef.current[record.id] = Math.max(lastSuccessSeqRef.current[record.id] ?? 0, seq);
       clearActionError(record.id, seq);
     } catch (error) {
-      setActionError(record.id, seq, describeBrowserError(error, { context: "Reveal download", privateTab: true }));
+      setActionError(record.id, seq, plainBrowserError(error, { context: "Reveal download", privateTab: true }));
     }
   };
 
   const flatActionErrors = useMemo(() => {
-    const out: Record<string, string> = {};
-    for (const [id, entry] of Object.entries(actionErrors)) out[id] = entry.message;
+    const out: Record<string, PlainError | string> = {};
+    for (const [id, entry] of Object.entries(actionErrors)) out[id] = entry.error;
     return out;
   }, [actionErrors]);
 
@@ -236,7 +255,7 @@ export function useBrowserDownloadActions() {
 }
 
 export function BrowserDownloadsShelf({ browserId, onClose, className = "", refreshToken = 0 }: BrowserDownloadsShelfProps) {
-  const { downloads, loadErrorCode, clearLoadError } = useBrowserDownloads(refreshToken);
+  const { downloads, loadError, loadErrorCode, clearLoadError } = useBrowserDownloads(refreshToken);
   const { missingFileIds, actionErrors, clearActionError, handleCancel, handlePause, handleOpen, handleReveal } =
     useBrowserDownloadActions();
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => new Set());
@@ -279,20 +298,17 @@ export function BrowserDownloadsShelf({ browserId, onClose, className = "", refr
       </div>
 
       <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto">
-        {loadErrorCode ? (
+        {loadError ? (
           <div
-            role="alert"
-            className="flex items-center gap-2 rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
+            className="flex items-start gap-2 rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
             data-testid="downloads-load-error"
-            data-error-code={loadErrorCode}
+            data-error-code={loadErrorCode ?? undefined}
           >
-            <AlertCircle className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">
-              Could not read the download list: {browserErrorText(loadErrorCode)}
-            </span>
+            <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+            <ErrorNote error={loadError} className="min-w-0 flex-1 text-[11px]" />
             <button
               type="button"
-              aria-label="Dismiss"
+              aria-label={tr("Dismiss", "닫기")}
               onClick={clearLoadError}
               className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >

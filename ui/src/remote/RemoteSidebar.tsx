@@ -23,10 +23,10 @@ import { cn } from "../lib/cn";
 import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
-import { appLanguage } from "../mail/app/i18n/language";
+import { appLanguage, tr } from "../mail/app/i18n/language";
 import { isListedPane, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { sessionLabels } from "./sessionLabel";
-import { HOST_UNKNOWN, userFacingError } from "./userFacingError";
+import { HOST_UNKNOWN, userFacingError } from "../lib/userFacingError";
 import { useBoundedRead } from "./useBoundedRead";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 
@@ -141,35 +141,38 @@ function SectionState({ section, sidebar }: {
   if (read === "stalled") {
     return (
       <div data-testid="remote-sidebar-section-stalled" className={classes}>
-        <p role="status">Loading worktrees is taking longer than expected.</p>
+        <p role="status">{tr("Loading worktrees is taking longer than expected.", "워크트리를 불러오는 데 예상보다 오래 걸리고 있습니다.")}</p>
         {sidebar.onRetrySection ? (
           <button type="button" onClick={() => sidebar.onRetrySection?.(section.machineId)} className={actionClasses}>
-            Retry
+            {tr("Retry", "다시 시도")}
           </button>
         ) : null}
         {sidebar.onViewConnectionDetails ? (
           <button type="button" onClick={() => sidebar.onViewConnectionDetails?.(section.machineId)} className={actionClasses}>
-            View connection details
+            {tr("View connection details", "연결 세부 정보 보기")}
           </button>
         ) : null}
       </div>
     );
   }
   if (loading) {
-    return <p role="status" className={classes}>Loading worktrees…</p>;
+    return <p role="status" className={classes}>{tr("Loading worktrees…", "워크트리 불러오는 중…")}</p>;
   }
   if (!section.error && section.state !== "offline" && section.state !== "error") return null;
   /* An offline machine is a presence fact, not a failed request: the copy says it is unreachable
      instead of naming an action the user just watched fail. A real error is worded by its code. */
   const text = section.state === "offline"
-    ? "Can't reach this computer right now."
-    : userFacingError(section.error, { action: "load the worktrees" });
+    ? tr("Can't reach this computer right now.", "지금은 이 컴퓨터에 연결할 수 없습니다.")
+    : userFacingError(section.error, { lead: tr("Couldn't load the worktrees.", "워크트리를 불러오지 못했습니다.") });
+  const shown = section.model
+    ? tr(`${text} Showing the last list.`, `${text} 마지막 목록을 표시합니다.`)
+    : text;
   if (touch) {
     return (
       <div className="mx-4 my-2 flex items-center justify-between gap-3 rounded-xl border border-chat-border/60 bg-chat-surface-raised px-3.5 py-2.5">
         <div className="min-w-0 flex-1">
           <p role="status" className="text-xs leading-snug text-chat-foreground-secondary">
-            {section.model ? `${text} Showing the last list.` : text}
+            {shown}
           </p>
         </div>
         {sidebar.onRetrySection && (section.state === "error" || section.state === "offline") ? (
@@ -178,7 +181,7 @@ function SectionState({ section, sidebar }: {
             onClick={() => sidebar.onRetrySection?.(section.machineId)}
             className="inline-flex min-h-9 shrink-0 items-center rounded-lg border border-chat-border bg-chat-screen px-3 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
-            Retry
+            {tr("Retry", "다시 시도")}
           </button>
         ) : null}
       </div>
@@ -186,10 +189,10 @@ function SectionState({ section, sidebar }: {
   }
   return (
     <div className={classes}>
-      <p role="status">{section.model ? `${text} Showing the last list.` : text}</p>
+      <p role="status">{shown}</p>
       {sidebar.onRetrySection && (section.state === "error" || section.state === "offline") ? (
         <button type="button" onClick={() => sidebar.onRetrySection?.(section.machineId)} className={actionClasses}>
-          Retry
+          {tr("Retry", "다시 시도")}
         </button>
       ) : null}
     </div>
@@ -451,8 +454,12 @@ function isOfflineSection(section: RemoteSidebarSection): boolean {
 }
 
 function offlineReason(section: RemoteSidebarSection): string {
-  if (section.state === "error") return userFacingError(section.error, { action: "load the worktrees" });
-  return section.error?.code === HOST_UNKNOWN ? "No longer on this account" : "Offline";
+  if (section.state === "error") {
+    return userFacingError(section.error, { lead: tr("Couldn't load the worktrees.", "워크트리를 불러오지 못했습니다.") });
+  }
+  return section.error?.code === HOST_UNKNOWN
+    ? tr("No longer on this account", "이 계정에 더 이상 연결되어 있지 않음")
+    : tr("Offline", "오프라인");
 }
 
 const THREAD_ROW_CLASS =
@@ -516,7 +523,7 @@ function RetryButton({ machineId, sidebar }: { readonly machineId: string; reado
       onClick={() => sidebar.onRetrySection?.(machineId)}
       className="inline-flex min-h-9 shrink-0 items-center rounded-md px-2 text-[13px] font-medium text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
     >
-      Retry
+      {tr("Retry", "다시 시도")}
     </button>
   );
 }
@@ -1001,7 +1008,8 @@ function PhoneThreadList({ sections, sidebar, query }: {
             {section.state === "error" ? (
               <div className="flex items-center gap-2 pl-5 pr-3 pt-2">
                 <p role="status" className="min-w-0 flex-1 text-xs text-chat-foreground-tertiary">
-                  {userFacingError(section.error, { action: "load the worktrees" })} Showing the last list.
+                  {userFacingError(section.error, { lead: tr("Couldn't load the worktrees.", "워크트리를 불러오지 못했습니다.") })}{" "}
+                  {tr("Showing the last list.", "마지막 목록을 표시합니다.")}
                 </p>
                 <RetryButton machineId={section.machineId} sidebar={sidebar} />
               </div>
@@ -1018,8 +1026,8 @@ function PhoneThreadList({ sections, sidebar, query }: {
       })}
       {empty ? (
         <div data-testid="remote-sidebar-empty" className="flex flex-1 flex-col items-center justify-center gap-1 px-8 py-16 text-center">
-          <p className="text-[15px] font-medium text-chat-foreground">No projects yet</p>
-          <p className="text-[13px] text-chat-foreground-secondary">Add a project on your computer to see it here.</p>
+          <p className="text-[15px] font-medium text-chat-foreground">{tr("No projects yet", "아직 프로젝트가 없습니다")}</p>
+          <p className="text-[13px] text-chat-foreground-secondary">{tr("Add a project on your computer to see it here.", "컴퓨터에서 프로젝트를 추가하면 여기에 표시됩니다.")}</p>
         </div>
       ) : null}
       {offline.length > 0 ? (
@@ -1032,7 +1040,7 @@ function PhoneThreadList({ sections, sidebar, query }: {
             className={THREAD_ROW_CLASS}
           >
             <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-chat-foreground-secondary">
-              Offline · {offline.length} {offline.length === 1 ? "computer" : "computers"}
+              {tr(`Offline · ${offline.length} ${offline.length === 1 ? "computer" : "computers"}`, `오프라인 · 컴퓨터 ${offline.length}대`)}
             </span>
             {offlineOpen ? (
               <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
@@ -1182,7 +1190,7 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
             </h2>
           ) : <span className="flex-1" />}
           {notSynced ? (
-            <span data-testid="remote-sidebar-not-synced" className={cn("shrink-0 text-muted-foreground", touch && "text-xs")}>{NOT_SYNCED_CAPTION}</span>
+            <span data-testid="remote-sidebar-not-synced" className={cn("shrink-0 text-muted-foreground", touch && "text-xs")}>{tr(NOT_SYNCED_CAPTION, "데스크톱과 동기화되지 않음")}</span>
           ) : null}
         </div>
       ) : null}

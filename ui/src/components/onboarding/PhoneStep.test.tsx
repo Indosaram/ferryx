@@ -80,7 +80,10 @@ describe("PhoneStep", () => {
     expect(remoteCalls.enableRemoteGateway).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: /^Switch to/ }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("relay boom");
+    const alert = await screen.findByRole("alert");
+    expect(alert.querySelector("span")?.textContent).toContain("Couldn't turn on remote access.");
+    expect(alert.querySelector("span")?.textContent).not.toContain("relay boom");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("relay boom");
     expect(screen.queryByTestId("onboarding-phone-sign-in")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /^Switch to/ }));

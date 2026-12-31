@@ -2,9 +2,11 @@
 // showing under, or being sent to, another is here: the panel is keyed by the bot and where it is
 // served, so switching unmounts everything read for the previous one (chats, drafts, memory,
 // goals, approvals, live updates), and every command of the new panel names its own bot.
+import { Loader2 } from 'lucide-react';
 import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 
+import { tr } from '../../mail/app/i18n/language';
 import { createSupervisorChatClient, desktopChatTransport } from '../../lib/supervisorChat';
 import { useBotDraftCarry } from '../../lib/supervisorPaneChat';
 import { desktopBots, desktopBotSources } from '../../lib/supervisorDesktopBot';
@@ -26,7 +28,7 @@ import { SupervisorColumn, SupervisorIdentity, SupervisorPane } from '../supervi
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from '../supervisorPanel/SupervisorPanelHost';
 import { BotSwitcher } from './BotSwitcher';
 
-const HERE = 'this computer';
+const hereLabel = () => tr('this computer', '이 컴퓨터');
 /** How long the first bot list may take before a panel is drawn without it. */
 const LIST_PATIENCE_MS = 2_500;
 /** A list that could not be read is asked for again after this long, doubling up to the maximum. */
@@ -93,8 +95,13 @@ export function SupervisorBotHost({ directory = desktopBots(), sourcesFor = desk
   if (!view || !shown || !directory) {
     if (unlisted) return <UnlistedPanel key="unlisted" panel={props} />;
     const waiting = (
-      <div data-testid="supervisor-bot-loading" role="status" className="flex-1 p-4 text-xs text-muted-foreground">
-        {SUPERVISOR_COPY.loading}
+      <div
+        data-testid="supervisor-bot-loading"
+        role="status"
+        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-sm text-muted-foreground"
+      >
+        <Loader2 aria-hidden className="size-6 shrink-0 animate-spin motion-reduce:animate-none" />
+        <span>{tr('Loading supervisor…', '수퍼바이저를 불러오는 중…')}</span>
       </div>
     );
     return loading ? (
@@ -105,7 +112,8 @@ export function SupervisorBotHost({ directory = desktopBots(), sourcesFor = desk
   }
   const bot = shown;
   const heldBy = servedElsewhere(view, bot);
-  const switcher = <BotSwitcher view={view} shownId={bot.id} directory={directory} onChanged={reload} here={HERE} />;
+  const here = hereLabel();
+  const switcher = <BotSwitcher view={view} shownId={bot.id} directory={directory} onChanged={reload} here={here} />;
   // Hosted here or held by another machine: there is a supervisor to show.
   if (!idle) {
     return (
@@ -119,10 +127,14 @@ export function SupervisorBotHost({ directory = desktopBots(), sourcesFor = desk
     >
       {workspace ? null : switcher}
       <p role="status" className="text-sm font-medium text-foreground break-words">
-        {bot.name}: {botPlace(view, bot, HERE)}
+        {bot.name}: {botPlace(view, bot, here)}
       </p>
       <p className="max-w-sm text-xs text-muted-foreground">
-        {bot.deleted ? 'Choose another bot.' : bot.hostedHere ? 'Turn it on to start it on this computer.' : 'It answers once a machine hosts it. Open the bot list to host it here.'}
+        {bot.deleted
+          ? tr('Choose another bot.', '다른 봇을 선택하세요.')
+          : bot.hostedHere
+            ? tr('Turn it on to start it on this computer.', '이 컴퓨터에서 시작하려면 켜세요.')
+            : tr('It answers once a machine hosts it. Open the bot list to host it here.', '어느 컴퓨터에서든 호스팅하면 응답합니다. 여기에서 호스팅하려면 봇 목록을 여세요.')}
       </p>
     </div>
   );

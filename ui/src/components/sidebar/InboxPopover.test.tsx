@@ -575,7 +575,8 @@ describe("InboxPopover", () => {
       fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
 
       const err = await screen.findByTestId("prompt-action-error");
-      expect(err).toHaveTextContent("daemon disconnected");
+      expect(err).toHaveTextContent("Couldn't send that response.");
+      expect(err).not.toHaveTextContent("daemon disconnected");
       expect(screen.queryByTestId("prompt-action-resolved")).toBeNull();
       expect(warnSpy).toHaveBeenCalledWith("respond prompt action failed", expect.any(Error));
     } finally {

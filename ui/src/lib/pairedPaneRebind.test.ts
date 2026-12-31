@@ -280,7 +280,7 @@ describe("paired pane loss and rebind", () => {
   });
 
   it.each([
-    ["an agent the owner refuses to resume", { agentType: "opencode" }, unrecorded],
+    ["an agent the owner refuses to resume", { agentType: "copilot" }, unrecorded],
     ["an agent the owner says it cannot resume", { agentType: "opencode" }, { ...unrecorded, reason: "agentNotResumable" }],
     ["a conversation the owner holds no proof of", {}, { ...unrecorded, reason: "agentNotResumable" }],
     ["a pane whose process survived", {}, { ...unrecorded, reason: "processSurvived" }],

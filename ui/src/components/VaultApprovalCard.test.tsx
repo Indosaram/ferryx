@@ -225,14 +225,15 @@ describe("VaultApprovalCard", () => {
     );
   });
 
-  it("reports a structured broker error by its code", async () => {
+  it("reports a plain broker error and keeps the code in Details", async () => {
     backend([execApproval]);
     vault.decideVaultApproval.mockRejectedValue({ code: "PRESENCE_DENIED", message: "user cancelled", details: {} });
     render(<VaultApprovalCard />);
     fireEvent.click(await screen.findByTestId("vault-approval-approve"));
     const alert = await screen.findByTestId("vault-approval-error");
-    expect(alert).toHaveTextContent("PRESENCE_DENIED");
-    expect(alert).toHaveTextContent("user cancelled");
+    expect(alert).toHaveTextContent("Approval was cancelled.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("PRESENCE_DENIED");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("user cancelled");
   });
 
   it("keeps the card open when the broker refuses, so the request can be retried", async () => {

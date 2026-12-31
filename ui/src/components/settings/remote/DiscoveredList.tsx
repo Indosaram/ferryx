@@ -1,11 +1,15 @@
 import type { MachineStatus } from "../../../lib/machineStatus";
 import type { SshHost, SshTargetSummary } from "../../../lib/sshHosts";
+import { plainError } from "../../../lib/userFacingError";
+import { tr } from "../../../mail/app/i18n/language";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { MicroButton } from "../primitives";
 import { MachineStatusLabel } from "./MachineRow";
 
 export interface DiscoveryBanner {
   tone: "status" | "alert";
   message: string;
+  detail?: string | null;
 }
 
 export interface DiscoveredListProps {
@@ -42,9 +46,16 @@ export function DiscoveredList({ hosts, banner, refreshing, onSetUp, onRetryDisc
         ) : null}
       </header>
       {banner ? (
-        <p role={banner.tone} className={`px-1 text-[12px] ${banner.tone === "alert" ? "text-status-warning" : "text-muted-foreground"}`}>
-          {banner.message}
-        </p>
+        banner.tone === "alert" ? (
+          <ErrorNote
+            error={banner.detail ? { text: banner.message, detail: banner.detail } : banner.message}
+            className="px-1 text-[12px] text-status-warning"
+          />
+        ) : (
+          <p role="status" className="px-1 text-[12px] text-muted-foreground">
+            {banner.message}
+          </p>
+        )
       ) : null}
       {hosts.length > 0 ? (
         <ul
@@ -56,15 +67,19 @@ export function DiscoveredList({ hosts, banner, refreshing, onSetUp, onRetryDisc
               <div className="min-w-0 space-y-0.5">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <span className="truncate text-[13px] font-medium text-foreground">{host.label}</span>
-                  <MachineStatusLabel status={status} title={target?.lastError || status.label} />
+                  <MachineStatusLabel status={status} title={status.label} />
                 </div>
                 <div className="truncate font-mono text-[12px] text-muted-foreground">{host.hostname}</div>
                 {target?.diagnostic ? (
-                  <p role="note" className="break-words text-[12px] text-muted-foreground">
-                    {target.diagnostic.details?.stage ?? target.diagnostic.code}: {target.diagnostic.message}
-                  </p>
+                  <ErrorNote
+                    error={plainError(
+                      target.diagnostic,
+                      tr("Couldn't reach this machine.", "이 컴퓨터에 연결하지 못했습니다."),
+                    )}
+                    className="text-[12px] text-muted-foreground"
+                  />
                 ) : target && !target.reachable ? (
-                  <p className="text-[12px] text-muted-foreground">{target.lastError || "Offline"}</p>
+                  <p className="text-[12px] text-muted-foreground">{tr("Offline", "오프라인")}</p>
                 ) : null}
               </div>
               {/* Every row here is a saved SSH host, so each one also gets Details for Edit, Disable and Delete. */}

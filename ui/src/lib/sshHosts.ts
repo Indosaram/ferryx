@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
+import { tr } from "../mail/app/i18n/language";
 import { normalizeHostPlatform, type HostPlatform } from "./platform";
 import { SSH_CONFIG_PATH_STORAGE_KEY } from "./storageKeys";
 import type { TunnelSpec } from "./sshTunnels";
+import { userFacingError } from "./userFacingError";
 
 export type SshHostSource = "config" | "manual" | "tailscale";
 export type SshAuthMethod = "agent" | "key" | "password";
@@ -358,7 +360,7 @@ export function useSshHosts(): UseSshHostsResult {
       const result = await listSshHosts();
       return result;
     } catch (err) {
-      setError(extractIpcErrorMessage(err, "Failed to load SSH machines."));
+      setError(userFacingError(err, { lead: tr("Couldn't load your SSH computers.", "SSH 컴퓨터 목록을 불러오지 못했습니다.") }));
       throw err;
     } finally {
       setLoading(false);

@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BrowserVaultBar } from "./BrowserVaultBar";
@@ -66,7 +66,8 @@ describe("BrowserVaultBar", () => {
     act(() => emit(prompt()));
     fireEvent.click(await screen.findByTestId("vault-save-accept"));
     const alert = await screen.findByRole("alert");
-    expect(alert).not.toHaveTextContent("BROWSER_VAULT_PRESENCE_REFUSED");
+    expect(alert.querySelector(":scope > span")).not.toHaveTextContent("BROWSER_VAULT_PRESENCE_REFUSED");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("BROWSER_VAULT_PRESENCE_REFUSED");
     fireEvent.click(screen.getByTestId("vault-save-accept"));
     await vi.waitFor(() => expect(screen.queryByTestId("vault-save-prompt")).toBeNull());
     expect(vault.saveVaultPrompt).toHaveBeenNthCalledWith(2, "p1");
@@ -170,8 +171,9 @@ describe("BrowserVaultBar", () => {
     render(<BrowserVaultBar browserId="b1" url="https://example.com/login" loading={false} />);
     fireEvent.click(await screen.findByTestId("vault-fill"));
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("This browser capability isn't supported here.");
-    expect(alert).not.toHaveTextContent("UNSUPPORTED_CAPABILITY");
+    expect(alert.querySelector(":scope > span")).toHaveTextContent("This browser feature isn't supported here.");
+    expect(alert.querySelector(":scope > span")).not.toHaveTextContent("UNSUPPORTED_CAPABILITY");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("UNSUPPORTED_CAPABILITY");
   });
 
   it("stays silent when the password vault is unavailable", async () => {

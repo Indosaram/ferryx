@@ -1,6 +1,8 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { tr } from "../mail/app/i18n/language";
+
 // DTOs mirror `src-tauri/src/agent_accounts` and `src-tauri/src/ipc/agent_accounts.rs`. Accounts
 // are named by opaque id only: no request built here ever carries a filesystem path.
 
@@ -319,23 +321,92 @@ export type QuotaBadgeKind =
   | "probeBlocked"
   | "probeError";
 
-export type QuotaBadge = { kind: QuotaBadgeKind; label: string; detail: string | null };
+export type QuotaBadge = {
+  kind: QuotaBadgeKind;
+  label: string;
+  detail: string | null;
+  code?: string | null;
+};
+
+function describeProbeBlocked(reason: string): { label: string; detail: string; code: string } {
+  const code = safeErrorCode(reason, "INTERACTIVE_PROMPT_REQUIRED");
+  if (code === "INTERACTIVE_PROMPT_REQUIRED") {
+    return {
+      label: tr("Probe blocked · Sign-in needed", "조회 차단됨 · 로그인 필요"),
+      detail: tr("Sign in to this account to check quota.", "할당량을 확인하려면 이 계정에 로그인하세요."),
+      code,
+    };
+  }
+  return {
+    label: tr("Probe blocked", "조회 차단됨"),
+    detail: tr("Quota check is blocked for this profile.", "이 프로필의 할당량 조회가 차단되었습니다."),
+    code,
+  };
+}
+
+function describeProbeError(rawCode: string): { label: string; detail: string; code: string } {
+  const code = safeErrorCode(rawCode);
+  switch (code) {
+    case "PROBE_TIMEOUT":
+    case "TIMEOUT":
+      return {
+        label: tr("Probe error · Timed out", "조회 오류 · 시간 초과"),
+        detail: tr("Quota check timed out. Try again in a moment.", "할당량 조회 시간이 초과되었습니다. 잠시 후 다시 시도하세요."),
+        code,
+      };
+    case "NETWORK":
+    case "OFFLINE":
+      return {
+        label: tr("Probe error", "조회 오류"),
+        detail: tr("You appear to be offline. Check your connection and try again.", "인터넷에 연결되어 있지 않은 것 같습니다. 연결을 확인하고 다시 시도하세요."),
+        code,
+      };
+    case "UNAUTHORIZED":
+      return {
+        label: tr("Probe error", "조회 오류"),
+        detail: tr("Sign in to this account again.", "이 계정에 다시 로그인하세요."),
+        code,
+      };
+    default:
+      return {
+        label: tr("Probe error", "조회 오류"),
+        detail: tr("Couldn't check quota right now.", "지금은 할당량을 확인하지 못했습니다."),
+        code,
+      };
+  }
+}
 
 export function quotaBadge(quota: QuotaSnapshot | null | undefined): QuotaBadge {
   const status = quota?.status ?? { state: "unknown" as const };
   switch (status.state) {
     case "fresh":
-      return { kind: "fresh", label: "Fresh", detail: null };
+      return { kind: "fresh", label: tr("Fresh", "최신"), detail: null };
     case "stale":
-      return { kind: "stale", label: "Stale", detail: "The last reading is too old to trust." };
+      return {
+        kind: "stale",
+        label: tr("Stale", "오래됨"),
+        detail: tr("The last reading is too old to trust.", "마지막 측정값이 너무 오래되었습니다."),
+      };
     case "unknown":
-      return { kind: "unknown", label: "Unknown", detail: "Never sampled." };
+      return {
+        kind: "unknown",
+        label: tr("Unknown", "알 수 없음"),
+        detail: tr("Never sampled.", "아직 측정된 적이 없습니다."),
+      };
     case "probeDisabled":
-      return { kind: "probeDisabled", label: "Probe disabled", detail: "Quota probing is off for this profile." };
-    case "probeBlocked":
-      return { kind: "probeBlocked", label: "Probe blocked", detail: safeErrorCode(status.reason, "INTERACTIVE_PROMPT_REQUIRED") };
-    case "probeError":
-      return { kind: "probeError", label: "Probe error", detail: safeErrorCode(status.code) };
+      return {
+        kind: "probeDisabled",
+        label: tr("Probe disabled", "조회 꺼짐"),
+        detail: tr("Quota probing is off for this profile.", "이 프로필의 할당량 조회가 꺼져 있습니다."),
+      };
+    case "probeBlocked": {
+      const blocked = describeProbeBlocked(status.reason);
+      return { kind: "probeBlocked", ...blocked };
+    }
+    case "probeError": {
+      const failed = describeProbeError(status.code);
+      return { kind: "probeError", ...failed };
+    }
   }
 }
 

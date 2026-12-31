@@ -7,11 +7,11 @@ import {
   type DeviceInfo,
 } from "../../../lib/tauri";
 import {
+  RD_ERROR_MESSAGES,
   onRdHostConsent,
   onRdHostHandoffChanged,
   onRdHostMic,
   onRdHostStateChanged,
-  rdErrorMessage,
   rdHostKickAgent,
   rdHostMicDriver,
   rdHostResolveHandoff,
@@ -29,10 +29,34 @@ import {
 } from "../../../lib/remoteDesktop";
 import { cn } from "../../../lib/cn";
 import { isMacHost } from "../../../lib/platform";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
+import { localized, tr } from "../../../mail/app/i18n/language";
 import { Button } from "../../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../ui/dialog";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { Switch } from "../../ui/switch";
 import { MicroButton } from "../primitives";
+
+const RD_HOST_MIC_ERROR_MESSAGES: Record<string, string> = localized({
+  en: {
+    RD_HOST_MIC_REVOKE_FAILED: "The microphone was not turned off.",
+    MIC_INSTALL_CANCELLED: "The administrator prompt was dismissed.",
+  },
+  ko: {
+    RD_HOST_MIC_REVOKE_FAILED: "마이크를 끄지 못했습니다.",
+    MIC_INSTALL_CANCELLED: "관리자 승인 창이 취소되었습니다.",
+  },
+});
+
+function rdPlainError(err: unknown, lead: string): PlainError {
+  const ipc = toIpcError(err);
+  const known = RD_HOST_MIC_ERROR_MESSAGES[ipc.code] ?? RD_ERROR_MESSAGES[ipc.code];
+  if (known) {
+    const detail = errorDetail(ipc);
+    return { text: known, detail: detail && detail !== known ? detail : null };
+  }
+  return plainError(ipc, lead);
+}
 
 type ToggleKey = keyof RdHostSettings;
 
@@ -139,7 +163,7 @@ export function RemoteDesktopHostSection({ embedded = false, hideTrustedDevices 
 
 export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices = false }: RemoteDesktopHostSectionProps = {}) {
   const [state, setState] = useState<RdHostState | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [busy, setBusy] = useState(false);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const mountedRef = useRef(true);
@@ -159,7 +183,9 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
         setError(null);
       },
       (err: unknown) => {
-        if (mountedRef.current) setError(rdErrorMessage(toIpcError(err)));
+        if (mountedRef.current) {
+          setError(rdPlainError(err, tr("Couldn't load remote desktop settings.", "원격 데스크톱 설정을 불러오지 못했습니다.")));
+        }
       },
     );
     if (!hideTrustedDevices) {
@@ -232,7 +258,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
       if (mountedRef.current) setError(null);
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(rdErrorMessage(toIpcError(err)));
+      setError(rdPlainError(err, tr("Couldn't update remote desktop settings.", "원격 데스크톱 설정을 업데이트하지 못했습니다.")));
       // The host can save a change and still fail to apply it.
       try {
         showState(await rdHostState());
@@ -251,7 +277,9 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
         showState(next);
         if (mountedRef.current) setError(null);
       }, (err: unknown) => {
-        if (mountedRef.current) setError(rdErrorMessage(toIpcError(err)));
+        if (mountedRef.current) {
+          setError(rdPlainError(err, tr("Couldn't stop agent control.", "에이전트 제어를 중지하지 못했습니다.")));
+        }
       })
       .finally(() => {
         if (mountedRef.current) setBusy(false);
@@ -265,7 +293,9 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
         showState(next);
         if (mountedRef.current) setError(null);
       }, (err: unknown) => {
-        if (mountedRef.current) setError(rdErrorMessage(toIpcError(err)));
+        if (mountedRef.current) {
+          setError(rdPlainError(err, tr("Couldn't update agent handoff.", "에이전트 전환 상태를 업데이트하지 못했습니다.")));
+        }
       })
       .finally(() => {
         if (mountedRef.current) setBusy(false);
@@ -276,7 +306,9 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
     setBusy(true);
     rdHostRespond(requestId, approve)
       .then(() => refresh(), (err: unknown) => {
-        if (mountedRef.current) setError(rdErrorMessage(toIpcError(err)));
+        if (mountedRef.current) {
+          setError(rdPlainError(err, tr("Couldn't answer the screen-sharing request.", "화면 공유 요청에 응답하지 못했습니다.")));
+        }
       })
       .finally(() => {
         if (mountedRef.current) setBusy(false);
@@ -287,14 +319,23 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
     setBusy(true);
     revokeRemoteDevice(deviceId)
       .then(() => refresh(), (err: unknown) => {
-        if (mountedRef.current) setError(rdErrorMessage(toIpcError(err)));
+        if (mountedRef.current) {
+          setError(rdPlainError(err, tr("Couldn't revoke that trusted device.", "신뢰하는 기기의 권한을 해제하지 못했습니다.")));
+        }
       })
       .finally(() => {
         if (mountedRef.current) setBusy(false);
       });
   };
 
-  const hostError = error ?? state?.error ?? null;
+  const hostError: PlainError | null =
+    error ??
+    (state?.error
+      ? {
+          text: tr("Remote desktop hosting hit an error.", "원격 데스크톱 호스팅에 오류가 발생했습니다."),
+          detail: state.error,
+        }
+      : null);
   const isRunning = Boolean(state?.running);
   const showDependentControls = Boolean(state?.enabled || state?.allowMicrophone);
   const visibleToggles = showDependentControls ? TOGGLES : TOGGLES.filter((item) => item.key === "enabled");
@@ -335,12 +376,10 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
 
       {hostError ? (
         <div className={cn(embedded ? "py-3" : "px-4 py-3")}>
-          <p
-            role="alert"
-            className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug text-destructive"
-          >
-            {hostError}
-          </p>
+          <ErrorNote
+            error={hostError}
+            className="rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug"
+          />
         </div>
       ) : null}
 
@@ -400,7 +439,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
                 Agent controlling desktop: {state.agentLease.label || state.agentLease.controllerId}
               </p>
               <p className="text-[12px] text-muted-foreground">
-                An agent currently holds the desktop driver lease.
+                {tr("An agent currently controls this desktop.", "현재 에이전트가 이 데스크톱을 제어하고 있습니다.")}
               </p>
             </div>
           </div>
@@ -613,7 +652,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
   );
 }
 
-type MicDriverError = { code: string; message: string };
+type MicDriverError = { code: string; error: PlainError };
 
 /**
  * Host settings' virtual microphone: who is talking into it, its install state, and the one-step
@@ -647,7 +686,13 @@ function RemoteDesktopHostMicrophone({
     rdHostMicDriver(step.action)
       .then(onState, (err: unknown) => {
         const ipcError = toIpcError(err);
-        setDriverError({ code: ipcError.code, message: rdErrorMessage(ipcError) });
+        setDriverError({
+          code: ipcError.code,
+          error: rdPlainError(
+            ipcError,
+            tr("Couldn't update the virtual microphone driver.", "가상 마이크 드라이버를 업데이트하지 못했습니다."),
+          ),
+        });
         // The prompt may have been dismissed or the step may have half-run; show what is there now.
         onSettled();
       })
@@ -721,14 +766,13 @@ function RemoteDesktopHostMicrophone({
         </p>
       ) : null}
       {driverError ? (
-        <p
-          role="alert"
+        <div
           data-testid="rd-host-mic-error"
           data-code={driverError.code}
-          className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug text-destructive"
+          className="rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2"
         >
-          {driverError.message}
-        </p>
+          <ErrorNote error={driverError.error} className="text-[13px] leading-snug" />
+        </div>
       ) : null}
       <Dialog open={confirming !== null} onOpenChange={(open) => { if (!open) setConfirming(null); }}>
         <DialogContent
@@ -789,7 +833,7 @@ export function RemoteDesktopConsentDialog() {
   const [queue, setQueue] = useState<RdHostConsentRequest[]>([]);
   const [handoff, setHandoff] = useState<RdHandoffRecord | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     if (!supported) return;
@@ -851,7 +895,9 @@ export function RemoteDesktopConsentDialog() {
             setQueue((items) => items.filter((item) => item.requestId !== current.requestId));
             return;
           }
-          setError(rdErrorMessage(ipcError));
+          setError(
+            rdPlainError(ipcError, tr("Couldn't answer the screen-sharing request.", "화면 공유 요청에 응답하지 못했습니다.")),
+          );
         },
       )
       .finally(() => setBusy(false));
@@ -872,7 +918,9 @@ export function RemoteDesktopConsentDialog() {
             setHandoff(null);
             return;
           }
-          setError(rdErrorMessage(ipcError));
+          setError(
+            rdPlainError(ipcError, tr("Couldn't update agent handoff.", "에이전트 전환 상태를 업데이트하지 못했습니다.")),
+          );
         },
       )
       .finally(() => setBusy(false));
@@ -907,12 +955,10 @@ export function RemoteDesktopConsentDialog() {
             {handoff.reason || "Complete the action on this desktop, then return control to the agent."}
           </DialogDescription>
           {error ? (
-            <p
-              role="alert"
-              className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug text-destructive"
-            >
-              {error}
-            </p>
+            <ErrorNote
+              error={error}
+              className="rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug"
+            />
           ) : null}
           <div className="flex items-center justify-end gap-2">
             <Button
@@ -972,12 +1018,10 @@ export function RemoteDesktopConsentDialog() {
           {clientName} wants to view this machine&apos;s screen with Ferryx.
         </DialogDescription>
         {error ? (
-          <p
-            role="alert"
-            className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug text-destructive"
-          >
-            {error}
-          </p>
+          <ErrorNote
+            error={error}
+            className="rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug"
+          />
         ) : null}
         <div className="flex items-center justify-end gap-2">
           <Button

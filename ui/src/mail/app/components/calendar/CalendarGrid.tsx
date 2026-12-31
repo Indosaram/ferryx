@@ -11,7 +11,8 @@ import i18next from "i18next";
 import { resolveDragAndDrop } from "./dragAndDropImport";
 import { RefreshCw, Search, ChevronLeft, ChevronRight, X, Calendar as CalendarIcon, Printer, Lock, Repeat, Video, MapPin, Copy, Download, Globe, Trash2 } from "lucide-react";
 import { Button } from "../ui/Button";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast, type StructuredMessage } from "../ui/Toast";
+import { tr } from "../../i18n/language";
 import * as api from "../../api";
 import type { AccountSummary, CalendarEvent } from "../../types";
 import { toZonedTime } from "date-fns-tz";
@@ -249,7 +250,7 @@ interface CalendarEventContextValue {
   handleDeleteSelectedEvents: () => Promise<void> | void;
   reloadEvents: () => Promise<void> | void;
   setSelectedEventIds: (ids: string[]) => void;
-  toast: (type: "success" | "error" | "info" | "warning", message: string) => void;
+  toast: (type: "success" | "error" | "info" | "warning", message: string | StructuredMessage) => void;
 }
 
 const CalendarEventContext = createContext<CalendarEventContextValue | null>(null);
@@ -365,7 +366,7 @@ const CalendarGridEvent = memo(function CalendarGridEvent({ event }: { event: Rb
                             ctx.toast("success", t("calendar.grid.moved"));
                             void ctx.reloadEvents();
                           } catch (err) {
-                            ctx.toast("error", err instanceof Error ? err.message : String(err));
+                            ctx.toast("error", errorToastMessage(err, tr("Couldn't move the event to that calendar.", "일정을 해당 캘린더로 옮기지 못했습니다.")));
                           }
                         }
                       }}
@@ -419,7 +420,7 @@ const CalendarGridEvent = memo(function CalendarGridEvent({ event }: { event: Rb
                             void ctx.reloadEvents();
                             ctx.setSelectedEventIds([]);
                           } catch (err) {
-                            ctx.toast("error", err instanceof Error ? err.message : String(err));
+                            ctx.toast("error", errorToastMessage(err, tr("Couldn't move the selected events.", "선택한 일정을 옮기지 못했습니다.")));
                           }
                         }
                       }}
@@ -700,7 +701,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
       } catch (err) {
         if (latestSearchRef.current === val) {
           setSearchResults([]);
-          toast("error", err instanceof Error ? err.message : String(err));
+          toast("error", errorToastMessage(err, tr("Couldn't search calendar events.", "캘린더 일정을 검색하지 못했습니다.")));
         }
       } finally {
         if (latestSearchRef.current === val) setSearching(false);
@@ -876,7 +877,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
       }
       await reloadEvents();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : String(err));
+      toast("error", errorToastMessage(err, tr("Couldn't update the event.", "일정을 수정하지 못했습니다.")));
     }
   }, [reloadEvents, t, toast, altKeyPressed, selectedTimezone, resolveScope]);
 
@@ -905,7 +906,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
       toast("success", t("calendar.eventUpdated"));
       await reloadEvents();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : String(err));
+      toast("error", errorToastMessage(err, tr("Couldn't update the event.", "일정을 수정하지 못했습니다.")));
     }
   }, [reloadEvents, t, toast, selectedTimezone]);
 
@@ -958,7 +959,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
       toast("success", t("calendar.grid.exported", { count: parts.length }));
       setSelectedEventIds([]);
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : String(err));
+      toast("error", errorToastMessage(err, tr("Couldn't export the selected events.", "선택한 일정을 내보내지 못했습니다.")));
     }
   };
 
@@ -1271,7 +1272,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                           void reloadEvents();
                           setSelectedEventIds([]);
                         } catch (err) {
-                          toast("error", err instanceof Error ? err.message : String(err));
+                          toast("error", errorToastMessage(err, tr("Couldn't move the selected events.", "선택한 일정을 옮기지 못했습니다.")));
                         }
                       }
                       e.target.value = "";

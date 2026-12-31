@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Camera, CircleAlert, MapPinOff, Mic, MonitorUp, ShieldQuestion, X } from "lucide-react";
 
-import { browserErrorText, describeBrowserError } from "../lib/browserErrorText";
+import { browserErrorText, describeBrowserError, plainBrowserError } from "../lib/browserErrorText";
+import type { PlainError } from "../lib/userFacingError";
+import { localized, tr } from "../mail/app/i18n/language";
 import {
   decideBrowserPermission,
   describeSitePermissionKinds,
@@ -16,12 +18,19 @@ import {
   type BrowserPermissionRefusedCode,
   type BrowserPermissionRefusedPayload,
 } from "../lib/browserSitePermissions";
+import { ErrorNote } from "./ui/ErrorNote";
 
 /** Why Ferryx refused without asking, keyed by the host's refusal code. */
-const PERMISSION_REFUSED_TEXT: Record<BrowserPermissionRefusedCode, string> = {
-  GEOLOCATION_UNAVAILABLE:
-    "wanted your location. Ferryx can't share location on this system, so the site was told no.",
-};
+const PERMISSION_REFUSED_TEXT: Record<BrowserPermissionRefusedCode, string> = localized({
+  en: {
+    GEOLOCATION_UNAVAILABLE:
+      "wanted your location. Ferryx can't share location on this system, so the site was told no.",
+  },
+  ko: {
+    GEOLOCATION_UNAVAILABLE:
+      "에서 위치 정보를 요청했습니다. 이 시스템에서는 Ferryx가 위치를 공유할 수 없어 요청이 거부되었습니다.",
+  },
+});
 
 /**
  * The browser pane's site permission prompt: which site, what it wants, Allow or Block, and
@@ -30,7 +39,7 @@ const PERMISSION_REFUSED_TEXT: Record<BrowserPermissionRefusedCode, string> = {
 export function BrowserPermissionPrompts({ browserId, privateTab = false }: { browserId: string; privateTab?: boolean }) {
   const [prompts, setPrompts] = useState<BrowserPermissionPrompt[]>([]);
   const [remember, setRemember] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [refusal, setRefusal] = useState<BrowserPermissionRefusedPayload | null>(null);
   const requestSeqRef = useRef(0);
   const privateTabRef = useRef(privateTab);
@@ -52,7 +61,13 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
       },
       (failure: unknown) => {
         if (!cancelled && seq === requestSeqRef.current) {
-          setError(describeBrowserError(failure, { context: "Site permissions", privateTab: privateTabRef.current }));
+          setError(
+            plainBrowserError(failure, {
+              lead: tr("Site permission prompts unavailable:", "사이트 권한 요청을 사용할 수 없습니다."),
+              context: "Site permissions",
+              privateTab: privateTabRef.current,
+            }),
+          );
         }
       },
     );
@@ -71,7 +86,13 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
     const fail = (failure: unknown) => {
       if (!disposed) {
         requestSeqRef.current += 1;
-        setError(describeBrowserError(failure, { context: "Site permissions listener", privateTab: privateTabRef.current }));
+        setError(
+          plainBrowserError(failure, {
+            lead: tr("Site permission prompts unavailable:", "사이트 권한 요청을 사용할 수 없습니다."),
+            context: "Site permissions listener",
+            privateTab: privateTabRef.current,
+          }),
+        );
       }
     };
     void onBrowserPermissionPrompt((prompt) => {
@@ -104,11 +125,15 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
       <MapPinOff className="size-3.5 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1">
         <span className="font-mono">{refusal.origin}</span>{" "}
-        {PERMISSION_REFUSED_TEXT[refusal.code] ?? `was refused ${refusal.kind}: ${browserErrorText(refusal.code)}`}
+        {PERMISSION_REFUSED_TEXT[refusal.code] ??
+          tr(
+            `was refused ${refusal.kind}: ${browserErrorText(refusal.code)}`,
+            `의 ${refusal.kind} 요청이 거부되었습니다: ${browserErrorText(refusal.code)}`,
+          )}
       </span>
       <button
         type="button"
-        aria-label="Dismiss"
+        aria-label={tr("Dismiss", "닫기")}
         onClick={() => setRefusal(null)}
         className="rounded p-1 hover:bg-accent"
       >
@@ -118,11 +143,11 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
   ) : null;
   if (!prompt) {
     return error ? (
-      <div role="alert" className="flex items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
-        <span className="min-w-0 flex-1 truncate">Site permission prompts unavailable: {error}</span>
+      <div className="flex items-start justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
+        <ErrorNote error={error} className="min-w-0 flex-1" />
         <button
           type="button"
-          aria-label="Dismiss"
+          aria-label={tr("Dismiss", "닫기")}
           onClick={() => setError(null)}
           className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive"
         >
@@ -142,7 +167,13 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
       },
       (failure: unknown) => {
         if (seq === requestSeqRef.current) {
-          setError(describeBrowserError(failure, { context: "Site permission response", privateTab: privateTabRef.current }));
+          setError(
+            plainBrowserError(failure, {
+              lead: tr("Site permission prompts unavailable:", "권한 결정을 저장하지 못했습니다."),
+              context: "Site permission response",
+              privateTab: privateTabRef.current,
+            }),
+          );
         }
       },
     );
@@ -187,7 +218,7 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
       >
         Allow
       </button>
-      {error ? <span className="text-destructive">{error}</span> : null}
+      {error ? <ErrorNote error={error} className="basis-full text-[11px]" /> : null}
     </div>
   );
 }
@@ -251,7 +282,7 @@ export function BrowserMediaCaptureIndicator({ browserId, privateTab = false }: 
       <CircleAlert
         className="size-3.5 text-status-warning"
         data-testid="browser-media-capture-unknown"
-        aria-label={`Camera and microphone use unknown: ${failure}`}
+        aria-label={tr(`Camera and microphone use unknown: ${failure}`, `카메라와 마이크 사용 상태를 알 수 없습니다: ${failure}`)}
       />
     );
   }

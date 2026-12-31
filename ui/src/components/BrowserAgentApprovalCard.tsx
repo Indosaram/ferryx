@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { ShieldAlert, ShieldQuestion, X } from "lucide-react";
 import { toast } from "sonner";
 
-import { describeBrowserError } from "../lib/browserErrorText";
+import { plainBrowserError } from "../lib/browserErrorText";
+import { copyTextToClipboard } from "../lib/clipboard";
+import type { PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import {
   controllerName,
   describeGrantTarget,
@@ -16,6 +19,7 @@ import {
   type BrowserAgentController,
 } from "../lib/browserAgent";
 import { Button } from "./ui/button";
+import { ErrorNote } from "./ui/ErrorNote";
 
 /**
  * Consent card for browser automation: shows the oldest pending pairing, origin grant or
@@ -30,7 +34,7 @@ export function BrowserAgentApprovalCard() {
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
   // `requestId` names the request a failed answer was for; a failed refresh has none.
-  const [error, setError] = useState<{ requestId: string | null; message: string } | null>(null);
+  const [error, setError] = useState<{ requestId: string | null; error: PlainError } | null>(null);
   const refreshSeqRef = useRef(0);
 
   useEffect(() => {
@@ -51,7 +55,7 @@ export function BrowserAgentApprovalCard() {
         },
         (failure: unknown) => {
           if (!cancelled && seq === refreshSeqRef.current) {
-            setError({ requestId: null, message: describeBrowserError(failure, { context: "Agent approvals" }) });
+            setError({ requestId: null, error: plainBrowserError(failure, { context: "Agent approvals" }) });
           }
         },
       );
@@ -76,7 +80,13 @@ export function BrowserAgentApprovalCard() {
   // A failed answer whose card is gone is told in a toast, never under the next request's title.
   useEffect(() => {
     if (!error?.requestId || error.requestId === current?.id) return;
-    toast.error(error.message);
+    const { text, detail } = error.error;
+    toast.error(
+      text,
+      detail
+        ? { action: { label: tr("Copy details", "자세히 복사"), onClick: () => void copyTextToClipboard(detail) } }
+        : undefined,
+    );
     setError(null);
   }, [current?.id, error]);
 
@@ -94,7 +104,7 @@ export function BrowserAgentApprovalCard() {
           setPending((list) => list.filter((item) => item.id !== current.id));
         },
         (failure: unknown) => {
-          setError({ requestId: current.id, message: describeBrowserError(failure, { context: "Agent approval response" }) });
+          setError({ requestId: current.id, error: plainBrowserError(failure, { context: "Agent approval response" }) });
         },
       )
       .finally(() => setBusy(false));
@@ -176,11 +186,11 @@ export function BrowserAgentApprovalCard() {
             <p className="mt-1 text-[11px] text-muted-foreground">{pending.length - 1} more waiting</p>
           ) : null}
           {error && (error.requestId === null || error.requestId === current.id) ? (
-            <div role="alert" className="mt-1 flex items-center justify-between gap-2 text-[11px] text-destructive">
-              <span className="min-w-0 flex-1 truncate">{error.message}</span>
+            <div className="mt-1 flex items-start justify-between gap-2">
+              <ErrorNote error={error.error} className="min-w-0 flex-1 text-[11px]" />
               <button
                 type="button"
-                aria-label="Dismiss"
+                aria-label={tr("Dismiss", "닫기")}
                 onClick={() => setError(null)}
                 className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive"
               >
@@ -236,7 +246,10 @@ function describeApproval(
     case "pairController":
       return {
         title: `Allow "${approval.label}" to control the browser?`,
-        detail: "A local program asks to pair as a browser automation controller. It gets no page access until you grant sites.",
+        detail: tr(
+          "A local program asks to pair as a browser automation controller. It gets no page access until you allow sites.",
+          "로컬 프로그램이 브라우저 자동화 제어기로 연결을 요청했습니다. 사이트를 허용하기 전까지는 페이지에 접근할 수 없습니다.",
+        ),
       };
     case "originGrant": {
       const target = describeGrantTarget(approval.origin, approval.breadth);

@@ -6,6 +6,9 @@ import type {
   PromptActionOutcome,
   RespondPromptAction,
 } from "../../lib/attentionTypes";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
+import { ErrorNote } from "../ui/ErrorNote";
 
 export type PromptActionRespondResult =
   | { readonly ok: true; readonly outcome?: PromptActionOutcome }
@@ -52,7 +55,7 @@ export function PromptActionControls({
 }: PromptActionControlsProps) {
   const [busyChoice, setBusyChoice] = useState<string | null>(null);
   const [settledNotice, setSettledNotice] = useState<string | null>(null);
-  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [feedbackError, setFeedbackError] = useState<PlainError | string | null>(null);
   const [resolvedChoice, setResolvedChoice] = useState<string | null>(null);
 
   const dispatch = async (actionChoice: string) => {
@@ -72,12 +75,12 @@ export function PromptActionControls({
         setSettledNotice("This episode was already settled. Refreshing shelf state.");
         onSettled?.(episodeId, sessionId);
       } else if (result.error.reason === "invalidChoice") {
-        setFeedbackError("That choice is not valid for this prompt.");
+        setFeedbackError(
+          tr("That choice is not valid for this prompt.", "이 프롬프트에서는 선택할 수 없는 항목입니다."),
+        );
       } else {
         setFeedbackError(
-          "message" in result.error && result.error.message
-            ? result.error.message
-            : "Could not submit action.",
+          plainError(result.error, tr("Couldn't send your response.", "응답을 보내지 못했습니다.")),
         );
       }
     } catch (caught) {
@@ -85,7 +88,9 @@ export function PromptActionControls({
         setSettledNotice("This episode was already settled. Refreshing shelf state.");
         onSettled?.(episodeId, sessionId);
       } else {
-        setFeedbackError(caught instanceof Error ? caught.message : String(caught));
+        setFeedbackError(
+          plainError(caught, tr("Couldn't send your response.", "응답을 보내지 못했습니다.")),
+        );
       }
     } finally {
       setBusyChoice(null);
@@ -183,9 +188,7 @@ export function PromptActionControls({
       ) : null}
 
       {feedbackError ? (
-        <p role="alert" data-testid="prompt-action-error" className="text-[11px] text-destructive">
-          {feedbackError}
-        </p>
+        <ErrorNote error={feedbackError} data-testid="prompt-action-error" className="text-[11px]" />
       ) : null}
 
       {resolvedChoice && !settledNotice ? (

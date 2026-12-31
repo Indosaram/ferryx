@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, ShieldAlert, ShieldCheck } from "lucide-react";
 
-import { AlertText, MicroButton } from "../primitives";
+import { ErrorNote } from "../../ui/ErrorNote";
+import { MicroButton } from "../primitives";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
 import {
   applyVaultPolicy,
   extractVaultError,
@@ -9,6 +11,7 @@ import {
   getVaultPolicySyncStatus,
   type VaultPolicySyncStatus,
 } from "../../../lib/vault";
+import { tr } from "../../../mail/app/i18n/language";
 
 /** Edits the signed TOML policy and surfaces sync status, concurrent merges, and signer refusals. */
 export function VaultPolicySection() {
@@ -16,7 +19,7 @@ export function VaultPolicySection() {
   const [integrity, setIntegrity] = useState<string | undefined>(undefined);
   const [syncStatus, setSyncStatus] = useState<VaultPolicySyncStatus | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [saved, setSaved] = useState(false);
 
   const loadSyncStatus = useCallback(() => {
@@ -34,7 +37,9 @@ export function VaultPolicySection() {
         setIntegrity(policy.integrity);
       },
       (failure: unknown) => {
-        if (!cancelled) setError(describe(failure));
+        if (!cancelled) {
+          setError(policyError(failure, tr("Couldn't load the vault policy.", "보관함 정책을 불러오지 못했습니다.")));
+        }
       },
     );
     void getVaultPolicySyncStatus()
@@ -58,7 +63,9 @@ export function VaultPolicySection() {
         setSaved(true);
         loadSyncStatus();
       })
-      .catch((failure: unknown) => setError(describe(failure)))
+      .catch((failure: unknown) =>
+        setError(policyError(failure, tr("Couldn't save the vault policy.", "보관함 정책을 저장하지 못했습니다."))),
+      )
       .finally(() => setBusy(false));
   };
 
@@ -71,9 +78,20 @@ export function VaultPolicySection() {
           className="flex items-start gap-2 rounded-md bg-status-warning-container p-2 text-[13px] text-status-warning-on"
         >
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-          <div>
-            <p className="font-medium">The stored policy failed its signature check ({integrity}).</p>
-            <p className="mt-0.5">Until a valid policy is saved, every request stays on ask.</p>
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">{describeIntegrity(integrity)}</p>
+            <p className="mt-0.5">
+              {tr(
+                "Until a valid policy is saved, every request stays on ask.",
+                "올바른 정책을 저장할 때까지 모든 요청은 매번 확인합니다.",
+              )}
+            </p>
+            <details className="mt-1 text-[12px] opacity-90">
+              <summary className="w-fit cursor-pointer select-none">{tr("Details", "자세히")}</summary>
+              <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">
+                {integrity}
+              </p>
+            </details>
           </div>
         </div>
       ) : null}
@@ -86,10 +104,16 @@ export function VaultPolicySection() {
         >
           <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
           <div className="min-w-0 flex-1">
-            <p className="font-medium">{syncStatus.lastRefusal.plainMessage}</p>
-            <p className="mt-0.5 break-all font-mono text-[12px] opacity-90">
-              Signer: {syncStatus.lastRefusal.signerDeviceId} ({syncStatus.lastRefusal.code})
+            <p className="font-medium">
+              {syncStatus.lastRefusal.plainMessage ||
+                tr("Refused an incoming policy update.", "들어온 정책 업데이트를 거부했습니다.")}
             </p>
+            <details className="mt-1 text-[12px] opacity-90">
+              <summary className="w-fit cursor-pointer select-none">{tr("Details", "자세히")}</summary>
+              <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">
+                {`Signer: ${syncStatus.lastRefusal.signerDeviceId} (${syncStatus.lastRefusal.code})`}
+              </p>
+            </details>
           </div>
         </div>
       ) : null}
@@ -169,12 +193,50 @@ export function VaultPolicySection() {
           {busy ? "Saving..." : "Save policy"}
         </MicroButton>
       </div>
-      {error ? <AlertText>{error}</AlertText> : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
 }
 
-function describe(failure: unknown): string {
-  const { code, message } = extractVaultError(failure);
-  return message === code ? code : `${code}: ${message}`;
+function describeIntegrity(integrity: string): string {
+  switch (integrity) {
+    case "bad_signature":
+      return tr("The stored policy failed its signature check.", "저장된 정책의 서명 확인에 실패했습니다.");
+    case "malformed_envelope":
+      return tr("The stored policy file is damaged.", "저장된 정책 파일이 손상되었습니다.");
+    case "invalid_policy":
+      return tr("The stored policy is not valid.", "저장된 정책이 올바르지 않습니다.");
+    case "rollback":
+      return tr(
+        "The stored policy appears older than the last saved version.",
+        "저장된 정책이 마지막으로 저장한 버전보다 이전 버전으로 보입니다.",
+      );
+    default:
+      return tr("The stored policy could not be verified.", "저장된 정책을 확인할 수 없습니다.");
+  }
+}
+
+function policyError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "INVALID_POLICY":
+      return {
+        text: tr(
+          "Couldn't save the policy because it has a syntax or rule error. Check the policy and try again.",
+          "구문 또는 규칙 오류 때문에 정책을 저장하지 못했습니다. 정책을 확인하고 다시 시도하세요.",
+        ),
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }

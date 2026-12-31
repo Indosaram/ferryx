@@ -1,6 +1,23 @@
 import { AlertCircle, CheckCircle2, ExternalLink, Folder, Pause, Play, RotateCw, X, XCircle } from "lucide-react";
 import type { DownloadRecord } from "../lib/browserTauri";
-import { downloadFailureLabel } from "../lib/browserSystem";
+import type { PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
+import { ErrorNote } from "./ui/ErrorNote";
+
+function plainDownloadFailureLabel(failure: string | null | undefined): string {
+  switch (failure) {
+    case "diskFull":
+      return tr("Disk full", "디스크 공간 부족");
+    case "accessDenied":
+      return tr("Folder not writable", "폴더에 쓸 수 없음");
+    case "network":
+      return tr("Network error", "네트워크 오류");
+    case "server":
+      return tr("Server refused", "서버에서 거부함");
+    default:
+      return tr("Failed", "실패");
+  }
+}
 
 export function sanitizeDownloadFilename(raw: string): string {
   if (!raw || typeof raw !== "string") return "download";
@@ -35,7 +52,7 @@ export interface BrowserDownloadRowProps {
   record: DownloadRecord;
   /** The finished file is gone from disk. */
   missing?: boolean;
-  actionError?: string;
+  actionError?: PlainError | string;
   onClearError?: (id: string) => void;
   onCancel: (id: string) => void;
   /** Pause (true) or resume (false). */
@@ -107,7 +124,7 @@ export function BrowserDownloadRow({
               data-testid={`download-failure-${item.id}`}
               data-failure={item.failure ?? undefined}
             >
-              {downloadFailureLabel(item.failure, item.error)}
+              {plainDownloadFailureLabel(item.failure)}
             </span>
           ) : isCancelled ? (
             <span className="rounded bg-muted px-1 py-0.2 text-[10px] text-muted-foreground">Cancelled</span>
@@ -128,12 +145,12 @@ export function BrowserDownloadRow({
         ) : null}
 
         {actionError ? (
-          <div className="mt-0.5 flex items-center justify-between gap-2 text-[10px] text-destructive">
-            <span>{actionError}</span>
+          <div className="mt-0.5 flex items-start justify-between gap-2">
+            <ErrorNote error={actionError} className="min-w-0 flex-1 text-[10px]" />
             {onClearError ? (
               <button
                 type="button"
-                aria-label={`Dismiss error for ${name}`}
+                aria-label={tr(`Dismiss error for ${name}`, `${name} 오류 닫기`)}
                 onClick={() => onClearError(item.id)}
                 className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >

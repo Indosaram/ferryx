@@ -182,6 +182,8 @@ export interface SupervisorConnection {
   readonly updatedAtMs: number | null;
   /** The supervisor does not answer now, or is moving; the host keeps asking. */
   readonly reconnecting: boolean;
+  /** Last error seen while reconnecting; update/pair refusals show an action instead of a spinner. */
+  readonly error?: unknown;
 }
 
 export interface DesktopSupervisorWorkspaceProps {
@@ -571,12 +573,12 @@ export function DesktopSupervisorWorkspace({
       </div>
     ) : standby ? (
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-6 scrollbar-sleek">
-        <SupervisorReconnecting fill />
+        <SupervisorReconnecting fill error={connection?.error} />
         <div className={cn("w-full max-w-lg", chat && "mx-auto")}>{standby}</div>
       </div>
     ) : !snapshot || !view ? (
       reconnecting ? (
-        <SupervisorReconnecting fill />
+        <SupervisorReconnecting fill error={connection?.error} />
       ) : (
         <div data-testid="supervisor-loading" role="status" aria-label={SUPERVISOR_COPY.loading} className="flex flex-1 flex-col gap-3 px-5 py-4">
           {[0, 1, 2].map((i) => (
@@ -824,6 +826,7 @@ export function DesktopSupervisorWorkspace({
             active={visible && panel !== null}
             readOnly={false}
             reconnecting={reconnecting}
+            reconnectingError={connection?.error}
           />
           <SupervisorSidePanel
             open={detailsOpen}
@@ -939,7 +942,7 @@ export function DesktopSupervisorWorkspace({
           {sectionTabs}
           {/* Without a view the spinner in the middle already says it. */}
           {reconnecting ? (
-            snapshot && !standby ? <SupervisorReconnecting className="shrink-0" /> : null
+            snapshot && !standby ? <SupervisorReconnecting className="shrink-0" error={connection?.error} /> : null
           ) : status ? (
             <span
               data-testid="supervisor-connection"

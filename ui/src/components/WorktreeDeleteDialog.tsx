@@ -9,7 +9,7 @@ import {
   toIpcError,
 } from "../lib/tauri";
 import { createRemoteWorktreeDeleteServices, isPairedWorkspaceId } from "../lib/remoteProject";
-import { createPairedWorktreeActions, pairedActionMessage } from "../lib/pairedWorktreeActions";
+import { createPairedWorktreeActions, pairedCodeMessage } from "../lib/pairedWorktreeActions";
 import { PairedOperationError } from "../lib/pairedDaemonProject";
 import { supervisorWorkBlocksDelete, WORKTREE_SUPERVISOR_WORK } from "../lib/rolePanes";
 import {
@@ -21,7 +21,10 @@ import {
   type Worktree,
 } from "../lib/types";
 import { unmanagedWorktreeDeleteError } from "../lib/unmanagedWorktree";
+import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import { TerminationNotice } from "./ConfirmCloseTabDialog";
+import { ErrorNote } from "./ui/ErrorNote";
 import { useModalDialog } from "./useModalDialog";
 
 // allow: SIZE_OK — owns one indivisible flow: the single-worktree delete lifecycle
@@ -49,6 +52,56 @@ function refusalDirtyFiles(error: StructuredIpcError | null): DirtyFile[] {
   return detail.flatMap((entry: unknown) =>
     typeof entry === "string" ? [{ statusCode: "", path: entry }] : [],
   );
+}
+
+function deleteDialogPlainError(
+  error: StructuredIpcError,
+  paired: boolean,
+  kind: "preview" | "delete",
+): PlainError {
+  if (error.code === "INVALID_NAMESPACE" && typeof error.details?.path === "string") {
+    return {
+      text: tr(
+        `This worktree was not created by Ferryx, so Ferryx will not delete it. To remove it, run: git worktree remove "${error.details.path}"`,
+        `Ferryx가 만든 워크트리가 아니라 삭제할 수 없습니다. 제거하려면 다음 명령을 실행하세요: git worktree remove "${error.details.path}"`,
+      ),
+      detail: null,
+    };
+  }
+  if (error.code === "WORKTREE_LOCKED") {
+    return {
+      text: tr(
+        "This worktree is locked or in use by another session. Close its open sessions and try again.",
+        "이 워크트리가 잠겨 있거나 다른 세션에서 사용 중입니다. 열려 있는 세션을 닫고 다시 시도하세요.",
+      ),
+      detail: errorDetail(error),
+    };
+  }
+  if (error.code === "SSH_UNAVAILABLE") {
+    return {
+      text: tr(
+        "Couldn't reach the remote computer over SSH. Check the connection and try again.",
+        "SSH로 원격 컴퓨터에 연결하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+      ),
+      detail: errorDetail(error),
+    };
+  }
+  if (paired) {
+    const pairedText = pairedCodeMessage(error.code);
+    if (pairedText) {
+      const ambiguous = Boolean(error.details?.ambiguous);
+      const text = ambiguous
+        ? `${pairedText} ${tr("Ferryx couldn't confirm whether the change finished. Try again to check its status before repeating it.", "변경이 완료되었는지 확인하지 못했습니다. 다시 시도해 상태를 먼저 확인하세요.")}`
+        : pairedText;
+      const requestId = typeof error.details?.requestId === "string" ? `request ${error.details.requestId}` : null;
+      const detail = [errorDetail(error), requestId].filter(Boolean).join(" — ") || null;
+      return { text, detail };
+    }
+  }
+  const lead = kind === "preview"
+    ? tr("Couldn't inspect this worktree's Git status.", "이 워크트리의 Git 상태를 확인하지 못했습니다.")
+    : tr("Couldn't delete this worktree.", "이 워크트리를 삭제하지 못했습니다.");
+  return plainError(error, lead);
 }
 
 export type WorktreeRetirementReceipt = {
@@ -128,7 +181,15 @@ export function WorktreeDeleteDialog({
     [services, project, paired, isRemoteWorkspace, worktree.workspaceId, workspaceId, endPanes],
   );
   const actionError = (cause: unknown): StructuredIpcError => cause instanceof PairedOperationError
-    ? { code: cause.code, message: pairedActionMessage(cause) } : toIpcError(cause);
+    ? {
+        code: cause.code,
+        message: cause.message || cause.code,
+        details: {
+          ...(cause.ambiguous ? { ambiguous: true } : {}),
+          ...(cause.requestId ? { requestId: cause.requestId } : {}),
+        },
+      }
+    : toIpcError(cause);
   const [preview, setPreview] = useState<DeletePreview | null>(null);
   const [retired, setRetired] = useState<WorktreeRetirementReceipt | null>(null);
   // Preview failures and mutation failures answer different questions: "what is the state?"
@@ -371,17 +432,25 @@ export function WorktreeDeleteDialog({
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
                 <div className="min-w-0">
                   <div className="font-semibold">
-                    {isRemoteWorkspace ? "Could not inspect remote Git status" : "Could not inspect Git status"}
+                    {isRemoteWorkspace
+                      ? tr("Could not inspect remote Git status", "원격 Git 상태를 확인하지 못했습니다")
+                      : tr("Could not inspect Git status", "Git 상태를 확인하지 못했습니다")}
                   </div>
                   <div className="mt-0.5 text-[11px] leading-relaxed">
                     {isRemoteWorkspace
-                      ? "The remote host did not report the worktree's uncommitted changes, upstream, or merge state. Nothing about its cleanliness is known from here."
-                      : "The worktree's uncommitted changes, upstream, and merge state are unknown."}
+                      ? tr(
+                          "The remote host did not report the worktree's uncommitted changes, upstream, or merge state. Nothing about its cleanliness is known from here.",
+                          "원격 컴퓨터에서 워크트리의 변경 사항, 업스트림, 병합 상태를 보고하지 않았습니다. 현재 상태를 확인할 수 없습니다.",
+                        )
+                      : tr(
+                          "The worktree's uncommitted changes, upstream, and merge state are unknown.",
+                          "워크트리의 커밋되지 않은 변경 사항, 업스트림, 병합 상태를 알 수 없습니다.",
+                        )}
                   </div>
-                  <div className="mt-1 font-mono text-[10px] opacity-80">
-                    <span className="font-semibold">{previewError.code}</span>
-                    <span> {previewError.message}</span>
-                  </div>
+                  <ErrorNote
+                    error={deleteDialogPlainError(previewError, paired, "preview")}
+                    className="mt-1 text-[11px] text-status-warning-on"
+                  />
                 </div>
               </div>
             </div>
@@ -449,10 +518,10 @@ export function WorktreeDeleteDialog({
               {supervisorWorkBlocksDelete()}
             </div>
           ) : deleteError && !refusalShownInBanner ? (
-            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive">
-              <div className="font-semibold">{deleteError.code}</div>
-              <div className="mt-0.5 text-[11px]">{deleteError.message}</div>
-            </div>
+            <ErrorNote
+              error={deleteDialogPlainError(deleteError, paired, "delete")}
+              className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[11px]"
+            />
           ) : null}
 
           <div className="flex justify-end gap-2">

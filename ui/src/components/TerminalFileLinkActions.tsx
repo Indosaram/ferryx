@@ -3,14 +3,30 @@ import { invoke } from "@tauri-apps/api/core";
 import { Copy, Download, ExternalLink, FileText, FolderOpen, Globe, X } from "lucide-react";
 
 import { copyTextToClipboard } from "../lib/clipboard";
-import { extractIpcErrorMessage } from "../lib/sshHosts";
 import { revealPath } from "../lib/tauri";
+import { toastError } from "../lib/toastError";
+import { errorDetail } from "../lib/userFacingError";
 import {
   remoteFileFetchErrorMessage,
   TERMINAL_FILE_LINK_ACTION_EVENT,
   type TerminalLinkOpenOverrides,
 } from "../lib/terminalLinkTarget";
+import { tr } from "../mail/app/i18n/language";
 import { toast } from "./ui/sonner";
+
+function showLinkToastError(error: unknown, lead: string, specific?: string | null): void {
+  if (specific) {
+    const detail = errorDetail(error);
+    toast.error(
+      specific,
+      detail
+        ? { action: { label: tr("Copy details", "자세히 복사"), onClick: () => void copyTextToClipboard(detail) } }
+        : undefined,
+    );
+    return;
+  }
+  toastError(error, lead);
+}
 
 export type TerminalFileLinkToken =
   | { type: "file"; path: string; absolutePath?: string; line?: number; col?: number }
@@ -54,7 +70,11 @@ export function TerminalFileLinkActions() {
             try {
               await (overrides ? detail.open(shiftKey, overrides) : detail.open(shiftKey));
             } catch (error) {
-              toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not open terminal link."));
+              showLinkToastError(
+                error,
+                tr("Could not open terminal link.", "터미널 링크를 열지 못했습니다."),
+                remoteFileFetchErrorMessage(error),
+              );
             }
           };
 
@@ -72,7 +92,7 @@ export function TerminalFileLinkActions() {
                 editor: "system",
               });
             } catch (error) {
-              toast.error(extractIpcErrorMessage(error, "Could not open terminal link."));
+              toastError(error, tr("Could not open terminal link.", "터미널 링크를 열지 못했습니다."));
             }
           };
 
@@ -81,12 +101,12 @@ export function TerminalFileLinkActions() {
             try {
               const ok = await copyTextToClipboard(text);
               if (!ok) {
-                toast.error("Could not copy to clipboard.");
+                toast.error(tr("Could not copy to clipboard.", "클립보드에 복사하지 못했습니다."));
                 return;
               }
-              toast.success(isFile ? "Path copied" : "Link copied");
+              toast.success(isFile ? tr("Path copied", "경로를 복사했습니다") : tr("Link copied", "링크를 복사했습니다"));
             } catch {
-              toast.error("Could not copy to clipboard.");
+              toast.error(tr("Could not copy to clipboard.", "클립보드에 복사하지 못했습니다."));
             }
           };
 
@@ -96,7 +116,11 @@ export function TerminalFileLinkActions() {
             try {
               await detail.download();
             } catch (error) {
-              toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not download the remote file."));
+              showLinkToastError(
+                error,
+                tr("Could not download the remote file.", "원격 파일을 다운로드하지 못했습니다."),
+                remoteFileFetchErrorMessage(error),
+              );
             }
           };
 
@@ -105,7 +129,7 @@ export function TerminalFileLinkActions() {
             try {
               await revealPath(path);
             } catch (error) {
-              toast.error(extractIpcErrorMessage(error, "Could not reveal the file."));
+              toastError(error, tr("Could not reveal the file.", "파일 위치를 열지 못했습니다."));
             }
           };
 

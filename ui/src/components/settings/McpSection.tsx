@@ -15,9 +15,12 @@ import {
   type McpClientSnippets,
   type McpStatus,
 } from "../../lib/tauri";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Card } from "../ui/card";
+import { ErrorNote } from "../ui/ErrorNote";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { Switch } from "../ui/switch";
 import { MicroButton, SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
@@ -54,14 +57,6 @@ function writeStoredSnippetTab(tab: SnippetClient): void {
   } catch {
     // ignore quota or unavailable storage
   }
-}
-
-function errorMessage(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message.trim().length > 0) return error.message;
-  if (error && typeof error === "object" && "message" in error && typeof error.message === "string" && error.message.trim().length > 0) {
-    return error.message;
-  }
-  return fallback;
 }
 
 function formatAuditTime(timestampMs: number): string {
@@ -110,7 +105,7 @@ export function McpSection() {
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [refreshingAudit, setRefreshingAudit] = useState(false);
   const [clearingAudit, setClearingAudit] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<{ target: "token" | "snippet"; ok: boolean; message: string } | null>(null);
   const [snippetTab, setSnippetTab] = useState<SnippetClient>(() => readStoredSnippetTab());
@@ -154,7 +149,9 @@ export function McpSection() {
       setAudit(nextAudit);
     } catch (err: unknown) {
       if (!mountedRef.current || requestIdRef.current !== requestId) return;
-      setError(errorMessage(err, "Failed to load MCP server status."));
+      setError(
+        plainError(err, tr("Couldn't load MCP server status.", "MCP 서버 상태를 불러오지 못했습니다.")),
+      );
     } finally {
       if (mountedRef.current && requestIdRef.current === requestId) {
         setLoading(false);
@@ -182,7 +179,14 @@ export function McpSection() {
       if (mountedRef.current) setStatus(updated);
     } catch (err: unknown) {
       if (mountedRef.current) {
-        setError(errorMessage(err, `Failed to ${nextEnabled ? "enable" : "disable"} MCP server.`));
+        setError(
+          plainError(
+            err,
+            nextEnabled
+              ? tr("Couldn't turn on the MCP server.", "MCP 서버를 켜지 못했습니다.")
+              : tr("Couldn't turn off the MCP server.", "MCP 서버를 끄지 못했습니다."),
+          ),
+        );
         setToggling(false);
       }
       return;
@@ -192,7 +196,12 @@ export function McpSection() {
       if (mountedRef.current) setSnippets(nextSnippets);
     } catch {
       if (mountedRef.current) {
-        setWarning("MCP server updated, but failed to refresh client snippets.");
+        setWarning(
+          tr(
+            "MCP server updated, but failed to refresh client snippets.",
+            "MCP 서버는 업데이트되었지만 클라이언트 스니펫을 새로 고치지 못했습니다.",
+          ),
+        );
       }
     } finally {
       if (mountedRef.current) setToggling(false);
@@ -211,7 +220,9 @@ export function McpSection() {
       if (mountedRef.current) setRevealedToken(rotated.token);
     } catch (err: unknown) {
       if (mountedRef.current) {
-        setError(errorMessage(err, "Failed to rotate MCP Bearer token."));
+        setError(
+          plainError(err, tr("Couldn't rotate the MCP token.", "MCP 토큰을 재발급하지 못했습니다.")),
+        );
         setRotating(false);
       }
       return;
@@ -227,7 +238,12 @@ export function McpSection() {
       }
     } catch {
       if (mountedRef.current) {
-        setWarning("MCP token rotated, but failed to refresh server status or client snippets.");
+        setWarning(
+          tr(
+            "MCP token rotated, but failed to refresh server status or client snippets.",
+            "MCP 토큰은 재발급되었지만 서버 상태나 클라이언트 스니펫을 새로 고치지 못했습니다.",
+          ),
+        );
       }
     } finally {
       if (mountedRef.current) setRotating(false);
@@ -242,7 +258,11 @@ export function McpSection() {
       const nextAudit = await listMcpAudit(AUDIT_LIMIT);
       if (mountedRef.current) setAudit(nextAudit);
     } catch (err: unknown) {
-      if (mountedRef.current) setError(errorMessage(err, "Failed to refresh MCP audit log."));
+      if (mountedRef.current) {
+        setError(
+          plainError(err, tr("Couldn't refresh the MCP audit log.", "MCP 감사 로그를 새로 고치지 못했습니다.")),
+        );
+      }
     } finally {
       if (mountedRef.current) setRefreshingAudit(false);
     }
@@ -256,7 +276,11 @@ export function McpSection() {
       await clearMcpAudit();
       if (mountedRef.current) setAudit([]);
     } catch (err: unknown) {
-      if (mountedRef.current) setError(errorMessage(err, "Failed to clear MCP audit log."));
+      if (mountedRef.current) {
+        setError(
+          plainError(err, tr("Couldn't clear the MCP audit log.", "MCP 감사 로그를 지우지 못했습니다.")),
+        );
+      }
     } finally {
       if (mountedRef.current) setClearingAudit(false);
     }
@@ -271,8 +295,19 @@ export function McpSection() {
     const ok = await copyTextToClipboard(text);
     setCopyFeedback(
       ok
-        ? { target, ok: true, message: target === "token" ? "Token copied." : "Snippet copied." }
-        : { target, ok: false, message: "Could not copy to clipboard." },
+        ? {
+            target,
+            ok: true,
+            message:
+              target === "token"
+                ? tr("Token copied.", "토큰을 복사했습니다.")
+                : tr("Snippet copied.", "스니펫을 복사했습니다."),
+          }
+        : {
+            target,
+            ok: false,
+            message: tr("Could not copy to clipboard.", "클립보드에 복사하지 못했습니다."),
+          },
     );
   };
 
@@ -289,7 +324,11 @@ export function McpSection() {
 
   const isRunning = Boolean(status?.running);
   const endpointUrl = status?.endpointUrl ?? snippets?.endpointUrl ?? `http://127.0.0.1:${status?.port ?? 3847}/mcp`;
-  const effectiveError = error ?? status?.lastError ?? null;
+  const effectiveError: PlainError | null =
+    error ??
+    (status?.lastError
+      ? plainError(status.lastError, tr("The MCP server hit an error.", "MCP 서버에 오류가 발생했습니다."))
+      : null);
 
   return (
     <section aria-label="MCP Server">
@@ -307,10 +346,10 @@ export function McpSection() {
       </Alert>
 
       {effectiveError ? (
-        <Alert variant="destructive" role="alert" className="mb-6 bg-card">
-          <AlertTriangle className="size-4 text-destructive" />
-          <AlertDescription className="text-[13px] text-destructive">{effectiveError}</AlertDescription>
-        </Alert>
+        <ErrorNote
+          error={effectiveError}
+          className="mb-6 rounded-lg border border-destructive/50 bg-card px-4 py-3 text-[13px]"
+        />
       ) : null}
 
       {warning ? (

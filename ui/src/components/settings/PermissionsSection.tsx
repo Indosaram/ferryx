@@ -18,11 +18,14 @@ import {
   requestScreenRecordingPermission,
 } from "../../lib/tauri";
 import type { PermissionItemStatus, SystemPermissionsStatus } from "../../lib/types";
+import { toastError } from "../../lib/toastError";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
-import { toast } from "../ui/sonner";
+import { ErrorNote } from "../ui/ErrorNote";
 import { SettingRow } from "./primitives";
 
 function StatusBadge({ item, unknownLabel = "Managed by OS" }: { item?: PermissionItemStatus; unknownLabel?: string }) {
@@ -61,25 +64,11 @@ function StatusBadge({ item, unknownLabel = "Managed by OS" }: { item?: Permissi
   );
 }
 
-function extractErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message) return err.message;
-  if (
-    typeof err === "object" &&
-    err !== null &&
-    "message" in err &&
-    typeof (err as { message?: unknown }).message === "string" &&
-    (err as { message: string }).message.trim().length > 0
-  ) {
-    return (err as { message: string }).message;
-  }
-  return fallback;
-}
-
 export function PermissionsSection() {
   const [status, setStatus] = useState<SystemPermissionsStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [requestError, setRequestError] = useState<string | null>(null);
+  const [requestError, setRequestError] = useState<PlainError | null>(null);
   const isMountedRef = useRef(true);
   // Host platform, not the browser's: the mobile app can run on a Mac while the
   // host it is paired to is Windows or Linux.
@@ -100,7 +89,12 @@ export function PermissionsSection() {
       }
     } catch (err) {
       if (isMountedRef.current) {
-        setRequestError(extractErrorMessage(err, "Could not load system permissions status."));
+        setRequestError(
+          plainError(
+            err,
+            tr("Couldn't load system permissions status.", "시스템 권한 상태를 불러오지 못했습니다."),
+          ),
+        );
       }
     } finally {
       if (isMountedRef.current) {
@@ -134,10 +128,10 @@ export function PermissionsSection() {
     try {
       const res = await openPermissionsSystemSettings(target);
       if (!res.opened && res.reason) {
-        toast.error(`Could not open system settings: ${res.reason}`);
+        toastError(res.reason, tr("Couldn't open system settings.", "시스템 설정을 열지 못했습니다."));
       }
     } catch (err) {
-      toast.error(extractErrorMessage(err, "Could not open system settings."));
+      toastError(err, tr("Couldn't open system settings.", "시스템 설정을 열지 못했습니다."));
     }
   }, []);
 
@@ -146,7 +140,10 @@ export function PermissionsSection() {
       await requestAccessibilityPermission();
       void fetchStatus();
     } catch (err) {
-      toast.error(extractErrorMessage(err, "Could not request Accessibility permission."));
+      toastError(
+        err,
+        tr("Couldn't request Accessibility permission.", "손쉬운 사용 권한을 요청하지 못했습니다."),
+      );
     }
   }, [fetchStatus]);
 
@@ -155,7 +152,10 @@ export function PermissionsSection() {
       await requestScreenRecordingPermission();
       void fetchStatus();
     } catch (err) {
-      toast.error(extractErrorMessage(err, "Could not request Screen Recording permission."));
+      toastError(
+        err,
+        tr("Couldn't request Screen Recording permission.", "화면 기록 권한을 요청하지 못했습니다."),
+      );
     }
   }, [fetchStatus]);
 
@@ -163,10 +163,22 @@ export function PermissionsSection() {
     setRequestError(null);
     try {
       const result = await requestNotificationPermission();
-      if (result?.error) setRequestError(result.error);
+      if (result?.error) {
+        setRequestError(
+          plainError(
+            result.error,
+            tr("Couldn't request notification permission.", "알림 권한을 요청하지 못했습니다."),
+          ),
+        );
+      }
       void fetchStatus();
     } catch (err) {
-      setRequestError(extractErrorMessage(err, "Notification permission request failed."));
+      setRequestError(
+        plainError(
+          err,
+          tr("Couldn't request notification permission.", "알림 권한을 요청하지 못했습니다."),
+        ),
+      );
     }
   }, [fetchStatus]);
 
@@ -387,9 +399,7 @@ export function PermissionsSection() {
                   (loading ? "Checking permission status…" : "Allows desktop alerts for agent task completions and updates.")}
               </p>
               {requestError ? (
-                <p role="alert" className="text-[13px] text-status-warning">
-                  {requestError}
-                </p>
+                <ErrorNote error={requestError} className="text-[13px] text-status-warning" />
               ) : null}
             </div>
             {status ? (

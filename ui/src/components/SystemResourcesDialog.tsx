@@ -86,6 +86,11 @@ import { isTailscaleProvisioned, useTailscaleTargetsByHost } from "../lib/tailsc
 import { groupMachines, type MachineGroup } from "../lib/machineGroups";
 import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 import { cn } from "../lib/cn";
+import { isSupervisorConnectionFailure } from "../lib/supervisorConnection";
+import { errorDetail, plainError, userFacingError, type PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
+import { SupervisorReconnecting } from "./supervisorPanel/SupervisorReconnecting";
+import { ErrorNote } from "./ui/ErrorNote";
 import { StatusDot } from "./ui/StatusDot";
 import { floatingSurface } from "../lib/surface";
 import { IconButton } from "./ui/IconButton";
@@ -151,13 +156,39 @@ const ORIGIN_LABEL: Record<MachineOrigin, string> = {
   ssh: "SSH",
 };
 
-function errorMessage(error: unknown): string {
-  if (typeof error === "string") return error;
-  if (error && typeof error === "object" && "message" in error) {
-    const message = (error as { message?: unknown }).message;
-    if (typeof message === "string") return message;
+const KNOWN_PROCESS_KILL_CODES: ReadonlySet<string> = new Set([
+  "PROCESS_PROTECTED",
+  "PROCESS_NOT_FOUND",
+  "PROCESS_IDENTITY_MISMATCH",
+  "PERMISSION_DENIED",
+  "FORBIDDEN",
+  "UNAUTHORIZED",
+  "TOKEN_EXPIRED",
+  "STALE_GENERATION",
+  "UNSUPPORTED",
+  "DAEMON_UPGRADE_REQUIRED",
+  "PAIRED_HOST_CAPABILITY_UNAVAILABLE",
+  "REPAIR_REQUIRED",
+  "INVALID_REQUEST",
+  "INVALID_ARGUMENT",
+  "HOST_UNAVAILABLE",
+  "TIMEOUT",
+  "MACHINE_SERVICE_UNAVAILABLE",
+  "STREAM_CLOSED",
+  "SOCKET_CLOSED",
+  "TUNNEL_CLOSED",
+  "TRANSPORT_ERROR",
+  "EOF",
+]);
+
+function plainProcessKillError(cause: unknown): PlainError {
+  const code = cause && typeof cause === "object" && "code" in cause
+    ? (cause as { code?: unknown }).code
+    : null;
+  if (typeof code === "string" && KNOWN_PROCESS_KILL_CODES.has(code)) {
+    return { text: formatProcessKillError(cause), detail: errorDetail(cause) };
   }
-  return "The background service did not answer the resource query.";
+  return plainError(cause, tr("Couldn't stop that process.", "프로세스를 종료하지 못했습니다."));
 }
 
 function formatCpu(percent: number | null | undefined): string {
@@ -463,16 +494,28 @@ function FleetToggleSummaryBanner({
         <AlertCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
         <div className="min-w-0 flex-1 space-y-1">
           <p className="font-medium">
-            {summary.enabled ? "Enabling" : "Disabling"} {summary.accountId} failed on {summary.failed.length} of{" "}
-            {summary.failed.length + summary.succeeded.length} hosts; only those hosts were reverted.
+            {summary.enabled
+              ? tr(
+                  `Enabling ${summary.accountId} failed on ${summary.failed.length} of ${summary.failed.length + summary.succeeded.length} hosts; only those hosts were reverted.`,
+                  `컴퓨터 ${summary.failed.length + summary.succeeded.length}대 중 ${summary.failed.length}대에서 ${summary.accountId}을(를) 켜지 못해 해당 컴퓨터만 되돌렸습니다.`,
+                )
+              : tr(
+                  `Disabling ${summary.accountId} failed on ${summary.failed.length} of ${summary.failed.length + summary.succeeded.length} hosts; only those hosts were reverted.`,
+                  `컴퓨터 ${summary.failed.length + summary.succeeded.length}대 중 ${summary.failed.length}대에서 ${summary.accountId}을(를) 끄지 못해 해당 컴퓨터만 되돌렸습니다.`,
+                )}
           </p>
           {summary.succeeded.length > 0 ? (
-            <p data-testid="fleet-toggle-succeeded">Updated: {summary.succeeded.map(titleOf).join(", ")}</p>
+            <p data-testid="fleet-toggle-succeeded">
+              {tr(
+                `Updated: ${summary.succeeded.map(titleOf).join(", ")}`,
+                `업데이트됨: ${summary.succeeded.map(titleOf).join(", ")}`,
+              )}
+            </p>
           ) : null}
           <ul className="space-y-0.5">
             {summary.failed.map((failure) => (
               <li key={failure.hostId} data-testid="fleet-toggle-failure" data-host-id={failure.hostId} data-code={failure.code}>
-                {titleOf(failure.hostId)}: <span className="font-mono">{failure.code}</span>
+                {titleOf(failure.hostId)}: {userFacingError({ code: failure.code })}
               </li>
             ))}
           </ul>
@@ -500,11 +543,15 @@ function CloudPoolSnapshot({ leases }: { leases: readonly CloudPoolLease[] }) {
         <Cloud aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         <h3 className="text-xs font-semibold text-foreground">Cloud host pool</h3>
         <span className="text-[11px] tabular-nums text-muted-foreground">
-          {leases.length} active {leases.length === 1 ? "lease" : "leases"} · read-only
+          {leases.length === 1
+            ? tr("1 active cloud host · read-only", "활성 클라우드 호스트 1개 · 읽기 전용")
+            : tr(`${leases.length} active cloud hosts · read-only`, `활성 클라우드 호스트 ${leases.length}개 · 읽기 전용`)}
         </span>
       </div>
       {leases.length === 0 ? (
-        <p className="mt-1.5 text-[11px] text-muted-foreground">No cloud host is leased right now.</p>
+        <p className="mt-1.5 text-[11px] text-muted-foreground">
+          {tr("No cloud host is in use right now.", "지금 사용 중인 클라우드 호스트가 없습니다.")}
+        </p>
       ) : (
         <ul className="mt-1.5 flex flex-wrap gap-1.5">
           {leases.map((lease) => (
@@ -928,8 +975,14 @@ const MachineSection = memo(function MachineSection({
           <ArrowUpCircle aria-hidden="true" className="size-3.5 shrink-0 text-status-warning" />
           <span>
             {origin === "local"
-              ? "Restart or update the local Ferryx background service to inspect and terminate processes."
-              : `Update Ferryx on ${title} to inspect and terminate processes.`}
+              ? tr(
+                  "Restart or update the local Ferryx background service to inspect and terminate processes.",
+                  "프로세스를 확인하고 종료하려면 이 컴퓨터의 Ferryx 백그라운드 서비스를 다시 시작하거나 업데이트하세요.",
+                )
+              : tr(
+                  `Update Ferryx on ${title} to inspect and terminate processes.`,
+                  `프로세스를 확인하고 종료하려면 ${title}의 Ferryx를 업데이트하세요.`,
+                )}
           </span>
         </p>
       );
@@ -938,7 +991,12 @@ const MachineSection = memo(function MachineSection({
       return (
         <p className="flex items-center gap-2 px-4 py-3 text-xs text-muted-foreground" data-testid="process-list-notice">
           <Shield aria-hidden="true" className="size-3.5 shrink-0 text-status-warning" />
-          <span>{title} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.</span>
+          <span>
+            {tr(
+              `${title} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.`,
+              `${title}은(는) Ferryx가 더 이상 지원하지 않는 방식으로 추가되었습니다. Ferryx 계정으로 다시 추가하세요.`,
+            )}
+          </span>
         </p>
       );
     }
@@ -946,14 +1004,21 @@ const MachineSection = memo(function MachineSection({
       return (
         <p className="flex items-center gap-2 px-4 py-3 text-xs text-muted-foreground" data-testid="process-list-notice">
           <AlertCircle aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-          <span>Process inspection is not supported on {title}.</span>
+          <span>
+            {tr(
+              `Process inspection is not supported on ${title}.`,
+              `${title}에서는 프로세스 확인을 지원하지 않습니다.`,
+            )}
+          </span>
         </p>
       );
     }
     return (
       <p className="flex items-center gap-2 px-4 py-3 text-xs text-muted-foreground" data-testid="process-list-notice">
         <AlertCircle aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-        <span>Couldn&apos;t load processes for {title}.</span>
+        <span>
+          {tr(`Couldn't load processes for ${title}.`, `${title}의 프로세스 목록을 불러오지 못했습니다.`)}
+        </span>
       </p>
     );
   };
@@ -1719,7 +1784,8 @@ export function SystemResourcesDialog({
   cloudPool?: readonly CloudPoolLease[] | null;
 }) {
   const [snapshot, setSnapshot] = useState<HostResourceSnapshot | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
   const [loading, setLoading] = useState(true);
   const [paired, setPaired] = useState<Readonly<Record<string, PairedResourceResult>>>({});
   const [sshHosts, setSshHosts] = useState<readonly SshHost[]>([]);
@@ -1732,10 +1798,10 @@ export function SystemResourcesDialog({
   const [machineQuery, setMachineQuery] = useState("");
   const [killTarget, setKillTarget] = useState<SessionResourceUsage | null>(null);
   const [killing, setKilling] = useState(false);
-  const [killError, setKillError] = useState<string | null>(null);
+  const [killError, setKillError] = useState<PlainError | null>(null);
   const [processKillTarget, setProcessKillTarget] = useState<ProcessKillTarget | null>(null);
   const [killingProcess, setKillingProcess] = useState(false);
-  const [processKillError, setProcessKillError] = useState<string | null>(null);
+  const [processKillError, setProcessKillError] = useState<PlainError | null>(null);
   const [processRefreshNonce, setProcessRefreshNonce] = useState<Readonly<Record<string, number>>>({});
   const alive = useRef(true);
   const killingRef = useRef(false);
@@ -1867,9 +1933,16 @@ export function SystemResourcesDialog({
       setSnapshot(next);
       setHistory((prev) => ({ ...prev, [LOCAL_KEY]: appendHistory(prev[LOCAL_KEY], next) }));
       setError(null);
+      setReconnecting(false);
     } catch (cause) {
       if (!alive.current || reqId < localReqIdRef.current) return;
-      setError(errorMessage(cause));
+      if (isSupervisorConnectionFailure(cause)) {
+        setReconnecting(true);
+        setError(null);
+      } else {
+        setReconnecting(false);
+        setError(plainError(cause, tr("Couldn't read system resources.", "시스템 리소스를 불러오지 못했습니다.")));
+      }
     } finally {
       if (alive.current && reqId >= localReqIdRef.current) setLoading(false);
     }
@@ -2251,7 +2324,7 @@ export function SystemResourcesDialog({
         });
       }
     } catch (cause) {
-      if (alive.current) setProcessKillError(formatProcessKillError(cause));
+      if (alive.current) setProcessKillError(plainProcessKillError(cause));
     } finally {
       killingProcessRef.current = false;
       if (alive.current) setKillingProcess(false);
@@ -2270,7 +2343,9 @@ export function SystemResourcesDialog({
       setKillTarget(null);
       void refresh();
     } catch (cause) {
-      if (alive.current) setKillError(errorMessage(cause));
+      if (alive.current) {
+        setKillError(plainError(cause, tr("Couldn't close that session.", "세션을 종료하지 못했습니다.")));
+      }
     } finally {
       killingRef.current = false;
       if (alive.current) setKilling(false);
@@ -2355,13 +2430,16 @@ export function SystemResourcesDialog({
       const result = paired[host.hostId];
       const label = hostLabel(host);
       const notice = !result
-        ? `Reading ${label}…`
+        ? tr(`Reading ${label}…`, `${label} 정보를 읽는 중…`)
         : result.status === "unreachable"
-          ? `Couldn't reach ${label}; its resources are unknown.`
+          ? tr(`Couldn't reach ${label}; its resources are unknown.`, `${label}에 연결하지 못해 리소스를 확인할 수 없습니다.`)
           : result.status === "update-required"
-            ? `Update Ferryx on ${label} to see its resources.`
+            ? tr(`Update Ferryx on ${label} to see its resources.`, `리소스를 보려면 ${label}의 Ferryx를 업데이트하세요.`)
             : result.status === "repair-required"
-              ? `${label} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.`
+              ? tr(
+                  `${label} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.`,
+                  `${label}은(는) Ferryx가 더 이상 지원하지 않는 방식으로 추가되었습니다. Ferryx 계정으로 다시 추가하세요.`,
+                )
               : null;
       const sample = result?.status === "sampled" ? result.snapshot : null;
       return {
@@ -2383,11 +2461,11 @@ export function SystemResourcesDialog({
     const result = sshResults[first.id];
     const label = first.label;
     const notice = !result
-      ? `Reading ${label}…`
+      ? tr(`Reading ${label}…`, `${label} 정보를 읽는 중…`)
       : result.status === "unreachable"
-        ? `Couldn't sample ${label} over SSH; its resources are unknown.`
+        ? tr(`Couldn't sample ${label} over SSH; its resources are unknown.`, `SSH로 ${label}의 리소스를 읽지 못했습니다.`)
         : result.status === "update-required"
-          ? `Update Ferryx on ${label} to see its resources.`
+          ? tr(`Update Ferryx on ${label} to see its resources.`, `리소스를 보려면 ${label}의 Ferryx를 업데이트하세요.`)
           : null;
     const sample = result?.status === "sampled" ? result.snapshot : null;
     return {
@@ -2669,13 +2747,13 @@ export function SystemResourcesDialog({
               data-testid="resource-inspector-body"
               className="selectable min-h-0 flex-1 space-y-4 overflow-y-auto p-4 scrollbar-sleek"
             >
-              {error ? (
-                <p
-                  role="alert"
-                  className="rounded-lg bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
-                >
-                  {error}
-                </p>
+              {reconnecting ? (
+                <SupervisorReconnecting className="rounded-lg bg-muted/40 px-3.5 py-2.5" />
+              ) : error ? (
+                <ErrorNote
+                  error={error}
+                  className="rounded-lg bg-destructive/10 px-3.5 py-2.5"
+                />
               ) : null}
 
               {fleet.summary ? (
@@ -2818,7 +2896,7 @@ export function SystemResourcesDialog({
               <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
                 Force-quits this terminal and every process in it. Unsaved work in the pane is lost. This can't be undone.
               </p>
-              {killError ? <p role="alert" className="mt-2 text-xs text-destructive">{killError}</p> : null}
+              {killError ? <ErrorNote error={killError} className="mt-2" /> : null}
               <div className="mt-4 flex justify-end gap-2">
                 <button
                   ref={killCancelRef}
@@ -2868,11 +2946,7 @@ export function SystemResourcesDialog({
               <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
                 Sends a force-termination signal immediately. Unsaved work in this process will be lost. This can&apos;t be undone.
               </p>
-              {processKillError ? (
-                <p role="alert" className="mt-2 text-xs text-destructive">
-                  {processKillError}
-                </p>
-              ) : null}
+              {processKillError ? <ErrorNote error={processKillError} className="mt-2" /> : null}
               <div className="mt-4 flex justify-end gap-2">
                 <button
                   ref={processKillCancelRef}

@@ -410,7 +410,10 @@ describe("Pinned and folders", () => {
 
     lifecycleMock.ensure.mockRejectedValueOnce({ code: "BROWSER_CREATE_FAILED" });
     await act(async () => { fireEvent.click(main); });
-    expect(toastMocks.error).toHaveBeenCalledWith("Could not restore tab");
+    expect(toastMocks.error).toHaveBeenCalledWith(
+      "Couldn't restore the tab. Something went wrong. Try again.",
+      { action: { label: "Copy details", onClick: expect.any(Function) } },
+    );
     expect(store.getState().tabs.broken.hydrationError).toBe("BROWSER_CREATE_FAILED");
     expect(onActivate).not.toHaveBeenCalled();
 

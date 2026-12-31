@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -60,14 +60,21 @@ describe("SupervisorSetupBanner", () => {
     expect(acts.run).toHaveBeenCalledWith({ importMemory: true, projects: [] });
   });
 
-  it("shows a refusal's code", async () => {
+  it("shows a plain error without exposing the refusal code", async () => {
     const acts = actions();
     acts.run.mockResolvedValue({ kind: "error", code: "FORBIDDEN", message: "view device" });
     render(<SupervisorSetupBanner surface="phone" status={status("create_owner")} actions={acts} />);
     await act(async () => {
       fireEvent.click(screen.getByTestId("supervisor-setup-primary"));
     });
-    expect(screen.getByTestId("supervisor-setup-notice")).toHaveTextContent("FORBIDDEN: view device");
+    const notice = screen.getByTestId("supervisor-setup-notice");
+    expect(notice).toHaveAttribute("role", "alert");
+    const visible = notice.querySelector("span")?.textContent ?? "";
+    expect(visible).toBe("Couldn't update supervisor setup. This account can't open that. Check you're signed in with the right account.");
+    expect(visible).not.toContain("FORBIDDEN");
+    expect(visible).not.toContain("view device");
+    expect(notice.querySelector("details")).not.toHaveAttribute("open");
+    expect(within(notice).getByTestId("error-detail")).toHaveTextContent("FORBIDDEN: view device");
   });
 
   it("adopts earlier jobs and summarises the result", async () => {

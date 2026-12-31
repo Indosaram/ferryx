@@ -18,6 +18,9 @@ import {
   type TunnelListResponse,
   type TunnelView,
 } from "../../../lib/sshTunnels";
+import { isSupervisorConnectionFailure } from "../../../lib/supervisorConnection";
+import { plainError, type PlainError } from "../../../lib/userFacingError";
+import { tr } from "../../../mail/app/i18n/language";
 import { TUNNEL_REFRESH_MS, viewKey, type TunnelRow } from "./tunnelPresentation";
 
 /**
@@ -41,7 +44,9 @@ export interface TunnelSnapshot {
   retired: readonly TunnelView[];
   /** When the newest successful response arrived, per the injected clock. */
   receivedAt: number | null;
-  error: string | null;
+  error: PlainError | string | null;
+  /** True when the last refresh failed because the local background service is reconnecting. */
+  reconnecting?: boolean;
   refreshing: boolean;
   /**
    * What the read proved about `sshTunnelV1`: `present` once a response landed, `absent` when
@@ -72,6 +77,7 @@ const EMPTY: TunnelSnapshot = {
   retired: [],
   receivedAt: null,
   error: null,
+  reconnecting: false,
   refreshing: false,
   capability: "unknown",
 };
@@ -110,19 +116,23 @@ export function useSshTunnels(options: UseSshTunnelsOptions = {}): UseSshTunnels
         retired,
         receivedAt: now(clockRef.current),
         error: null,
+        reconnecting: false,
         refreshing: false,
         capability: "present",
       });
     } catch (error) {
       if (!mountedRef.current) return;
+      const unsupported = isUnsupported(error);
+      const reconnecting = !unsupported && isSupervisorConnectionFailure(error);
       // The last good snapshot stays; `receivedAt` is untouched so the stale marker appears.
       // A refusal because the daemon never advertised the command is not a transient failure:
       // it settles the capability, so the editor explains itself instead of showing an error.
       setSnapshot((prev) => ({
         ...prev,
         refreshing: false,
-        error: errorMessage(error),
-        capability: isUnsupported(error) ? "absent" : prev.capability,
+        reconnecting,
+        error: reconnecting ? null : plainError(error, tr("Couldn't read SSH tunnels.", "SSH 터널을 불러오지 못했습니다.")),
+        capability: unsupported ? "absent" : prev.capability,
       }));
     } finally {
       inFlightRef.current = false;
@@ -267,13 +277,6 @@ function adHocSpecFromRow(row: TunnelRow): AdHocTunnelSpec {
     remotePort: row.remotePort,
     enabled: true,
   };
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.trim() !== "") return error.message;
-  if (typeof error === "string" && error.trim() !== "") return error;
-  const message = (error as { message?: unknown } | null)?.message;
-  return typeof message === "string" && message.trim() !== "" ? message : "Could not read SSH tunnels.";
 }
 
 /**

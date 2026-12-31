@@ -39,11 +39,14 @@ import {
   requestNotificationPermission,
 } from "../../lib/tauri";
 import type { NotificationPermissionStatus } from "../../lib/types";
-import { toast } from "../ui/sonner";
+import { toastError } from "../../lib/toastError";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { localized, tr } from "../../mail/app/i18n/language";
 
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
+import { ErrorNote } from "../ui/ErrorNote";
 import {
   Select,
   SelectContent,
@@ -55,40 +58,64 @@ import { Slider } from "../ui/slider";
 import { Switch } from "../ui/switch";
 import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 
-type TestResult = { tone: "success" | "warning" | "error"; message: string };
+type TestResult =
+  | { tone: "success" | "warning"; message: string }
+  | { tone: "error"; error: PlainError | string };
 
 function describeProbeOutcome(outcome: string | undefined): TestResult {
   switch (outcome) {
     case "submitted":
       return {
         tone: "success",
-        message:
+        message: tr(
           "Test notification sent. If no banner appeared, Focus or Do Not Disturb is suppressing it.",
+          "테스트 알림을 보냈습니다. 배너가 보이지 않으면 집중 모드 또는 방해 금지 모드가 차단하고 있을 수 있습니다.",
+        ),
       };
     case "permission-required":
       return {
         tone: "warning",
-        message:
+        message: tr(
           "Notification permission has not been granted, so nothing was delivered. Allow notifications to receive alerts.",
+          "알림 권한이 허용되지 않아 전송되지 않았습니다. 알림을 받으려면 권한을 허용하세요.",
+        ),
       };
     case "blocked-by-system":
       return {
         tone: "warning",
-        message: "Notifications are blocked by system settings, so nothing was delivered.",
+        message: tr(
+          "Notifications are blocked by system settings, so nothing was delivered.",
+          "시스템 설정에서 알림이 차단되어 전송되지 않았습니다.",
+        ),
       };
     case "unsupported":
-      return { tone: "error", message: "This system does not support notifications." };
+      return {
+        tone: "error",
+        error: tr("This system does not support notifications.", "이 시스템은 알림을 지원하지 않습니다."),
+      };
     case "failed":
-      return { tone: "error", message: "The system rejected the notification." };
+      return {
+        tone: "error",
+        error: tr("The system rejected the notification.", "시스템에서 알림을 거부했습니다."),
+      };
     default:
-      return { tone: "warning", message: "Notification delivery could not be confirmed." };
+      return {
+        tone: "warning",
+        message: tr("Notification delivery could not be confirmed.", "알림 전달 여부를 확인하지 못했습니다."),
+      };
   }
 }
 
-const PHONE_ALERT_NOTICE: Partial<Record<PhoneAlertState, string>> = {
-  unsupported: "Phone alerts are only available in the Ferryx mobile app.",
-  error: "Phone alerts could not be turned on. Try again.",
-};
+const PHONE_ALERT_NOTICE = localized<Partial<Record<PhoneAlertState, string>>>({
+  en: {
+    unsupported: "Phone alerts are only available in the Ferryx mobile app.",
+    error: "Phone alerts could not be turned on. Try again.",
+  },
+  ko: {
+    unsupported: "휴대폰 알림은 Ferryx 모바일 앱에서만 사용할 수 있습니다.",
+    error: "휴대폰 알림을 켜지 못했습니다. 다시 시도하세요.",
+  },
+});
 
 const FINISHED_MODE_LABEL: Record<PhoneFinishedMode, string> = {
   off: "Off",
@@ -102,20 +129,6 @@ const LOUDNESS_LABEL: Record<"default" | AlertLoudness, string> = {
   active: "Active",
   timeSensitive: "Time Sensitive",
 };
-
-function extractErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message) return err.message;
-  if (
-    typeof err === "object" &&
-    err !== null &&
-    "message" in err &&
-    typeof (err as { message?: unknown }).message === "string" &&
-    (err as { message: string }).message.trim().length > 0
-  ) {
-    return (err as { message: string }).message;
-  }
-  return fallback;
-}
 
 const PHONE_ALERT_PREFS_STORAGE_PREFIX = "ferryx.remote.phoneAlertPrefs.";
 
@@ -273,7 +286,12 @@ export function PhoneAlertsSettings({
       const rollback = committedPrefsRef.current;
       hostPrefsRef.current = rollback;
       setHostPrefs(rollback);
-      setPrefError("Could not update phone alert preferences. Try again.");
+      setPrefError(
+        tr(
+          "Could not update phone alert preferences. Try again.",
+          "휴대폰 알림 설정을 변경하지 못했습니다. 다시 시도하세요.",
+        ),
+      );
     }
   };
 
@@ -298,9 +316,26 @@ export function PhoneAlertsSettings({
     setTestResult(null);
     try {
       const result = await sendPhoneTestAlert(request);
-      setTestResult(result.ok
-        ? { tone: "success", message: "Test alert sent. It should appear on this phone in a moment." }
-        : { tone: "error", message: result.message });
+      setTestResult(
+        result.ok
+          ? {
+              tone: "success",
+              message: tr(
+                "Test alert sent. It should appear on this phone in a moment.",
+                "테스트 알림을 보냈습니다. 잠시 후 이 휴대폰에 표시됩니다.",
+              ),
+            }
+          : {
+              tone: "error",
+              error: plainError(
+                result.message,
+                tr(
+                  "Couldn't send the test alert to this phone.",
+                  "이 휴대폰으로 테스트 알림을 보내지 못했습니다.",
+                ),
+              ),
+            },
+      );
     } finally {
       setBusy(false);
     }
@@ -427,9 +462,16 @@ export function PhoneAlertsSettings({
         </Button>
       </SettingRow>
       {testResult ? (
-        <Alert role="status" variant={testResult.tone === "error" ? "destructive" : "default"} className="mt-2">
-          <AlertDescription className="text-[13px] leading-normal">{testResult.message}</AlertDescription>
-        </Alert>
+        testResult.tone === "error" ? (
+          <ErrorNote
+            error={testResult.error}
+            className="mt-2 rounded-lg border border-destructive/50 px-4 py-3 text-[13px]"
+          />
+        ) : (
+          <Alert role="status" variant="default" className="mt-2">
+            <AlertDescription className="text-[13px] leading-normal">{testResult.message}</AlertDescription>
+          </Alert>
+        )
       ) : null}
     </SettingsGroup>
   );
@@ -440,11 +482,11 @@ export function NotificationsSection() {
   const [permissionStatus, setPermissionStatus] = useState<NotificationPermissionStatus | null>(null);
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
-  const [requestNotice, setRequestNotice] = useState<string | null>(null);
+  const [requestNotice, setRequestNotice] = useState<PlainError | string | null>(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [diagnostics, setDiagnostics] = useState<NotificationDiagnostics | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
-  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
+  const [diagnosticsError, setDiagnosticsError] = useState<PlainError | null>(null);
 
   const refreshPermission = useCallback(async () => {
     try {
@@ -462,7 +504,12 @@ export function NotificationsSection() {
       const next = await getNotificationDiagnostics();
       setDiagnostics(next);
     } catch (err) {
-      setDiagnosticsError(extractErrorMessage(err, "Failed to load notification diagnostics."));
+      setDiagnosticsError(
+        plainError(
+          err,
+          tr("Couldn't load notification diagnostics.", "알림 진단 정보를 불러오지 못했습니다."),
+        ),
+      );
     } finally {
       setDiagnosticsLoading(false);
     }
@@ -502,16 +549,29 @@ export function NotificationsSection() {
       const result = await requestNotificationPermission();
       await refreshPermission();
       if (result?.error) {
-        setRequestNotice(result.error);
+        setRequestNotice(
+          plainError(
+            result.error,
+            tr("Couldn't request notification permission.", "알림 권한을 요청하지 못했습니다."),
+          ),
+        );
         return;
       }
       if (preClickAuth === "authorized" || preClickAuth === "provisional") {
         setRequestNotice(
-          "macOS does not re-prompt apps that already have permission. The badge capability was registered — enable 'Badge application icon' under System Settings → Notifications → Ferryx if the Dock badge is missing."
+          tr(
+            "macOS does not re-prompt apps that already have permission. Badge notifications were registered — enable 'Badge application icon' under System Settings → Notifications → Ferryx if the Dock badge is missing.",
+            "macOS는 이미 권한이 있는 앱에 다시 묻지 않습니다. 배지 알림이 등록되었으니 Dock 배지가 보이지 않으면 시스템 설정 → 알림 → Ferryx에서 '응용 프로그램 아이콘에 배지 표시'를 켜세요.",
+          ),
         );
       }
     } catch (err) {
-      setRequestNotice(extractErrorMessage(err, "Notification permission request failed."));
+      setRequestNotice(
+        plainError(
+          err,
+          tr("Couldn't request notification permission.", "알림 권한을 요청하지 못했습니다."),
+        ),
+      );
     }
   };
 
@@ -519,10 +579,13 @@ export function NotificationsSection() {
     try {
       const result = await openNotificationSystemSettings();
       if (result && !result.opened && result.reason) {
-        toast.error(`Could not open notification settings: ${result.reason}`);
+        toastError(
+          result.reason,
+          tr("Couldn't open notification settings.", "알림 설정을 열지 못했습니다."),
+        );
       }
     } catch (err) {
-      toast.error(extractErrorMessage(err, "Could not open notification settings."));
+      toastError(err, tr("Couldn't open notification settings.", "알림 설정을 열지 못했습니다."));
     }
   };
 
@@ -562,7 +625,13 @@ export function NotificationsSection() {
         const requested = await requestNotificationPermission();
         if (requested?.error) {
           await refreshPermission();
-          setTestResult({ tone: "error", message: requested.error });
+          setTestResult({
+            tone: "error",
+            error: plainError(
+              requested.error,
+              tr("Couldn't request notification permission.", "알림 권한을 요청하지 못했습니다."),
+            ),
+          });
           return;
         }
         result = await probeNotificationDelivery(true, settings.customSoundId === "system" ? "system" : "silent");
@@ -575,7 +644,10 @@ export function NotificationsSection() {
     } catch (err) {
       setTestResult({
         tone: "error",
-        message: extractErrorMessage(err, "Failed to send test notification."),
+        error: plainError(
+          err,
+          tr("Couldn't send the test notification.", "테스트 알림을 보내지 못했습니다."),
+        ),
       });
     } finally {
       setIsTesting(false);
@@ -680,11 +752,18 @@ export function NotificationsSection() {
         ) : null}
 
         {requestNotice ? (
-          <Alert role="alert" className="mt-3">
-            <AlertDescription className="text-[13px] leading-normal">
-              {requestNotice}
-            </AlertDescription>
-          </Alert>
+          typeof requestNotice === "string" ? (
+            <Alert role="alert" className="mt-3">
+              <AlertDescription className="text-[13px] leading-normal">
+                {requestNotice}
+              </AlertDescription>
+            </Alert>
+          ) : (
+            <ErrorNote
+              error={requestNotice}
+              className="mt-3 rounded-lg border border-destructive/50 px-4 py-3 text-[13px]"
+            />
+          )
         ) : null}
       </Card>
 
@@ -903,15 +982,22 @@ export function NotificationsSection() {
         </SettingRow>
 
         {testResult ? (
-          <Alert
-            role="alert"
-            variant={testResult.tone === "error" ? "destructive" : "default"}
-            className="mt-2"
-          >
-            <AlertDescription className="text-[13px] leading-normal">
-              {testResult.message}
-            </AlertDescription>
-          </Alert>
+          testResult.tone === "error" ? (
+            <ErrorNote
+              error={testResult.error}
+              className="mt-2 rounded-lg border border-destructive/50 px-4 py-3 text-[13px]"
+            />
+          ) : (
+            <Alert
+              role="alert"
+              variant="default"
+              className="mt-2"
+            >
+              <AlertDescription className="text-[13px] leading-normal">
+                {testResult.message}
+              </AlertDescription>
+            </Alert>
+          )
         ) : null}
       </div>
       </SettingsGroup>
@@ -945,7 +1031,7 @@ export function NotificationsSection() {
               </Button>
             </div>
             {diagnosticsError ? (
-              <p role="alert" className="text-destructive">{diagnosticsError}</p>
+              <ErrorNote error={diagnosticsError} />
             ) : diagnostics ? (
               <div className="space-y-2 font-mono text-[12px] text-muted-foreground">
                 <div>Permission: <span className="text-foreground">{diagnostics.permissionSummary}</span></div>

@@ -2,6 +2,7 @@
 // conversation surface owns the turn, then speak its reply. Unlike the supervisor call (which maps
 // a transcript onto four control verbs), this keeps the whole sentence and hands it to the same
 // send path the keyboard uses, so a voice turn is the same turn a typed one would be.
+import { tr } from "../mail/app/i18n/language";
 import type { SpokenAudio, VoiceCallPort, VoiceCallStatus } from "./voiceCall";
 
 export type ConversationTurn = {
@@ -39,8 +40,12 @@ export function clipForSpeech(text: string, limit = 600): string {
 }
 
 export function conversationAvailability(status: VoiceCallStatus | null): string | null {
-  if (!status) return "Checking whether this device can record…";
-  if (!status.available) return status.reason ?? "Voice is not configured on this hub.";
+  if (!status) {
+    return tr("Checking whether this device can record…", "이 기기에서 녹음할 수 있는지 확인하는 중…");
+  }
+  if (!status.available) {
+    return tr("Voice is not configured on this computer.", "이 컴퓨터에 음성이 설정되어 있지 않습니다.");
+  }
   return null;
 }
 
@@ -56,10 +61,10 @@ export async function runConversationTurn(input: {
     silenceMs: input.status.silenceMs,
     maxUtteranceMs: input.status.maxUtteranceMs,
   });
-  if (!wav) return { turn: null, error: "Nothing was recorded." };
+  if (!wav) return { turn: null, error: tr("Nothing was recorded.", "녹음된 내용이 없습니다.") };
 
   const transcript = (await input.port.transcribe(wav)).trim();
-  if (!transcript) return { turn: null, error: "Could not make out any words." };
+  if (!transcript) return { turn: null, error: tr("Could not make out any words.", "음성을 알아듣지 못했습니다.") };
 
   const reply = spokenReply(await input.host.send(transcript));
   // Without a paid key there is no synthesis: the words still arrive, and the reply stays on

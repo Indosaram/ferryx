@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 
+import { tr } from "../mail/app/i18n/language";
 import type { TerminalActivityState } from "./activity";
 import { isChatCapableBinding, isPairedWorkspaceId, isRemoteWorkspaceId } from "./remoteProject";
 import { describeTerminal, getTerminalHistorySnapshot, hibernateTerminal, resumeTerminal, closeTerminal, spawnTerminalDetailed, toIpcError } from "./tauri";
@@ -73,11 +74,14 @@ export function chatBindingOf(
 export function chatBindingNotice(binding: Exclude<ChatBinding, "capable">, hostLabel: string): string {
   switch (binding) {
     case "legacy":
-      return `Chat needs Ferryx's daemon on ${hostLabel}. Reopen this pane to use chat.`;
+      return tr(
+        `Chat needs Ferryx's background service on ${hostLabel}. Reopen this pane to use chat.`,
+        `${hostLabel}에서 채팅을 사용하려면 Ferryx 백그라운드 서비스가 필요합니다. 이 창을 다시 열어 주세요.`,
+      );
     case "failed":
-      return `Could not connect chat to ${hostLabel}.`;
+      return tr(`Couldn't connect chat to ${hostLabel}.`, `${hostLabel}의 채팅에 연결하지 못했습니다.`);
     case "connecting":
-      return `Connecting chat to ${hostLabel}...`;
+      return tr(`Connecting chat to ${hostLabel}…`, `${hostLabel}의 채팅에 연결하는 중…`);
   }
 }
 

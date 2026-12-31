@@ -184,4 +184,43 @@ describe("SupervisorSidePanel", () => {
     expect(trigger).not.toHaveAttribute("inert");
     expect(document.activeElement).toBe(trigger);
   });
+
+  it("shows a plain error with details behind Details when deleting an MCP server fails", async () => {
+    const fake = createFakeChatTransport({ kind: "desktop" });
+    fake.state.mcpServers = [
+      {
+        id: "mcp-1",
+        name: "linear",
+        url: "https://mcp.linear.app",
+        authScheme: "no_auth",
+        byokEnvVar: null,
+        discoveryUrl: null,
+        enabled: true,
+        createdAt: "2026-12-25T00:00:00Z",
+        updatedAt: "2026-12-25T00:00:00Z",
+      },
+    ];
+    const baseClient = createSupervisorChatClient(fake);
+    const client = {
+      ...baseClient,
+      deleteMcpServer: vi.fn(async () => ({
+        ok: false as const,
+        error: {
+          code: "MCP_DELETE_FAILED",
+          message: "sqlite busy: /var/ferryx/mcp.db",
+          status: 500,
+          holderMachineId: null,
+          holderLabel: null,
+        },
+      })),
+    };
+
+    render(<SupervisorSidePanel open onOpenChange={vi.fn()} defaultTab="harnesses" client={client} containerWidth={1280} />);
+    const serverRow = await screen.findByTestId("supervisor-mcp-server");
+    fireEvent.click(within(serverRow).getByTestId("supervisor-mcp-delete"));
+
+    const errorNote = await screen.findByTestId("supervisor-mcp-error");
+    expect(errorNote).toHaveTextContent("Couldn't remove that MCP server.");
+    expect(within(errorNote).getByTestId("error-detail")).toHaveTextContent("sqlite busy: /var/ferryx/mcp.db");
+  });
 });

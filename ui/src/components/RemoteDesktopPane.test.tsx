@@ -336,7 +336,8 @@ describe("RemoteDesktopPane", () => {
     expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("Connecting");
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_connect", expect.objectContaining({ hostId: "host-1" })));
     act(() => channels[0].onmessage(statusFrame("reconnecting", "network lost")));
-    expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("Reconnecting… network lost");
+    expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("Reconnecting…");
+    expect(screen.getByTestId("remote-desktop-status")).not.toHaveTextContent("network lost");
 
     // GAP-7: leaving a worktree detaches the canvas but must not drop the connection.
     view.unmount();
@@ -677,7 +678,7 @@ describe("RemoteDesktopPane", () => {
     invoke.mockImplementation(async (command: string) => {
       if (command === "cmd_rd_connect") {
         connects += 1;
-        if (connects > 1) throw { code: "RD_HOST_OFFLINE", message: "offline", details: {} };
+        if (connects > 1) throw { code: "RD_HOST_DISABLED", message: "hosting off", details: {} };
         return { rdSessionId: "rd-1" };
       }
       return undefined;
@@ -693,10 +694,10 @@ describe("RemoteDesktopPane", () => {
     expect(screen.getByTestId("remote-desktop-canvas")).toHaveStyle({ visibility: "visible" });
 
     act(() => channels[0].onmessage(statusFrame("ended")));
-    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    fireEvent.click(screen.getByTestId("rd-reconnect-btn"));
     // The toolbar notice also carries role="alert", so target the status line itself.
-    const alert = await screen.findByTestId("remote-desktop-status");
-    expect(screen.getByTestId("remote-desktop-pane")).toHaveAttribute("data-rd-state", "error");
+    await waitFor(() => expect(screen.getByTestId("remote-desktop-pane")).toHaveAttribute("data-rd-state", "error"));
+    const alert = screen.getByTestId("remote-desktop-status");
     expect(alert).toHaveClass("text-destructive");
     expect(screen.getByTestId("remote-desktop-overlay")).toHaveAttribute("data-scrim", "true");
     expect(screen.getByTestId("remote-desktop-canvas")).toHaveStyle({ visibility: "visible" });
@@ -935,7 +936,8 @@ describe("RemoteDesktopPane", () => {
     );
 
     act(() => channels[0].onmessage(metaFrame({ displayModes: displayModes(true), displayModeError: "busy" })));
-    expect(await screen.findByText("Host resolution unchanged: busy")).toBeInTheDocument();
+    expect(await screen.findByText("Couldn't change the host resolution.")).toBeInTheDocument();
+    expect(screen.queryByText(/busy/i)).toBeNull();
     fireEvent.click(screen.getByTestId("rd-display-trigger"));
     fireEvent.click(screen.getByTestId("rd-resolution-restore"));
     await waitFor(() =>
@@ -2274,6 +2276,134 @@ describe("RemoteDesktopPane IME proxy, caps, fullscreen and control layout", () 
       expect(viewport.scrollTop).toBeLessThan(100);
     } finally {
       rafSpy.mockRestore();
+    }
+  });
+
+  it("auto-retries with capped backoff after an established session drops and shows only Reconnecting…", async () => {
+    vi.useFakeTimers();
+    try {
+      let connects = 0;
+      invoke.mockImplementation(async (command: string) => {
+        if (command === "cmd_rd_connect") {
+          connects += 1;
+          if (connects === 2) throw { code: "RD_HOST_OFFLINE", message: "socket reset", details: {} };
+          return { rdSessionId: `rd-${connects}` };
+        }
+        return undefined;
+      });
+
+      render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+      await act(async () => { await Promise.resolve(); });
+      expect(connects).toBe(1);
+      act(() => channels[0].onmessage(statusFrame("connected")));
+
+      // Dropping an established stream shows the Reconnecting… spinner with no reason, label, or Retry button.
+      act(() => channels[0].onmessage(statusFrame("ended", "EOF on relay")));
+      const overlay = screen.getByTestId("remote-desktop-overlay");
+      expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("Reconnecting…");
+      expect(overlay).not.toHaveTextContent("EOF on relay");
+      expect(overlay).not.toHaveTextContent("Studio");
+      expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+
+      // First retry after 1s fails with transient offline; stays Reconnecting… and backs off to 2s.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(connects).toBe(2);
+      expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("Reconnecting…");
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_999); });
+      expect(connects).toBe(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(connects).toBe(3);
+
+      act(() => channels[channels.length - 1].onmessage(statusFrame("connected")));
+      expect(screen.getByTestId("remote-desktop-pane")).toHaveAttribute("data-rd-state", "connected");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops auto-retrying on non-retryable refusal and never auto-retries after user disconnect or first-connect failure", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. First-connect refusal must not auto-retry.
+      let connects = 0;
+      invoke.mockImplementation(async (command: string) => {
+        if (command === "cmd_rd_connect") {
+          connects += 1;
+          throw { code: "RD_HOST_OFFLINE", message: "raw backend trace", details: {} };
+        }
+        return undefined;
+      });
+      const first = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+      await act(async () => { await Promise.resolve(); });
+      expect(connects).toBe(1);
+      expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("offline or unreachable");
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(connects).toBe(1);
+      first.unmount();
+
+      // 2. Established session that hits a permission error on retry stops and shows the plain error.
+      connects = 0;
+      invoke.mockImplementation(async (command: string) => {
+        if (command === "cmd_rd_connect") {
+          connects += 1;
+          if (connects === 1) return { rdSessionId: "rd-1" };
+          throw { code: "RD_PERMISSION_REQUIRED", message: "CGPreflightScreenCaptureAccess denied", details: {} };
+        }
+        return undefined;
+      });
+      const second = render(<RemoteDesktopPane hostId="host-2" label="Lab" visible />);
+      await act(async () => { await Promise.resolve(); });
+      act(() => channels[channels.length - 1].onmessage(statusFrame("connected")));
+      act(() => channels[channels.length - 1].onmessage(statusFrame("ended")));
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(connects).toBe(2);
+      expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("The machine has not granted remote desktop access to this device.");
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(connects).toBe(2);
+      second.unmount();
+
+      // 3. Established session that hits an update-required error on retry stops auto-retrying.
+      connects = 0;
+      invoke.mockImplementation(async (command: string) => {
+        if (command === "cmd_rd_connect") {
+          connects += 1;
+          if (connects === 1) return { rdSessionId: "rd-upgrade-1" };
+          throw { code: "DAEMON_UPGRADE_REQUIRED", message: "daemon protocol too old", details: {} };
+        }
+        return undefined;
+      });
+      const upgradeView = render(<RemoteDesktopPane hostId="host-upgrade" label="Build" visible />);
+      await act(async () => { await Promise.resolve(); });
+      act(() => channels[channels.length - 1].onmessage(statusFrame("connected")));
+      act(() => channels[channels.length - 1].onmessage(statusFrame("ended")));
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(connects).toBe(2);
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(connects).toBe(2);
+      upgradeView.unmount();
+
+      // 4. Explicit user disconnect never auto-retries.
+      connects = 0;
+      invoke.mockImplementation(async (command: string) => {
+        if (command === "cmd_rd_connect") {
+          connects += 1;
+          return { rdSessionId: `rd-${connects}` };
+        }
+        return undefined;
+      });
+      render(<RemoteDesktopPane hostId="host-3" label="Desk" visible />);
+      await act(async () => { await Promise.resolve(); });
+      act(() => channels[channels.length - 1].onmessage(statusFrame("connected")));
+      fireEvent.click(screen.getByTestId("rd-disconnect-btn"));
+      fireEvent.click(screen.getByRole("button", { name: "End session" }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(connects).toBe(1);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -4,6 +4,7 @@
  * not load there in every engine; `data:` URLs and inline `<style>`/`<script>` text do, in
  * WKWebView, Android WebView, WebView2 and WebKitGTK.
  */
+import { tr } from "../mail/app/i18n/language";
 import {
   ASSET_LIMITS,
   assetFailureReason,
@@ -69,11 +70,11 @@ export async function inlineHtmlAssets(source: string, loader: AssetLoader): Pro
       if (classifyAssetReference(reference).kind !== "local") return whole;
       const chain = [...parents, reference];
       if (parents.includes(reference)) {
-        skip(reference, "import cycle");
+        skip(reference, tr("import cycle", "순환 가져오기"));
         return "";
       }
       if (chain.length > ASSET_LIMITS.depth) {
-        skip(reference, "nested too deeply");
+        skip(reference, tr("nested too deeply", "중첩이 너무 깊습니다"));
         return "";
       }
       if (imported !== undefined) {

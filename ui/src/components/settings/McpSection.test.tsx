@@ -111,7 +111,8 @@ describe("McpSection", () => {
     fireEvent.click(toggle);
 
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("Port already in use");
+    expect(alert.textContent).toContain("Couldn't turn on the MCP server.");
+    expect(screen.getByTestId("error-detail").textContent).toBe("Port already in use");
     expect(toggle.getAttribute("aria-checked")).toBe("false");
   });
 

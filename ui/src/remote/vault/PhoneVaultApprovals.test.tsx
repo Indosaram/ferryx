@@ -164,7 +164,8 @@ describe("PhoneVaultApprovals", () => {
     fireEvent.click(approve);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Approval cancelled.");
+    expect(alert.querySelector("span")).toHaveTextContent("Approval was cancelled.");
+    expect(alert.querySelector("span")).not.toHaveTextContent("USER_CANCELLED");
     expect(screen.getByText(/^claude-code requests/)).toBeInTheDocument();
   });
 

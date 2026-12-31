@@ -6,6 +6,8 @@ import { toast } from "./ui/sonner";
 import { cn } from "../lib/cn";
 import { copyPreviewImageToClipboard, formatPreviewBytes, rasterizeElementToPngBase64 } from "../lib/filePreviewExtras";
 import type { FilePreviewFailure, FilePreviewVideoProps } from "../lib/filePreviewTypes";
+import { toastError } from "../lib/toastError";
+import { tr } from "../mail/app/i18n/language";
 
 const MEDIA_ERR_ABORTED = 1;
 const MEDIA_ERR_NETWORK = 2;
@@ -44,19 +46,25 @@ export function mediaFailure(displayName: string, error: MediaError | null): Fil
     case MEDIA_ERR_NETWORK:
       return {
         reason: null,
-        message: `Playback of ${displayName} stopped because the preview stream could not be read.`,
+        message: tr(
+          `Playback of ${displayName} stopped because the preview stream could not be read.`,
+          `미리보기를 읽을 수 없어 ${displayName} 재생이 중단되었습니다.`,
+        ),
         details: null,
       };
     case MEDIA_ERR_DECODE:
     case MEDIA_ERR_SRC_NOT_SUPPORTED:
       return unsupportedFormatFailure(
         displayName,
-        `${displayName} cannot be played here: this container or codec is not supported by the preview.`,
+        tr(
+          `${displayName} cannot be played here: this container or codec is not supported by the preview.`,
+          `이 미리보기에서 지원하지 않는 형식이라 ${displayName} 파일을 재생할 수 없습니다.`,
+        ),
       );
     default:
       return {
         reason: null,
-        message: `Playback of ${displayName} failed.`,
+        message: tr(`Playback of ${displayName} failed.`, `${displayName} 재생에 실패했습니다.`),
         details: null,
       };
   }
@@ -139,7 +147,7 @@ export function FilePreviewVideo({
     if (mediaUrl) return;
     const missing = unsupportedFormatFailure(
       displayName,
-      `${displayName} has no playable media stream.`,
+      tr(`${displayName} has no playable media stream.`, `${displayName} 파일에 재생할 수 있는 미디어가 없습니다.`),
     );
     onFailureRef.current(missing);
   }, [instanceKey, mediaUrl, displayName]);
@@ -170,19 +178,19 @@ export function FilePreviewVideo({
     try {
       const pngBase64 = rasterizeElementToPngBase64(video);
       if (!pngBase64) {
-        toast.error("Could not capture current video frame.");
+        toast.error(tr("Could not capture current video frame.", "현재 동영상 프레임을 캡처하지 못했습니다."));
         return;
       }
       const ok = await copyPreviewImageToClipboard({ pngBase64 });
       if (!ok) {
-        toast.error("Could not copy frame to clipboard.");
+        toast.error(tr("Could not copy frame to clipboard.", "프레임을 클립보드에 복사하지 못했습니다."));
         return;
       }
       setCopiedFrame(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedFrame(false), 1500);
-    } catch {
-      toast.error("Could not copy frame to clipboard.");
+    } catch (error) {
+      toastError(error, tr("Could not copy frame to clipboard.", "프레임을 클립보드에 복사하지 못했습니다."));
     }
   }, []);
 

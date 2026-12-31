@@ -242,7 +242,9 @@ describe("updateToast", () => {
       handleUpdateStatusChange({ state: "downloaded", version: "2026.830.3" }, storage);
       handleUpdateStatusChange({ state: "error", version: "2026.830.3", error: "disk full" }, storage);
       expect(mockToast.success.mock.calls[0][1]).toHaveProperty("action", undefined);
-      expect(mockToast.error.mock.calls[0][1]).toHaveProperty("action", undefined);
+      expect(mockToast.error.mock.calls[0][1].action).toEqual(
+        expect.objectContaining({ label: "Copy details" }),
+      );
     });
 
     it("offers no Cancel once a cancel is pending or the update is installing", () => {
@@ -317,10 +319,11 @@ describe("updateToast", () => {
       );
 
       expect(mockToast.error).toHaveBeenCalledWith(
-        "Network timeout",
+        "Couldn't update Ferryx. Something went wrong. Try again.",
         expect.objectContaining({
           id: UPDATE_TOAST_ID,
           duration: Infinity,
+          action: expect.objectContaining({ label: "Copy details" }),
         }),
       );
     });

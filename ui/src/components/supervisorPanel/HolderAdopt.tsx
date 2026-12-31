@@ -2,6 +2,7 @@
 // here is adopting the goals of this computer's archived supervisor.
 import { cn } from '../../lib/cn';
 import { isStandbyRole, type ArchivedGoal, type SupervisorHubState } from '../../lib/supervisorModel';
+import { ErrorNote } from '../ui/ErrorNote';
 import type { MenuItem } from './controls';
 import { leaseButton, type StandbyLease } from './LeaseStatus';
 
@@ -18,7 +19,7 @@ export function showsHolderSupervisor(hub: SupervisorHubState): boolean {
 export function holderMenuItems(hub: SupervisorHubState, lease: StandbyLease): MenuItem[] {
   return (hub.adoptable ?? []).map(
     (goal): MenuItem => ({
-      label: `Adopt ${goal.title}`,
+      label: tr(`Adopt ${goal.title}`, `${goal.title} 넘겨받기`),
       testId: 'supervisor-adopt-archived',
       disabled: lease.adopting.has(goal.goalId),
       onSelect: () => void lease.adopt(goal.goalId),
@@ -50,15 +51,17 @@ export function HolderAdopt({ lease, adoptable }: HolderAdoptProps) {
               onClick={() => void lease.adopt(goal.goalId)}
               className={cn(leaseButton(), 'max-w-full')}
             >
-              <span className="truncate">Adopt {goal.title}</span>
+              <span className="truncate">{tr(`Adopt ${goal.title}`, `${goal.title} 넘겨받기`)}</span>
             </button>
           ))}
         </div>
       ) : null}
       {lease.error ? (
-        <p role="alert" data-testid="supervisor-standby-error" className="text-status-warning">
-          {lease.error}
-        </p>
+        <ErrorNote
+          error={{ text: lease.error, detail: lease.errorDetail ?? null }}
+          data-testid="supervisor-standby-error"
+          className="text-status-warning"
+        />
       ) : null}
     </section>
   );

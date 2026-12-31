@@ -29,7 +29,7 @@ export type PanelState =
   /** The host has no panel route (404): the caller keeps the previous home until it does. */
   | { readonly kind: "unsupported" }
   /** No answer: the panel asks again on its own. `gone`: the computer no longer serves this bot, so nothing older stays. */
-  | { readonly kind: "reconnecting"; readonly gone?: boolean }
+  | { readonly kind: "reconnecting"; readonly gone?: boolean; readonly error?: unknown }
   /** No computer hosts the chosen bot; `message` says what to do about it. */
   | { readonly kind: "unhosted"; readonly message: string };
 
@@ -72,14 +72,18 @@ export async function fetchPanel(fetchLike: SupervisorFetch): Promise<PanelState
     res = await fetchLike("/api/v1/supervisor/panel");
   } catch (error) {
     console.warn("supervisor panel: no answer", error);
-    return { kind: "reconnecting" };
+    return { kind: "reconnecting", error };
   }
   if (res.status === 404) return { kind: "unsupported" };
   if (res.status === 409) {
-    const refusal = botTrouble((decode(res.body) as { error?: unknown } | null)?.error);
-    if (refusal?.code === "SUPERVISOR_NOT_HOSTED") return { kind: "reconnecting", gone: true };
+    const rawError = (decode(res.body) as { error?: unknown } | null)?.error;
+    const refusal = botTrouble(rawError);
+    if (refusal?.code === "SUPERVISOR_NOT_HOSTED") return { kind: "reconnecting", gone: true, error: rawError ?? refusal };
   }
-  if (res.status < 200 || res.status >= 300) return { kind: "reconnecting" };
+  if (res.status < 200 || res.status >= 300) {
+    const rawError = (decode(res.body) as { error?: unknown } | null)?.error;
+    return { kind: "reconnecting", error: rawError ?? { code: `HTTP_${res.status}` } };
+  }
   const data = decode(res.body);
   if (!isSnapshot(data)) return { kind: "reconnecting" };
   const record = data as unknown as Partial<PanelSnapshot>;

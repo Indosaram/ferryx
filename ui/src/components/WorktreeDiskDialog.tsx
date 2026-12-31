@@ -33,7 +33,10 @@ import {
   type WorktreeDiskRow,
 } from "../lib/types";
 import { unmanagedWorktreeDeleteError } from "../lib/unmanagedWorktree";
+import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import { Badge } from "./ui/badge";
+import { ErrorNote } from "./ui/ErrorNote";
 import { Progress } from "./ui/progress";
 import { WorktreeDeleteDialog } from "./WorktreeDeleteDialog";
 import { useModalDialog } from "./useModalDialog";
@@ -166,7 +169,7 @@ export function WorktreeDiskDialog({
   const [snapshot, setSnapshot] = useState<DiskScanSnapshot | null>(null);
   const [error, setError] = useState<StructuredIpcError | null>(null);
   // A failed cancel leaves the scan running, so it must not flip the dialog to "Scan failed".
-  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [cancelError, setCancelError] = useState<PlainError | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [deletingRow, setDeletingRow] = useState<WorktreeDiskRow | null>(null);
   const [sortField, setSortField] = useState<SortField>("size-desc");
@@ -238,8 +241,11 @@ export function WorktreeDiskDialog({
       try {
         await resolvedServices.cancelScan(workspaceId, owned.scanId);
       } catch (cause) {
-        if (mounted && current?.scanId === owned.scanId) setCancelError(toIpcError(cause).message);
-        else console.error("Failed to cancel worktree disk scan during teardown", cause);
+        if (mounted && current?.scanId === owned.scanId) {
+          setCancelError(plainError(cause, tr("Couldn't cancel the scan.", "스캔을 취소하지 못했습니다.")));
+        } else {
+          console.error("Failed to cancel worktree disk scan during teardown", cause);
+        }
       }
     };
     const requestStart = async (refresh: boolean) => {
@@ -348,7 +354,17 @@ export function WorktreeDiskDialog({
   }, [snapshot?.rows, unusedDays, resolvedRepoRoot]);
 
   const isScanning = snapshot?.status === "running";
+  const scanError = error ?? (snapshot?.status === "failed" ? snapshot.error : null);
   const isFailed = snapshot?.status === "failed" || error !== null;
+  const scanPlainError: PlainError = scanError?.code === "UNSUPPORTED"
+    ? {
+        text: tr(
+          "Disk scans are only available for local projects, not remote SSH workspaces.",
+          "디스크 스캔은 원격 SSH 워크스페이스가 아닌 로컬 프로젝트에서만 사용할 수 있습니다.",
+        ),
+        detail: errorDetail(scanError),
+      }
+    : plainError(scanError, tr("Couldn't scan worktree disk usage.", "워크트리 디스크 사용량을 스캔하지 못했습니다."));
   const isCancelled = snapshot?.status === "cancelled";
   const progressPercent =
     snapshot?.progress && snapshot.progress.totalWorktrees > 0
@@ -420,30 +436,18 @@ export function WorktreeDiskDialog({
             <div className="mb-4 rounded-lg border border-destructive/35 bg-destructive/10 p-3.5 text-destructive">
               <div className="flex items-start gap-2.5">
                 <AlertCircle className="mt-0.5 size-4 shrink-0" />
-                <div className="flex-1 space-y-1">
-                  <div className="flex items-center gap-2 font-semibold">
-                    <span>Scan failed</span>
-                    {error?.code ? (
-                      <Badge variant="destructive" className="font-mono text-[10px]">
-                        {error.code}
-                      </Badge>
-                    ) : null}
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="font-semibold">
+                    {tr("Scan failed", "스캔에 실패했습니다")}
                   </div>
-                  <div className="text-[11px] leading-relaxed text-destructive/90">
-                    {error?.message || snapshot?.error?.message || "An error occurred during disk scan."}
-                  </div>
-                  {error?.code === "UNSUPPORTED" ? (
-                    <div className="mt-1 text-[11px] text-destructive/80">
-                      Disk measurement requires direct local filesystem access and is not supported for remote SSH workspaces.
-                    </div>
-                  ) : null}
+                  <ErrorNote error={scanPlainError} className="text-[11px] leading-relaxed text-destructive/90" />
                 </div>
                 <button
                   type="button"
                   onClick={() => void startScan(true)}
                   className="rounded-md bg-destructive/20 px-2.5 py-1 text-xs font-medium hover:bg-destructive/30"
                 >
-                  Retry
+                  {tr("Retry", "다시 시도")}
                 </button>
               </div>
             </div>
@@ -488,9 +492,7 @@ export function WorktreeDiskDialog({
               <Progress value={progressPercent} className="h-1.5" />
 
               {cancelError ? (
-                <div role="alert" className="text-[11px] text-destructive">
-                  Could not cancel the scan: {cancelError}
-                </div>
+                <ErrorNote error={cancelError} className="text-[11px]" />
               ) : null}
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
@@ -631,9 +633,12 @@ export function WorktreeDiskDialog({
                               {row.worktree.branch || row.worktree.path}
                             </div>
                             {row.error ? (
-                              <div className="mt-1 flex items-center gap-1 text-[11px] text-destructive">
-                                <AlertTriangle className="size-3 shrink-0" />
-                                <span>{row.error.message}</span>
+                              <div className="mt-1 flex items-start gap-1 text-destructive">
+                                <AlertTriangle className="mt-0.5 size-3 shrink-0" />
+                                <ErrorNote
+                                  error={plainError(row.error, tr("Couldn't measure this worktree.", "이 워크트리의 크기를 확인하지 못했습니다."))}
+                                  className="text-[11px]"
+                                />
                               </div>
                             ) : null}
                           </div>

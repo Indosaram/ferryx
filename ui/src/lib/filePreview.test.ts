@@ -118,7 +118,16 @@ describe("filePreview controller", () => {
     expect(h.invoke).toHaveBeenCalledWith("cmd_remote_file_fetch", {
       workspaceId: remote.workspaceId, path: remote.path, cwd: null, sessionId: null,
     });
-    expect(h.controller.getState()).toMatchObject({ status: "ready", payload: { handle: "snapshot" }, refreshFailure: { message: "offline" } });
+    const afterReload = h.controller.getState();
+    expect(afterReload).toMatchObject({
+      status: "ready",
+      payload: { handle: "snapshot" },
+      refreshFailure: { reason: null },
+      refreshErrorDetail: "offline",
+    });
+    if (afterReload.status !== "ready" || !afterReload.refreshFailure) throw new Error("expected refreshFailure");
+    expect(afterReload.refreshFailure.message).toContain("The remote file could not be refreshed.");
+    expect(afterReload.refreshFailure.message).not.toContain("offline");
   });
 
   it("retains the ready payload and capabilities when remote refresh fails", async () => {
@@ -141,7 +150,16 @@ describe("filePreview controller", () => {
     expect(h.closedHandles()).toEqual([]);
     refresh.reject(new Error("offline"));
     await pending;
-    expect(h.controller.getState()).toMatchObject({ status: "ready", refreshing: false, refreshFailure: { message: "offline" } });
+    const afterRefresh = h.controller.getState();
+    expect(afterRefresh).toMatchObject({
+      status: "ready",
+      refreshing: false,
+      refreshFailure: { reason: null },
+      refreshErrorDetail: "offline",
+    });
+    if (afterRefresh.status !== "ready" || !afterRefresh.refreshFailure) throw new Error("expected refreshFailure");
+    expect(afterRefresh.refreshFailure.message).toContain("The remote file could not be refreshed.");
+    expect(afterRefresh.refreshFailure.message).not.toContain("offline");
     const opened = vi.fn();
     window.addEventListener("ferryx:open-file-preview", opened, { once: true });
     capability?.requestDocument("next.md");
@@ -219,7 +237,16 @@ describe("filePreview controller", () => {
     });
     await h.controller.open(SOURCE, request);
     await h.controller.reload();
-    expect(h.controller.getState()).toMatchObject({ status: "ready", payload: { handle: "original" }, refreshFailure: { message: "unreadable" } });
+    const afterOpenFail = h.controller.getState();
+    expect(afterOpenFail).toMatchObject({
+      status: "ready",
+      payload: { handle: "original" },
+      refreshFailure: { reason: null },
+      refreshErrorDetail: "unreadable",
+    });
+    if (afterOpenFail.status !== "ready" || !afterOpenFail.refreshFailure) throw new Error("expected refreshFailure");
+    expect(afterOpenFail.refreshFailure.message).toContain("The remote file could not be refreshed.");
+    expect(afterOpenFail.refreshFailure.message).not.toContain("unreadable");
     expect(h.closedHandles()).toEqual([]);
   });
 
@@ -385,7 +412,8 @@ describe("filePreview controller", () => {
     if (state.status !== "failed") throw new Error("expected failed");
     expect(state.failure.reason).toBe("TooLarge");
     expect(state.failure.details?.limit).toBe(FILE_PREVIEW_LIMITS.textMaxBytes);
-    expect(state.failure.message).toBe("file is larger than the preview limit");
+    expect(state.failure.message).toBe("This file is too large to preview.");
+    expect(state.errorDetail).toBe("UNSUPPORTED: file is larger than the preview limit");
   });
 
   it("opens the external editor with the original path, session and caret, never the preview handle", async () => {

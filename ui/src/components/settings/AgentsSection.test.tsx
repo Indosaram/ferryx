@@ -48,7 +48,9 @@ describe("AgentsSection", () => {
     render(<AgentsSection />);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("detect boom");
+    expect(alert.querySelector("span")).toHaveTextContent("Couldn't check installed agents.");
+    expect(alert.querySelector("span")).not.toHaveTextContent("detect boom");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("detect boom");
   });
 
   it("probes every built-in candidate command on mount, including omo", async () => {
@@ -295,7 +297,10 @@ describe("AgentsSection", () => {
     fireEvent.pointerDown(mode, { pointerId: 1, button: 0 });
     fireEvent.click(mode);
     fireEvent.click(await screen.findByRole("option", { name: "Warn only" }));
-    expect(await screen.findByText("rules file damaged")).toBeInTheDocument();
+    const alert = await screen.findByRole("alert");
+    expect(alert.querySelector("span")).toHaveTextContent("Couldn't update the command guard settings.");
+    expect(alert.querySelector("span")).not.toHaveTextContent("rules file damaged");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("rules file damaged");
     expect(mode).toHaveTextContent("Enforce");
 
     fireEvent.click(screen.getByRole("switch", { name: "Agent state integration" }));

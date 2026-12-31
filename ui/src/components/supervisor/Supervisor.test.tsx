@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -139,7 +139,9 @@ describe("AdoptableGoalsCard", () => {
     await act(async () => {
       fireEvent.click(adopt);
     });
-    expect(screen.getByTestId("supervisor-standby-error").textContent).toBe("Could not adopt the goal: goal old-1 is already adopted");
+    const note = screen.getByTestId("supervisor-standby-error");
+    expect(note).toHaveTextContent("Couldn't adopt that goal.");
+    expect(within(note).getByTestId("error-detail")).toHaveTextContent("goal old-1 is already adopted");
     expect(adopt.disabled).toBe(false);
   });
 

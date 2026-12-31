@@ -2,8 +2,8 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 import {
   acceptVaultApprover,
-  describeVaultError,
   dismissVaultApprover,
+  extractVaultError,
   listVaultApproverRequests,
   listVaultApprovers,
   onVaultApproverRequests,
@@ -11,8 +11,11 @@ import {
   type VaultApprover,
   type VaultApproverRequest,
 } from "../../../lib/vault";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
+import { tr } from "../../../mail/app/i18n/language";
 import { Button } from "../../ui/button";
-import { AlertText, SubsectionHeading } from "../primitives";
+import { ErrorNote } from "../../ui/ErrorNote";
+import { SubsectionHeading } from "../primitives";
 
 /** Phones that may answer approvals, and those asking to. */
 export function VaultApproversBlock() {
@@ -20,7 +23,7 @@ export function VaultApproversBlock() {
   const [requests, setRequests] = useState<VaultApproverRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   const refresh = useCallback(
     () =>
@@ -34,17 +37,19 @@ export function VaultApproversBlock() {
   useEffect(() => {
     const unlisten = onVaultApproverRequests(setRequests);
     refresh()
-      .catch((failure: unknown) => setError(describeVaultError(failure)))
+      .catch((failure: unknown) =>
+        setError(approverError(failure, tr("Couldn't load phones that can approve.", "승인할 수 있는 휴대폰 목록을 불러오지 못했습니다."))),
+      )
       .finally(() => setLoading(false));
     return () => void unlisten.then((stop) => stop());
   }, [refresh]);
 
-  const act = (work: () => Promise<void>) => {
+  const act = (work: () => Promise<void>, lead: string) => {
     setBusy(true);
     setError(null);
     void work()
       .then(refresh)
-      .catch((failure: unknown) => setError(describeVaultError(failure)))
+      .catch((failure: unknown) => setError(approverError(failure, lead)))
       .finally(() => setBusy(false));
   };
 
@@ -58,7 +63,12 @@ export function VaultApproversBlock() {
             size="sm"
             variant="outline"
             disabled={busy}
-            onClick={() => act(() => dismissVaultApprover(request.id))}
+            onClick={() =>
+              act(
+                () => dismissVaultApprover(request.id),
+                tr("Couldn't dismiss that phone request.", "휴대폰 승인 요청을 닫지 못했습니다."),
+              )
+            }
           >
             Dismiss
           </Button>
@@ -66,7 +76,12 @@ export function VaultApproversBlock() {
             type="button"
             size="sm"
             disabled={busy}
-            onClick={() => act(() => acceptVaultApprover(request.id))}
+            onClick={() =>
+              act(
+                () => acceptVaultApprover(request.id),
+                tr("Couldn't accept that phone.", "휴대폰을 승인하지 못했습니다."),
+              )
+            }
             data-testid="vault-approver-accept"
           >
             Accept
@@ -80,7 +95,12 @@ export function VaultApproversBlock() {
             size="sm"
             variant="outline"
             disabled={busy}
-            onClick={() => act(() => removeVaultApprover(approver.id))}
+            onClick={() =>
+              act(
+                () => removeVaultApprover(approver.id),
+                tr("Couldn't remove that phone.", "휴대폰을 제거하지 못했습니다."),
+              )
+            }
             data-testid="vault-approver-remove"
           >
             Remove
@@ -94,9 +114,31 @@ export function VaultApproversBlock() {
           None yet. Set one up from the Ferryx mobile app when a request is waiting.
         </p>
       ) : null}
-      {error ? <AlertText>{error}</AlertText> : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
+}
+
+function approverError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "APPROVER_NOT_FOUND":
+      return {
+        text: tr("This phone is not accepted on the computer yet.", "이 휴대폰은 아직 컴퓨터에서 승인되지 않았습니다."),
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }
 
 function Row({ label, note, children }: { label: string; note?: string; children: ReactNode }) {

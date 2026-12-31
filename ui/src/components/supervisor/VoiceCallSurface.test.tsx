@@ -90,11 +90,13 @@ describe("VoiceCallSurface", () => {
     expect(screen.getByTestId("voice-call-orb").getAttribute("aria-label")).toBe("Start talking");
   });
 
-  it("states the backend's own reason and keeps typing available when speech is off", async () => {
+  it("shows a plain unavailable note with the backend reason behind Details and keeps typing available", async () => {
     const { port } = fakePort({ status: vi.fn(async () => silent) });
     renderSurface(port);
     await waitFor(() => expect(screen.getByTestId("voice-call").dataset.phase).toBe("unavailable"));
-    expect(screen.getByTestId("voice-call-error").textContent).toContain("OMON_STT_API_KEY");
+    const errorEl = screen.getByTestId("voice-call-error");
+    expect(errorEl.querySelector("span")?.textContent).toBe("Voice isn't available on this computer. Type below instead.");
+    expect(screen.getByTestId("error-detail").textContent).toContain("OMON_STT_API_KEY");
     expect((screen.getByTestId("voice-call-orb") as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByTestId("voice-call-input") as HTMLInputElement).disabled).toBe(false);
   });
@@ -174,7 +176,9 @@ describe("VoiceCallSurface", () => {
   it("shows a refused microphone as the error it is", async () => {
     const { port } = fakePort({
       record: vi.fn(async () => {
-        throw new Error("The microphone was refused. Allow it in system settings, or type the request.");
+        throw Object.assign(new Error("The microphone was refused. Allow it in system settings, or type the request."), {
+          code: "VOICE_MIC_REFUSED",
+        });
       }),
     });
     renderSurface(port);
@@ -185,7 +189,7 @@ describe("VoiceCallSurface", () => {
     });
 
     await waitFor(() => expect(screen.getByTestId("voice-call").dataset.phase).toBe("error"));
-    expect(screen.getByTestId("voice-call-error").textContent).toContain("microphone was refused");
+    expect(screen.getByTestId("voice-call-error").querySelector("span")?.textContent).toContain("microphone was refused");
   });
 
   it("lets the owner stop a take while it is listening", async () => {
@@ -390,6 +394,63 @@ describe("VoiceCallSurface", () => {
     expect(screen.getByTestId("voice-call").dataset.mode).toBe("turn");
     expect(livePort.startSession).not.toHaveBeenCalled();
     expect(port.status).toHaveBeenCalledOnce();
+  });
+
+  it("shows the reconnecting spinner instead of an error when a live call drops mid-session", async () => {
+    let channelCallbacks: LiveVoiceChannelCallbacks | null = null;
+    const channel: LiveVoiceAudioChannel = {
+      sendTypedText: vi.fn(async () => true),
+      bargeIn: vi.fn(async () => undefined),
+      cutPlayback: vi.fn(),
+      setMuted: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const session: LiveVoiceSessionStartResponse = {
+      sessionId: "live-drop-1",
+      provider: "openai",
+      transport: "pcm_ws",
+      model: "gpt-realtime",
+      voice: "marin",
+      sampleRateInHz: 16_000,
+      sampleRateOutHz: 24_000,
+      threadId: null,
+      pendingDecisionCount: 0,
+    };
+    const livePort: LiveVoicePort = {
+      capabilities: vi.fn(async (): Promise<LiveVoiceCapabilities> => ({
+        available: true,
+        defaultProvider: "openai",
+        providers: [],
+        settings: { provider: "openai", voice: "marin", model: null },
+      })),
+      startSession: vi.fn(async () => session),
+      stopSession: vi.fn(async () => undefined),
+      openAudioChannel: vi.fn(async (_sess, callbacks) => {
+        channelCallbacks = callbacks;
+        return channel;
+      }),
+    };
+
+    render(
+      <VoiceCallSurface
+        view={view}
+        client={fakeClient({})}
+        projectId="p-1"
+        port={fakePort().port}
+        livePort={livePort}
+        onClose={() => undefined}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId("voice-call").dataset.phase).toBe("listening"));
+
+    act(() => {
+      channelCallbacks?.onClose?.("upstream_closed");
+    });
+
+    expect(screen.getByTestId("voice-call").dataset.phase).toBe("reconnecting");
+    expect(screen.getByTestId("supervisor-reconnecting").textContent).toContain("Reconnecting…");
+    expect(screen.queryByTestId("voice-call-error")).toBeNull();
   });
 });
 

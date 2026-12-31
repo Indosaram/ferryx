@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BROWSER_SHORTCUT_EVENT } from "../lib/browserTauri";
@@ -66,8 +66,9 @@ describe("BrowserPane find failure surfacing", () => {
     });
 
     const message = await screen.findByText("This page can't be searched.");
-    expect(message).toHaveAttribute("data-error-code", "BROWSER_FIND_FAILED");
-    expect(screen.queryByText("BROWSER_FIND_FAILED")).toBeNull();
+    const findError = message.closest("[data-error-code]");
+    expect(findError).toHaveAttribute("data-error-code", "BROWSER_FIND_FAILED");
+    expect(within(findError as HTMLElement).getByTestId("error-detail")).toHaveTextContent("BROWSER_FIND_FAILED");
     expect(screen.queryByText("Find failed")).toBeNull();
   });
 

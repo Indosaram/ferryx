@@ -1,13 +1,16 @@
 import { useEffect, useState } from "react";
 
-import { AlertText, SubsectionHeading } from "../primitives";
-import { describeVaultError, getVaultHolder, setVaultHolder, type VaultHolderStatus } from "../../../lib/vault";
+import { ErrorNote } from "../../ui/ErrorNote";
+import { SubsectionHeading } from "../primitives";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
+import { extractVaultError, getVaultHolder, setVaultHolder, type VaultHolderStatus } from "../../../lib/vault";
+import { tr } from "../../../mail/app/i18n/language";
 
 /** Chooses which machine's vault the agents on this machine use. */
 export function VaultHolderBlock() {
   const [status, setStatus] = useState<VaultHolderStatus | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -16,7 +19,14 @@ export function VaultHolderBlock() {
         if (!cancelled) setStatus(next);
       },
       (failure: unknown) => {
-        if (!cancelled) setError(describeVaultError(failure));
+        if (!cancelled) {
+          setError(
+            holderError(
+              failure,
+              tr("Couldn't load which computer's vault is used.", "사용 중인 보관함 컴퓨터 정보를 불러오지 못했습니다."),
+            ),
+          );
+        }
       },
     );
     return () => {
@@ -28,7 +38,14 @@ export function VaultHolderBlock() {
     setBusy(true);
     setError(null);
     void setVaultHolder(hostId)
-      .then(setStatus, (failure: unknown) => setError(describeVaultError(failure)))
+      .then(setStatus, (failure: unknown) =>
+        setError(
+          holderError(
+            failure,
+            tr("Couldn't change which computer's vault is used.", "사용할 보관함 컴퓨터를 변경하지 못했습니다."),
+          ),
+        ),
+      )
       .finally(() => setBusy(false));
   };
 
@@ -63,7 +80,24 @@ export function VaultHolderBlock() {
           ? "Requests are approved and carried out on that machine. This machine keeps no copy of its items."
           : "Pick a paired machine to approve requests there, for example when this one has no screen."}
       </p>
-      {error ? <AlertText>{error}</AlertText> : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
+}
+
+function holderError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }

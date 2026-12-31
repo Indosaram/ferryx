@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Radio, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Radio, Trash2 } from "lucide-react";
 
 import {
   getAgentControlSettings,
@@ -17,10 +17,12 @@ import {
   useRemoteAccessState,
 } from "./remote/useRemoteAccessState";
 import { DEFAULT_RELAY_ORIGIN } from "../../lib/pairedHostInventory";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { PhoneRelayNotice, phoneRelay } from "../PhoneRelayNotice";
-import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { SegmentedControl } from "../ui/SegmentedControl";
@@ -29,12 +31,11 @@ const DEFAULT_RELAY_PLACEHOLDER = DEFAULT_RELAY_ORIGIN;
 
 const ACCESS_DESCRIPTION = "Let your phone or other signed-in devices reach terminals on this computer.";
 
-const AGENT_CONTROL_WARNING = "Lets paired devices with a Control grant type into your terminals";
-
-function errorMessage(error: unknown, fallback: string): string {
-  if (error instanceof Error) return error.message;
-  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") return error.message;
-  return fallback;
+function agentControlWarning(): string {
+  return tr(
+    "Lets paired devices with control access type into your terminals",
+    "제어 권한이 있는 연결된 기기가 터미널에 입력할 수 있게 합니다",
+  );
 }
 
 const ROLE_OPTIONS = [
@@ -68,7 +69,10 @@ function AccessFactsCard({ status, statusError }: {
   return (
     <SettingsGroup
       title="Access"
-      description="Current reachability and listener state reported by the local daemon."
+      description={tr(
+        "Current reachability and listener state reported by the local background service.",
+        "로컬 백그라운드 서비스가 보고하는 현재 연결 가능 상태 및 리스너 상태입니다.",
+      )}
     >
       {statusError || !status ? (
         <p className="px-4 py-3 text-[13px] text-muted-foreground">Access facts unavailable.</p>
@@ -106,7 +110,7 @@ function AccessFactsCard({ status, statusError }: {
 function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
   const [settings, setSettings] = useState<AgentControlSettings | null>(null);
   const [loadError, setLoadError] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<PlainError | string | null>(null);
   const [saving, setSaving] = useState(false);
   const [auditOpen, setAuditOpen] = useState(false);
 
@@ -124,13 +128,19 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
     try {
       setSettings(await setAgentControlSettings({ enabled, excludedDeviceIds }));
     } catch (error: unknown) {
-      setSaveError(errorMessage(error, "Failed to update agent control"));
+      setSaveError(plainError(error, tr("Couldn't update agent control.", "에이전트 제어를 업데이트하지 못했습니다.")));
     } finally {
       setSaving(false);
     }
   };
 
-  if (loadError) return <AlertText className="mt-6">Agent control setting unavailable. Reopen this section to retry.</AlertText>;
+  if (loadError) {
+    return (
+      <AlertText className="mt-6">
+        {tr("Agent control setting unavailable. Reopen this section to retry.", "에이전트 제어 설정을 불러올 수 없습니다. 이 화면을 다시 열어 시도하세요.")}
+      </AlertText>
+    );
+  }
   if (!settings) return null;
 
   const excluded = new Set(settings.excludedDeviceIds);
@@ -145,7 +155,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
   return (
     <section aria-label="Agent control">
       <SettingsGroup title="Agent control">
-        <SettingRow label="Allow agent control" description={AGENT_CONTROL_WARNING}>
+        <SettingRow label="Allow agent control" description={agentControlWarning()}>
           <Switch
             id="agent-control-enable"
             aria-label="Agent control"
@@ -154,12 +164,14 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
             onCheckedChange={(checked) => void save(checked, settings.excludedDeviceIds)}
           />
         </SettingRow>
-        {saveError ? <AlertText className="px-4 py-2">{saveError}</AlertText> : null}
+        {saveError ? <ErrorNote error={saveError} className="px-4 py-2" /> : null}
         {settings.enabled || controlDevices.length > 0 ? (
           <div className="space-y-1.5 border-b border-border/50 px-4 py-3">
             <div className="text-[13px] font-medium text-foreground">Excluded devices</div>
             {controlDevices.length === 0 ? (
-              <p className="text-[12px] text-muted-foreground">No paired devices with a Control grant.</p>
+              <p className="text-[12px] text-muted-foreground">
+                {tr("No paired devices with control access.", "제어 권한이 있는 연결된 기기가 없습니다.")}
+              </p>
             ) : (
               <ul aria-label="Agent control devices" className="space-y-1.5">
                 {controlDevices.map((dev) => {
@@ -278,7 +290,7 @@ export function RemoteAccessSection({
   const { status, devices, loading, appliedRelayUrl, statusError, devicesError, autoTrust, autoTrustBusy } = useRemoteAccessState();
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [roleBusyId, setRoleBusyId] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<PlainError | string | null>(null);
   const [relayUrl, setRelayUrl] = useState(appliedRelayUrl);
   const [relayUrlDirty, setRelayUrlDirty] = useState(false);
 
@@ -291,7 +303,7 @@ export function RemoteAccessSection({
     try {
       await setAutoTrustDisabled(!enabled);
     } catch (error: unknown) {
-      setActionError(error instanceof Error ? error.message : "Failed to update automatic trust");
+      setActionError(plainError(error, tr("Couldn't update automatic trust.", "자동 신뢰 설정을 업데이트하지 못했습니다.")));
     }
   };
 
@@ -300,7 +312,7 @@ export function RemoteAccessSection({
     try {
       await toggleRemoteAccess(enabled, relayUrl);
     } catch (error: unknown) {
-      setActionError(errorMessage(error, "Failed to update remote access"));
+      setActionError(plainError(error, tr("Couldn't update remote access.", "원격 접속 설정을 업데이트하지 못했습니다.")));
     }
   };
 
@@ -310,7 +322,7 @@ export function RemoteAccessSection({
       await applyRelayUrl(url);
       setRelayUrlDirty(false);
     } catch (error: unknown) {
-      setActionError(errorMessage(error, "Failed to apply relay URL"));
+      setActionError(plainError(error, tr("Couldn't apply the relay URL.", "릴레이 주소를 적용하지 못했습니다.")));
     }
   };
 
@@ -319,7 +331,7 @@ export function RemoteAccessSection({
     try {
       await switchToLocalNetwork();
     } catch (error: unknown) {
-      setActionError(errorMessage(error, "Failed to switch to local network"));
+      setActionError(plainError(error, tr("Couldn't switch to the local network.", "로컬 네트워크로 전환하지 못했습니다.")));
     }
   };
 
@@ -338,7 +350,7 @@ export function RemoteAccessSection({
     try {
       await setDevicePermission(dev.id, permission);
     } catch (error: unknown) {
-      setActionError(errorMessage(error, "Failed to change the device role"));
+      setActionError(plainError(error, tr("Couldn't change the device role.", "기기 권한을 변경하지 못했습니다.")));
     } finally {
       setRoleBusyId(null);
     }
@@ -348,12 +360,12 @@ export function RemoteAccessSection({
     setActionError(null);
     try {
       if (!await revokeDevice(deviceId)) {
-        setActionError("Could not revoke device. Refresh and retry.");
+        setActionError(tr("Couldn't revoke the device. Refresh and try again.", "기기의 접근을 해제하지 못했습니다. 새로고침한 뒤 다시 시도하세요."));
         return;
       }
       setConfirmRevokeId(null);
     } catch (error: unknown) {
-      setActionError(error instanceof Error ? error.message : "Failed to revoke device");
+      setActionError(plainError(error, tr("Couldn't revoke the device.", "기기의 접근을 해제하지 못했습니다.")));
     }
   };
 
@@ -361,7 +373,7 @@ export function RemoteAccessSection({
     <section aria-label="Gateway diagnostics" className="space-y-3">
       {statusError ? (
         <p role="alert" className="text-[13px] text-destructive">
-          Gateway status unavailable.{" "}
+          {tr("Gateway status unavailable.", "게이트웨이 상태를 불러올 수 없습니다.")}{" "}
           <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
         </p>
       ) : null}
@@ -385,13 +397,10 @@ export function RemoteAccessSection({
     return (
       <section aria-label="Relay and trust settings" className="space-y-7">
         {actionError ? (
-          <Alert
-            variant="destructive"
-            className="flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
-          >
-            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-            <AlertDescription className="text-[12px] leading-normal">{actionError}</AlertDescription>
-          </Alert>
+          <ErrorNote
+            error={actionError}
+            className="rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] leading-normal"
+          />
         ) : null}
 
         <SettingsGroup
@@ -480,19 +489,16 @@ export function RemoteAccessSection({
 
       {statusError ? (
         <p role="alert" className="mb-4 text-[13px] text-destructive">
-          Gateway status unavailable.{" "}
+          {tr("Gateway status unavailable.", "게이트웨이 상태를 불러올 수 없습니다.")}{" "}
           <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
         </p>
       ) : null}
 
       {actionError ? (
-        <Alert
-          variant="destructive"
-          className="mb-4 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
-        >
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <AlertDescription className="text-[12px] leading-normal">{actionError}</AlertDescription>
-        </Alert>
+        <ErrorNote
+          error={actionError}
+          className="mb-4 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] leading-normal"
+        />
       ) : null}
 
       <SettingsGroup
@@ -564,7 +570,7 @@ export function RemoteAccessSection({
           ) : null}
           {devicesError ? (
             <p role="alert" className="text-[13px] text-destructive">
-              Authorized devices unavailable.{" "}
+              {tr("Authorized devices unavailable.", "인증된 기기 목록을 불러올 수 없습니다.")}{" "}
               <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
             </p>
           ) : null}

@@ -370,7 +370,10 @@ describe("systemResources", () => {
     expect(formatProcessKillError({ code: "INTERNAL_ERROR", details: { type: "ambiguousDelivery" } })).toContain(
       "may or may not have stopped",
     );
-    expect(formatProcessKillError({ code: "UNKNOWN_OTHER", message: "custom error" })).toBe("custom error");
-    expect(formatProcessKillError(null)).toBe("Failed to terminate process.");
+    const unknown = formatProcessKillError({ code: "UNKNOWN_OTHER", message: "custom error" });
+    expect(unknown).not.toContain("custom error");
+    expect(unknown).not.toContain("UNKNOWN_OTHER");
+    expect(unknown).toContain("Couldn't terminate the process.");
+    expect(formatProcessKillError(null)).toContain("Couldn't terminate the process.");
   });
 });

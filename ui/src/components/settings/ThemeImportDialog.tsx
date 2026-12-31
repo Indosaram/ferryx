@@ -1,14 +1,16 @@
 import { useMemo, useRef, useState } from "react";
 import { FileUp, Image as ImageIcon, Upload, X } from "lucide-react";
-import { toast } from "sonner";
 
 import type { ThemeDocumentV1, ThemeValidationError } from "../../lib/themeDocument";
 import { RESERVED_THEME_IDS, resolveDocumentRoles, withInstalledThemeId } from "../../lib/themePalettes";
 import { pairVsCodeThemes, parseAnyThemeImport } from "../../lib/vscodeThemeImport";
 import { getPublishedEnvironmentThemes } from "../../lib/appearanceSettings";
 import { isSupportedBackgroundFile, saveThemeBackground } from "../../lib/themeBackgroundStore";
+import { toastError } from "../../lib/toastError";
+import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
+import { ErrorNote } from "../ui/ErrorNote";
 import { ThemePreviewCircles } from "./ThemePreviewCircles";
 
 export type ThemeImportDialogProps = {
@@ -129,7 +131,15 @@ export function ThemeImportDialog({
         mimeType: backgroundFile.mimeType,
       }).then((result) => {
         // The dialog is closed by now.
-        if (!result.ok) toast.error(`Imported ${doc.name}, but there was a problem with its wallpaper: ${result.message}`);
+        if (!result.ok) {
+          toastError(
+            result,
+            tr(
+              `Imported ${doc.name}, but its wallpaper couldn't be saved.`,
+              `${doc.name} 테마를 가져왔지만 배경 이미지를 저장하지 못했습니다.`,
+            ),
+          );
+        }
       });
     }
     onImport(doc);
@@ -234,9 +244,7 @@ export function ThemeImportDialog({
         </div>
 
         {fileError ? (
-          <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-[13px] text-destructive">
-            {fileError}
-          </p>
+          <ErrorNote error={fileError} className="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-[13px]" />
         ) : null}
 
         {parsed && parsed.ok ? (

@@ -16,9 +16,11 @@ import { openExternalUrl } from "./browserTauri";
 import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 
 import { loadFileLinkEditor } from "./fileLinkSettings";
-import { previewServiceFailureHeadline } from "./filePreviewFailureCopy";
+import { failureHeadline, previewServiceFailureHeadline } from "./filePreviewFailureCopy";
 import { resolveMarkdownDocumentPath } from "./markdownDocLink";
 import { remoteFileFetchErrorMessage } from "./terminalLinkTarget";
+import { errorDetail, userFacingError } from "./userFacingError";
+import { tr } from "../mail/app/i18n/language";
 import {
   FILE_PREVIEW_COMMANDS,
   REMOTE_FILE_PREVIEW_COMMANDS,
@@ -84,6 +86,7 @@ export type FilePreviewState =
       readonly notice: FilePreviewNotice | null;
       readonly refreshing?: boolean;
       readonly refreshFailure?: FilePreviewFailure;
+      readonly refreshErrorDetail?: string | null;
     }
   | {
       readonly status: "failed";
@@ -91,6 +94,7 @@ export type FilePreviewState =
       readonly source: FilePreviewSource;
       readonly request: FilePreviewOpenRequest;
       readonly failure: FilePreviewFailure;
+      readonly errorDetail?: string | null;
     };
 
 export type FilePreviewController = {
@@ -158,11 +162,7 @@ export function toFilePreviewFailure(error: unknown, fallbackMessage: string): F
   // our own copy, keyed on its machine reason rather than on backend prose.
   const message = previewServiceFailureHeadline(error)
     ?? remoteFileFetchErrorMessage(error)
-    ?? (isRecord(error) && typeof error.message === "string" && error.message.length > 0
-      ? error.message
-      : error instanceof Error && error.message.length > 0
-        ? error.message
-        : fallbackMessage);
+    ?? (reason !== null ? failureHeadline(reason) : userFacingError(error, { lead: fallbackMessage }));
   const rawDetails = isRecord(error) ? error.details : null;
   const details = isRecord(rawDetails) && isFilePreviewErrorReason(rawDetails.reason)
     ? (rawDetails as unknown as FilePreviewErrorDetails)
@@ -184,7 +184,10 @@ function defaultInvoke<T>(command: string, args: Record<string, unknown>): Promi
     return Promise.reject(
       new FilePreviewCapabilityError({
         reason: null,
-        message: "File previews are only available in the desktop app.",
+        message: tr(
+          "File previews are only available in the desktop app.",
+          "파일 미리보기는 데스크톱 앱에서만 사용할 수 있습니다.",
+        ),
         details: null,
       }),
     );
@@ -196,7 +199,10 @@ async function defaultOpenExternalFile(request: FilePreviewExternalRequest): Pro
   if (!isTauri()) {
     throw new FilePreviewCapabilityError({
       reason: null,
-      message: "External opening is only available in the desktop app.",
+      message: tr(
+        "External opening is only available in the desktop app.",
+        "외부 앱으로 열기는 데스크톱 앱에서만 사용할 수 있습니다.",
+      ),
       details: null,
     });
   }
@@ -270,7 +276,7 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
     const sequence = ++openSequence;
     const preserved = request.remote && state.status === "ready" ? state : null;
     const current = preserved ? generation : beginGeneration();
-    if (preserved) setState({ ...preserved, refreshing: true, refreshFailure: undefined });
+    if (preserved) setState({ ...preserved, refreshing: true, refreshFailure: undefined, refreshErrorDetail: undefined });
     else setState({ status: "loading", generation: current, source, request });
     try {
       const useRemoteStreamOpen = Boolean(
@@ -384,7 +390,15 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
       if (sequence !== openSequence || current !== generation) return;
       if (preserved) {
         if (state.status === "ready") {
-          setState({ ...state, refreshing: false, refreshFailure: toFilePreviewFailure(error, "The remote file could not be refreshed.") });
+          setState({
+            ...state,
+            refreshing: false,
+            refreshFailure: toFilePreviewFailure(
+              error,
+              tr("The remote file could not be refreshed.", "원격 파일을 새로 고치지 못했습니다."),
+            ),
+            refreshErrorDetail: errorDetail(error),
+          });
         }
         return;
       }
@@ -393,7 +407,11 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
         generation: current,
         source,
         request,
-        failure: toFilePreviewFailure(error, "The file could not be previewed."),
+        failure: toFilePreviewFailure(
+          error,
+          tr("The file could not be previewed.", "파일을 미리 볼 수 없습니다."),
+        ),
+        errorDetail: errorDetail(error),
       });
     }
   }

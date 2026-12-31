@@ -11,7 +11,10 @@ import {
   type LiveVoiceProviderPreference,
   type SpeechKeyState,
 } from "../../lib/liveVoiceClient";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 
@@ -26,19 +29,7 @@ type SaveState =
   | { readonly kind: "idle" }
   | { readonly kind: "saving" }
   | { readonly kind: "saved"; readonly source: string }
-  | { readonly kind: "error"; readonly message: string };
-
-function extractErrorMessage(error: unknown, fallback: string): string {
-  const structuredMessage =
-    typeof error === "object" &&
-    error !== null &&
-    "message" in error &&
-    typeof (error as { message?: unknown }).message === "string" &&
-    (error as { message: string }).message.trim().length > 0
-      ? (error as { message: string }).message
-      : null;
-  return error instanceof Error && error.message ? error.message : (structuredMessage ?? fallback);
-}
+  | { readonly kind: "error"; readonly error: PlainError };
 
 function resolveActiveLiveProvider(caps: LiveVoiceCapabilities | null): LiveVoiceProvider | null {
   if (!caps || !caps.available) return null;
@@ -61,7 +52,7 @@ export function VoiceSection() {
   const [openaiDraft, setOpenaiDraft] = useState("");
   const [geminiDraft, setGeminiDraft] = useState("");
   const [liveBusy, setLiveBusy] = useState(false);
-  const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveError, setLiveError] = useState<PlainError | null>(null);
 
   const readKeyState = useCallback(async () => {
     try {
@@ -116,7 +107,11 @@ export function VoiceSection() {
         void readLiveCapabilities();
         void readLiveKeyStates();
       } catch (error) {
-        setSave({ kind: "error", message: extractErrorMessage(error, "Could not save speech API key.") });
+        const lead =
+          value.trim() === ""
+            ? tr("Couldn't remove the speech API key.", "음성 API 키를 제거하지 못했습니다.")
+            : tr("Couldn't save the speech API key.", "음성 API 키를 저장하지 못했습니다.");
+        setSave({ kind: "error", error: plainError(error, lead) });
       }
     },
     [readLiveCapabilities, readLiveKeyStates, readStatus],
@@ -135,7 +130,15 @@ export function VoiceSection() {
           await Promise.all([readKeyState(), readStatus()]);
         }
       } catch (error) {
-        setLiveError(extractErrorMessage(error, `Could not save ${provider === "openai" ? "OpenAI" : "Gemini"} API key.`));
+        const lead =
+          apiKey.trim() === ""
+            ? provider === "openai"
+              ? tr("Couldn't remove the OpenAI API key.", "OpenAI API 키를 제거하지 못했습니다.")
+              : tr("Couldn't remove the Gemini API key.", "Gemini API 키를 제거하지 못했습니다.")
+            : provider === "openai"
+              ? tr("Couldn't save the OpenAI API key.", "OpenAI API 키를 저장하지 못했습니다.")
+              : tr("Couldn't save the Gemini API key.", "Gemini API 키를 저장하지 못했습니다.");
+        setLiveError(plainError(error, lead));
       } finally {
         setLiveBusy(false);
       }
@@ -155,7 +158,12 @@ export function VoiceSection() {
         await invoke("cmd_voice_live_set_settings", next);
         await readLiveCapabilities();
       } catch (error) {
-        setLiveError(extractErrorMessage(error, "Could not update live voice settings."));
+        setLiveError(
+          plainError(
+            error,
+            tr("Couldn't update live voice settings.", "실시간 음성 설정을 변경하지 못했습니다."),
+          ),
+        );
       } finally {
         setLiveBusy(false);
       }
@@ -281,9 +289,7 @@ export function VoiceSection() {
           </span>
         </SettingRow>
         {save.kind === "error" ? (
-          <p role="alert" className="px-4 py-2 text-[13px] text-destructive">
-            {save.message}
-          </p>
+          <ErrorNote error={save.error} className="px-4 py-2 text-[13px]" />
         ) : null}
       </SettingsGroup>
 
@@ -466,9 +472,7 @@ export function VoiceSection() {
           </SettingRow>
 
           {liveError ? (
-            <p role="alert" data-testid="live-voice-error" className="px-4 py-2 text-[13px] text-destructive">
-              {liveError}
-            </p>
+            <ErrorNote error={liveError} data-testid="live-voice-error" className="px-4 py-2 text-[13px]" />
           ) : null}
         </SettingsGroup>
       ) : null}

@@ -42,7 +42,10 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
-import { browserErrorText, describeBrowserError } from "../../../lib/browserErrorText";
+import { browserErrorText, isRawBrowserErrorCode } from "../../../lib/browserErrorText";
+import { plainError, type PlainError } from "../../../lib/userFacingError";
+import { tr } from "../../../mail/app/i18n/language";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { extractDownloadName, formatBytes } from "../../BrowserDownloadRow";
 import { downloadFailureLabel } from "../../../lib/browserSystem";
 import { useBrowserDownloadActions, useBrowserDownloads } from "../../BrowserDownloadsShelf";
@@ -508,7 +511,7 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("Any time");
   const [visibleCount, setVisibleCount] = useState(LIBRARY_WINDOW_INITIAL);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const menuAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => menuAbortRef.current?.abort(), []);
   useEffect(() => {
@@ -518,13 +521,13 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
     try {
       const exists = store.getState().archive.some((entry) => entry.tab.browserId === id);
       if (!exists) {
-        setError("Delete failed: That archived tab is no longer available.");
+        setError(tr("Couldn't delete the archived tab. That archived tab is no longer available.", "보관된 탭을 삭제하지 못했습니다. 해당 보관 탭은 더 이상 없습니다."));
         return;
       }
       store.setState((state) => ({ ...state, archive: state.archive.filter((entry) => entry.tab.browserId !== id) }));
       setError(null);
     } catch (err: unknown) {
-      setError(`Delete failed: ${describeBrowserError(err)}`);
+      setError(plainError(err, tr("Couldn't delete the archived tab.", "보관된 탭을 삭제하지 못했습니다.")));
     }
   };
   const terms = useMemo(() => searchTerms(query), [query]);
@@ -554,16 +557,17 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
     try {
       const result = store.restoreFromArchive(browserId);
       if (!result.ok) {
-        const detail = result.error === "unknown-archive-entry"
-          ? "That archived tab is no longer available."
-          : "Could not restore that archived tab.";
-        setError(`Restore failed: ${detail}`);
+        setError(
+          result.error === "unknown-archive-entry"
+            ? tr("Couldn't restore the archived tab. That archived tab is no longer available.", "보관된 탭을 복원하지 못했습니다. 해당 보관 탭은 더 이상 없습니다.")
+            : tr("Couldn't restore that archived tab.", "해당 보관 탭을 복원하지 못했습니다."),
+        );
         return;
       }
       setError(null);
       onOpenTab?.(result.value.browserId);
     } catch (err: unknown) {
-      setError(`Restore failed: ${describeBrowserError(err)}`);
+      setError(plainError(err, tr("Couldn't restore the archived tab.", "보관된 탭을 복원하지 못했습니다.")));
     }
   };
 
@@ -659,9 +663,7 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
         </select>
       </div>
       {error ? (
-        <div role="alert" className="px-2 py-1 text-[11px] text-destructive">
-          {error}
-        </div>
+        <ErrorNote error={error} className="px-2 py-1 text-[11px]" />
       ) : null}
       <ul
         ref={listRef}
@@ -1035,9 +1037,10 @@ function DownloadsPanel() {
                   : `${record.status === "paused" ? "Paused - " : ""}${formatBytes(record.receivedBytes)}${record.totalBytes && record.status !== "completed" ? ` of ${formatBytes(record.totalBytes)}` : ""} from ${compactLocation(record.url).split(" / ")[0]}`}
           </span>
           {actionErrors[record.id] ? (
-            <span role="alert" className="mt-1 block text-xs text-destructive">
-              {browserErrorText(actionErrors[record.id])}
-            </span>
+            <ErrorNote
+              error={actionErrors[record.id]}
+              className="mt-1 text-xs"
+            />
           ) : null}
           {isInProgress || isCompleted ? (
             <div className="maho-library-download-actions">
@@ -1096,9 +1099,13 @@ function DownloadsPanel() {
     <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-downloads">
       <SearchField label="Search downloads" placeholder="Search downloads..." value={query} onChange={setQuery} />
       {loadErrorCode ? (
-        <div role="alert" className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
-          Could not read the download list: {browserErrorText(loadErrorCode)}
-        </div>
+        <ErrorNote
+          error={{
+            text: `${tr("Couldn't read the download list.", "다운로드 목록을 불러오지 못했습니다.")} ${browserErrorText(loadErrorCode)}`,
+            detail: loadErrorCode,
+          }}
+          className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px]"
+        />
       ) : null}
       {totalMatched === 0 && !loading && !loadErrorCode ? (
         <div className="maho-library-empty">
@@ -1171,7 +1178,7 @@ const BookmarkCreateForms = memo(function BookmarkCreateForms({
   onError,
 }: {
   onAdded: () => void;
-  onError: (message: string) => void;
+  onError: (error: PlainError | string) => void;
 }) {
   const [title, setTitle] = useState("");
   const [url, setUrl] = useState("");
@@ -1214,7 +1221,7 @@ const BookmarkCreateForms = memo(function BookmarkCreateForms({
       })
       .catch((err: unknown) => {
         if (!mountedRef.current) return;
-        onError(`Add bookmark failed: ${describeBrowserError(err)}`);
+        onError(plainError(err, tr("Couldn't add the bookmark.", "북마크를 추가하지 못했습니다.")));
       })
       .finally(() => {
         savingBookmarkRef.current = false;
@@ -1240,7 +1247,7 @@ const BookmarkCreateForms = memo(function BookmarkCreateForms({
       })
       .catch((err: unknown) => {
         if (!mountedRef.current) return;
-        onError(`New folder failed: ${describeBrowserError(err)}`);
+        onError(plainError(err, tr("Couldn't create the folder.", "폴더를 만들지 못했습니다.")));
       })
       .finally(() => {
         savingFolderRef.current = false;
@@ -1334,7 +1341,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<{ id: string; title: string; url: string } | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const menuAbortRef = useRef<AbortController | null>(null);
   const listRef = useRef<HTMLUListElement>(null);
   useEffect(() => () => menuAbortRef.current?.abort(), []);
@@ -1364,12 +1371,12 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
     refresh();
   }, [refresh]);
 
-  const handleFormError = useCallback((message: string) => {
+  const handleFormError = useCallback((nextError: PlainError | string) => {
     if (!mountedRef.current) return;
-    setError(message);
+    setError(nextError);
   }, []);
 
-  const run = useCallback((action: () => Promise<unknown>, label: string) => {
+  const run = useCallback((action: () => Promise<unknown>, lead: string) => {
     void action()
       .then(() => {
         if (!mountedRef.current) return;
@@ -1378,7 +1385,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
       })
       .catch((err: unknown) => {
         if (!mountedRef.current) return;
-        setError(`${label} failed: ${describeBrowserError(err)}`);
+        setError(plainError(err, lead));
       });
   }, [refresh]);
 
@@ -1405,7 +1412,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
       })
       .catch((err: unknown) => {
         if (!mountedRef.current) return;
-        setError(`Save bookmark failed: ${describeBrowserError(err)}`);
+        setError(plainError(err, tr("Couldn't save the bookmark.", "북마크를 저장하지 못했습니다.")));
       })
       .finally(() => {
         savingEditRef.current = false;
@@ -1500,7 +1507,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
           if (id === "open") onOpenUrl?.(mark.url);
           else if (id === "copy-url") void copyTextToClipboard(mark.url);
           else if (id === "edit") setEditing({ id: mark.id, title: mark.title, url: mark.url });
-          else if (id === "delete") run(() => deleteBookmark(mark.id), "Delete bookmark");
+          else if (id === "delete") run(() => deleteBookmark(mark.id), tr("Couldn't delete the bookmark.", "북마크를 삭제하지 못했습니다."));
         },
         { signal: controller.signal, ariaLabel: "Bookmark actions" },
       ).catch(() => undefined);
@@ -1550,7 +1557,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
               type="button"
               aria-label={`Delete ${mark.title}`}
               title={`Delete ${mark.title}`}
-              onClick={() => run(() => deleteBookmark(mark.id), "Delete bookmark")}
+              onClick={() => run(() => deleteBookmark(mark.id), tr("Couldn't delete the bookmark.", "북마크를 삭제하지 못했습니다."))}
               className="maho-library-row__action maho-library-row__action--danger"
             >
               <Trash2 aria-hidden="true" />
@@ -1576,14 +1583,16 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
         </div>
       ) : null}
       {loadError ? (
-        <div role="alert" className="px-4 py-1 text-[11px] text-destructive">
-          Bookmarks: {browserErrorText(loadError)}
-        </div>
+        <ErrorNote
+          error={{
+            text: `${tr("Couldn't load bookmarks.", "북마크를 불러오지 못했습니다.")} ${browserErrorText(loadError)}`,
+            detail: isRawBrowserErrorCode(loadError) ? loadError : null,
+          }}
+          className="px-4 py-1 text-[11px]"
+        />
       ) : null}
       {error ? (
-        <div role="alert" className="px-4 py-1 text-[11px] text-destructive">
-          {error}
-        </div>
+        <ErrorNote error={error} className="px-4 py-1 text-[11px]" />
       ) : null}
       <ul
         ref={listRef}
@@ -1666,7 +1675,7 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
   const [entries, setEntries] = useState<HostHistoryEntry[]>([]);
   // Unknown until the first answer arrives; "empty" and "not read yet" are different states.
   const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   // Overlapping reads resolve out of order; only the newest query may set the list.
   const requestSeqRef = useRef(0);
   const menuAbortRef = useRef<AbortController | null>(null);
@@ -1687,7 +1696,7 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
         .catch((err: unknown) => {
           if (seq !== requestSeqRef.current) return;
           setLoaded(true);
-          setError(`History failed: ${describeBrowserError(err)}`);
+          setError(plainError(err, tr("Couldn't load browsing history.", "방문 기록을 불러오지 못했습니다.")));
         });
     };
     if (!didInitialHistoryLoadRef.current || query.trim().length === 0) {
@@ -1712,9 +1721,7 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
     <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-history">
       <SearchField label="Search history" placeholder="Search history..." value={query} onChange={setQuery} />
       {error ? (
-        <div role="alert" className="px-4 py-1 text-[11px] text-destructive">
-          {error}
-        </div>
+        <ErrorNote error={error} className="px-4 py-1 text-[11px]" />
       ) : null}
       <ul aria-label="History" className="maho-library-manager-list min-h-0 flex-1 overflow-y-auto">
         {loaded && rows.length === 0 ? (

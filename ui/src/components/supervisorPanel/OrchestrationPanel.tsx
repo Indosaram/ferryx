@@ -16,7 +16,9 @@ import {
   type UnifiedSupervisorClient,
 } from "../../lib/unifiedSupervisor";
 import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
+import { plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
 import type { HubMessenger } from "../../lib/supervisorModel";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Backlog } from "./BacklogSection";
 import { Deliveries, DeliveryModes } from "./DeliveriesSection";
 import { SupervisorReconnecting } from "./SupervisorReconnecting";
@@ -126,7 +128,7 @@ export function OrchestrationPanel({
   readonly messengers?: readonly HubMessenger[];
 }) {
   const [view, setView] = useState<OrchestrationView | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [lost, setLost] = useState(false);
   const [pending, setPending] = useState(false);
   // Kept until the next change, so the refetch that follows a stop does not hide it.
@@ -158,12 +160,24 @@ export function OrchestrationPanel({
         }
         const place = refusalPlace(operation);
         if (place) {
-          setRefusal({ ...place, message: result.message });
+          setRefusal({
+            ...place,
+            message: userFacingError(result, { lead: tr("Couldn't update that item.", "항목을 변경하지 못했습니다.") }),
+          });
           // The refusal may be that the item moved on: show it as it is now.
           void call({ op: "view" });
           return;
         }
-        setError(!writes && result.message.startsWith("unknown action") ? ORCHESTRATION_COPY.unsupported : result.message);
+        setError(
+          !writes && (result.code === "UNSUPPORTED" || result.code === "UNKNOWN_ACTION")
+            ? ORCHESTRATION_COPY.unsupported
+            : plainError(
+                result,
+                writes
+                  ? tr("Couldn't update that setting.", "설정을 변경하지 못했습니다.")
+                  : tr("Couldn't load agents.", "에이전트를 불러오지 못했습니다."),
+              ),
+        );
         return;
       }
       const next = parseOrchestration(result.value);
@@ -211,11 +225,15 @@ export function OrchestrationPanel({
       {view?.stoppedAt && view.jobsElsewhere.length > 0 ? (
         <p className="break-words text-status-warning">{`${ORCHESTRATION_COPY.elsewhere} ${view.jobsElsewhere.join(", ")}`}</p>
       ) : null}
-      {unstopped ? <p role="alert" className="break-words text-status-warning">{`Some runs could not be stopped: ${unstopped}`}</p> : null}
+      {unstopped ? (
+        <p role="alert" className="break-words text-status-warning">
+          {tr(`Some runs could not be stopped: ${unstopped}`, `일부 실행을 중지하지 못했습니다: ${unstopped}`)}
+        </p>
+      ) : null}
       {lost ? <SupervisorReconnecting /> : null}
       {error ? (
-        <div role="alert" className="flex flex-wrap items-center gap-2 text-status-warning">
-          <p className="min-w-0 flex-1">{error}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <ErrorNote error={error} className="min-w-0 flex-1 text-status-warning" />
           <button type="button" onClick={() => save({ op: "view" })} className={button}>
             {ORCHESTRATION_COPY.tryAgain}
           </button>
@@ -236,9 +254,11 @@ export function OrchestrationPanel({
                   <ul aria-label={tr(`Parts of ${parent.title}`, `${parent.title}의 하위 작업`)} className="mt-2 flex flex-col gap-2 border-l border-border pl-3">
                     {parent.parts.map((part) => (
                       <li key={part.goalId} data-testid="orchestration-part">
-                        <GoalLines goal={part} label={label} tag={part.role === "review" ? "Review" : part.key} />
+                        <GoalLines goal={part} label={label} tag={part.role === "review" ? tr("Review", "리뷰") : part.key} />
                         {part.writeScope.length > 0 ? (
-                          <p className="truncate text-muted-foreground">{`Changes ${part.writeScope.join(", ")}`}</p>
+                          <p className="truncate text-muted-foreground">
+                            {tr(`Changes ${part.writeScope.join(", ")}`, `변경 범위: ${part.writeScope.join(", ")}`)}
+                          </p>
                         ) : null}
                       </li>
                     ))}
@@ -282,11 +302,16 @@ export function OrchestrationPanel({
             <Rules view={view} save={save} pending={pending} control={control} />
           </Disclosure>
           <Disclosure title={ORCHESTRATION_COPY.usage} touch={touch}>
-            <p className="text-muted-foreground">{`${view.usage.tokensToday.toLocaleString("en-US")} tokens used today.`}</p>
+            <p className="text-muted-foreground">
+              {tr(
+                `${view.usage.tokensToday.toLocaleString("en-US")} tokens used today.`,
+                `오늘 ${view.usage.tokensToday.toLocaleString("ko-KR")} 토큰을 사용했습니다.`,
+              )}
+            </p>
             {(
               [
-                ["goal", "Tokens per goal", view.usage.goalLimit],
-                ["day", "Tokens per day", view.usage.dayLimit],
+                ["goal", tr("Tokens per goal", "목표당 토큰"), view.usage.goalLimit],
+                ["day", tr("Tokens per day", "하루 토큰"), view.usage.dayLimit],
               ] as const
             ).map(([scope, name, value]) => (
               <NumberSetting
@@ -309,7 +334,12 @@ export function OrchestrationPanel({
                     <p className="font-semibold text-foreground">{messenger.id}</p>
                     <p className="text-muted-foreground">
                       {messenger.buttons ? tr("Answers with buttons", "버튼으로 답변") : tr("Answers by number", "번호로 답변")}
-                      {messenger.maxText === null ? "" : `; up to ${messenger.maxText.toLocaleString("en-US")} characters per message`}
+                      {messenger.maxText === null
+                        ? ""
+                        : tr(
+                            `; up to ${messenger.maxText.toLocaleString("en-US")} characters per message`,
+                            `; 메시지당 최대 ${messenger.maxText.toLocaleString("ko-KR")}자`,
+                          )}
                     </p>
                   </li>
                 ))}
@@ -324,12 +354,16 @@ export function OrchestrationPanel({
 
 function CoreLine({ core, label }: { core: OrchestrationView["core"]; label: (id: string) => string }) {
   const name = core.core ? label(core.core) : "";
-  const why = core.reason ?? "no reason reported";
+  const why = core.reason ?? tr("no reason reported", "보고된 이유 없음");
+  const fallbackName = core.fallback ? label(core.fallback) : "";
   const line = {
     none: ORCHESTRATION_COPY.noCore,
-    running: `Core ${name} is running.`,
-    fallback: `Core ${name} is stopped (${why}); the fallback ${core.fallback ? label(core.fallback) : ""} is in use.`,
-    stopped: `Core ${name} is stopped: ${why}`,
+    running: tr(`Core ${name} is running.`, `코어 ${name}이(가) 실행 중입니다.`),
+    fallback: tr(
+      `Core ${name} is stopped (${why}); the fallback ${fallbackName} is in use.`,
+      `코어 ${name}이(가) 중지되어(${why}) 대체 코어 ${fallbackName}을(를) 사용 중입니다.`,
+    ),
+    stopped: tr(`Core ${name} is stopped: ${why}`, `코어 ${name}이(가) 중지되었습니다: ${why}`),
   }[core.state];
   const warning = core.state === "fallback" || core.state === "stopped";
   return (
@@ -344,8 +378,8 @@ function GoalLines({ goal, label, tag }: { goal: OrchestrationGoal; label: (id: 
     words(goal.runState),
     goal.run ? label(goal.run.harnessId) : null,
     goal.run?.accountId || null,
-    goal.run ? `attempt ${goal.run.attempt}` : null,
-    goal.run && goal.run.state !== goal.runState ? `run ${words(goal.run.state)}` : null,
+    goal.run ? tr(`attempt ${goal.run.attempt}`, `${goal.run.attempt}번째 시도`) : null,
+    goal.run && goal.run.state !== goal.runState ? tr(`run ${words(goal.run.state)}`, `실행 ${words(goal.run.state)}`) : null,
   ].filter(Boolean);
   return (
     <div className="min-w-0">
@@ -354,7 +388,11 @@ function GoalLines({ goal, label, tag }: { goal: OrchestrationGoal; label: (id: 
         {goal.title}
       </p>
       <p className="text-muted-foreground">{facts.join(" · ")}</p>
-      {goal.waitingOn.length > 0 ? <p className="text-muted-foreground">{`Waiting for ${goal.waitingOn.join(", ")}`}</p> : null}
+      {goal.waitingOn.length > 0 ? (
+        <p className="text-muted-foreground">
+          {tr(`Waiting for ${goal.waitingOn.join(", ")}`, `대기 대상: ${goal.waitingOn.join(", ")}`)}
+        </p>
+      ) : null}
       {goal.reason ? <p className={cn("break-words", goal.run?.state === "failed" ? "text-status-warning" : "text-muted-foreground")}>{goal.reason}</p> : null}
     </div>
   );
@@ -369,13 +407,13 @@ type SettingsProps = {
 
 function abilities(harness: OrchestrationHarness): string {
   const named = [
-    harness.steer ? "steering" : null,
-    harness.resume ? "resume" : null,
-    harness.images ? "images" : null,
-    harness.mcp ? "MCP tools" : null,
+    harness.steer ? tr("steering", "조향") : null,
+    harness.resume ? tr("resume", "재개") : null,
+    harness.images ? tr("images", "이미지") : null,
+    harness.mcp ? tr("MCP tools", "MCP 도구") : null,
   ].filter(Boolean);
-  const models = harness.models.length > 0 ? `; models: ${harness.models.join(", ")}` : "";
-  return `${named.length > 0 ? `Supports ${named.join(", ")}` : tr("Reports no extra abilities", "추가 기능 없음")}${models}`;
+  const models = harness.models.length > 0 ? tr(`; models: ${harness.models.join(", ")}`, `; 모델: ${harness.models.join(", ")}`) : "";
+  return `${named.length > 0 ? tr(`Supports ${named.join(", ")}`, `지원 기능: ${named.join(", ")}`) : tr("Reports no extra abilities", "추가 기능 없음")}${models}`;
 }
 
 function Harnesses({ view, save, pending, control, button }: SettingsProps & { button: string }) {
@@ -402,18 +440,23 @@ function Harnesses({ view, save, pending, control, button }: SettingsProps & { b
         <option value="" disabled={required && value !== null}>{none}</option>
         {view.harnesses.map((harness) => (
           <option key={harness.id} value={harness.id} disabled={!harness.available}>
-            {harness.available ? harness.label : `${harness.label} (unavailable)`}
+            {harness.available ? harness.label : tr(`${harness.label} (unavailable)`, `${harness.label} (사용 불가)`)}
           </option>
         ))}
         {value && !view.harnesses.some((harness) => harness.id === value) ? (
-          <option value={value}>{`${value} (not registered)`}</option>
+          <option value={value}>{tr(`${value} (not registered)`, `${value} (미등록)`)}</option>
         ) : null}
       </select>
     </label>
   );
   return (
     <>
-      {view.harnessError ? <p role="alert" className="text-status-warning">{view.harnessError}</p> : null}
+      {view.harnessError ? (
+        <ErrorNote
+          error={plainError(view.harnessError, tr("Couldn't check harnesses.", "하네스를 확인하지 못했습니다."))}
+          className="text-status-warning"
+        />
+      ) : null}
       {view.harnesses.length === 0 && !view.harnessError ? <p className="text-muted-foreground">{ORCHESTRATION_COPY.noHarnesses}</p> : null}
       {select(ORCHESTRATION_COPY.core, core, ORCHESTRATION_COPY.notChosen, true, (next) =>
         setCore({ core: next, coreModel: null, ...(next === fallback ? { fallback: null, fallbackModel: null } : {}) }),
@@ -429,10 +472,15 @@ function Harnesses({ view, save, pending, control, button }: SettingsProps & { b
             <p className="font-semibold text-foreground">{harness.label}</p>
             <p className="break-words text-muted-foreground">{abilities(harness)}</p>
             {harness.available ? null : (
-              <p className="break-words text-status-warning">{`Unavailable: ${harness.unavailableReason ?? "no reason reported"}`}</p>
+              <p className="break-words text-status-warning">
+                {tr(
+                  `Unavailable: ${harness.unavailableReason ?? "no reason reported"}`,
+                  `사용 불가: ${harness.unavailableReason ?? "보고된 이유 없음"}`,
+                )}
+              </p>
             )}
             <TextSetting
-              label={`${harness.label} program`}
+              label={tr(`${harness.label} program`, `${harness.label} 프로그램`)}
               placeholder={ORCHESTRATION_COPY.programDefault}
               value={view.bins.find((bin) => bin.harnessId === harness.id)?.path ?? null}
               disabled={pending}
@@ -534,12 +582,21 @@ function Limits({ view, save, pending, control, button, label }: SettingsProps &
   ];
   return (
     <>
-      <p className="text-muted-foreground">Runs at once. A full limit queues the work; it never fails.</p>
+      <p className="text-muted-foreground">
+        {tr(
+          "Runs at once. A full limit queues the work; it never fails.",
+          "동시에 실행할 수 있는 수입니다. 한도가 차면 작업이 실패하지 않고 대기열에 들어갑니다.",
+        )}
+      </p>
       {rows.length === 0 ? <p className="text-muted-foreground">{ORCHESTRATION_COPY.noHarnesses}</p> : null}
       {rows.map((row) => (
         <NumberSetting
           key={`${row.harnessId}\n${row.accountId}`}
-          label={row.accountId ? `${label(row.harnessId)}, account ${row.accountId}` : label(row.harnessId)}
+          label={
+            row.accountId
+              ? tr(`${label(row.harnessId)}, account ${row.accountId}`, `${label(row.harnessId)}, 계정 ${row.accountId}`)
+              : label(row.harnessId)
+          }
           value={view.limits.find((limit) => limit.harnessId === row.harnessId && limit.accountId === row.accountId)?.maxRunning ?? null}
           disabled={pending}
           control={control}

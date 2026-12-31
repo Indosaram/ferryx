@@ -10,9 +10,11 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentType, type ReactElement } from "react";
 import { ExternalLink, RotateCcw, X } from "lucide-react";
 
+import { ErrorNote } from "./ui/ErrorNote";
 import { filePreviewController, type FilePreviewController, type FilePreviewNotice, type FilePreviewState } from "../lib/filePreview";
 import { openPermissionsSystemSettings } from "../lib/tauri";
 import { failureHeadline } from "../lib/filePreviewFailureCopy";
+import { tr } from "../mail/app/i18n/language";
 import type {
   FilePreviewAudioProps,
   FilePreviewHtmlProps,
@@ -137,7 +139,10 @@ function formatBytes(byteLength: number): string {
 function noticeCopy(notice: FilePreviewNotice): string {
   switch (notice.kind) {
     case "child-document-unsupported":
-      return `Linked documents cannot be previewed yet: “${notice.relativePath}” would have to be opened outside this document's capability boundary. Use the external editor action instead.`;
+      return tr(
+        `Linked documents can't be previewed yet: “${notice.relativePath}” can't be opened from inside this preview. Open it externally instead.`,
+        `연결된 문서는 아직 미리 볼 수 없습니다. “${notice.relativePath}” 파일은 이 미리보기 안에서 열 수 없으니 외부에서 열어 주세요.`,
+      );
     default: {
       const unreachable: never = notice.kind;
       return unreachable;
@@ -272,22 +277,40 @@ export function FilePreviewDialog({
             Opening preview…
           </div>
         );
-      case "failed":
+      case "failed": {
+        const headline = failureHeadline(open.failure.reason);
+        const showMessage = Boolean(open.failure.message) && open.failure.message !== headline;
+        const detail = open.errorDetail ?? null;
         return (
           <div
             data-testid="file-preview-failure"
             data-reason={open.failure.reason ?? "unknown"}
             className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center"
           >
-            <p className="text-[13px] font-semibold text-foreground">{failureHeadline(open.failure.reason)}</p>
-            <p className="selectable max-w-prose break-words text-[11px] text-muted-foreground">{open.failure.message}</p>
+            {showMessage ? (
+              <>
+                <p className="text-[13px] font-semibold text-foreground">{headline}</p>
+                <ErrorNote
+                  error={{ text: open.failure.message, detail }}
+                  className="selectable max-w-prose text-[11px] text-muted-foreground"
+                />
+              </>
+            ) : (
+              <ErrorNote
+                error={{ text: headline, detail }}
+                className="selectable max-w-prose text-[13px] font-semibold text-foreground"
+              />
+            )}
             {open.failure.details?.fullDiskAccessRequired === true ? (
               <div
                 data-testid="file-preview-fda-explainer"
                 className="flex max-w-prose flex-col items-center gap-2 rounded-md border border-border bg-muted/20 px-4 py-3"
               >
                 <p className="text-[12px] text-foreground">
-                  macOS blocked this read because the file is in a protected folder. Turn on Full Disk Access for Ferryx, then reload.
+                  {tr(
+                    "macOS blocked this read because the file is in a protected folder. Turn on Full Disk Access for Ferryx, then reload.",
+                    "파일이 보호된 폴더에 있어 macOS가 읽기를 차단했습니다. Ferryx의 전체 디스크 접근 권한을 켠 뒤 새로 고치세요.",
+                  )}
                 </p>
                 <button
                   type="button"
@@ -313,6 +336,7 @@ export function FilePreviewDialog({
             </div>
           </div>
         );
+      }
       case "ready": {
         const kind = open.payload.kind;
         if (kind === "text" || kind === "markdown") {

@@ -123,6 +123,8 @@ const RemoteBrowserPane = lazy(() =>
 );
 import { MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
 import { toast } from "../../ui/sonner";
+import { toastError } from "../../../lib/toastError";
+import { tr } from "../../../mail/app/i18n/language";
 import { BrowserModeCanvas } from "./BrowserModeCanvas";
 import {
   MahoAgentControlledBanner,
@@ -921,7 +923,7 @@ export function useMahoBrowserShell({
         return;
       }
       if (tab.suspended) {
-        void activateMahoTab(store, browserId).catch(() => toast.error("Could not restore tab"));
+        void activateMahoTab(store, browserId).catch((error: unknown) => toastError(error, tr("Couldn't restore the tab.", "탭을 복원하지 못했습니다.")));
         return;
       }
       landOnMahoTab(store, browserId);
@@ -951,7 +953,7 @@ export function useMahoBrowserShell({
     (agentTab: BrowserAgentTab) => {
       const kept = store.keepAgentTab(agentTab.tabId);
       if (!kept.ok) {
-        toast.error("Could not keep agent tab");
+        toast.error(tr("Couldn't keep the agent tab.", "에이전트 탭을 유지하지 못했습니다."));
         return;
       }
       if (kept.value.pageState) {
@@ -980,7 +982,7 @@ export function useMahoBrowserShell({
       const tab = store.getState().tabs[browserId];
       if (!tab) return;
       if (tab.private || isPrivateBrowserProfileId(tab.profileId)) {
-        toast.error("Private browsing profiles cannot send logins to another machine");
+        toast.error(tr("Private browsing profiles cannot send logins to another machine", "프라이빗 브라우징 프로필에서는 다른 컴퓨터로 로그인을 보낼 수 없습니다."));
         return;
       }
       const liveBrowserId = tab.liveBrowserId ?? browserId;
@@ -1116,7 +1118,7 @@ export function useMahoBrowserShell({
 
   const retrySession = useCallback(
     (browserId: string) => {
-      void activateMahoTab(store, browserId).catch(() => toast.error("Could not restore tab"));
+      void activateMahoTab(store, browserId).catch((error: unknown) => toastError(error, tr("Couldn't restore the tab.", "탭을 복원하지 못했습니다.")));
     },
     [store],
   );
@@ -1128,7 +1130,7 @@ export function useMahoBrowserShell({
       if (tab && tabNeedsSession(tab)) {
         void activateMahoTab(store, browserId)
           .then(() => onRevealBrowser?.(browserId))
-          .catch(() => toast.error("Could not restore tab"));
+          .catch((error: unknown) => toastError(error, tr("Couldn't restore the tab.", "탭을 복원하지 못했습니다.")));
         return;
       }
       activateTab(browserId);
@@ -1141,7 +1143,7 @@ export function useMahoBrowserShell({
   useEffect(() => onBrowserAgentAction(({ browserId, action }) => {
     if (action === "detach") {
       void detachAgentFromBrowserTab(browserId).then((result) => {
-        if (!result.ok) toast.error(`${result.code}: ${result.message}`);
+        if (!result.ok) toastError(result, tr("Couldn't detach the agent from this tab.", "이 탭에서 에이전트를 분리하지 못했습니다."));
       });
       return;
     }
@@ -1162,7 +1164,7 @@ export function useMahoBrowserShell({
       for (const browserId of Object.keys(browserAgentAttachments.get())) {
         if (tabs[browserId]) continue;
         void detachAgentFromBrowserTab(browserId).then((result) => {
-          if (!result.ok) toast.error(`${result.code}: ${result.message}`);
+          if (!result.ok) toastError(result, tr("Couldn't detach the agent from this tab.", "이 탭에서 에이전트를 분리하지 못했습니다."));
         });
       }
     };

@@ -15,7 +15,7 @@ import { assignSessionsToWorktrees, listedWorktreeSessions, RemoteSidebar } from
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
-import { userFacingError } from "./userFacingError";
+import { userFacingError } from "../lib/userFacingError";
 
 const ROWS = [{ workspaceId: "ws-ferryx", slug: "main", label: "main", projectLabel: "ferryx" }];
 

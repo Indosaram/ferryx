@@ -25,6 +25,8 @@ import { buildPanelView } from "../../lib/supervisorPanel/model";
 import { backendSessionIdOf, hostIdOf } from "../../lib/supervisorPanel/sessionAttention";
 import { type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
 import { dispatchAttentionAction } from "../../lib/tauri";
+import { userFacingError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { requestOpenMailEmail } from "../../mail/shellTransport";
 import { PromptActionControls, type PromptActionRespondResult } from "../notification/PromptActionControls";
 import { LiveDecision } from "../supervisorPanel/LiveDecision";
@@ -67,18 +69,12 @@ function nextMorning0900Ms(nowMs: number): number {
 function toPromptActionRespondError(
   error: unknown,
 ): Extract<PromptActionRespondResult, { readonly ok: false }> {
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof error === "object" &&
-          error !== null &&
-          "message" in error &&
-          typeof (error as { message?: unknown }).message === "string"
-        ? (error as { message: string }).message
-        : String(error);
   return {
     ok: false,
-    error: { reason: "ipcError", message: message || "Could not submit action." },
+    error: {
+      reason: "ipcError",
+      message: userFacingError(error, { lead: tr("Couldn't send that response.", "응답을 보내지 못했습니다.") }),
+    },
   };
 }
 

@@ -212,7 +212,7 @@ export function useMailClient(onError?: (message: string) => void) {
 
   const reportError = useCallback(
     (fallbackMessage: string, err: unknown) => {
-      const message = err instanceof Error ? err.message : fallbackMessage;
+      const message = mailErrorMessage(err, fallbackMessage);
       setError(message);
       onErrorRef.current?.(message);
     },

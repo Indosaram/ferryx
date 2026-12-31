@@ -2,7 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Copy, Eye, EyeOff, KeyRound, Pencil, Trash2 } from "lucide-react";
 
 import { extractBrowserErrorCode } from "../../lib/browserTauri";
-import { describeBrowserError, VAULT_UNAVAILABLE_CODE, VAULT_UNAVAILABLE_TEXT } from "../../lib/browserErrorText";
+import {
+  browserErrorText,
+  isRawBrowserErrorCode,
+  VAULT_UNAVAILABLE_CODE,
+  VAULT_UNAVAILABLE_TEXT,
+} from "../../lib/browserErrorText";
 import {
   deleteVaultItem,
   generateVaultPassword,
@@ -15,14 +20,28 @@ import {
   type VaultStatus,
 } from "../../lib/browserVault";
 import { copyTextToClipboard } from "../../lib/clipboard";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
-import { AlertText, MicroButton, SettingsGroup } from "./primitives";
+import { MicroButton, SettingsGroup } from "./primitives";
 
 const MIN_LENGTH = 8;
 const MAX_LENGTH = 128;
 const DEFAULT_LENGTH = 20;
 const SEARCH_DEBOUNCE_MS = 150;
 const PASSWORD_PAGE_SIZE = 50;
+
+function vaultError(failure: unknown, lead: string): PlainError {
+  const code = extractBrowserErrorCode(failure);
+  if (isRawBrowserErrorCode(code) && code !== "INTERNAL_ERROR" && code !== "UNKNOWN_ERROR") {
+    const text = browserErrorText(code);
+    if (text !== "Something went wrong.") {
+      return { text, detail: errorDetail(failure) };
+    }
+  }
+  return plainError(failure, lead);
+}
 
 /** Lists, edits and deletes the browser logins saved for this machine. */
 export function BrowserPasswordsGroup() {
@@ -35,13 +54,13 @@ export function BrowserPasswordsGroup() {
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const [draftUsername, setDraftUsername] = useState("");
   const [draftPassword, setDraftPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [length, setLength] = useState(String(DEFAULT_LENGTH));
   const [generated, setGenerated] = useState<GeneratedPassword | null>(null);
   const listSeq = useRef(0);
   const searchTimerRef = useRef<number | null>(null);
 
-  const fail = useCallback((failure: unknown) => setError(describeBrowserError(failure)), []);
+  const fail = useCallback((failure: unknown, lead: string) => setError(vaultError(failure, lead)), []);
 
   const refresh = useCallback(
     (text: string) => {
@@ -55,7 +74,9 @@ export function BrowserPasswordsGroup() {
           setError(null);
         },
         (failure: unknown) => {
-          if (seq === listSeq.current) fail(failure);
+          if (seq === listSeq.current) {
+            fail(failure, tr("Couldn't load saved passwords.", "저장된 비밀번호를 불러오지 못했습니다."));
+          }
         },
       );
     },
@@ -86,7 +107,8 @@ export function BrowserPasswordsGroup() {
       (failure: unknown) => {
         if (!cancelled) {
           const errorCode = extractBrowserErrorCode(failure);
-          setStatus({ available: false, backend: "unsupported", error: describeBrowserError(failure), errorCode });
+          const detail = errorDetail(failure);
+          setStatus({ available: false, backend: "unsupported", error: detail ?? undefined, errorCode });
         }
       },
     );
@@ -113,14 +135,22 @@ export function BrowserPasswordsGroup() {
       return;
     }
     setError(null);
-    void revealVaultPassword(id).then((password) => setRevealed((prev) => ({ ...prev, [id]: password })), fail);
+    void revealVaultPassword(id).then(
+      (password) => setRevealed((prev) => ({ ...prev, [id]: password })),
+      (failure: unknown) => fail(failure, tr("Couldn't show that password.", "비밀번호를 표시하지 못했습니다.")),
+    );
   };
 
   const copyPassword = (id: string) => {
     setError(null);
-    void revealVaultPassword(id).then(async (password) => {
-      if (!(await copyTextToClipboard(password))) setError("CLIPBOARD_UNAVAILABLE");
-    }, fail);
+    void revealVaultPassword(id).then(
+      async (password) => {
+        if (!(await copyTextToClipboard(password))) {
+          setError(tr("Couldn't copy to the clipboard.", "클립보드에 복사하지 못했습니다."));
+        }
+      },
+      (failure: unknown) => fail(failure, tr("Couldn't copy that password.", "비밀번호를 복사하지 못했습니다.")),
+    );
   };
 
   const startEdit = (item: VaultItemSummary) => {
@@ -132,21 +162,27 @@ export function BrowserPasswordsGroup() {
 
   const saveEdit = (id: string) => {
     setError(null);
-    void updateVaultItem(id, draftUsername, draftPassword || null).then((updated) => {
-      setItems((prev) => prev.map((item) => (item.id === id ? updated : item)));
-      setRevealed(({ [id]: _stale, ...rest }) => rest);
-      setEditingId(null);
-    }, fail);
+    void updateVaultItem(id, draftUsername, draftPassword || null).then(
+      (updated) => {
+        setItems((prev) => prev.map((item) => (item.id === id ? updated : item)));
+        setRevealed(({ [id]: _stale, ...rest }) => rest);
+        setEditingId(null);
+      },
+      (failure: unknown) => fail(failure, tr("Couldn't save changes to that login.", "로그인 변경 사항을 저장하지 못했습니다.")),
+    );
   };
 
   const remove = (id: string) => {
     setError(null);
-    void deleteVaultItem(id).then(() => {
-      setItems((prev) => prev.filter((item) => item.id !== id));
-      setRevealed(({ [id]: _removed, ...rest }) => rest);
-      setConfirmingDeleteId((prev) => (prev === id ? null : prev));
-      if (editingId === id) setEditingId(null);
-    }, fail);
+    void deleteVaultItem(id).then(
+      () => {
+        setItems((prev) => prev.filter((item) => item.id !== id));
+        setRevealed(({ [id]: _removed, ...rest }) => rest);
+        setConfirmingDeleteId((prev) => (prev === id ? null : prev));
+        if (editingId === id) setEditingId(null);
+      },
+      (failure: unknown) => fail(failure, tr("Couldn't delete that saved login.", "저장된 로그인을 삭제하지 못했습니다.")),
+    );
   };
 
   const generate = () => {
@@ -154,17 +190,26 @@ export function BrowserPasswordsGroup() {
     const clamped = Number.isFinite(parsed) ? Math.min(MAX_LENGTH, Math.max(MIN_LENGTH, parsed)) : DEFAULT_LENGTH;
     setLength(String(clamped));
     setError(null);
-    void generateVaultPassword({ length: clamped }).then(setGenerated, fail);
+    void generateVaultPassword({ length: clamped }).then(
+      setGenerated,
+      (failure: unknown) => fail(failure, tr("Couldn't generate a password.", "비밀번호를 생성하지 못했습니다.")),
+    );
   };
+
+  const unavailableError = vaultError(
+    { code: status.errorCode, message: status.error },
+    tr("Couldn't open saved passwords.", "저장된 비밀번호를 열지 못했습니다."),
+  );
 
   const unavailableNotice = noKeyring ? (
     <div role="status" data-testid="vault-unavailable" className="text-[13px] text-muted-foreground">
-      {VAULT_UNAVAILABLE_TEXT}
+      {tr(
+        VAULT_UNAVAILABLE_TEXT,
+        "저장된 비밀번호를 사용하려면 시스템 키링(키체인, 자격 증명 관리자 또는 Secret Service/KWallet)이 필요합니다. 이 세션에서는 사용할 수 없습니다.",
+      )}
     </div>
   ) : (
-    <AlertText data-testid="vault-unavailable">
-      {status.error}
-    </AlertText>
+    <ErrorNote error={unavailableError} className="text-[13px]" data-testid="vault-unavailable" />
   );
 
   const visibleItems = items.length > visibleLimit ? items.slice(0, visibleLimit) : items;
@@ -353,7 +398,7 @@ export function BrowserPasswordsGroup() {
                 variant="outline"
                 onClick={() => {
                   void copyTextToClipboard(generated.password).then((ok) => {
-                    if (!ok) setError("CLIPBOARD_UNAVAILABLE");
+                    if (!ok) setError(tr("Couldn't copy to the clipboard.", "클립보드에 복사하지 못했습니다."));
                   });
                 }}
                 className="gap-1"
@@ -366,9 +411,7 @@ export function BrowserPasswordsGroup() {
         </div>
 
         {error ? (
-          <AlertText>
-            {error}
-          </AlertText>
+          <ErrorNote error={error} className="text-[13px]" />
         ) : null}
       </div>
   );

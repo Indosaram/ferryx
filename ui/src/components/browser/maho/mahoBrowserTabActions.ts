@@ -7,6 +7,7 @@
 
 import { toast } from "sonner";
 import { browserErrorText } from "../../../lib/browserErrorText";
+import { tr } from "../../../mail/app/i18n/language";
 import { closeBrowser } from "../../../lib/browserTauri";
 import { browserTabNavigation } from "../../../lib/browserTabNavigation";
 import { sharedClosedTabStack, type ClosedBrowserTab } from "../../../lib/closedTabStack";
@@ -131,7 +132,9 @@ export function tabNeedsSession(tab: BrowserStoreTab): boolean {
 
 /** What an errored row or tile tells the person (tooltip and accessible description), or null. */
 export function tabErrorText(tab: BrowserStoreTab): string | null {
-  return tab.hydrationError ? `${browserErrorText(tab.hydrationError)} Open the tab to retry.` : null;
+  return tab.hydrationError
+    ? `${browserErrorText(tab.hydrationError)} ${tr("Open the tab to retry.", "다시 시도하려면 탭을 여세요.")}`
+    : null;
 }
 
 export async function activateMahoTab(store: BrowserStore, browserId: string, onActivate?: (id: string) => void): Promise<void> {
@@ -174,7 +177,9 @@ export const FAVORITE_LIMIT_MESSAGE = "Favorites are full (12 max). Unpin a tile
 export function addTabToFavorites(store: BrowserStore, browserId: string): boolean {
   const result = store.moveTab(browserId, { section: "favorite", folderId: null });
   if (result.ok) return true;
-  if (result.error === "favorite-limit") toast.error(FAVORITE_LIMIT_MESSAGE);
+  if (result.error === "favorite-limit") {
+    toast.error(tr(FAVORITE_LIMIT_MESSAGE, "즐겨찾기가 가득 찼습니다(최대 12개). 자리를 만들려면 타일 고정을 해제하세요."));
+  }
   return false;
 }
 
@@ -309,6 +314,8 @@ export function applyMahoDrop(store: BrowserStore, active: MahoDropTarget, over:
     index,
   });
   if (result.ok) return true;
-  if (result.error === "favorite-limit") toast.error(FAVORITE_LIMIT_MESSAGE);
+  if (result.error === "favorite-limit") {
+    toast.error(tr(FAVORITE_LIMIT_MESSAGE, "즐겨찾기가 가득 찼습니다(최대 12개). 자리를 만들려면 타일 고정을 해제하세요."));
+  }
   return false;
 }

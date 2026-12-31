@@ -1,7 +1,10 @@
 import { AlertCircle, CheckCircle2, Clock, Loader2, RotateCw } from "lucide-react";
 
 import { cn } from "../../lib/cn";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import type { CronRun } from "./cronClient";
 
 export interface CronRunHistoryProps {
@@ -9,7 +12,7 @@ export interface CronRunHistoryProps {
   readonly jobLabel?: string;
   readonly runs: readonly CronRun[];
   readonly loading: boolean;
-  readonly error: string | null;
+  readonly error: PlainError | string | null;
   readonly onRefresh?: () => void;
 }
 
@@ -80,11 +83,7 @@ export function CronRunHistory({
         ) : null}
       </div>
 
-      {error ? (
-        <p role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
-      ) : null}
+      {error ? <ErrorNote error={error} /> : null}
 
       {loading && runs.length === 0 ? (
         <div role="status" className="flex items-center gap-2 py-3 text-xs text-muted-foreground">
@@ -125,7 +124,7 @@ export function CronRunHistory({
                   ) : null}
                 </div>
                 {run.error ? (
-                  <p className="text-xs text-destructive">{run.error}</p>
+                  <ErrorNote error={plainError(run.error, tr("This run failed.", "이 실행에 실패했습니다."))} />
                 ) : null}
               </li>
             );

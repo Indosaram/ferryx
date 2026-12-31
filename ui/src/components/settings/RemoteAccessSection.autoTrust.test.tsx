@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const getRemoteStatus = vi.fn();
 const listRemoteDevices = vi.fn();
@@ -133,7 +133,9 @@ describe("RemoteAccessSection automatic direct trust", () => {
       fireEvent.click(toggle);
     });
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("settings store unwritable");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't update automatic trust.");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("settings store unwritable");
     expect(toggle).toBeChecked();
   });
 });

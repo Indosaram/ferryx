@@ -79,7 +79,8 @@ import { laneOwnerLookup, laneOwnersOf, selfMachineId as defaultSelfMachineId } 
 import { ACCOUNT_SESSION_CHANGED_EVENT, getStoredAccountSessionToken } from "../remote/accountSession";
 import { isPrimaryWindow } from "../lib/windowIdentity";
 import { remoteHostStore } from "./remoteHostStore";
-import { toast } from "../components/ui/sonner";
+import { toastError } from "../lib/toastError";
+import { tr } from "../mail/app/i18n/language";
 import type {
   AgentProviderSession,
   AgentBlockedKind,
@@ -1198,7 +1199,7 @@ export type WorkspaceAction =
       live: import("./workspaceRestore").LocalLiveSessionMap | null;
     }
   | { type: "SESSION_REMOTE_STATUS"; status: import("../lib/types").SshRecoveryStatus; daemonEpoch?: string | null }
-  /** SSH auto recovery stopped dialing this backend after `SSH_AUTO_RETRY_LIMIT` attempts, or resumed. */
+  /** SSH auto recovery slowed down to capped background retries after `SSH_AUTO_RETRY_LIMIT` attempts, or resumed. */
   | { type: "SESSION_REMOTE_RECOVERY_PAUSED"; backendSessionId: string; paused: boolean }
   /** What became of the last session of an SSH pane that was restored without a running one. */
   | { type: "LAST_SESSION_ANSWERED"; sessionId: string; lastBackendSessionId: string; answer: Exclude<LastSessionAnswer["kind"], "running"> }
@@ -2717,7 +2718,7 @@ function useWorkspaceStoreCore({
             reconnectLifecycle: "failed",
             reconnectError: {
               code: "SPAWN_ATTEMPT_TIMEOUT",
-              message: "Shell startup requires reconciliation. Retry the original request.",
+              message: tr("Couldn't confirm that the shell started. Try again.", "셸이 시작되었는지 확인하지 못했습니다. 다시 시도하세요."),
               details: { delivery: "ambiguous" },
             },
           },
@@ -2803,7 +2804,7 @@ function useWorkspaceStoreCore({
                   type: "SESSION_BACKEND_UNAVAILABLE",
                   sessionId,
                   backendSessionId: null,
-                  reason: entry.error ?? "Terminal spawn failed",
+                  reason: spawnFailureReason(toIpcError(entry.error ?? "Terminal spawn failed")),
                 }, workspaceId);
                 continue;
               }
@@ -3501,7 +3502,10 @@ function useWorkspaceStoreCore({
   // The daemon sends a close again when an unreachable owner returns; only a refusal comes back.
   useEffect(() => {
     const listening = onPairedCloseRefused((reason) => {
-      toast.error(`The session could not be closed and is shown again: ${reason}`);
+      toastError(
+        reason,
+        tr("Couldn't close the session, so it's shown again.", "세션을 닫지 못해 다시 표시합니다."),
+      );
     });
     return () => {
       void listening.then((unlisten) => unlisten());
@@ -3875,7 +3879,7 @@ function useWorkspaceStoreCore({
         .writePinTabs({ worktreeKey: key, workspaceId, path: row.path, pinnedTabs: foldTabPin(state.lanePinnedTabs?.[key] ?? [], tabId, pinned) })
         .catch((error: unknown) => {
           console.error("Lane pin write failed; the pin is not durable until the next successful write.", error);
-          toast.error("Could not save the tab pin. Try again.");
+          toastError(error, tr("Couldn't save the tab pin.", "탭 고정을 저장하지 못했습니다."));
         });
     },
     [dispatch],
@@ -4042,7 +4046,10 @@ function useWorkspaceStoreCore({
       console.error("Lane lifecycle read failed.", error);
       if (!laneReadErrorNotifiedRef.current) {
         laneReadErrorNotifiedRef.current = true;
-        toast.error("Could not load lane state. Local sidebar order is retained.");
+        toastError(
+          error,
+          tr("Couldn't load lane state. Keeping the local sidebar order.", "레인 상태를 불러오지 못해 로컬 사이드바 순서를 유지합니다."),
+        );
       }
     } finally {
       laneListingsInFlightRef.current -= 1;
@@ -4091,7 +4098,10 @@ function useWorkspaceStoreCore({
         laneRevisionsRef.current = stateRef.current.laneRevisions ?? {};
       } catch (error) {
         console.error("Lane lifecycle write failed.", error);
-        toast.error("Could not save the lane change. Reloading saved state.");
+        toastError(
+          error,
+          tr("Couldn't save the lane change. Reloading saved state.", "레인 변경 사항을 저장하지 못해 저장된 상태를 다시 불러옵니다."),
+        );
         // The server refused (a raced window) or is unreachable: drop the pending entry so the
         // row shows the server's truth again instead of a change that never landed.
         dispatch({ type: "CANCEL_LANE_LIFECYCLE", worktreeKey });
@@ -6637,7 +6647,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
                 remoteGeneration: null,
                 remoteFailure: {
                   kind: "network",
-                  message: action.reason ?? "Failed to connect terminal",
+                  message: action.reason ?? tr("Couldn't connect to the terminal.", "터미널에 연결하지 못했습니다."),
                 },
                 reconnectLifecycle: action.outcome === "blocked" ? "failed" : (session.reconnectLifecycle ?? "idle"),
                 backendUnavailableReason: action.reason ?? null,
@@ -6694,7 +6704,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
                 remoteGeneration: null,
                 remoteFailure: {
                   kind: "network",
-                  message: action.reason ?? "Failed to connect terminal",
+                  message: action.reason ?? tr("Couldn't connect to the terminal.", "터미널에 연결하지 못했습니다."),
                 },
                 reconnectLifecycle: session.reconnectLifecycle ?? "idle",
                 backendUnavailableReason: action.reason ?? null,
@@ -8116,7 +8126,10 @@ async function refusedClose(close: Promise<void>, onLateRefusal: (error: unknown
 }
 
 function showCloseError(error: unknown) {
-  toast.error(`Could not close the session, it may still be running: ${toIpcError(error).message}`);
+  toastError(
+    error,
+    tr("Couldn't close the session; it may still be running.", "세션을 닫지 못했습니다. 아직 실행 중일 수 있습니다."),
+  );
 }
 
 async function closeBackendSession(

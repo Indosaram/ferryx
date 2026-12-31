@@ -9,16 +9,28 @@ import {
   type MachineRequestView,
 } from "../../../remote/accountSession";
 import { Button } from "../../ui/button";
+import { localized, tr } from "../../../mail/app/i18n/language";
 
-const APPROVAL_ERROR_MESSAGES: Record<string, string> = {
-  [MACHINE_REQUEST_FOREIGN_ACCOUNT]: "This request is addressed to a different Ferryx account. Sign in with the email the machine asked for.",
-  [MACHINE_REQUEST_DECIDED]: "This request was already approved or denied.",
-  [MACHINE_REQUEST_EXPIRED]: "This request expired. Run ferryx-cli up on the machine again to get a new code.",
-  [ACCOUNT_MACHINE_CLAIMED]: "This machine already belongs to another Ferryx account.",
-  [PLAN_LIMIT_REACHED]: "Your plan's machine limit is reached. Remove a machine or upgrade, then approve again.",
-  UNAUTHORIZED: "Your account session expired. Sign in again.",
-  RATE_LIMITED: "Too many attempts. Wait a minute and try again.",
-};
+const APPROVAL_ERROR_MESSAGES: Record<string, string> = localized({
+  en: {
+    [MACHINE_REQUEST_FOREIGN_ACCOUNT]: "This request is addressed to a different Ferryx account. Sign in with the email the machine asked for.",
+    [MACHINE_REQUEST_DECIDED]: "This request was already approved or denied.",
+    [MACHINE_REQUEST_EXPIRED]: "This request expired. Run ferryx-cli up on the machine again to get a new code.",
+    [ACCOUNT_MACHINE_CLAIMED]: "This machine already belongs to another Ferryx account.",
+    [PLAN_LIMIT_REACHED]: "Your plan's machine limit is reached. Remove a machine or upgrade, then approve again.",
+    UNAUTHORIZED: "Your account session expired. Sign in again.",
+    RATE_LIMITED: "Too many attempts. Wait a minute and try again.",
+  },
+  ko: {
+    [MACHINE_REQUEST_FOREIGN_ACCOUNT]: "이 요청은 다른 Ferryx 계정으로 전송되었습니다. 컴퓨터가 요청한 이메일로 로그인하세요.",
+    [MACHINE_REQUEST_DECIDED]: "이 요청은 이미 승인되었거나 거부되었습니다.",
+    [MACHINE_REQUEST_EXPIRED]: "이 요청이 만료되었습니다. 그 컴퓨터에서 ferryx-cli up을 다시 실행해 새 코드를 받으세요.",
+    [ACCOUNT_MACHINE_CLAIMED]: "이 컴퓨터는 이미 다른 Ferryx 계정에 연결되어 있습니다.",
+    [PLAN_LIMIT_REACHED]: "요금제의 컴퓨터 한도에 도달했습니다. 컴퓨터를 제거하거나 요금제를 업그레이드한 뒤 다시 승인하세요.",
+    UNAUTHORIZED: "계정 세션이 만료되었습니다. 다시 로그인하세요.",
+    RATE_LIMITED: "시도 횟수가 너무 많습니다. 잠시 기다린 뒤 다시 시도하세요.",
+  },
+});
 
 /** Maps a structured account error to an approval message by its code; never by message text.
  *  Unknown codes get a generic sentence: raw server strings and bare codes never reach the screen. */
@@ -27,9 +39,15 @@ export function machineApprovalErrorMessage(err: unknown): string {
     const typed = err as { code: string };
     const known = APPROVAL_ERROR_MESSAGES[typed.code];
     if (known) return known;
-    return "The request could not be completed. Check the code and try again.";
+    return tr(
+      "The request could not be completed. Check the code and try again.",
+      "요청을 완료하지 못했습니다. 코드를 확인하고 다시 시도하세요.",
+    );
   }
-  return "The request could not be completed. Check the code and try again.";
+  return tr(
+    "The request could not be completed. Check the code and try again.",
+    "요청을 완료하지 못했습니다. 코드를 확인하고 다시 시도하세요.",
+  );
 }
 
 /** Error codes after which neither decision can succeed, so both buttons stay disabled. */

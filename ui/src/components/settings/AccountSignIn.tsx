@@ -9,7 +9,10 @@ import {
   storeAccountSessionToken,
 } from "../../remote/accountSession";
 import { DEFAULT_RELAY_ORIGIN } from "../../lib/pairedHostInventory";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
+import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 
@@ -45,6 +48,53 @@ export function loginCodeFromInput(input: string): string {
   }
 }
 
+function readErrorCode(err: unknown): string | null {
+  if (err instanceof AccountSessionError) return err.code;
+  if (
+    err &&
+    typeof err === "object" &&
+    "code" in err &&
+    typeof (err as { code: unknown }).code === "string"
+  ) {
+    return (err as { code: string }).code;
+  }
+  return null;
+}
+
+function signInPlainError(err: unknown, lead: string): { code: string | null; error: PlainError } {
+  const code = readErrorCode(err);
+  if (
+    code === "EXPIRED" ||
+    code === "LOGIN_HANDLE_INVALID" ||
+    code === "LOGIN_CODE_EXPIRED" ||
+    code === "LOGIN_CODE_EXPIRED_OR_UNKNOWN"
+  ) {
+    return {
+      code,
+      error: {
+        text: tr(
+          "That sign-in link has expired or is no longer valid. Request a new link and try again.",
+          "로그인 링크가 만료되었거나 더 이상 유효하지 않습니다. 새 링크를 요청해 다시 시도하세요.",
+        ),
+        detail: errorDetail(err),
+      },
+    };
+  }
+  if (code === "LOGIN_CODE_USED") {
+    return {
+      code,
+      error: {
+        text: tr(
+          "That sign-in link has already been used. Request a new link to sign in.",
+          "이미 사용된 로그인 링크입니다. 로그인하려면 새 링크를 요청하세요.",
+        ),
+        detail: errorDetail(err),
+      },
+    };
+  }
+  return { code, error: plainError(err, lead) };
+}
+
 export function AccountSignIn({
   origin = DEFAULT_RELAY_ORIGIN,
   onSignIn,
@@ -56,7 +106,7 @@ export function AccountSignIn({
   /** The address the pending link went to, so an expired link can be resent without retyping it. */
   const [requestedEmail, setRequestedEmail] = useState("");
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
 
@@ -94,7 +144,12 @@ export function AccountSignIn({
       if (Date.now() - startTime >= LOGIN_POLL_TIMEOUT_MS) {
         stopPolling();
         if (!isMountedRef.current) return;
-        setError("The sign-in link has expired. Please request a new link.");
+        setError(
+          tr(
+            "The sign-in link has expired. Please request a new link.",
+            "로그인 링크가 만료되었습니다. 새 링크를 요청해 주세요.",
+          ),
+        );
         setErrorCode("EXPIRED");
         setInfoMessage(null);
         return;
@@ -119,23 +174,12 @@ export function AccountSignIn({
         // consumed server-side once the user opened the magic link.
         if (isTerminalLoginPollError(err)) {
           stopPolling();
-          if (err instanceof AccountSessionError) {
-            setErrorCode(err.code);
-            setError(err.message);
-          } else if (
-            err &&
-            typeof err === "object" &&
-            "code" in err &&
-            typeof (err as { code: string }).code === "string"
-          ) {
-            const typed = err as { code: string; message?: string };
-            setErrorCode(typed.code);
-            setError(typed.message || typed.code);
-          } else if (err instanceof Error) {
-            setError(err.message);
-          } else {
-            setError("Failed to check sign-in status");
-          }
+          const { code: nextCode, error: nextError } = signInPlainError(
+            err,
+            tr("Couldn't check sign-in status.", "로그인 상태를 확인하지 못했습니다."),
+          );
+          setErrorCode(nextCode);
+          setError(nextError);
         }
         // Transient errors do NOT stop polling and do NOT set error state,
         // preserving infoMessage so the automatic sign-in status remains visible.
@@ -177,23 +221,12 @@ export function AccountSignIn({
           onSignIn?.(res.token, res.email);
         })
         .catch((err: unknown) => {
-          if (err instanceof AccountSessionError) {
-            setErrorCode(err.code);
-            setError(err.message);
-          } else if (
-            err &&
-            typeof err === "object" &&
-            "code" in err &&
-            typeof (err as { code: string }).code === "string"
-          ) {
-            const typed = err as { code: string; message?: string };
-            setErrorCode(typed.code);
-            setError(typed.message || typed.code);
-          } else if (err instanceof Error) {
-            setError(err.message);
-          } else {
-            setError("Failed to consume magic link token");
-          }
+          const { code: nextCode, error: nextError } = signInPlainError(
+            err,
+            tr("Couldn't sign in with that link.", "그 링크로 로그인하지 못했습니다."),
+          );
+          setErrorCode(nextCode);
+          setError(nextError);
           if (window.history && typeof window.history.replaceState === "function") {
             window.history.replaceState(null, "", window.location.pathname);
           }
@@ -219,23 +252,12 @@ export function AccountSignIn({
       );
       startPolling(res.loginHandle);
     } catch (err: unknown) {
-      if (err instanceof AccountSessionError) {
-        setErrorCode(err.code);
-        setError(err.message);
-      } else if (
-        err &&
-        typeof err === "object" &&
-        "code" in err &&
-        typeof (err as { code: string }).code === "string"
-      ) {
-        const typed = err as { code: string; message?: string };
-        setErrorCode(typed.code);
-        setError(typed.message || typed.code);
-      } else if (err instanceof Error) {
-        setError(err.message);
-      } else {
-        setError("Failed to request magic link");
-      }
+      const { code: nextCode, error: nextError } = signInPlainError(
+        err,
+        tr("Couldn't send the sign-in link.", "로그인 링크를 보내지 못했습니다."),
+      );
+      setErrorCode(nextCode);
+      setError(nextError);
     } finally {
       setLoading(false);
     }
@@ -262,23 +284,12 @@ export function AccountSignIn({
       storeAccountSessionToken(res.token, origin);
       onSignIn?.(res.token, res.email);
     } catch (err: unknown) {
-      if (err instanceof AccountSessionError) {
-        setErrorCode(err.code);
-        setError(err.message);
-      } else if (
-        err &&
-        typeof err === "object" &&
-        "code" in err &&
-        typeof (err as { code: string }).code === "string"
-      ) {
-        const typed = err as { code: string; message?: string };
-        setErrorCode(typed.code);
-        setError(typed.message || typed.code);
-      } else if (err instanceof Error) {
-        setError(err.message);
-      } else {
-        setError("Invalid or expired sign-in code");
-      }
+      const { code: nextCode, error: nextError } = signInPlainError(
+        err,
+        tr("Couldn't sign in with that link.", "그 링크로 로그인하지 못했습니다."),
+      );
+      setErrorCode(nextCode);
+      setError(nextError);
     } finally {
       setLoading(false);
     }
@@ -305,13 +316,12 @@ export function AccountSignIn({
 
       {error ? (
         <div
-          role="alert"
           data-testid="account-signin-error"
           data-code={errorCode ?? undefined}
-          className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[13px] text-destructive"
+          className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[13px] text-destructive"
         >
-          <AlertCircle className="size-4 shrink-0" />
-          <span>{error}</span>
+          <AlertCircle className="mt-0.5 size-4 shrink-0" />
+          <ErrorNote error={error} className="flex-1 text-[13px]" />
         </div>
       ) : null}
 

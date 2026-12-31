@@ -281,7 +281,7 @@
     "find": "서버 자동으로 찾기",
     "confirmTitle": "서버를 찾기 위해 비밀번호가 다음 주소로 HTTPS를 통해 전송됩니다:",
     "confirm": "보내고 찾기",
-    "notFound": "서버를 찾지 못했습니다. 주소를 직접 입력하세요. ({{reason}})",
+    "notFound": "서버를 찾지 못했습니다. 주소를 직접 입력하세요.",
     "back": "뒤로",
     "add": "계정 추가"
   },
@@ -1005,7 +1005,7 @@
     "loadingAttachments": "첨부 파일을 불러오는 중…",
     "scheduleSendDescription": "이 메일을 보낼 시간을 선택하세요",
     "attachmentsStillLoading": "첨부 파일을 불러오는 중입니다. 잠시 기다려 주세요.",
-    "autoSaveFailed": "자동 저장 실패: {{error}}",
+    "autoSaveFailed": "자동 저장에 실패했습니다.",
     "newMessage": "새 메시지",
     "reply": "답장",
     "replyAll": "전체 답장",
@@ -1202,7 +1202,7 @@
     "openFeaturesSettings": "기능 설정 열기",
     "mailStartFailedTitle": "메일을 시작할 수 없습니다",
     "mailStartFailedMessage": "메일 도우미를 사용할 수 없습니다. 프로필 설정을 확인한 뒤 다시 시도하세요.",
-    "actionFailed": "작업 실패: {{error}}",
+    "actionFailed": "작업에 실패했습니다.",
     "views": {
       "unread": "읽지 않음",
       "smartInbox": "스마트 받은편지함",
@@ -1236,7 +1236,7 @@
     "reminderSubject": "{{subject}}",
     "defaultReminder": "미리 알림이 있습니다",
     "scheduledSent": "예약된 이메일이 성공적으로 발송되었습니다",
-    "scheduledFailed": "예약된 이메일 발송 실패: {{error}}",
+    "scheduledFailed": "예약된 이메일을 보내지 못했습니다.",
     "failedToArchive": "이메일 보관 실패",
     "failedToUpdateReadState": "읽음 상태 업데이트 실패",
     "failedToPin": "이메일 고정 실패",
@@ -1357,8 +1357,8 @@
     "deletePermanently": "영구 삭제",
     "failedToDelete": "메일을 삭제하지 못했습니다",
     "commandPaletteShortcut": "메일 명령 팔레트",
-    "mutationFailed_one": "메일 {{count}}개에 대한 변경을 적용하지 못해 되돌렸습니다: {{error}}",
-    "mutationFailed_other": "메일 {{count}}개에 대한 변경을 적용하지 못해 되돌렸습니다: {{error}}",
+    "mutationFailed_one": "메일 {{count}}개에 대한 변경을 적용하지 못해 되돌렸습니다.",
+    "mutationFailed_other": "메일 {{count}}개에 대한 변경을 적용하지 못해 되돌렸습니다.",
     "undoTooLate": "이미 발송되어 취소할 수 없습니다.",
     "errorDetails": "자세히",
     "noTrashDeleteConfirm_one": "이 계정에는 휴지통 폴더가 없어 이메일이 영구 삭제됩니다. 되돌릴 수 없습니다.",
@@ -1451,7 +1451,7 @@
     "refreshing": "새로 고침 중…",
     "refreshSuccess_one": "Google 캘린더에서 {{count}}개 이벤트를 가져왔습니다",
     "refreshSuccess_other": "Google 캘린더에서 {{count}}개 이벤트를 가져왔습니다",
-    "refreshError": "캘린더 동기화 실패: {{error}}",
+    "refreshError": "캘린더를 동기화하지 못했습니다.",
     "reauthorizeRequired": "캘린더 동기화를 사용하려면 Google에 다시 로그인하세요",
     "reauthorizeAction": "다시 연결",
     "today": "오늘",
@@ -1506,7 +1506,7 @@
     "autoDeclined_other": "겹치는 일정 {{count}}개를 자동으로 거절했습니다",
     "rsvpToast": {
       "failedTitle": "참석 응답을 보내지 못했습니다",
-      "failedDescription": "\"{{summary}}\"에 대한 응답은 저장했지만 주최자에게 보내지 못했습니다: {{error}}",
+      "failedDescription": "\"{{summary}}\"에 대한 응답은 저장했지만 주최자에게 보내지 못했습니다.",
       "queuedTitle": "참석 응답 대기 중",
       "queuedDescription": "\"{{summary}}\"에 대한 응답은 네트워크가 연결되면 전송됩니다.",
       "drainedTitle": "참석 응답을 보냈습니다",
@@ -1737,7 +1737,7 @@
       "MAIL_SEAL_KEY_MISSING": "먼저 {{computer}}의 알림 설정에서 휴대폰 알림을 켜세요.",
       "MAIL_ACCOUNT_NOT_READY": "먼저 {{computer}}에 이 계정을 추가하세요.",
       "MAIL_WATCHER_UNSUPPORTED": "{{computer}}는 메일을 확인할 수 없어요. 그 컴퓨터의 Ferryx를 업데이트하세요.",
-      "other": "실행하지 못했어요 ({{code}}).",
+      "other": "실행하지 못했습니다.",
       "MAIL_WATCH_KEY_MISSING": "이 앱 버전에는 감시 서버의 키가 없어서 빠른 알림을 쓸 수 없어요.",
       "MAIL_WATCH_KEY_INVALID": "이 앱 버전의 감시 서버 키가 잘못되어 빠른 알림을 쓸 수 없어요.",
       "MAIL_WATCH_UNSUPPORTED": "빠른 알림은 비밀번호로 로그인하는 IMAP·POP3 계정에서만 쓸 수 있어요.",
@@ -1808,7 +1808,7 @@
         "MAIL_SYNC_RECORD_TOO_LARGE": "서명, 템플릿 또는 규칙이 너무 커서 동기화할 수 없습니다. 이미지를 빼는 등 크기를 줄여 주세요.",
         "MAIL_SYNC_CORRUPT_RECORD": "동기화 기록을 읽을 수 없습니다.",
         "MAIL_SYNC_STORE": "이 기기에 동기화 데이터를 저장하지 못했습니다.",
-        "other": "동기화에 실패했습니다({{code}})."
+        "other": "동기화에 실패했습니다."
       }
     },
     "defaultApp": {
@@ -1936,8 +1936,8 @@
       "addOutlookBody": "Microsoft 메일 연결",
       "addImapTitle": "IMAP / 기타",
       "addImapBody": "이메일과 앱 비밀번호 사용",
-      "colorsLoadFailed": "계정 색상을 불러오지 못했습니다: {{error}}",
-      "displaySaveFailed": "계정 표시 설정을 저장하지 못했습니다: {{error}}",
+      "colorsLoadFailed": "계정 색상을 불러오지 못했습니다.",
+      "displaySaveFailed": "계정 표시 설정을 저장하지 못했습니다.",
       "loadFailed": "메일 계정을 불러오지 못했습니다.",
       "invalidData": "메일 서비스가 잘못된 계정 데이터를 반환했습니다.",
       "connected": "메일 계정이 연결되었습니다.",
@@ -2334,7 +2334,9 @@
     "blockedTab": "차단됨",
     "empty": "목록에 발신자가 없습니다.",
     "loadFailed": "게이트키퍼 발신자 목록을 불러오지 못했습니다",
-    "toggleFailed": "게이트키퍼 설정을 변경하지 못했습니다"
+    "toggleFailed": "게이트키퍼 설정을 변경하지 못했습니다",
+    "approveFailed": "보낸 사람을 승인하지 못했습니다.",
+    "blockFailed": "보낸 사람을 차단하지 못했습니다."
   },
   "smartInbox": {
     "pinned": "고정됨",
@@ -2371,7 +2373,7 @@
     "computerFailed": "컴퓨터에서 보내지 못했습니다.",
     "sent": "컴퓨터에서 이미 보냈습니다.",
     "sending": "컴퓨터에서 지금 보내는 중입니다.",
-    "refused": "컴퓨터가 받지 않았습니다: {{reason}}",
+    "refused": "컴퓨터가 받지 않았습니다.",
     "failed": "예약 메일을 변경하지 못했습니다.",
     "takeBack": "이 휴대전화에 두기",
     "remove": "목록에서 제거",

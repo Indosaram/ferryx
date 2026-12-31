@@ -239,7 +239,9 @@ describe("useInactiveProjectWorktrees", () => {
     );
 
     await settleServices(services);
-    expect(worktreeListingFailureStore.getState()).toEqual({ "orca-lite": "git worktree list failed" });
+    expect(worktreeListingFailureStore.getState()).toEqual({
+      "orca-lite": "Couldn't load worktrees. Something went wrong. Try again.",
+    });
 
     failListing = false;
     rerender({ activeId: plainProject.workspaceId });
@@ -260,7 +262,9 @@ describe("useInactiveProjectWorktrees", () => {
       { initialProps: { activeId: "other" } },
     );
     await settleServices(services);
-    expect(worktreeListingFailureStore.getState()).toEqual({ "orca-lite": "connection reset" });
+    expect(worktreeListingFailureStore.getState()).toEqual({
+      "orca-lite": "Couldn't load worktrees. Something went wrong. Try again.",
+    });
 
     rerender({ activeId: gitProject.workspaceId });
     await settleServices(services);

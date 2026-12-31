@@ -11,9 +11,10 @@ import {
   supervisorAnswer,
   undoSupervisorAction,
 } from "../tauri";
+import { tr } from "../../mail/app/i18n/language";
 import { setSupervisorLanePaused } from "../supervisor";
 import { supervisorErrorMessage } from "../ipcErrors";
-import { extractIpcErrorMessage } from "../sshHosts";
+import { userFacingError } from "../userFacingError";
 import {
   parseConverseReply,
   STALE_DECISION_MESSAGE,
@@ -32,7 +33,14 @@ function missingCommand(error: unknown): string | null {
 export function failure(error: unknown, fallback: string): PanelActionResult {
   const missing = missingCommand(error);
   if (missing) {
-    return { ok: false, stale: false, message: `This build of Ferryx can't do that yet (${missing} is missing).` };
+    return {
+      ok: false,
+      stale: false,
+      message: tr(
+        "This version of Ferryx doesn't support that yet. Update Ferryx and try again.",
+        "이 버전의 Ferryx에서는 아직 지원하지 않습니다. Ferryx를 업데이트한 뒤 다시 시도하세요.",
+      ),
+    };
   }
   if (isStructuredIpcError(error) && error.code === "REQUEST_CONFLICT") {
     return { ok: false, stale: true, message: STALE_DECISION_MESSAGE };
@@ -41,7 +49,7 @@ export function failure(error: unknown, fallback: string): PanelActionResult {
     const message = supervisorErrorMessage(error).trim() || fallback;
     return { ok: false, stale: false, message, code: error.code };
   }
-  return { ok: false, stale: false, message: extractIpcErrorMessage(error, fallback) };
+  return { ok: false, stale: false, message: userFacingError(error, { lead: fallback }) };
 }
 
 async function run(call: () => Promise<unknown>, fallback: string): Promise<PanelActionResult> {
@@ -86,7 +94,7 @@ export function desktopPanelActions(input: {
             { sessionRef: decision.sessionRef, promptId: decision.promptId, screenRevision, ...answer },
             supervisorId,
           ),
-        "That answer didn't go through.",
+        tr("That answer didn't go through.", "답변을 보내지 못했습니다."),
       ),
     );
   };
@@ -95,9 +103,9 @@ export function desktopPanelActions(input: {
     answer: (decision, optionIndex) => sendAnswer(decision, { optionIndex }),
     reply: (decision, customText) => sendAnswer(decision, { customText }),
     setPaused: async (paused) =>
-      changed(await run(() => setSupervisorPanelPaused(paused, supervisorId), "Couldn't change the pause.")),
+      changed(await run(() => setSupervisorPanelPaused(paused, supervisorId), tr("Couldn't change the pause.", "일시정지 상태를 바꾸지 못했습니다."))),
     setLanePaused: async (laneKey, paused) =>
-      changed(await run(() => setLanePaused(laneKey, paused), "Couldn't change the pause.")),
+      changed(await run(() => setLanePaused(laneKey, paused), tr("Couldn't change the pause.", "일시정지 상태를 바꾸지 못했습니다."))),
     converse: async (text, mentions) =>
       changed(
         await run(
@@ -111,10 +119,10 @@ export function desktopPanelActions(input: {
                 throw error;
               },
             ),
-          "The supervisor didn't get that.",
+          tr("The supervisor didn't get that.", "수퍼바이저에게 전달하지 못했습니다."),
         ),
       ),
-    stop: async (sessionRef) => changed(await run(() => stopSupervisedSession(sessionRef, supervisorId), "Couldn't stop that session.")),
+    stop: async (sessionRef) => changed(await run(() => stopSupervisedSession(sessionRef, supervisorId), tr("Couldn't stop that session.", "세션을 중지하지 못했습니다."))),
     // A hand-off spawns in the worktree the caller matched; the prompt names the PR. The daemon
     // refuses an unknown agent or a lineage past its cap, and that refusal is shown as is.
     handOffPr: async (target) =>
@@ -127,10 +135,10 @@ export function desktopPanelActions(input: {
               prompt: target.prompt,
               requestId: globalThis.crypto.randomUUID(),
             }),
-          "That pull request didn't reach an agent.",
+          tr("That pull request didn't reach an agent.", "에이전트에게 PR을 넘기지 못했습니다."),
         ),
       ),
-    undo: async (actionId) => changed(await run(() => undoSupervisorAction(actionId, supervisorId), "Couldn't undo that.")),
+    undo: async (actionId) => changed(await run(() => undoSupervisorAction(actionId, supervisorId), tr("Couldn't undo that.", "되돌리지 못했습니다."))),
     // Agent control and the hub start share the daemon's owner gate: a connection it cannot
     // tell from a terminal pane is refused FORBIDDEN with the reason, and nothing is started.
     ...(turnOnBlocked ? { turnOnBlocked } : {}),
@@ -141,7 +149,7 @@ export function desktopPanelActions(input: {
             await run(async () => {
               await enableAgentControlOwner();
               await startSupervisor(supervisorId);
-            }, "Couldn't turn the supervisor on."),
+            }, tr("Couldn't turn the supervisor on.", "수퍼바이저를 켜지 못했습니다.")),
           ),
   };
 }

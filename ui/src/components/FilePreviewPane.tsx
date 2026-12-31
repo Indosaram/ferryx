@@ -10,6 +10,7 @@ import {
   MoreHorizontal,
   RotateCcw,
 } from "lucide-react";
+import { ErrorNote } from "./ui/ErrorNote";
 import { toast } from "./ui/sonner";
 
 import type { BrowserPaneDragHandleProps } from "./BrowserToolbar";
@@ -39,9 +40,11 @@ import { getFilePreview, retainFilePreview, subscribeFilePreviews } from "../lib
 import type { FilePreviewOpenRequest, FilePreviewSource, RemotePreviewOrigin } from "../lib/filePreviewTypes";
 import { filePreviewErrorReason } from "../lib/filePreviewTypes";
 import { failureHeadline } from "../lib/filePreviewFailureCopy";
-import { extractIpcErrorMessage } from "../lib/sshHosts";
 import { remoteFileFetchErrorMessage } from "../lib/terminalLinkTarget";
+import { toastError } from "../lib/toastError";
+import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
 import { openPermissionsSystemSettings, revealPath } from "../lib/tauri";
+import { tr } from "../mail/app/i18n/language";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { hasSelectionAtPoint } from "../lib/contextMenuGuard";
@@ -61,6 +64,21 @@ function revealFileLabel(): string {
 
 function fileBaseName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
+}
+
+function toastRemoteOrIpcError(error: unknown, lead: string): void {
+  const specific = remoteFileFetchErrorMessage(error);
+  if (specific) {
+    const detail = errorDetail(error);
+    toast.error(
+      specific,
+      detail
+        ? { action: { label: tr("Copy details", "자세히 복사"), onClick: () => void copyTextToClipboard(detail) } }
+        : undefined,
+    );
+    return;
+  }
+  toastError(error, lead);
 }
 
 export type FilePreviewPaneProps = {
@@ -184,7 +202,7 @@ function FilePreviewPaneBody({
   const [structuredState, setStructuredState] = useState<
     | { status: "idle" }
     | { status: "loading" }
-    | { status: "ready"; payload: FilePreviewStructuredPayload; loadingEntry?: boolean; entryError?: string | null }
+    | { status: "ready"; payload: FilePreviewStructuredPayload; loadingEntry?: boolean; entryError?: PlainError | null }
     | { status: "failed" }
   >({ status: "idle" });
 
@@ -299,7 +317,10 @@ function FilePreviewPaneBody({
               ? {
                   ...prev,
                   loadingEntry: false,
-                  entryError: extractIpcErrorMessage(err, "Could not preview archive entry."),
+                  entryError: plainError(
+                    err,
+                    tr("Couldn't preview this archive entry.", "이 압축 파일 항목을 미리 보지 못했습니다."),
+                  ),
                 }
               : prev,
           );
@@ -426,7 +447,7 @@ function FilePreviewPaneBody({
             label: revealFileLabel(),
             onClick: () => {
               void revealPath(localPath).catch((err) => {
-                toast.error(extractIpcErrorMessage(err, "Could not reveal file."));
+                toastError(err, tr("Couldn't reveal the file.", "파일 위치를 열지 못했습니다."));
               });
             },
           }
@@ -445,7 +466,7 @@ function FilePreviewPaneBody({
         notifyDownloadSaved(result.localPath, result.remotePath, false);
       }
     } catch (error) {
-      toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not download the remote file."));
+      toastRemoteOrIpcError(error, tr("Couldn't download the remote file.", "원격 파일을 다운로드하지 못했습니다."));
     } finally {
       setIsDownloading(false);
     }
@@ -460,7 +481,7 @@ function FilePreviewPaneBody({
     try {
       chosenPath = await pickSaveAsPath(defaultName);
     } catch (error) {
-      toast.error(extractIpcErrorMessage(error, "Could not open save dialog."));
+      toastError(error, tr("Couldn't open the save dialog.", "저장 대화상자를 열지 못했습니다."));
       return;
     }
     if (!chosenPath) return;
@@ -471,7 +492,7 @@ function FilePreviewPaneBody({
         notifyDownloadSaved(result.localPath, result.remotePath, true);
       }
     } catch (error) {
-      toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not save the remote file."));
+      toastRemoteOrIpcError(error, tr("Couldn't save the remote file.", "원격 파일을 저장하지 못했습니다."));
     } finally {
       setIsDownloading(false);
     }
@@ -491,7 +512,7 @@ function FilePreviewPaneBody({
           setLoadedForPath(resolvedLocalPath);
         })
         .catch((error) => {
-          toast.error(extractIpcErrorMessage(error, "Could not open the file."));
+          toastError(error, tr("Couldn't load apps for this file.", "이 파일을 열 수 있는 앱 목록을 불러오지 못했습니다."));
           setAppsData({ apps: [], supportsChooser: false });
           setLoadedForPath(resolvedLocalPath);
         })
@@ -507,7 +528,7 @@ function FilePreviewPaneBody({
       try {
         await openWithApp(resolvedLocalPath, appId);
       } catch (error) {
-        toast.error(extractIpcErrorMessage(error, "Could not open the file."));
+        toastError(error, tr("Couldn't open the file.", "파일을 열지 못했습니다."));
       }
     },
     [resolvedLocalPath],
@@ -521,7 +542,7 @@ function FilePreviewPaneBody({
     try {
       await controller.openExternal();
     } catch (error) {
-      toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not open the file."));
+      toastRemoteOrIpcError(error, tr("Couldn't open the file.", "파일을 열지 못했습니다."));
     } finally {
       openingExternalRef.current = false;
       setIsOpeningExternal(false);
@@ -535,7 +556,7 @@ function FilePreviewPaneBody({
     try {
       await printCurrentWebview(root);
     } catch (error) {
-      toast.error(extractIpcErrorMessage(error, "Could not print preview."));
+      toastError(error, tr("Couldn't print the preview.", "미리보기를 인쇄하지 못했습니다."));
     }
   }, []);
 
@@ -569,13 +590,13 @@ function FilePreviewPaneBody({
             void copyTextToClipboard(displayPath).then(
               (ok) => {
                 if (ok) toast.success("Path copied to clipboard");
-                else toast.error("Failed to copy to clipboard");
+                else toast.error(tr("Couldn't copy the path to the clipboard.", "경로를 클립보드에 복사하지 못했습니다."));
               },
-              () => toast.error("Failed to copy to clipboard"),
+              (error) => toastError(error, tr("Couldn't copy the path to the clipboard.", "경로를 클립보드에 복사하지 못했습니다.")),
             );
           } else if (id === "reveal") {
             void revealPath(resolvedLocalPath).catch((error) => {
-              toast.error(extractIpcErrorMessage(error, "Could not reveal file."));
+              toastError(error, tr("Couldn't reveal the file.", "파일 위치를 열지 못했습니다."));
             });
           } else if (id === "download") {
             void handleDownloadRemote();
@@ -934,7 +955,10 @@ function FilePreviewPaneBody({
         <p role="status" className="px-3 py-1 text-[12px] text-muted-foreground">Refreshing remote file...</p>
       )}
       {state.status === "ready" && state.refreshFailure && (
-        <p role="alert" className="selectable px-3 py-2 text-[12px] text-foreground">{state.refreshFailure.message}</p>
+        <ErrorNote
+          error={{ text: state.refreshFailure.message, detail: state.refreshErrorDetail ?? null }}
+          className="selectable px-3 py-2 text-[12px] text-foreground"
+        />
       )}
       <div
         className="min-h-0 flex-1 overflow-hidden"
@@ -1002,17 +1026,37 @@ function FilePreviewPaneBody({
             visible={visible}
           />
         ) : state.status === "failed" ? (
+          (() => {
+            const headline = failureHeadline(state.failure.reason);
+            const showMessage = Boolean(state.failure.message) && state.failure.message !== headline;
+            const detail = state.errorDetail ?? null;
+            return (
           <div
             data-testid="file-preview-failure"
             data-reason={state.failure.reason ?? "unknown"}
             className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
           >
-            <p className="text-[13px] font-semibold text-foreground">{failureHeadline(state.failure.reason)}</p>
-            <p className="selectable max-w-prose break-words text-[11px] text-muted-foreground">{state.failure.message}</p>
+            {showMessage ? (
+              <>
+                <p className="text-[13px] font-semibold text-foreground">{headline}</p>
+                <ErrorNote
+                  error={{ text: state.failure.message, detail }}
+                  className="selectable max-w-prose text-[11px] text-muted-foreground"
+                />
+              </>
+            ) : (
+              <ErrorNote
+                error={{ text: headline, detail }}
+                className="selectable max-w-prose text-[13px] font-semibold text-foreground"
+              />
+            )}
             {state.failure.details?.fullDiskAccessRequired === true ? (
               <div data-testid="file-preview-fda-explainer" className="flex max-w-prose flex-col items-center gap-2 rounded-md border border-border bg-muted/20 px-4 py-3">
                 <p className="text-[12px] text-foreground">
-                  macOS blocked this read because the file is in a protected folder. Turn on Full Disk Access for Ferryx, then reload.
+                  {tr(
+                    "macOS blocked this read because the file is in a protected folder. Turn on Full Disk Access for Ferryx, then reload.",
+                    "파일이 보호된 폴더에 있어 macOS가 읽기를 차단했습니다. Ferryx의 전체 디스크 접근 권한을 켠 뒤 새로 고치세요.",
+                  )}
                 </p>
                 <button
                   type="button"
@@ -1088,6 +1132,8 @@ function FilePreviewPaneBody({
               </button>
             </div>
           </div>
+            );
+          })()
         ) : state.status === "loading" ? (
           <div data-testid="file-preview-loading" className="flex h-full items-center justify-center text-[12px] text-muted-foreground">
             Opening preview…

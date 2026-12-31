@@ -11,7 +11,8 @@ import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
 import type { HarnessView, McpAuthScheme, McpServerView } from "../../lib/supervisorChatTypes";
 import { MobileSheet } from "../../remote/chat/MobileSheet";
-import { userFacingError } from "../../remote/userFacingError";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
+import { ErrorNote } from "../ui/ErrorNote";
 import { SyncedMemoryDrawer } from "../supervisorChat/SyncedMemoryDrawer";
 import { SupervisorReconnecting } from "./SupervisorReconnecting";
 
@@ -135,15 +136,16 @@ function HarnessesAndMcpTab({
   const canEditMcp = Boolean(client && client.transport.kind === "desktop" && !readOnly);
   const [harnesses, setHarnesses] = useState<{
     readonly list: readonly HarnessView[];
-    readonly error: string | null;
+    readonly error: PlainError | string | null;
   } | null>(null);
   const [mcpServers, setMcpServers] = useState<{
     readonly list: readonly McpServerView[];
-    readonly error: string | null;
+    readonly error: PlainError | string | null;
   } | null>(null);
   // One of the reads could not reach the supervisor; all are made again on a timer.
   const [lost, setLost] = useState(false);
-  const [mcpActionError, setMcpActionError] = useState<string | null>(null);
+  const [lostError, setLostError] = useState<unknown>(null);
+  const [mcpActionError, setMcpActionError] = useState<PlainError | string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const mcpTicketRef = useRef(0);
   const clientRef = useRef(client);
@@ -173,11 +175,14 @@ function HarnessesAndMcpTab({
     } else if (isMcpUnsupported(result.error.code, result.error.status)) {
       setMcpServers({ list: [], error: null });
     } else if (isSupervisorConnectionFailure(result.error)) {
+      setLostError(result.error);
       setLost(true);
     } else {
       setMcpServers({
         list: [],
-        error: result.error.userMessage ?? userFacingError(result.error, { action: "load MCP servers" }),
+        error: result.error.userMessage
+          ? { text: result.error.userMessage, detail: errorDetail(result.error) }
+          : plainError(result.error, tr("Couldn't load MCP servers.", "MCP 서버를 불러오지 못했습니다.")),
       });
     }
   }, [client]);
@@ -187,16 +192,20 @@ function HarnessesAndMcpTab({
     const result = await client.listHarnesses();
     if (!mountedRef.current || clientRef.current !== client) return;
     if (!result.ok && isSupervisorConnectionFailure(result.error)) {
+      setLostError(result.error);
       setLost(true);
       return;
     }
+    setLostError(null);
     setLost(false);
     setHarnesses(
       result.ok
         ? { list: result.value.harnesses, error: null }
         : {
             list: [],
-            error: result.error.userMessage ?? userFacingError(result.error, { action: "load the harnesses" }),
+            error: result.error.userMessage
+              ? { text: result.error.userMessage, detail: errorDetail(result.error) }
+              : plainError(result.error, tr("Couldn't load the harnesses.", "하네스를 불러오지 못했습니다.")),
           },
     );
   }, [client]);
@@ -209,6 +218,7 @@ function HarnessesAndMcpTab({
   useEffect(() => {
     setDeletingId(null);
     setMcpActionError(null);
+    setLostError(null);
     setLost(false);
     if (!client) {
       mcpTicketRef.current += 1;
@@ -233,11 +243,16 @@ function HarnessesAndMcpTab({
     if (!mountedRef.current || clientRef.current !== targetClient) return;
     setDeletingId(null);
     if (!result.ok && isSupervisorConnectionFailure(result.error)) {
+      setLostError(result.error);
       setLost(true);
       return;
     }
     if (!result.ok) {
-      setMcpActionError(result.error.userMessage ?? result.error.message);
+      setMcpActionError(
+        result.error.userMessage
+          ? { text: result.error.userMessage, detail: errorDetail(result.error) }
+          : plainError(result.error, tr("Couldn't remove that MCP server.", "MCP 서버를 제거하지 못했습니다.")),
+      );
       return;
     }
     await loadMcp();
@@ -255,15 +270,13 @@ function HarnessesAndMcpTab({
             Set up on {holderLabel}. Change them on that computer.
           </p>
         ) : null}
-        {lost ? <SupervisorReconnecting className="px-0.5" /> : null}
+        {lost ? <SupervisorReconnecting className="px-0.5" error={lostError} /> : null}
         {harnesses === null ? lost ? null : (
           <p role="status" className="px-0.5 text-xs text-chat-foreground-secondary">
             {tr("Loading…", "불러오는 중…")}
           </p>
         ) : harnesses.error ? (
-          <p role="alert" className="px-0.5 text-xs text-chat-danger">
-            {harnesses.error}
-          </p>
+          <ErrorNote error={harnesses.error} className="px-0.5 text-xs text-chat-danger" />
         ) : harnesses.list.length === 0 ? (
           <p className="px-0.5 text-xs text-chat-foreground-secondary">{tr("No harnesses yet.", "아직 하네스가 없습니다.")}</p>
         ) : (
@@ -308,15 +321,11 @@ function HarnessesAndMcpTab({
           </span>
 
           {mcpActionError ? (
-            <p role="alert" data-testid="supervisor-mcp-error" className="px-0.5 text-xs text-chat-danger">
-              {mcpActionError}
-            </p>
+            <ErrorNote error={mcpActionError} data-testid="supervisor-mcp-error" className="px-0.5 text-xs text-chat-danger" />
           ) : null}
 
           {mcpServers.error ? (
-            <p role="alert" className="px-0.5 text-xs text-chat-danger">
-              {mcpServers.error}
-            </p>
+            <ErrorNote error={mcpServers.error} className="px-0.5 text-xs text-chat-danger" />
           ) : (
             <>
               <p className="px-0.5 text-xs text-chat-foreground-secondary">

@@ -17,6 +17,11 @@ import {
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { toast } from "sonner";
 
+import { toastError } from "../lib/toastError";
+import { errorDetail, type PlainError } from "../lib/userFacingError";
+import { tr } from "../mail/app/i18n/language";
+import { ErrorNote } from "./ui/ErrorNote";
+
 import type { ActivitySummary } from "../lib/activity";
 import type { AttentionItem } from "../lib/attentionTypes";
 import { projectRootWorktree } from "../lib/projectIdentity";
@@ -335,7 +340,7 @@ export function Sidebar({
   worktreeOrderRef.current = worktreeOrder;
   const { views: ownerViews, orders: ownerOrders, unreadKeys: ownerUnreadKeys, unsentOrder, refusedOrder } = useWorkspaceViews();
   const [activeDrag, setActiveDrag] = useState<SidebarDragData | null>(null);
-  const [laneOrderError, setLaneOrderError] = useState<string | null>(null);
+  const [laneOrderError, setLaneOrderError] = useState<PlainError | string | null>(null);
   const [optimisticLaneOrder, setOptimisticLaneOrder] = useState<Record<string, readonly string[]>>({});
   const laneOrderGeneration = useRef(new Map<string, number>());
   const laneOrderWrites = useRef(new Map<string, Promise<void>>());
@@ -757,9 +762,15 @@ export function Sidebar({
           ...(nextEpisodes ? { attentionEpisodeAtBySession: nextEpisodes } : {}),
         });
       }
-      const failures = results.filter((result) => result.status === "rejected");
+      const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
       if (failures.length > 0) {
-        toast.error(`Agent state reset failed for ${failures.length} of ${matchingSessions.length} sessions`);
+        toastError(
+          failures[0].reason,
+          tr(
+            `Couldn't reset agent state for ${failures.length} of ${matchingSessions.length} sessions.`,
+            `세션 ${matchingSessions.length}개 중 ${failures.length}개의 에이전트 상태를 초기화하지 못했습니다.`,
+          ),
+        );
       } else {
         toast.success("Agent state reset");
       }
@@ -895,9 +906,16 @@ export function Sidebar({
     const members = machines.filter((machine) => listed.includes(machine.key));
     const fromIndex = members.findIndex((machine) => machine.workspaceId === from);
     const toIndex = members.findIndex((machine) => machine.workspaceId === to);
-    if (!view || fromIndex < 0 || toIndex < 0) return "This machine's place is not saved in your account, so it cannot be moved.";
+    if (!view || fromIndex < 0 || toIndex < 0) {
+      return tr(
+        "This machine's place is not saved in your account, so it cannot be moved.",
+        "이 컴퓨터의 위치가 계정에 저장되어 있지 않아 옮길 수 없습니다.",
+      );
+    }
     const moved = arrayMove(members, fromIndex, toIndex).map((machine) => machine.key);
-    return view.apply({ type: "reorderWithin", keys: moved }) ? null : "Could not save worktree order.";
+    return view.apply({ type: "reorderWithin", keys: moved })
+      ? null
+      : tr("Could not save worktree order.", "워크트리 순서를 저장하지 못했습니다.");
   };
 
   const handleDragEnd = (event: DragEndEvent) => {
@@ -1004,7 +1022,13 @@ export function Sidebar({
         if (laneOrderGeneration.current.get(workspaceId) !== generation) return;
         failedLaneOrder.current.add(workspaceId);
         console.error("Lane order write failed; keeping the dragged order visible.", error);
-        setLaneOrderError("Could not save worktree order. The displayed order is temporary.");
+        setLaneOrderError({
+          text: tr(
+            "Could not save worktree order. The displayed order is temporary.",
+            "워크트리 순서를 저장하지 못했습니다. 표시된 순서는 임시입니다.",
+          ),
+          detail: errorDetail(error),
+        });
       }).finally(() => {
         if (laneOrderWrites.current.get(workspaceId) === write) laneOrderWrites.current.delete(workspaceId);
       });
@@ -1052,9 +1076,20 @@ export function Sidebar({
         className="relative flex h-full shrink-0 flex-col overflow-hidden bg-worktree-sidebar text-worktree-sidebar-foreground"
         style={{ width: `${width}px`, minWidth: `${widthRange.min}px`, maxWidth: `${widthRange.max}px` }}
       >
-        {(laneOrderError || refusedOrder || unsentOrder) && <div role="alert" className="px-3 py-2 text-xs text-destructive">
-          {laneOrderError ?? (refusedOrder ? "Could not save worktree order." : "Could not save worktree order. The displayed order is temporary.")}
-        </div>}
+        {(laneOrderError || refusedOrder || unsentOrder) ? (
+          <ErrorNote
+            error={
+              laneOrderError ??
+              (refusedOrder
+                ? tr("Could not save worktree order.", "워크트리 순서를 저장하지 못했습니다.")
+                : tr(
+                    "Could not save worktree order. The displayed order is temporary.",
+                    "워크트리 순서를 저장하지 못했습니다. 표시된 순서는 임시입니다.",
+                  ))
+            }
+            className="px-3 py-2"
+          />
+        ) : null}
         <SidebarView
           model={model}
           live={live}
