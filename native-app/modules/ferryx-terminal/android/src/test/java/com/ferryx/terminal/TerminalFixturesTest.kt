@@ -38,6 +38,16 @@ class TerminalFixturesTest {
   }
 
   @Test
+  fun aKeyboardThatMarksNothingSendsNoUnfinishedLetters() {
+    for (case in JSONArray(fixture("uncomposed.json")).map(JSONArray::getJSONObject)) {
+      val sink = InputSink()
+      val sent = case.getJSONArray("texts").map(JSONArray::getString).joinToString("") { sink.update(it, settledWithoutComposing(it)) }
+      assertEquals(case.getString("name"), case.getString("sent"), sent)
+      assertEquals(case.getString("name"), case.getString("pending"), sink.pending)
+    }
+  }
+
+  @Test
   fun finishingSendsWhatWasHeldBackOnce() {
     val sink = InputSink()
     assertEquals("", sink.update("값", 0))

@@ -3,6 +3,22 @@ package com.ferryx.terminal
 private const val DELETE = '\u007F'
 private const val NO_BREAK_SPACE = '\u00A0'
 
+/** The dots a Cheonjiin keyboard shows until the vowel they belong to is complete. */
+private const val CHEONJIIN_DOTS = "\u318D\u119E\u11A2"
+
+private fun isUnfinished(char: Char) = isHangulLetter(char) || char in CHEONJIIN_DOTS
+
+/**
+ * How much of `text` is settled when a Korean keyboard marks nothing as composing: it still rewrites
+ * its last syllable, and the single letters after it, by deleting and inserting them.
+ */
+internal fun settledWithoutComposing(text: CharSequence): Int {
+  var end = text.length
+  while (end > 0 && isUnfinished(text[end - 1])) end--
+  if (end > 0 && text[end - 1] in '가'..'힣') end--
+  return end
+}
+
 /**
  * Decides which characters the terminal receives while a keyboard edits a hidden text field.
  *
@@ -22,7 +38,7 @@ internal class InputSink {
   fun update(text: String, open: Int): String {
     // Single letters are only settled by what follows them: the next one may complete a syllable.
     var settled = open
-    while (settled > 0 && isHangulLetter(text[settled - 1])) settled--
+    while (settled > 0 && isUnfinished(text[settled - 1])) settled--
     return advance(typed(text), typed(text.substring(0, settled)).length)
   }
 

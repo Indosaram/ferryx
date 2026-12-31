@@ -39,6 +39,16 @@ final class TerminalFixturesTests: XCTestCase {
     }
   }
 
+  func testAKeyboardThatMarksNothingSendsNoUnfinishedLetters() throws {
+    struct Case: Decodable { let name: String, texts: [String], sent: String, pending: String }
+    for example in try JSONDecoder().decode([Case].self, from: fixture("uncomposed.json")) {
+      var sink = InputSink()
+      let sent = example.texts.map { sink.update($0, open: settledWithoutComposing($0)) }.joined()
+      assertSame(sent, example.sent, example.name)
+      assertSame(sink.pending, example.pending, example.name)
+    }
+  }
+
   func testFinishingSendsWhatWasHeldBackOnce() {
     var sink = InputSink()
     XCTAssertEqual(sink.update("값", open: 0), "")

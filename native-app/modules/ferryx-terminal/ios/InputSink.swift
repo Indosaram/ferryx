@@ -1,5 +1,19 @@
 import Foundation
 
+/// The dots a Cheonjiin keyboard shows until the vowel they belong to is complete.
+private let cheonjiinDots: Set<Unicode.Scalar> = ["\u{318D}", "\u{119E}", "\u{11A2}"]
+
+private func isUnfinished(_ scalar: Unicode.Scalar) -> Bool { isHangulLetter(scalar) || cheonjiinDots.contains(scalar) }
+
+/// How much of `text`, in UTF-16, is settled when a Korean keyboard marks nothing as composing: it still
+/// rewrites its last syllable, and the single letters after it, by deleting and inserting them.
+func settledWithoutComposing(_ text: String) -> Int {
+  var settled = Substring(text).unicodeScalars
+  while let last = settled.last, isUnfinished(last) { settled.removeLast() }
+  if let last = settled.last, isHangulSyllable(last) { settled.removeLast() }
+  return String(settled).utf16.count
+}
+
 /// Decides which characters the terminal receives while a keyboard edits a hidden text field.
 ///
 /// A keyboard does not type characters: it edits text, and may still change what it wrote last. That
@@ -17,7 +31,7 @@ struct InputSink {
   mutating func update(_ text: String, open: Int) -> String {
     var settled = Substring((text as NSString).substring(to: open)).unicodeScalars
     // Single letters are only settled by what follows them: the next one may complete a syllable.
-    while let last = settled.last, isHangulLetter(last) { settled.removeLast() }
+    while let last = settled.last, isUnfinished(last) { settled.removeLast() }
     return advance(typed(text), settled: typed(String(settled)).count)
   }
 

@@ -235,13 +235,9 @@ public final class TerminalView: ExpoView, UITextInput {
     if marked == nil && sink.pending.isEmpty && field.length > maxContext { clearField() } else { redrawCursorRow() }
   }
 
-  /// The Korean keyboard marks no text: it keeps replacing the last syllable, which is therefore held back.
+  /// The Korean keyboard marks no text: it keeps replacing what it wrote last, which is therefore held back.
   private func settledLength() -> Int {
-    let text = field as String
-    guard textInputMode?.primaryLanguage?.hasPrefix("ko") == true, let last = text.unicodeScalars.last, isHangulSyllable(last) else {
-      return field.length
-    }
-    return field.length - 1
+    textInputMode?.primaryLanguage?.hasPrefix("ko") == true ? settledWithoutComposing(field as String) : field.length
   }
 
   /// Another keyboard cannot go on with what the last one composed.
