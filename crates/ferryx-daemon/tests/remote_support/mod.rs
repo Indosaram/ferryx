@@ -39,6 +39,96 @@ pub mod test_support {
     #[cfg(unix)]
     pub use ferryx_foundation::private_file::file_modes_are_enforced;
 
+    /// What the phones and this machine's windows hear about layout documents.
+    pub struct LayoutNews {
+        phones: tokio::sync::broadcast::Receiver<serde_json::Value>,
+        windows:
+            tokio::sync::broadcast::Receiver<ferryx_daemon::daemon::protocol::DaemonRemoteEvent>,
+    }
+
+    impl LayoutNews {
+        pub fn of(service: &ferryx_daemon::daemon::session_service::DaemonSessionService) -> Self {
+            Self {
+                phones: service.workspace_service.machine_events.subscribe(),
+                windows: service.remote_event_tx.subscribe(),
+            }
+        }
+
+        /// One document at `revision`.
+        pub fn change(
+            workspace_id: &str,
+            worktree_key: Option<&str>,
+            revision: u64,
+        ) -> serde_json::Value {
+            serde_json::json!({
+                "workspaceId": workspace_id,
+                "worktreeKey": worktree_key,
+                "revision": revision.to_string(),
+            })
+        }
+
+        /// Every document may have changed.
+        pub fn read_again() -> serde_json::Value {
+            serde_json::json!({ "workspaceId": null })
+        }
+
+        /// What both heard since the last call. A write of its own marks the end, so nothing is
+        /// waited for that may never come.
+        pub async fn heard(
+            &mut self,
+            service: &ferryx_daemon::daemon::session_service::DaemonSessionService,
+        ) -> Vec<serde_json::Value> {
+            let base = service.layout_for("end-of-news", None).revision;
+            service
+                .put_layout_for("end-of-news", None, base, Vec::new())
+                .await
+                .expect("the marker is stored");
+            let end = Self::change("end-of-news", None, base + 1);
+            let phones = async {
+                let mut heard = Vec::new();
+                loop {
+                    let event = self.phones.recv().await.expect("a phone missed nothing");
+                    let change = match event["type"].as_str() {
+                        Some("workspaceLayoutChanged") => serde_json::json!({
+                            "workspaceId": event["workspaceId"],
+                            "worktreeKey": event["payload"]["worktreeKey"],
+                            "revision": event["payload"]["revision"],
+                        }),
+                        Some("inventoryInvalidated") if event["workspaceId"].is_null() => {
+                            Self::read_again()
+                        }
+                        _ => continue,
+                    };
+                    if change == end {
+                        return heard;
+                    }
+                    heard.push(change);
+                }
+            };
+            let windows = async {
+                let mut heard = Vec::new();
+                loop {
+                    let event = self.windows.recv().await.expect("a window missed nothing");
+                    if event.event != "workspace_layout_changed" {
+                        continue;
+                    }
+                    if event.payload == end {
+                        return heard;
+                    }
+                    heard.push(event.payload);
+                }
+            };
+            let (phones, windows) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    tokio::join!(phones, windows)
+                })
+                .await
+                .expect("phones and windows hear of the marker");
+            assert_eq!(phones, windows, "phones and windows hear the same");
+            phones
+        }
+    }
+
     /// A menu as an agent's TUI redraws it while arrow keys move its highlight: entry `k` is `screen`
     /// with its `marker` moved `k + 1` rows down `rows`, the drawn labels of its options in order.
     /// `screen` must draw the marker, one column wide, on `rows[0]`.

@@ -2032,6 +2032,8 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     daemon_client: Arc<DaemonClient>,
 ) {
+    use ferryx_daemon::daemon::pane_continuity::announce::read_layouts_again_event;
+
     tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         // Retry quickly after a daemon restart or handover, backing off to 3s while it stays down.
         const INITIAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
@@ -2080,6 +2082,9 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                         }
                     }));
                     let _ = app.emit("desktop_local_projects_resync", ());
+                    // Layouts may have changed while no stream was open.
+                    let read_again = read_layouts_again_event();
+                    let _ = app.emit(&read_again.event, read_again.payload);
                     if daemon_capabilities
                         .iter()
                         .any(|cap| cap == crate::daemon::protocol::BROWSER_REGISTRY_CAPABILITY)
@@ -4405,6 +4410,73 @@ mod tests {
             ),
             NativeTerminalPasteAction::PassThrough,
         );
+    }
+
+    /// Whatever changed while the event stream was down is read again once it is back.
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn every_event_stream_connection_asks_for_all_layouts_again() {
+        use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
+        use tauri::Listener as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let _lock = FERRYX_DATA_DIR_LOCK.lock().await;
+        let _restore = RestoreFerryxDataDir(std::env::var_os("FERRYX_DATA_DIR"));
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("FERRYX_DATA_DIR", dir.path());
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind fake daemon");
+        // Ends every event stream as soon as it is open.
+        let daemon = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut lines = BufReader::new(read_half).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let reply = match serde_json::from_str(&line) {
+                            Ok(DaemonRequest::Handshake { .. }) => DaemonResponse::HandshakeOk {
+                                version: DAEMON_PROTOCOL_VERSION,
+                                pid: 4242,
+                                epoch: 1,
+                                binary_path: None,
+                                binary_mtime_ms: None,
+                                daemon_version: None,
+                                capabilities: Vec::new(),
+                                admission_time_unix_ms: None,
+                            },
+                            Ok(DaemonRequest::SubscribeRemoteEvents { .. }) => {
+                                DaemonResponse::SubscribeRemoteEventsOk
+                            }
+                            _ => DaemonResponse::Pong,
+                        };
+                        let ends = matches!(reply, DaemonResponse::SubscribeRemoteEventsOk);
+                        let mut reply = serde_json::to_string(&reply).expect("encode reply");
+                        reply.push('\n');
+                        if write_half.write_all(reply.as_bytes()).await.is_err() || ends {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let app = tauri::test::mock_app();
+        let (heard, mut events) = tokio::sync::mpsc::unbounded_channel();
+        app.listen("workspace_layout_changed", move |event| {
+            let _ = heard.send(event.payload().to_owned());
+        });
+
+        // Never starts a daemon of its own once the fake one is gone.
+        let client = DaemonClient::existing_only_at(socket, std::time::Duration::from_secs(5));
+        start_remote_event_bridge(app.handle().clone(), Arc::new(client));
+
+        for connection in ["first", "second"] {
+            let payload = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+                .await
+                .expect(connection)
+                .expect("the app listens");
+            assert_eq!(payload, r#"{"workspaceId":null}"#, "{connection}");
+        }
+        daemon.abort();
     }
 
     #[cfg(unix)]

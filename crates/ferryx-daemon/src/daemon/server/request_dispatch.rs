@@ -1,6 +1,7 @@
 //! The protocol request loop and dispatch of every DaemonRequest.
 
 use super::*;
+use crate::daemon::pane_continuity::announce::read_layouts_again_event;
 
 pub(super) fn daemon_error(message: impl ToString) -> DaemonResponse {
     DaemonResponse::Error {
@@ -3348,13 +3349,15 @@ impl DaemonServer {
                                 continue;
                             }
                         };
-                        let event = match received {
-                            Ok(event) => event,
+                        let (event, layouts) = match received {
+                            Ok(event) => (event, None),
                             // Frames were dropped for this subscriber: its panel reloads the
-                            // snapshot instead of silently missing a change.
-                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                panel_resync_event("desktopEventsLagged")
-                            }
+                            // snapshot and it reads the layouts again instead of silently missing
+                            // a change.
+                            Err(broadcast::error::RecvError::Lagged(_)) => (
+                                panel_resync_event("desktopEventsLagged"),
+                                Some(read_layouts_again_event()),
+                            ),
                             Err(broadcast::error::RecvError::Closed) => {
                                 if let Some(guard) = browser_sync_attach.take() {
                                     Box::pin(guard.detach()).await;
@@ -3362,17 +3365,19 @@ impl DaemonServer {
                                 return;
                             }
                         };
-                        let Ok(mut line) = serde_json::to_string(&event) else {
-                            continue;
-                        };
-                        line.push('\n');
-                        if write_half.write_all(line.as_bytes()).await.is_err()
-                            || write_half.flush().await.is_err()
-                        {
-                            if let Some(guard) = browser_sync_attach.take() {
-                                Box::pin(guard.detach()).await;
+                        for event in std::iter::once(event).chain(layouts) {
+                            let Ok(mut line) = serde_json::to_string(&event) else {
+                                continue;
+                            };
+                            line.push('\n');
+                            if write_half.write_all(line.as_bytes()).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                if let Some(guard) = browser_sync_attach.take() {
+                                    Box::pin(guard.detach()).await;
+                                }
+                                return;
                             }
-                            return;
                         }
                     }
                 }

@@ -16,6 +16,7 @@
 
 use super::generation::{stamp_generation, PendingGeneration};
 use crate::daemon::protocol::PaneContinuityState;
+use crate::daemon::session_service::{LayoutKey, MAX_LAYOUT_BUCKETS};
 use crate::remote::machine_protocol::{SharedLayout, WorkspaceView};
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
@@ -23,12 +24,12 @@ use ferryx_foundation::remote_paths::write_private_json;
 use parking_lot::{Mutex, RwLock};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 pub const PANE_LAYOUTS_FILE_NAME: &str = "pane-layouts.v1.json";
 pub const PANE_RECORDS_FILE_NAME: &str = "pane-records.v1.json";
@@ -440,6 +441,16 @@ impl<T: ContinuityFile> Document<T> {
         &self,
         change: impl FnOnce(&mut T) -> Result<R, E>,
     ) -> Result<Result<R, E>, PaneStoreError> {
+        self.update_then(change, |_, _, _| {})
+    }
+
+    /// Hands `written` the states before and after a write that changed something, and what
+    /// `change` returned, before the next writer runs.
+    fn update_then<R, E>(
+        &self,
+        change: impl FnOnce(&mut T) -> Result<R, E>,
+        written: impl FnOnce(&T, &T, &R),
+    ) -> Result<Result<R, E>, PaneStoreError> {
         let _writer = self.writer.lock();
         let closed = self.writes_closed.read();
         if *closed {
@@ -456,8 +467,10 @@ impl<T: ContinuityFile> Document<T> {
                 path: self.path.clone(),
                 source,
             })?;
-            *self.current.write() = Arc::new(next);
+            let next = Arc::new(next);
+            *self.current.write() = Arc::clone(&next);
             *self.last_fingerprint.lock() = file_fingerprint(&self.path);
+            written(&current, &next, &value);
         }
         Ok(Ok(value))
     }
@@ -533,6 +546,59 @@ fn write_aside(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// One layout document that a write added, changed or removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutChange {
+    /// `None`: any document may read differently now.
+    pub workspace_id: Option<String>,
+    pub worktree_key: Option<String>,
+    /// 0 for a removed document, as a read of it answers.
+    pub revision: u64,
+}
+
+impl LayoutChange {
+    pub(super) fn read_again() -> Self {
+        Self {
+            workspace_id: None,
+            worktree_key: None,
+            revision: 0,
+        }
+    }
+}
+
+fn layout_changes(
+    before: &PaneLayouts,
+    after: &PaneLayouts,
+    evicted: Option<&LayoutKey>,
+) -> Vec<LayoutChange> {
+    let key = |layout: &SharedLayout| (layout.workspace_id.clone(), layout.worktree_key.clone());
+    let change = |(workspace_id, worktree_key): LayoutKey, revision| LayoutChange {
+        workspace_id: Some(workspace_id),
+        worktree_key,
+        revision,
+    };
+    let mut old: HashMap<LayoutKey, &SharedLayout> = before
+        .layouts
+        .iter()
+        .map(|layout| (key(layout), layout))
+        .collect();
+    let mut changes: Vec<LayoutChange> = after
+        .layouts
+        .iter()
+        .filter(|layout| old.remove(&key(layout)) != Some(*layout))
+        .map(|layout| change(key(layout), layout.revision))
+        .collect();
+    changes.extend(
+        before
+            .layouts
+            .iter()
+            .map(key)
+            .filter(|key| old.contains_key(key) && Some(key) != evicted)
+            .map(|key| change(key, 0)),
+    );
+    changes
+}
+
 /// The daemon's durable pane layouts and pane records.
 ///
 /// An update closure sees the last committed state and no other update runs until its result is
@@ -542,6 +608,7 @@ fn write_aside(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[derive(Clone)]
 pub struct PaneContinuityStore {
     layouts: Arc<Document<PaneLayouts>>,
+    layout_changes: broadcast::Sender<LayoutChange>,
     records: Arc<Document<PaneRecords>>,
     views: Arc<Document<WorkspaceViews>>,
     writes_closed: Arc<RwLock<bool>>,
@@ -563,6 +630,8 @@ impl PaneContinuityStore {
                 directory.join(PANE_LAYOUTS_FILE_NAME),
                 Arc::clone(&writes_closed),
             )),
+            // One write can change every document.
+            layout_changes: broadcast::Sender::new(MAX_LAYOUT_BUCKETS),
             records: Arc::new(Document::load(
                 directory.join(PANE_RECORDS_FILE_NAME),
                 Arc::clone(&writes_closed),
@@ -727,8 +796,9 @@ impl PaneContinuityStore {
         R: Send + 'static,
         E: Send + 'static,
     {
-        let document = Arc::clone(&self.layouts);
-        ferryx_foundation::task::spawn_blocking(move || document.update(change)).await?
+        let store = self.clone();
+        ferryx_foundation::task::spawn_blocking(move || store.update_layouts_blocking(change))
+            .await?
     }
 
     /// Changes the records off the async runtime. The write completes even if the returned future
@@ -751,7 +821,35 @@ impl PaneContinuityStore {
         &self,
         change: impl FnOnce(&mut PaneLayouts) -> Result<R, E>,
     ) -> Result<Result<R, E>, PaneStoreError> {
-        self.layouts.update(change)
+        self.update_layouts_evicting(|file| change(file).map(|value| (value, None)))
+    }
+
+    /// [`Self::update_layouts_blocking`] for a write that names the document it evicted from a
+    /// full store. That one is not announced: nobody closed it, and a window that heard so would
+    /// write it again and evict the next.
+    pub(crate) fn update_layouts_evicting<R, E>(
+        &self,
+        change: impl FnOnce(&mut PaneLayouts) -> Result<(R, Option<LayoutKey>), E>,
+    ) -> Result<Result<R, E>, PaneStoreError> {
+        let updated = self
+            .layouts
+            .update_then(change, |before, after, (_, evicted)| {
+                for change in layout_changes(before, after, evicted.as_ref()) {
+                    // Nobody listens in a store without a daemon.
+                    let _ = self.layout_changes.send(change);
+                }
+            })?;
+        Ok(updated.map(|(value, _)| value))
+    }
+
+    /// Every layout document that a write changes from now on.
+    pub fn subscribe_layout_changes(&self) -> broadcast::Receiver<LayoutChange> {
+        self.layout_changes.subscribe()
+    }
+
+    /// Announces that documents read differently although nothing was written.
+    pub(crate) fn announce_layouts_read_again(&self) {
+        let _ = self.layout_changes.send(LayoutChange::read_again());
     }
 
     /// Blocking form of [`Self::update_records`]; never call it on an async runtime thread.

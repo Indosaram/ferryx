@@ -18,6 +18,7 @@ use crate::terminal::{
     output_hub::TerminalOutputHub,
     paired_daemon::{Descriptor, Proxy},
 };
+use crate::test_support::LayoutNews;
 use ferryx_remote_gateway::machine_backend::AsMachineDaemonBackend as _;
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -1551,6 +1552,137 @@ async fn a_refused_close_drops_its_intent_and_keeps_the_owner_session() {
             .terminal_service()
             .list_sessions()
             .contains(&remote));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// A way a layout document changes on a daemon.
+#[derive(Debug, Clone, Copy)]
+enum LayoutWrite {
+    Put,
+    StalePut,
+    PaneRemoval,
+    Forget,
+    SshCopy,
+    SameSshCopy,
+    RefusedClose,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_layout_write_is_announced_once_per_changed_document() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        let (local, _) = pane_on(
+            &desktop,
+            &fixture.paired_service,
+            &fixture.host_state,
+            host,
+            root.path(),
+        )
+        .await?;
+        let sessions = desktop.session_service();
+        for (workspace_id, key, tabs) in [
+            ("ws", None, vec![leaf_tab("t", &local)]),
+            ("ws", Some("main"), vec![leaf_tab("t", "gone")]),
+            ("ws", Some("wt:other"), vec![leaf_tab("t", "gone")]),
+            ("old", None, vec![]),
+            ("old", Some("main"), vec![]),
+        ] {
+            sessions
+                .put_layout_for(workspace_id, key, 0, tabs)
+                .await
+                .map_err(|error| anyhow::anyhow!("seed: {error:?}"))?;
+        }
+        fixture
+            .host
+            .session_service()
+            .put_layout_for(&remote_id, None, 0, Vec::new())
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        let mut news = LayoutNews::of(sessions);
+        news.heard(sessions).await;
+
+        for (write, changed) in [
+            (LayoutWrite::Put, vec![("ws", None, 2)]),
+            (LayoutWrite::StalePut, vec![]),
+            (
+                LayoutWrite::PaneRemoval,
+                vec![("ws", Some("main"), 2), ("ws", Some("wt:other"), 2)],
+            ),
+            (
+                LayoutWrite::Forget,
+                vec![("old", None, 0), ("old", Some("main"), 0)],
+            ),
+            (LayoutWrite::SshCopy, vec![(ssh_id.as_str(), None, 1)]),
+            (LayoutWrite::SameSshCopy, vec![]),
+            (LayoutWrite::RefusedClose, vec![("ws", None, 3)]),
+        ] {
+            match write {
+                LayoutWrite::Put => {
+                    let mut tab = leaf_tab("t", &local);
+                    tab.label = "renamed".into();
+                    let put = sessions.put_layout_for("ws", None, 1, vec![tab]).await;
+                    anyhow::ensure!(put.is_ok(), "{put:?}");
+                }
+                LayoutWrite::StalePut => {
+                    let put = sessions.put_layout_for("ws", None, 1, vec![]).await;
+                    anyhow::ensure!(put.is_err(), "{put:?}");
+                }
+                LayoutWrite::PaneRemoval => {
+                    anyhow::ensure!(sessions.remove_panes_of(vec!["gone".into()]).await);
+                }
+                LayoutWrite::Forget => {
+                    let forgotten = sessions.forget_layout("old").await;
+                    anyhow::ensure!(forgotten.is_ok(), "{forgotten:?}");
+                }
+                LayoutWrite::SshCopy | LayoutWrite::SameSshCopy => {
+                    let copy = sessions.read_layout(&ssh_id, None).await;
+                    anyhow::ensure!(copy.is_some(), "a linked machine");
+                }
+                LayoutWrite::RefusedClose => {
+                    for device in fixture.host_state.auth_manager.list_devices() {
+                        fixture
+                            .host_state
+                            .auth_manager
+                            .revoke_device(&device.id)
+                            .map_err(|error| anyhow::anyhow!("{error}"))?;
+                    }
+                    let closed = sessions.close_with(&local, true).await;
+                    anyhow::ensure!(closed.is_err(), "the owner refused: {closed:?}");
+                    // The pane is shown again in a task of its own.
+                    let bound = Duration::from_secs(30);
+                    sessions.wait_layout_for("ws", None, 2, bound).await;
+                }
+            }
+            for (workspace_id, key, revision) in &changed {
+                assert_eq!(
+                    sessions.layout_for(workspace_id, *key).revision,
+                    *revision,
+                    "{write:?}"
+                );
+            }
+            let changed: Vec<_> = changed
+                .into_iter()
+                .map(|(workspace_id, key, revision)| {
+                    LayoutNews::change(workspace_id, key, revision)
+                })
+                .collect();
+            assert_eq!(news.heard(sessions).await, changed, "{write:?}");
+        }
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -5520,10 +5652,14 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
         assert_eq!(continuity.state, PaneContinuityState::Failed);
         assert_eq!(continuity.reason.as_deref(), Some("spawnFailed"));
 
+        let mut news = LayoutNews::of(sessions);
+        news.heard(sessions).await;
         sessions
             .retry_pane_restore(&pending)
             .await
             .map_err(|error| anyhow::anyhow!("retry: {error:?}"))?;
+        // The stored document is the same, but it reads differently now.
+        assert_eq!(news.heard(sessions).await, [LayoutNews::read_again()]);
         let opened = sessions
             .read_layout(&ssh_id, None)
             .await

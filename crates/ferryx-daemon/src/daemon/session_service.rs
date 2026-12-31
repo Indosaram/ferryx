@@ -177,7 +177,7 @@ fn eviction_victim(
 }
 
 /// Puts `next` in place of the document at `position`, or appends it, evicting one from a full
-/// store.
+/// store. Returns the evicted one.
 fn store_bucket(
     file: &mut PaneLayouts,
     position: Option<usize>,
@@ -186,7 +186,8 @@ fn store_bucket(
     recency: &LayoutRecency,
     metadata: &RwLock<SessionMetaTable>,
     terminals: &TerminalService,
-) {
+) -> Option<LayoutKey> {
+    let mut evicted = None;
     if let Some(index) = position {
         file.layouts.remove(index);
     } else if file.layouts.len() >= MAX_LAYOUT_BUCKETS {
@@ -201,11 +202,14 @@ fn store_bucket(
         }
         let mut recency = recency.lock();
         if let Some(index) = eviction_victim(&file.layouts, &recency, &kept) {
-            let evicted = file.layouts.remove(index);
-            recency.remove(&(evicted.workspace_id, evicted.worktree_key));
+            let layout = file.layouts.remove(index);
+            let key = (layout.workspace_id, layout.worktree_key);
+            recency.remove(&key);
+            evicted = Some(key);
         }
     }
     file.layouts.push(next);
+    evicted
 }
 
 /// What runs a local machine session's process on this daemon (see
@@ -2347,20 +2351,20 @@ impl DaemonSessionService {
         let terminals = Arc::clone(&self.terminal_service);
         let generation = self.layout_generation.clone();
         let written = ferryx_foundation::task::spawn_blocking(move || {
-            let written = store.update_layouts_blocking(|file| {
+            let written = store.update_layouts_evicting(|file| {
                 let position = file
                     .layouts
                     .iter()
                     .position(|stored| is_layout_of(stored, &key));
                 if position.is_some_and(|index| file.layouts[index] == layout) {
                     touch_layout(&recency, key.clone());
-                    return Ok::<_, std::convert::Infallible>(false);
+                    return Ok::<_, std::convert::Infallible>((false, None));
                 }
-                store_bucket(
+                let evicted = store_bucket(
                     file, position, layout, &store, &recency, &metadata, &terminals,
                 );
                 touch_layout(&recency, key.clone());
-                Ok(true)
+                Ok((true, evicted))
             });
             if matches!(written, Ok(Ok(true))) {
                 bump_layout_generation(&generation);
@@ -2415,7 +2419,7 @@ impl DaemonSessionService {
         // The waiters are woken from the writing task, so a caller that goes away cannot leave a
         // saved revision unannounced.
         let written = ferryx_foundation::task::spawn_blocking(move || {
-            let written = store.update_layouts_blocking(|file| {
+            let written = store.update_layouts_evicting(|file| {
                 let position = file
                     .layouts
                     .iter()
@@ -2454,7 +2458,7 @@ impl DaemonSessionService {
                     revision: current.revision.saturating_add(1),
                     tabs,
                 };
-                store_bucket(
+                let evicted = store_bucket(
                     file,
                     position,
                     next.clone(),
@@ -2464,7 +2468,7 @@ impl DaemonSessionService {
                     &terminals,
                 );
                 touch_layout(&recency, key.clone());
-                Ok(next)
+                Ok((next, evicted))
             });
             if matches!(written, Ok(Ok(_))) {
                 bump_layout_generation(&generation);
@@ -2475,16 +2479,6 @@ impl DaemonSessionService {
         match written {
             Ok(Ok(Ok(layout))) => {
                 self.pane_records.mark_named(&layout).await;
-                // A phone's tunnel answers one request at a time, so it cannot park on the document.
-                self.workspace_service.machine_events.publish(
-                    "workspaceLayoutChanged",
-                    Some(&layout.workspace_id),
-                    None,
-                    serde_json::json!({
-                        "worktreeKey": layout.worktree_key,
-                        "revision": layout.revision.to_string(),
-                    }),
-                );
                 Ok(layout)
             }
             Ok(Ok(Err(current))) => Err(LayoutPutError::Conflict(current)),

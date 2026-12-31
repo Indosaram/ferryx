@@ -6,9 +6,10 @@ use crate::daemon::server::DaemonServer;
 use crate::remote::machine_protocol::{
     SharedLayout, SharedPane, SharedPaneDirection, SharedTab, SharedTabContent,
 };
+use crate::test_support::LayoutNews;
 use ferryx_daemon::daemon::handover::CommitFault;
 use ferryx_daemon::daemon::pane_continuity::store::{
-    PaneContinuity, PaneKind, PaneRecord, PaneState, PANE_LAYOUTS_FILE_NAME,
+    PaneContinuity, PaneContinuityStore, PaneKind, PaneRecord, PaneState, PANE_LAYOUTS_FILE_NAME,
 };
 use std::{path::Path, time::Duration};
 
@@ -244,6 +245,17 @@ async fn layout_store_forgets_document_when_workspace_unregisters() {
         .is_ok());
 }
 
+fn many_layouts(count: usize) -> Vec<SharedLayout> {
+    (0..count)
+        .map(|index| SharedLayout {
+            workspace_id: format!("ws-{index}"),
+            worktree_key: None,
+            revision: 1,
+            tabs: vec![],
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn layout_store_long_poll_answers_at_once_after_a_revision_regression() {
     // A forgotten or evicted document reads as revision 0 while the client still remembers
@@ -331,6 +343,68 @@ async fn layout_store_eviction_wakes_a_parked_poll_without_retaining_a_bucket() 
         .iter()
         .any(|layout| layout.workspace_id == "ws-0"));
     assert_eq!(service.layout_generation.receiver_count(), receivers);
+}
+
+#[tokio::test]
+async fn layout_writes_that_are_refused_fail_or_evict_are_not_announced() {
+    let root = tempfile::tempdir().expect("daemon directory");
+    PaneContinuityStore::load(root.path())
+        .update_layouts(|file| {
+            file.layouts = many_layouts(MAX_LAYOUT_BUCKETS);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .await
+        .expect("layouts written")
+        .expect("accepted");
+    let server = daemon_in(root.path());
+    let service = &server.session_service;
+    let mut news = LayoutNews::of(service);
+
+    let stale = service.put_layout("ws-9", 0, vec![]).await;
+    assert!(matches!(stale, Err(LayoutPutError::Conflict(_))));
+    let path = root.path().join(PANE_LAYOUTS_FILE_NAME);
+    std::fs::remove_file(&path).expect("remove");
+    std::fs::create_dir(&path).expect("block");
+    let failed = service.put_layout("ws-9", 1, vec![]).await;
+    assert_eq!(failed, Err(LayoutPutError::Unavailable));
+    std::fs::remove_dir(&path).expect("unblock");
+    service.put_layout("new", 0, vec![]).await.expect("publish");
+    assert_eq!(service.layout("ws-0").revision, 0, "evicted");
+
+    assert_eq!(
+        news.heard(service).await,
+        [LayoutNews::change("new", None, 1)]
+    );
+}
+
+#[tokio::test]
+async fn layout_changes_the_forwarder_missed_are_announced_as_one_read_again() {
+    let server = service();
+    let service = &server.session_service;
+    let mut news = LayoutNews::of(service);
+    let mut phone = service.workspace_service.machine_events.subscribe();
+    // Written without an await, so the forwarder cannot take any of them before the last one.
+    service
+        .pane_continuity
+        .update_layouts_blocking(|file| {
+            file.layouts = many_layouts(2 * MAX_LAYOUT_BUCKETS);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .expect("layouts written")
+        .expect("accepted");
+
+    // The marker of `heard` must come after the "read again", which covers what is still queued.
+    let first = tokio::time::timeout(std::time::Duration::from_secs(30), phone.recv()).await;
+    assert_eq!(
+        first.expect("announced").expect("open")["type"],
+        "inventoryInvalidated"
+    );
+    assert_eq!(news.heard(service).await, [LayoutNews::read_again()]);
+    service.put_layout("ws-300", 1, vec![]).await.expect("put");
+    assert_eq!(
+        news.heard(service).await,
+        [LayoutNews::change("ws-300", None, 2)]
+    );
 }
 
 #[tokio::test]

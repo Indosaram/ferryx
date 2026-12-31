@@ -1817,6 +1817,40 @@ async fn test_subscribe_remote_events_streams_desktop_directed_events() {
 }
 
 #[tokio::test]
+async fn a_lagged_desktop_stream_is_told_to_read_every_layout_again() {
+    let server = Arc::new(DaemonServer::new());
+    let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
+    let server_clone = Arc::clone(&server);
+    tokio::spawn(async move {
+        server_clone.handle_client(server_stream).await;
+    });
+    let (read_half, mut write_half) = client_stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let mut json = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents {
+        client_capabilities: Vec::new(),
+    })
+    .unwrap();
+    json.push('\n');
+    write_half.write_all(json.as_bytes()).await.unwrap();
+    reader.read_line(&mut line).await.unwrap();
+    let opened = next_desktop_event(&mut reader).await;
+    assert_eq!(opened.event, "desktop_local_projects_resync");
+
+    // Sent without an await, so the stream cannot take any of them before its queue overflows.
+    for index in 0..200 {
+        server
+            .remote_state
+            .emit_desktop_event("flood", serde_json::json!(index));
+    }
+
+    let event = next_desktop_event(&mut reader).await;
+    assert_eq!(event.event, "workspace_layout_changed");
+    assert_eq!(event.payload, serde_json::json!({ "workspaceId": null }));
+    assert_eq!(next_desktop_event(&mut reader).await.event, "flood");
+}
+
+#[tokio::test]
 async fn test_subscribe_remote_events_emits_terminal_alerts_attention_delta_and_presence() {
     let server = Arc::new(DaemonServer::new());
     let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");

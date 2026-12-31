@@ -795,6 +795,8 @@ impl DaemonSessionService {
             // Wakes parked reads so they watch the restore.
             self.layout_generation
                 .send_modify(|generation| *generation = generation.wrapping_add(1));
+            // Clients that do not wait on the document read it again.
+            self.pane_continuity.announce_layouts_read_again();
         }
         Some(restored.map(|_| ()).map_err(|error| {
             // The host names what still runs the pane's agent.

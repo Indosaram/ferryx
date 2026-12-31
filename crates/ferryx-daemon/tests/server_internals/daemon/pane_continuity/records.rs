@@ -586,6 +586,7 @@ async fn a_failed_close_with_remove_panes_keeps_every_leaf_and_the_process() {
 #[cfg(unix)]
 mod spawned {
     use super::*;
+    use crate::test_support::LayoutNews;
     use ferryx_daemon::daemon::agent_state::AgentState;
     use ferryx_daemon::daemon::pane_continuity::records::{RestoreSpawn, TAB_GRACE_MS};
     use ferryx_daemon::daemon::pane_continuity::store::PaneKind;
@@ -764,7 +765,7 @@ mod spawned {
     #[tokio::test]
     async fn a_pane_no_desktop_opened_gets_one_tab_while_no_window_shows_its_worktree() {
         let daemon = daemon_running("exec sleep 60");
-        let mut phone = daemon.service.workspace_service.machine_events.subscribe();
+        let mut news = LayoutNews::of(&daemon.service);
         let mut opened = Vec::new();
         for (revision, request) in [(1, "mcp-first"), (2, "mcp-second")] {
             let spawned = daemon
@@ -789,24 +790,11 @@ mod spawned {
         service.place_awaited_pane(&opened[0]).await;
         assert_eq!(placed(&daemon, 3).await, opened[1..]);
 
-        // Every change is announced to the phones, whichever device made it.
-        for revision in ["1", "2", "3"] {
-            let event = tokio::time::timeout(BOUND, async {
-                loop {
-                    let event = phone.recv().await.unwrap();
-                    if event["type"] == "workspaceLayoutChanged" {
-                        break event;
-                    }
-                }
-            })
-            .await
-            .expect("the change is announced");
-            assert_eq!(event["workspaceId"], "ws");
-            assert_eq!(
-                event["payload"],
-                serde_json::json!({ "worktreeKey": "main", "revision": revision })
-            );
-        }
+        // Every change is announced to phones and windows, whichever device made it.
+        assert_eq!(
+            news.heard(service).await,
+            [1, 2, 3].map(|revision| LayoutNews::change("ws", Some("main"), revision))
+        );
         for id in &opened {
             service.handle_close(id).await.unwrap();
         }
@@ -1554,9 +1542,18 @@ mod spawned {
             .await
             .unwrap();
 
+        let mut news = LayoutNews::of(service);
+        news.heard(service).await;
         close_from_phone(&daemon, &shared, service.epoch, true)
             .await
             .unwrap();
+        assert_eq!(
+            news.heard(service).await,
+            [
+                LayoutNews::change("ws", None, 2),
+                LayoutNews::change("ws", Some("wt:feature"), 2),
+            ]
+        );
 
         assert!(!service.terminal_service.list_sessions().contains(&shared));
         let survivors = vec![
