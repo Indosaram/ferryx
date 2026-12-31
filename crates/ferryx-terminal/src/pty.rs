@@ -2003,11 +2003,17 @@ impl PtyManager {
                             });
                         }
                         // An adopted child can outlive its watch on a host that never hands this
-                        // daemon a status for it: the exit was posted, the grace `try_wait`
-                        // allows for one has run out, and nothing further arrives. Left armed,
-                        // the session would outlive the child it adopted forever; its exit is
-                        // finalized as unknown, never a success.
-                        Ok(None) if exit_signalled.contains_key(&key) && session.is_adopted() => {
+                        // daemon a status for it: the exit was posted, the reap-retry window lets a
+                        // status the real parent is about to publish arrive first, and nothing
+                        // further comes. Left armed, the session would outlive the child it adopted
+                        // forever; only after the window does its exit finalize as unknown, never a
+                        // success. Finalizing earlier would race the status the host still reports.
+                        Ok(None)
+                            if exit_signalled
+                                .get(&key)
+                                .is_some_and(|at| at.elapsed() >= EXIT_REAP_RETRY_WINDOW)
+                                && session.is_adopted() =>
+                        {
                             tearing_down.insert(key);
                             let m = manager.clone();
                             tokio::spawn(async move {
