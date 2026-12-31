@@ -30,7 +30,7 @@ public final class TerminalView: ExpoView, UITextInput {
   let onGeometryChange = EventDispatcher()
 
   private let renderer = ScreenRenderer()
-  private var screen: Screen?
+  private(set) var screen: Screen?
   private var fontSize: CGFloat = 13
 
   /// Serial, so frames are applied in the order they came.
@@ -45,6 +45,10 @@ public final class TerminalView: ExpoView, UITextInput {
   private var selection = NSRange(location: 0, length: 0)
   private var marked: NSRange?
   private var sink = InputSink()
+
+  // What the view takes from the system; tests put their own in place.
+  lazy var keyboardLanguage: () -> String? = { [unowned self] in textInputMode?.primaryLanguage }
+  var deviceLanguages: () -> [String] = { Locale.preferredLanguages }
 
   private var cursorShown = true
   private var blink: Timer?
@@ -237,7 +241,7 @@ public final class TerminalView: ExpoView, UITextInput {
 
   /// The Korean keyboard marks no text: it keeps replacing what it wrote last, which is therefore held back.
   private func openFrom() -> Int {
-    let language = textInputMode?.primaryLanguage
+    let language = keyboardLanguage()
     if let marked { return openWhileComposing(field as String, marked: marked.location, language: language) }
     return language?.hasPrefix("ko") == true ? settledWithoutComposing(field as String) : field.length
   }

@@ -21,6 +21,7 @@ import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -39,11 +40,25 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   private val onPaste by EventDispatcher()
   private val onGeometryChange by EventDispatcher()
 
+  // What the view takes from the system and reports to JavaScript; tests put their own in place.
+  internal var emitInput: (Map<String, Any>) -> Unit = { onInput(it) }
+  internal var emitPaste: (Map<String, Any>) -> Unit = { onPaste(it) }
+  internal var emitGeometry: (Map<String, Any>) -> Unit = { onGeometryChange(it) }
+  internal var keyboardLanguage: () -> String? = {
+    keyboard.currentInputMethodSubtype?.let { it.languageTag.ifEmpty { it.locale } }
+  }
+  internal var deviceLanguages: () -> List<String> = {
+    val locales = resources.configuration.locales
+    List(locales.size()) { locales[it].toLanguageTag() }
+  }
+  internal var unicodeOf: (KeyEvent, Int) -> Int = { event, meta -> event.getUnicodeChar(meta) }
+
   private val renderer = ScreenRenderer()
-  private var screen: Screen? = null
+  internal var screen: Screen? = null
+    private set
 
   /** One thread at a time, so frames are applied in the order they came. */
-  private val decoding = Dispatchers.Default.limitedParallelism(1)
+  internal var decoding: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1)
 
   /** Counts resets, so that a frame decoded before one is not shown after it. */
   private var generation = 0
@@ -153,7 +168,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     val fits = (width / renderer.cellWidth).coerceIn(1, MAX_COLS) to (height / renderer.cellHeight).coerceIn(1, MAX_ROWS)
     if (fits == geometry) return
     geometry = fits
-    onGeometryChange(mapOf("cols" to fits.first, "rows" to fits.second))
+    emitGeometry(mapOf("cols" to fits.first, "rows" to fits.second))
   }
 
   override fun onDraw(canvas: Canvas) {
@@ -201,7 +216,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   /** Text that came in one piece, such as from the clipboard. What of it may be sent is not decided here. */
   internal fun insertPasted(text: String) {
     press("")
-    onPaste(mapOf("text" to text))
+    emitPaste(mapOf("text" to text))
   }
 
   /** The keyboard changed [field]. */
@@ -213,7 +228,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   }
 
   private fun openFrom(composing: Int): Int {
-    val language = keyboard.currentInputMethodSubtype?.let { it.languageTag.ifEmpty { it.locale } }
+    val language = keyboardLanguage()
     return when {
       composing >= 0 -> openWhileComposing(field, composing, language)
       language?.startsWith("ko") == true -> settledWithoutComposing(field)
@@ -239,7 +254,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   )
 
   private fun send(text: String) {
-    if (text.isNotEmpty()) onInput(mapOf("data" to text, "timeStamp" to now()))
+    if (text.isNotEmpty()) emitInput(mapOf("data" to text, "timeStamp" to now()))
   }
 
   override fun onCheckIsTextEditor() = true
@@ -266,7 +281,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
       press(sequence)
       return true
     }
-    val character = event.unicodeChar
+    val character = unicodeOf(event, event.metaState)
     val typed = character != 0 && character and KeyCharacterMap.COMBINING_ACCENT == 0
     if (!typed || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) return super.onKeyDown(keyCode, event)
     BaseInputConnection.removeComposingSpans(field)

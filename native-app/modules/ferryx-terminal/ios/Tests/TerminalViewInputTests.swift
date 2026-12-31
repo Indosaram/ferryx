@@ -1,0 +1,221 @@
+import ExpoModulesCore
+import UIKit
+import XCTest
+@testable import FerryxTerminal
+
+/// Edit sequences as UIKit makes them on the view, and the exact order of what JavaScript hears.
+final class TerminalViewInputTests: XCTestCase {
+  private var view: TerminalView!
+  private var events: [String] = []
+  private var language: String? = "en-US"
+
+  override func setUp() {
+    view = TerminalView(appContext: nil)
+    events = []
+    language = "en-US"
+    view.onInput.handler = { [unowned self] in events.append("input:\($0["data"] as! String)") }
+    view.onPaste.handler = { [unowned self] in events.append("paste:\($0["text"] as! String)") }
+    view.keyboardLanguage = { [unowned self] in language }
+    view.deviceLanguages = { ["en-US"] }
+  }
+
+  private func assertEvents(_ expected: [String], _ message: String = "", line: UInt = #line) {
+    XCTAssertEqual(events.map { Array($0.unicodeScalars) }, expected.map { Array($0.unicodeScalars) }, "\(message) got \(events.map { $0.debugDescription })", line: line)
+    events = []
+  }
+
+  /// Presses a hardware key the way UIKit does: through the key command the view offers for it.
+  @discardableResult
+  private func key(_ input: String, _ flags: UIKeyModifierFlags = []) -> Bool {
+    guard let command = view.keyCommands?.first(where: { $0.input == input && $0.modifierFlags == flags }), let action = command.action else { return false }
+    _ = view.perform(action, with: command)
+    return true
+  }
+
+  private func mark(_ text: String) {
+    view.setMarkedText(text, selectedRange: NSRange(location: (text as NSString).length, length: 0))
+  }
+
+  private func composeHan() {
+    language = "ko-KR"
+    view.insertText("ㅎ")
+    view.deleteBackward()
+    view.insertText("하")
+    view.deleteBackward()
+    view.insertText("한")
+  }
+
+  func testComposeThenEnter() {
+    composeHan()
+    view.insertText("\n")
+    assertEvents(["input:한", "input:\r"])
+  }
+
+  func testControlAndAltChords() {
+    let chords: [(String, UIKeyModifierFlags, String)] = [
+      ("c", .control, "\u{3}"), ("d", .control, "\u{4}"), ("c", [], ""), ("a", [.control, .shift], "\u{1}"),
+      (" ", .control, "\u{0}"), ("[", .control, "\u{1B}"),
+      ("b", .alternate, "\u{1B}b"), ("b", [.alternate, .shift], "\u{1B}B"), (".", .alternate, "\u{1B}."),
+      (UIKeyCommand.inputLeftArrow, .control, "\u{1B}[1;5D"), (UIKeyCommand.inputUpArrow, .alternate, "\u{1B}[1;3A"),
+      (UIKeyCommand.inputRightArrow, [.control, .alternate], "\u{1B}[1;7C"),
+      (UIKeyCommand.inputLeftArrow, .shift, "\u{1B}[D"), (UIKeyCommand.inputUpArrow, [.control, .shift], "\u{1B}[1;5A"),
+      (UIKeyCommand.inputEnd, .shift, "\u{1B}[F"), ("\t", .control, "\t"), ("\r", .control, "\r")
+    ]
+    for (input, flags, bytes) in chords where !bytes.isEmpty {
+      XCTAssertTrue(key(input, flags), "no key command for \(input.debugDescription) \(flags.rawValue)")
+      assertEvents(["input:\(bytes)"], input.debugDescription)
+    }
+    XCTAssertFalse(key("c", [.control, .shift]), "Ctrl+Shift+C is left for copying")
+    XCTAssertFalse(key("c", .command))
+  }
+
+  func testAChordComesAfterTheHeldSyllable() {
+    composeHan()
+    XCTAssertTrue(key("c", .control))
+    assertEvents(["input:한", "input:\u{3}"])
+  }
+
+  func testControlVPastesAfterTheHeldSyllable() {
+    UIPasteboard.general.string = "a\nb"
+    composeHan()
+    XCTAssertTrue(key("v", .control))
+    assertEvents(["input:한", "paste:a\nb"])
+  }
+
+  func testMarkedTextKeepsTheKeysForTheKeyboard() {
+    for (name, text) in [("ja-JP", "にほん"), ("zh-Hans", "ni"), ("yue-Hant", "nei")] {
+      language = name
+      mark(text)
+      for input in [UIKeyCommand.inputUpArrow, UIKeyCommand.inputDownArrow, UIKeyCommand.inputLeftArrow, UIKeyCommand.inputRightArrow, "\t", UIKeyCommand.inputEscape] {
+        XCTAssertFalse(key(input), "\(name) \(input.debugDescription) was taken from the keyboard")
+      }
+      assertEvents([], name)
+      view.reset()
+    }
+    XCTAssertTrue(key(UIKeyCommand.inputUpArrow))
+    assertEvents(["input:\u{1B}[A"])
+  }
+
+  func testLineBreaksInInsertedTextArePasted() {
+    for text in ["a\r\nb", "a\rb", "a\nb"] {
+      view.insertText(text)
+      assertEvents(["paste:\(text)"], text.debugDescription)
+    }
+    for text in ["\n", "\r", "\r\n"] {
+      view.insertText(text)
+      assertEvents(["input:\r"], text.debugDescription)
+    }
+  }
+
+  func testReplacedTextWithLineBreaksIsPasted() {
+    view.replace(view.textRange(from: view.beginningOfDocument, to: view.endOfDocument)!, withText: "a\rb")
+    assertEvents(["paste:a\rb"])
+  }
+
+  func testACommitEndingInANewlineIsSentOnce() {
+    language = "ko-KR"
+    mark("한")
+    view.insertText("한\n")
+    assertEvents(["input:한", "input:\r"], "korean")
+    language = "en-US"
+    mark("ls")
+    view.insertText("ls\n")
+    assertEvents(["input:ls", "input:\r"], "latin")
+    mark("x")
+    view.insertText("a\nb")
+    assertEvents(["input:x", "input:\u{7F}", "paste:a\nb"], "clipboard over marked text")
+  }
+
+  func testLosingFocusDropsUnconvertedText() {
+    for (name, text) in [("ja-JP", "にほん"), ("zh-Hans", "ni"), ("zh-Hant", "ㄋㄧ")] {
+      language = name
+      mark(text)
+      _ = view.resignFirstResponder()
+      assertEvents([], name)
+    }
+    composeHan()
+    _ = view.resignFirstResponder()
+    assertEvents(["input:한"])
+    language = "ko-KR"
+    mark("글")
+    _ = view.resignFirstResponder()
+    assertEvents(["input:글"])
+    language = "en-US"
+    mark("ls")
+    _ = view.resignFirstResponder()
+    assertEvents(["input:ls"])
+  }
+
+  func testSendingFlushesWhatIsComposedFirst() {
+    composeHan()
+    view.press("x")
+    assertEvents(["input:한x"])
+  }
+
+  func testKeyboardsThatConvertLatinLetters() {
+    for (name, locales) in [("yue-Hant-HK", ["en-US"]), ("", ["zh-Hans-CN"]), (nil, ["en-US", "ja-JP"])] as [(String?, [String])] {
+      language = name
+      view.deviceLanguages = { locales }
+      mark("nei")
+      assertEvents([], "\(name ?? "nil") \(locales)")
+      view.reset()
+    }
+    for name in ["", nil] as [String?] {
+      language = name
+      view.deviceLanguages = { ["ko-KR", "en-US"] }
+      mark("ls")
+      assertEvents(["input:ls"], "\(name ?? "nil") types as it goes")
+      view.reset()
+    }
+  }
+
+  private func frame(_ text: String) -> String {
+    """
+    {"type":"grid","cols":4,"rows":1,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},
+    "lines":[{"index":0,"runs":[{"text":"\(text)","fg":null,"bg":null,"attrs":0,"cells":\(text.count)}]}]}
+    """
+  }
+
+  private func apply(_ done: @escaping (Any?) -> Void) {
+    view.applyFrame(frame("ab"), Promise(resolve: done, reject: { XCTFail($0) }))
+  }
+
+  private func assertResolvesWithNil(_ name: String, line: UInt = #line) {
+    let resolved = expectation(description: name)
+    apply { value in
+      XCTAssertNil(value as? Double, name, line: line)
+      resolved.fulfill()
+    }
+    wait(for: [resolved], timeout: 5)
+  }
+
+  func testAResetDuringAFrameKeepsItOffTheScreen() {
+    let resolved = expectation(description: "frame")
+    apply { value in
+      XCTAssertNil(value as? Double)
+      resolved.fulfill()
+    }
+    view.reset()
+    wait(for: [resolved], timeout: 5)
+    XCTAssertNil(view.screen)
+  }
+
+  func testAFrameUnderAHiddenAncestorResolvesWithNil() {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+    let parent = UIView(frame: window.bounds)
+    window.addSubview(parent)
+    parent.addSubview(view)
+    view.frame = parent.bounds
+    window.isHidden = false
+    parent.isHidden = true
+    assertResolvesWithNil("hidden ancestor")
+  }
+
+  func testAFrameInTheBackgroundResolvesWithNil() {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+    window.addSubview(view)
+    view.frame = window.bounds
+    NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+    assertResolvesWithNil("background")
+  }
+}
