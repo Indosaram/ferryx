@@ -70,10 +70,6 @@ const standbyHub = (over: Partial<SupervisorSnapshot["hub"]> = {}): SupervisorSn
   ...over,
 });
 
-// The removed manual move, built by concatenation so a search for it finds only real code.
-const MOVE_COMMAND = ["cmd", "supervisor", "move", "here"].join("_");
-const MOVE_LABEL = ["Move", "supervisor", "here"].join(" ");
-const MOVE_TEST_ID = ["supervisor", "move", "here"].join("-");
 
 describe("supervisor lease IPC", () => {
   it("adopts through the typed IPC command", async () => {

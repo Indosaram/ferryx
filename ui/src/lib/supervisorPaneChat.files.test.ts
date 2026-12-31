@@ -191,7 +191,7 @@ describe("supervisor pane files", () => {
   });
 
   it("names the failure of a message whose files stayed on the old computer", () => {
-    expect(supervisorPaneFailureNote(SUPERVISOR_FILES_LEFT_BEHIND, "en")).toContain("Attach them again");
+    expect(supervisorPaneFailureNote(SUPERVISOR_FILES_LEFT_BEHIND, "en")).toContain("Attach its files again");
     expect(supervisorPaneFailureNote(SUPERVISOR_FILES_LEFT_BEHIND, "ko")).not.toBe(supervisorPaneFailureNote(SUPERVISOR_FILES_LEFT_BEHIND, "en"));
     expect(supervisorPaneFailureNote(null, "en")).toBeNull();
   });

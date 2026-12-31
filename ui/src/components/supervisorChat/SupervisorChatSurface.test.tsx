@@ -105,8 +105,8 @@ it("blocks a new session with only a spinner while the holder is away, and keeps
   expect(document.body.textContent).not.toMatch(/reached|unreachable|offline/i);
   expect(screen.getByTestId("chat-readonly")).toBeInTheDocument();
   expect(screen.getByTestId("chat-new-session")).toBeDisabled();
-  // An unread transcript is not a new chat: no "What should we build?" under the away note.
-  expect(await screen.findByTestId("chat-away-empty")).toBeInTheDocument();
+  // An unread transcript is not a new chat: no "What should we build?" beside the spinner.
+  expect(await screen.findByTestId("chat-empty-state")).toHaveTextContent("Reconnecting…");
   expect(screen.queryByTestId("chat-draft-hero")).toBeNull();
   fireEvent.click(screen.getByTestId("chat-memory-button"));
   expect(await screen.findByTestId("synced-memory-drawer")).toBeInTheDocument();
@@ -156,7 +156,7 @@ it("keeps a message that failed before its pane typed it, with the holder's reas
   expect(unsent).toHaveTextContent("from Slack · Failed · Not started: the daily usage limit is reached.");
 });
 
-it("a message held on this device says so in its bubble, not Sending", async () => {
+it("a message held on this device reads as being sent and can be cancelled", async () => {
   const holder = paneHolder({
     sessions: [paneSession()],
     pane: (_session, request) =>
@@ -168,14 +168,13 @@ it("a message held on this device says so in its bubble, not Sending", async () 
   fireEvent.change(await input(), { target: { value: "send me later" } });
   fireEvent.click(screen.getByTestId("send-button"));
   await waitFor(() => expect(holder.of("submit")).toHaveLength(1));
-  expect(await screen.findByTestId("user-message-sending")).toHaveTextContent("Kept on this device until the supervisor's computer answers");
-  expect(screen.getByTestId("user-message-sending")).not.toHaveTextContent("Sending…");
+  expect(await screen.findByTestId("user-message-sending")).toHaveTextContent("Sending…");
   fireEvent.click(screen.getByTestId("chat-held-cancel"));
   await waitFor(() => expect(screen.queryByTestId("user-message-sending")).toBeNull());
   expect(window.localStorage.getItem("ferryx.supervisorPane.outbox.default") ?? "[]").toBe("[]");
 });
 
-it("tells the person to update a holder that has no pane sessions instead of retrying", async () => {
+it("shows only the spinner for a holder that has no pane sessions", async () => {
   const holder = paneHolder();
   const transport: SupervisorChatTransport = {
     ...holder.transport,
@@ -187,7 +186,8 @@ it("tells the person to update a holder that has no pane sessions instead of ret
     },
   };
   render(<SupervisorChatSurface client={createSupervisorChatClient(transport)} variant="desktop" />);
-  expect(await screen.findByTestId("chat-session-error")).toHaveTextContent("older Ferryx");
+  expect((await screen.findAllByTestId("supervisor-reconnecting")).length).toBeGreaterThan(0);
+  expect(screen.queryByTestId("chat-session-error")).toBeNull();
 });
 
 it("changes the open session's model from the composer", async () => {

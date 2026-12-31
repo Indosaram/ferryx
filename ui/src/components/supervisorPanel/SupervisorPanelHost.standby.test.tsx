@@ -6,6 +6,8 @@ import { normalizeSnapshot, type SupervisorHubState } from "../../lib/supervisor
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelEvent, PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import { createSupervisorChatClient } from "../../lib/supervisorChat";
+import { paneHolder } from "../../lib/supervisorPaneFake";
 import { RECONNECT_RETRY_MS } from "../../lib/supervisorConnection";
 import { SupervisorPanelHost, watchClientLostWrites, type SupervisorPanelHostProps } from "./SupervisorPanelHost";
 import type { SupervisorCallResult, UnifiedSupervisorClient } from "../../lib/unifiedSupervisor";
@@ -81,6 +83,7 @@ function renderHost(layout: Layout, extra: Partial<SupervisorPanelHostProps> = {
       refreshHub={refreshHub}
       adoptArchived={adoptArchived}
       layout={layout}
+      {...(layout === "workspace" ? { chatClient: createSupervisorChatClient(paneHolder().transport) } : {})}
       {...extra}
     />,
   );
@@ -116,7 +119,7 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(await openWorkspaceDetails()).toHaveLength(1);
     expect(chatComposer()).toBeEnabled();
     expect(screen.queryByTestId("supervisor-standby")).toBeNull();
-    expect(spinner()).toHaveLength(0);
+    await waitFor(() => expect(spinner()).toHaveLength(0));
     expect(document.body.textContent).not.toContain(HOLDER);
   });
 
@@ -290,7 +293,7 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     const setPaused = vi.fn(async () => ({ ok: false, stale: false, message: "unreachable", code: "SUPERVISOR_UNAVAILABLE" }) as const);
     renderHost("workspace", {}, { setPaused });
     await openWorkspaceDetails();
-    expect(spinner()).toHaveLength(0);
+    await waitFor(() => expect(spinner()).toHaveLength(0));
     expect(screen.getByTestId("chat-new-session")).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
     await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Pause supervisor" })));

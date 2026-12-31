@@ -9,7 +9,6 @@ import {
   carryOldDrafts,
   flushHeldMessages,
   heldMessageCount,
-  originLabel,
   recordsByRow,
   supervisorMessageNote,
   supervisorPaneIdentity,
@@ -271,26 +270,34 @@ describe("supervisor pane chat", () => {
     }
   });
 
-  it("says a holder without pane sessions needs an update instead of a retry", async () => {
+  it.each([
+    ["a phone's missing route", { ok: false, error: { code: "HTTP_404", message: "missing", status: 404 } }],
+    ["the desktop relay's bare 404", { ok: true, value: { status: 404, body: null } }],
+    ["a supervisor that moved", { ok: false, error: { code: "SUPERVISOR_STANDBY", message: "held elsewhere", status: 409 } }],
+    ["a move told in the reply", { ok: true, value: { status: 409, body: { error: { code: "SUPERVISOR_STANDBY", message: "held elsewhere" } } } }],
+  ])("holds a message for %s and sends it once a holder answers", async (_name, refusal) => {
     window.localStorage.clear();
+    let away = true;
+    const sent: ChatOp[] = [];
     const client = createSupervisorChatClient({
       kind: "desktop",
       async run(op: ChatOp) {
-        // The phone's device route names a bare 404 HTTP_404; the desktop relay hands it back as is.
-        if ((op as { request?: { requestId?: string } }).request?.requestId === "o1") {
-          return { ok: false, error: { code: "HTTP_404", message: "missing", status: 404 } };
-        }
-        return { ok: true, value: { status: 404, body: null } };
+        if (away) return refusal;
+        sent.push(op);
+        return { ok: true, value: { status: 200, body: { ok: true, data: null } } };
       },
     } as unknown as SupervisorChatTransport);
-    for (const requestId of ["o1", "o2"]) {
-      const answer = await supervisorPaneTransport(client, "default", "ko")(
-        { kind: "submit", requestId, target: {} as never, registryId: null, params: { text: "hi" } as never },
-        new AbortController().signal,
-      );
-      expect(answer).toMatchObject({ ok: false, code: "SUPERVISOR_HOLDER_OUTDATED" });
-      expect(JSON.stringify(answer)).toContain("업데이트");
-    }
+    const answer = await supervisorPaneTransport(client, "default", "ko")(
+      { kind: "submit", requestId: "o1", target: {} as never, registryId: null, params: { text: "hi" } as never },
+      new AbortController().signal,
+    );
+    expect(answer.ok).toBe(true);
+    await flushHeldMessages(client);
+    expect(heldMessageCount("default")).toBe(1);
+    away = false;
+    await flushHeldMessages(client);
+    expect(sent).toHaveLength(1);
+    expect(heldMessageCount("default")).toBe(0);
   });
 
   it("edits and removes a held message, which survives a reload", async () => {

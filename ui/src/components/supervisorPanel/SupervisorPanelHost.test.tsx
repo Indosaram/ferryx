@@ -65,11 +65,13 @@ describe("SupervisorPanelHost", () => {
     expect(await screen.findByRole("region", { name: "Supervisor setup" })).toBeTruthy();
   });
 
-  it("falls back to the setup state when the backend load fails", async () => {
+  it("shows only the reconnecting spinner when the backend load fails", async () => {
     const load = vi.fn(() => Promise.reject(new Error("no such command")));
     const subscribe = vi.fn(() => Promise.resolve(() => undefined));
     render(<SupervisorPanelHost onFocusSession={vi.fn()} load={load} subscribe={subscribe} />);
-    expect(await screen.findByRole("region", { name: "Supervisor setup" })).toBeTruthy();
+    expect(await screen.findByTestId("supervisor-reconnecting")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Supervisor setup" })).toBeNull();
+    expect(document.body.textContent).not.toContain("no such command");
   });
 
   it("renders the styled panel, not a read-only list", async () => {

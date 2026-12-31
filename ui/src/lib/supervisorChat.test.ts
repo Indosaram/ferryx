@@ -50,7 +50,7 @@ describe("desktop transport", () => {
     const result = await transport.run({ op: "threadDetail", threadId: "t1" });
     expect(result).toEqual({
       ok: false,
-      error: { code: SUPERVISOR_STANDBY, message: "held elsewhere", status: null, holderMachineId: "m2", holderLabel: "Studio" },
+      error: { code: SUPERVISOR_STANDBY, message: "Reconnecting…", status: null, holderMachineId: "m2", holderLabel: "Studio" },
     });
   });
 
@@ -62,10 +62,10 @@ describe("desktop transport", () => {
     expect(result.ok ? "" : result.error.message).not.toContain("socket closed");
   });
 
-  it("keeps a plain string rejection from the bridge as the message", async () => {
+  it("reads a plain string rejection from the bridge as reconnecting", async () => {
     const transport = desktopChatTransport({ invoke: async () => Promise.reject("daemon socket closed"), listen: fakeListen().listen });
     const result = await transport.run({ op: "listHarnesses" });
-    expect(result).toMatchObject({ ok: false, error: { code: CHAT_OFFLINE, message: "daemon socket closed" } });
+    expect(result).toMatchObject({ ok: false, error: { code: CHAT_OFFLINE, message: "Reconnecting…" } });
   });
 
   it("listens once, filters events per thread, and unlistens with the last subscriber", async () => {
@@ -133,7 +133,7 @@ describe("phone transport", () => {
       bus: createSupervisorFrameBus(),
     });
     const result = await transport.run({ op: "threadDetail", threadId: "t1" });
-    expect(result).toEqual({ ok: false, error: { code: SUPERVISOR_STANDBY, message: "standby", status: 409, holderMachineId: "m9", holderLabel: null } });
+    expect(result).toEqual({ ok: false, error: { code: SUPERVISOR_STANDBY, message: "Reconnecting…", status: 409, holderMachineId: "m9", holderLabel: null } });
   });
 
   it("names an unparsable refusal by status and refuses unrouted ops without fetching", async () => {
@@ -192,7 +192,7 @@ describe("phone transport", () => {
   it("reports a thrown fetch as OFFLINE", async () => {
     const transport = phoneChatTransport({ fetch: async () => Promise.reject(new Error("relay down")), machineId: "m1", bus: createSupervisorFrameBus() });
     const result = await transport.run({ op: "listHarnesses" });
-    expect(result).toMatchObject({ ok: false, error: { code: CHAT_OFFLINE, message: "Could not reach the supervisor." } });
+    expect(result).toMatchObject({ ok: false, error: { code: CHAT_OFFLINE, message: "Reconnecting…" } });
   });
 });
 
