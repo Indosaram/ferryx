@@ -45,6 +45,7 @@ export default function config(): ExpoConfig {
     plugins: [
       ["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }],
       "./plugins/entitlements",
+      "./plugins/predictive-back",
       // Lets the button navigation bar take the app's theme instead of the system's.
       ["expo-navigation-bar", { enforceContrast: false }],
     ],
