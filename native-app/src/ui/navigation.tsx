@@ -2,6 +2,7 @@ import { DarkTheme, DefaultTheme, type Theme as NavigationTheme } from "@react-n
 import type { NativeStackHeaderItem, NativeStackNavigationOptions } from "@react-navigation/native-stack";
 import { Platform, StyleSheet, View } from "react-native";
 import { useReducedMotion } from "react-native-reanimated";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { IconButton } from "./Button";
 import { type IconName, icons } from "./icons";
@@ -58,7 +59,12 @@ export const largeTitle: NativeStackNavigationOptions = { headerLargeTitleEnable
 export function useSheetOptions(): (options?: { detents?: number[] }) => NativeStackNavigationOptions {
   const { colors, scheme } = useTheme();
   const reduced = useReducedMotion();
+  const { bottom } = useSafeAreaInsets();
   return ({ detents } = {}) => ({
+    // At a part height Android's sheet runs on behind the navigation bar: a strip pinned to the
+    // visible bottom keeps rows from showing through the buttons.
+    unstable_sheetFooter:
+      detents && Platform.OS === "android" ? () => <View style={{ height: bottom, backgroundColor: colors.surface }} /> : undefined,
     ...statusBar(scheme),
     presentation: "formSheet",
     animation: reduced && Platform.OS === "android" ? "none" : "default",
