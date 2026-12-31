@@ -116,6 +116,84 @@ mod debug_redaction_tests {
             ),
             format!(
                 "{:?}",
+                crate::mail::inbound::InboundFile {
+                    filename: secret(),
+                    data: secret(),
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::arrivals::SlotAlert {
+                    title: secret(),
+                    body: secret(),
+                    count: 1,
+                    silent: false,
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::arrivals::Slot {
+                    id: "slot".into(),
+                    handle: Some(secret()),
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::alerts::PhoneMailbox {
+                    handle: Some(secret()),
+                    collapse_id: "collapse".into(),
+                    fast: false,
+                    watch_state: None,
+                    watch_state_num: 0,
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::alerts::watches::Watch {
+                    provider: Provider::Gmail,
+                    handle: Some(secret()),
+                    subscription_id: None,
+                    expires_at: None,
+                    watched_at: 0,
+                    needs_app: false,
+                    held_elsewhere: false,
+                    removing: false,
+                    sole: false,
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::alerts::settings::AlertChange {
+                    problem: None,
+                    revoked_handle: Some(secret()),
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::alerts::settings::ChosenComputer {
+                    key: "key".into(),
+                    label: "label".into(),
+                    handle: Some(secret()),
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::alerts::settings::AccountAlert {
+                    account_id: "account".into(),
+                    email: secret(),
+                    provider: "gmail".into(),
+                    mode: Default::default(),
+                    preview: Default::default(),
+                    state: crate::mail::alerts::settings::AlertState::Off,
+                    reason: None,
+                    last_checked: None,
+                    computer: None,
+                    removal_pending: false,
+                    fast: None,
+                }
+            ),
+            format!(
+                "{:?}",
                 CarCredentials::Direct {
                     base_url: "https://host".into(),
                     token: secret(),

@@ -1141,3 +1141,20 @@ pub(crate) fn after_hook(
             .maintain_fast(&fast::FastSources::store());
     }
 }
+
+#[cfg(test)]
+mod deletion_debug_tests {
+    #[test]
+    fn a_queued_deletion_does_not_print_its_mailbox_handle() {
+        let printed = format!(
+            "{:?}",
+            super::Deletion {
+                account_id: "account".into(),
+                handle: Some("s3cr3t-handle".into()),
+                collapse_id: "collapse".into(),
+            }
+        );
+        assert!(!printed.contains("s3cr3t"), "{printed}");
+        assert!(printed.contains("account"), "{printed}");
+    }
+}

@@ -486,6 +486,9 @@ mod tests {
     use ferryx_attach_core::{generate_attach_identity, AttachResponder};
     use futures_util::{SinkExt, StreamExt};
     use tokio::sync::{mpsc, oneshot};
+    use ferryx_attach_core::WebSocketByteStream;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
@@ -1163,5 +1166,55 @@ mod tests {
         .await;
         gate.open();
         assert_eq!(opened.err(), None);
+    }
+
+    /// A machine that echoes once and then closes its socket with `code`, as the relay does.
+    async fn closing_machine(machine: AttachIdentity, code: Option<CloseCode>) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let socket = tokio_tungstenite::accept_async(tcp).await.expect("upgrade");
+            let responder =
+                AttachResponder::new(&machine, "m1", DIRECT_ATTACH_SESSION_ID, "1").expect("key");
+            let (secure, _) = responder
+                .accept(WebSocketByteStream::new(socket), |_| true)
+                .await
+                .expect("handshake");
+            let mut socket = secure.inner.into_inner();
+            let frame = code.map(|code| CloseFrame {
+                code,
+                reason: "".into(),
+            });
+            let _ = socket.close(frame).await;
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn only_a_normal_or_code_less_close_ends_the_stream() {
+        let _threads = CARRIER_THREADS_IN_USE.read().await;
+        for (code, expected) in [
+            (Some(CloseCode::Normal), Ok(None)),
+            (None, Ok(None)),
+            (Some(CloseCode::Away), Err(BridgeError::Unreachable)),
+            (Some(CloseCode::Policy), Err(BridgeError::Unreachable)),
+        ] {
+            let machine = generate_attach_identity();
+            let addr = closing_machine(machine.clone(), code).await;
+            let dir = tempfile::tempdir().expect("temp");
+            let tunnel = Tunnel::open(dir.path(), &direct(addr, machine.public_key), WAIT)
+                .await
+                .expect("open");
+            for _ in 0..2 {
+                let next = tokio::time::timeout(WAIT, tunnel.read_next())
+                    .await
+                    .expect("the close ends the read");
+                assert_eq!(next, expected, "{code:?}");
+            }
+        }
     }
 }
