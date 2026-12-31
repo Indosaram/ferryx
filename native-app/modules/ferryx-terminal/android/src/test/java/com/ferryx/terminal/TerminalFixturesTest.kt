@@ -48,6 +48,14 @@ class TerminalFixturesTest {
   }
 
   @Test
+  fun aComposingLatinWordIsNotHeldBack() {
+    assertEquals(5, openWhileComposing("ls -l", 3, "en_US"))
+    assertEquals(5, openWhileComposing("ls -l", 3, null))
+    assertEquals(0, openWhileComposing("nihao", 0, "zh_CN"))
+    assertEquals(1, openWhileComposing("a안녕", 1, "ko_KR"))
+  }
+
+  @Test
   fun finishingSendsWhatWasHeldBackOnce() {
     val sink = InputSink()
     assertEquals("", sink.update("값", 0))

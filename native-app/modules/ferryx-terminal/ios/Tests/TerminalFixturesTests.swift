@@ -49,6 +49,13 @@ final class TerminalFixturesTests: XCTestCase {
     }
   }
 
+  func testAComposingLatinWordIsNotHeldBack() {
+    XCTAssertEqual(openWhileComposing("ls -l", marked: 3, language: "en-US"), 5)
+    XCTAssertEqual(openWhileComposing("ls -l", marked: 3, language: nil), 5)
+    XCTAssertEqual(openWhileComposing("nihao", marked: 0, language: "zh-Hans"), 0)
+    XCTAssertEqual(openWhileComposing("a안녕", marked: 1, language: "ko-KR"), 1)
+  }
+
   func testFinishingSendsWhatWasHeldBackOnce() {
     var sink = InputSink()
     XCTAssertEqual(sink.update("값", open: 0), "")

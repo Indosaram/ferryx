@@ -5,6 +5,15 @@ private let cheonjiinDots: Set<Unicode.Scalar> = ["\u{318D}", "\u{119E}", "\u{11
 
 private func isUnfinished(_ scalar: Unicode.Scalar) -> Bool { isHangulLetter(scalar) || cheonjiinDots.contains(scalar) }
 
+/// Where the part a keyboard may still change starts, in UTF-16, given its marked text from `marked` on.
+/// Keyboards may keep whole Latin words marked, but a program has to get every key as it is typed; a
+/// correction reaches it as backspaces. Not so for keyboards that turn Latin letters into others.
+func openWhileComposing(_ text: String, marked: Int, language: String?) -> Int {
+  let converts = language.map { $0.hasPrefix("zh") || $0.hasPrefix("ja") } ?? false
+  let latin = text.utf16.dropFirst(marked).allSatisfy { (0x20...0x7E).contains($0) }
+  return latin && !converts ? text.utf16.count : marked
+}
+
 /// How much of `text`, in UTF-16, is settled when a Korean keyboard marks nothing as composing: it still
 /// rewrites its last syllable, and the single letters after it, by deleting and inserting them.
 func settledWithoutComposing(_ text: String) -> Int {

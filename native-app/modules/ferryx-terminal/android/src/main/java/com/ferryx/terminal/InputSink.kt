@@ -9,6 +9,17 @@ private const val CHEONJIIN_DOTS = "\u318D\u119E\u11A2"
 private fun isUnfinished(char: Char) = isHangulLetter(char) || char in CHEONJIIN_DOTS
 
 /**
+ * Where the part a keyboard may still change starts, given its composing text from `composing` on.
+ * Keyboards keep whole Latin words composing, but a program has to get every key as it is typed; a
+ * correction reaches it as backspaces. Not so for keyboards that turn Latin letters into others.
+ */
+internal fun openWhileComposing(text: CharSequence, composing: Int, language: String?): Int {
+  val converts = language != null && (language.startsWith("zh") || language.startsWith("ja"))
+  val latin = (composing until text.length).all { text[it] in ' '..'~' }
+  return if (latin && !converts) text.length else composing
+}
+
+/**
  * How much of `text` is settled when a Korean keyboard marks nothing as composing: it still rewrites
  * its last syllable, and the single letters after it, by deleting and inserting them.
  */

@@ -207,14 +207,18 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   /** The keyboard changed [field]. */
   internal fun fieldEdited() {
     val composing = BaseInputConnection.getComposingSpanStart(field)
-    send(sink.update(field.toString(), if (composing >= 0) composing else settledLength()))
+    send(sink.update(field.toString(), openFrom(composing)))
     if (composing < 0 && sink.pending.isEmpty() && field.length > MAX_CONTEXT) clearField() else reportField()
     invalidate()
   }
 
-  private fun settledLength(): Int {
+  private fun openFrom(composing: Int): Int {
     val language = keyboard.currentInputMethodSubtype?.let { it.languageTag.ifEmpty { it.locale } }
-    return if (language?.startsWith("ko") == true) settledWithoutComposing(field) else field.length
+    return when {
+      composing >= 0 -> openWhileComposing(field, composing, language)
+      language?.startsWith("ko") == true -> settledWithoutComposing(field)
+      else -> field.length
+    }
   }
 
   private fun clearField() {

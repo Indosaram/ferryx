@@ -231,13 +231,15 @@ public final class TerminalView: ExpoView, UITextInput {
 
   /// The keyboard changed `field`.
   private func fieldEdited() {
-    send(sink.update(field as String, open: marked?.location ?? settledLength()))
+    send(sink.update(field as String, open: openFrom()))
     if marked == nil && sink.pending.isEmpty && field.length > maxContext { clearField() } else { redrawCursorRow() }
   }
 
   /// The Korean keyboard marks no text: it keeps replacing what it wrote last, which is therefore held back.
-  private func settledLength() -> Int {
-    textInputMode?.primaryLanguage?.hasPrefix("ko") == true ? settledWithoutComposing(field as String) : field.length
+  private func openFrom() -> Int {
+    let language = textInputMode?.primaryLanguage
+    if let marked { return openWhileComposing(field as String, marked: marked.location, language: language) }
+    return language?.hasPrefix("ko") == true ? settledWithoutComposing(field as String) : field.length
   }
 
   /// Another keyboard cannot go on with what the last one composed.
