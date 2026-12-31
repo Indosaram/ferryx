@@ -23,7 +23,8 @@ test("following the end keeps the newest rows and a bounded window", () => {
 
 test("new rows never drop what a reader of older rows is looking at", () => {
   let held = latestWindow(0);
-  for (let i = 0; i < 10; i++) held = older(held, 0, "top");
+  for (let i = 0; i < 4; i++) held = older(held, 0, "top");
+  expect(held).toHaveLength(LIMIT);
   const first = held[0]!.id;
   const { rows, ticks } = feed(held, 0, 500, false);
   expect(rows[0]!.id).toBe(first);
