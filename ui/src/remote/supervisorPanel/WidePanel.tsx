@@ -9,6 +9,7 @@ import type { ChatFeedEntry } from "../../components/supervisorChat/SupervisorCh
 import { ActionLog, LogLine } from "../../components/supervisorPanel/ActionLog";
 import { BlockerSummary } from "../../components/supervisorPanel/BlockerSummary";
 import { HandlingFeedCard, PausedNotice, SessionFeedCard, UnsupervisedNotice } from "../../components/supervisorPanel/ChatFeedCards";
+import { SupervisorReconnecting } from "../../components/supervisorPanel/SupervisorReconnecting";
 import { FeedbackLine, useSupervisorControls } from "../../components/supervisorPanel/controls";
 import { SUPERVISOR_COPY, undoneNotice } from "../../components/supervisorPanel/copy";
 import { LiveDecision } from "../../components/supervisorPanel/LiveDecision";
@@ -27,7 +28,6 @@ import type { HubMessenger } from "../../lib/supervisorModel";
 import type { UnifiedSupervisorClient } from "../../lib/unifiedSupervisor";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { PhoneChatPanel, type PhoneChatInputs } from "../supervisorChat/PhoneChatPanel";
-import { panelErrorText } from "./PhoneSupervisorHome";
 import type { PanelState } from "./usePhonePanel";
 
 import { tr } from "../../mail/app/i18n/language";
@@ -82,10 +82,12 @@ export function WidePanel({
   const parts = orchestration ? <OrchestrationPanel surface="phone" client={orchestration.client} changed={orchestration.changed} messengers={orchestration.messengers} /> : null;
 
   let body: ReactNode;
-  if (state.kind !== "ready") {
+  if (state.kind === "reconnecting") {
+    body = <SupervisorReconnecting fill />;
+  } else if (state.kind !== "ready") {
     body = (
-      <p data-testid="wide-panel-status" role={state.kind === "error" ? "alert" : "status"} className="text-muted-foreground">
-        {state.kind === "error" ? panelErrorText(state) : "Checking your computers…"}
+      <p data-testid="wide-panel-status" role="status" className="text-muted-foreground">
+        {state.kind === "unhosted" ? state.message : "Checking your computers…"}
       </p>
     );
   } else if (useChat && chat && view) {

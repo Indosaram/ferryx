@@ -16,6 +16,7 @@ import {
   type SupervisorChatClient,
   type SupervisorChatTransport,
 } from "../../lib/supervisorChat";
+import { reconnectingText, useReconnectRetry } from "../../lib/supervisorConnection";
 import type { SupervisorFetch } from "../remoteSupervisor";
 import type { PhoneChatInputs } from "./PhoneChatPanel";
 
@@ -39,9 +40,9 @@ export type RoutedChatTransport = SupervisorChatTransport & {
   refresh(): void;
 };
 
-/** A failure that says the machine was not reached, as opposed to a refusal it gave. */
+/** A failure that says the holder was not reached, as opposed to a refusal it gave. */
 function unreachable(error: ChatError): boolean {
-  return error.code === CHAT_OFFLINE || error.status === 502 || error.status === 504;
+  return error.code === CHAT_OFFLINE || error.code === SUPERVISOR_STANDBY || error.status === 502 || error.status === 504;
 }
 
 function failure(code: string, message: string): ChatResult<never> {
@@ -130,8 +131,10 @@ export function createRoutedChatTransport(source: PhoneChatInputs | (() => Phone
       return answer;
     }
     setReachable(false);
+    // The next try asks the computer the machines name, in case the supervisor went back there.
+    redirect = null;
     const holderError: ChatResult<ChatAnswer<O>> =
-      answer ?? failure(CHAT_OFFLINE, `${holderMachine()?.label ?? "The supervisor's computer"} is unreachable`);
+      answer ?? failure(CHAT_OFFLINE, reconnectingText());
     if (!STANDBY_OPS.has(op.op)) return holderError;
     let last = holderError;
     for (const standby of standbys()) {
@@ -195,7 +198,7 @@ export function createRoutedChatTransport(source: PhoneChatInputs | (() => Phone
 
 export type PhoneChatRouting = PhoneChatRoute & { readonly client: SupervisorChatClient };
 
-/** The routed chat client for the phone panel and the route the passive pill names. */
+/** The routed chat client for the phone panel and its route. */
 export function usePhoneChatTransport(chat: PhoneChatInputs): PhoneChatRouting {
   const inputs = useRef(chat);
   inputs.current = chat;
@@ -206,6 +209,7 @@ export function usePhoneChatTransport(chat: PhoneChatInputs): PhoneChatRouting {
   const client = useMemo(() => ({ ...createSupervisorChatClient(transport), ...(botId ? { botId } : {}) }), [transport, botId]);
   const [route, setRoute] = useState(() => transport.route());
   useEffect(() => transport.onRouteChange(() => setRoute(transport.route())), [transport]);
+  useReconnectRetry(!route.holderReachable, () => transport.run({ op: "listHarnesses" }));
   useEffect(() => {
     transport.refresh();
     // New machines may bring the holder back: one read finds out, and the chat reloads on its answer.

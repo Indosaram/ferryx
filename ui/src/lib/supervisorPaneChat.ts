@@ -18,6 +18,7 @@ import { appLanguage } from "../mail/app/i18n/language";
 import { desktopChatReply } from "./desktopChatIpc";
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "./desktopChatLane";
 import { ATTACHMENT_UNREFERENCED_TTL_MS, type AttachmentMediaType, type ScopeErrorCode } from "./scopedContracts";
+import { isSupervisorConnectionFailure, reconnectingText } from "./supervisorConnection";
 import { newRequestId, type SupervisorChatClient } from "./supervisorChat";
 import type { ChatError, SupervisorMessageRecord, SupervisorPaneFileLimits, SupervisorSession } from "./supervisorChatTypes";
 import type { TerminalSession } from "./types";
@@ -162,11 +163,6 @@ export function useSentDespiteCancel(): ReadonlySet<string> {
   return useMemo(() => new Set(joined === "" ? [] : joined.split("\n")), [joined]);
 }
 
-/** What a message held on this device says in place of "Sending…". */
-export function supervisorHeldBubbleText(language: Language): string {
-  return FILE_COPY[language].heldBubble;
-}
-
 export function supervisorHeldCancelText(language: Language): string {
   return FILE_COPY[language].heldCancel;
 }
@@ -176,15 +172,17 @@ export function supervisorHeldSentAnywayText(language: Language): string {
   return FILE_COPY[language].heldSentAnyway;
 }
 
-/** No answer from the holder: the message may be sent again under the same request id. */
-const unanswered = (status: number | null) => status === null || status >= 500;
-
-/** Codes that say the holder could not be reached, not that it refused. */
-const HOLDER_AWAY = new Set(["SUPERVISOR_UNAVAILABLE", "CHAT_OFFLINE", "INVENTORY_INCOMPLETE", "SUPERVISOR_STANDBY"]);
+/**
+ * No answer from the holder, or one that only says the supervisor moved: the message may be sent
+ * again under the same request id. A holder too old for pane sessions counts too, since the
+ * message goes as soon as that computer is updated or another one takes the supervisor.
+ */
+const unanswered = (error: Pick<ChatError, "code" | "status">) =>
+  error.status === null || error.status >= 500 || isSupervisorConnectionFailure(error) || holderLacksPaneChat(error);
 
 const FILE_COPY = {
   en: {
-    away: "The supervisor's computer can't be reached, so files can't be attached now. Your text stays; attach the files again once it is back.",
+    away: "Reconnecting… Attach the files again in a moment. Your text stays.",
     older: "The supervisor's computer runs an older Ferryx that can't take files from here. Update Ferryx on that computer to attach files.",
     tooLarge: (files: number, mb: number) => `A message takes up to ${files} files of ${mb} MB each. Send fewer or smaller files.`,
     type: "This file can't be attached. Images, text files and PDFs can.",
@@ -196,19 +194,13 @@ const FILE_COPY = {
     forbidden: "Files can be attached only in your own sessions, from a device allowed to control the computer.",
     failed: "The file couldn't be saved on the supervisor's computer. Try again.",
     reattach: (names: string) =>
-      `The supervisor moved to another computer and ${names} stayed behind. Attach it again; your text is kept.`,
-    leftBehind: "Not run: its files stayed on the computer the supervisor moved from. Attach them again and resend.",
-    chatOutdated:
-      "The supervisor's computer runs an older Ferryx that can't hold this chat. Update Ferryx on that computer; trying again here won't help.",
-    chatAway:
-      "The supervisor's computer is unreachable, so new sessions can't open. Messages you send are kept here and delivered when it returns.",
-    chatWaiting: "Waiting for the supervisor's computer.",
-    heldBubble: "Kept on this device until the supervisor's computer answers",
+      `Attach ${names} again; your text is kept.`,
+    leftBehind: "Not run. Attach its files again and resend.",
     heldCancel: "Cancel",
     heldSentAnyway: "Already sent; it could not be cancelled",
   },
   ko: {
-    away: "수퍼바이저 컴퓨터에 연결할 수 없어 지금은 파일을 첨부할 수 없습니다. 입력한 글은 남아 있으니, 연결되면 파일을 다시 첨부하세요.",
+    away: "다시 연결하는 중입니다. 잠시 후 파일을 다시 첨부하세요. 입력한 글은 그대로 있습니다.",
     older: "수퍼바이저 컴퓨터의 Ferryx가 오래된 버전이라 여기서 보낸 파일을 받을 수 없습니다. 그 컴퓨터의 Ferryx를 업데이트하세요.",
     tooLarge: (files: number, mb: number) => `메시지 하나에는 파일을 ${files}개까지, 각각 ${mb}MB까지 첨부할 수 있습니다. 개수나 크기를 줄여 주세요.`,
     type: "이 파일은 첨부할 수 없습니다. 이미지, 텍스트 파일, PDF만 첨부할 수 있습니다.",
@@ -220,14 +212,8 @@ const FILE_COPY = {
     forbidden: "파일은 내 세션에서만, 컴퓨터를 제어할 수 있는 기기에서만 첨부할 수 있습니다.",
     failed: "수퍼바이저 컴퓨터에 파일을 저장하지 못했습니다. 다시 시도하세요.",
     reattach: (names: string) =>
-      `수퍼바이저가 다른 컴퓨터로 옮겨져 ${names} 파일이 이전 컴퓨터에 남았습니다. 다시 첨부하세요. 입력한 글은 그대로 있습니다.`,
-    leftBehind: "실행하지 않았습니다. 첨부 파일이 수퍼바이저가 옮겨지기 전 컴퓨터에 남아 있습니다. 파일을 다시 첨부해 보내세요.",
-    chatOutdated:
-      "수퍼바이저 컴퓨터의 Ferryx가 오래된 버전이라 이 채팅을 받을 수 없습니다. 그 컴퓨터의 Ferryx를 업데이트하세요. 여기서 다시 시도해도 해결되지 않습니다.",
-    chatAway:
-      "수퍼바이저 컴퓨터에 연결할 수 없어 새 세션을 열 수 없습니다. 보내는 메시지는 이 기기에 보관했다가 연결되면 전달합니다.",
-    chatWaiting: "수퍼바이저 컴퓨터를 기다리는 중입니다.",
-    heldBubble: "수퍼바이저 컴퓨터가 응답할 때까지 이 기기에 보관 중",
+      `${names} 파일을 다시 첨부하세요. 입력한 글은 그대로 있습니다.`,
+    leftBehind: "실행하지 않았습니다. 파일을 다시 첨부해 보내세요.",
     heldCancel: "취소",
     heldSentAnyway: "이미 보내져 취소할 수 없었습니다",
   },
@@ -247,16 +233,6 @@ export function holderLacksPaneChat(error: Pick<ChatError, "code" | "status">): 
 function bareMissingRoute(reply: { readonly status: number; readonly body: unknown }): boolean {
   const body = reply.body;
   return reply.status === 404 && !(typeof body === "object" && body !== null && "error" in body);
-}
-
-/** What the chat says while the holder runs a Ferryx too old for it. */
-export function supervisorHolderOutdatedText(language: Language): string {
-  return FILE_COPY[language].chatOutdated;
-}
-
-/** What the chat says while the holder cannot be reached: sends are held here. */
-export function supervisorHolderAwayText(language: Language): string {
-  return FILE_COPY[language].chatAway;
 }
 
 /** The types an agent reads as they are: what a holder that names none takes. */
@@ -336,6 +312,9 @@ export function stagedFileIds(text: string): readonly string[] {
  */
 export type SupervisorPaneFiles = SupervisorPaneFileLimits | "older" | "away";
 
+/** This file's own code for a holder that answers but takes no files (`"older"`). */
+const HOLDER_TAKES_NO_FILES = "HOLDER_TAKES_NO_FILES";
+
 /** The holder's refusal of a file, or of a message naming files, as the person reads it. */
 function fileRefusal(
   language: Language,
@@ -345,10 +324,10 @@ function fileRefusal(
 ): ReferenceFileError {
   const copy = FILE_COPY[language];
   const said = (scope: ScopeErrorCode, message: string) => new ReferenceFileError(scope, message);
-  if (HOLDER_AWAY.has(code)) return said("UNSUPPORTED", copy.away);
+  if (code === "INVENTORY_INCOMPLETE" || isSupervisorConnectionFailure({ code })) return said("UNSUPPORTED", copy.away);
   const label = mediaType === undefined ? null : referenceMediaTypeLabel(mediaType);
   switch (code) {
-    case "SUPERVISOR_HOLDER_OUTDATED":
+    case HOLDER_TAKES_NO_FILES:
       return said("UNSUPPORTED", copy.older);
     case "PAYLOAD_TOO_LARGE":
       return said(
@@ -384,12 +363,11 @@ export function supervisorPaneFileStaging(
 ): DesktopChatFileStaging {
   const limits = typeof files === "object" ? files : null;
   const refusal = (code: string, mediaType?: string) => fileRefusal(language, code, limits, mediaType);
-  // Only a request that got no answer at all means the holder is away; a refusal says why.
-  const failedCall = (error: ChatError) =>
-    refusal(error.status === null ? "SUPERVISOR_UNAVAILABLE" : holderLacksPaneChat(error) ? "SUPERVISOR_HOLDER_OUTDATED" : error.code);
+  // A request that got no answer means the holder is away; a refusal says why.
+  const failedCall = (error: ChatError) => refusal(unanswered(error) ? "SUPERVISOR_UNAVAILABLE" : error.code);
   const call = async (kind: "fileStage" | "fileRemove" | "fileKeep", params: unknown, mediaType?: string): Promise<unknown> => {
     if (files === "away") throw refusal("SUPERVISOR_UNAVAILABLE");
-    if (files === "older") throw refusal("SUPERVISOR_HOLDER_OUTDATED");
+    if (files === "older") throw refusal(HOLDER_TAKES_NO_FILES);
     const answer = await client.supervisorPane(session, { kind, requestId: newRequestId(), params });
     if (!answer.ok) throw failedCall(answer.error);
     const body = answer.value.body as { readonly error?: { readonly code?: unknown }; readonly data?: unknown } | null;
@@ -517,21 +495,22 @@ export async function flushHeldMessages(client: SupervisorChatClient, language: 
       const answer = await client.supervisorPane(item.session, item.request).finally(() => handing.delete(id));
       // A cancel during the hand-over already removed the row; it never comes back.
       const cancelled = cancelledWhileHanding.delete(id);
-      // No answer: the holder may have taken it. A cancelled one is gone from the held rows, so it
-      // is listed as possibly sent rather than shown as cancelled while it may run.
-      if (!answer.ok && unanswered(answer.error.status)) {
-        if (cancelled) {
+      const reply = answer.ok
+        ? bareMissingRoute(answer.value)
+          ? null
+          : desktopChatReply<unknown>(item.request, answer.value)
+        : unanswered(answer.error)
+          ? null
+          : { ok: false as const, message: answer.error.message };
+      if (reply === null || (!reply.ok && isSupervisorConnectionFailure(reply))) {
+        // With no answer at all the holder may have taken it. A cancelled one is gone from the held
+        // rows, so it is listed as possibly sent rather than shown as cancelled while it may run.
+        if (cancelled && !answer.ok && (answer.error.status === null || answer.error.status >= 500)) {
           sentDespiteCancel.add(id);
           hold(client, heldRows(client));
         }
         return;
       }
-      const outdated = answer.ok ? bareMissingRoute(answer.value) : holderLacksPaneChat(answer.error);
-      const reply = outdated
-        ? { ok: false as const, message: FILE_COPY[language].chatOutdated }
-        : answer.ok
-          ? desktopChatReply<unknown>(item.request, answer.value)
-          : { ok: false as const, message: answer.error.message };
       const rest = heldRows(client).filter((row) => row.request.requestId !== id);
       // Kept by the holder with its reply wait ended in an update: taken, as a reply would say.
       const taken = reply.ok || ("code" in reply && reply.code === REPLY_HANDED_OVER);
@@ -572,15 +551,17 @@ export function supervisorPaneTransport(client: SupervisorChatClient, session: s
     const params = input.params as { readonly action?: string; readonly id?: string; readonly text?: string };
     // A message that names files and is refused for them says so in the person's language.
     const namesFiles = params.text?.includes(STAGED_DIR) === true;
-    const worded = <R extends { readonly ok: false; readonly code: string; readonly message: string }>(failed: R): R =>
-      namesFiles && FILE_FAILURES.has(failed.code) ? { ...failed, message: fileRefusal(language, failed.code, null).message } : failed;
+    const worded = <R extends { readonly ok: false; readonly code: string; readonly message: string }>(failed: R): R => {
+      if (isSupervisorConnectionFailure(failed)) return { ...failed, message: reconnectingText() };
+      return namesFiles && FILE_FAILURES.has(failed.code) ? { ...failed, message: fileRefusal(language, failed.code, null).message } : failed;
+    };
     const mine = () => heldRows(client).filter((row) => row.session === session);
     const rows = () =>
       mine().map((row) => ({
         id: row.request.requestId,
         text: row.text,
         state: row.reason === undefined ? "queued" : "failed",
-        reason: row.reason ?? FILE_COPY[language].chatWaiting,
+        reason: row.reason ?? reconnectingText(),
       }));
     const data = (value: unknown): DesktopChatResult<T> => ({ ok: true, data: value as T });
     // A held message is edited or removed here: the holder has never seen it.
@@ -601,27 +582,26 @@ export function supervisorPaneTransport(client: SupervisorChatClient, session: s
     // across a daemon update. It is sent: a failed bubble would invite a resend under a new
     // request id, which is a second turn. The reply comes with the transcript.
     const kept = () => data(input.kind === "queue" ? { rows: rows() } : null);
+    const lost: DesktopChatResult<T> = { ok: false, code: "SUPERVISOR_HOLDER_OUTDATED", message: reconnectingText() };
+    // Held here until the holder answers. A retry of a held message carries its request id and
+    // replaces it; the same text sent again on purpose is a new message.
+    const holdHere = (): DesktopChatResult<T> => {
+      hold(client, [...heldRows(client).filter((row) => row.request.requestId !== input.requestId), { session, text: params.text ?? "", request: input }]);
+      return kept();
+    };
     if (!answer.ok) {
       if (sends && answer.error.code === REPLY_HANDED_OVER) return kept();
-      if (unanswered(answer.error.status)) {
-        if (sends) {
-          // A retry of a held message carries its request id and replaces it; the same text sent
-          // again on purpose is a new message.
-          hold(client, [...heldRows(client).filter((row) => row.request.requestId !== input.requestId), { session, text: params.text ?? "", request: input }]);
-          return data(input.kind === "queue" ? { rows: rows() } : null);
-        }
+      if (unanswered(answer.error)) {
+        if (sends) return holdHere();
         if (input.kind === "queue") return data({ rows: rows() });
       }
-      if (holderLacksPaneChat(answer.error)) {
-        return { ok: false, code: "SUPERVISOR_HOLDER_OUTDATED", message: FILE_COPY[language].chatOutdated };
-      }
+      if (holderLacksPaneChat(answer.error)) return lost;
       return worded({ ok: false, code: answer.error.code, message: answer.error.message });
     }
-    if (bareMissingRoute(answer.value)) {
-      return { ok: false, code: "SUPERVISOR_HOLDER_OUTDATED", message: FILE_COPY[language].chatOutdated };
-    }
+    if (bareMissingRoute(answer.value)) return sends ? holdHere() : lost;
     const reply = desktopChatReply<T>(input, answer.value);
     if (!reply.ok && sends && reply.code === REPLY_HANDED_OVER) return kept();
+    if (!reply.ok && sends && isSupervisorConnectionFailure(reply)) return holdHere();
     if (!reply.ok) return worded(reply);
     if (input.kind !== "queue") return reply;
     return data({ rows: [...(reply.data as { readonly rows: readonly unknown[] }).rows, ...rows()] });

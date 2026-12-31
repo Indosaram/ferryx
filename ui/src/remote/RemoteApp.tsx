@@ -389,13 +389,14 @@ import { usePhoneChatPresence } from "./supervisorChat/phoneChatPresence";
 import { usePhoneNavigation } from "./home/usePhoneNavigation";
 import { edgeSwipeHostSupported, useEdgeSwipeBack } from "./home/useEdgeSwipeBack";
 import { usePhoneSupervisor } from "./home/usePhoneSupervisor";
-import { usePhonePanel, type PanelActionResult } from "./supervisorPanel/usePhonePanel";
+import { usePhonePanel, type PanelActionResult, type PanelState } from "./supervisorPanel/usePhonePanel";
 import { usePhoneBots } from "./supervisorPanel/phoneBots";
 import { BotSwitcher } from "../components/supervisorBots/BotSwitcher";
 import type { SessionTriagePort } from "../lib/supervisorPanel/usePanelAttention";
 import {
   effectivePanelState,
-  noHubHostMessage,
+  NO_HUB_HOST_MESSAGE,
+  supervisorHeld,
   panelSessionTarget,
   pickSetupHost,
   pinPanelHost,
@@ -5516,11 +5517,13 @@ export const RemoteHostConnection: React.FC<{
     [accountDiscovery.sessionInventories],
   );
   const panelUnsettled = !phoneHome && panelHostId === null ? phoneBots.unsettled : null;
-  const panelState = useMemo(
-    () => phoneBots.panelOverride ?? panelUnsettled ?? effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles),
-    [phoneBots.panelOverride, panelUnsettled, panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles],
-  );
   const setupHost = pickSetupHost(panelHostId, phoneSupervisor.machines);
+  // The supervisor runs on a computer this device cannot read yet: it is waited for, not set up again.
+  const panelAway = panelHostId === null && setupHost.kind === "none" && supervisorHeld(phoneSupervisor.host, phoneSupervisor.machines);
+  const panelState = useMemo<PanelState>(
+    () => phoneBots.panelOverride ?? panelUnsettled ?? (panelAway ? { kind: "reconnecting" } : effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles)),
+    [phoneBots.panelOverride, panelUnsettled, panelAway, panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles],
+  );
   const onlineAccountMachines = accountDiscovery.machines.filter((m) => m.online);
   const panelComputerLabel =
     setupHost.kind === "host"
@@ -5533,13 +5536,13 @@ export const RemoteHostConnection: React.FC<{
   const panelTurnOn = async (): Promise<PanelActionResult> => {
     if (panelHostId !== null) return phonePanel.actions.turnOn();
     if (setupHost.kind !== "host") {
-      return { ok: false, stale: false, message: setupHost.kind === "none" ? noHubHostMessage(phoneSupervisor.host, phoneSupervisor.machines) : SEVERAL_HUB_HOSTS_MESSAGE };
+      return { ok: false, stale: false, message: setupHost.kind === "none" ? NO_HUB_HOST_MESSAGE : SEVERAL_HUB_HOSTS_MESSAGE };
     }
     const result = await phoneSupervisor.startHub(setupHost.machineId);
-    return result.kind === "ok" ? { ok: true } : { ok: false, stale: false, message: result.message };
+    return result.kind === "ok" ? { ok: true } : { ok: false, stale: false, message: result.message, code: result.code };
   };
-  // The account supervisor lease. The wide remote shows a standby card per computer on standby
-  // and the holder's own warnings above the panel; the phone screen is only the chat, so there
+  // The account supervisor lease. The wide remote shows the archived goals to adopt and the
+  // connector warnings above the panel; the phone screen is only the chat, so there
   // the same news (and the archived goals to adopt) arrives as supervisor messages.
   // Lease news is about the computers that host the shown bot.
   const leaseSupervisor = phoneBots.routed
@@ -5552,11 +5555,6 @@ export const RemoteHostConnection: React.FC<{
   const panelLease = phoneHome ? null : supervisorLeaseCards(leaseSupervisor, false);
   const [decisionGoneAtMs, setDecisionGoneAtMs] = useState<number | null>(null);
   const phoneLeaseNotices = phoneHome ? supervisorLeaseNotices(leaseSupervisor) : [];
-  // A held bot out of reach says why it cannot be read; an unheld one says so as the panel error.
-  const botUnreadable = phoneBots.unreadable && phoneBots.panelOverride?.kind === "ready" ? (
-    <p role="status" data-testid="supervisor-bot-unreadable" className="text-phone-body text-status-warning">{phoneBots.unreadable}</p>
-  ) : null;
-  if (phoneHome && botUnreadable) phoneLeaseNotices.push({ key: "bot-unreadable", tone: "warning", body: botUnreadable });
   const botSwitcher = phoneBots.view && phoneBots.bot && phoneBots.directory ? (
     <BotSwitcher
       view={phoneBots.view}
@@ -5574,7 +5572,7 @@ export const RemoteHostConnection: React.FC<{
     phoneLeaseNotices.push({
       key: "no-supervisor-host",
       tone: "warning",
-      body: <p data-testid="supervisor-no-host" className="text-phone-body text-chat-foreground">{noHubHostMessage(phoneSupervisor.host, phoneSupervisor.machines)}</p>,
+      body: <p data-testid="supervisor-no-host" className="text-phone-body text-chat-foreground">{NO_HUB_HOST_MESSAGE}</p>,
     });
   }
   if (phoneHome && decisionGoneAtMs !== null) {
@@ -9297,7 +9295,7 @@ export const RemoteHostConnection: React.FC<{
       // Keyed by the shown bot: nothing typed or read for another one survives a switch.
       key={phoneBots.scope}
       switcher={botSwitcher}
-      lease={botUnreadable ? <>{panelLease}{botUnreadable}</> : panelLease}
+      lease={panelLease}
       state={panelState}
       now={phoneSupervisor.now}
       computerLabel={panelComputerLabel}

@@ -1,4 +1,4 @@
-import { Activity, CloudOff, Settings2 } from "lucide-react";
+import { Activity, CloudOff, Loader2, Settings2 } from "lucide-react";
 
 import { cn } from "../../lib/cn";
 import { IconButton } from "../ui/IconButton";
@@ -34,7 +34,11 @@ export function SidebarFooter({ syncStatus, onOpenResources, onOpenSettings, set
             textSize,
           )}
         >
-          <CloudOff aria-hidden className="size-3 shrink-0 text-status-warning" />
+          {syncStatus.reason === "holderUnreachable" ? (
+            <Loader2 aria-hidden className="size-3 shrink-0 animate-spin motion-reduce:animate-none" />
+          ) : (
+            <CloudOff aria-hidden className="size-3 shrink-0 text-status-warning" />
+          )}
           <span className="min-w-0 truncate">{text}</span>
         </p>
       ) : null}

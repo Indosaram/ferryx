@@ -15,9 +15,11 @@ import {
   type SupervisorSurface,
   type UnifiedSupervisorClient,
 } from "../../lib/unifiedSupervisor";
+import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
 import type { HubMessenger } from "../../lib/supervisorModel";
 import { Backlog } from "./BacklogSection";
 import { Deliveries, DeliveryModes } from "./DeliveriesSection";
+import { SupervisorReconnecting } from "./SupervisorReconnecting";
 import { Disclosure, FOCUS, HEADING, NumberSetting, type Refusal, type Save } from "./orchestrationParts";
 import { localized, tr } from "../../mail/app/i18n/language";
 
@@ -47,7 +49,6 @@ const ORCHESTRATION_EN = {
   messengers: "Messengers",
   noMessengers: "This hub has no messengers built in.",
   tryAgain: "Try again",
-  offline: "The supervisor's computer cannot be reached right now.",
 };
 
 export const ORCHESTRATION_COPY = localized<typeof ORCHESTRATION_EN>({
@@ -78,7 +79,6 @@ export const ORCHESTRATION_COPY = localized<typeof ORCHESTRATION_EN>({
     messengers: "메신저",
     noMessengers: "이 허브에는 내장 메신저가 없습니다.",
     tryAgain: "다시 시도",
-    offline: "지금은 수퍼바이저 컴퓨터에 연결할 수 없습니다.",
   },
 });
 
@@ -127,6 +127,7 @@ export function OrchestrationPanel({
 }) {
   const [view, setView] = useState<OrchestrationView | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [lost, setLost] = useState(false);
   const [pending, setPending] = useState(false);
   // Kept until the next change, so the refetch that follows a stop does not hide it.
   const [unstopped, setUnstopped] = useState("");
@@ -148,7 +149,13 @@ export function OrchestrationPanel({
       if (writes) setPending(false);
       // A write's answer is never dropped: its refusal has no later fetch to report it.
       if (!writes && sequence !== latest.current) return;
+      setLost(result.kind === "error" && isSupervisorConnectionFailure(result));
       if (result.kind === "error") {
+        // Out of touch is only a spinner, and the view is read again until it answers.
+        if (isSupervisorConnectionFailure(result)) {
+          setError(null);
+          return;
+        }
         const place = refusalPlace(operation);
         if (place) {
           setRefusal({ ...place, message: result.message });
@@ -171,6 +178,8 @@ export function OrchestrationPanel({
   useEffect(() => {
     void call({ op: "view" });
   }, [call, changed]);
+
+  useReconnectRetry(lost, () => call({ op: "view" }));
 
   const save: Save = (operation) => void call(operation);
   const control = cn(
@@ -203,6 +212,7 @@ export function OrchestrationPanel({
         <p className="break-words text-status-warning">{`${ORCHESTRATION_COPY.elsewhere} ${view.jobsElsewhere.join(", ")}`}</p>
       ) : null}
       {unstopped ? <p role="alert" className="break-words text-status-warning">{`Some runs could not be stopped: ${unstopped}`}</p> : null}
+      {lost ? <SupervisorReconnecting /> : null}
       {error ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-status-warning">
           <p className="min-w-0 flex-1">{error}</p>
@@ -212,7 +222,7 @@ export function OrchestrationPanel({
         </div>
       ) : null}
       {!view ? (
-        error ? null : <p role="status" className="text-muted-foreground">{ORCHESTRATION_COPY.loading}</p>
+        error || lost ? null : <p role="status" className="text-muted-foreground">{ORCHESTRATION_COPY.loading}</p>
       ) : (
         <>
           <CoreLine core={view.core} label={label} />

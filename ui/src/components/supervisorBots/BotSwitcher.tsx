@@ -21,6 +21,8 @@ import {
   type SupervisorBot,
 } from "../../lib/supervisorBots";
 import { cn } from "../../lib/cn";
+import { isSupervisorConnectionFailure, reconnectingText, useReconnectRetry } from "../../lib/supervisorConnection";
+import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
@@ -103,6 +105,9 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
   const away = heldElsewhere(view, shown) ? holderLabel(shown) : null;
   const size = touch ? "h-11" : "h-8";
   const registry = view.registryError;
+  // A list not read in full is asked for again; meanwhile it is only a spinner.
+  const unread = Boolean(registry || view.settingsError);
+  useReconnectRetry(unread, async () => onChanged());
 
   const run = async (action: BotAction) => {
     setBotDialog({ busy: true, report: null });
@@ -165,12 +170,12 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
           </>
         )}
       </button>
-      {view.registryError || view.settingsError || view.deletedBot ? (
+      {view.deletedBot ? (
         <p role="status" data-testid="bot-list-notice" className="w-full text-xs text-status-warning">
-          {view.deletedBot
-            ? `“${view.deletedBot}” no longer exists. Showing ${shown.name}.`
-            : `The bot list could not be read. Still showing ${shown.name}.`}
+          {`“${view.deletedBot}” no longer exists. Showing ${shown.name}.`}
         </p>
+      ) : unread ? (
+        <SupervisorReconnecting />
       ) : null}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="flex max-h-[85dvh] w-[calc(100vw-2rem)] max-w-md flex-col gap-3 overflow-hidden">
@@ -178,21 +183,12 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
             <DialogTitle>Supervisor bots</DialogTitle>
             <DialogDescription>Choosing a bot shows it here. It does not move it.</DialogDescription>
           </div>
-          {registry ? (
-            <p role="alert" data-testid="bot-registry-error" data-code={registry.code} className="text-xs text-status-warning">
-              {registry.message}
-            </p>
-          ) : null}
-          {view.settingsError ? (
-            <p role="alert" data-code={view.settingsError.code} className="text-xs text-status-warning">
-              {view.settingsError.message}
-            </p>
-          ) : null}
+          {unread ? <SupervisorReconnecting /> : null}
           {report && report.notes.length > 0 ? (
             <div role={report.failed ? "alert" : "status"} data-testid="bot-report" className="flex flex-col gap-1 rounded-md border border-status-warning-border bg-status-warning-container px-2.5 py-2 text-xs text-status-warning-on">
               {report.notes.map((note) => (
                 <p key={note.code} data-code={note.code} className="break-words">
-                  {note.message}
+                  {isSupervisorConnectionFailure(note) ? reconnectingText() : note.message}
                 </p>
               ))}
             </div>
@@ -221,7 +217,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                       <span data-testid="bot-place" className="block break-words text-xs text-muted-foreground">
                         {botPlace(view, bot, here, machines)}
                       </span>
-                      {bot.warning ? (
+                      {bot.warning && !isSupervisorConnectionFailure(bot.warning) ? (
                         <span data-testid="bot-warning" data-code={bot.warning.code} className="block break-words text-xs text-status-warning">
                           {bot.warning.message}
                         </span>

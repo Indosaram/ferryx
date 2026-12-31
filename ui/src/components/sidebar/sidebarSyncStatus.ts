@@ -1,3 +1,4 @@
+import { reconnectingText } from "../../lib/supervisorConnection";
 import type { AccountSidebarSyncReason, AccountSidebarSyncStatus } from "../../lib/accountSidebarSync";
 
 /**
@@ -65,13 +66,13 @@ const REASON_TEXT = new Map<string, string>([
   ["signedOut", "signed out"],
   ["accountTooOld", "account server too old"],
   ["accountUnreachable", "account server unreachable"],
-  ["holderUnreachable", "supervisor unreachable"],
   ["serviceTooOld", "background service needs an update"],
   ["rejected", "a change was refused"],
 ]);
 
-/** The footer line. A reason from a newer desktop that this build does not know reads as plain "Not synced". */
+/** The footer line. A supervisor out of touch only reads as reconnecting; a reason from a newer desktop that this build does not know reads as plain "Not synced". */
 export function sidebarSyncText(status: SidebarSyncStatus): string {
+  if (status.reason === "holderUnreachable") return reconnectingText();
   const detail = REASON_TEXT.get(status.reason);
   return detail ? `Not synced: ${detail}` : "Not synced";
 }

@@ -8,6 +8,7 @@ import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from '../
 import { useOverlayHistory } from '../../remote/home/usePhoneNavigation';
 import type { PanelActionResult, PanelActions } from '../../lib/supervisorPanel/actions';
 import type { LegacyGoal } from '../../lib/supervisorPanel/legacyGoals';
+import { isSupervisorConnectionFailure } from '../../lib/supervisorConnection';
 import { stoppedNotice, SUPERVISOR_COPY } from './copy';
 
 import { tr } from "../../mail/app/i18n/language";
@@ -216,7 +217,8 @@ export function useActionFeedback(noticeMs = 4000): ActionFeedback {
       if (timer.current !== null) window.clearTimeout(timer.current);
       if (!result.ok) {
         setNotice(null);
-        setError(result.message);
+        // The surface's spinner says it is reconnecting; what was asked for is still there to ask again.
+        setError(isSupervisorConnectionFailure(result) ? null : result.message);
         return false;
       }
       setError(null);
@@ -266,7 +268,7 @@ export function useSupervisorControls(actions: PanelActions, paused: boolean) {
     setSetupError(null);
     const result = await actions.turnOn();
     setSetupPending(false);
-    if (!result.ok) setSetupError(result.message);
+    if (!result.ok && !isSupervisorConnectionFailure(result)) setSetupError(result.message);
   };
   return { feedback, pausing, togglePause, setupPending, setupError, turnOn };
 }

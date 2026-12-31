@@ -5,6 +5,7 @@
 // on the machine that should take over is the manual path.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { reconnectingText } from "../../lib/supervisorConnection";
 import { isStandbyRole } from "../../lib/supervisorModel";
 import type { SupervisorConnection, UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import type { AccountConnection } from "../accountSession";
@@ -240,7 +241,7 @@ export function usePhoneSupervisor({ enabled, discovery, active, bus }: PhoneSup
       const target = standby && holderId ? holderId : machineId;
       const fetchLike = fetchFor(target);
       if (!fetchLike) {
-        return { kind: "error", code: SUPERVISOR_OFFLINE, message: "This computer is not connected right now.", status: null };
+        return { kind: "error", code: SUPERVISOR_OFFLINE, message: reconnectingText(), status: null };
       }
       const result = await setRemoteLanePaused(watchStandby(fetchLike), laneKey, paused);
       // A pooled discovery tunnel carries no change frames, so ask for the new snapshot directly.
@@ -254,7 +255,7 @@ export function usePhoneSupervisor({ enabled, discovery, active, bus }: PhoneSup
     async (machineId: string, goalIds: readonly string[]): Promise<AdoptArchivedResult> => {
       const fetchLike = fetchFor(machineId);
       if (!fetchLike) {
-        return { kind: "error", code: SUPERVISOR_OFFLINE, message: "This computer is not connected right now.", status: null };
+        return { kind: "error", code: SUPERVISOR_OFFLINE, message: reconnectingText(), status: null };
       }
       const result = await adoptRemoteArchivedGoals(fetchLike, goalIds);
       if (result.kind === "ok") resync();
@@ -267,7 +268,7 @@ export function usePhoneSupervisor({ enabled, discovery, active, bus }: PhoneSup
     async (machineId: string): Promise<HubStartResult> => {
       const fetchLike = fetchFor(machineId);
       if (!fetchLike) {
-        return { kind: "error", code: SUPERVISOR_OFFLINE, message: "This computer is not connected right now.", status: null };
+        return { kind: "error", code: SUPERVISOR_OFFLINE, message: reconnectingText(), status: null };
       }
       // A standby's 409 names the holder, so the home switches to it.
       const result = await startRemoteSupervisor(watchStandby(fetchLike));

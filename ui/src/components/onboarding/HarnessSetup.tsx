@@ -1,15 +1,13 @@
 // The BYO harness part of the supervisor step: which agent CLI the supervisor runs turns with,
 // whether its API key is set in this machine's shell, and which machine holds the lease. Keys
 // never pass through here: discovery reports only the env var name and `configured`.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, TerminalSquare } from "lucide-react";
 
 import type { ResolvedAgent } from "../../lib/agentsSettings";
 import { isMonochromeAgentLogoByCommandName, resolveAgentLogoByCommandName } from "../../lib/agentIcon";
 import { getHostPlatform } from "../../lib/platform";
 import {
-  CHAT_OFFLINE,
-  SUPERVISOR_STANDBY,
   type ChatError,
   type DiscoveredHarness,
   type HarnessDiscovery,
@@ -18,6 +16,8 @@ import {
   type SupervisorChatClient,
 } from "../../lib/supervisorChat";
 import { isStandbyRole, type SupervisorLeaseRole } from "../../lib/supervisorModel";
+import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
+import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { Button } from "../ui/button";
 import { getAgentInstallCommand } from "./agentInstallCommands";
 import { WizardRow, WizardRowList, WizardStatus } from "./WizardPrimitives";
@@ -25,7 +25,7 @@ import { WizardRow, WizardRowList, WizardStatus } from "./WizardPrimitives";
 export const KEYS_STAY_LOCAL = "API keys stay on this machine and are never stored or synced";
 export const LEASE_EXPLAINER = "The machine holding the lease runs your turns. Each machine needs its own CLI and key to take over.";
 
-type Load<T> = { kind: "loading" } | { kind: "ok"; value: T } | { kind: "unavailable"; code: string | null };
+type Load<T> = { kind: "loading" } | { kind: "reconnecting" } | { kind: "ok"; value: T } | { kind: "unavailable"; code: string | null };
 
 export type HarnessSetupState = {
   readonly discovery: Load<HarnessDiscovery>;
@@ -54,20 +54,25 @@ export function useHarnessSetup(chat: SupervisorChatClient): HarnessSetupState {
   const [registering, setRegistering] = useState<string | null>(null);
   const [error, setError] = useState<ChatError | null>(null);
 
-  useEffect(() => {
-    let live = true;
-    void chat.discoverHarnesses().then((result) => {
-      if (!live) return;
-      const value = result.ok ? discoveryOf(result.value) : null;
-      setDiscovery(value ? { kind: "ok", value } : { kind: "unavailable", code: result.ok ? null : result.error.code });
-    });
-    void chat.listHarnesses().then((result) => {
-      if (live && result.ok) setHarnesses(harnessesOf(result.value));
-    });
-    return () => {
-      live = false;
-    };
+  const chatRef = useRef(chat);
+  chatRef.current = chat;
+  const read = useCallback(async () => {
+    const current = () => chatRef.current === chat;
+    await Promise.all([
+      chat.discoverHarnesses().then((result) => {
+        if (!current()) return;
+        const value = result.ok ? discoveryOf(result.value) : null;
+        if (value) setDiscovery({ kind: "ok", value });
+        else if (!result.ok && isSupervisorConnectionFailure(result.error)) setDiscovery({ kind: "reconnecting" });
+        else setDiscovery({ kind: "unavailable", code: result.ok ? null : result.error.code });
+      }),
+      chat.listHarnesses().then((result) => {
+        if (current() && result.ok) setHarnesses(harnessesOf(result.value));
+      }),
+    ]);
   }, [chat]);
+  useEffect(() => void read(), [read]);
+  useReconnectRetry(discovery.kind === "reconnecting", read);
 
   const upsert = useCallback(
     async (key: string, input: HarnessUpsert) => {
@@ -128,9 +133,6 @@ export function canTakeOver(harnesses: readonly HarnessView[] | null, localAgent
 }
 
 function errorText(error: ChatError): string {
-  if (error.code === SUPERVISOR_STANDBY || error.code === CHAT_OFFLINE) {
-    return `The machine holding the lease${error.holderLabel ? ` (${error.holderLabel})` : ""} can't be reached right now (${error.code}). Try again when it is online.`;
-  }
   return `${error.code}: ${error.message}`;
 }
 
@@ -219,11 +221,11 @@ export function HarnessSetup({ setup, role, holderLabel, localAgents }: HarnessS
             <Loader2 aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" />
             Looking for agent CLIs...
           </p>
+        ) : discovery.kind === "reconnecting" ? (
+          <SupervisorReconnecting />
         ) : discovery.kind === "unavailable" ? (
           <p data-testid="onboarding-harness-unavailable" className="text-[12px] text-muted-foreground">
-            {discovery.code === SUPERVISOR_STANDBY || discovery.code === CHAT_OFFLINE
-              ? `The machine holding the lease can't be reached right now (${discovery.code}), so its agent CLIs can't be listed.`
-              : `This version of the background service can't list agent CLIs yet${discovery.code ? ` (${discovery.code})` : ""}.`}
+            {`This version of the background service can't list agent CLIs yet${discovery.code ? ` (${discovery.code})` : ""}.`}
           </p>
         ) : (
           <WizardRowList>
@@ -288,7 +290,9 @@ export function HarnessSetup({ setup, role, holderLabel, localAgents }: HarnessS
             <CustomCommand busy={registering !== null} onRegister={(name, command) => void setup.registerCustom(name, command)} />
           </div>
         ) : null}
-        {error ? (
+        {error && isSupervisorConnectionFailure(error) ? (
+          discovery.kind === "reconnecting" ? null : <SupervisorReconnecting className="mt-2" />
+        ) : error ? (
           <p data-testid="onboarding-harness-error" role="alert" className="mt-2 break-words text-[12px] text-destructive">
             {errorText(error)}
           </p>

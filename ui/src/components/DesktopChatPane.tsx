@@ -8,6 +8,7 @@ import type { MobileChatComposerHandle } from "../remote/chat/MobileChatComposer
 import type { ComposerHarnessChoices } from "../remote/chat/composer/composerTypes";
 import { ReferencePromptCard } from "../remote/chat/ReferencePromptCard";
 import type { DesktopChatIdentity, DesktopChatTransport } from "../lib/desktopChat";
+import { DESKTOP_CHAT_REFRESH_FAILED } from "../lib/desktopChat";
 import { useDesktopChat, type DesktopChatFileStaging } from "../lib/desktopChatLane";
 import { chatHostRefusalOf } from "../lib/chatHostRefusal";
 import { ChatHostRefusalBanner } from "../remote/chat/ChatHostRefusalBanner";
@@ -90,6 +91,8 @@ export interface DesktopChatPaneProps {
   readonly readOnly?: boolean;
   /** See [`UseDesktopChatArgs.readsWithoutAgent`]. */
   readonly readsWithoutAgent?: boolean;
+  /** Told whether the transcript's last read failed; the owner then shows it and the pane draws no warning. */
+  readonly onReconnecting?: (reconnecting: boolean) => void;
   /** The Live conversation port; the desktop one when absent, none when null. */
   readonly voicePort?: VoiceCallPort | null;
 }
@@ -129,6 +132,7 @@ export function DesktopChatPane({
   decorateMessages,
   readOnly = false,
   readsWithoutAgent,
+  onReconnecting,
   voicePort: ownVoicePort,
 }: DesktopChatPaneProps) {
   const lane = useDesktopChat({ session, activityState, identity, transport, visible, pollMs, fileStaging, readsWithoutAgent });
@@ -190,9 +194,14 @@ export function DesktopChatPane({
     ? lane.attachError.message
     : null;
 
+  const lost = lane.hostRefusal !== null || lane.warnings.includes(DESKTOP_CHAT_REFRESH_FAILED);
+  useEffect(() => onReconnecting?.(lost), [lost, onReconnecting]);
+  const hostRefusal = onReconnecting ? null : lane.hostRefusal;
+  const warnings = onReconnecting ? lane.warnings.filter((warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED) : lane.warnings;
+
   // A host that refuses the very first read leaves nothing to chat in: the pane shows the refusal
   // alone (with Retry / View terminal) rather than an empty transcript and a composer under it.
-  const refusedBeforeHistory = lane.hostRefusal !== null && !lane.historyLoaded;
+  const refusedBeforeHistory = hostRefusal !== null && !lane.historyLoaded;
 
   // The pane's requests resolved: the answer sets staged under it belong to a question the
   // thread has moved past, so they are pruned rather than kept for a card that will not return.
@@ -231,9 +240,9 @@ export function DesktopChatPane({
       className={className ?? "flex h-full min-h-0 w-full flex-col"}
     >
       {/* DesktopReferenceChatKind currently omits file staging; show attach only when a caller supplies fileStaging. */}
-      {lane.hostRefusal !== null ? (
+      {hostRefusal !== null ? (
         <ChatHostRefusalBanner
-          refusal={lane.hostRefusal}
+          refusal={hostRefusal}
           onRetry={() => void lane.retryHost()}
           onRestart={onRestartPane}
           onShowTerminal={onViewTerminal}
@@ -268,7 +277,7 @@ export function DesktopChatPane({
             emptyState={emptyState}
             decisionCards={decisionCards}
             readOnlyTranscript={readOnly}
-            warnings={lane.warnings}
+            warnings={warnings}
             isRunning={lane.isRunning}
             activityState={lane.isRunning && lane.prompt === null ? "thinking" : "idle"}
             onSendMessage={lane.send}

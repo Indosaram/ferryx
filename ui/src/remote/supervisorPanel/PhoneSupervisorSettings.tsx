@@ -7,6 +7,8 @@ import { AutomationsPanel } from "../../components/automations/AutomationsPanel"
 import { createCronClient, type CronClient, type HubCronIpcReply } from "../../components/automations/cronClient";
 import { ProjectMemorySwitches } from "../../components/supervisor/ProjectMemorySwitches";
 import { parseProjectMemory, type ProjectMemoryActions } from "../../lib/projectMemory";
+import { SupervisorReconnecting } from "../../components/supervisorPanel/SupervisorReconnecting";
+import { useReconnectRetry } from "../../lib/supervisorConnection";
 import type { SupervisorFetch, SupervisorHttpResponse } from "../remoteSupervisor";
 
 import { tr } from "../../mail/app/i18n/language";
@@ -17,10 +19,9 @@ const CRON_PATH = "/api/v1/supervisor/cron";
 
 type Access = "checking" | "ready" | "viewOnly" | "unsupported" | "offline";
 
-const UNAVAILABLE_COPY: Record<Exclude<Access, "checking" | "ready">, string> = {
+const UNAVAILABLE_COPY: Record<Exclude<Access, "checking" | "ready" | "offline">, string> = {
   get viewOnly() { return tr("This device can only view that computer. Automations and project decisions need control access.", "이 기기는 그 컴퓨터를 보기만 할 수 있습니다. 예약 작업과 프로젝트 결정에는 제어 권한이 필요합니다."); },
   get unsupported() { return tr("Update Ferryx on that computer to manage automations and project decisions from here.", "여기서 예약 작업과 프로젝트 결정을 관리하려면 그 컴퓨터의 Ferryx를 업데이트하세요."); },
-  get offline() { return tr("Couldn't reach that computer to load automations and project decisions.", "그 컴퓨터에 연결할 수 없어 예약 작업과 프로젝트 결정을 불러오지 못했습니다."); },
 };
 
 function decode(res: SupervisorHttpResponse): unknown {
@@ -103,7 +104,10 @@ export function PhoneSupervisorSettings({ fetchLike }: { readonly fetchLike: Sup
     };
   }, [fetchLike]);
 
+  useReconnectRetry(access === "offline", () => readAccess(fetchLike).then(setAccess));
+
   if (access === "checking") return null;
+  if (access === "offline") return <SupervisorReconnecting className="px-1 text-sm" />;
   if (access !== "ready") {
     return (
       <p role="status" data-testid="phone-supervisor-settings-unavailable" className="px-1 text-sm text-muted-foreground">

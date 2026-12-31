@@ -58,7 +58,7 @@ function decodeJson(body: Uint8Array | string): unknown {
 function failureOf(body: Uint8Array | string): string {
   const data = decodeJson(body) as { error?: { message?: unknown }; message?: unknown } | null;
   const message = data?.error?.message ?? data?.message;
-  return typeof message === "string" && message.trim() ? message : "The supervisor's voice is unreachable.";
+  return typeof message === "string" && message.trim() ? message : "That didn't go through.";
 }
 
 /**

@@ -1,4 +1,4 @@
-import { Ellipsis, PanelLeftClose, PanelLeftOpen, PanelRight, Pause, Play, RotateCw, X } from "lucide-react";
+import { Ellipsis, PanelLeftClose, PanelLeftOpen, PanelRight, Pause, Play, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
@@ -26,7 +26,7 @@ import {
 import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../supervisorChat/SupervisorChatSurface";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
-import { supervisorHolderAwayText } from "../../lib/supervisorPaneChat";
+import { reconnectingText } from "../../lib/supervisorConnection";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
 import type { VoiceConversationProps } from "../supervisor/VoiceConversationButton";
@@ -47,6 +47,7 @@ import { SetupCard } from "./SetupCard";
 import { StatusGlyph } from "./StatusGlyph";
 import { SupervisorAvatar } from "./SupervisorAvatar";
 import { SupervisorEvent } from "./SupervisorEvent";
+import { SupervisorReconnecting } from "./SupervisorReconnecting";
 import { activeRuleCount, SupervisorRulesList } from "./SupervisorRulesList";
 import { SupervisorSidePanel, useSupervisorSidePanelOpen } from "./SupervisorSidePanel";
 import { TranscriptSection } from "./TranscriptSection";
@@ -179,9 +180,8 @@ function ConfirmedDecision({ entry, onDone, inChat = false }: { entry: AnsweredD
 export interface SupervisorConnection {
   /** When the panel last heard from the supervisor; null before the first read. */
   readonly updatedAtMs: number | null;
-  /** The last read failed: what is on screen may be old. */
-  readonly error: string | null;
-  readonly onRetry?: () => void;
+  /** The supervisor does not answer now, or is moving; the host keeps asking. */
+  readonly reconnecting: boolean;
 }
 
 export interface DesktopSupervisorWorkspaceProps {
@@ -215,11 +215,11 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly triage?: SessionTriageApi | null;
   /** Answers an `inboxSecret` decision with a sealed secret; omitted, it draws as an option card. */
   readonly secretPort?: SessionTriagePort | null;
-  /** Under the header in every state: whose supervisor this is (a standby showing the holder's). */
+  /** Under the header in every state: the last refused Adopt of a standby. */
   readonly holder?: ReactNode;
   /** Extra overflow items, offered even before the panel is read (Move here, Adopt). */
   readonly menuItems?: readonly MenuItem[];
-  /** The view is the last one read and cannot be acted on now; the holder banner says why. */
+  /** The view is the last one read and cannot be acted on now; the surface is reconnecting. */
   readonly readOnly?: boolean;
   /** False while the workspace is hidden: its window-level shortcuts stand down. */
   readonly visible?: boolean;
@@ -234,8 +234,6 @@ export interface DesktopSupervisorWorkspaceProps {
   /** Supervisor chat through this computer's daemon; omitted, no chat section. */
   readonly chat?: {
     readonly client: SupervisorChatClient;
-    /** Set while the holder is unreachable: new threads are disabled with this reason. */
-    readonly holderUnavailableReason?: string | null;
   } | null;
 }
 
@@ -258,7 +256,7 @@ function useElementWidth<T extends HTMLElement>() {
 function connectionLabel(connection: SupervisorConnection | undefined, nowMs: number): string | null {
   if (!connection) return null;
   const ko = appLanguage() === "ko";
-  if (connection.error) return ko ? "수퍼바이저에 연결할 수 없습니다" : "Can't reach the supervisor";
+  if (connection.reconnecting) return reconnectingText();
   if (connection.updatedAtMs === null) return null;
   const age = nowMs - connection.updatedAtMs;
   if (ko) return age < 60_000 ? "방금 업데이트됨" : `${elapsedLabel(age)} 전 업데이트됨`;
@@ -397,6 +395,7 @@ export function DesktopSupervisorWorkspace({
     if (!selectedSessionRef) return;
     detailRef.current?.focus();
   }, [selectedSessionRef]);
+  const reconnecting = connection?.reconnecting === true;
   const status = connectionLabel(connection, nowMs);
   const ready = Boolean(snapshot && view && !snapshot.setupRequired);
 
@@ -709,28 +708,13 @@ export function DesktopSupervisorWorkspace({
           {switcher ? <div className="flex min-w-0 max-w-full">{switcher}</div> : null}
           <span
             data-testid="supervisor-connection"
-            data-state={connection?.error ? "error" : "live"}
+            data-state={reconnecting ? "reconnecting" : "live"}
             role="img"
-            aria-label={status ?? (readOnly ? tr("Supervisor unreachable", "수퍼바이저에 연결할 수 없음") : tr("Supervisor connected", "수퍼바이저 연결됨"))}
+            aria-label={status ?? tr("Supervisor connected", "수퍼바이저 연결됨")}
             title={status ?? undefined}
-            className={cn("absolute right-0 top-3 size-2 rounded-full", connection?.error || readOnly ? "bg-status-warning" : view.paused ? "bg-muted-foreground" : "bg-status-success")}
+            className={cn("absolute right-0 top-3 size-2 rounded-full", reconnecting || view.paused ? "bg-muted-foreground" : "bg-status-success")}
           />
         </div>
-        {connection?.error ? (
-          <div className="flex items-center gap-1.5 text-xs text-status-warning">
-            <span className="min-w-0 flex-1 truncate">{status}</span>
-            {connection.onRetry ? (
-              <button
-                type="button"
-                onClick={connection.onRetry}
-                className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                <RotateCw aria-hidden className="size-3" />
-                {SUPERVISOR_COPY.tryAgain}
-              </button>
-            ) : null}
-          </div>
-        ) : null}
       </div>
     );
 
@@ -801,7 +785,7 @@ export function DesktopSupervisorWorkspace({
             voicePort={chatVoicePort}
             active={visible}
             readOnly={false}
-            holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? supervisorHolderAwayText(appLanguage()) : null)}
+            reconnecting={reconnecting}
           />
           <SupervisorSidePanel
             open={detailsOpen}
@@ -913,24 +897,17 @@ export function DesktopSupervisorWorkspace({
           <h1 className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
           {switcher}
           {sectionTabs}
-          {status ? (
+          {/* Without a view the spinner in the middle already says it. */}
+          {reconnecting ? (
+            snapshot && !standby ? <SupervisorReconnecting className="shrink-0" /> : null
+          ) : status ? (
             <span
               data-testid="supervisor-connection"
-              data-state={connection?.error ? "error" : "live"}
-              className={cn("flex shrink-0 items-center gap-1.5 text-xs", connection?.error ? "text-status-warning" : "text-muted-foreground")}
+              data-state="live"
+              className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"
             >
-              <span aria-hidden className={cn("size-1.5 rounded-full", connection?.error ? "bg-status-warning" : "bg-status-success")} />
+              <span aria-hidden className="size-1.5 rounded-full bg-status-success" />
               {status}
-              {connection?.error && connection.onRetry ? (
-                <button
-                  type="button"
-                  onClick={connection.onRetry}
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <RotateCw aria-hidden className="size-3" />
-                  {SUPERVISOR_COPY.tryAgain}
-                </button>
-              ) : null}
             </span>
           ) : null}
           {(ready && view) || menuItems.length > 0 ? (
@@ -976,24 +953,13 @@ export function DesktopSupervisorWorkspace({
             <AutomationsPanel client={cronClient} className="mx-auto max-w-4xl" />
           </div>
         ) : standby ? (
-          <div className="flex-1 overflow-y-auto p-6 scrollbar-sleek">
-            <div className={cn("max-w-lg", chat && "mx-auto mt-[8vh]")}>{standby}</div>
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-6 scrollbar-sleek">
+            <SupervisorReconnecting fill />
+            <div className={cn("w-full max-w-lg", chat && "mx-auto")}>{standby}</div>
           </div>
         ) : !snapshot || !view ? (
-          connection?.error ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center" role="alert">
-              <p className="text-sm text-foreground">{connection.error}</p>
-              {connection.onRetry ? (
-                <button
-                  type="button"
-                  onClick={connection.onRetry}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-semibold text-primary-foreground hover:bg-primary/90"
-                >
-                  <RotateCw aria-hidden className="size-3.5" />
-                  {SUPERVISOR_COPY.tryAgain}
-                </button>
-              ) : null}
-            </div>
+          reconnecting ? (
+            <SupervisorReconnecting fill />
           ) : (
             <div data-testid="supervisor-loading" role="status" aria-label={SUPERVISOR_COPY.loading} className="flex flex-1 flex-col gap-3 px-5 py-4">
               {[0, 1, 2].map((i) => (

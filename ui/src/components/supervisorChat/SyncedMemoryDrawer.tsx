@@ -8,7 +8,9 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { cn } from "../../lib/cn";
 import { MobileSheet } from "../../remote/chat/MobileSheet";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
+import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
 import type { MemoryScope, MemorySync, SyncedMemory } from "../../lib/supervisorChatTypes";
+import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { MemorySyncStatus } from "./MemorySyncStatus";
 
 import { tr } from "../../mail/app/i18n/language";
@@ -62,6 +64,8 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
   const [draftScope, setDraftScope] = useState<MemoryScope>("all_projects");
   const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
   const [remembering, setRemembering] = useState(false);
+  // A read or a write that could not reach the supervisor; the read is made again on a timer.
+  const [lost, setLost] = useState(false);
   const [rememberError, setRememberError] = useState<string | null>(null);
   const [forgetError, setForgetError] = useState<string | null>(null);
   const [forgettingId, setForgettingId] = useState<string | null>(null);
@@ -78,11 +82,12 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
     };
     const result = await client.queryMemories(Object.keys(query).length > 0 ? query : undefined);
     if (ticket !== requestRef.current) return;
+    setLost(!result.ok && isSupervisorConnectionFailure(result.error));
     if (result.ok) {
       setLoad({ kind: "ready", memories: result.value.memories });
       setSync(result.value.sync ?? null);
       setAnsweredOn(result.value.answeredOn);
-    } else {
+    } else if (!isSupervisorConnectionFailure(result.error)) {
       setLoad({ kind: "error", message: result.error.message });
     }
   }, [client, filterScope, projectBinding, search, threadId]);
@@ -117,6 +122,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
     if (!open) return;
     void refresh();
   }, [open, refresh]);
+  useReconnectRetry(open && lost, refresh);
 
   useEffect(() => {
     if (!open) return;
@@ -160,7 +166,8 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
       return;
     }
     // A secret-blocked refusal keeps the draft and shows the refusal message verbatim.
-    setRememberError(result.error.message);
+    if (isSupervisorConnectionFailure(result.error)) setLost(true);
+    else setRememberError(result.error.message);
   };
 
   const onForget = async (memoryId: string) => {
@@ -173,7 +180,8 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
       await refresh();
       return;
     }
-    setForgetError(result.error.message);
+    if (isSupervisorConnectionFailure(result.error)) setLost(true);
+    else setForgetError(result.error.message);
   };
 
   if (!open) return null;
@@ -221,7 +229,8 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
       {sync ? <MemorySyncStatus sync={sync} mobile={mobile} computer={answeredOn ?? computer ?? client.computer} /> : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {load.kind === "loading" ? (
+        {lost ? <SupervisorReconnecting className="py-2" /> : null}
+        {load.kind === "loading" ? lost ? null : (
           <p role="status" className={cn("py-2 text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
             {tr("Loading memories…", "메모리 불러오는 중…")}
           </p>

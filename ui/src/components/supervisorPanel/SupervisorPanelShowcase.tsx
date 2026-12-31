@@ -9,7 +9,7 @@ import type { LegacyGoal } from '../../lib/supervisorPanel/legacyGoals';
 import type { TranscriptMessage } from '../../lib/supervisorPanel/transcript';
 import type { SupervisorHubState } from '../../lib/supervisorModel';
 import { DecisionCard } from './DecisionCard';
-import { LeaseNotices, StandbyCard } from './LeaseStatus';
+import { AdoptableGoalsCard, LeaseNotices } from './LeaseStatus';
 import { PanelSurface } from './PanelSurface';
 import { StatusGlyph } from './StatusGlyph';
 import { GLYPH_LABEL, type GlyphState } from './types';
@@ -222,8 +222,8 @@ export function SupervisorPanelShowcase({ touch }: { touch?: boolean } = {}) {
           <Block title="Setup required">
             <Surface touch={compact} snapshot={{ ...panelSnapshotFixture, setupRequired: true }} />
           </Block>
-          <Block title="Standby: the supervisor runs on another computer">
-            <StandbyCard hub={standbyHub} here="This computer" adoptArchived={adoptOk} touch={compact} />
+          <Block title="Standby: archived goals to adopt">
+            <AdoptableGoalsCard hub={standbyHub} here="This computer" adoptArchived={adoptOk} touch={compact} />
           </Block>
           <Block title="Lease warnings on the holder">
             <LeaseNotices hub={holderHub} here="This computer" touch={compact} />

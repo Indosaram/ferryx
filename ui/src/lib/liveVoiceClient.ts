@@ -649,7 +649,7 @@ export function remoteLiveVoicePort(
   openWebSocket: LiveVoiceWebSocketOpener,
   options?: LiveVoiceMediaOptions,
 ): LiveVoicePort {
-  const callJson = async (path: string, init?: { method?: string; body?: string }, fallback = "Live voice is unreachable.") => {
+  const callJson = async (path: string, init?: { method?: string; body?: string }, fallback = "Live voice didn't start.") => {
     const headers = init?.body === undefined ? undefined : { "Content-Type": "application/json" };
     const response = await fetchLike(
       path,

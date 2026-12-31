@@ -110,10 +110,7 @@ function Phone() {
         onSelectTab={() => undefined}
         worktrees={null}
         panel={{
-          ...(params.has("unreachable")
-            ? { notices: [{ key: "bot-unreadable", tone: "warning" as const, body: <p className="text-phone-body text-status-warning">omarchy is unreachable, so this bot is read-only here.</p> }] }
-            : {}),
-          state: { kind: "ready", snapshot: panelSnapshotFixture },
+          state: params.has("unreachable") ? { kind: "reconnecting" } : { kind: "ready", snapshot: panelSnapshotFixture },
           now: QA_NOW,
           actions,
           onRefresh: () => undefined,

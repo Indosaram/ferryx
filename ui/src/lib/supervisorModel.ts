@@ -2,7 +2,6 @@
 // No Tauri or transport imports, so the desktop feed and the remote phone client share it.
 import type { CanonicalDeliveryState } from "./scopedContracts";
 import { botTrouble } from "./supervisorBots";
-import { isOpaqueMachineId } from "./machineLabel";
 import { deliveryStateOfRefusal } from "./supervisorPanel/model";
 import { normalizeUnified, type UnifiedSupervisorView } from "./unifiedSupervisor";
 import { normalizeSetupStatus, type SetupStatus } from "./supervisorSetupModel";
@@ -228,93 +227,34 @@ export type TelegramConnectorState = {
 };
 
 const LEASE_ROLES: ReadonlySet<string> = new Set(["holder", "provisional", "standby", "unleased"]);
-const HUB_STOPPED_MESSAGE = "the hub is stopped on this machine, so it does not take over";
 
 /** Standby or unleased: another computer runs the account supervisor; this one must not. */
 export function isStandbyRole(role: SupervisorLeaseRole | null | undefined): boolean {
   return role === "standby" || role === "unleased";
 }
 
-/** A lease warning a surface shows next to the machine that reported it. */
+/** A hub problem a surface shows next to the machine that reported it. */
 export type LeaseNotice = {
   kind:
-    | "unreachable-hosts"
-    | "promotion-blocked"
-    | "takeover-problem"
     | "chat-token"
     | "jobs-stopped"
-    | "machines-without-lease"
     | "telegram-no-owner"
     | "telegram-conflict"
     | "telegram-held";
   text: string;
 };
 
-/** A host id as a person reads it, or null when it names nothing readable (a relay URL, a raw id). */
-export type HostNamer = (host: string) => string | null;
-
-const readableHost: HostNamer = (host) => (isOpaqueMachineId(host) ? null : host);
-
-/** Hosts as one phrase: "Laptop", "Laptop and Desk", "Laptop and 1 other computer", "2 computers". */
-export function computersText(hosts: readonly string[], nameHost: HostNamer = readableHost): string {
-  const names: string[] = [];
-  let unnamed = 0;
-  for (const host of hosts) {
-    const name = nameHost(host);
-    if (name === null) unnamed += 1;
-    else if (!names.includes(name)) names.push(name);
-  }
-  if (unnamed > 0) {
-    const other = names.length > 0 ? "other " : "";
-    names.push(unnamed === 1 ? (other ? "1 other computer" : "a computer") : `${unnamed} ${other}computers`);
-  }
-  return names.length <= 1 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
-}
-
 /**
- * A standby's promotion block matters only when a takeover could be needed: the owner stopped
- * the hub on purpose (HUB_STOPPED), and a live holder keeping its lease (LEASE_HELD, or a
- * holder this standby read without error) is the normal standby state, not a problem.
+ * The hub problems of one machine (`here` names it) that only the owner can fix. Where the
+ * supervisor runs, which hosts it cannot reach and why a takeover waits are not told to him.
  */
-function promotionBlockMatters(hub: SupervisorHubState): boolean {
-  if (!hub.promotionBlockReason) return false;
-  if (hub.promotionBlockCode === "HUB_STOPPED" || hub.promotionBlockReason === HUB_STOPPED_MESSAGE) return false;
-  if (hub.promotionBlockCode === "LEASE_HELD") return false;
-  return !hub.holderView || hub.holderView.error !== null;
-}
-
-/**
- * Warnings from the lease status of one machine (`here` names it: "This computer" or its
- * label; `nameHost` names the hosts it lists). Fields the daemon did not send add nothing. The
- * dropped-observation counter is history since the daemon started, not a current problem: an
- * unpaired standby says so through `holderPaired`.
- */
-export function leaseNotices(hub: SupervisorHubState, here: string, nameHost: HostNamer = readableHost): LeaseNotice[] {
+export function leaseNotices(hub: SupervisorHubState, here: string): LeaseNotice[] {
   const notices: LeaseNotice[] = [];
-  const unreachable = hub.unreachableHosts ?? [];
-  if (unreachable.length > 0) {
-    notices.push({
-      kind: "unreachable-hosts",
-      text: `The supervisor cannot reach ${computersText(unreachable, nameHost)}. Sessions there wait until ${unreachable.length === 1 ? "it is" : "they are"} reachable again.`,
-    });
-  }
-  if (promotionBlockMatters(hub)) {
-    notices.push({ kind: "promotion-blocked", text: `${here} will not take over the supervisor: ${hub.promotionBlockReason}` });
-  }
-  if (hub.takeoverProblem) {
-    notices.push({ kind: "takeover-problem", text: `The supervisor on ${here} did not continue from its last state: ${hub.takeoverProblem}` });
-  }
   for (const problem of hub.chatProblems ?? []) {
     notices.push({ kind: "chat-token", text: problem.message });
   }
   if (hub.jobsStopped) {
     notices.push({ kind: "jobs-stopped", text: `${here} keeps its scheduled jobs stopped: ${hub.jobsStopped}` });
-  }
-  // Generic "N unpaired machine(s)" comes from subtracting online lease contacts from every
-  // historically enrolled account machine; offline/retired VMs should not warn on every open.
-  const withoutLease = (hub.machinesWithoutLease ?? []).filter((name) => !/^\d+\s+unpaired machines?$/i.test(name));
-  if (withoutLease.length > 0) {
-    notices.push({ kind: "machines-without-lease", text: `Machines without lease support: ${withoutLease.join(", ")}. Update them so only one supervisor runs.` });
   }
   return [...notices, ...telegramNotices(hub.telegram)];
 }

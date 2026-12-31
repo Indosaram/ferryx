@@ -75,8 +75,6 @@ export const SUPERVISOR_COPY = localized<typeof SUPERVISOR_EN>({
 /** Memory sync in the synced memory drawer. */
 export const MEMORY_SYNC_COPY = {
   title: 'Agent memory sync',
-  holderOffline: "Waiting: the supervisor's computer is offline.",
-  holderOutdated: "Update Ferryx on the supervisor's computer to sync memory.",
   storeError: 'Memory could not be opened on this computer, so it does not sync.',
   synced: 'Synced',
   notSynced: 'Not synced',

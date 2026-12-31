@@ -5,6 +5,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 
 import { cn } from "../../lib/cn";
+import { isSupervisorConnectionFailure, reconnectingText } from "../../lib/supervisorConnection";
 import type { PaneSupervision } from "../../lib/supervisorModel";
 import type { LanePauseResult } from "../remoteSupervisor";
 import { userFacingError } from "../userFacingError";
@@ -72,7 +73,8 @@ export function SupervisorSessionStrip({ state, now, onSetPaused, onFocusInput, 
     const result = await onSetPaused(lane.key, paused);
     setBusy(false);
     if (result.kind === "error") {
-      toast.error(userFacingError(result, { action: paused ? "pause the supervisor" : "resume the supervisor" }));
+      if (isSupervisorConnectionFailure(result)) toast(reconnectingText());
+      else toast.error(userFacingError(result, { action: paused ? "pause the supervisor" : "resume the supervisor" }));
       return false;
     }
     return true;

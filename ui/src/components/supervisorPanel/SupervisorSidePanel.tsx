@@ -8,10 +8,12 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
+import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
 import type { HarnessView, McpAuthScheme, McpServerView } from "../../lib/supervisorChatTypes";
 import { MobileSheet } from "../../remote/chat/MobileSheet";
 import { userFacingError } from "../../remote/userFacingError";
 import { SyncedMemoryDrawer } from "../supervisorChat/SyncedMemoryDrawer";
+import { SupervisorReconnecting } from "./SupervisorReconnecting";
 
 import { tr } from "../../mail/app/i18n/language";
 export const SUPERVISOR_SIDE_PANEL_STORAGE_KEY = "ferryx.supervisor.sidePanelOpen";
@@ -139,6 +141,8 @@ function HarnessesAndMcpTab({
     readonly list: readonly McpServerView[];
     readonly error: string | null;
   } | null>(null);
+  // One of the reads could not reach the supervisor; all are made again on a timer.
+  const [lost, setLost] = useState(false);
   const [mcpActionError, setMcpActionError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const mcpTicketRef = useRef(0);
@@ -168,6 +172,8 @@ function HarnessesAndMcpTab({
       setMcpServers({ list: result.value.servers, error: null });
     } else if (isMcpUnsupported(result.error.code, result.error.status)) {
       setMcpServers({ list: [], error: null });
+    } else if (isSupervisorConnectionFailure(result.error)) {
+      setLost(true);
     } else {
       setMcpServers({
         list: [],
@@ -176,35 +182,47 @@ function HarnessesAndMcpTab({
     }
   }, [client]);
 
+  const loadHarnesses = useCallback(async () => {
+    if (!client) return;
+    const result = await client.listHarnesses();
+    if (!mountedRef.current || clientRef.current !== client) return;
+    if (!result.ok && isSupervisorConnectionFailure(result.error)) {
+      setLost(true);
+      return;
+    }
+    setLost(false);
+    setHarnesses(
+      result.ok
+        ? { list: result.value.harnesses, error: null }
+        : {
+            list: [],
+            error: result.error.userMessage ?? userFacingError(result.error, { action: "load the harnesses" }),
+          },
+    );
+  }, [client]);
+  // In this order: a server list that is lost again keeps the spinner the harness read cleared.
+  useReconnectRetry(lost, async () => {
+    await loadHarnesses();
+    await loadMcp();
+  });
+
   useEffect(() => {
     setDeletingId(null);
     setMcpActionError(null);
+    setLost(false);
     if (!client) {
       mcpTicketRef.current += 1;
       setHarnesses({ list: [], error: null });
       setMcpServers({ list: [], error: null });
       return;
     }
-    let cancelled = false;
     setHarnesses(null);
     setMcpServers(null);
-    void client.listHarnesses().then((result) => {
-      if (cancelled) return;
-      setHarnesses(
-        result.ok
-          ? { list: result.value.harnesses, error: null }
-          : {
-              list: [],
-              error: result.error.userMessage ?? userFacingError(result.error, { action: "load the harnesses" }),
-            },
-      );
-    });
-    void loadMcp();
+    void loadHarnesses().then(loadMcp);
     return () => {
-      cancelled = true;
       mcpTicketRef.current += 1;
     };
-  }, [client, loadMcp]);
+  }, [client, loadHarnesses, loadMcp]);
 
   const handleDeleteMcp = async (serverId: string) => {
     const targetClient = client;
@@ -214,6 +232,10 @@ function HarnessesAndMcpTab({
     const result = await targetClient.deleteMcpServer(serverId);
     if (!mountedRef.current || clientRef.current !== targetClient) return;
     setDeletingId(null);
+    if (!result.ok && isSupervisorConnectionFailure(result.error)) {
+      setLost(true);
+      return;
+    }
     if (!result.ok) {
       setMcpActionError(result.error.userMessage ?? result.error.message);
       return;
@@ -233,7 +255,8 @@ function HarnessesAndMcpTab({
             Set up on {holderLabel}. Change them on that computer.
           </p>
         ) : null}
-        {harnesses === null ? (
+        {lost ? <SupervisorReconnecting className="px-0.5" /> : null}
+        {harnesses === null ? lost ? null : (
           <p role="status" className="px-0.5 text-xs text-chat-foreground-secondary">
             {tr("Loading…", "불러오는 중…")}
           </p>

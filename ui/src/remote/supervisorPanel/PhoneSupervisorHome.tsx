@@ -10,7 +10,6 @@ import {
   Pause,
   Play,
   Plus,
-  RotateCw,
   Shield,
   UserRound,
 } from "lucide-react";
@@ -66,9 +65,9 @@ import type { SealedSecretEnvelope } from "../secretSeal";
 import { PhoneChatPanel, type PhoneChatSource } from "../supervisorChat/PhoneChatPanel";
 import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
 import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
+import { SupervisorReconnecting } from "../../components/supervisorPanel/SupervisorReconnecting";
 import type { SupervisorNotice } from "./leaseFeed";
 import type { PanelState } from "./usePhonePanel";
-import { isHostUnknownError, userFacingError } from "../userFacingError";
 import { localized, tr } from "../../mail/app/i18n/language";
 import { CHAT_COPY } from "../chat/chatCopy";
 
@@ -95,10 +94,10 @@ const PHONE_COPY = localized({
   },
 });
 
-/** The panel's error sentence; a computer the relay no longer knows never shows the relay's text. */
-export function panelErrorText(state: PanelState): string {
-  if (state.kind !== "error") return PHONE_COPY.unavailable;
-  return isHostUnknownError(state) ? userFacingError(state) : state.message;
+/** Why there is no panel to show, when only the person can change that; null while it is waited for. */
+export function panelMissingText(state: PanelState): string | null {
+  if (state.kind === "unhosted") return state.message;
+  return state.kind === "unsupported" ? PHONE_COPY.unavailable : null;
 }
 
 export type PhoneSupervisorHomeProps = {
@@ -204,9 +203,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const seenKeysSignature = useMemo(() => {
     const snap = state.kind === "ready" ? state.snapshot : null;
     const keys: string[] = (props.notices ?? []).map((item) => item.key);
-    if (state.kind === "error" || (state.kind !== "loading" && !snap)) {
-      keys.push("panel-error:" + panelErrorText(state));
-    }
+    if (panelMissingText(state)) keys.push("panel-missing");
     if (snap && !props.suppressSetupCard) keys.push("setup");
     if (snap) keys.push("paused", "unsupervised");
     return keys.join("\n");
@@ -531,25 +528,11 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       );
     }
     if (!snapshot || !view) {
-      return (
-        <div
-          data-testid="phone-panel-error"
-          role="alert"
-          className="flex flex-col gap-3 rounded-xl bg-status-warning-container px-4 py-3 text-sm text-status-warning-on"
-        >
-          <p>
-            {panelErrorText(state)} You can also
-            pull down to refresh.
-          </p>
-          <button
-            type="button"
-            onClick={() => void props.onRefresh()}
-            className="inline-flex min-h-11 items-center justify-center gap-2 self-start rounded-lg bg-chat-surface-raised px-4 text-sm font-semibold text-chat-foreground"
-          >
-            <RotateCw aria-hidden className="size-4" />
-            {SUPERVISOR_COPY.tryAgain}
-          </button>
-        </div>
+      const missing = panelMissingText(state);
+      return missing ? (
+        <p data-testid="phone-panel-missing" role="status" className="px-1 text-sm text-chat-foreground-secondary">{missing}</p>
+      ) : (
+        <SupervisorReconnecting fill className="min-h-60" />
       );
     }
     if (view.setupRequired) {
@@ -884,22 +867,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     const noticeButton =
       "inline-flex min-h-11 items-center justify-center gap-2 self-start rounded-lg bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50";
     const notices: ChatFeedEntry[] = (props.notices ?? []).map((item) => notice(item.key, item.body, item.tone));
-    if (state.kind === "error" || (state.kind !== "loading" && !view)) {
-      const message = panelErrorText(state);
-      notices.push(
-        notice(
-          "panel-error:" + message,
-          <>
-            <p role="alert" className={noticeText}>{message}</p>
-            <button type="button" onClick={() => void props.onRefresh()} className={noticeButton}>
-              <RotateCw aria-hidden className="size-4" />
-              {SUPERVISOR_COPY.tryAgain}
-            </button>
-          </>,
-          "warning",
-        ),
-      );
-    }
+    const missing = panelMissingText(state);
+    if (missing) notices.push(notice("panel-missing", <p className={noticeText}>{missing}</p>));
     if (view?.setupRequired && !props.suppressSetupCard) {
       notices.push(
         notice(
@@ -981,8 +950,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             nowMs={judgedNow}
           />
         ) : (
-          // No supervisor to talk to yet (still loading, off, or unreadable): only its messages.
-          <div data-testid="phone-supervisor-notices" className="min-h-0 flex-1 overflow-y-auto px-5 scrollbar-none">
+          // No supervisor to talk to yet (still loading, off, or out of touch): only its messages.
+          <div data-testid="phone-supervisor-notices" className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 scrollbar-none">
             {state.kind === "loading" ? (
               <p data-testid="phone-panel-loading" role="status" className="py-4 text-sm text-chat-foreground-secondary">
                 {tr("Checking your computers…", "컴퓨터 확인 중…")}
@@ -997,6 +966,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   </li>
                 ))}
             </ol>
+            {state.kind === "reconnecting" ? <SupervisorReconnecting fill /> : null}
           </div>
         )}
         {resumeBar}
@@ -1144,7 +1114,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 {props.orchestration ? (
                   <OrchestrationPanel touch surface="phone" client={props.orchestration.client} changed={props.orchestration.changed} messengers={props.orchestration.messengers} />
                 ) : (
-                  <p role="status" className="px-1 text-sm text-chat-foreground-secondary">{ORCHESTRATION_COPY.offline}</p>
+                  <SupervisorReconnecting className="px-1 text-sm" />
                 )}
               </div>
             ) : subview === "rules" && snapshot ? (

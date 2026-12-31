@@ -1,14 +1,12 @@
 // Supervisor chat on the phone and the wide remote: the shared chat surface over a client routed
 // to the lease holder (or, with the holder unreachable, to the first reachable standby that
-// queues sends), and a sheet for the read-only harness list. The wide remote names where chat
-// runs in a passive pill; the phone screen is only the chat, so there that news is a supervisor message.
-// There is no control here that moves the supervisor; `ferryx hub move-here` stays the only way.
+// queues sends), and a sheet for the read-only harness list. Where chat runs is not said, and a holder out of
+// touch is only the chat's reconnecting spinner. There is no control here that moves the supervisor; `ferryx hub move-here` stays the only way.
 import { Cpu, Ellipsis, PanelRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { OverflowMenu, type MenuItem } from "../../components/supervisorPanel/controls";
-import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { SupervisorSidePanel, type SupervisorSidePanelTab } from "../../components/supervisorPanel/SupervisorSidePanel";
 import { appLanguage } from "../../mail/app/i18n/language";
 import { cn } from "../../lib/cn";
@@ -21,7 +19,7 @@ import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import type { SupervisorFetch } from "../remoteSupervisor";
 import { publishPhoneChatPresence } from "./phoneChatPresence";
-import { usePhoneChatTransport, type PhoneChatRoute, type PhoneChatRouting } from "./usePhoneChatTransport";
+import { usePhoneChatTransport, type PhoneChatRouting } from "./usePhoneChatTransport";
 
 /** What the phone needs to reach supervisor chat on the account's machines. */
 export type PhoneChatInputs = {
@@ -71,16 +69,6 @@ const SHEET_BUTTON =
   "inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg bg-chat-surface-raised px-3 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
 const WIDE_HEADER_BUTTON =
   "inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
-
-/** The pill's sentence: where chat runs, or that the holder is unreachable and `held` messages wait on this device. */
-export function chatRouteText(route: PhoneChatRoute, held = 0): string {
-  const ko = appLanguage() === "ko";
-  const holder = route.holder?.label ?? (ko ? "수퍼바이저 컴퓨터" : "Your supervisor's computer");
-  if (route.holderReachable && route.holder) return ko ? `${holder}에서 실행 중` : `Running on ${holder}`;
-  const away = ko ? `${holder} 연결 안 됨` : `${holder} unreachable`;
-  if (held === 0) return away;
-  return ko ? `${away} · 이 기기에 ${held}개 대기` : `${away} · ${held} waiting here`;
-}
 
 export function PhoneChatPanel(props: PhoneChatPanelProps) {
   const { chat } = props;
@@ -188,38 +176,6 @@ function PhoneChatView({
       <PanelRight aria-hidden className="size-4" />
     </button>
   ) : null;
-  // The phone screen is only the chat: that the holder is away is a message.
-  const ko = appLanguage() === "ko";
-  const routeMessage = ko
-    ? `지금 ${holderLabel}에 연결할 수 없습니다. 보낸 메시지는 보관했다가 연결되면 보냅니다.${held > 0 ? ` 이 기기에 ${held}개가 대기 중입니다.` : ""}`
-    : `I can't reach ${holderLabel} right now. What you send is kept and goes when it's back.${held > 0 ? ` ${held} waiting here.` : ""}`;
-  const routeText = chatRouteText(routing, held);
-  const [routeSeen, setRouteSeen] = useState<{ text: string; atMs: number } | null>(() =>
-    !wide && fill && !routing.holderReachable ? { text: routeMessage, atMs: nowMs ?? Date.now() } : null,
-  );
-  useEffect(() => {
-    if (wide || !fill || routing.holderReachable) return;
-    setRouteSeen((current) =>
-      current?.text === routeMessage ? current : { text: routeMessage, atMs: nowMs ?? Date.now() },
-    );
-  }, [fill, nowMs, routeMessage, routing.holderReachable, wide]);
-  const routeNoticeAtMs = routeSeen?.text === routeMessage ? routeSeen.atMs : (nowMs ?? Date.now());
-  const routeNotice: ChatFeedEntry | null =
-    !wide && fill && !routing.holderReachable
-      ? {
-          key: "route",
-          atMs: routeNoticeAtMs,
-          open: true,
-          node: (
-            <SupervisorEvent touch label={ko ? "알림" : "heads up"} tone="warning" atMs={routeNoticeAtMs}>
-              <p role="status" data-testid="phone-chat-route" data-reachable="false" className="text-phone-body text-chat-foreground">
-                {routeMessage}
-              </p>
-            </SupervisorEvent>
-          ),
-        }
-      : null;
-
   return (
     <section
       aria-label={appLanguage() === "ko" ? "수퍼바이저 채팅" : "Supervisor chat"}
@@ -233,26 +189,6 @@ function PhoneChatView({
           {harnessButton}
         </div>
       )}
-      {!fill || wide ? (
-        <div
-          className={cn(
-            "flex min-w-0 flex-wrap items-center gap-2",
-            wide && fill ? "shrink-0 border-b border-chat-border bg-chat-screen px-3 py-1.5" : "px-1",
-          )}
-        >
-          <span
-            role="status"
-            data-testid="phone-chat-route"
-            data-reachable={routing.holderReachable ? "true" : "false"}
-            className={cn(
-              "inline-flex max-w-full items-center truncate rounded-full bg-chat-surface-raised px-2.5 text-chat-foreground-secondary",
-              wide ? "min-h-6 text-xs" : "min-h-7 text-phone-label",
-            )}
-          >
-            {routeText}
-          </span>
-        </div>
-      ) : null}
       <div className={cn("flex min-h-0 min-w-0 flex-1", !fill && "flex-col")}>
         <SupervisorChatSurface
           client={client}
@@ -263,8 +199,8 @@ function PhoneChatView({
           threadId={activeThreadId}
           onThreadChange={handleThreadChange}
           onTitleChange={setSessionTitle}
-          holderUnavailableReason={routing.holderReachable ? null : routeMessage}
-          feed={routeNotice ? [...(feed ?? []), routeNotice] : feed}
+          reconnecting={!routing.holderReachable}
+          feed={feed}
           headerActions={fill ? (
             <>
               {inspectorButton}
