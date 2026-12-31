@@ -111,45 +111,8 @@ pub async fn admit_in(
     {
         return Ok((receipt, Applied::default()));
     }
-    if let Some(session) = new.session {
-        require_free_session(&mut savepoint, session).await?;
-    } else if new.observed {
-        return Err(SupervisorError::Invalid(
-            "a handed-over goal needs the session it observes".into(),
-        )
-        .into());
-    }
+    let (lane_key, admitted_at, applied) = create(&mut savepoint, context, new).await?;
     let goal_id = new.goal_id.to_string();
-    let lane_key = lane_key_for(&new.goal_id);
-    let admitted_at = ferryx_hub_core::storage::now_rfc3339();
-    insert_rows(&mut savepoint, new, &goal_id, &lane_key, &admitted_at).await?;
-
-    let command = Command::Admit {
-        instruction: request.instruction.clone(),
-        observed: new
-            .session
-            .filter(|_| new.observed)
-            .map(|s| s.session_id.clone()),
-        blocks: new.blocks.clone(),
-        chosen: new
-            .session
-            .filter(|_| !new.observed)
-            .map(|s| s.session_id.clone()),
-    };
-    require_holder(&goal_id, &command)?;
-    let mut work = Work::new(&goal_id);
-    work.max_rework = request.turn_limit;
-    (work.next_block_id, work.next_wait_id) = next_ids(&mut savepoint).await?;
-    let mut run = Run {
-        conn: &mut savepoint,
-        context,
-        applied: Applied::default(),
-        cancelling: BTreeSet::new(),
-        cancelled: BTreeSet::new(),
-    };
-    run.execute(&work, &command).await?;
-    let applied = run.applied;
-
     sqlx::query(
         "INSERT INTO supervisor_requests(source_adapter, source_message_id, body, body_sha256,
                 supervisor_id, goal_id, owner_principal, channel_binding_id, admitted_revision,
@@ -181,6 +144,70 @@ pub async fn admit_in(
         },
         applied,
     ))
+}
+
+/// [`admit_in`] for a part of a plan: the owner asked for the plan, so a part has no request
+/// row of its own. `source_message_id` is not stored.
+///
+/// # Errors
+/// [`StoreError`]; the caller's transaction is as it was.
+pub async fn admit_part_in(
+    conn: &mut SqliteConnection,
+    context: &Context<'_>,
+    new: &NewGoal<'_>,
+) -> Result<Applied, StoreError> {
+    new.request.validate()?;
+    let mut savepoint = conn.begin().await?;
+    let (_, _, applied) = create(&mut savepoint, context, new).await?;
+    savepoint.commit().await?;
+    Ok(applied)
+}
+
+/// The goal's rows and its `Admit` command; returns its lane key and admission time.
+async fn create(
+    conn: &mut SqliteConnection,
+    context: &Context<'_>,
+    new: &NewGoal<'_>,
+) -> Result<(String, String, Applied), StoreError> {
+    let request = new.request;
+    if let Some(session) = new.session {
+        require_free_session(conn, session).await?;
+    } else if new.observed {
+        return Err(SupervisorError::Invalid(
+            "a handed-over goal needs the session it observes".into(),
+        )
+        .into());
+    }
+    let goal_id = new.goal_id.to_string();
+    let lane_key = lane_key_for(&new.goal_id);
+    let admitted_at = ferryx_hub_core::storage::now_rfc3339();
+    insert_rows(conn, new, &goal_id, &lane_key, &admitted_at).await?;
+
+    let command = Command::Admit {
+        instruction: request.instruction.clone(),
+        observed: new
+            .session
+            .filter(|_| new.observed)
+            .map(|s| s.session_id.clone()),
+        blocks: new.blocks.clone(),
+        chosen: new
+            .session
+            .filter(|_| !new.observed)
+            .map(|s| s.session_id.clone()),
+    };
+    require_holder(&goal_id, &command)?;
+    let mut work = Work::new(&goal_id);
+    work.max_rework = request.turn_limit;
+    (work.next_block_id, work.next_wait_id) = next_ids(conn).await?;
+    let mut run = Run {
+        conn,
+        context,
+        applied: Applied::default(),
+        cancelling: BTreeSet::new(),
+        cancelled: BTreeSet::new(),
+    };
+    run.execute(&work, &command).await?;
+    Ok((lane_key, admitted_at, run.applied))
 }
 
 /// Under the write lock: of two admissions choosing the same pane exactly one commits.

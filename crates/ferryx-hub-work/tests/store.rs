@@ -4,7 +4,7 @@ mod support;
 
 use ferryx_hub_core::storage::{self, WriteTx};
 use ferryx_hub_core::supervisor::{SupervisorError, MAX_BODY_CHARS};
-use ferryx_hub_work::store::{self, Overdue, StoreError};
+use ferryx_hub_work::store::{self, NewGoal, Overdue, StoreError};
 use ferryx_hub_work::{
     testkit, Attempt, BlockKind, BlockRef, Command, Dependency, DependencyState, DispatchState,
     ImpossibleWait, Phase, Refusal, RunFailure, RunOutcome, WaitRequest, Work,
@@ -614,4 +614,29 @@ async fn a_run_end_with_an_unusable_event_key_is_recorded_and_asks_the_owner() {
             ["all done"]
         );
     }
+}
+
+#[tokio::test]
+async fn a_part_admission_creates_the_goal_without_a_request_row() {
+    let db = Db::new().await;
+    let request = request(7, "body");
+    let new = NewGoal {
+        request: &request,
+        goal_id: goal_uuid(7),
+        source_message_id: &request.source_message_id,
+        done_signals: "[]",
+        session: None,
+        observed: false,
+        blocks: Vec::new(),
+    };
+    let mut tx = db.pool.begin_write().await.expect("tx");
+    store::admit_part_in(&mut tx, &db.context(NOW), &new)
+        .await
+        .expect("admitted");
+    tx.commit().await.expect("commit");
+
+    let goal = goal_uuid(7).to_string();
+    assert_eq!(db.load(&goal).await.phase, Phase::Queued);
+    let requests = text(&db, "SELECT goal_id FROM supervisor_requests").await;
+    assert!(requests.is_empty(), "{requests:?}");
 }

@@ -17,7 +17,7 @@ use ferryx_hub_core::supervisor::SupervisorError;
 use sqlx::{Connection, SqliteConnection, SqlitePool};
 use thiserror::Error;
 
-pub use admit::{admit_in, replayed, NewGoal};
+pub use admit::{admit_in, admit_part_in, replayed, NewGoal};
 pub use load::load;
 pub use read::{in_flight, open_blocks, overdue, runnable, InFlight, Overdue};
 
@@ -34,6 +34,16 @@ pub enum StoreError {
     Supervisor(#[from] SupervisorError),
     #[error(transparent)]
     Sql(#[from] sqlx::Error),
+}
+
+impl From<StoreError> for SupervisorError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::Refused(refusal) => Self::Invalid(refusal.to_string()),
+            StoreError::Supervisor(error) => error,
+            StoreError::Sql(error) => Self::Sql(error),
+        }
+    }
 }
 
 /// What the store is given besides the command.
