@@ -473,6 +473,11 @@ async fn explicit_close_kills_reaps_and_removes_session() {
 
 /// Starts a shell whose child ignores hangup and TERM (as `nohup job &` does) and returns the
 /// session and the child's pid once it runs.
+///
+/// The shell prints the subshell's pid the moment it forks, so the pid can be read before the
+/// subshell's `exec sleep 300` lands: a loaded host schedules the reader first, and a one-shot
+/// `kill(pid, 0)` in that window reports ESRCH for a child that is still starting. Poll for the
+/// child to exist before returning it.
 #[cfg(unix)]
 async fn pane_with_a_child_that_ignores_hangup(manager: &PtyManager) -> (String, i32) {
     let mut cmd = test_shell();
@@ -494,16 +499,23 @@ async fn pane_with_a_child_that_ignores_hangup(manager: &PtyManager) -> (String,
     })
     .await
     .expect("child pid printed");
-    // SAFETY: signal 0 only checks that the pid exists.
-    assert_eq!(
-        unsafe { libc::kill(child, 0) },
-        0,
-        "the child runs before the close"
-    );
+    timeout(Duration::from_secs(5), async {
+        // SAFETY: signal 0 only checks that the pid exists.
+        while unsafe { libc::kill(child, 0) } != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the child runs before the close");
     (session_id, child)
 }
 
 // A pane the owner closes keeps the work he detached from it, as a terminal emulator does.
+//
+// The shell exits on the close's SIGHUP and is reaped, so the close's mandatory KILL escalation
+// never runs and nothing signals the detached child. The child is re-parented when the shell dies,
+// and a one-shot `kill(pid, 0)` after the close can land in the re-parenting window on a loaded
+// host and report ESRCH for a child that is in fact still running: poll for the child to answer.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_ordinary_close_keeps_a_child_that_ignores_hangup() {
@@ -512,8 +524,15 @@ async fn an_ordinary_close_keeps_a_child_that_ignores_hangup() {
 
     manager.close_session(&session_id).await.expect("close");
 
-    // SAFETY: signal 0 only checks that the pid exists; the child is ended here afterwards.
-    let alive = unsafe { libc::kill(child, 0) } == 0;
+    let alive = timeout(Duration::from_secs(5), async {
+        // SAFETY: signal 0 only checks that the pid exists.
+        while unsafe { libc::kill(child, 0) } != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    // SAFETY: the check above settled; end the child the test started.
     unsafe { libc::kill(child, libc::SIGKILL) };
     assert!(alive, "an ordinary close must not end detached work");
 }
