@@ -5,6 +5,9 @@ import { readFileSync } from "node:fs";
 import { Agent as HttpsAgent } from "node:https";
 import path from "node:path";
 
+/** The shared client core: compiled from source, so it needs no install and no lockfile entry. */
+const REMOTE_CORE_SRC = path.resolve(__dirname, "../packages/remote-core/src");
+
 const DEV_HOST = "127.0.0.1";
 const DEV_PORT = Number(process.env.FERRYX_DEV_PORT ?? 5173);
 
@@ -92,8 +95,8 @@ export function appVersion(tauriConfPath: string): string {
  * A phone that shows an older stamp than the host serves is running a stale client.
  *
  * The version is the app's (ui/package.json is a private workspace at 0.1.0), and "dirty" means
- * the UI sources this bundle is built from differ from the commit. Only ui/ counts: an app build
- * runs this from inside `tauri build`, after its own steps have rewritten tracked files elsewhere
+ * the sources this bundle is built from differ from the commit. Only ui/ and the shared client
+ * core count: an app build runs this from inside `tauri build`, after its own steps have rewritten tracked files elsewhere
  * (the patched mobile tauri.conf.json, `bun add` in mobile/, Cargo.lock), and none of those is
  * in the bundle - checking the whole tree marked every clean app build +dirty.
  */
@@ -101,7 +104,7 @@ export function buildStamp(version: string): string {
   let revision = "unknown";
   try {
     const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: __dirname }).toString().trim();
-    const dirty = execFileSync("git", ["status", "--porcelain", "--", "."], { cwd: __dirname }).toString().trim().length > 0;
+    const dirty = execFileSync("git", ["status", "--porcelain", "--", ".", REMOTE_CORE_SRC], { cwd: __dirname }).toString().trim().length > 0;
     revision = `${sha}${dirty ? "+dirty" : ""}`;
   } catch {
     revision = "unknown";
@@ -119,6 +122,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
+      "@ferryx/remote-core": REMOTE_CORE_SRC,
     },
   },
   clearScreen: false,
@@ -126,6 +130,7 @@ export default defineConfig({
     host: DEV_HOST,
     port: DEV_PORT,
     strictPort: true,
+    fs: { allow: [__dirname, REMOTE_CORE_SRC] },
     hmr: {
       protocol: "ws",
       host: DEV_HOST,

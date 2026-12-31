@@ -17,7 +17,8 @@
     "noFallthroughCasesInSwitch": true,
     "baseUrl": ".",
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@ferryx/remote-core/*": ["../packages/remote-core/src/*"]
     }
   },
   "include": ["src"],

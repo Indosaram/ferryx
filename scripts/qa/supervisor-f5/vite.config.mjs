@@ -10,7 +10,10 @@ export default {
   esbuild: { jsx: "automatic" },
   define: { __FERRYX_BUILD__: JSON.stringify("qa-supervisor-f5") },
   resolve: {
-    alias: { "@": path.resolve(uiRoot, "src") },
+    alias: {
+      "@": path.resolve(uiRoot, "src"),
+      "@ferryx/remote-core": path.resolve(uiRoot, "../packages/remote-core/src"),
+    },
     dedupe: ["react", "react-dom"],
   },
   logLevel: "warn",

@@ -13,7 +13,8 @@
     "test:coverage": "bun --bun vitest run --coverage",
     "doctor": "bun --bun react-doctor",
     "lint": "bun --bun eslint src",
-    "typecheck:test": "bun --bun tsc --noEmit -p tsconfig.test.json",
+    "typecheck:core": "bun --bun tsc -p ../packages/remote-core/tsconfig.json",
+    "typecheck:test": "bun run typecheck:core && bun --bun tsc --noEmit -p tsconfig.test.json",
     "preview": "bun --bun vite preview",
     "build:mobile": "bun --bun tsc && bun --bun vite build --config vite.mobile.config.ts",
     "dev:mobile": "bun --bun vite --config vite.mobile.config.ts"

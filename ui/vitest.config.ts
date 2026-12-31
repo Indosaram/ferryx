@@ -45,6 +45,7 @@ function findNodeEnvTests(rootDir: string): string[] {
   return out.sort();
 }
 
+const REMOTE_CORE = path.resolve(__dirname, "../packages/remote-core");
 const nodeEnvTests = findNodeEnvTests(__dirname);
 
 export default defineConfig({
@@ -60,14 +61,17 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
+      "@ferryx/remote-core": path.resolve(REMOTE_CORE, "src"),
     },
   },
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
-    // Three-project split:
+    // Four-project split:
     // - `node`: pure-Node `.test.ts` files (no jsdom / RTL overhead)
     // - `app`: DOM `.test.tsx` and DOM-dependent `.test.ts` files
+    // - `remote-core`: the shared client core in ../packages, without a DOM or any setup file.
+    //   Its tests use only the global describe/it/expect, so another runner can run them as they are.
     // - `mail`: ported mail client suite with English i18n and its own jsdom stubs
     projects: [
       ...(nodeEnvTests.length > 0
@@ -92,6 +96,15 @@ export default defineConfig({
             "src/remote/input-latency-soak/**",
             ...nodeEnvTests,
           ],
+        },
+      },
+      {
+        root: REMOTE_CORE,
+        test: {
+          name: "remote-core",
+          environment: "node",
+          globals: true,
+          include: ["test/**/*.test.ts"],
         },
       },
       {
