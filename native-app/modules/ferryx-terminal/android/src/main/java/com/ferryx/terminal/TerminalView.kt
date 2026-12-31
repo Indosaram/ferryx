@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.os.Build
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.Selection
@@ -35,6 +36,8 @@ private const val BLINK_MS = 530L
 /** Sent text the keyboard may look back at; typing without an Enter must not grow the field forever. */
 private const val MAX_CONTEXT = 1000
 
+private const val SAMSUNG_KEYBOARD = "com.samsung.android.honeyboard"
+
 /** Shows the screen the host sends and turns what a keyboard does into the characters to send back. */
 class TerminalView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
   private val onInput by EventDispatcher()
@@ -51,6 +54,9 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   internal var deviceLanguages: () -> List<String> = {
     val locales = resources.configuration.locales
     List(locales.size()) { locales[it].toLanguageTag() }
+  }
+  internal var keyboardApp: () -> String? = {
+    Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)?.substringBefore('/')
   }
   internal var unicodeOf: (KeyEvent, Int) -> Int = { event, meta -> event.getUnicodeChar(meta) }
 
@@ -293,8 +299,10 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
     info.imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_ENTER_ACTION or
       EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI
-    // What is typed into a terminal includes secrets.
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    // What is typed into a terminal includes secrets. Samsung Keyboard is not told so: with this flag it
+    // no longer marks the word it composes again after a pause, and writes that word a second time
+    // (seen on an SM-N981N).
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && keyboardApp() != SAMSUNG_KEYBOARD) {
       info.imeOptions = info.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
     }
     info.initialSelStart = Selection.getSelectionStart(field)
