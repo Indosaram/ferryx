@@ -4,14 +4,16 @@ import XCTest
 @testable import FerryxTerminal
 
 private final class Key: UIKey {
+  private let code: UIKeyboardHIDUsage
   private let typed: String
   private let plain: String
   private let flags: UIKeyModifierFlags
-  init(_ typed: String, _ plain: String, _ flags: UIKeyModifierFlags) {
-    (self.typed, self.plain, self.flags) = (typed, plain, flags)
+  init(_ typed: String, _ plain: String, _ flags: UIKeyModifierFlags, _ code: UIKeyboardHIDUsage = .keyboardA) {
+    (self.typed, self.plain, self.flags, self.code) = (typed, plain, flags, code)
     super.init()
   }
   required init?(coder: NSCoder) { fatalError("not used") }
+  override var keyCode: UIKeyboardHIDUsage { code }
   override var characters: String { typed }
   override var charactersIgnoringModifiers: String { plain }
   override var modifierFlags: UIKeyModifierFlags { flags }
@@ -83,7 +85,7 @@ final class TerminalViewInputTests: XCTestCase {
   func testControlAndAltChords() {
     let chords: [(String, UIKeyModifierFlags, String)] = [
       ("c", .control, "\u{3}"), ("d", .control, "\u{4}"), ("c", [], ""), ("a", [.control, .shift], "\u{1}"),
-      (" ", .control, "\u{0}"), ("[", .control, "\u{1B}"),
+      (" ", .control, "\u{0}"), ("[", .control, "\u{1B}"), ("\\", .control, "\u{1C}"),
       (UIKeyCommand.inputLeftArrow, .control, "\u{1B}[1;5D"), (UIKeyCommand.inputUpArrow, .alternate, "\u{1B}[1;3A"),
       (UIKeyCommand.inputRightArrow, [.control, .alternate], "\u{1B}[1;7C"),
       (UIKeyCommand.inputLeftArrow, .shift, "\u{1B}[D"), (UIKeyCommand.inputUpArrow, [.control, .shift], "\u{1B}[1;5A"),
@@ -111,6 +113,15 @@ final class TerminalViewInputTests: XCTestCase {
     XCTAssertTrue(key("\u{8}", .alternate))
     XCTAssertTrue(key("\r", .alternate))
     assertEvents(["input:\u{1B}[1;3D", "input:\u{7F}", "input:\r"])
+  }
+
+  func testBackspaceIsNotForwardDelete() {
+    // Without modifiers Backspace arrives as text, which the terminal turns into DEL.
+    XCTAssertFalse(key("\u{8}"))
+    XCTAssertTrue(key("\u{8}", .control))
+    assertEvents(["input:\u{7F}"])
+    view.pressesBegan([Press(Key("\u{7F}", "\u{7F}", [], .keyboardDeleteForward))], with: nil)
+    assertEvents(["input:\u{1B}[3~"])
   }
 
   func testOptionAsMeta() {
