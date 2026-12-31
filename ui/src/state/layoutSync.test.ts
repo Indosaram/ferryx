@@ -3470,6 +3470,18 @@ describe("a loop that stops or fails in the middle of a document", () => {
 
   const refusal = (code?: string) => Object.assign(new Error("refused"), code ? { code } : {});
 
+  it("sends an edit again that its owner had no room for yet", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [web("w")] });
+    const one = layoutOn(owner, [web("w")], false);
+    void one.loop.start();
+    await settle();
+    one.put.mockRejectedValueOnce(refusal("RATE_LIMITED"));
+    one.edit([web("w"), web("n")]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    one.loop.stop();
+    expect(owner.stored()).toEqual({ ...emptyDoc(2), tabs: [web("w"), web("n")] });
+  });
+
   it.each(["INTERNAL_ERROR", "OPERATION_OUTCOME_UNKNOWN", "IO_ERROR"])(
     "sends an edit less and less often that fails with %s, until another edit or a success", async (code) => {
       const owner = ownerMock({ ...emptyDoc(1), tabs: [web("w")] });

@@ -1581,7 +1581,7 @@ const MAX_RETRY_MS = 30_000;
 /** The wait after `tries` earlier ones in a row. */
 const backOff = (tries: number) => Math.min(POLL_RETRY_MS * 2 ** tries, MAX_RETRY_MS);
 /** Failures of a put that the same put may not meet again. Any other refusal is about the edit itself. */
-const PASSING_FAILURES: ReadonlySet<unknown> = new Set(["INTERNAL_ERROR", "OPERATION_OUTCOME_UNKNOWN", "IO_ERROR"]);
+const PASSING_FAILURES: ReadonlySet<unknown> = new Set(["INTERNAL_ERROR", "OPERATION_OUTCOME_UNKNOWN", "IO_ERROR", "RATE_LIMITED"]);
 /** How long a first document waits for a complete list before it is written from this window's named panes. */
 const INCOMPLETE_LIST_WAIT_MS = 15_000;
 

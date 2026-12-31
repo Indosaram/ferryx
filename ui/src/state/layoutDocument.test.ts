@@ -1,0 +1,263 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const native = vi.hoisted(() => ({
+  layoutGet: vi.fn(),
+  layoutPut: vi.fn(),
+  listTerminalInventory: vi.fn(),
+  listTerminalSessions: vi.fn(),
+  describeTerminal: vi.fn(),
+  pairedTerminalReattach: vi.fn(),
+}));
+
+vi.mock("../lib/tauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/tauri")>()),
+  ...native,
+}));
+
+import type { PairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
+import type { RegisteredProject, TerminalSession, Worktree } from "../lib/types";
+import { createLayoutState } from "./layout";
+import { createLayoutDocument, forgetAdoptedOwners, type LayoutDocumentScope } from "./layoutDocument";
+import { getLayoutMemory, getLayoutStart, setLayoutStart } from "./layoutMemories";
+import { applySharedLayout, type SharedLayout, type SharedTab } from "./layoutSync";
+import { clearWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { workspaceReducer, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
+
+const MAIN = "/repo";
+const FEATURE = "/repo/.ferryx-worktrees/ws/feat";
+const OTHER = "/elsewhere/other";
+const PROJECT: RegisteredProject = { workspaceId: "ws", repoRoot: MAIN };
+const FEATURE_DOCUMENT = { workspaceId: "ws", worktreeKey: "wt:feat" };
+
+const row = (path: string, slug?: string): Worktree => ({
+  path, head: "", branch: null, bare: false, detached: false, locked: null, prunable: null,
+  ...(slug ? { identity: { wsId: "ws", slug } } : {}),
+});
+const web = (id: string, label = id): SharedTab =>
+  ({ id, kind: "browser", label, pinned: false, paneTree: null, content: { paneKind: "browser", url: `https://${id}.test/` } });
+const terminal = (id: string, backendSessionId = `s-${id}`): SharedTab =>
+  ({ id, kind: "terminal", label: id, pinned: false, paneTree: { type: "leaf", leafId: `leaf-${id}`, backendSessionId } });
+const layoutOf = (tabs: SharedTab[]) => applySharedLayout(
+  createLayoutState(), { workspaceId: "ws", revision: 1, tabs }, (backendSessionId) => `local-${backendSessionId}`,
+  { workspaceRoot: MAIN, workspaceId: "ws" },
+).layout;
+const sessionOn = (backendSessionId: string): TerminalSession => ({
+  id: `local-${backendSessionId}`, cwd: MAIN, workspaceId: "ws", worktree: null, backendSessionId, lifecycle: "working",
+});
+const idsOf = (tabs: readonly { id: string }[] | undefined) => tabs?.map((tab) => tab.id);
+
+/** A window that shows the main checkout, with `parked` in the feature worktree. */
+function desktop(parked: SharedTab[] | null, overrides: Partial<LayoutDocumentScope> = {}) {
+  let state: WorkspaceState = {
+    workspaceId: "ws",
+    worktrees: [row(MAIN), row(FEATURE, "feat"), row(OTHER)],
+    activeWorktreePath: MAIN,
+    layout: layoutOf([terminal("m"), web("w")]),
+    worktreeLayouts: { [OTHER]: layoutOf([web("o")]), ...(parked ? { [FEATURE]: layoutOf(parked) } : {}) },
+    sessions: Object.fromEntries(["s-m", "s-t"].map(sessionOn).map((session) => [session.id, session])),
+  };
+  const window = {
+    state: () => state,
+    parked: () => state.worktreeLayouts?.[FEATURE],
+    dispatched: [] as WorkspaceAction["type"][],
+    isCurrent: true,
+    document: (scope: Partial<LayoutDocumentScope> = {}) => createLayoutDocument({
+      project: PROJECT, worktreePath: FEATURE, wireKey: "wt:feat", contentRoot: MAIN, adapter: null,
+      getState: () => state,
+      dispatch: (action) => {
+        window.dispatched.push(action.type);
+        state = workspaceReducer(state, action);
+      },
+      isCurrent: () => window.isCurrent,
+      ...overrides,
+      ...scope,
+    }),
+    /** One pass over the document of `scope`, and what follows from it. */
+    async pass(scope?: Partial<LayoutDocumentScope>, wasAway = false) {
+      const { loop, leave } = window.document(scope).openLoop({ wasAway });
+      const result = await loop.syncOnce();
+      await vi.advanceTimersByTimeAsync(0);
+      leave();
+      return result;
+    },
+  };
+  return window;
+}
+
+let stored: SharedLayout;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  native.layoutGet.mockImplementation(async () => stored);
+  native.layoutPut.mockImplementation(async (workspaceId: string, _base: number, tabs: SharedTab[], worktreeKey?: string) => {
+    stored = { workspaceId, worktreeKey, revision: stored.revision + 1, tabs };
+    return { conflict: false, layout: stored };
+  });
+  native.listTerminalInventory.mockImplementation(async () => Object.assign(
+    ["s-m", "s-t", "s-new"].map((sessionId) => ({ sessionId, running: true, daemonEpoch: "7", worktreePath: FEATURE })),
+    { completeness: "complete" },
+  ));
+  native.listTerminalSessions.mockResolvedValue([]);
+  native.describeTerminal.mockResolvedValue(null);
+});
+
+afterEach(() => {
+  forgetAdoptedOwners(() => true);
+  clearWorkspaceSnapshot();
+  vi.resetAllMocks();
+  vi.useRealTimers();
+});
+
+const shared = (...tabs: SharedTab[]) => { stored = { ...FEATURE_DOCUMENT, revision: 2, tabs }; };
+
+describe("the document of a worktree that is not on screen", () => {
+  it("changes only the parked layout and adds its panes", async () => {
+    const window = desktop([web("a"), terminal("t")]);
+    const before = window.state();
+    const wasActive = window.parked()?.activeTabId;
+    shared(web("a", "renamed"), terminal("t"), terminal("new"));
+
+    expect(await window.pass()).toBe("settled");
+
+    const after = window.state();
+    expect(window.parked()?.tabs.map((tab) => [tab.id, tab.label])).toEqual([["a", "renamed"], ["t", "t"], ["new", "new"]]);
+    expect(window.parked()?.activeTabId).toBe(wasActive);
+    expect(after.sessions["layout-sync:s-new"]).toMatchObject({ backendSessionId: "s-new", worktreePath: FEATURE });
+    expect(after.layout).toBe(before.layout);
+    expect(after.activeWorktreePath).toBe(before.activeWorktreePath);
+    expect(after.worktreeLayouts?.[OTHER]).toBe(before.worktreeLayouts?.[OTHER]);
+    for (const [id, session] of Object.entries(before.sessions)) expect(after.sessions[id]).toBe(session);
+    expect(window.dispatched).toEqual(["RESTORE_WORKSPACE"]);
+    expect(native.layoutPut).not.toHaveBeenCalled();
+  });
+
+  it("fills in what the daemon knows about a pane it added", async () => {
+    const window = desktop([web("a")]);
+    const { layout } = window.state();
+    native.describeTerminal.mockResolvedValue({ sessionId: "s-new", running: true, cwd: "/host/feat", agentType: "claude", daemonEpoch: "7" });
+    shared(web("a"), terminal("new"));
+
+    await window.pass();
+
+    expect(window.state().sessions["layout-sync:s-new"]).toMatchObject({ cwd: "/host/feat", agentType: "claude", daemonEpoch: "7" });
+    expect(idsOf(window.parked()?.tabs)).toEqual(["a", "new"]);
+    expect(window.state().layout).toBe(layout);
+  });
+
+  it("writes nothing when its scope is over between the read and the apply", async () => {
+    const window = desktop([web("a")]);
+    const before = window.state();
+    shared(web("a"), web("b"));
+    native.layoutGet.mockImplementation(async () => {
+      window.isCurrent = false;
+      return stored;
+    });
+
+    await window.pass();
+
+    expect(window.state()).toBe(before);
+    expect(window.dispatched).toEqual([]);
+    expect(native.layoutPut).not.toHaveBeenCalled();
+    expect(getLayoutMemory(FEATURE_DOCUMENT)?.memory.known).toBeNull();
+  });
+
+  it("writes nothing when its scope is over while an apply waits for the restored panes", async () => {
+    const window = desktop([terminal("t")]);
+    const before = window.state();
+    shared(terminal("t", "s-new"));
+    let list = (_rows: unknown[]) => {};
+    const isAsked = new Promise<void>((asked) => {
+      native.listTerminalSessions.mockImplementation(() => new Promise((resolve) => {
+        list = resolve;
+        asked();
+      }));
+    });
+
+    const pass = window.pass();
+    await isAsked;
+    window.isCurrent = false;
+    list([]);
+    await pass;
+
+    expect(window.state()).toBe(before);
+    expect(window.dispatched).toEqual([]);
+    expect(getLayoutMemory(FEATURE_DOCUMENT)?.memory.known).toBeNull();
+  });
+
+  it("neither writes nor sends anything while the window has no layout for it", async () => {
+    const window = desktop(null);
+    const before = window.state();
+    shared(web("a"));
+
+    await window.pass();
+
+    expect(window.state()).toBe(before);
+    expect(window.dispatched).toEqual([]);
+    expect(native.layoutPut).not.toHaveBeenCalled();
+  });
+
+  it("sends the close made on screen before any loop ran, and not a loss since", async () => {
+    const window = desktop([web("b")]);
+    const shown = (tabs: SharedTab[]): WorkspaceState => ({ ...window.state(), activeWorktreePath: FEATURE, layout: layoutOf(tabs) });
+    setLayoutStart("ws", FEATURE, { first: shown([web("a"), web("b"), web("c")]), last: shown([web("b"), web("c")]), parked: [] });
+    shared(web("a"), web("b"), web("c"));
+
+    expect(await window.pass(undefined, true)).toBe("settled");
+
+    expect(idsOf(stored.tabs)).toEqual(["b", "c"]);
+    expect(idsOf(window.parked()?.tabs)).toEqual(["b", "c"]);
+    expect(getLayoutStart("ws", FEATURE)).toBeUndefined();
+  });
+
+  it("keeps naming the owner's session of a pane that an earlier loop adopted", async () => {
+    const project: RegisteredProject = {
+      workspaceId: "ws", repoRoot: MAIN, target: { kind: "pairedDaemon", hostId: "host" }, remoteWorkspaceId: "remote",
+    };
+    const adapter = {
+      context: { hostId: "host", generation: "1" },
+      layoutGet: async () => ({ layout: stored }),
+      sessions: async () => ({ completeness: "complete", sessions: [{
+        target: { sessionId: "s-new", daemonEpoch: "7", machineId: "machine" }, cwd: "/host/feat", worktree: null, running: true,
+      }] }),
+    } as unknown as PairedDaemonProjectAdapter;
+    native.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy");
+    const window = desktop([web("a")], { project, adapter });
+    shared(web("a"), terminal("new"));
+
+    await window.pass();
+
+    expect(window.state().sessions["layout-sync:s-new"]).toMatchObject({ backendSessionId: "daemon-session:proxy" });
+    expect(window.document().read(window.state())).toEqual(stored.tabs);
+    // Another pane on that proxy, whose own id does not say which session the proxy is of.
+    const second = { ...sessionOn("other"), backendSessionId: "daemon-session:proxy" };
+    const state = {
+      ...window.state(), sessions: { [second.id]: second }, worktreeLayouts: { [FEATURE]: layoutOf([terminal("again", "other")]) },
+    };
+    expect(window.document().read(state)).toEqual([terminal("again", "s-new")]);
+  });
+});
+
+describe("the document of the worktree on screen", () => {
+  it("shows a change once and keeps the active tab and the panes that stay", async () => {
+    const window = desktop([web("a")]);
+    const before = window.state();
+    const onShown = vi.fn();
+    const main = { worktreePath: MAIN, wireKey: "main", onShown };
+    stored = { workspaceId: "ws", worktreeKey: "main", revision: 2, tabs: [web("n"), terminal("m"), web("w")] };
+
+    expect(await window.pass(main)).toBe("settled");
+
+    const after = window.state();
+    expect(idsOf(after.layout.tabs)).toEqual(["n", "m", "w"]);
+    expect(after.layout.activeTabId).toBe(before.layout.activeTabId);
+    expect(after.layout.layoutsByTabId.m).toEqual(before.layout.layoutsByTabId.m);
+    expect(after.worktreeLayouts?.[MAIN]).toBe(after.layout);
+    expect(window.parked()).toBe(before.worktreeLayouts?.[FEATURE]);
+    expect(window.dispatched).toEqual(["RESTORE_WORKSPACE"]);
+    expect(onShown).toHaveBeenCalledTimes(1);
+
+    await window.pass(main);
+    expect(window.state()).toBe(after);
+    expect(native.layoutPut).not.toHaveBeenCalled();
+  });
+});
