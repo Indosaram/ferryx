@@ -1,16 +1,10 @@
 import { LegendList } from "@legendapp/list/react-native";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { FlatList, Pressable, StyleSheet, Text, View } from "react-native";
+import { FlatList, Pressable, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 
 import { launchArgument } from "./launch";
 import { rowsFrom, type Row } from "./transcript";
-
-const SEED = 10_000;
-const PAGE = 50;
-/** Rows kept while new ones arrive; the oldest go and are paged in again when they are wanted. */
-const RETAINED = 2_000;
-/** The oldest rows are dropped this many at a time, so that most appends only append. */
-const DROP_BATCH = 200;
+import { advance, latestWindow, newer, newestAt, older, textAt, TICKS_PER_ROW } from "./transcriptWindow";
 
 /** One change each from "legend", to find what a memory or frame difference comes from. */
 const VARIANTS = ["legend", "lastrow", "arrayswap", "norecycle", "noanchor", "flatlist", "plain", "const"] as const;
@@ -18,17 +12,22 @@ type Variant = (typeof VARIANTS)[number];
 const CONSTANT_TEXT = rowsFrom(0, 1)[0]!.text;
 
 /**
- * The last part of a 10,000-row transcript: the last row grows 20 times a second, a new row follows every two seconds,
+ * A window over a 10,000-row transcript: the newest row grows 20 times a second, a new row follows every two seconds,
  * and older rows are prepended every three seconds and when the top is reached.
  */
 export function TranscriptScreen() {
-  const [rows, setRows] = useState<Row[]>(() => rowsFrom(SEED - RETAINED, RETAINED));
+  const [rows, setRows] = useState<Row[]>(() => latestWindow(0));
   const [streaming, setStreaming] = useState(() => launchArgument("SpikeAuto") !== undefined);
 
   const [variant, setVariant] = useState<Variant>("legend");
   const [live] = useState(createLiveText);
   const latest = useRef(rows);
   latest.current = rows;
+  const ticks = useRef(0);
+  const atEnd = useRef(true);
+  // Remounting the list is what takes a reader back to the newest row.
+  const [visit, setVisit] = useState(0);
+  const following = () => atEnd.current && Number(latest.current.at(-1)!.id) >= newestAt(ticks.current) - 1;
 
   // What the data itself holds, next to the memory samples taken from outside.
   useEffect(() => {
@@ -43,40 +42,49 @@ export function TranscriptScreen() {
   const renderItem = ({ item }: { item: Row }) =>
     variant === "plain" ? <View style={styles.plain} /> : <RowText live={live} id={item.id} text={variant === "const" ? CONSTANT_TEXT : item.text} />;
 
-  const prepend = useCallback(() => {
-    setRows(current => {
-      const first = Number(current[0]!.id);
-      console.log(`TERM_LIST prepend before=${first} total=${current.length + PAGE}`);
-      return [...rowsFrom(first - PAGE, PAGE), ...current];
-    });
+  const page = useCallback((turn: (current: Row[], now: number) => Row[]) => {
+    const now = ticks.current;
+    setRows(current => turn(current, now));
   }, []);
+  const loadOlder = useCallback(() => page((current, now) => older(current, now, "top")), [page]);
+  const loadNewer = useCallback(() => page(newer), [page]);
+  const showLatest = () => {
+    atEnd.current = true;
+    setRows(latestWindow(ticks.current));
+    setVisit(count => count + 1);
+  };
+  const onScroll = ({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }: NativeSyntheticEvent<NativeScrollEvent>) => {
+    atEnd.current = contentSize.height - layoutMeasurement.height - contentOffset.y < layoutMeasurement.height / 10;
+  };
 
   useEffect(() => {
     if (!streaming) return;
-    let ticks = 0;
     const timer = setInterval(() => {
-      ticks++;
-      const last = latest.current.at(-1)!;
       if (variant === "lastrow") {
         // Streaming alone: the list data never changes and the row keeps its size.
-        live.set(last.id, `${last.text} token${ticks % 40}`);
-      } else if (ticks % 40 === 0) {
+        const last = latest.current.at(-1)!;
+        live.set(last.id, `${last.text} token${++ticks.current % TICKS_PER_ROW}`);
+        return;
+      }
+      const now = ++ticks.current;
+      const newest = String(newestAt(now));
+      if (now % TICKS_PER_ROW === 0) {
         // The finished text moves into the data once, together with the row that follows it.
-        const text = live.textOf(last.id, last.text);
-        setRows(current => {
-          const next = [...current.slice(0, -1), { id: last.id, text }, ...rowsFrom(Number(last.id) + 1, 1)];
-          return next.length > RETAINED + DROP_BATCH ? next.slice(-RETAINED) : next;
-        });
+        const follow = following();
+        setRows(current => advance(current, now, follow));
       } else if (variant === "arrayswap") {
-        setRows(current => [...current.slice(0, -1), { id: last.id, text: `${current.at(-1)!.text} token${ticks}` }]);
+        setRows(current => (current.at(-1)!.id === newest ? [...current.slice(0, -1), { id: newest, text: textAt(Number(newest), now) }] : current));
       } else {
         // Only the row that shows this text renders; the list keeps the same data.
-        live.set(last.id, `${live.textOf(last.id, last.text)} token${ticks}`);
+        live.set(newest, textAt(Number(newest), now));
       }
-      if (ticks % 60 === 0 && variant !== "lastrow") prepend();
+      if (now % 60 === 0) {
+        const reader = following() ? "following" : "elsewhere";
+        setRows(current => older(current, now, reader));
+      }
     }, 50);
     return () => clearInterval(timer);
-  }, [streaming, variant, live, prepend]);
+  }, [streaming, variant, live]);
 
   return (
     <View style={styles.fill}>
@@ -84,8 +92,11 @@ export function TranscriptScreen() {
         <Pressable accessibilityRole="button" onPress={() => setStreaming(on => !on)} style={styles.button}>
           <Text style={styles.label}>{streaming ? "Stop" : "Stream"}</Text>
         </Pressable>
-        <Pressable accessibilityRole="button" onPress={prepend} style={styles.button}>
+        <Pressable accessibilityRole="button" onPress={loadOlder} style={styles.button}>
           <Text style={styles.label}>Prepend</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" onPress={showLatest} style={styles.button}>
+          <Text style={styles.label}>Latest</Text>
         </Pressable>
         <Text style={styles.count}>{rows.length} rows</Text>
       </View>
@@ -98,16 +109,19 @@ export function TranscriptScreen() {
       </View>
       {variant === "flatlist" ? (
         <FlatList
+          key={visit}
           data={rows}
           keyExtractor={row => row.id}
           renderItem={renderItem}
           maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-          onStartReached={prepend}
+          onStartReached={loadOlder}
+          onEndReached={loadNewer}
+          onScroll={onScroll}
           style={styles.fill}
         />
       ) : (
         <LegendList
-          key={variant}
+          key={`${variant}-${visit}`}
           data={rows}
           keyExtractor={row => row.id}
           renderItem={renderItem}
@@ -116,7 +130,9 @@ export function TranscriptScreen() {
           initialScrollAtEnd
           maintainScrollAtEnd={variant !== "noanchor"}
           maintainVisibleContentPosition={variant === "noanchor" ? false : { data: true, size: true }}
-          onStartReached={prepend}
+          onStartReached={loadOlder}
+          onEndReached={loadNewer}
+          onScroll={onScroll}
           style={styles.fill}
         />
       )}
