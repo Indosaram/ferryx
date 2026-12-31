@@ -764,6 +764,7 @@ mod spawned {
     #[tokio::test]
     async fn a_pane_no_desktop_opened_gets_one_tab_while_no_window_shows_its_worktree() {
         let daemon = daemon_running("exec sleep 60");
+        let mut phone = daemon.service.workspace_service.machine_events.subscribe();
         let mut opened = Vec::new();
         for (revision, request) in [(1, "mcp-first"), (2, "mcp-second")] {
             let spawned = daemon
@@ -787,6 +788,25 @@ mod spawned {
             .unwrap();
         service.place_awaited_pane(&opened[0]).await;
         assert_eq!(placed(&daemon, 3).await, opened[1..]);
+
+        // Every change is announced to the phones, whichever device made it.
+        for revision in ["1", "2", "3"] {
+            let event = tokio::time::timeout(BOUND, async {
+                loop {
+                    let event = phone.recv().await.unwrap();
+                    if event["type"] == "workspaceLayoutChanged" {
+                        break event;
+                    }
+                }
+            })
+            .await
+            .expect("the change is announced");
+            assert_eq!(event["workspaceId"], "ws");
+            assert_eq!(
+                event["payload"],
+                serde_json::json!({ "worktreeKey": "main", "revision": revision })
+            );
+        }
         for id in &opened {
             service.handle_close(id).await.unwrap();
         }

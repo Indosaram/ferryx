@@ -90,6 +90,8 @@ export function resetSidebarRows(): void {
 }
 
 export function sidebarFixtureResponse(url: string): Response | null {
+  // No shared tab document: the tabs keep the order the workspace read gives them.
+  if (url.includes("/api/v1/workspace/layout")) return new Response(JSON.stringify({ layout: { tabs: [] } }), { status: 200 });
   return url.includes(SIDEBAR_PATH) ? new Response(sidebarBody(publishedRows), { status: 200 }) : null;
 }
 
