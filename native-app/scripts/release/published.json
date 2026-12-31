@@ -1,0 +1,16 @@
+{
+  "note": "Every build that reached a user or a test phone, or a store. Add a row when you publish (runbook). The next build number is above the highest row on either platform.",
+  "builds": [
+    {
+      "platform": "android",
+      "buildNumber": 1004046,
+      "version": "1.4.0",
+      "where": "sideloaded on the owner's SM_N981N",
+      "source": "dumpsys package com.ferryx.mobile on 2026-12-31 (.omo/evidence/mobile-expo-rebuild/31-happy/android-1.4.0-raw.log)"
+    }
+  ],
+  "unknown": [
+    "Google Play version codes: not read from Play Console",
+    "TestFlight build numbers of 1.4.0: not read from App Store Connect"
+  ]
+}

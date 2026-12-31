@@ -11,6 +11,15 @@ const VARIANTS = {
   release: { id: "com.ferryx.mobile", name: "Ferryx" },
 } as const;
 
+/** Lets a build install beside other development builds: com.ferryx.mobile.next.<suffix>. */
+function developmentSuffix(variant: string): string {
+  const suffix = process.env.FERRYX_APP_ID_SUFFIX;
+  if (suffix === undefined) return "";
+  if (variant !== "development") throw new Error("FERRYX_APP_ID_SUFFIX applies to the development variant only");
+  if (!/^[a-z][a-z0-9]*$/.test(suffix)) throw new Error(`FERRYX_APP_ID_SUFFIX is not one app id segment: ${suffix}`);
+  return `.${suffix}`;
+}
+
 /** The version code the current app derives too (1.4.0 -> 1004000), so an update always has a higher one. */
 function versionCode(): number {
   const override = process.env.FERRYX_ANDROID_VERSION_CODE;
@@ -26,14 +35,15 @@ export default function config(): ExpoConfig {
   if (variant !== "development" && variant !== "release") {
     throw new Error(`FERRYX_APP_VARIANT must be development or release, not ${variant}`);
   }
-  const { id, name } = VARIANTS[variant];
+  const { id: baseId, name } = VARIANTS[variant];
+  const id = baseId + developmentSuffix(variant);
   return {
     name,
     slug: "ferryx",
     version,
     icon: "./assets/icon.png",
     userInterfaceStyle: "automatic",
-    ios: { bundleIdentifier: id, supportsTablet: true },
+    ios: { bundleIdentifier: id, supportsTablet: true, buildNumber: process.env.FERRYX_IOS_BUILD_NUMBER },
     android: {
       package: id,
       versionCode: versionCode(),
