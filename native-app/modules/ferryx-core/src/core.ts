@@ -1,0 +1,193 @@
+// The typed API of the Rust cores, over the generated bindings that `index.ts` passes in. Nothing
+// here runs the protocol: Rust does the handshake and the encryption.
+
+export type CoreErrorCode =
+  | "MACHINE_KEY_CHANGED"
+  | "HANDSHAKE_FAILED"
+  | "UNAUTHENTICATED"
+  | "UNREACHABLE"
+  | "TIMEOUT"
+  | "INVALID_REQUEST"
+  | "ATTACH_STORE_FAILED"
+  | "ABORTED"
+  | "INTERNAL";
+
+export class FerryxCoreError extends Error {
+  override readonly name = "FerryxCoreError";
+  constructor(readonly code: CoreErrorCode, message: string) {
+    super(message);
+  }
+}
+
+/** Where a tunnel goes and which machine identity it must prove. */
+export interface TunnelParams {
+  machineId: string;
+  sessionId: string;
+  enrollmentEpoch: string;
+  pinnedMachineAttachPublicKey: string;
+  relayOrigin?: string;
+  /** A direct `ws(s)://` route, preferred over the relay. */
+  directWsUrl?: string;
+}
+
+export interface ProbeRequest {
+  origin: string;
+  machineId: string;
+  enrollmentEpoch: string;
+  machineAttachPublicKey: string;
+  timeoutMs: number;
+}
+
+export interface ProvenRoute {
+  rttMs: number;
+  machineAttachPublicKey: string;
+}
+
+export interface OpenOptions {
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+export interface NativeTunnel {
+  read(): Promise<ArrayBuffer | undefined>;
+  write(bytes: ArrayBuffer): Promise<void>;
+  close(): Promise<void>;
+  uniffiDestroy(): void;
+}
+
+/** The transport Rust runs a handshake over when JavaScript owns it (a WebRTC data channel). */
+export interface NativeByteCarrier {
+  receive(): Promise<ArrayBuffer | undefined>;
+  send(bytes: ArrayBuffer): Promise<void>;
+  close(): void;
+}
+
+export interface NativeCore {
+  openTunnel(params: TunnelParams, timeoutMs: number): Promise<NativeTunnel>;
+  openTunnelOver(params: TunnelParams, carrier: NativeByteCarrier, timeoutMs: number): Promise<NativeTunnel>;
+  probeDirectRoute(request: ProbeRequest): Promise<ProvenRoute>;
+  attachPublicKey(): Promise<string>;
+  forgetMachineKey(machineId: string): Promise<void>;
+  x25519(privateKey: ArrayBuffer, publicKey: ArrayBuffer): ArrayBuffer;
+  /** The code of a typed error of the bindings, or null for anything else. */
+  errorCode(error: unknown): CoreErrorCode | null;
+}
+
+/** The bytes of `view` alone; copies only when it is a part of a larger buffer. */
+function exactBuffer(view: Uint8Array): ArrayBuffer {
+  const { buffer, byteOffset, byteLength } = view;
+  if (buffer instanceof ArrayBuffer && byteOffset === 0 && byteLength === buffer.byteLength) return buffer;
+  return view.slice().buffer as ArrayBuffer;
+}
+
+/**
+ * The decrypted byte stream to one machine. `close` may be called at any time and any number of
+ * times; it ends pending reads and writes and frees the native object. Always close a tunnel:
+ * garbage collection is not a way to end one.
+ */
+export interface FerryxTunnel {
+  /** The next bytes; empty once the machine has finished the stream or the tunnel was closed. */
+  read(): Promise<Uint8Array>;
+  write(bytes: Uint8Array): Promise<void>;
+  close(): Promise<void>;
+  readonly isClosed: boolean;
+}
+
+export function createFerryxCore(native: NativeCore) {
+  function typed(error: unknown): FerryxCoreError {
+    if (error instanceof FerryxCoreError) return error;
+    const code = native.errorCode(error);
+    const message = error instanceof Error ? error.message : String(error);
+    return new FerryxCoreError(code ?? "INTERNAL", code ?? message);
+  }
+
+  async function call<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } catch (error) {
+      throw typed(error);
+    }
+  }
+
+  function wrap(handle: NativeTunnel): FerryxTunnel {
+    let ended = false;
+    let closing: Promise<void> | null = null;
+    return {
+      async read() {
+        if (ended || closing) return new Uint8Array(0);
+        try {
+          const bytes = await handle.read();
+          if (bytes === undefined) ended = true;
+          return bytes === undefined ? new Uint8Array(0) : new Uint8Array(bytes);
+        } catch (error) {
+          if (closing) return new Uint8Array(0);
+          ended = true;
+          throw typed(error);
+        }
+      },
+      async write(bytes) {
+        if (closing) throw new FerryxCoreError("UNREACHABLE", "the tunnel is closed");
+        // Taken now: the caller may reuse its buffer while the write waits.
+        const buffer = exactBuffer(bytes);
+        await call(() => handle.write(buffer));
+      },
+      close() {
+        closing ??= call(() => handle.close()).finally(() => handle.uniffiDestroy());
+        return closing;
+      },
+      get isClosed() {
+        return ended || closing !== null;
+      },
+    };
+  }
+
+  /** An abort rejects at once; a tunnel that still opens afterwards is closed. */
+  function open(start: () => Promise<NativeTunnel>, signal?: AbortSignal, abandon?: () => void): Promise<FerryxTunnel> {
+    const aborted = () => new FerryxCoreError("ABORTED", "opening the tunnel was cancelled");
+    if (signal?.aborted) {
+      abandon?.();
+      return Promise.reject(aborted());
+    }
+    return new Promise((resolve, reject) => {
+      let cancelled = false;
+      const onAbort = () => {
+        cancelled = true;
+        abandon?.();
+        reject(aborted());
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      call(start).then(
+        (handle) => {
+          signal?.removeEventListener("abort", onAbort);
+          const tunnel = wrap(handle);
+          if (cancelled) tunnel.close().catch(() => {});
+          else resolve(tunnel);
+        },
+        (error) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  return {
+    openTunnel: (params: TunnelParams, { timeoutMs, signal }: OpenOptions) =>
+      open(() => native.openTunnel(params, timeoutMs), signal),
+    openTunnelOver: (params: TunnelParams, carrier: NativeByteCarrier, { timeoutMs, signal }: OpenOptions) =>
+      // Closing the carrier ends a handshake that is waiting on it.
+      open(() => native.openTunnelOver(params, carrier, timeoutMs), signal, () => carrier.close()),
+    probeDirectRoute: (request: ProbeRequest) => call(() => native.probeDirectRoute(request)),
+    attachPublicKey: () => call(() => native.attachPublicKey()),
+    forgetMachineKey: (machineId: string) => call(() => native.forgetMachineKey(machineId)),
+    x25519(privateKey: Uint8Array, publicKey: Uint8Array): Uint8Array {
+      try {
+        return new Uint8Array(native.x25519(exactBuffer(privateKey), exactBuffer(publicKey)));
+      } catch (error) {
+        throw typed(error);
+      }
+    },
+  };
+}
+
+export type FerryxCore = ReturnType<typeof createFerryxCore>;

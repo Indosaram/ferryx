@@ -1,0 +1,264 @@
+// The device checks of todo 4, run against test-peer/. Every line goes to the console and, through
+// a tunnel, to the peer's log. Never part of an app build.
+import * as Crypto from "expo-crypto";
+import { useEffect, useState } from "react";
+import { Platform, ScrollView, Text } from "react-native";
+import { RTCPeerConnection } from "react-native-webrtc";
+
+import { createTunnelTransport } from "../../../../packages/remote-core/src/tunnelTransport";
+import {
+  negotiateWebRtcCarrier,
+  tunnelOfferSignal,
+  type CreatePeerConnection,
+} from "../../../../packages/remote-core/src/webrtcCarrier";
+import { core, type FerryxTunnel } from "../src";
+import { byteCarrier, nativeDirectProbe, tunnelByteStream, tunnelCryptoPort } from "../src/remoteCore";
+import config from "./config.json";
+
+const MB = 1024 * 1024;
+const TIMEOUT = 15_000;
+const crypto = tunnelCryptoPort({
+  getRandomBytes: (length) => Crypto.getRandomBytes(length),
+  sha1: (data) => Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA1, data as Uint8Array<ArrayBuffer>),
+});
+
+const direct = (machineId = "test-peer", key: string = config.peerKey, port = config.directPort) => ({
+  machineId,
+  sessionId: "direct",
+  enrollmentEpoch: "1",
+  pinnedMachineAttachPublicKey: key,
+  directWsUrl: `ws://127.0.0.1:${port}`,
+});
+const open = (params = direct(), signal?: AbortSignal) => core.openTunnel(params, { timeoutMs: TIMEOUT, signal });
+const text = (value: string) => new TextEncoder().encode(value);
+
+async function readExactly(tunnel: FerryxTunnel, length: number): Promise<Uint8Array> {
+  const bytes = new Uint8Array(length);
+  let have = 0;
+  while (have < length) {
+    const next = await tunnel.read();
+    if (next.length === 0) throw new Error(`the stream ended after ${have} of ${length} bytes`);
+    bytes.set(next, have);
+    have += next.length;
+  }
+  return bytes;
+}
+
+async function roundTrip(tunnel: FerryxTunnel, value: string): Promise<string> {
+  await tunnel.write(text(value));
+  return new TextDecoder().decode(await readExactly(tunnel, text(value).length));
+}
+
+async function sha256(bytes: Uint8Array): Promise<string> {
+  const digest = await Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA256, bytes as Uint8Array<ArrayBuffer>);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** 10 MB up and the same 10 MB back, at once. */
+async function exchange(tunnel: FerryxTunnel): Promise<string> {
+  const payload = new Uint8Array(10 * MB);
+  for (let at = 0; at < payload.length; at += 1) payload[at] = (at * 31 + (at >>> 11)) & 0xff;
+  await tunnel.write(text("ECHO\n"));
+  const started = performance.now();
+  const writing = (async () => {
+    for (let at = 0; at < payload.length; at += 256 * 1024) await tunnel.write(payload.subarray(at, at + 256 * 1024));
+  })();
+  const [echoed] = await Promise.all([readExactly(tunnel, payload.length), writing]);
+  const millis = Math.round(performance.now() - started);
+  const [sent, received] = await Promise.all([sha256(payload), sha256(echoed)]);
+  if (sent !== received) throw new Error(`hash differs: ${sent} ${received}`);
+  return `${payload.length} bytes each way in ${millis} ms, sha256 ${sent}`;
+}
+
+async function codeOf(work: Promise<unknown>): Promise<string> {
+  try {
+    await work;
+    return "no error";
+  } catch (error) {
+    return (error as { code?: string }).code ?? String(error);
+  }
+}
+
+function expect(actual: string, wanted: string): string {
+  if (actual !== wanted) throw new Error(`expected ${wanted}, got ${actual}`);
+  return actual;
+}
+
+async function run(line: (value: string) => void) {
+  const control = await open();
+  const http = createTunnelTransport(tunnelByteStream(control), { crypto });
+  const post = async (path: string, body: string) =>
+    new TextDecoder().decode((await http.fetchLike(path, { method: "POST", body, timeoutMs: 60_000 })).body);
+  const report = async (value: string) => {
+    line(value);
+    await post("/report", value);
+  };
+  let failures = 0;
+  const check = async (name: string, work: () => Promise<string>) => {
+    try {
+      await report(`PASS ${name}: ${await work()}`);
+    } catch (error) {
+      failures += 1;
+      await report(`FAIL ${name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  const sample = async (tag: string) => {
+    const answer = await post("/sample", tag);
+    await report(`SAMPLE ${tag}: ${(JSON.parse(answer) as { sample: string }).sample}`);
+  };
+
+  await check("noise handshake and round trip", async () => {
+    const tunnel = await open();
+    await tunnel.write(text("ECHO\n"));
+    const echoed = await roundTrip(tunnel, "안녕 ferryx");
+    await tunnel.close();
+    return expect(echoed, "안녕 ferryx");
+  });
+  await check("direct probe port", async () => {
+    const answer = await nativeDirectProbe(core)(
+      {
+        origin: `http://127.0.0.1:${config.directPort}`,
+        machineId: "test-peer",
+        enrollmentEpoch: "1",
+        machineAttachPublicKey: config.peerKey,
+        timeoutMs: TIMEOUT,
+      },
+      new AbortController().signal,
+    );
+    return expect(String(answer.ok), "true") + ` ${JSON.stringify(answer)}`;
+  });
+  await check("x25519 refuses a low-order key", async () => {
+    try {
+      core.x25519(crypto.randomBytes(32), new Uint8Array(32));
+    } catch (error) {
+      return (error as Error).message;
+    }
+    throw new Error("accepted");
+  });
+  await check("wrong pin: another key than the pinned one", async () =>
+    expect(await codeOf(open(direct("test-peer", config.wrongKey))), "MACHINE_KEY_CHANGED"),
+  );
+  await check("wrong pin: a machine that does not hold the pinned key", async () =>
+    expect(await codeOf(open(direct("impostor", config.wrongKey, config.impostorPort))), "MACHINE_KEY_CHANGED"),
+  );
+  await check("wrong pin: the real responder cannot open message 1", async () =>
+    expect(await codeOf(open(direct("first-contact", config.wrongKey))), "UNREACHABLE"),
+  );
+  await check("10 MB direct", async () => {
+    const tunnel = await open();
+    const result = await exchange(tunnel);
+    await tunnel.close();
+    return result;
+  });
+
+  const overDataChannel = async () => {
+    const webrtc = await negotiateWebRtcCarrier({
+      iceServers: [],
+      signal: tunnelOfferSignal(http, "qa"),
+      createPeerConnection: ((configuration) =>
+        new RTCPeerConnection(configuration)) as unknown as CreatePeerConnection,
+      random: crypto,
+    });
+    const params = { ...direct(), sessionId: webrtc.sessionId, directWsUrl: undefined };
+    return { webrtc, params };
+  };
+  await check("10 MB over a WebRTC data channel", async () => {
+    const { webrtc, params } = await overDataChannel();
+    const tunnel = await core.openTunnelOver(params, byteCarrier(webrtc.carrier), { timeoutMs: TIMEOUT });
+    const result = await exchange(tunnel);
+    await tunnel.close();
+    return result;
+  });
+
+  await check("20 tunnels and a data channel opening while JavaScript is blocked 5 s", async () => {
+    const { webrtc, params } = await overDataChannel();
+    const opening = Array.from({ length: 20 }, () => open());
+    opening.push(core.openTunnelOver(params, byteCarrier(webrtc.carrier), { timeoutMs: TIMEOUT }));
+    const until = Date.now() + 5_000;
+    while (Date.now() < until) {
+      // Holding the thread is what is under test.
+    }
+    const tunnels = await Promise.all(opening);
+    await Promise.all(
+      tunnels.map(async (tunnel) => {
+        await tunnel.write(text("ECHO\n"));
+        expect(await roundTrip(tunnel, "after"), "after");
+        await tunnel.close();
+      }),
+    );
+    return `${tunnels.length} opened, used and closed`;
+  });
+
+  await check("a tunnel dropped without close", async () => {
+    await (async () => {
+      const dropped = await open();
+      await dropped.write(text("ECHO\n"));
+      await roundTrip(dropped, "dropped");
+    })();
+    const collect = (globalThis as { gc?: () => void }).gc;
+    for (let round = 0; round < 200; round += 1) {
+      // Garbage for Hermes to collect, so that the dropped object's turn comes.
+      Array.from({ length: 1_000 }, () => new Uint8Array(1024));
+      if (round % 20 === 0) await Promise.resolve();
+    }
+    collect?.();
+    const next = await open();
+    await next.write(text("ECHO\n"));
+    const echoed = await roundTrip(next, "alive");
+    await next.close();
+    return `${expect(echoed, "alive")}, gc() ${collect ? "called" : "not available"}`;
+  });
+
+  const cycle = async (index: number) => {
+    if (index % 5 === 0) {
+      // Cancelled while it opens.
+      const abort = new AbortController();
+      const opening = codeOf(open(direct(), abort.signal));
+      abort.abort();
+      expect(await opening, "ABORTED");
+      return;
+    }
+    const tunnel = await open();
+    await tunnel.write(text("ECHO\n"));
+    if (index % 3 === 0) {
+      // Closed under a read that is waiting.
+      const read = tunnel.read();
+      await tunnel.close();
+      expect(String((await read).length), "0");
+    } else {
+      await roundTrip(tunnel, "cycle");
+      await Promise.all([tunnel.close(), tunnel.close()]);
+    }
+    await tunnel.close();
+  };
+  await check("100 open and close cycles, three times", async () => {
+    for (let index = 1; index <= 10; index += 1) await cycle(index);
+    await sample("before");
+    for (let round = 1; round <= 3; round += 1) {
+      for (let index = 1; index <= 100; index += 1) await cycle(index);
+      await sample(`after-${round * 100}`);
+    }
+    return "300 cycles";
+  });
+
+  await report(`DONE ${Platform.OS} failures=${failures}`);
+  await control.close();
+}
+
+export function Checks() {
+  const [lines, setLines] = useState<string[]>(["running"]);
+  useEffect(() => {
+    const line = (value: string) => {
+      console.log(`ferryx-qa ${value}`);
+      setLines((all) => [...all, value]);
+    };
+    run(line).catch((error: unknown) => line(`ABORTED ${error instanceof Error ? error.message : String(error)}`));
+  }, []);
+  return (
+    <ScrollView contentContainerStyle={{ padding: 40 }}>
+      {lines.map((value, index) => (
+        <Text key={index}>{value}</Text>
+      ))}
+    </ScrollView>
+  );
+}

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Builds the release app as the device checks, in a checkout that is thrown away afterwards: it
+# replaces index.ts and widens metro.config.js in place.
+#
+#   qa/build.sh <android|ios-simulator> <peer public key> [build arguments...]
+set -euo pipefail
+platform=${1:?usage: build.sh <android|ios-simulator> <peer key> [arguments...]}
+key=${2:?the public key that \`test-peer keygen\` printed}
+shift 2
+cd "$(dirname "$0")/../../.."
+wrong=$(head -c 32 /dev/urandom | base64)
+printf '{ "peerKey": "%s", "wrongKey": "%s", "directPort": 18970, "impostorPort": 18971 }\n' "$key" "$wrong" \
+  >modules/ferryx-core/qa/config.json
+# The app is only the checks.
+printf '%s\n' 'import { registerRootComponent } from "expo";' \
+  'import { Checks } from "./modules/ferryx-core/qa/checks";' 'registerRootComponent(Checks);' >index.ts
+printf '%s\n' 'module.exports.watchFolders.push(path.join(__dirname, "../packages/remote-core/src"));' >>metro.config.js
+FERRYX_APP_VARIANT=core exec bash scripts/build-release.sh "$platform" "$@"
