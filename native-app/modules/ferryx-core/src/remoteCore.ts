@@ -52,21 +52,24 @@ export function byteCarrier(carrier: TunnelCarrier, maxQueuedBytes = MAX_CARRIER
   const queue: ArrayBuffer[] = [];
   let queuedBytes = 0;
   let closed = false;
-  let waiting: ((bytes: ArrayBuffer | undefined) => void) | null = null;
+  let failure: FerryxCoreError | null = null;
+  let waiting: { resolve(bytes: ArrayBuffer | undefined): void; reject(error: Error): void } | null = null;
   let markOpen: () => void = () => {};
   const opened = new Promise<void>((resolve) => {
     markOpen = resolve;
   });
 
-  const end = () => {
+  const end = (broken?: string) => {
     if (closed) return;
     closed = true;
+    if (broken) failure = new FerryxCoreError("UNREACHABLE", broken);
     markOpen();
-    waiting?.(undefined);
+    if (failure) waiting?.reject(failure);
+    else waiting?.resolve(undefined);
     waiting = null;
   };
-  const close = () => {
-    end();
+  const close = (broken?: string) => {
+    end(broken);
     carrier.close();
   };
 
@@ -75,18 +78,19 @@ export function byteCarrier(carrier: TunnelCarrier, maxQueuedBytes = MAX_CARRIER
     message(data) {
       if (closed) return;
       // The attach channel is binary; text means this is not the peer we think it is.
-      if (typeof data === "string") return close();
+      if (typeof data === "string") return close("the carrier sent text");
       if (waiting) {
-        waiting(data);
+        waiting.resolve(data);
         waiting = null;
         return;
       }
       queuedBytes += data.byteLength;
-      if (queuedBytes > maxQueuedBytes) return close();
+      if (queuedBytes > maxQueuedBytes) return close("the carrier outran the tunnel");
       queue.push(data);
     },
-    error: () => {},
-    close: () => end(),
+    error: (detail) => end(detail),
+    // A closed channel is an end; ICE giving up cuts the stream short.
+    close: (event) => end(event.reason.startsWith("ice_") ? event.reason : undefined),
   });
 
   return {
@@ -96,17 +100,20 @@ export function byteCarrier(carrier: TunnelCarrier, maxQueuedBytes = MAX_CARRIER
         queuedBytes -= next.byteLength;
         return Promise.resolve(next);
       }
+      if (failure) return Promise.reject(failure);
       if (closed) return Promise.resolve(undefined);
-      return new Promise((resolve) => {
-        waiting = resolve;
+      return new Promise((resolve, reject) => {
+        waiting = { resolve, reject };
       });
     },
     async send(bytes) {
       await opened;
-      if (closed) throw new FerryxCoreError("UNREACHABLE", "the carrier is closed");
+      if (closed) throw failure ?? new FerryxCoreError("UNREACHABLE", "the carrier is closed");
       carrier.send(new Uint8Array(bytes));
       await carrier.drain?.();
+      // A close releases the drain; what was waiting there never went out.
+      if (failure) throw failure;
     },
-    close,
+    close: () => close(),
   };
 }

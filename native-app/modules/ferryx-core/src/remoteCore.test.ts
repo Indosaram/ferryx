@@ -42,6 +42,20 @@ test("closing a carrier releases a waiting receive and a send that never saw it 
   await expect(sending).rejects.toBeInstanceOf(FerryxCoreError);
 });
 
+test("ICE giving up rejects, after the bytes that arrived, and a closed channel is an end", async () => {
+  for (const [reason, broken] of [["ice_disconnected", true], ["channel_closed", false]] as const) {
+    const { carrier, events } = fakeCarrier();
+    const bytes = byteCarrier(carrier);
+    events().open();
+    events().message(new ArrayBuffer(1));
+    events().close({ code: 4000, reason, wasClean: false });
+    expect(await bytes.receive()).toHaveProperty("byteLength", 1);
+    if (broken) await expect(bytes.receive()).rejects.toMatchObject({ code: "UNREACHABLE" });
+    else expect(await bytes.receive()).toBeUndefined();
+    await expect(bytes.send(new ArrayBuffer(1))).rejects.toBeInstanceOf(FerryxCoreError);
+  }
+});
+
 test("a carrier that outruns the handshake is closed, not buffered without limit", () => {
   const { carrier, events } = fakeCarrier();
   byteCarrier(carrier, 4);

@@ -86,7 +86,10 @@ function exactBuffer(view: Uint8Array): ArrayBuffer {
  * garbage collection is not a way to end one.
  */
 export interface FerryxTunnel {
-  /** The next bytes; empty once the machine has finished the stream or the tunnel was closed. */
+  /**
+   * The next bytes; empty once the machine has finished the stream or the tunnel was closed. A
+   * stream that broke rejects, on this read and on every later one.
+   */
   read(): Promise<Uint8Array>;
   write(bytes: Uint8Array): Promise<void>;
   close(): Promise<void>;
@@ -111,19 +114,26 @@ export function createFerryxCore(native: NativeCore) {
 
   function wrap(handle: NativeTunnel): FerryxTunnel {
     let ended = false;
+    let failure: FerryxCoreError | null = null;
     let closing: Promise<void> | null = null;
     return {
       async read() {
-        if (ended || closing) return new Uint8Array(0);
+        if (closing) return new Uint8Array(0);
+        if (failure) throw failure;
+        if (ended) return new Uint8Array(0);
+        let bytes: ArrayBuffer | undefined;
         try {
-          const bytes = await handle.read();
-          if (bytes === undefined) ended = true;
-          return bytes === undefined ? new Uint8Array(0) : new Uint8Array(bytes);
+          bytes = await handle.read();
         } catch (error) {
           if (closing) return new Uint8Array(0);
-          ended = true;
-          throw typed(error);
+          failure ??= typed(error);
+          throw failure;
         }
+        if (bytes !== undefined) return new Uint8Array(bytes);
+        // An end that arrives after another read failed is not the machine finishing the stream.
+        if (failure) throw failure;
+        ended = true;
+        return new Uint8Array(0);
       },
       async write(bytes) {
         if (closing) throw new FerryxCoreError("UNREACHABLE", "the tunnel is closed");
@@ -136,7 +146,7 @@ export function createFerryxCore(native: NativeCore) {
         return closing;
       },
       get isClosed() {
-        return ended || closing !== null;
+        return ended || failure !== null || closing !== null;
       },
     };
   }

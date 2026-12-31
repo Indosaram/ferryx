@@ -65,6 +65,18 @@ test("the end of the stream reads as no bytes and closes the tunnel for reuse", 
   expect(tunnel.isClosed).toBe(true);
 });
 
+test("a stream that broke never reads as finished", async () => {
+  const { tunnel, reads } = await opened();
+  const first = tunnel.read();
+  const second = tunnel.read();
+  reads[0]!.reject(new NativeRefusal("broken"));
+  await expect(first).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
+  reads[1]!.resolve(undefined);
+  await expect(second).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
+  await expect(tunnel.read()).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
+  expect(tunnel.isClosed).toBe(true);
+});
+
 test("a write of part of a buffer sends that part alone", async () => {
   const { tunnel, written } = await opened();
   await tunnel.write(new Uint8Array([1, 2, 3, 4]).subarray(1, 3));
