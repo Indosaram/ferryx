@@ -144,8 +144,7 @@ fn a_child_of_the_bot_gets_the_facts(home: &Path) {
             "-c".into(),
             r#"printf '%s|%s|%s' "$HOME" "$TMPDIR" "$SLACK_BOT_TOKEN""#.into(),
         ],
-        cwd: None,
-        timeout_secs: None,
+        ..Default::default()
     };
     let click = ferryx_hub::chat::buttons::ButtonClick {
         namespace: "n".into(),

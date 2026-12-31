@@ -24,13 +24,37 @@ pub struct ButtonClick {
     pub token: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ButtonActionConfig {
     pub command: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// What the card says once an action succeeded. Declaring it lets the hub edit the card.
+    #[serde(default)]
+    pub done_labels: Option<HashMap<String, String>>,
+    /// Actions that leave the card's buttons in place when they succeed.
+    #[serde(default)]
+    pub nonterminal_actions: Vec<String>,
+    /// The command edits its own card, so the hub leaves that card alone.
+    #[serde(default)]
+    pub updates_own_card: bool,
+}
+
+/// How the hub marks the clicked card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardStatus {
+    pub done_label: String,
+    /// Success uses up the card, so its buttons go away.
+    pub terminal: bool,
+}
+
+/// What one click came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClickReply {
+    pub text: String,
+    pub success: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +130,35 @@ pub fn load_button_action(path: &Path, namespace: &str) -> Result<Option<ButtonA
         .filter(|config| !config.command.is_empty()))
 }
 
+/// How to mark the card of this click, or `None` when its command does not leave that to the hub.
+pub fn card_status(payload: &Value, actions_path: &Path) -> Result<Option<CardStatus>> {
+    let Some(click) = payload
+        .pointer("/actions/0")
+        .and_then(button_value)
+        .and_then(parse_button_custom_id)
+    else {
+        return Ok(None);
+    };
+    let Some(config) = load_button_action(actions_path, &click.namespace)? else {
+        return Ok(None);
+    };
+    let Some(labels) = config
+        .done_labels
+        .as_ref()
+        .filter(|_| !config.updates_own_card)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(CardStatus {
+        done_label: labels
+            .get(&click.action)
+            .cloned()
+            .unwrap_or_else(|| crate::locale::text("✓ 완료", "✓ Done")),
+        // A preview is read-only: it never uses up the publish and pass buttons beside it.
+        terminal: click.action != "preview" && !config.nonterminal_actions.contains(&click.action),
+    }))
+}
+
 pub async fn run_button_action(
     config: &ButtonActionConfig,
     click: &ButtonClick,
@@ -164,7 +217,7 @@ pub async fn run_button_clicks(
     payload: &Value,
     admission: &crate::config::SlackAdmission,
     actions_path: &Path,
-) -> Result<Vec<String>> {
+) -> Result<Vec<ClickReply>> {
     if payload.get("type").and_then(Value::as_str) != Some("block_actions") {
         return Ok(Vec::new());
     }
@@ -189,7 +242,7 @@ pub async fn run_button_clicks(
         .or_else(|| payload.pointer("/message/ts"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let mut lines = Vec::new();
+    let mut replies = Vec::new();
     let actions = payload
         .get("actions")
         .and_then(Value::as_array)
@@ -205,10 +258,14 @@ pub async fn run_button_clicks(
         };
         let Some(config) = load_button_action(actions_path, &click.namespace)? else {
             let namespace = &click.namespace;
-            lines.push(if crate::locale::current().is_korean() {
+            let text = if crate::locale::current().is_korean() {
                 format!("`{namespace}` 버튼 동작이 설정되어 있지 않습니다.")
             } else {
                 format!("No action is configured for the `{namespace}` button.")
+            };
+            replies.push(ClickReply {
+                text,
+                success: false,
             });
             continue;
         };
@@ -219,9 +276,12 @@ pub async fn run_button_clicks(
             ("OMON_BUTTON_PLATFORM".into(), "slack".into()),
         ];
         let outcome = run_button_action(&config, &click, &extra).await?;
-        lines.push(outcome_text(&click.action, &outcome));
+        replies.push(ClickReply {
+            text: outcome_text(&click.action, &outcome),
+            success: outcome.success,
+        });
     }
-    Ok(lines)
+    Ok(replies)
 }
 
 /// Longest reply shown for one click; Slack ephemeral text stays readable well under its own limit.
@@ -311,8 +371,14 @@ mod tests {
             crate::config::SlackAdmission::from_settings(owner, list, all)
         };
         let limited = admission(Some("UOWNER"), Some("UMEMBER"), None);
-        let lines = run_button_clicks(&payload, &limited, &path).await.unwrap();
-        assert_eq!(lines, vec!["okpublish\n86".to_owned()]);
+        let replies = run_button_clicks(&payload, &limited, &path).await.unwrap();
+        assert_eq!(
+            replies,
+            vec![ClickReply {
+                text: "okpublish\n86".to_owned(),
+                success: true,
+            }]
+        );
         // A listed member may press it as well.
         let mut member = payload.clone();
         member["user"]["id"] = serde_json::json!("UMEMBER");

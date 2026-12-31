@@ -683,30 +683,17 @@ async fn apply_interactive(
         }
         Ok(None) => {
             if crate::chat::buttons::payload_has_button(&payload) {
-                match crate::chat::buttons::run_button_clicks(
-                    &payload,
-                    &crate::config::slack_admission(Some(owner_id)),
-                    &crate::chat::buttons::button_actions_path(),
-                )
-                .await
-                {
-                    Ok(lines) => {
-                        let text = if lines.is_empty() {
-                            crate::locale::text("완료했습니다.", "Done.")
-                        } else {
-                            lines.join("\n")
-                        };
-                        let _ = post_ephemeral(&target, &user, &text).await;
-                        log_interactive(&user, "button", "", "");
-                        Ok(SlackFrame::Ignore)
-                    }
-                    Err(error) => {
-                        let message = error.to_string();
-                        let _ = post_ephemeral(&target, &user, &message).await;
-                        log_interactive(&user, "button_failed", "", &message);
-                        Ok(SlackFrame::Ignore)
-                    }
-                }
+                let admission = crate::config::slack_admission(Some(owner_id));
+                let actions_path = crate::chat::buttons::button_actions_path();
+                let run = async move {
+                    apply_button_click(&payload, &user, &target, &admission, &actions_path).await;
+                };
+                // A publish takes minutes; the socket keeps reading other frames meanwhile.
+                #[cfg(feature = "hub-slack")]
+                spawn_carrying_test_api(run);
+                #[cfg(not(feature = "hub-slack"))]
+                run.await;
+                Ok(SlackFrame::Ignore)
             } else {
                 log_interactive(&user, "ignored", "", "");
                 Ok(SlackFrame::Ignore)
@@ -755,6 +742,97 @@ async fn apply_interactive(
                 }
             }
         }
+    }
+}
+
+/// Runs the clicked button's command. The person gets its result privately, and a card the hub may
+/// edit shows the run and then its result, so the channel keeps a record of it.
+async fn apply_button_click(
+    payload: &Value,
+    user: &str,
+    target: &ClickTarget,
+    admission: &crate::config::SlackAdmission,
+    actions_path: &std::path::Path,
+) {
+    let card = if admission.admits(user) {
+        // An unreadable actions file is reported by the run below.
+        crate::chat::buttons::card_status(payload, actions_path)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    if card.is_some() {
+        let running = crate::locale::text("처리 중…", "running…");
+        let line = format!("⏳ {} {running} — <@{user}>", target.option_label);
+        update_button_card(target, &line, false).await;
+    }
+    let (text, success) =
+        match crate::chat::buttons::run_button_clicks(payload, admission, actions_path).await {
+            Ok(replies) if replies.is_empty() => {
+                (crate::locale::text("완료했습니다.", "Done."), true)
+            }
+            Ok(replies) => (
+                replies
+                    .iter()
+                    .map(|reply| reply.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                replies.iter().all(|reply| reply.success),
+            ),
+            Err(error) => (error.to_string(), false),
+        };
+    if let Some(card) = card {
+        let headline = if success {
+            card.done_label
+        } else {
+            let failed = crate::locale::text("실패", "failed");
+            format!("⚠️ {} {failed}", target.option_label)
+        };
+        let line = format!("{headline} — <@{user}>\n{text}");
+        update_button_card(target, &line, !(success && card.terminal)).await;
+    }
+    let _ = post_ephemeral(target, user, &text).await;
+    if success {
+        log_interactive(user, "button", "", "");
+    } else {
+        log_interactive(user, "button_failed", "", &text);
+    }
+}
+
+const BUTTON_STATUS_BLOCK: &str = "ferryx_button_status";
+
+/// The clicked card with `line` as its only status line, with or without its buttons.
+fn button_card_blocks(message: &Value, line: &str, keep_buttons: bool) -> Value {
+    let mut blocks: Vec<Value> = message
+        .get("blocks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|block| block["block_id"] != BUTTON_STATUS_BLOCK)
+        .filter(|block| keep_buttons || block["type"] != "actions")
+        .cloned()
+        .collect();
+    blocks.push(json!({
+        "type": "context",
+        "block_id": BUTTON_STATUS_BLOCK,
+        "elements": [{"type": "mrkdwn", "text": line}],
+    }));
+    Value::Array(blocks)
+}
+
+async fn update_button_card(target: &ClickTarget, line: &str, keep_buttons: bool) {
+    if target.channel_id.is_empty() || target.message_ts.is_empty() {
+        return;
+    }
+    let body = json!({
+        "channel": target.channel_id,
+        "ts": target.message_ts,
+        "text": target.message.get("text").and_then(Value::as_str).unwrap_or(line),
+        "blocks": button_card_blocks(&target.message, line, keep_buttons),
+    });
+    if let Err(error) = slack_web("chat.update", body).await {
+        tracing::warn!(%error, "slack button card update failed");
     }
 }
 
@@ -2739,6 +2817,108 @@ mod tests {
                 },
             )
             .await;
+    }
+
+    /// Clicks `action` on a digest card whose commands are `actions`; returns the Slack calls made.
+    #[cfg(feature = "hub-slack")]
+    async fn click_digest_button(actions: Value, action: &str) -> Vec<(String, Value)> {
+        let (port, log) = serve_slack_api().await;
+        let path = std::env::temp_dir().join(format!("ferryx-digest-buttons-{port}.json"));
+        std::fs::write(&path, actions.to_string()).unwrap();
+        let payload = json!({
+            "type": "block_actions",
+            "user": {"id": "UOWNER"},
+            "channel": {"id": "CDIGEST"},
+            "message": {
+                "ts": "1.0",
+                "text": "digest",
+                "blocks": [
+                    {"type": "section", "text": {"type": "mrkdwn", "text": "digest"}},
+                    {"type": "actions", "block_id": "buttons", "elements": [{"type": "button"}]},
+                    {"type": "context", "block_id": BUTTON_STATUS_BLOCK, "elements": []}
+                ]
+            },
+            "actions": [{
+                "value": format!("omon:btn:content-intel:{action}:86"),
+                "text": {"type": "plain_text", "text": "발행"}
+            }]
+        });
+        let admission = crate::config::SlackAdmission::from_settings(Some("UOWNER"), None, None);
+        SLACK_API_TEST
+            .scope(
+                (format!("http://127.0.0.1:{port}"), "xoxb-test".into()),
+                apply_button_click(
+                    &payload,
+                    "UOWNER",
+                    &click_target(&payload, None),
+                    &admission,
+                    &path,
+                ),
+            )
+            .await;
+        std::fs::remove_file(&path).unwrap();
+        let recorded = log.lock().expect("log").clone();
+        recorded
+    }
+
+    /// The card's status line, and whether its buttons are still there.
+    #[cfg(feature = "hub-slack")]
+    fn card_state(update: &Value) -> (String, bool) {
+        assert_eq!(update["text"], "digest");
+        let blocks = update["blocks"].as_array().unwrap();
+        let status: Vec<_> = blocks
+            .iter()
+            .filter(|block| block["block_id"] == BUTTON_STATUS_BLOCK)
+            .collect();
+        assert_eq!(status.len(), 1, "{blocks:?}");
+        (
+            status[0]["elements"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            blocks.iter().any(|block| block["type"] == "actions"),
+        )
+    }
+
+    #[cfg(feature = "hub-slack")]
+    #[tokio::test]
+    async fn a_button_card_shows_the_run_and_then_its_result() {
+        let labels = json!({"publish": "✓ 발행됨", "preview": "✓ 확인"});
+        // (command, action, result headline, result text, buttons kept)
+        for (command, action, headline, text, kept) in [
+            ("echo", "publish", "✓ 발행됨", "publish 86", false),
+            ("echo", "preview", "✓ 확인", "preview 86", true),
+            ("false", "publish", "⚠️ 발행 실패", "exit 1", true),
+        ] {
+            let actions = json!({"content-intel": {"command": [command], "done_labels": labels}});
+            let recorded = click_digest_button(actions, action).await;
+            let updates = calls_named(&recorded, "chat.update");
+            assert_eq!(updates.len(), 2, "{recorded:?}");
+            let (running, running_buttons) = card_state(updates[0]);
+            assert!(running.starts_with("⏳ 발행"), "{running}");
+            assert!(!running_buttons, "a running card cannot be pressed again");
+            let (result, buttons) = card_state(updates[1]);
+            assert!(result.starts_with(headline), "{result}");
+            assert!(result.contains(text), "{result}");
+            assert_eq!(buttons, kept, "{command} {action}");
+            assert_eq!(calls_named(&recorded, "chat.postEphemeral").len(), 1);
+        }
+    }
+
+    #[cfg(feature = "hub-slack")]
+    #[tokio::test]
+    async fn a_card_its_command_edits_is_left_alone() {
+        for config in [
+            json!({"command": ["echo"]}),
+            json!({"command": ["echo"], "done_labels": {}, "updates_own_card": true}),
+        ] {
+            let recorded = click_digest_button(json!({"content-intel": config}), "publish").await;
+            assert!(
+                calls_named(&recorded, "chat.update").is_empty(),
+                "{recorded:?}"
+            );
+            assert_eq!(calls_named(&recorded, "chat.postEphemeral").len(), 1);
+        }
     }
 
     /// An approval card left in a shared channel is answered only in the app or the DM: the
