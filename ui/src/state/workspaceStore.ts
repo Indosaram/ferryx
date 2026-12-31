@@ -74,7 +74,9 @@ import {
   isTerminalTab,
   worktreeIdentity,
 } from "../lib/types";
-import { declaredLaneLifecycleTransport, foldTabPin, importLocalWorktreeOrderOnce, isLaneLifecycleModel, LANE_LIFECYCLE_UNDO_MS, listedLaneIdentity, QUALIFIED_LANE_KEY_FORMAT, worktreeLifecycleIdentity, type LaneLifecycleAction, type LaneLifecycleModel, type LaneLifecycleState, type LaneOwner, type LaneOwnerOf, type LanePullRequestView, type ListedLaneIdentity } from "../lib/sidebarPersistence";
+import { declaredLaneLifecycleTransport, foldTabPin, importLocalWorktreeOrderOnce, isLaneLifecycleModel, LANE_LIFECYCLE_UNDO_MS, listedLaneIdentity, loadWorktreeOrder, localWorktreeOrderImported, persistLaneOrder, persistWorktreeOrder, persistWorktreeOrderFallback, QUALIFIED_LANE_KEY_FORMAT, subscribeSidebarPersistence, worktreeLifecycleIdentity, type LaneLifecycleAction, type LaneLifecycleModel, type LaneLifecycleState, type LaneOwner, type LaneOwnerOf, type LanePullRequestView, type ListedLaneIdentity, type WorktreeOrder } from "../lib/sidebarPersistence";
+import { classifyWorktreeOrderError, clearRejectedWorktreeOrderOutboxEntry, createOutboxEntry, loadWorktreeOrderOutbox, projectOutboxEntry, readWorktreeOrderOutboxEntry, removeWorktreeOrderOutboxEntryIfMatches, subscribeWorktreeOrderOutbox, updateWorktreeOrderOutboxEntryIfMatches, withWorktreeOrderFlushLock, writeWorktreeOrderOutboxEntry, type PendingWorktreeOrderEntry, type WorktreeOrderOutboxMap, type WorktreeReorderIntent } from "../lib/worktreeOrderOutbox";
+import { deduplicateSidebarProjects } from "../components/sidebar/sidebarDedup";
 import { laneOwnerLookup, laneOwnersOf, selfMachineId as defaultSelfMachineId } from "../lib/accountProjectIdentity";
 import { ACCOUNT_SESSION_CHANGED_EVENT, getStoredAccountSessionToken } from "../remote/accountSession";
 import { isPrimaryWindow } from "../lib/windowIdentity";
@@ -914,12 +916,20 @@ export type WorkspaceState = {
    */
   laneLifecycle?: Record<string, LaneLifecycleState>;
   laneRevisions?: Record<string, number>;
+  /** Revisions of archived rows from `model.archived` (tracked separately so archived rows neither freeze live section order nor lose their expectedRevision on Reactivate). */
+  laneArchivedRevisions?: Record<string, number>;
+  /** Aggregate model revision from `LaneLifecycleModel.revision`, used to guard complete snapshots against out-of-order regression. */
+  laneModelRevision?: number;
   /** Read-only PR observations from the same lifecycle response, keyed by worktree key. */
   lanePullRequests?: Record<string, LanePullRequestView | null>;
   /** The per-worktree pin set folded from `SET_TAB_PINNED`, keyed like `laneLifecycle`. */
   lanePinnedTabs?: Record<string, string[]>;
   /** The server-owned section order (`workspaceId -> lifecycle keys`) the sidebar renders by. */
   laneOrder?: Record<string, string[]>;
+  /** App-global durable outbox of pending/retrying/rejected worktree reorder writes, keyed by groupId. */
+  laneOrderOutbox?: WorktreeOrderOutboxMap;
+  /** App-global local fallback worktree order (before one-time server import or when hub IPC is absent). */
+  localWorktreeOrder?: WorktreeOrder;
   /**
    * The holder's lane key format: 2 once a lane answer or `panel.lanes` frame carried
    * `keyFormat: 2`. Rows are rendered, looked up and written under machine-qualified keys and
@@ -1093,7 +1103,25 @@ export type WorkspaceAction =
   | { type: "RENAME_TAB"; tabId: string; label: string }
   | { type: "SET_REMOTE_BROWSER_TITLE"; hostId: string; browserId: string; title: string }
   | { type: "SET_TAB_PINNED"; tabId: string; pinned: boolean }
-  | { type: "SET_LANE_LIFECYCLE_MODEL"; rows: Record<string, LaneLifecycleState>; pinnedTabs: Record<string, string[]>; order: Record<string, string[]>; pullRequests?: Record<string, LanePullRequestView | null>; revisions?: Record<string, number>; frameRevisions?: Record<string, number>; keyFormat?: number }
+  | {
+      type: "SET_LANE_LIFECYCLE_MODEL";
+      rows: Record<string, LaneLifecycleState>;
+      pinnedTabs: Record<string, string[]>;
+      order: Record<string, string[]>;
+      pullRequests?: Record<string, LanePullRequestView | null>;
+      revisions?: Record<string, number>;
+      archivedRevisions?: Record<string, number>;
+      hasArchivedList?: boolean;
+      modelRevision?: number;
+      completeSnapshot?: boolean;
+      fromReconcile?: boolean;
+      projectedSectionsByGroup?: Record<string, string>;
+      frameRevisions?: Record<string, number>;
+      keyFormat?: number;
+      clearRejectedSections?: boolean;
+    }
+  | { type: "SET_WORKTREE_ORDER_OUTBOX"; outbox: WorktreeOrderOutboxMap }
+  | { type: "SET_LOCAL_WORKTREE_ORDER"; order: WorktreeOrder }
   | { type: "SET_LANE_OWNERS"; owners: Record<string, LaneOwner> | undefined }
   | { type: "SET_LANE_HOLDER_UNREACHABLE"; unreachable: boolean }
   | { type: "BEGIN_LANE_LIFECYCLE"; pending: PendingLaneLifecycle }
@@ -3894,9 +3922,16 @@ function useWorkspaceStoreCore({
    * one a 409 the client re-reads instead of a silently lost update.
    */
   const laneRevisionsRef = useRef<Record<string, number>>({});
+  const laneArchivedRevisionsRef = useRef<Record<string, number>>({});
   const laneFrameRevisionRef = useRef(0);
   const laneFrameRowsRef = useRef<Record<string, number>>({});
   const laneReadErrorNotifiedRef = useRef(false);
+  const laneOrderWritesRef = useRef(new Map<string, Promise<void>>());
+  const laneInitialReadSettledRef = useRef(false);
+  const laneInitialReadPromiseRef = useRef<Promise<void> | null>(null);
+  const laneOrderEverAnsweredRef = useRef(false);
+  const laneLastRefreshOkRef = useRef(false);
+  const flushPendingOrdersRef = useRef<() => void>(() => undefined);
   // Listings still waiting for an answer, the sequence number of the last one sent, and of the
   // newest one the holder answered: a refusal from a listing older than that is stale.
   const laneListingsInFlightRef = useRef(0);
@@ -3938,11 +3973,33 @@ function useWorkspaceStoreCore({
     return Object.keys(found).length > 0 ? found : undefined;
   }, []);
 
-  const applyLaneLifecycleModel = useCallback((model: LaneLifecycleModel, fromRead = false) => {
+  const currentProjectGroups = useCallback(() => {
+    const deduped = deduplicateSidebarProjects(
+      [...laneListingRef.current.registeredProjects],
+      getCachedSshHosts() ?? [],
+      remoteHostStore.getState(),
+    );
+    return groupProjects(deduped);
+  }, []);
+
+  const effectiveLifecycleForOutbox = useCallback((current: WorkspaceState): Record<string, LaneLifecycleState> | undefined => {
+    const base = current.laneLifecycle;
+    const pending = current.lanePending;
+    if (!pending || Object.keys(pending).length === 0) return base;
+    const merged: Record<string, LaneLifecycleState> = { ...(base ?? {}) };
+    for (const [key, entry] of Object.entries(pending)) {
+      const next = pendingLaneLifecycleState(entry);
+      if (next) merged[key] = next;
+    }
+    return merged;
+  }, []);
+
+  const applyLaneLifecycleModel = useCallback((model: LaneLifecycleModel, fromRead = false, fromReconcile = false) => {
     const rows: Record<string, LaneLifecycleState> = {};
     const pinnedTabs: Record<string, string[]> = {};
     const pullRequests: Record<string, LanePullRequestView | null> = {};
     const revisions: Record<string, number> = {};
+    const archivedRevisions: Record<string, number> = {};
     const order: Record<string, string[]> = {};
     for (const section of model.sections) {
       order[section.workspaceId] = section.rows.map((row) => row.worktreeKey);
@@ -3953,15 +4010,59 @@ function useWorkspaceStoreCore({
         if (row.pinnedTabs.length > 0) pinnedTabs[row.worktreeKey] = row.pinnedTabs;
       }
     }
-    dispatch({ type: "SET_LANE_LIFECYCLE_MODEL", rows, pinnedTabs, order, pullRequests, revisions,
+    for (const row of model.archived ?? []) {
+      archivedRevisions[row.worktreeKey] = row.revision;
+    }
+    laneOrderEverAnsweredRef.current = true;
+    const rejectedBefore: Record<string, string> = {};
+    const projectedSectionsByGroup: Record<string, string> = {};
+    const storedOutbox = loadWorktreeOrderOutbox();
+    if (Object.keys(storedOutbox).length > 0) {
+      const groups = currentProjectGroups();
+      const ownerOf = renderedLaneOwnerOf({
+        laneKeyFormat: model.keyFormat === QUALIFIED_LANE_KEY_FORMAT ? QUALIFIED_LANE_KEY_FORMAT : stateRef.current.laneKeyFormat,
+        laneOwners: stateRef.current.laneOwners,
+      });
+      for (const [groupId, entry] of Object.entries(storedOutbox)) {
+        if (entry.status !== "rejected") continue;
+        rejectedBefore[groupId] = entry.writeId;
+        const projected = projectOutboxEntry(entry, groups, ownerOf);
+        projectedSectionsByGroup[groupId] = projected.sectionId;
+      }
+    }
+    dispatch({
+      type: "SET_LANE_LIFECYCLE_MODEL",
+      rows,
+      pinnedTabs,
+      order,
+      pullRequests,
+      revisions,
+      ...(Object.keys(archivedRevisions).length > 0 ? { archivedRevisions } : {}),
+      hasArchivedList: model.archived !== undefined,
+      modelRevision: model.revision,
+      completeSnapshot: true,
+      fromReconcile,
+      ...(Object.keys(projectedSectionsByGroup).length > 0 ? { projectedSectionsByGroup } : {}),
       ...(model.keyFormat !== undefined ? { keyFormat: model.keyFormat } : {}),
       ...(fromRead ? { frameRevisions: { ...laneFrameRowsRef.current } } : {}),
+      clearRejectedSections: true,
     });
+    // Only remove rejected entries from localStorage that the reducer actually cleared on an
+    // accepted (non-regressed) section update, keeping React state and storage in exact sync.
+    const outboxAfter = stateRef.current.laneOrderOutbox;
+    for (const [groupId, writeId] of Object.entries(rejectedBefore)) {
+      const remaining = outboxAfter?.[groupId];
+      if (!remaining || remaining.writeId !== writeId) {
+        clearRejectedWorktreeOrderOutboxEntry(groupId);
+      }
+    }
     laneRevisionsRef.current = stateRef.current.laneRevisions ?? {};
-  }, [dispatch]);
+    laneArchivedRevisionsRef.current = stateRef.current.laneArchivedRevisions ?? {};
+  }, [currentProjectGroups, dispatch]);
 
   // Use the existing owner panel channel, independently of whether its panel is visible.
   // Subscribe before the first read; a full row frame needs no refetch and wins a raced read.
+  const refreshLaneLifecyclesRef = useRef<() => Promise<void>>(async () => undefined);
   useEffect(() => {
     const subscribe = optionalTauriFn("onSupervisorPanelEvent") as typeof tauriIpc.onSupervisorPanelEvent | undefined;
     if (!subscribe) return;
@@ -3975,7 +4076,23 @@ function useWorkspaceStoreCore({
           laneFrameRowsRef.current[row.worktreeKey] = Math.max(laneFrameRowsRef.current[row.worktreeKey] ?? -Infinity, row.revision);
         }
       }
-      applyLaneLifecycleModel(event.model);
+      for (const row of event.model.archived ?? []) {
+        laneFrameRowsRef.current[row.worktreeKey] = Math.max(laneFrameRowsRef.current[row.worktreeKey] ?? -Infinity, row.revision);
+      }
+      applyLaneLifecycleModel(event.model, false, false);
+      if (laneListingsInFlightRef.current > 0) return;
+      const hasPendingOutbox = Object.values(loadWorktreeOrderOutbox()).some(
+        (entry) => entry.status === "pending" || entry.status === "retrying",
+      );
+      if (!hasPendingOutbox) return;
+      if (
+        event.model.keyFormat === QUALIFIED_LANE_KEY_FORMAT &&
+        !stateRef.current.laneOwners
+      ) {
+        void refreshLaneLifecyclesRef.current();
+        return;
+      }
+      flushPendingOrdersRef.current();
     }).then((stop) => {
       if (disposed) stop();
       else unlisten = stop;
@@ -3990,6 +4107,7 @@ function useWorkspaceStoreCore({
     const transport = declaredLaneLifecycleTransport();
     if (!transport) {
       // No lifecycle endpoint means no holder to be out of step with.
+      laneLastRefreshOkRef.current = true;
       dispatch({ type: "SET_LANE_HOLDER_UNREACHABLE", unreachable: false });
       return;
     }
@@ -4008,6 +4126,7 @@ function useWorkspaceStoreCore({
       const listing = laneListingRef.current;
       const identities = renderedLaneIdentities({ ...stateRef.current, laneOwners: owners }, listing.registeredProjects, listing.inactiveProjectWorktrees);
       const frameRevision = laneFrameRevisionRef.current;
+      const usedReconcile = Boolean(transport.reconcileIdentities);
       const model = await withTimeout(
         transport.reconcileIdentities ? transport.reconcileIdentities(identities) : transport.read(),
         LANE_LISTING_TIMEOUT_MS,
@@ -4015,13 +4134,18 @@ function useWorkspaceStoreCore({
       );
       laneListingAnsweredRef.current = Math.max(laneListingAnsweredRef.current, sequence);
       laneReadErrorNotifiedRef.current = false;
+      laneLastRefreshOkRef.current = true;
       // The owners take effect together with the answer to the listing that carried them, so a row
       // never renders under a canonical key before the hub has copied its legacy state there.
       if (JSON.stringify(stateRef.current.laneOwners ?? null) !== JSON.stringify(owners ?? null)) {
         dispatch({ type: "SET_LANE_OWNERS", owners });
       }
-      if (frameRevision === laneFrameRevisionRef.current) applyLaneLifecycleModel(model, true);
+      if (frameRevision === laneFrameRevisionRef.current) applyLaneLifecycleModel(model, true, usedReconcile);
+      laneInitialReadSettledRef.current = true;
+      flushPendingOrdersRef.current();
     } catch (error) {
+      laneInitialReadSettledRef.current = true;
+      laneLastRefreshOkRef.current = false;
       // A listing that never answers is given up, so the holder retry is not held by it; the state
       // stays as it was and the next listing tries again.
       if (error instanceof TimeoutError) {
@@ -4067,9 +4191,13 @@ function useWorkspaceStoreCore({
       const pending = stateRef.current.lanePending?.[worktreeKey];
       if (!pending) return;
       // A drag inside the undo window moves the row's revision without changing its state.
-      const { laneLifecycle, laneRevisions } = stateRef.current;
-      const expectedRevision = (laneLifecycle?.[worktreeKey] ?? "active") === (pending.previous ?? "active")
-        ? laneRevisions?.[worktreeKey] ?? pending.previousRevision
+      const { laneLifecycle, laneRevisions, laneArchivedRevisions } = stateRef.current;
+      const currentRev = Math.max(
+        laneRevisions?.[worktreeKey] ?? -Infinity,
+        laneArchivedRevisions?.[worktreeKey] ?? -Infinity,
+      );
+      const expectedRevision = (laneLifecycle?.[worktreeKey] ?? "active") === (pending.previous ?? "active") && currentRev > -Infinity
+        ? currentRev
         : pending.previousRevision;
       const transport = declaredLaneLifecycleTransport();
       if (!transport) {
@@ -4086,6 +4214,7 @@ function useWorkspaceStoreCore({
           until: pending.until ?? null,
           expectedRevision,
         });
+        laneFrameRevisionRef.current += 1;
         dispatch({
           type: "COMMIT_LANE_LIFECYCLE",
           worktreeKey,
@@ -4095,6 +4224,7 @@ function useWorkspaceStoreCore({
           ...(row.pinnedTabs.length > 0 ? { pinnedTabs: row.pinnedTabs } : {}),
         });
         laneRevisionsRef.current = stateRef.current.laneRevisions ?? {};
+        laneArchivedRevisionsRef.current = stateRef.current.laneArchivedRevisions ?? {};
       } catch (error) {
         console.error("Lane lifecycle write failed.", error);
         toastError(
@@ -4125,7 +4255,10 @@ function useWorkspaceStoreCore({
       const pending: PendingLaneLifecycle = {
         ...request,
         previous,
-        previousRevision: laneRevisionsRef.current[worktreeKey] ?? 0,
+        previousRevision: Math.max(
+          laneRevisionsRef.current[worktreeKey] ?? 0,
+          laneArchivedRevisionsRef.current[worktreeKey] ?? 0,
+        ),
         expiresAt: Date.now() + LANE_LIFECYCLE_UNDO_MS,
       };
       dispatch({ type: "BEGIN_LANE_LIFECYCLE", pending });
@@ -4153,43 +4286,258 @@ function useWorkspaceStoreCore({
     [dispatch],
   );
 
+  const syncOutboxState = useCallback(() => {
+    dispatch({ type: "SET_WORKTREE_ORDER_OUTBOX", outbox: loadWorktreeOrderOutbox() });
+  }, [dispatch]);
+
+  const flushGroupOutbox = useCallback(async (groupId: string, waitForInitialRead: boolean): Promise<void> => {
+    const transport = declaredLaneLifecycleTransport();
+    if (!transport) return;
+    if (waitForInitialRead && !laneInitialReadSettledRef.current && laneInitialReadPromiseRef.current) {
+      await settledWithin(laneInitialReadPromiseRef.current, LANE_LISTING_TIMEOUT_MS);
+    }
+    while (true) {
+      const entry = readWorktreeOrderOutboxEntry(groupId);
+      if (!entry || entry.status === "rejected") return;
+      try {
+        if (!localWorktreeOrderImported()) {
+          await importLocalWorktreeOrderOnce(transport);
+        }
+        const projected = projectOutboxEntry(
+          entry,
+          currentProjectGroups(),
+          renderedLaneOwnerOf(stateRef.current),
+          effectiveLifecycleForOutbox(stateRef.current),
+        );
+        if (projected.keys.length === 0) {
+          removeWorktreeOrderOutboxEntryIfMatches(groupId, entry.writeId);
+          syncOutboxState();
+          return;
+        }
+        const returnedModel = await persistLaneOrder(projected.sectionId, projected.keys, transport);
+        laneOrderEverAnsweredRef.current = true;
+        // Commit the authoritative server order BEFORE removing the outbox overlay so Sidebar,
+        // Cmd+1..9, and DesktopSidebarPublisher never flicker back to the pre-drag order.
+        let modelSynced = false;
+        if (returnedModel) {
+          applyLaneLifecycleModel(returnedModel, false, true);
+          modelSynced = true;
+        } else {
+          await refreshLaneLifecycles();
+          modelSynced = laneLastRefreshOkRef.current;
+        }
+        if (!modelSynced) {
+          updateWorktreeOrderOutboxEntryIfMatches(groupId, entry.writeId, {
+            status: "retrying",
+            lastError: "Could not refresh saved worktree order.",
+          });
+          syncOutboxState();
+          return;
+        }
+        const cleared = removeWorktreeOrderOutboxEntryIfMatches(groupId, entry.writeId);
+        syncOutboxState();
+        if (!cleared) {
+          // A newer drag superseded `entry.writeId` while in-flight; flush it immediately.
+          continue;
+        }
+        return;
+      } catch (error) {
+        const kind = classifyWorktreeOrderError(error);
+        const message = error instanceof Error ? error.message : String(error);
+        if (kind === "unsupported") {
+          const nextLocal = { ...(stateRef.current.localWorktreeOrder ?? loadWorktreeOrder()), [entry.groupId]: [...entry.sortableIds] };
+          persistWorktreeOrderFallback(nextLocal);
+          dispatch({ type: "SET_LOCAL_WORKTREE_ORDER", order: nextLocal });
+          removeWorktreeOrderOutboxEntryIfMatches(groupId, entry.writeId);
+          syncOutboxState();
+          return;
+        }
+        if (kind === "retrying") {
+          console.warn("Lane order write deferred to durable outbox; will retry automatically.", error);
+          updateWorktreeOrderOutboxEntryIfMatches(groupId, entry.writeId, { status: "retrying", lastError: message });
+          syncOutboxState();
+          const code =
+            error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
+              ? (error as { code: string }).code
+              : undefined;
+          if (
+            code === "SUPERVISOR_STANDBY" ||
+            (code === "SUPERVISOR_UNAVAILABLE" && (getStoredAccountSessionToken() !== null || laneOrderEverAnsweredRef.current))
+          ) {
+            dispatch({ type: "SET_LANE_HOLDER_UNREACHABLE", unreachable: true });
+          }
+          return;
+        }
+        console.error("Lane order write rejected; keeping dragged order visible temporarily.", error);
+        updateWorktreeOrderOutboxEntryIfMatches(groupId, entry.writeId, { status: "rejected", lastError: message });
+        syncOutboxState();
+        return;
+      }
+    }
+  }, [applyLaneLifecycleModel, currentProjectGroups, dispatch, effectiveLifecycleForOutbox, refreshLaneLifecycles, syncOutboxState]);
+
+  const enqueueGroupFlush = useCallback((groupId: string, waitForInitialRead: boolean) => {
+    const previous = laneOrderWritesRef.current.get(groupId);
+    const locks = services.locks !== undefined ? services.locks : undefined;
+    const run = () => withWorktreeOrderFlushLock(
+      () => flushGroupOutbox(groupId, waitForInitialRead),
+      locks,
+    );
+    const write = previous ? previous.catch(() => undefined).then(run) : run();
+    laneOrderWritesRef.current.set(groupId, write);
+    void write.finally(() => {
+      if (laneOrderWritesRef.current.get(groupId) === write) {
+        laneOrderWritesRef.current.delete(groupId);
+      }
+    });
+  }, [flushGroupOutbox, services.locks]);
+
+  const flushPendingWorktreeOrders = useCallback(() => {
+    if (!declaredLaneLifecycleTransport()) return;
+    const outbox = loadWorktreeOrderOutbox();
+    const pendingEntries = Object.values(outbox)
+      .filter((entry) => entry.status === "pending" || entry.status === "retrying")
+      .sort((left, right) => left.updatedAtMs - right.updatedAtMs);
+    if (pendingEntries.length === 0) return;
+    const groups = currentProjectGroups();
+    const ownerOf = renderedLaneOwnerOf(stateRef.current);
+    const latestBySection = new Map<string, PendingWorktreeOrderEntry>();
+    const superseded: PendingWorktreeOrderEntry[] = [];
+    for (const entry of pendingEntries) {
+      const sectionId = projectOutboxEntry(entry, groups, ownerOf).sectionId;
+      const prior = latestBySection.get(sectionId);
+      if (prior) superseded.push(prior);
+      latestBySection.set(sectionId, entry);
+    }
+    if (superseded.length > 0) {
+      for (const oldEntry of superseded) {
+        removeWorktreeOrderOutboxEntryIfMatches(oldEntry.groupId, oldEntry.writeId);
+      }
+      syncOutboxState();
+    }
+    for (const entry of latestBySection.values()) {
+      if (!laneOrderWritesRef.current.has(entry.groupId)) {
+        enqueueGroupFlush(entry.groupId, true);
+      }
+    }
+  }, [currentProjectGroups, enqueueGroupFlush, syncOutboxState]);
+  flushPendingOrdersRef.current = flushPendingWorktreeOrders;
+  refreshLaneLifecyclesRef.current = refreshLaneLifecycles;
+
+  const reorderWorktrees = useCallback((intent: WorktreeReorderIntent) => {
+    const transport = declaredLaneLifecycleTransport();
+    const shouldMirrorLocal = !transport || !localWorktreeOrderImported();
+    if (shouldMirrorLocal) {
+      const nextLocal: WorktreeOrder = {
+        ...(stateRef.current.localWorktreeOrder ?? loadWorktreeOrder()),
+        [intent.groupId]: [...intent.sortableIds],
+      };
+      dispatch({ type: "SET_LOCAL_WORKTREE_ORDER", order: nextLocal });
+      persistWorktreeOrder(nextLocal);
+    }
+    if (!transport) return;
+    const existingOutbox = loadWorktreeOrderOutbox();
+    if (Object.keys(existingOutbox).length > 0) {
+      const groups = currentProjectGroups();
+      const ownerOf = renderedLaneOwnerOf(stateRef.current);
+      for (const other of Object.values(existingOutbox)) {
+        if (other.groupId === intent.groupId) continue;
+        if (projectOutboxEntry(other, groups, ownerOf).sectionId === intent.sectionId) {
+          removeWorktreeOrderOutboxEntryIfMatches(other.groupId, other.writeId);
+        }
+      }
+    }
+    const entry = createOutboxEntry(intent, "pending");
+    writeWorktreeOrderOutboxEntry(entry);
+    syncOutboxState();
+    const waitForInitialRead = !laneInitialReadSettledRef.current || !localWorktreeOrderImported();
+    enqueueGroupFlush(intent.groupId, waitForInitialRead);
+  }, [currentProjectGroups, dispatch, enqueueGroupFlush, syncOutboxState]);
+
+  // Hydrate app-global outbox & local worktree order on mount and synchronize across windows.
+  useEffect(() => {
+    dispatch({ type: "SET_WORKTREE_ORDER_OUTBOX", outbox: loadWorktreeOrderOutbox() });
+    dispatch({ type: "SET_LOCAL_WORKTREE_ORDER", order: loadWorktreeOrder() });
+    const unsubOutbox = subscribeWorktreeOrderOutbox(() => {
+      dispatch({ type: "SET_WORKTREE_ORDER_OUTBOX", outbox: loadWorktreeOrderOutbox() });
+    });
+    const unsubLocal = subscribeSidebarPersistence(() => {
+      dispatch({ type: "SET_LOCAL_WORKTREE_ORDER", order: loadWorktreeOrder() });
+    });
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key.includes("worktreeOrder")) {
+        dispatch({ type: "SET_LOCAL_WORKTREE_ORDER", order: loadWorktreeOrder() });
+      }
+    };
+    const onWake = () => {
+      if (Object.values(loadWorktreeOrderOutbox()).some((entry) => entry.status === "pending" || entry.status === "retrying")) {
+        flushPendingOrdersRef.current();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", onWake);
+    window.addEventListener("online", onWake);
+    return () => {
+      unsubOutbox();
+      unsubLocal();
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", onWake);
+      window.removeEventListener("online", onWake);
+    };
+  }, [dispatch]);
+
   useEffect(() => {
     // The one-time handover of the `localStorage` order happens before the first read, so the
     // server's answer already contains it. It self-guards (a `localStorage` marker plus the hub's
     // own `hub_meta` marker) and is a no-op after the first run, so a stale local copy can never
     // overwrite a server order the owner changed since.
-    void (async () => {
+    const boot = (async () => {
       try {
         await importLocalWorktreeOrderOnce();
       } catch (error) {
-        console.error("Lane order import failed; local order remains authoritative.", error);
+        console.error("Lane order import failed; local order remains authoritative until retry.", error);
       }
-      await refreshLaneLifecycles();
+      await refreshLaneLifecyclesRef.current();
+      flushPendingOrdersRef.current();
     })();
+    laneInitialReadPromiseRef.current = boot;
     const timers = laneUndoTimersRef.current;
     return () => {
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
     };
-  }, [refreshLaneLifecycles]);
+  }, []);
   // A listing can arrive after the one-time import; resolve it before painting lifecycle state.
   useEffect(() => {
     if (state.worktrees.length > 0) void refreshLaneLifecycles();
   }, [state.worktrees, refreshLaneLifecycles]);
-  // While no holder answers, list again on a timer: the first answer clears the not-synced line.
-  // One window retries, the holder of a Web Lock (when it closes the next window takes over); the
-  // others clear their line from the `panel.lanes` frame a successful listing makes the hub send.
+  // While no holder answers (or retryable outbox entries wait while a transport is active),
+  // list again on a timer: the first answer clears the not-synced line and flushes queued reorders.
   const laneHolderUnreachable = state.laneHolderUnreachable === true;
+  const hasRetryingOutbox = useMemo(
+    () => Object.values(state.laneOrderOutbox ?? {}).some((entry) => entry.status === "retrying"),
+    [state.laneOrderOutbox],
+  );
+  const shouldRunLaneRetryLoop = laneHolderUnreachable || (
+    hasRetryingOutbox && declaredLaneLifecycleTransport() !== null
+  );
   const laneRetryLocks = services.locks !== undefined
     ? services.locks
     : (typeof navigator !== "undefined" ? navigator.locks ?? null : null);
   useEffect(() => {
-    if (!laneHolderUnreachable) return;
+    if (!shouldRunLaneRetryLoop) return;
     const controller = new AbortController();
     const retry = () => new Promise<void>((resolve) => {
       const timer = setInterval(() => {
         // A holder that never answers must not pile up one more pending listing every tick.
-        if (laneListingsInFlightRef.current === 0) void refreshLaneLifecycles();
+        if (laneListingsInFlightRef.current !== 0) return;
+        void (async () => {
+          if (!localWorktreeOrderImported()) {
+            try { await importLocalWorktreeOrderOnce(); } catch { /* retry next tick */ }
+          }
+          await refreshLaneLifecycles();
+          flushPendingWorktreeOrders();
+        })();
       }, LANE_HOLDER_RETRY_MS);
       const stop = () => {
         clearInterval(timer);
@@ -4208,7 +4556,7 @@ function useWorkspaceStoreCore({
       });
     }
     return () => controller.abort();
-  }, [laneHolderUnreachable, laneRetryLocks, refreshLaneLifecycles]);
+  }, [flushPendingWorktreeOrders, laneRetryLocks, refreshLaneLifecycles, shouldRunLaneRetryLoop]);
   // A project added, or a paired host whose machine id becomes known, changes the identities a
   // listing carries: list again so the hub copies those rows' legacy state before they render.
   useEffect(() => {
@@ -4783,6 +5131,7 @@ function useWorkspaceStoreCore({
     renameTab,
     setTabPinned,
     refreshLaneLifecycles,
+    reorderWorktrees,
     beginLaneLifecycle,
     cancelLaneLifecycle,
     commitLaneLifecycle,
@@ -5611,12 +5960,43 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
   }
   switch (action.type) {
-    case "RESTORE_WORKSPACE":
+    case "RESTORE_WORKSPACE": {
+      // Lane lifecycle, server order, owners, key format, pending undos and the durable reorder
+      // outbox are app-global across projects; a project switch or disk/layout restore must never
+      // wipe or roll them back to an empty or parked workspace snapshot, nor resurrect cleared
+      // app-global flags (`laneHolderUnreachable`, `laneArchivedRevisions`, `laneOwners`).
+      const {
+        laneLifecycle: incomingLaneLifecycle,
+        laneRevisions: incomingLaneRevisions,
+        laneArchivedRevisions: incomingLaneArchivedRevisions,
+        laneModelRevision: incomingLaneModelRevision,
+        lanePullRequests: incomingLanePullRequests,
+        lanePinnedTabs: incomingLanePinnedTabs,
+        laneOrder: incomingLaneOrder,
+        laneOrderOutbox: incomingLaneOrderOutbox,
+        localWorktreeOrder: incomingLocalWorktreeOrder,
+        laneKeyFormat: incomingLaneKeyFormat,
+        laneOwners: incomingLaneOwners,
+        laneHolderUnreachable: incomingLaneHolderUnreachable,
+        lanePending: incomingLanePending,
+        ...restoredWorkspace
+      } = action.state;
+      const hasLiveLaneState =
+        state.laneLifecycle !== undefined ||
+        state.laneOrder !== undefined ||
+        state.laneKeyFormat !== undefined ||
+        state.laneRevisions !== undefined ||
+        state.laneModelRevision !== undefined;
+      const keep = <K extends keyof WorkspaceState>(key: K, incoming: WorkspaceState[K], strictWhenLive = false) => {
+        if (state[key] !== undefined) return { [key]: state[key] };
+        if (strictWhenLive && hasLiveLaneState) return {};
+        return incoming !== undefined ? { [key]: incoming } : {};
+      };
       return {
-        ...action.state,
-        sessions: { ...action.state.sessions, ...Object.fromEntries(
+        ...restoredWorkspace,
+        sessions: { ...restoredWorkspace.sessions, ...Object.fromEntries(
           Object.entries(state.sessions).filter(([id, current]) => {
-            const incoming = action.state.sessions[id];
+            const incoming = restoredWorkspace.sessions[id];
             return incoming && current.backendSessionId && (
               incoming.backendSessionId !== current.backendSessionId ||
               incoming.incarnation !== current.incarnation ||
@@ -5624,10 +6004,24 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             );
           }),
         ) },
-        workspaceId: action.state.workspaceId ?? state.workspaceId,
-        worktreeLayouts: action.state.worktreeLayouts ?? {},
-        activityBySessionId: action.state.activityBySessionId ?? {},
+        workspaceId: restoredWorkspace.workspaceId ?? state.workspaceId,
+        worktreeLayouts: restoredWorkspace.worktreeLayouts ?? {},
+        activityBySessionId: restoredWorkspace.activityBySessionId ?? {},
+        ...keep("laneLifecycle", incomingLaneLifecycle),
+        ...keep("laneRevisions", incomingLaneRevisions),
+        ...keep("laneArchivedRevisions", incomingLaneArchivedRevisions, true),
+        ...keep("laneModelRevision", incomingLaneModelRevision),
+        ...keep("lanePullRequests", incomingLanePullRequests),
+        ...keep("lanePinnedTabs", incomingLanePinnedTabs),
+        ...keep("laneOrder", incomingLaneOrder),
+        ...keep("laneOrderOutbox", incomingLaneOrderOutbox),
+        ...keep("localWorktreeOrder", incomingLocalWorktreeOrder),
+        ...keep("laneKeyFormat", incomingLaneKeyFormat),
+        ...keep("laneOwners", incomingLaneOwners, true),
+        ...keep("laneHolderUnreachable", incomingLaneHolderUnreachable, true),
+        ...keep("lanePending", incomingLanePending),
       };
+    }
     case "ADD_WORKTREES": {
       const added = new Map(action.worktrees.map((worktree) => [worktree.path, worktree] as const));
       const worktrees = state.worktrees.map((worktree) => added.get(worktree.path) ?? worktree);
@@ -5841,33 +6235,216 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return { ...state, layout, lanePinnedTabs: { ...state.lanePinnedTabs, [key]: next } };
     }
     case "SET_LANE_LIFECYCLE_MODEL": {
-      const rows = { ...action.rows };
-      const pinnedTabs = { ...action.pinnedTabs };
-      const pullRequests = { ...action.pullRequests };
-      const revisions = { ...action.revisions };
-      const order = { ...action.order };
-      for (const [key, revision] of Object.entries(state.laneRevisions ?? {})) {
-        const incoming = revisions[key] ?? -Infinity;
-        // Equal-revision frames still apply: PR observations can change without a lifecycle
-        // write. A cached read at that revision must not undo an already received frame.
-        if (incoming < revision || (incoming === revision && action.frameRevisions?.[key] === revision)) {
-          rows[key] = state.laneLifecycle![key];
+      // Reject an out-of-order complete snapshot whose aggregate revision regressed (except
+      // `fromReconcile`, where `converge_managed_row` may delete duplicate provisional rows).
+      if (
+        action.completeSnapshot &&
+        !action.fromReconcile &&
+        action.modelRevision !== undefined &&
+        state.laneModelRevision !== undefined &&
+        action.modelRevision < state.laneModelRevision
+      ) {
+        return state;
+      }
+
+      const rows: Record<string, LaneLifecycleState> = { ...action.rows };
+      const pinnedTabs: Record<string, string[]> = { ...action.pinnedTabs };
+      const pullRequests: Record<string, LanePullRequestView | null> = { ...action.pullRequests };
+      const revisions: Record<string, number> = { ...action.revisions };
+      const archivedRevisions: Record<string, number> = { ...(state.laneArchivedRevisions ?? {}) };
+
+      for (const [key, archivedRev] of Object.entries(action.archivedRevisions ?? {})) {
+        const prevMax = Math.max(
+          state.laneRevisions?.[key] ?? -Infinity,
+          state.laneArchivedRevisions?.[key] ?? -Infinity,
+        );
+        if (archivedRev >= prevMax) {
+          archivedRevisions[key] = archivedRev;
+          rows[key] = "archived";
+          delete pinnedTabs[key];
+          delete pullRequests[key];
+          delete revisions[key];
+        }
+      }
+
+      // Row-level metadata protection (isolated from section-level order freshness).
+      const allPriorKeys = new Set([
+        ...Object.keys(state.laneRevisions ?? {}),
+        ...Object.keys(state.laneArchivedRevisions ?? {}),
+      ]);
+      for (const key of allPriorKeys) {
+        const prevActiveRev = state.laneRevisions?.[key] ?? -Infinity;
+        const prevArchivedRev = state.laneArchivedRevisions?.[key] ?? -Infinity;
+        const prevMax = Math.max(prevActiveRev, prevArchivedRev);
+        const hasIncomingActive = action.revisions !== undefined && Object.prototype.hasOwnProperty.call(action.revisions, key);
+        const hasIncomingArchived = action.archivedRevisions !== undefined && Object.prototype.hasOwnProperty.call(action.archivedRevisions, key);
+        const incomingActiveRev = hasIncomingActive ? action.revisions![key]! : -Infinity;
+        const incomingArchivedRev = hasIncomingArchived ? action.archivedRevisions![key]! : -Infinity;
+
+        if (hasIncomingArchived && incomingArchivedRev >= prevMax) {
+          continue;
+        }
+        if (hasIncomingActive && incomingActiveRev > prevArchivedRev && prevArchivedRev > -Infinity && incomingActiveRev >= prevMax) {
+          delete archivedRevisions[key];
+          continue;
+        }
+        if (prevArchivedRev >= prevActiveRev && prevArchivedRev > -Infinity) {
+          if (action.completeSnapshot && action.hasArchivedList && !hasIncomingActive && !hasIncomingArchived) {
+            delete archivedRevisions[key];
+            continue;
+          }
+          if (incomingActiveRev <= prevArchivedRev) {
+            rows[key] = "archived";
+            delete pinnedTabs[key];
+            delete pullRequests[key];
+            delete revisions[key];
+            archivedRevisions[key] = prevArchivedRev;
+            continue;
+          }
+        }
+        if (action.completeSnapshot && !hasIncomingActive && !hasIncomingArchived) {
+          continue;
+        }
+        if (
+          incomingActiveRev < prevActiveRev ||
+          (incomingActiveRev === prevActiveRev && action.frameRevisions?.[key] === prevActiveRev)
+        ) {
+          if (state.laneLifecycle?.[key] !== undefined) rows[key] = state.laneLifecycle[key];
           if (state.lanePinnedTabs?.[key]) pinnedTabs[key] = state.lanePinnedTabs[key];
           else delete pinnedTabs[key];
           pullRequests[key] = state.lanePullRequests?.[key] ?? null;
-          revisions[key] = revision;
-          for (const [workspaceId, keys] of Object.entries(state.laneOrder ?? {})) {
-            if (keys.includes(key)) order[workspaceId] = keys;
-          }
+          revisions[key] = prevActiveRev;
         }
       }
+
+      // Section-level order freshness: evaluate union of incoming & prior sections and keys.
+      const order: Record<string, string[]> = {};
+      const acceptedSections = new Set<string>();
+      const allSections = new Set([
+        ...Object.keys(action.order),
+        ...Object.keys(state.laneOrder ?? {}),
+      ]);
+      for (const ws of allSections) {
+        const incomingOrder = action.order[ws];
+        const priorOrder = state.laneOrder?.[ws];
+        const sectionKeys = new Set([...(incomingOrder ?? []), ...(priorOrder ?? [])]);
+        let regressed = false;
+        let advanced = false;
+        let hasFrameProtected = false;
+        for (const key of sectionKeys) {
+          const prevMax = Math.max(
+            state.laneRevisions?.[key] ?? -Infinity,
+            state.laneArchivedRevisions?.[key] ?? -Infinity,
+          );
+          const hasIncomingActive = action.revisions !== undefined && Object.prototype.hasOwnProperty.call(action.revisions, key);
+          const hasIncomingArchived = action.archivedRevisions !== undefined && Object.prototype.hasOwnProperty.call(action.archivedRevisions, key);
+          const incomingArchivedRev = hasIncomingArchived ? action.archivedRevisions![key]! : -Infinity;
+          if (hasIncomingArchived && incomingArchivedRev >= prevMax) {
+            if (incomingArchivedRev > prevMax) advanced = true;
+            continue;
+          }
+          if (action.completeSnapshot && !hasIncomingActive && !hasIncomingArchived) {
+            if (priorOrder?.includes(key)) advanced = true;
+            continue;
+          }
+          const incomingActiveRev = hasIncomingActive ? action.revisions![key]! : -Infinity;
+          if (incomingActiveRev < prevMax) {
+            regressed = true;
+            break;
+          }
+          if (incomingActiveRev > prevMax) {
+            advanced = true;
+          } else if (
+            incomingActiveRev === prevMax &&
+            prevMax > -Infinity &&
+            action.frameRevisions?.[key] === prevMax
+          ) {
+            hasFrameProtected = true;
+          }
+        }
+        const acceptIncoming = !regressed && (advanced || !hasFrameProtected);
+        if (acceptIncoming && incomingOrder !== undefined) {
+          acceptedSections.add(ws);
+        }
+        const chosen = acceptIncoming ? incomingOrder : priorOrder;
+        if (chosen !== undefined) {
+          order[ws] = chosen;
+        }
+      }
+
+      // Advance `previousRevision` on open 5 s undo entries when a reorder bumped revision
+      // without changing the row's server state or pin set, preventing spurious 409 conflicts.
+      let lanePending = state.lanePending;
+      if (lanePending && Object.keys(lanePending).length > 0) {
+        let pendingChanged = false;
+        const nextPending: Record<string, PendingLaneLifecycle> = { ...lanePending };
+        for (const [key, entry] of Object.entries(lanePending)) {
+          const incomingRev = revisions[key];
+          if (incomingRev === undefined || incomingRev <= entry.previousRevision) continue;
+          const prevState = entry.previous ?? "active";
+          const sameState = (rows[key] ?? "active") === prevState;
+          const prevPins = state.lanePinnedTabs?.[key] ?? [];
+          const nextPins = pinnedTabs[key] ?? [];
+          const samePins = prevPins.length === nextPins.length && prevPins.every((id, i) => id === nextPins[i]);
+          if (sameState && samePins) {
+            nextPending[key] = { ...entry, previousRevision: incomingRev };
+            pendingChanged = true;
+          }
+        }
+        if (pendingChanged) lanePending = nextPending;
+      }
+
+      // A newer accepted server section supersedes any rejected outbox entry for that section.
+      let laneOrderOutbox = state.laneOrderOutbox;
+      if (action.clearRejectedSections && laneOrderOutbox && Object.keys(laneOrderOutbox).length > 0) {
+        let outboxChanged = false;
+        const nextOutbox: Record<string, PendingWorktreeOrderEntry> = { ...laneOrderOutbox };
+        for (const [groupId, entry] of Object.entries(laneOrderOutbox)) {
+          if (entry.status !== "rejected") continue;
+          const projectedSection = action.projectedSectionsByGroup?.[groupId];
+          if (
+            acceptedSections.has(entry.sectionId) ||
+            (projectedSection !== undefined && acceptedSections.has(projectedSection))
+          ) {
+            delete nextOutbox[groupId];
+            outboxChanged = true;
+          }
+        }
+        if (outboxChanged) laneOrderOutbox = nextOutbox;
+      }
+
       // The first answer that carries key format 2 switches this session to qualified keys, and an
       // answer without the field (an older holder) never switches it back.
       const laneKeyFormat = action.keyFormat === QUALIFIED_LANE_KEY_FORMAT ? QUALIFIED_LANE_KEY_FORMAT : state.laneKeyFormat;
-      // Any answer or frame comes from a reachable holder.
-      const { laneHolderUnreachable: _reached, ...answered } = state;
-      return { ...answered, laneLifecycle: rows, lanePinnedTabs: pinnedTabs, laneOrder: order, lanePullRequests: pullRequests, laneRevisions: revisions,
-        ...(laneKeyFormat !== undefined ? { laneKeyFormat } : {}) };
+      const laneModelRevision = action.modelRevision !== undefined
+        ? (action.fromReconcile ? action.modelRevision : Math.max(state.laneModelRevision ?? -Infinity, action.modelRevision))
+        : state.laneModelRevision;
+      const { laneHolderUnreachable: _reached, laneArchivedRevisions: _archived, ...answered } = state;
+      return {
+        ...answered,
+        laneLifecycle: rows,
+        lanePinnedTabs: pinnedTabs,
+        laneOrder: order,
+        lanePullRequests: pullRequests,
+        laneRevisions: revisions,
+        ...(Object.keys(archivedRevisions).length > 0 ? { laneArchivedRevisions: archivedRevisions } : {}),
+        ...(laneModelRevision !== undefined ? { laneModelRevision } : {}),
+        ...(lanePending !== undefined ? { lanePending } : {}),
+        ...(laneOrderOutbox !== undefined ? { laneOrderOutbox } : {}),
+        ...(laneKeyFormat !== undefined ? { laneKeyFormat } : {}),
+      };
+    }
+    case "SET_WORKTREE_ORDER_OUTBOX": {
+      if (state.laneOrderOutbox !== undefined && JSON.stringify(state.laneOrderOutbox) === JSON.stringify(action.outbox)) {
+        return state;
+      }
+      return { ...state, laneOrderOutbox: action.outbox };
+    }
+    case "SET_LOCAL_WORKTREE_ORDER": {
+      if (state.localWorktreeOrder !== undefined && JSON.stringify(state.localWorktreeOrder) === JSON.stringify(action.order)) {
+        return state;
+      }
+      return { ...state, localWorktreeOrder: action.order };
     }
     case "SET_LANE_HOLDER_UNREACHABLE": {
       if (action.unreachable) return state.laneHolderUnreachable ? state : { ...state, laneHolderUnreachable: true };
@@ -5899,11 +6476,47 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "COMMIT_LANE_LIFECYCLE": {
       const lanePending = { ...state.lanePending };
       delete lanePending[action.worktreeKey];
-      if (action.revision < (state.laneRevisions?.[action.worktreeKey] ?? -Infinity)) return { ...state, lanePending };
+      const priorMax = Math.max(
+        state.laneRevisions?.[action.worktreeKey] ?? -Infinity,
+        state.laneArchivedRevisions?.[action.worktreeKey] ?? -Infinity,
+      );
+      if (action.revision < priorMax) return { ...state, lanePending };
+      const delta = Math.max(0, action.revision - Math.max(0, priorMax));
+      const nextModelRevision = state.laneModelRevision !== undefined
+        ? state.laneModelRevision + delta
+        : undefined;
+      if (action.state === "archived") {
+        const nextRevisions = { ...state.laneRevisions };
+        delete nextRevisions[action.worktreeKey];
+        const nextPinned = { ...state.lanePinnedTabs };
+        delete nextPinned[action.worktreeKey];
+        const nextOrder = state.laneOrder
+          ? Object.fromEntries(
+              Object.entries(state.laneOrder)
+                .map(([ws, keys]) => [ws, keys.filter((k) => k !== action.worktreeKey)] as const)
+                .filter(([, keys]) => keys.length > 0),
+            )
+          : undefined;
+        return {
+          ...state,
+          lanePending,
+          laneRevisions: nextRevisions,
+          laneArchivedRevisions: { ...state.laneArchivedRevisions, [action.worktreeKey]: action.revision },
+          ...(nextModelRevision !== undefined ? { laneModelRevision: nextModelRevision } : {}),
+          laneLifecycle: { ...state.laneLifecycle, [action.worktreeKey]: "archived" },
+          lanePinnedTabs: nextPinned,
+          ...(nextOrder ? { laneOrder: nextOrder } : {}),
+        };
+      }
+      const nextArchived = state.laneArchivedRevisions ? { ...state.laneArchivedRevisions } : undefined;
+      if (nextArchived) delete nextArchived[action.worktreeKey];
+      const { laneArchivedRevisions: _oldArchived, ...restState } = state;
       return {
-        ...state,
+        ...restState,
         lanePending,
         laneRevisions: { ...state.laneRevisions, [action.worktreeKey]: action.revision },
+        ...(nextArchived && Object.keys(nextArchived).length > 0 ? { laneArchivedRevisions: nextArchived } : {}),
+        ...(nextModelRevision !== undefined ? { laneModelRevision: nextModelRevision } : {}),
         laneLifecycle: { ...state.laneLifecycle, [action.worktreeKey]: action.state },
         lanePullRequests: { ...state.lanePullRequests, [action.worktreeKey]: action.pullRequest ?? null },
         lanePinnedTabs: action.pinnedTabs ? { ...state.lanePinnedTabs, [action.worktreeKey]: action.pinnedTabs } : state.lanePinnedTabs,

@@ -354,8 +354,9 @@ export function applyLaneOrder(
  * (workspace, path) order. Anything that numbers rows by position (Cmd+1..9) must use this, or
  * its numbers drift whenever a refresh returns rows in a different arrival order.
  *
- * Under a legacy scope a section the server orders does not consult the local copy at all, as
- * before key format 2; under a qualified scope only rows the server ranks nowhere fall back to it.
+ * Whenever `laneOrder` provides a non-empty order for `scope.section` or any
+ * `scope.fallbackSections`, the local `worktreeOrder` is suppressed for the group so server
+ * ordering remains the single source of truth across Desktop, `Cmd+1..9`, and Remote sync.
  */
 export function orderSidebarRows(
   rows: readonly Worktree[],
@@ -366,10 +367,14 @@ export function orderSidebarRows(
     readonly scope?: LaneOrderScope;
   },
 ): Worktree[] {
-  const laneKeys = order.scope?.ownerOf ? undefined : order.laneOrder?.[order.scope?.section ?? workspaceId];
-  const localOrder: WorktreeOrder = laneKeys && laneKeys.length > 0 ? {} : (order.worktreeOrder ?? {});
+  const scope = order.scope ?? { section: workspaceId, fallbackSections: [] };
+  const serverCoversGroup = Boolean(
+    order.laneOrder &&
+    [scope.section, ...scope.fallbackSections].some((section) => (order.laneOrder?.[section]?.length ?? 0) > 0),
+  );
+  const localOrder: WorktreeOrder = serverCoversGroup ? {} : (order.worktreeOrder ?? {});
   const local = applyWorktreeOrder(new Map([[workspaceId, [...rows]]]), localOrder).get(workspaceId) ?? [];
-  return applyLaneOrder(local, workspaceId, order.laneOrder, order.scope);
+  return applyLaneOrder(local, workspaceId, order.laneOrder, scope);
 }
 
 /** Whether this desktop shows the row before its unpinned ones. */
@@ -444,13 +449,20 @@ export type SidebarModelWithRows = {
 export function buildSidebarModelWithRows(input: SidebarModelInput): SidebarModelWithRows {
   const dedupedProjects = deduplicateSidebarProjects(input.projects, input.hosts, input.remoteState, input.protectedWorkspaceIds);
   const groups = groupProjects(dedupedProjects);
-  const rowsByProject = applyWorktreeOrder(groupWorktreesByProject({ ...input, projects: dedupedProjects }), input.worktreeOrder);
+  const naturalByProject = groupWorktreesByProject({ ...input, projects: dedupedProjects });
   const ownerOf = laneOwnerLookup(input.laneOwners);
   const worktreeByKey = new Map<string, Worktree>();
   const projects = groups.map((group) => {
     const workspaceId = group.primaryProject.workspaceId;
-    const orderedRows = orderRowsByHolder(rowsByProject.get(workspaceId) ?? [], workspaceId, dedupedProjects,
-      input.ownerOrders, input.laneOrder, laneOrderScope(group, ownerOf), input.laneLifecycles, input.accountKeyOf);
+    const scope = laneOrderScope(group, ownerOf);
+    const serverCoversGroup = Boolean(
+      input.laneOrder &&
+      [scope.section, ...scope.fallbackSections].some((section) => (input.laneOrder?.[section]?.length ?? 0) > 0),
+    );
+    const localOrder: WorktreeOrder = serverCoversGroup ? {} : input.worktreeOrder;
+    const localRows = applyWorktreeOrder(new Map([[workspaceId, [...(naturalByProject.get(workspaceId) ?? [])]]]), localOrder).get(workspaceId) ?? [];
+    const orderedRows = orderRowsByHolder(localRows, workspaceId, dedupedProjects,
+      input.ownerOrders, input.laneOrder, scope, input.laneLifecycles, input.accountKeyOf);
     const node = projectNode(group, orderedRows, input, ownerOf);
     if (isStandaloneRemoteGroup(group)) {
       const standaloneNode = node.worktrees[0];

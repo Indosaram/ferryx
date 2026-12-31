@@ -58,7 +58,9 @@ import {
   loadCollapseOverrides,
   loadWorktreeOrder,
   saveActivityMode,
+  subscribeSidebarPersistence,
   type ActivityMode,
+  type WorktreeOrder,
 } from "./lib/sidebarPersistence";
 import { deduplicateSidebarProjects } from "./components/sidebar/sidebarDedup";
 import { projectDisplayLabel } from "./components/sidebar/sidebarLabels";
@@ -350,6 +352,13 @@ import { useDesktopSidebarPublisher } from "./lib/desktopSidebarSync";
 import { useOwnerPaneMarks, useParkedSnapshots } from "./state/useOwnerPaneMarks";
 import type { LaneLifecycleState, LanePullRequestView, SidebarLaneLifecycle } from "./lib/sidebarPersistence";
 import { worktreeLifecycleIdentity, type LaneOwner } from "./lib/sidebarPersistence";
+import {
+  loadWorktreeOrderOutbox,
+  overlayOutboxOnLaneOrder,
+  subscribeWorktreeOrderOutbox,
+  worktreeOrderAlertText,
+  type WorktreeOrderOutboxMap,
+} from "./lib/worktreeOrderOutbox";
 import { laneOwnerLookup } from "./lib/accountProjectIdentity";
 import {
   isTerminalTab,
@@ -2031,6 +2040,7 @@ function WorkspaceApp({
     beginLaneLifecycle,
     cancelLaneLifecycle,
     refreshLaneLifecycles,
+    reorderWorktrees,
   } = useWorkspaceStore({
     workspaceId: activeProject.workspaceId,
     registeredProjects: projects,
@@ -2038,15 +2048,56 @@ function WorkspaceApp({
     subscription: "structure",
   });
   useDesktopQueueMigration(state.sessions);
-  const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
-  const laneOrderRef = useRef(laneOrder);
-  laneOrderRef.current = laneOrder;
-  const laneLifecyclesRef = useRef(laneLifecycles);
-  laneLifecyclesRef.current = laneLifecycles;
+  const { laneOrder: confirmedLaneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
   // Rows are keyed by their owning machine only once the holder answered with key format 2.
   const laneOwners = renderedLaneOwners(state);
   const laneOwnersRef = useRef(laneOwners);
   laneOwnersRef.current = laneOwners;
+  const sidebarProjectGroups = useMemo(() => {
+    const deduped = deduplicateSidebarProjects(projects, sshHosts, remoteHostState, liveSshWorkspaceIds);
+    return groupProjects(deduped);
+  }, [liveSshWorkspaceIds, projects, remoteHostState, sshHosts]);
+  const [fallbackLocalOrder, setFallbackLocalOrder] = useState<WorktreeOrder>(() => loadWorktreeOrder());
+  const [fallbackOutbox, setFallbackOutbox] = useState<WorktreeOrderOutboxMap>(() => loadWorktreeOrderOutbox());
+  useEffect(() => {
+    const unsubLocal = subscribeSidebarPersistence(() => {
+      setFallbackLocalOrder(loadWorktreeOrder());
+    });
+    const unsubOutbox = subscribeWorktreeOrderOutbox(() => {
+      setFallbackOutbox(loadWorktreeOrderOutbox());
+    });
+    return () => {
+      unsubLocal();
+      unsubOutbox();
+    };
+  }, []);
+  const effectiveOutbox = state.laneOrderOutbox ?? fallbackOutbox;
+  const effectiveLifecycleStates = useMemo(() => {
+    if (!laneLifecycles) return state.laneLifecycle;
+    const states: Record<string, LaneLifecycleState> = { ...(state.laneLifecycle ?? {}) };
+    for (const [key, entry] of Object.entries(laneLifecycles)) {
+      states[key] = entry.state;
+    }
+    return states;
+  }, [laneLifecycles, state.laneLifecycle]);
+  const laneOrder = useMemo(
+    () => overlayOutboxOnLaneOrder(
+      confirmedLaneOrder,
+      effectiveOutbox,
+      sidebarProjectGroups,
+      laneOwnerLookup(laneOwners),
+      effectiveLifecycleStates,
+    ),
+    [confirmedLaneOrder, effectiveLifecycleStates, effectiveOutbox, laneOwners, sidebarProjectGroups],
+  );
+  const laneOrderError = useMemo(() => worktreeOrderAlertText(effectiveOutbox), [effectiveOutbox]);
+  const localWorktreeOrder = state.localWorktreeOrder ?? fallbackLocalOrder;
+  const localWorktreeOrderRef = useRef(localWorktreeOrder);
+  localWorktreeOrderRef.current = localWorktreeOrder;
+  const laneOrderRef = useRef(laneOrder);
+  laneOrderRef.current = laneOrder;
+  const laneLifecyclesRef = useRef(laneLifecycles);
+  laneLifecyclesRef.current = laneLifecycles;
   const [sidebarOpenMachines, setSidebarOpenMachines] = useState<ReadonlySet<string>>(() => new Set());
   const sidebarOpenMachinesRef = useRef(sidebarOpenMachines);
   sidebarOpenMachinesRef.current = sidebarOpenMachines;
@@ -6052,7 +6103,7 @@ function WorkspaceApp({
       activeWorktrees: current.worktrees,
       activeWorktreePath: current.activeWorktreePath,
       inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
-      worktreeOrder: view?.worktreeOrder ?? loadWorktreeOrder(),
+      worktreeOrder: view?.worktreeOrder ?? localWorktreeOrderRef.current,
       collapsedGroupIds,
       showWorktrees,
       openMachines: view?.openMachines ?? sidebarOpenMachinesRef.current,
@@ -9102,6 +9153,7 @@ function WorkspaceApp({
           ...(laneOrder ? { laneOrder } : {}),
           ...(laneLifecycles ? { laneLifecycles } : {}),
           ...(laneOwners ? { laneOwners } : {}),
+          localWorktreeOrder,
           ...(sidebarSync ? { syncStatus: sidebarSync } : {}),
         }}
       />
@@ -9161,9 +9213,12 @@ function WorkspaceApp({
           {...(laneOrder ? { laneOrder } : {})}
           {...(laneLifecycles ? { laneLifecycles } : {})}
           {...(laneOwners ? { laneOwners } : {})}
+          localWorktreeOrder={localWorktreeOrder}
+          laneOrderError={laneOrderError}
           {...(sidebarSync ? { syncStatus: sidebarSync } : {})}
           onLaneAction={handleLaneAction}
           onRefreshLaneOrder={refreshLaneLifecycles}
+          onReorderWorktrees={reorderWorktrees}
           onReorderProjects={handleReorderProjects}
           onAddProject={handleOpenAddProject}
           onRemoveProject={setPendingProjectRemove}

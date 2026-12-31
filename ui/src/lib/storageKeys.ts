@@ -6,6 +6,12 @@ export const SIDEBAR_WIDTH_STORAGE_KEY = "ferryx.sidebar.width";
 export const ACTIVITY_MODE_STORAGE_KEY = "ferryx.activity.mode";
 export const SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY = "ferryx.sidebar.collapsedProjects";
 export const SIDEBAR_WORKTREE_ORDER_STORAGE_KEY = "ferryx.sidebar.worktreeOrder";
+/** Per-group durable outbox entries (`ferryx.sidebar.worktreeOrderOutbox.<encodedGroupId>`). */
+export const SIDEBAR_WORKTREE_ORDER_OUTBOX_PREFIX = "ferryx.sidebar.worktreeOrderOutbox.";
+
+export function worktreeOrderOutboxStorageKey(groupId: string): string {
+  return `${SIDEBAR_WORKTREE_ORDER_OUTBOX_PREFIX}${encodeURIComponent(groupId)}`;
+}
 /** Worktrees deleted here whose sessions are not all closed yet, per project. */
 export const DELETED_WORKTREES_STORAGE_KEY = "ferryx.worktrees.deleted";
 export const TERMINAL_SETTINGS_STORAGE_KEY = "ferryx.terminal.settings";
