@@ -11,6 +11,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "src"),
+      "@ferryx/remote-core": path.resolve(import.meta.dirname, "../packages/remote-core/src"),
     },
   },
   css: {

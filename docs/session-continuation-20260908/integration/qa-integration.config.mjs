@@ -17,6 +17,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.join(uiRoot, "src"),
+      "@ferryx/remote-core": path.join(projectRoot, "packages/remote-core/src"),
       "react": path.join(uiRoot, "node_modules/react"),
       "react-dom": path.join(uiRoot, "node_modules/react-dom"),
     },

@@ -37,9 +37,12 @@ function isMemberName(node: ts.Identifier): boolean {
 
 /** True where the file itself declares the name: a parameter, a variable, an import or a member. */
 function isDeclaredHere(checker: ts.TypeChecker, node: ts.Identifier): boolean {
+  // In `{ name }` and `export { name }` the identifier refers to a value declared elsewhere.
   const symbol = ts.isShorthandPropertyAssignment(node.parent)
     ? checker.getShorthandAssignmentValueSymbol(node.parent)
-    : checker.getSymbolAtLocation(node);
+    : ts.isExportSpecifier(node.parent) && !node.parent.parent.parent.moduleSpecifier
+      ? checker.getExportSpecifierLocalTargetSymbol(node.parent)
+      : checker.getSymbolAtLocation(node);
   // `declare const document: any` names the global; it does not replace it.
   return (symbol?.declarations ?? []).some((declaration) =>
     (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Ambient) === 0);
@@ -92,6 +95,7 @@ describe("remote-core boundary", () => {
     ["crypto.getRandomValues(new Uint8Array(4));", "crypto"],
     ["const ports = { crypto };", "crypto"],
     ["declare const crypto: any;", "crypto"],
+    ["export { fetch };", "fetch"],
     ["void fetch('/x');", "fetch"],
     ["Math.random();", "Math.random"],
     ['import { useState } from "react";', 'import "react"'],
@@ -108,6 +112,7 @@ describe("remote-core boundary", () => {
     "const { crypto, location: place } = options; crypto.randomBytes(place);",
     'import { fetch, crypto as random } from "./ports"; fetch(random);',
     "interface Ports { crypto: Port; fetch(url: string): void }",
+    "const crypto = port; export { crypto };",
   ])("allows a port that is named like a global: %s", (source) => {
     expect(boundaryViolations("ok.ts", source)).toEqual([]);
   });
