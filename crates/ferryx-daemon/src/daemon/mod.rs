@@ -20,6 +20,7 @@ pub mod gateway_restore;
 pub mod git_hook_install;
 pub mod git_shim_install;
 pub mod handover;
+pub mod input_fencing;
 pub mod instance_lock;
 pub mod pid1_init;
 // Predecessor-authored handover request that authorizes one HandoverCandidate start (todo 8).
@@ -79,7 +80,6 @@ pub mod server;
 pub use ferryx_terminal::session_lifecycle;
 #[cfg(windows)]
 pub mod session_end;
-pub mod input_fencing;
 pub mod session_service;
 pub mod sidebar_snapshot;
 pub mod split_journal;
