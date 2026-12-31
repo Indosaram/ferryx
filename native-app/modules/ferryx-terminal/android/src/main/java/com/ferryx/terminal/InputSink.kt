@@ -1,0 +1,60 @@
+package com.ferryx.terminal
+
+private const val DELETE = '\u007F'
+private const val NO_BREAK_SPACE = '\u00A0'
+
+/**
+ * Decides which characters the terminal receives while a keyboard edits a hidden text field.
+ *
+ * A keyboard does not type characters: it edits text, and may still change what it wrote last. That
+ * part is held back and shown at the cursor as [pending]; everything before it is sent, once. If the
+ * keyboard changes text that was already sent, backspaces take that text off the program's line and
+ * the new text follows.
+ */
+internal class InputSink {
+  /** What the program received of the field's text. */
+  private var sent = ""
+
+  var pending = ""
+    private set
+
+  /** The characters to send now that the field holds [text], of which the keyboard may still change what follows [open]. */
+  fun update(text: String, open: Int): String {
+    // Single letters are only settled by what follows them: the next one may complete a syllable.
+    var settled = open
+    while (settled > 0 && isHangulLetter(text[settled - 1])) settled--
+    return advance(typed(text), typed(text.substring(0, settled)).length)
+  }
+
+  /** The characters to send when the keyboard may no longer change any of [text]. */
+  fun finish(text: String): String {
+    val line = typed(text)
+    return advance(line, line.length)
+  }
+
+  /** The field starts over empty, and so does what it knows about the program's line. */
+  fun reset() {
+    sent = ""
+    pending = ""
+  }
+
+  private fun advance(line: String, settled: Int): String {
+    var kept = sent.commonPrefixWith(line).length
+    // A backspace removes a letter together with its accents, so a changed accent takes its letter along.
+    while (kept in 1..<sent.length && isZeroWidth(sent.codePointAt(kept))) kept = sent.offsetByCodePoints(kept, -1)
+    val output = StringBuilder()
+    var at = kept
+    while (at < sent.length) {
+      val codePoint = sent.codePointAt(at)
+      if (!isZeroWidth(codePoint)) output.append(DELETE)
+      at += Character.charCount(codePoint)
+    }
+    val end = maxOf(kept, settled)
+    output.append(line, kept, end)
+    sent = line.substring(0, end)
+    pending = line.substring(end)
+    return output.toString()
+  }
+
+  private fun typed(text: String) = composeHangul(text).replace(NO_BREAK_SPACE, ' ')
+}

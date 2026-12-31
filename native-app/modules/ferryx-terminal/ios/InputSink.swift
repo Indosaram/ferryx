@@ -1,0 +1,50 @@
+import Foundation
+
+/// Decides which characters the terminal receives while a keyboard edits a hidden text field.
+///
+/// A keyboard does not type characters: it edits text, and may still change what it wrote last. That
+/// part is held back and shown at the cursor as `pending`; everything before it is sent, once. If the
+/// keyboard changes text that was already sent, backspaces take that text off the program's line and
+/// the new text follows.
+struct InputSink {
+  /// What the program received of the field's text.
+  private var sent: [Unicode.Scalar] = []
+
+  private(set) var pending = ""
+
+  /// The characters to send now that the field holds `text`, of which the keyboard may still change
+  /// what follows `open`, counted in UTF-16 as UIKit does.
+  mutating func update(_ text: String, open: Int) -> String {
+    var settled = Substring((text as NSString).substring(to: open)).unicodeScalars
+    // Single letters are only settled by what follows them: the next one may complete a syllable.
+    while let last = settled.last, isHangulLetter(last) { settled.removeLast() }
+    return advance(typed(text), settled: typed(String(settled)).count)
+  }
+
+  /// The characters to send when the keyboard may no longer change any of `text`.
+  mutating func finish(_ text: String) -> String {
+    let line = typed(text)
+    return advance(line, settled: line.count)
+  }
+
+  /// The field starts over empty, and so does what it knows about the program's line.
+  mutating func reset() {
+    sent = []
+    pending = ""
+  }
+
+  private mutating func advance(_ line: [Unicode.Scalar], settled: Int) -> String {
+    var kept = zip(sent, line).prefix { $0 == $1 }.count
+    // A backspace removes a letter together with its accents, so a changed accent takes its letter along.
+    while kept > 0, kept < sent.count, isZeroWidth(sent[kept]) { kept -= 1 }
+    let removed = sent[kept...].filter { !isZeroWidth($0) }.count
+    let end = max(kept, settled)
+    sent = Array(line[..<end])
+    pending = String(String.UnicodeScalarView(line[end...]))
+    return String(repeating: "\u{7F}", count: removed) + String(String.UnicodeScalarView(line[kept..<end]))
+  }
+
+  private func typed(_ text: String) -> [Unicode.Scalar] {
+    composeHangul(text).unicodeScalars.map { $0 == "\u{A0}" ? " " : $0 }
+  }
+}
