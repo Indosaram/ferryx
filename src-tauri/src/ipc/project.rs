@@ -43,10 +43,8 @@ fn ensure_browser_workspace_dir(
             ),
         )
     })?;
-    // Pin as a plain directory so an ancestor `$HOME/.git` or enclosing checkout never hijacks
-    // the dedicated browser-session workspace.
     registry
-        .register_plain_dir(BROWSER_SESSION_WORKSPACE_ID, &dir)
+        .register(BROWSER_SESSION_WORKSPACE_ID, &dir)
         .map_err(IpcError::from)?;
     let canonical = registry
         .repo_root(BROWSER_SESSION_WORKSPACE_ID)

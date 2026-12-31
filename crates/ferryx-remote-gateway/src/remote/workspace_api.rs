@@ -1184,9 +1184,10 @@ fn resolve_common_dir_fast(git_dir: &std::path::Path) -> Option<PathBuf> {
 /// Returns:
 /// - `Some(Some((top, git_dir, common_dir)))` when `root` is unambiguously a valid Git repo or
 ///   linked worktree root;
-/// - `Some(None)` when neither `root` nor any ancestor contains `.git` (plain directory);
-/// - `None` when Git env overrides, mismatched owner UID, nested `.git` ancestors, custom config,
-///   or corrupt/unusual `.git` metadata require falling back to `git rev-parse`.
+/// - `Some(None)` when `root` has no `.git` entry (plain directory, regardless of any ancestor
+///   `.git`);
+/// - `None` when Git env overrides, mismatched owner UID, custom config, or corrupt/unusual
+///   `.git` metadata require falling back to `git rev-parse`.
 fn resolve_git_dirs_fast(root: &std::path::Path) -> Option<Option<(PathBuf, PathBuf, String)>> {
     for var in [
         "GIT_DIR",
@@ -1212,18 +1213,7 @@ fn resolve_git_dirs_fast_inner(
 ) -> Option<Option<(PathBuf, PathBuf, String)>> {
     let dot_git = root.join(".git");
     match std::fs::symlink_metadata(&dot_git) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut cursor = root.parent();
-            while let Some(ancestor) = cursor {
-                match std::fs::symlink_metadata(ancestor.join(".git")) {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        cursor = ancestor.parent();
-                    }
-                    _ => return None,
-                }
-            }
-            Some(None)
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
         Ok(meta) if meta.is_dir() => {
             if !has_matching_owner_uid(root) || !has_matching_owner_uid(&dot_git) {
                 return None;
@@ -1372,9 +1362,8 @@ fn sanitize_git_remote(s: String) -> Option<String> {
     }
 }
 
-/// Computes a cheap stat fingerprint of `root`, its Git metadata files, and (when `root/.git`
-/// is absent) the nearest ancestor `.git` so unchanged repositories, non-git directories, nested
-/// invalid subdirectories, and missing roots skip spawning `git rev-parse`.
+/// Computes a cheap stat fingerprint of `root` and its Git metadata files so unchanged
+/// repositories, plain directories, and missing roots skip spawning `git rev-parse`.
 fn probe_fingerprint(
     root: &std::path::Path,
 ) -> crate::daemon::workspace_service::ProjectProbeFingerprint {
@@ -1384,8 +1373,6 @@ fn probe_fingerprint(
         return ProjectProbeFingerprint {
             root: None,
             dot_git: None,
-            ancestor_dot_git_path: None,
-            ancestor_dot_git: None,
             head: None,
             resolved_ref_path: None,
             resolved_ref: None,
@@ -1397,8 +1384,6 @@ fn probe_fingerprint(
         return ProjectProbeFingerprint {
             root: root_stamp,
             dot_git: None,
-            ancestor_dot_git_path: None,
-            ancestor_dot_git: None,
             head: None,
             resolved_ref_path: None,
             resolved_ref: None,
@@ -1408,25 +1393,6 @@ fn probe_fingerprint(
     }
     let dot_git_path = root.join(".git");
     let dot_git = FsStamp::of(&dot_git_path);
-    let (ancestor_dot_git_path, ancestor_dot_git) = if dot_git.is_none() {
-        let mut found = (None, None);
-        let mut cursor = root.parent();
-        while let Some(ancestor) = cursor {
-            let candidate = ancestor.join(".git");
-            match std::fs::symlink_metadata(&candidate) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    cursor = ancestor.parent();
-                }
-                _ => {
-                    found = (Some(candidate.clone()), FsStamp::of(&candidate));
-                    break;
-                }
-            }
-        }
-        found
-    } else {
-        (None, None)
-    };
     let (git_dir, common_dir) = match &dot_git {
         Some(dg) if dg.is_dir => (Some(dot_git_path.clone()), Some(dot_git_path.clone())),
         Some(_) => {
@@ -1487,8 +1453,6 @@ fn probe_fingerprint(
     ProjectProbeFingerprint {
         root: root_stamp,
         dot_git,
-        ancestor_dot_git_path,
-        ancestor_dot_git,
         head,
         resolved_ref_path,
         resolved_ref,
@@ -1580,7 +1544,9 @@ fn project(
                 }
             };
             if std::fs::canonicalize(&top).ok().as_deref() != Some(root) {
-                p.availability = Availability::Invalid;
+                if root.join(".git").exists() {
+                    p.availability = Availability::Invalid;
+                }
                 return Ok(());
             }
             p.git_root = Some(p.repo_root.clone());
@@ -1630,7 +1596,7 @@ fn project_cached(
     }
     let probed = project(id, root, revision, context)?;
     // Cache all deterministic outcomes (Ready with or without git_root, Invalid, and Missing)
-    // keyed by the root + git + ancestor-.git stat fingerprint. PermissionDenied is omitted
+    // keyed by the root + git stat fingerprint. PermissionDenied is omitted
     // because OS permission grants (e.g. macOS TCC) can change without updating directory mtime.
     if matches!(
         probed.availability,
@@ -2246,10 +2212,6 @@ async fn mutate(
                     #[cfg(any(test, feature = "test-support"))]
                     probe(state, "prepare");
                     let root = path(repo)?;
-                    let root = match git(&root, &["rev-parse", "--show-toplevel"], context)? {
-                        Some(top) => path(&top)?,
-                        None => root,
-                    };
                     let p = project(&resource, &root, crate::scoped_contracts::Epoch(0), context)?;
                     if p.availability == Availability::PermissionDenied {
                         return Err("PERMISSION_DENIED".into());
@@ -2366,8 +2328,8 @@ async fn mutate(
                             return Err("INVALID_PATH".into());
                         }
                         // A stable native pathname is not a stable Git identity.
-                        // Refresh under admission using the original request budget;
-                        // project rejects a root now nested in another repository.
+                        // Refresh under admission using the original request budget so Git
+                        // metadata reflects any `.git` added or removed directly at `root`.
                         let mut p =
                             project(&prepared_project.workspace_id, &root, c.revision, context)?;
                         if p.availability == Availability::PermissionDenied {
@@ -2575,10 +2537,10 @@ mod fast_git_probe_tests {
             )))
         );
 
-        // Nested subdirectory falls back to git rev-parse so Invalid detection matches Git.
+        // Nested subdirectory without its own `.git` resolves directly as a plain directory.
         let nested = repo.join("nested");
         std::fs::create_dir_all(&nested).unwrap();
-        assert_eq!(resolve_git_dirs_fast_inner(&nested), None);
+        assert_eq!(resolve_git_dirs_fast_inner(&nested), Some(None));
 
         // Linked worktree (.git file + relative commondir, including CRLF) resolves directly.
         let wt_git_dir = git_dir.join("worktrees").join("wt1");
@@ -2756,7 +2718,6 @@ mod fast_git_probe_tests {
         assert!(p1.git_root.is_none());
         let fp_plain = probe_fingerprint(&plain);
         assert!(fp_plain.dot_git.is_none());
-        assert!(fp_plain.ancestor_dot_git_path.is_none());
         assert!(
             service
                 .project_inventory_cache
@@ -2788,44 +2749,42 @@ mod fast_git_probe_tests {
         assert_eq!(p3.availability, Availability::Ready);
         assert!(p3.git_root.is_none());
 
-        // 4. Nested subdirectory inside a Git repo is Invalid and MUST be cached.
+        // 4. Nested subdirectory inside a Git repo stays Ready (plain folder) and cached
+        //    regardless of ancestor `.git` changes.
         let parent_repo = base.join("parent-repo");
         let nested = parent_repo.join("sub").join("nested");
         std::fs::create_dir_all(&nested).unwrap();
-        // First probe while parent_repo has no `.git` -> Ready (non-git).
         let n1 = project_cached(&service, "nested", &nested, rev, &ctx).unwrap();
         assert_eq!(n1.availability, Availability::Ready);
         assert!(n1.git_root.is_none());
         let fp_n1 = probe_fingerprint(&nested);
-        assert!(fp_n1.ancestor_dot_git_path.is_none());
+        assert!(fp_n1.dot_git.is_none());
 
-        // Now create ancestor `.git` -> fingerprint changes -> cache invalidates -> Invalid!
+        // Creating ancestor `.git` leaves the nested plain folder Ready and keeps its cache hit.
         create_valid_git_dir(&parent_repo.join(".git"));
         let fp_n2 = probe_fingerprint(&nested);
-        assert_ne!(fp_n1, fp_n2);
-        assert_eq!(
-            fp_n2.ancestor_dot_git_path.as_deref(),
-            Some(parent_repo.join(".git").as_path())
-        );
-        assert!(fp_n2.ancestor_dot_git.is_some());
+        assert_eq!(fp_n1, fp_n2);
         let n2 = project_cached(&service, "nested", &nested, rev, &ctx).unwrap();
-        assert_eq!(n2.availability, Availability::Invalid);
+        assert_eq!(n2.availability, Availability::Ready);
+        assert!(n2.git_root.is_none());
         assert!(
             service
                 .project_inventory_cache
                 .get(&nested, &fp_n2)
                 .is_some(),
-            "Invalid nested git directory must be cached"
+            "nested plain folder must remain cached"
         );
 
-        // Removing ancestor `.git` invalidates the Invalid cache entry -> Ready again!
-        std::fs::remove_dir_all(parent_repo.join(".git")).unwrap();
+        // Creating `.git` inside the nested folder itself promotes it to a Git repo.
+        create_valid_git_dir(&nested.join(".git"));
         let fp_n3 = probe_fingerprint(&nested);
         assert_ne!(fp_n2, fp_n3);
-        assert!(fp_n3.ancestor_dot_git_path.is_none());
         let n3 = project_cached(&service, "nested", &nested, rev, &ctx).unwrap();
         assert_eq!(n3.availability, Availability::Ready);
-        assert!(n3.git_root.is_none());
+        assert_eq!(
+            n3.git_root.as_deref(),
+            Some(nested.to_string_lossy().as_ref())
+        );
     }
 
     #[test]

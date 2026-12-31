@@ -89,18 +89,18 @@ async fn r1_topology_after_gate_http() {
             let body = response.text().await.unwrap();
             let catalog = service.catalog().unwrap();
             eprintln!("R1 topology parent_git={parent_git} status={status} rows={} revision={} body={body}", catalog.workspaces.len(), catalog.revision.0);
+            assert_eq!(status, 201);
+            let project: super::machine_protocol::Project = serde_json::from_str(&body).unwrap();
+            assert_eq!(project.availability, super::machine_protocol::Availability::Ready);
+            assert_eq!(project.repo_root, canonical.to_string_lossy());
+            assert_eq!(catalog.workspaces.len(), 1);
             if parent_git {
-                assert_eq!(status, 400, "stale prepared root must not commit");
-                let error: super::machine_protocol::ErrorEnvelope = serde_json::from_str(&body).unwrap();
-                assert_eq!(error.error.code, "INVALID_PATH");
-                assert!(catalog.workspaces.is_empty());
-                assert_eq!(catalog.revision.0, 0);
+                // Initializing Git in an ancestor directory leaves the child plain folder Ready.
+                assert!(project.git_root.is_none());
+                assert!(project.git_common_dir.is_none());
             } else {
-                assert_eq!(status, 201);
-                let project: super::machine_protocol::Project = serde_json::from_str(&body).unwrap();
                 assert_eq!(project.git_root.as_deref(), canonical.to_str());
                 assert!(project.git_common_dir.is_some());
-                assert_eq!(catalog.workspaces.len(), 1);
             }
             let replay = client.post(format!("http://{addr}/api/v1/workspace/projects")).bearer_auth(&token).body(payload).send().await.unwrap();
             assert_eq!(replay.status().as_u16(), status);
@@ -288,7 +288,16 @@ async fn project_http_fixture(inject_request_failure: bool) {
             .status()
             .unwrap()
             .success());
-        let added = client.post(format!("http://{addr}/api/v1/workspace/projects")).bearer_auth(&token).body(serde_json::json!({"requestId": uuid::Uuid::new_v4().to_string(), "repoPath": nested}).to_string()).send().await.unwrap();
+        let added_nested = client.post(format!("http://{addr}/api/v1/workspace/projects")).bearer_auth(&token).body(serde_json::json!({"requestId": uuid::Uuid::new_v4().to_string(), "repoPath": nested}).to_string()).send().await.unwrap();
+        assert_eq!(added_nested.status().as_u16(), 201);
+        let nested_project: super::machine_protocol::Project =
+            serde_json::from_slice(&added_nested.bytes().await.unwrap()).unwrap();
+        assert_eq!(
+            nested_project.repo_root,
+            std::fs::canonicalize(&nested).unwrap().to_str().unwrap()
+        );
+        assert!(nested_project.git_root.is_none());
+        let added = client.post(format!("http://{addr}/api/v1/workspace/projects")).bearer_auth(&token).body(serde_json::json!({"requestId": uuid::Uuid::new_v4().to_string(), "repoPath": git_root}).to_string()).send().await.unwrap();
         assert_eq!(added.status().as_u16(), 201);
         let git: super::machine_protocol::Project =
             serde_json::from_slice(&added.bytes().await.unwrap()).unwrap();
@@ -345,11 +354,19 @@ async fn project_http_fixture(inject_request_failure: bool) {
             .workspaces
             .catalog()
             .unwrap();
-        assert_eq!(catalog.workspaces.len(), 1);
+        assert_eq!(catalog.workspaces.len(), 2);
         assert!(catalog
             .workspaces
             .values()
-            .all(|r| r.repo_root.ends_with("git")));
+            .all(|r| r.availability == super::machine_protocol::Availability::Ready));
+        assert!(catalog
+            .workspaces
+            .values()
+            .any(|r| r.repo_root.ends_with("git")));
+        assert!(catalog
+            .workspaces
+            .values()
+            .any(|r| r.repo_root.ends_with("nested")));
         drop(restored);
     })
     .catch_unwind()

@@ -35,7 +35,7 @@ pub use rescan::*;
 pub const BROWSER_SESSION_WORKSPACE_ID: &str = "app.ferryx-browser";
 
 /// Returns true when `workspace_id` is an app-managed internal workspace (such as Browser-mode
-/// chat) that must remain isolated from user coding project catalogs and git repo walks.
+/// chat) that must remain isolated from user coding project catalogs.
 #[must_use]
 pub fn is_internal_workspace_id(workspace_id: &str) -> bool {
     workspace_id == BROWSER_SESSION_WORKSPACE_ID
@@ -545,15 +545,26 @@ prunable reason gitdir gone
     }
 
     #[test]
-    fn worktree_manager_resolves_nested_git_directory_to_canonical_root() {
+    fn worktree_manager_keeps_nested_subdirectory_as_plain_folder() {
         let (_temp, manager) = setup_test_repo();
         let nested_directory = manager.repo_root().join("src-tauri");
-        fs::create_dir_all(&nested_directory).expect("create nested launch directory");
+        fs::create_dir_all(&nested_directory).expect("create nested directory");
+        let canonical_nested = fs::canonicalize(&nested_directory).unwrap();
 
         let resolved = WorktreeManager::try_new(&nested_directory)
-            .expect("nested Git directory must resolve to its repository root");
+            .expect("nested subdirectory inside a Git repo must register as a plain folder");
 
-        assert_eq!(resolved.repo_root(), manager.repo_root());
+        assert_eq!(resolved.repo_root(), canonical_nested);
+        assert!(
+            !resolved.is_git_backed(),
+            "a subdirectory without its own .git must not inherit the parent repository"
+        );
+        assert!(resolved.list_worktrees().unwrap().is_empty());
+
+        // Initializing Git directly inside the nested directory promotes it independently.
+        init_repo_with_commit(&nested_directory);
+        assert!(resolved.is_git_backed());
+        assert_eq!(resolved.list_worktrees().unwrap().len(), 1);
     }
 
     #[test]
