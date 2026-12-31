@@ -25,7 +25,7 @@ struct Link {
     host_driver: JoinSet<()>,
 }
 
-async fn loopback_socket(rtc: &mut DirectRtc) -> IceSocket {
+async fn loopback_socket(rtc: &mut Rtc) -> IceSocket {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let local = socket.local_addr().unwrap();
     rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
@@ -35,12 +35,8 @@ async fn loopback_socket(rtc: &mut DirectRtc) -> IceSocket {
     }
 }
 
-/// Two drivers joined by one DataChannel over real loopback UDP.
-async fn link() -> Link {
-    let mut client = DirectRtc::build(ice_config(), Instant::now());
-    let mut host = DirectRtc::build(ice_config(), Instant::now());
-    let client_socket = loopback_socket(&mut client).await;
-    let host_socket = loopback_socket(&mut host).await;
+/// Completes the offer and answer for one DataChannel that `client` opens.
+fn negotiate(client: &mut Rtc, host: &mut Rtc) {
     let mut changes = client.sdp_api();
     changes.add_channel("ferryx".into());
     let (offer, pending) = changes.apply().expect("an offer with a data channel");
@@ -49,6 +45,15 @@ async fn link() -> Link {
         .sdp_api()
         .accept_answer(pending, answer)
         .expect("answer accepted");
+}
+
+/// Two drivers joined by one DataChannel over real loopback UDP.
+async fn link() -> Link {
+    let mut client = DirectRtc::build(ice_config(), Instant::now());
+    let mut host = DirectRtc::build(ice_config(), Instant::now());
+    let client_socket = loopback_socket(&mut client).await;
+    let host_socket = loopback_socket(&mut host).await;
+    negotiate(&mut client, &mut host);
 
     let (mut client_driver, mut host_driver) = (JoinSet::new(), JoinSet::new());
     let client = start_driver(
@@ -67,6 +72,164 @@ async fn link() -> Link {
         host: host.expect("host channel"),
         host_driver,
     }
+}
+
+/// A plain str0m client the test steps itself, so it sees what the host acknowledged and chooses
+/// how to close.
+struct Peer {
+    rtc: Rtc,
+    ice: IceSocket,
+    channel: Option<ChannelId>,
+    unsent: VecDeque<Vec<u8>>,
+    written: usize,
+    /// The channel, the connection or its consent ended.
+    ended: bool,
+}
+
+/// What a [`Peer`] leaves unacknowledged: little enough that no socket buffer drops any of it, so
+/// everything acknowledged arrived in order.
+const PEER_IN_FLIGHT: usize = 32 * 1024;
+
+impl Peer {
+    fn queue(&mut self, data: &[u8], message: usize) {
+        self.unsent.extend(data.chunks(message).map(<[u8]>::to_vec));
+    }
+
+    fn unacknowledged(&mut self) -> usize {
+        self.channel
+            .and_then(|id| self.rtc.channel(id))
+            .map_or(0, |mut channel| channel.buffered_amount())
+    }
+
+    fn acknowledged(&mut self) -> usize {
+        // The channel's own opening message counts as unacknowledged at first.
+        self.written.saturating_sub(self.unacknowledged())
+    }
+
+    /// Runs the connection, sending what is queued, until `done`.
+    async fn drive(&mut self, done: impl FnMut(&mut Self) -> bool) {
+        tokio::time::timeout(LIMIT, self.run(done))
+            .await
+            .expect("the peer gets there in time");
+    }
+
+    async fn run(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
+        let mut datagram = [0; MAX_DATAGRAM];
+        loop {
+            let wake_at = self.poll().await;
+            if self.write_queued() {
+                continue;
+            }
+            if done(self) {
+                return;
+            }
+            let wait = wake_at
+                .saturating_duration_since(Instant::now())
+                .min(MAX_TIMER_SLEEP);
+            tokio::select! {
+                received = self.ice.socket.recv_from(&mut datagram) => {
+                    // Windows reports a closed peer's port here; the timer path goes on.
+                    let Ok((len, source)) = received else { continue };
+                    let contents = &datagram[..len];
+                    if let Ok(receive) =
+                        Receive::new(Protocol::Udp, source, self.ice.local, contents)
+                    {
+                        let input = Input::Receive(Instant::now(), receive);
+                        self.rtc.handle_input(input).expect("input");
+                    }
+                }
+                () = tokio::time::sleep(wait) => {
+                    self.rtc.handle_input(Input::Timeout(Instant::now())).expect("timer");
+                }
+            }
+        }
+    }
+
+    async fn poll(&mut self) -> Instant {
+        loop {
+            match self.rtc.poll_output().expect("output") {
+                Output::Timeout(at) => return at,
+                Output::Transmit(transmit) => {
+                    // The host may be gone already.
+                    let _ = self
+                        .ice
+                        .socket
+                        .send_to(&transmit.contents, transmit.destination)
+                        .await;
+                }
+                Output::Event(Event::ChannelOpen(id, _)) => self.channel = Some(id),
+                Output::Event(
+                    Event::ChannelClose(_)
+                    | Event::Closed
+                    | Event::IceConnectionStateChange(IceConnectionState::Disconnected),
+                ) => self.ended = true,
+                Output::Event(_) => {}
+            }
+        }
+    }
+
+    fn write_queued(&mut self) -> bool {
+        let mut wrote = false;
+        while self.unacknowledged() < PEER_IN_FLIGHT {
+            let Some(mut channel) = self.channel.and_then(|id| self.rtc.channel(id)) else {
+                break;
+            };
+            let Some(message) = self.unsent.pop_front() else {
+                break;
+            };
+            assert!(channel.write(true, &message).expect("write"));
+            self.written += message.len();
+            wrote = true;
+        }
+        wrote
+    }
+
+    /// Closes the connection and sends out what that takes.
+    async fn close(&mut self) {
+        self.rtc.close().expect("close");
+        self.drive(|peer| !peer.rtc.is_alive()).await;
+    }
+}
+
+struct PeerLink {
+    peer: Peer,
+    host: DataChannelByteStream,
+    host_driver: JoinSet<()>,
+}
+
+/// A [`Peer`] joined to a driver by one DataChannel over real loopback UDP.
+async fn peer_link() -> PeerLink {
+    let mut client = ice_config().build(Instant::now());
+    let mut host = DirectRtc::build(ice_config(), Instant::now());
+    let ice = loopback_socket(&mut client).await;
+    let host_socket = loopback_socket(&mut host).await;
+    negotiate(&mut client, &mut host);
+    let mut peer = Peer {
+        rtc: client,
+        ice,
+        channel: None,
+        unsent: VecDeque::new(),
+        written: 0,
+        ended: false,
+    };
+    let mut host_driver = JoinSet::new();
+    let opened = start_driver(&mut host_driver, host, vec![host_socket], HashSet::new());
+    peer.drive(|peer| peer.channel.is_some()).await;
+    let host = opened.await.expect("host channel");
+    PeerLink {
+        peer,
+        host,
+        host_driver,
+    }
+}
+
+async fn read_to_end(host: &mut DataChannelByteStream) -> Vec<u8> {
+    let mut received = Vec::new();
+    tokio::time::timeout(LIMIT, host.read_to_end(&mut received))
+        .await
+        .expect("the stream ends")
+        .expect("the stream is intact");
+    received
 }
 
 /// Bytes whose value depends on their position, so loss, repetition and reordering all show.
@@ -207,29 +370,19 @@ async fn full_duplex_echo_survives_a_slow_reader() {
 
 /// Bytes the peer was told have arrived reach the session even when the peer closes before the
 /// session reads them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn acknowledged_bytes_survive_the_peers_close() {
     const TOTAL: usize = STREAM_QUEUE_BYTES + INBOUND_HIGH_WATER / 2;
-    let Link {
-        mut client,
-        mut client_driver,
+    let PeerLink {
+        mut peer,
         mut host,
-        mut host_driver,
-    } = link().await;
+        host_driver: _host_driver,
+    } = peer_link().await;
     let data = pattern(TOTAL);
-    client.write_all(&data).await.unwrap();
-    client.shutdown().await.unwrap();
-    tokio::time::timeout(LIMIT, client_driver.join_next())
-        .await
-        .expect("the client closes once its bytes are acknowledged");
-    // The host's driver has to outlive the close for as long as bytes wait for the session.
-    let ended = tokio::time::timeout(Duration::from_millis(500), host_driver.join_next()).await;
-    assert!(ended.is_err(), "the driver dropped acknowledged bytes");
+    peer.queue(&data, DATA_CHANNEL_CHUNK);
+    peer.drive(|peer| peer.acknowledged() == TOTAL).await;
+    peer.close().await;
 
-    let mut received = Vec::new();
-    tokio::time::timeout(LIMIT, host.read_to_end(&mut received))
-        .await
-        .expect("the stream ends")
-        .unwrap();
+    let received = read_to_end(&mut host).await;
     assert!(received == data, "received {} of {TOTAL}", received.len());
 }
