@@ -466,7 +466,7 @@ describe("InboxPopover", () => {
     );
 
     const banner = await screen.findByTestId("chatty-mute-banner");
-    expect(banner).toHaveTextContent("local:s-chatty sent 10 background alerts — Mute?");
+    expect(banner).toHaveTextContent("s-chatty sent 10 background alerts — Mute?");
     expect(screen.getByTestId("attention-shelf-stage")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("chatty-mute-toggle"));
@@ -483,11 +483,12 @@ describe("InboxPopover", () => {
       }),
     );
     const onMute = vi.fn();
+    const onFocusSession = vi.fn();
 
     render(
       <InboxPopover
         onClose={vi.fn()}
-        onFocusSession={vi.fn()}
+        onFocusSession={onFocusSession}
         onMuteSessionNotifications={onMute}
         load={async () => emptyPanelSnapshot()}
         subscribe={async () => () => undefined}
@@ -496,10 +497,14 @@ describe("InboxPopover", () => {
     );
 
     const banner = await screen.findByTestId("chatty-mute-banner");
-    expect(banner).toHaveTextContent("local:s-chatty sent 11 background alerts — Mute?");
+    expect(banner).toHaveTextContent("s-chatty sent 11 background alerts — Mute?");
     expect(within(banner).getByRole("button", { name: "Dismiss chatty alert banner" })).toBeInTheDocument();
     expect(within(banner).getByTestId("chatty-mute-toggle")).toHaveTextContent("Mute");
     expect(onMute).not.toHaveBeenCalled();
+
+    // Clicking the label focuses the noisy session.
+    fireEvent.click(within(banner).getByTestId("chatty-mute-focus"));
+    expect(onFocusSession).toHaveBeenCalledWith("local:s-chatty");
 
     // The episode ends when Rust clears the prompt; a later burst prompts again.
     setAttentionSnapshotForTests(makeSnapshot([], {}));

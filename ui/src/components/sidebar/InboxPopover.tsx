@@ -22,6 +22,7 @@ import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contra
 import { desktopPanelActions } from "../../lib/supervisorPanel/desktopActions";
 import { desktopSessionTriagePort } from "../../lib/supervisorPanel/desktopTriagePort";
 import { buildPanelView } from "../../lib/supervisorPanel/model";
+import { backendSessionIdOf, hostIdOf } from "../../lib/supervisorPanel/sessionAttention";
 import { type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
 import { dispatchAttentionAction } from "../../lib/tauri";
 import { requestOpenMailEmail } from "../../mail/shellTransport";
@@ -220,6 +221,17 @@ export function InboxPopover({
   const isChattyMuted = chattyPrompt
     ? chattyPrompt.muted || effectiveMutedSessions.has(chattyPrompt.sessionRef)
     : false;
+  const chattySessionLabel = useMemo(() => {
+    if (!chattyPrompt) return "";
+    const hostId = hostIdOf(chattyPrompt.sessionRef);
+    const backendId = backendSessionIdOf(chattyPrompt.sessionRef);
+    if (!hostId || hostId === "local") return backendId || chattyPrompt.sessionRef;
+    const match = shown.sessions.find(
+      (session) => session.hostId === hostId || session.sessionRef === chattyPrompt.sessionRef,
+    );
+    const hostLabel = match?.hostLabel?.trim();
+    return hostLabel ? `${hostLabel}:${backendId}` : chattyPrompt.sessionRef;
+  }, [chattyPrompt, shown.sessions]);
 
   const toggleChattyMute = async () => {
     if (!chattyPrompt) return;
@@ -480,11 +492,16 @@ export function InboxPopover({
             data-testid="chatty-mute-banner"
             className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-2 text-[11px] text-foreground"
           >
-            <span className="min-w-0 leading-snug text-status-warning">
+            <button
+              type="button"
+              data-testid="chatty-mute-focus"
+              onClick={() => onFocusSession(chattyPrompt.sessionRef)}
+              className="min-w-0 flex-1 rounded text-left leading-snug text-status-warning hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
               {isChattyMuted
-                ? `Background alerts muted for ${chattyPrompt.sessionRef}.`
-                : `${chattyPrompt.sessionRef} sent ${chattyPrompt.count} background alerts — Mute?`}
-            </span>
+                ? `Background alerts muted for ${chattySessionLabel}.`
+                : `${chattySessionLabel} sent ${chattyPrompt.count} background alerts — Mute?`}
+            </button>
             <button
               type="button"
               data-testid="chatty-mute-toggle"
