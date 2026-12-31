@@ -35,7 +35,7 @@ function signal(name, predicate) {
     events.addEventListener(name, listener);
   });
 }
-const vite = await createServer({ configFile: !1, root, plugins: [react()], css: { postcss: resolve(root, "ui") }, resolve: { alias: { "@": resolve(root, "ui/src"), react: resolve(root, "ui/node_modules/react"), "react-dom": resolve(root, "ui/node_modules/react-dom") } }, server: { host: "127.0.0.1", port: 0, hmr: !1, watch: { ignored: ["**/src-tauri/**", "**/target/**", "**/docs/evidence/**"] } } });
+const vite = await createServer({ configFile: !1, root, plugins: [react()], css: { postcss: resolve(root, "ui") }, resolve: { alias: { "@": resolve(root, "ui/src"), "@ferryx/remote-core": resolve(root, "packages/remote-core/src"), react: resolve(root, "ui/node_modules/react"), "react-dom": resolve(root, "ui/node_modules/react-dom") } }, server: { host: "127.0.0.1", port: 0, hmr: !1, watch: { ignored: ["**/src-tauri/**", "**/target/**", "**/docs/evidence/**"] } } });
 await vite.listen();
 const viteOrigin = vite.resolvedUrls.local[0], server = Bun.serve({
   hostname: "127.0.0.1",

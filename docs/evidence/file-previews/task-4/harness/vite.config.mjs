@@ -20,6 +20,7 @@ export default defineConfig({
     alias: {
       "@ui": path.join(UI, "src"),
       "@": path.join(UI, "src"),
+      "@ferryx/remote-core": path.join(UI, "../packages/remote-core/src"),
     },
   },
   css: {

@@ -27,6 +27,7 @@
       "react/*": ["./node_modules/@types/react/*"],
       "csstype": ["./node_modules/csstype"],
       "@ui/*": ["../ui/src/*"],
+      "@ferryx/remote-core/*": ["../packages/remote-core/src/*"],
       "@tauri-apps/api/core": ["./src/mock/core.ts"],
       "@tauri-apps/api/app": ["./src/mock/app.ts"],
       "@tauri-apps/api/event": ["./src/mock/events.ts"],
