@@ -1313,6 +1313,11 @@ export type LayoutSyncLoopOptions = {
    * the document back once something changed here; without this it gets it back at once.
    */
   isEvicted?: () => Promise<boolean>;
+  /**
+   * Whether the owner still runs that gave the last document. A lower revision then starts a document
+   * it had dropped, from a window that knew the last one: what it lacks was closed.
+   */
+  isSameOwner?: () => Promise<boolean>;
   /** Since when an incomplete list holds back the first document; shared by the loops of the document. */
   listWait?: ListWait;
 };
@@ -2246,6 +2251,7 @@ export function createLayoutSyncLoop({
   onDocument,
   onPut,
   isEvicted,
+  isSameOwner,
   listWait = { since: null },
 }: LayoutSyncLoopOptions): LayoutSyncLoop {
   // The document last read from or accepted by the owner; `null` until it answered once.
@@ -2910,8 +2916,10 @@ export function createLayoutSyncLoop({
       if (!isPaired || ownerSessions) pending = true;
       return "news";
     }
+    const isSame = known !== null && doc.revision < known.revision && await isSameOwner?.() === true;
+    if (stopped) return "unjudged";
     const seed = isPaired && known?.revision === 0 && ownerSessions !== undefined && canSeed?.() === true;
-    const rebased = await rebase(doc.tabs, baseOf(doc), { check: true, seed, later: !isPaired, fromStart: (known?.revision ?? 0) === 0 ? doc.revision : undefined });
+    const rebased = await rebase(doc.tabs, isSame ? known?.tabs ?? null : baseOf(doc), { check: true, seed, later: !isPaired, fromStart: (known?.revision ?? 0) === 0 ? doc.revision : undefined });
     if (stopped || !rebased) return "unjudged";
     const outcome = await show(doc, rebased.merged, rebased.mine, { check: true });
     if (stopped || outcome === "unshown") return "unjudged";

@@ -218,6 +218,11 @@ export function epochOf(epochs: Iterable<string | null | undefined>): string | n
   return others.length === 0 ? epoch ?? null : null;
 }
 
+export async function localDaemonEpoch(): Promise<string | null> {
+  const rows = await listTerminalInventory();
+  return epochOf(rows.filter((row) => row.running !== false && !isPairedProxySessionId(row.sessionId)).map((row) => row.daemonEpoch));
+}
+
 /** For a worktree that no loop keeps on screen: what its panes attach to comes when it is opened. */
 export type ParkedScope = {
   worktree: Worktree;
@@ -412,11 +417,17 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
   let listedEpoch: string | null = null;
   let daemonEpoch: string | null = null;
   let isAnswered = false;
+  /** The document of which a save was asked for. */
+  let saved: SharedLayout | null = null;
   const noteEpochs = (epochs: (string | null | undefined)[]) => {
     if (parked) return;
     listedEpoch = epochOf(epochs);
     // The first document is asked for before the first list.
     if (isAnswered) daemonEpoch ??= listedEpoch;
+  };
+  const ownerEpochNow = async (): Promise<string | null> => {
+    if (parked) return parked.ownerEpoch(true);
+    return adapter ? (await adapter.capabilities()).daemonEpoch : localDaemonEpoch();
   };
   const owner = adapter && remoteWorkspaceId
     ? pairedTransport(adapter, remoteWorkspaceId, wireKey)
@@ -439,6 +450,8 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     },
     put: async (baseRevision, tabs) => {
       const result = await owner.put(baseRevision, tabs);
+      // `onPut` asks for that save.
+      if (!result.conflict) saved = { ...result.layout, tabs };
       daemonEpoch = listedEpoch;
       isAnswered = true;
       // Another edit was sent meanwhile: this answer is the first document then.
@@ -892,6 +905,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     recordPublishedIds(sessions, lastIds);
     if (parked) {
       writeParked(parked.worktree, layout, Object.fromEntries([...minted.keys(), ...moved.keys()].map((id) => [id, sessions[id]])));
+      saved = doc;
     } else {
       scope.dispatch({ type: "RESTORE_WORKSPACE", state: next });
     }
@@ -938,6 +952,8 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     const start = takeStart(held, wasAway);
     let hasLeft = false;
     let owesSave = false;
+    let knownEpoch = daemonEpoch;
+    saved = held?.memory.known ?? null;
     const listWait = listWaitOf(documentId);
     const running: DocumentLoop = {
       memory: () => ({ ...opened.memory(), unshown, daemonEpoch }),
@@ -953,7 +969,13 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     const opened = createLayoutSyncLoop({
       resume: held?.memory,
       published: publishedFor(workspaceId, wireKey ?? ""),
-      onDocument: (doc) => notePublished(workspaceId, wireKey ?? "", doc),
+      onDocument: (doc) => {
+        notePublished(workspaceId, wireKey ?? "", doc);
+        knownEpoch = daemonEpoch;
+        // A document the layout already equals changes nothing else that is saved.
+        if (doc.revision !== (saved?.revision ?? 0) || JSON.stringify(doc.tabs) !== JSON.stringify(saved?.tabs ?? [])) requestLayoutSave(workspaceId);
+        saved = doc;
+      },
       onPut: () => {
         if (hasLeft) takeLateAnswer(documentId, running);
         requestLayoutSave(workspaceId);
@@ -994,6 +1016,11 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
       },
       debounceMs,
       listWait,
+      isSameOwner: async () => {
+        listedEpoch = await ownerEpochNow().catch(() => null);
+        daemonEpoch = listedEpoch;
+        return listedEpoch !== null && listedEpoch === knownEpoch;
+      },
       ...(parked ? {
         isEvicted: async () => {
           listedEpoch = await parked.ownerEpoch(true);

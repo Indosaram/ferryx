@@ -211,6 +211,9 @@ const EDITS: ReadonlySet<WorkspaceAction["type"]> = new Set([
   "SET_PANE_RATIO", "SET_TAB_PINNED", "SPLIT_PANE", "SWAP_PANES", "UPDATE_BROWSER_TAB",
 ]);
 
+/** Edits that come in bursts, as each step of a drag, and what a page changes by itself. They are saved with the next save. */
+const REPEATED_EDITS: ReadonlySet<WorkspaceAction["type"]> = new Set(["SET_PANE_RATIO", "UPDATE_BROWSER_TAB"]);
+
 /**
  * Call once `after` can be read. What `action` removed from or changed in a layout nobody reads, or
  * did not read yet, is applied to the stored `mine` too. A restart then tells it from what was lost or
@@ -218,6 +221,8 @@ const EDITS: ReadonlySet<WorkspaceAction["type"]> = new Set([
  */
 export function noteLayoutRemoval(action: WorkspaceAction, workspaceId: string, before: WorkspaceState, after: WorkspaceState): void {
   if (!EDITS.has(action.type)) return;
+  const isSavedNow = !REPEATED_EDITS.has(action.type);
+  const edited: string[] = [];
   for (const [worktreeKey, entry] of entries.get(workspaceId) ?? []) {
     const from = layoutAt(before, entry);
     const to = layoutAt(after, entry);
@@ -232,16 +237,19 @@ export function noteLayoutRemoval(action: WorkspaceAction, workspaceId: string, 
     if (deepEqualJson(last, now)) continue;
     const mine = withEdit(memory.mine, last, now);
     if (entry.loop) {
-      // The layout on screen is saved with this in any case.
       entry.edited = { read: entry.loop.memory().mine, mine };
       entry.loop.localChanged();
     } else {
       // The owner may have restarted a session since a loop read the layout.
       entry.memory = { ...memory, mine, shownSince: withShown(memory.shownSince ?? [], memory.seen, last, now) };
-      requestLayoutSave(workspaceId);
     }
-    for (const listener of editListeners) listener({ workspaceId, worktreeKey });
+    // The layout on screen is saved with this in any case.
+    if (!isSavedNow && (!entry.loop || entry.loop.handOver)) requestLayoutSave(workspaceId);
+    edited.push(worktreeKey);
   }
+  // The app can end before any later save. A layout without a document yet is saved too.
+  if (isSavedNow && (before.layout !== after.layout || before.worktreeLayouts !== after.worktreeLayouts)) saveLayout?.(workspaceId, true);
+  for (const worktreeKey of edited) for (const listener of editListeners) listener({ workspaceId, worktreeKey });
 }
 
 const editListeners = new Set<(document: LayoutDocumentId) => void>();
@@ -259,9 +267,9 @@ export function announceLayoutEdits(workspaceId: string): void {
   }
 }
 
-let saveLayout: ((workspaceId: string) => void) | undefined;
+let saveLayout: ((workspaceId: string, isEdit?: boolean) => void) | undefined;
 
-/** `save` writes the layout of a workspace and its records soon. */
+/** `save` writes the layout of a workspace and its records soon, and an edit of a person at once. */
 export function setLayoutSaver(save: typeof saveLayout): void {
   saveLayout = save;
 }

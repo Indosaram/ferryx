@@ -748,7 +748,7 @@ describe("a pane closed in a layout nobody looks at", () => {
     const saves = vi.fn();
     setLayoutSaver(saves);
     createOwnedWorkspaceAccess("x", { isMounted: () => false, getState: app.state, dispatch: () => {} }).dispatch({ type: "CLOSE_TAB", tabId: "a" });
-    expect(saves).toHaveBeenCalledWith("x");
+    expect(saves).toHaveBeenCalledWith("x", true);
     const saved = app.save(getWorkspaceSnapshot("x")!);
     app.quit();
 
@@ -875,6 +875,8 @@ describe("saving what tells the unsent edits", () => {
       return put(...args);
     });
     app.act({ type: "RENAME_TAB", tabId: "a", label: "mine" });
+    expect(saves.mock.calls).toEqual([["x", true]]);
+    saves.mockClear();
     await advance(400);
     expect(saves.mock.calls).toEqual([["x"]]);
     expect(getLayoutMemory({ workspaceId: "x", worktreeKey: "main" })!.memory.unanswered).toHaveLength(1);
