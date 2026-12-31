@@ -895,8 +895,16 @@ impl DeviceGrantKernel {
 
     /// Admission gate for input: admitted only on a live attach whose selection
     /// still lies inside the device's current grant. Input after the grant
-    /// under the attach is revoked or narrowed is refused.
+    /// under the attach is revoked or narrowed is refused. A device holding no
+    /// grant at all is refused with `NoGrant` (matching
+    /// `DeviceGrantStore::admit`, which refuses `NoGrant` before inspecting the
+    /// selection); a revoked grant takes that branch even while a stale attach
+    /// is still bound, and a narrowed grant keeps fencing on the bound
+    /// selection (`SessionNotGranted` below).
     pub fn input(&self) -> Result<(), GrantRefusal> {
+        if !self.has_grant() {
+            return Err(GrantRefusal::NoGrant);
+        }
         let Some((workspace, session)) = &self.attached else {
             return Err(GrantRefusal::NoGrant);
         };

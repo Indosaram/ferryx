@@ -961,13 +961,20 @@ proptest! {
                 }
             }
 
-            // Invariants mirror the TLA spec.
-            // NoUngrantedAttach: an attach without a grant is never admitted.
-            if k.is_attached() {
-                prop_assert!(k.has_grant());
-            }
-            // NoInputAfterRevoke: a live attach's selection lies inside the current grant.
-            if let Some((w, s)) = k.attached() {
+            // Invariants mirror the TLA spec. The kernel deliberately keeps a
+            // stale attach bound across a revoke/narrow (that is what lets a
+            // narrowed grant fence input with `SessionNotGranted`), so
+            // `attached => SelInGrant` does NOT hold as a bare state invariant.
+            // The real safety properties are the admission fences:
+            // NoUngrantedAttach: an attach is admitted only while a grant exists
+            // and the selection lies inside it (asserted at the Attach arm).
+            // NoInputAfterRevoke: input is admitted only when the bound
+            // selection still lies inside the device's current grant. The Input
+            // arm asserts the refusal; here we assert the admitted direction.
+            if k.input().is_ok() {
+                let Some((w, s)) = k.attached() else {
+                    panic!("input admitted without an attach");
+                };
                 prop_assert!(sel_in_grant(
                     &k.granted_workspaces,
                     &k.granted_sessions,
