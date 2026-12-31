@@ -965,6 +965,16 @@ const MobileChatWorkspaceBody: React.FC<
     }
   }, [messages, isRunning, activityState, isAtBottom, scrollToBottom, promptCard]);
 
+  // The person's own message is what they want to see next, wherever they were reading.
+  const followSent = (taken: boolean | void) => {
+    if (taken !== false) {
+      setIsAtBottom(true);
+      setShowScrollPill(false);
+      scrollToBottom(false);
+    }
+    return taken;
+  };
+
   // An image that finishes loading, a card that opens or the keyboard changes the heights without a
   // new message; a reader who was at the end stays there.
   const isAtBottomRef = useRef(isAtBottom);
@@ -1647,11 +1657,11 @@ const MobileChatWorkspaceBody: React.FC<
             queuedMessages={queuedMessages}
             onCancelQueued={onCancelQueued}
             onQueue={onQueueMessage}
-            onSteer={onSteerMessage}
+            onSteer={onSteerMessage && ((text) => followSent(onSteerMessage(text)))}
             promptOpen={promptCard !== undefined && promptCard !== null}
             warning={composerWarning}
             warningAction={composerWarningAction}
-            onSend={onSendMessage}
+            onSend={(text) => followSent(onSendMessage(text))}
             harnessTrigger={harnessTrigger}
             contextUsage={contextUsage}
             tray={hasMessages ? null : (

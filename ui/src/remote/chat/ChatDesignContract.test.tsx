@@ -210,8 +210,8 @@ describe("chat design contract", () => {
     render(<DockedDecisionShelf items={items} />);
     expect(screen.getByTestId("decision-shelf")).toHaveClass("max-w-[780px]");
     expect(screen.getByTestId("decision-shelf")).not.toHaveClass("max-w-[46rem]");
-    expect(screen.getByTestId("decision-shelf-prev")).toHaveClass("size-10");
-    expect(screen.getByTestId("decision-shelf-next")).toHaveClass("size-10");
+    expect(screen.getByTestId("decision-shelf-prev")).toHaveClass("size-11");
+    expect(screen.getByTestId("decision-shelf-next")).toHaveClass("size-11");
     expect(screen.getByTestId("decision-shelf-later")).toHaveClass("min-h-11");
     fireEvent.click(screen.getByTestId("decision-shelf-later"));
     expect(screen.getByTestId("decision-shelf-folded")).toHaveClass("min-h-10", "px-3.5", "text-[13px]");
@@ -301,7 +301,7 @@ describe("chat design contract", () => {
     expect(mobile.messageActionsPinned).toBe("");
     expect(mobile.toolCallBody).toBe("rounded-lg border border-chat-border bg-chat-surface px-3 py-2");
     expect(mobile.decisionShelfAction).toBe("min-h-11");
-    expect(mobile.decisionShelfPagerButton).toBe("size-10");
+    expect(mobile.decisionShelfPagerButton).toBe("size-11");
     expect(mobile.suggestionRow).toBe("min-h-11 text-sm");
   });
 

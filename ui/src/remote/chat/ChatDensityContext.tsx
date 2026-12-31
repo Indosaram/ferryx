@@ -264,7 +264,7 @@ const MOBILE: ChatDensityClasses = {
   decisionDock: "px-3 sm:px-5",
   decisionShelfHeader: "min-h-10 px-3.5 text-[13px]",
   decisionShelfAction: "min-h-11",
-  decisionShelfPagerButton: "size-10",
+  decisionShelfPagerButton: "size-11",
   promptOption: "min-h-11 py-2 text-[14px]",
   promptAction: "min-h-11 px-4 text-sm",
   inlineControl: "min-h-9 text-xs",

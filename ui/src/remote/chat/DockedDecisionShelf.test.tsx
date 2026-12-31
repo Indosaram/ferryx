@@ -48,6 +48,20 @@ describe("DockedDecisionShelf", () => {
     expect(screen.getByTestId("decision-shelf-pager")).toHaveTextContent("2 of 2");
   });
 
+  it("stays on the decision being read when others arrive before it or leave", () => {
+    const { rerender } = render(<DockedDecisionShelf items={[item("a", "First"), item("b", "Second")]} />);
+    fireEvent.click(screen.getByTestId("decision-shelf-next"));
+    expect(screen.getByTestId("decision-shelf-label")).toHaveTextContent("Second");
+    rerender(<DockedDecisionShelf items={[item("c", "New"), item("a", "First"), item("b", "Second")]} />);
+    expect(screen.getByTestId("decision-shelf-label")).toHaveTextContent("Second");
+    expect(screen.getByTestId("decision-shelf-pager")).toHaveTextContent("3 of 3");
+    rerender(<DockedDecisionShelf items={[item("b", "Second"), item("d", "Later")]} />);
+    expect(screen.getByTestId("decision-shelf-label")).toHaveTextContent("Second");
+    // answered: the one that took its place is shown
+    rerender(<DockedDecisionShelf items={[item("d", "Later")]} />);
+    expect(screen.getByTestId("decision-shelf-label")).toHaveTextContent("Later");
+  });
+
   it("reads a digit as a pick only outside text fields", () => {
     const onDigit = vi.fn();
     render(

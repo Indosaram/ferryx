@@ -79,6 +79,17 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(screen.getByTestId("decision-pager")).toHaveTextContent("Question 2 of 2");
   });
 
+  it("keeps the question being read when an earlier one is answered elsewhere", () => {
+    const { rerender, props: p } = renderHome();
+    fireEvent.click(screen.getByRole("button", { name: "Next question" }));
+    const [first, second, ...rest] = panelSnapshotFixture.decisions;
+    const reordered = { ...panelSnapshotFixture, decisions: [second, first, ...rest] };
+    rerender(<PhoneSupervisorHome {...p} state={{ kind: "ready", snapshot: reordered }} />);
+    expect(screen.getByRole("article", { name: "Decision for Roblox build" })).toBeInTheDocument();
+    rerender(<PhoneSupervisorHome {...p} state={{ kind: "ready", snapshot: { ...panelSnapshotFixture, decisions: [second, ...rest] } }} />);
+    expect(screen.getByRole("article", { name: "Decision for Roblox build" })).toBeInTheDocument();
+  });
+
   it("moves between questions with a horizontal swipe, not a vertical scroll", () => {
     renderHome();
     const area = screen.getByTestId("decision-swipe-area");

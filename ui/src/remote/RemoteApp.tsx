@@ -1633,7 +1633,8 @@ const CHAT_ROW_OUTCOME_UNKNOWN_WARNING =
 const CHAT_STOP_REFUSED_WARNING =
   "Stop isn't available for this agent here, so nothing was sent. Open the terminal and press Ctrl-C to interrupt it.";
 const CHAT_QUEUE_POLL_MS = 2_000;
-const CHAT_STOP_FAILED_WARNING = "The stop request was not delivered.";
+const CHAT_STOP_FAILED_WARNING = "The stop request was not delivered. Try again.";
+const CHAT_STOP_WARNINGS: readonly string[] = [CHAT_STOP_REFUSED_WARNING, CHAT_STOP_FAILED_WARNING];
 const CHAT_HELD_WARNING = "Not sent: answer with one of the options above.";
 const CHAT_AMBIGUOUS_ANSWER_WARNING = "That answer did not name exactly one option, so it was not sent.";
 const CHAT_NO_SESSION_WARNING = "This session is not attached yet, so nothing was sent.";
@@ -1645,10 +1646,25 @@ const CHAT_HELD_REMOVED_NOTICE = "Held message removed.";
 /** How long a removed held message can be brought back. */
 const CHAT_HELD_UNDO_MS = 5000;
 
-/** A file refusal as one plain sentence: the limit codes name the limit, nothing else leaks. */
-function chatAttachErrorMessage(error: unknown): string {
+/** A file refusal as one plain sentence (the limit codes name the limit, nothing else leaks), and
+    whether only this file is at fault, so the rest of the pick can still go through. */
+function chatAttachFailure(error: unknown): { readonly message: string; readonly fileOnly: boolean } {
   const { code, details } = (error && typeof error === "object" ? error : {}) as { code?: unknown; details?: unknown };
-  return referenceFileLimitMessage(code, details) ?? userFacingError(error, { action: "attach that file" });
+  const limit = referenceFileLimitMessage(code, details);
+  return {
+    message: limit ?? userFacingError(error, { action: "attach that file" }),
+    fileOnly: limit !== null && (details as { limit?: unknown } | undefined)?.limit !== "fileCount",
+  };
+}
+
+const CHAT_ATTACH_NAMES_SHOWN = 3;
+/** Names the files left out of a pick of several; a single file needs no name. */
+function chatAttachErrorText(picked: number, skipped: readonly string[], messages: ReadonlySet<string>): string {
+  const reasons = [...messages].join(" ");
+  if (picked === 1) return reasons;
+  const more = skipped.length - CHAT_ATTACH_NAMES_SHOWN;
+  const names = skipped.slice(0, CHAT_ATTACH_NAMES_SHOWN).join(", ");
+  return `Not attached: ${names}${more > 0 ? ` and ${more} more` : ""}. ${reasons}`;
 }
 
 /** The reference-chat page size for the newest read and for an older page. */
@@ -6267,6 +6283,19 @@ export const RemoteHostConnection: React.FC<{
     enabled: chatGateway?.capabilities.includes(SEND_QUEUE_CAPABILITY) === true,
     onRefused: (message) => setChatWarnings((prev) => withChatWarning(prev, message)),
   });
+  /** Says why nothing happened right above the message box, where the press was; the notes at the
+      top of the conversation are off screen for a reader at its end. */
+  const showChatRefusal = useCallback((message: string) => {
+    setChatComposerNotice(message);
+    setChatWarnings((prev) => withChatWarning(prev, message));
+  }, []);
+  const clearChatRefusals = useCallback((messages: readonly string[]) => {
+    setChatComposerNotice((notice) => (notice !== null && messages.includes(notice) ? null : notice));
+    setChatWarnings((prev) => (prev.some((warning) => messages.includes(warning))
+      ? prev.filter((warning) => !messages.includes(warning))
+      : prev));
+  }, []);
+  const chatQueueRefusalsRef = useRef(new Set<string>());
   /** Runs one queue request and says why when the host refuses it. */
   const requestChatQueue = useCallback(async (
     target: ReferenceTargetRef,
@@ -6279,10 +6308,15 @@ export const RemoteHostConnection: React.FC<{
         reply.code === "FORBIDDEN"
           ? CHAT_VIEW_ONLY_WARNING
           : reply.message;
-      setChatWarnings((prev) => withChatWarning(prev, refusal));
+      chatQueueRefusalsRef.current.add(refusal);
+      if (chatTargetRef.current && sameReferenceTarget(chatTargetRef.current, target)) showChatRefusal(refusal);
+      else setChatWarnings((prev) => withChatWarning(prev, refusal));
+    } else {
+      clearChatRefusals([...chatQueueRefusalsRef.current, SEND_QUEUE_UNSUPPORTED]);
+      chatQueueRefusalsRef.current.clear();
     }
     return reply;
-  }, [runChatQueue]);
+  }, [clearChatRefusals, runChatQueue, showChatRefusal]);
   /** Queues a new chat's first message; the host types it once the agent is first idle. */
   const deliverLaunchPrompt = useCallback((target: ReferenceTargetRef, agentType: HarnessId, text: string) => {
     const keepInComposer = () => {
@@ -7346,11 +7380,11 @@ export const RemoteHostConnection: React.FC<{
       const text = rawText.trim();
       if (!text) return false;
       if (!target || !sessionId || !bearer) {
-        setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
+        showChatRefusal(CHAT_NO_SESSION_WARNING);
         return false;
       }
       if (text.length > REFERENCE_SUBMIT_MAX_CHARS) {
-        setChatWarnings((prev) => withChatWarning(prev, CHAT_SUBMIT_TOO_LONG_WARNING));
+        showChatRefusal(CHAT_SUBMIT_TOO_LONG_WARNING);
         return false;
       }
       if (heldId !== undefined) {
@@ -7469,6 +7503,10 @@ export const RemoteHostConnection: React.FC<{
             prev.filter(
               (warning) =>
                 warning !== CHAT_SEND_FAILED_WARNING &&
+                warning !== CHAT_NO_SESSION_WARNING &&
+                warning !== CHAT_SUBMIT_TOO_LONG_WARNING &&
+                warning !== CHAT_AMBIGUOUS_ANSWER_WARNING &&
+                warning !== CHAT_HELD_WARNING &&
                 warning !== CHAT_NO_AGENT &&
                 warning !== CHAT_OUTCOME_UNKNOWN_WARNING &&
                 warning !== SEND_QUEUE_UNSUPPORTED &&
@@ -7536,7 +7574,7 @@ export const RemoteHostConnection: React.FC<{
       setChatWarnings((prev) => withChatWarning(prev, refusal));
       return false;
     },
-    [chatTargetIsCurrent, paneHome, releaseStagedChatFiles],
+    [chatTargetIsCurrent, paneHome, releaseStagedChatFiles, showChatRefusal],
   );
 
   /**
@@ -7549,13 +7587,12 @@ export const RemoteHostConnection: React.FC<{
     const sessionId = chatSessionIdRef.current;
     const bearer = chatTokenRef.current;
     if (!target || !sessionId || !bearer) {
-      setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
+      showChatRefusal(CHAT_NO_SESSION_WARNING);
       return;
     }
     const capability = chatStopCapabilityFor(chatAgentTypeRef.current);
     if (capability === "refused") {
-      setChatComposerNotice(CHAT_STOP_REFUSED_WARNING);
-      setChatWarnings((prev) => withChatWarning(prev, CHAT_STOP_REFUSED_WARNING));
+      showChatRefusal(CHAT_STOP_REFUSED_WARNING);
       return;
     }
     // Each request carries a fresh requestId, so the host would send a second interrupt for a
@@ -7578,10 +7615,14 @@ export const RemoteHostConnection: React.FC<{
     } finally {
       chatStopInFlightRef.current.delete(stopKey);
     }
-    if (!outcome.ok && chatTargetIsCurrent(target)) {
-      setChatWarnings((prev) => withChatWarning(prev, CHAT_STOP_FAILED_WARNING));
-    }
-  }, [chatMutationBody, chatTargetIsCurrent]);
+    if (!chatTargetIsCurrent(target)) return;
+    if (outcome.ok) clearChatRefusals(CHAT_STOP_WARNINGS);
+    else showChatRefusal(CHAT_STOP_FAILED_WARNING);
+  }, [chatMutationBody, chatTargetIsCurrent, clearChatRefusals, showChatRefusal]);
+  // A stop that did not go through no longer matters once the turn is over.
+  useEffect(() => {
+    if (!chatIsRunning) clearChatRefusals(CHAT_STOP_WARNINGS);
+  }, [chatIsRunning, clearChatRefusals]);
 
   /**
    * Answer the prompt the user is looking at. The card owns the press/focus rules; this only
@@ -7709,7 +7750,7 @@ export const RemoteHostConnection: React.FC<{
     async (files: readonly File[]) => {
       const target = chatTargetRef.current;
       if (!target) {
-        setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
+        showChatRefusal(CHAT_NO_SESSION_WARNING);
         return;
       }
       setChatAttaching(true);
@@ -7719,9 +7760,10 @@ export const RemoteHostConnection: React.FC<{
       const route: ChatLaneRoute = { baseUrl: chatBaseUrlRef.current, token: chatTokenRef.current, computer: chatComputerRef.current };
       const staged: ReferenceFileReceipt[] = [];
       const stagedPairs: Array<{ readonly receipt: ReferenceFileReceipt; readonly file: File }> = [];
-      let failure: string | null = null;
+      const skipped: string[] = [];
+      const reasons = new Set<string>();
       const signal = chatLaneAbortRef.current.signal;
-      for (const file of files) {
+      for (const [at, file] of files.entries()) {
         try {
           const used = [...chatStagedFiles, ...staged].reduce((sum, entry) => sum + entry.receipt.sizeBytes, 0);
           const receipt = await stageReferenceChatFile(
@@ -7735,8 +7777,13 @@ export const RemoteHostConnection: React.FC<{
           stagedPairs.push({ receipt, file });
         } catch (error) {
           console.warn("Staging a chat file failed", error);
-          failure = chatAttachErrorMessage(error);
-          break;
+          const failure = chatAttachFailure(error);
+          reasons.add(failure.message);
+          if (!failure.fileOnly) {
+            skipped.push(...files.slice(at).map((left) => left.name));
+            break;
+          }
+          skipped.push(file.name);
         }
         if (!chatTargetIsCurrent(target)) break;
       }
@@ -7750,7 +7797,7 @@ export const RemoteHostConnection: React.FC<{
         return;
       }
       setChatAttaching(false);
-      if (failure !== null) setChatAttachError(failure);
+      if (skipped.length > 0) setChatAttachError(chatAttachErrorText(files.length, skipped, reasons));
       if (staged.length === 0) return;
       for (const { receipt, file } of stagedPairs) {
         stagedPreviews.registerPreview(receipt.receipt.attachmentId, file);
@@ -7770,7 +7817,7 @@ export const RemoteHostConnection: React.FC<{
       referenceDrafts.set(target, inserted);
       setChatDraftText(inserted);
     },
-    [chatFileTransport, chatStagedFiles, chatTargetIsCurrent, releaseStagedChatFiles, stagedPreviews.registerPreview],
+    [chatFileTransport, chatStagedFiles, chatTargetIsCurrent, releaseStagedChatFiles, showChatRefusal, stagedPreviews.registerPreview],
   );
 
   /** Delete a staged file. Explicit, and the only path that removes one. */
@@ -7792,6 +7839,7 @@ export const RemoteHostConnection: React.FC<{
         return;
       }
       if (stillCurrent) {
+        setChatAttachError(null);
         stagedPreviews.revokePreview(attachmentId);
         chatStagedFilesRef.current = chatStagedFilesRef.current.filter(
           (file) => file.receipt.attachmentId !== attachmentId,
@@ -7891,7 +7939,7 @@ export const RemoteHostConnection: React.FC<{
         }
         // An answer with no live session would be refused before it is sent: keep the text.
         if (!chatTargetRef.current || !chatSessionIdRef.current || !chatTokenRef.current) {
-          setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
+          showChatRefusal(CHAT_NO_SESSION_WARNING);
           return false;
         }
         if (referencePromptNeedsConfirmation(chatPrompt, typed)) {
@@ -7901,7 +7949,7 @@ export const RemoteHostConnection: React.FC<{
         }
         if (!referenceAnswerIsSingleChoice(typed)) {
           // An answer naming two options is ambiguous: it is neither sent nor held.
-          setChatWarnings((prev) => withChatWarning(prev, CHAT_AMBIGUOUS_ANSWER_WARNING));
+          showChatRefusal(CHAT_AMBIGUOUS_ANSWER_WARNING);
           return false;
         }
         const revision = chatScreenRevision;
@@ -7932,11 +7980,11 @@ export const RemoteHostConnection: React.FC<{
       const trimmed = text.trim();
       if (!trimmed) return false;
       if (!chatTargetRef.current || !chatSessionIdRef.current || !chatTokenRef.current) {
-        setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
+        showChatRefusal(CHAT_NO_SESSION_WARNING);
         return false;
       }
       if (trimmed.length > REFERENCE_SUBMIT_MAX_CHARS) {
-        setChatWarnings((prev) => withChatWarning(prev, CHAT_SUBMIT_TOO_LONG_WARNING));
+        showChatRefusal(CHAT_SUBMIT_TOO_LONG_WARNING);
         return false;
       }
       const target = chatTargetRef.current;
@@ -7950,10 +7998,11 @@ export const RemoteHostConnection: React.FC<{
         setChatHeld([...referenceQueues.read(target)]);
         setChatComposerNotice(null);
       }
+      setChatAttachError(null);
       void sendChatMessage(text, undefined, fromBox);
       return true;
     },
-    [answerChatPrompt, chatPrompt, chatScreenRevision, chatTargetIsCurrent, holdChatMessage, paneHome, sendChatMessage],
+    [answerChatPrompt, chatPrompt, chatScreenRevision, chatTargetIsCurrent, holdChatMessage, paneHome, sendChatMessage, showChatRefusal],
   );
   /** The ids of messages whose enqueue was not confirmed, so queuing one again cannot double it. */
   const pendingEnqueues = useRef(new Map<string, string>());
@@ -7964,11 +8013,11 @@ export const RemoteHostConnection: React.FC<{
     if (chatPageRef.current?.composer?.followUp.queue !== true) return false;
     if (chatActivityRef.current !== "working" || chatPromptRef.current !== null) return false;
     if (trimmed.length > REFERENCE_SUBMIT_MAX_CHARS) {
-      setChatWarnings((prev) => withChatWarning(prev, CHAT_SUBMIT_TOO_LONG_WARNING));
+      showChatRefusal(CHAT_SUBMIT_TOO_LONG_WARNING);
       return false;
     }
     if (chatGatewayRef.current?.capabilities.includes(SEND_QUEUE_CAPABILITY) !== true) {
-      setChatWarnings((prev) => withChatWarning(prev, SEND_QUEUE_UNSUPPORTED));
+      showChatRefusal(SEND_QUEUE_UNSUPPORTED);
       return false;
     }
     if (!referenceDrafts.begin(target, trimmed)) return false;
@@ -7998,7 +8047,7 @@ export const RemoteHostConnection: React.FC<{
       if (chatTargetIsCurrent(target)) setChatDraftText(referenceDrafts.read(target).text);
     });
     return false;
-  }, [chatTargetIsCurrent, requestChatQueue]);
+  }, [chatTargetIsCurrent, requestChatQueue, showChatRefusal]);
 
   const steerChatMessage = useCallback((text: string): boolean => {
     if (chatPageRef.current?.composer?.followUp.steer !== true) return false;
@@ -8019,11 +8068,11 @@ export const RemoteHostConnection: React.FC<{
   const sendChatQueuedNow = useCallback((id: string) => {
     // Queued text was not written for the open question, so it never answers one.
     if (chatPromptRef.current !== null) {
-      setChatWarnings((prev) => withChatWarning(prev, CHAT_HELD_WARNING));
+      showChatRefusal(CHAT_HELD_WARNING);
       return;
     }
     actOnChatQueued({ action: "sendNow", id });
-  }, [actOnChatQueued]);
+  }, [actOnChatQueued, showChatRefusal]);
 
   const [chatLaunchingAgent, setChatLaunchingAgent] = useState<HarnessId | null>(null);
   const [chatLaunchFailure, setChatLaunchFailure] = useState<{

@@ -64,6 +64,7 @@ import { useOverlayHistory } from "../home/usePhoneNavigation";
 import type { SealedSecretEnvelope } from "../secretSeal";
 import { PhoneChatPanel, type PhoneChatSource } from "../supervisorChat/PhoneChatPanel";
 import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
+import { useStablePick } from "../../lib/useStablePick";
 import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
 import { SupervisorReconnecting } from "../../components/supervisorPanel/SupervisorReconnecting";
 import type { SupervisorNotice } from "./leaseFeed";
@@ -191,7 +192,6 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
 
   const [subview, setSubview] = useState<PhoneSupervisorSubview>("home");
   const [activeChatThreadId, setActiveChatThreadId] = useState<string | null>(props.chatThreadId ?? null);
-  const [decisionIdx, setDecisionIdx] = useState(0);
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>("all");
   const swipeStart = useRef<{ x: number; y: number } | null>(null);
 
@@ -271,8 +271,10 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   });
 
   const decisionCount = view?.decisions.length ?? 0;
-  const clampedDecisionIdx = decisionCount > 0 ? Math.min(decisionIdx, decisionCount - 1) : 0;
-  const activeDecision = view && decisionCount > 0 ? view.decisions[clampedDecisionIdx] : null;
+  const [decisionIdx, setDecisionIdx] = useStablePick(
+    (view?.decisions ?? []).map((decision) => `${decision.sessionRef}\u0000${decision.promptId}`),
+  );
+  const activeDecision = view && decisionCount > 0 ? view.decisions[decisionIdx] : null;
   const secretMetaFor = (decision: DecisionView) =>
     decision.origin === "inboxSecret"
       ? rawSnapshot?.decisions.find((escalation) => escalation.prompt.promptId === decision.promptId)?.prompt.secretMeta ?? null
@@ -442,7 +444,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     const dx = touch.clientX - start.x;
     const dy = touch.clientY - start.y;
     if (Math.abs(dx) < SWIPE_PX || Math.abs(dx) < Math.abs(dy) * 1.5) return;
-    setDecisionIdx(dx < 0 ? Math.min(decisionCount - 1, clampedDecisionIdx + 1) : Math.max(0, clampedDecisionIdx - 1));
+    setDecisionIdx(dx < 0 ? Math.min(decisionCount - 1, decisionIdx + 1) : Math.max(0, decisionIdx - 1));
   };
 
   const supervisorMenu: MenuItem[] = [];
@@ -581,20 +583,20 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 <button
                   type="button"
                   aria-label={PHONE_COPY.previousQuestion}
-                  disabled={clampedDecisionIdx === 0}
-                  onClick={() => setDecisionIdx(Math.max(0, clampedDecisionIdx - 1))}
+                  disabled={decisionIdx === 0}
+                  onClick={() => setDecisionIdx(Math.max(0, decisionIdx - 1))}
                   className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground disabled:opacity-30"
                 >
                   <ChevronLeft aria-hidden className="size-4" />
                 </button>
                 <span role="status" className="min-w-[8rem] text-center text-phone-label tabular-nums text-chat-foreground-secondary">
-                  {PHONE_COPY.questionOf(clampedDecisionIdx + 1, decisionCount)}
+                  {PHONE_COPY.questionOf(decisionIdx + 1, decisionCount)}
                 </span>
                 <button
                   type="button"
                   aria-label={PHONE_COPY.nextQuestion}
-                  disabled={clampedDecisionIdx >= decisionCount - 1}
-                  onClick={() => setDecisionIdx(Math.min(decisionCount - 1, clampedDecisionIdx + 1))}
+                  disabled={decisionIdx >= decisionCount - 1}
+                  onClick={() => setDecisionIdx(Math.min(decisionCount - 1, decisionIdx + 1))}
                   className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground disabled:opacity-30"
                 >
                   <ChevronRight aria-hidden className="size-4" />

@@ -286,6 +286,31 @@ describe("MobileChatWorkspace", () => {
     expect(screen.getByTestId("scroll-to-latest-pill")).toBeInTheDocument();
   });
 
+  it("moves to the person's own message when they send from further up, and stays put when it is refused", () => {
+    const onSend = vi.fn((_text: string): boolean => false);
+    render(
+      <MobileChatWorkspace messages={[{ id: "a", role: "assistant", content: "one", timestamp: 1 }]} onSendMessage={onSend} />,
+    );
+    const stream = screen.getByTestId("chat-message-stream");
+    Object.defineProperty(stream, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(stream, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(stream, "scrollTop", { value: 100, configurable: true, writable: true });
+    fireEvent.scroll(stream);
+    const scrollTo = vi.mocked(window.HTMLElement.prototype.scrollTo);
+    scrollTo.mockClear();
+
+    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "hello" } });
+    fireEvent.click(screen.getByTestId("send-button"));
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(scrollTo).not.toHaveBeenCalled();
+    expect(screen.getByTestId("scroll-to-latest-pill")).toBeInTheDocument();
+
+    onSend.mockReturnValue(true);
+    fireEvent.click(screen.getByTestId("send-button"));
+    expect(scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: "auto" });
+    expect(screen.queryByTestId("scroll-to-latest-pill")).not.toBeInTheDocument();
+  });
+
   it("9. onStopExecution triggers stop when the pane is running", () => {
     const handleStop = vi.fn();
     render(<MobileChatWorkspace messages={[]} onSendMessage={vi.fn()} onStopExecution={handleStop} isRunning={true} />);
