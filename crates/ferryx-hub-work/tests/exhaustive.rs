@@ -98,6 +98,7 @@ fn event() -> Dependency {
 
 fn init(work: Work, observed: bool, blocks: Vec<(BlockKind, Option<BlockRef>)>) -> Sim {
     let command = Command::Admit {
+        chosen: None,
         instruction: "a".to_owned(),
         observed: observed.then(|| "pane".to_owned()),
         blocks,
@@ -903,7 +904,7 @@ fn key(sim: &Sim) -> Sim {
         binding.request = name(binding.request);
         // Which run reported the session matters, not its name.
         if !binding.observed {
-            let own = current_run.map_or(true, |run| binding.session == format!("s-{run}"));
+            let own = current_run.is_none_or(|run| binding.session == format!("s-{run}"));
             binding.session = if own { "own" } else { "old" }.to_owned();
         }
     }

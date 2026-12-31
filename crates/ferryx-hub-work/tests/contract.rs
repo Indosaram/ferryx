@@ -32,6 +32,7 @@ fn admit_with(w: &Work, observed: bool, blocks: Vec<(BlockKind, Option<BlockRef>
     go(
         w,
         Command::Admit {
+            chosen: None,
             instruction: "do it".to_owned(),
             observed: observed.then(|| "pane".to_owned()),
             blocks,
@@ -315,6 +316,7 @@ fn d9_child_block_is_released_only_by_the_dependency() {
 #[test]
 fn d10_admit_of_an_admitted_goal_is_refused() {
     let command = Command::Admit {
+        chosen: None,
         instruction: "again".to_owned(),
         observed: None,
         blocks: Vec::new(),

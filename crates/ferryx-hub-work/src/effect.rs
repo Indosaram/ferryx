@@ -93,6 +93,8 @@ pub enum Effect {
         id: u64,
     },
     Bind(Binding),
+    /// The owner's choice of pane, not yet sent anything.
+    Chosen(Binding),
     Unbind,
     Evidence(Evidence),
     EverSent,
@@ -167,6 +169,12 @@ impl Work {
                     sent: false,
                 });
                 self.next_ordinal = request.ordinal + 1;
+                // A choice nothing was sent to yet follows the instruction waiting for it.
+                if !self.ever_sent {
+                    if let Some(binding) = self.binding.as_mut().filter(|b| !b.observed) {
+                        binding.request = *request;
+                    }
+                }
             }
             Effect::ClaimDispatch {
                 request,
@@ -251,7 +259,7 @@ impl Work {
                     b.reminded = true;
                 }
             }
-            Effect::Bind(binding) => self.binding = Some(binding.clone()),
+            Effect::Bind(binding) | Effect::Chosen(binding) => self.binding = Some(binding.clone()),
             Effect::Unbind => self.binding = None,
             Effect::Evidence(evidence) => self.evidence = Some(evidence.clone()),
             Effect::EverSent => self.ever_sent = true,

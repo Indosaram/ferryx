@@ -32,8 +32,14 @@ pub fn decide(work: &Work, command: &Command, now: i64) -> Result<Change, Refusa
         Command::Admit {
             instruction,
             observed,
+            chosen,
             blocks,
-        } => send::admit(&mut tx, instruction, observed.as_deref(), blocks)?,
+        } => send::admit(
+            &mut tx,
+            instruction,
+            (observed.as_deref(), chosen.as_deref()),
+            blocks,
+        )?,
         Command::Claim {
             run_id,
             harness_id,
@@ -281,7 +287,11 @@ impl Tx {
             revision: self.work.request_revision,
             ordinal: self.work.next_ordinal,
         };
-        self.emit(Effect::CreateDispatch { request, compose });
+        if self.work.instruction_too_long {
+            self.open(BlockKind::OwnerDecision, Some(BlockRef::InstructionTooLong));
+        } else {
+            self.emit(Effect::CreateDispatch { request, compose });
+        }
         request
     }
 

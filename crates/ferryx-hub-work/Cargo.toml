@@ -9,13 +9,23 @@ publish = false
 
 [features]
 default = []
-hub-slack = []
-hub-discord = []
-hub-voice = []
-hub-telegram = []
-hub-mcp-client = []
-test-env-isolation = []
-test-support = []
+hub-slack = ["ferryx-hub-core/hub-slack"]
+hub-discord = ["ferryx-hub-core/hub-discord"]
+hub-voice = ["ferryx-hub-core/hub-voice"]
+hub-telegram = ["ferryx-hub-core/hub-telegram"]
+hub-mcp-client = ["ferryx-hub-core/hub-mcp-client"]
+test-env-isolation = ["ferryx-hub-core/test-env-isolation"]
+test-support = ["ferryx-hub-core/test-support"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ferryx-hub-core = { path = "../ferryx-hub-core" }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite"] }
 thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+ferryx-hub-work = { path = ".", features = ["test-support"] }
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

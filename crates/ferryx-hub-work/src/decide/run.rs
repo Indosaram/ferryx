@@ -126,6 +126,16 @@ fn open_wait(tx: &mut Tx, wait: &WaitRequest) {
                 tx.open(BlockKind::WorkerQuestion, None);
             }
         }
+        WaitRequest::Dependency(dependency, DependencyState::Impossible(why)) => {
+            let (Dependency::Child(goal) | Dependency::Event(goal)) = dependency;
+            tx.open(
+                BlockKind::OwnerDecision,
+                Some(BlockRef::ImpossibleWait {
+                    why: *why,
+                    goal: goal.clone(),
+                }),
+            );
+        }
         WaitRequest::Dependency(dependency, state) => {
             add_wait(tx, dependency);
             match state {
@@ -135,6 +145,7 @@ fn open_wait(tx: &mut Tx, wait: &WaitRequest) {
                 ),
                 DependencyState::Finished => settle_dependency(tx, dependency, false),
                 DependencyState::Failed => settle_dependency(tx, dependency, true),
+                DependencyState::Impossible(_) => {}
             }
         }
     }

@@ -11,7 +11,7 @@ use crate::model::{
 pub(super) fn admit(
     tx: &mut Tx,
     instruction: &str,
-    observed: Option<&str>,
+    (observed, chosen): (Option<&str>, Option<&str>),
     blocks: &[(BlockKind, Option<BlockRef>)],
 ) -> Result<(), Refusal> {
     let admissible = |kind: BlockKind| match kind {
@@ -47,6 +47,12 @@ pub(super) fn admit(
         tx.emit(Effect::AttemptRevision(1));
         tx.emit(Effect::EverSent);
         tx.enter(Phase::Running);
+    } else if let Some(session) = chosen {
+        tx.emit(Effect::Chosen(Binding {
+            session: session.to_owned(),
+            request,
+            observed: false,
+        }));
     }
     for (kind, reference) in blocks {
         tx.open(*kind, reference.clone());
@@ -60,6 +66,10 @@ pub(super) fn claim(
     harness_id: &str,
     account_id: &str,
 ) -> Result<(), Refusal> {
+    // Another claim won: its attempt is in flight.
+    if tx.work.attempt().is_some() {
+        return Err(Refusal::Stale);
+    }
     tx.require_phase(Phase::Queued)?;
     if !tx.work.blocks.is_empty() || tx.work.retry_not_before_ms.is_some_and(|t| t > tx.now) {
         return Err(Refusal::Blocked);
@@ -71,7 +81,13 @@ pub(super) fn claim(
         .map(|d| d.request)
         .ok_or(Refusal::InvalidCommand("no claimable ready dispatch"))?;
     // A new run has reported no session yet.
-    if tx.work.binding.is_some() {
+    // The pane the owner chose is kept until a dispatch has reached one.
+    if tx
+        .work
+        .binding
+        .as_ref()
+        .is_some_and(|b| b.observed || tx.work.ever_sent)
+    {
         tx.emit(Effect::Unbind);
     }
     tx.emit(Effect::ClaimDispatch {

@@ -4707,7 +4707,14 @@ dependencies = [
 name = "ferryx-hub-work"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "ferryx-hub-core",
+ "ferryx-hub-work",
+ "serde_json",
+ "sqlx",
  "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

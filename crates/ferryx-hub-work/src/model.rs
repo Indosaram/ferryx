@@ -230,6 +230,15 @@ pub enum DependencyState {
     Pending,
     Finished,
     Failed,
+    /// The goal asked for can never be waited for.
+    Impossible(ImpossibleWait),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ImpossibleWait {
+    SelfWait,
+    WaitCycle,
+    UnknownGoal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -248,6 +257,13 @@ pub enum BlockRef {
     NothingToSend,
     DependencyFailed,
     ObservedEnded,
+    /// A worker asked to wait for a goal it cannot wait for.
+    ImpossibleWait {
+        why: ImpossibleWait,
+        goal: String,
+    },
+    /// The next instruction is longer than one dispatch may carry.
+    InstructionTooLong,
     /// An admission code the store only shows.
     Code(String),
 }
@@ -373,6 +389,8 @@ pub struct Work {
     pub waits: Vec<Wait>,
     pub evidence: Option<Evidence>,
     pub ever_sent: bool,
+    /// Set by the store when what the command would compose is too long. Never stored.
+    pub instruction_too_long: bool,
     pub lane: Lane,
     /// Runs opened so far; the next run row takes the following number.
     pub run_attempts: u32,
@@ -409,6 +427,7 @@ impl Work {
             waits: Vec::new(),
             evidence: None,
             ever_sent: false,
+            instruction_too_long: false,
             lane: Lane {
                 status: LaneStatus::Queued,
                 claim: None,
@@ -513,6 +532,8 @@ pub enum Command {
         instruction: String,
         /// The session the owner handed over.
         observed: Option<String>,
+        /// A pane the owner chose; nothing was sent to it yet.
+        chosen: Option<String>,
         blocks: Vec<(BlockKind, Option<BlockRef>)>,
     },
     ObservedEnded {
