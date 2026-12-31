@@ -1030,6 +1030,8 @@ async fn a_project_sync_does_not_wait_for_a_removal_and_is_asked_for_again_after
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     assert!(daemon.plan().await.is_empty());
     let mut events = daemon.service.remote_event_tx.subscribe();
+    let layouts = daemon.service.pane_continuity.layouts();
+    assert!(layouts.removals.contains("ws"));
     let sync = || {
         daemon.service.sync_desktop_local_projects(vec![
             ferryx_daemon::remote::workspace_catalog::DesktopLocalProject {
@@ -1051,8 +1053,6 @@ async fn a_project_sync_does_not_wait_for_a_removal_and_is_asked_for_again_after
         .unwrap();
     sync().await.unwrap();
     assert_eq!(members(), 0);
-    let layouts = daemon.service.pane_continuity.layouts();
-    assert!(layouts.removals.contains("ws"));
     assert!(events.try_recv().is_err());
 
     let (reader, mut writer) = stream.into_split();

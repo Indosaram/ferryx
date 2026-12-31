@@ -826,8 +826,35 @@ async fn test_server_close_workspace_sessions_keeps_the_catalog_row() {
         .expect("close the kept session");
 }
 
+/// The shell of a spawned pane is ended by the daemon that started it when the test is done
+/// with it, so its exit never lands while a later assertion still runs. Closing the session
+/// (not `handle_close`) leaves the record's `Running` state for the watcher to settle, and no
+/// death announcement reaches the desktop before the watcher has settled it.
+async fn close_spawned(server: &DaemonServer, session_id: &str) {
+    server
+        .terminal_service()
+        .close_session(session_id)
+        .await
+        .unwrap_or_else(|error| panic!("close spawned pane {session_id}: {error}"));
+}
+
+/// A failure releases the input right this connection's process holds, so the next test's
+/// first write acquires instead of being fenced out by a holder that no longer runs.
+struct FenceRelease;
+
+impl Drop for FenceRelease {
+    fn drop(&mut self) {
+        crate::daemon::input_fencing::input_fence()
+            .lock()
+            .release_device(&crate::daemon::input_fencing::InputDevice::LocalClient(
+                std::process::id(),
+            ));
+    }
+}
+
 #[tokio::test]
 async fn test_server_register_workspace_and_spawn_isolation() {
+    let _fence = FenceRelease;
     let server = Arc::new(DaemonServer::new());
     let repo = init_test_git_repo();
     let repo_path = repo.path().to_str().unwrap();
@@ -880,6 +907,11 @@ async fn test_server_register_workspace_and_spawn_isolation() {
         )
         .await;
     assert!(spawn_res.is_ok());
+    // The spawn watcher announces the pane's death even while it runs on: an exit that
+    // arrives later is not announced again. It is also what the fence learns this process's
+    // first write from, which closing frees for the next test.
+    let exited = spawn_res.unwrap();
+    close_spawned(&server, &exited).await;
 
     // 4. Plain (non-git) directories register as terminal-only workspaces
     let non_git = tempdir().unwrap();
@@ -1700,6 +1732,7 @@ async fn next_desktop_event(
 /// was dropped inside the daemon and the desktop never switched.
 #[tokio::test]
 async fn test_remote_select_request_reaches_a_subscribed_desktop_client() {
+    let _fence = FenceRelease;
     use crate::remote::auth::DevicePermission;
     use crate::remote::server::start_remote_server;
     use crate::remote::state::{RemoteGatewayConfig, RemoteNetworkMode};
@@ -2502,6 +2535,7 @@ async fn test_server_epoch_in_handshake_and_list() {
 
 #[tokio::test]
 async fn owner_identity_local_and_draining_route_keep_distinct_epochs() {
+    let _fence = FenceRelease;
     let mut owner = DaemonServer::new();
     owner.epoch = 9_007_199_254_740_993;
     let owner = Arc::new(owner);
@@ -2524,6 +2558,8 @@ async fn owner_identity_local_and_draining_route_keep_distinct_epochs() {
         )
         .await
         .unwrap();
+    // Not fenced by the spawned pane's own death announcement, which closes it withdraws.
+    close_spawned(&owner, &session_id).await;
     let local = owner.describe_session_identity(&session_id).await;
     let DaemonResponse::DescribeSessionOk {
         session: local_details,

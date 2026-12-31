@@ -723,6 +723,7 @@ fn paired_outcomes_map_to_ssh_connection_states() {
 #[tokio::test]
 async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_restores_on_successor(
 ) {
+    let _fence = super::FenceSeed::held_by_agent("drain-ssh");
     let (dir, _) = fixture();
     let (_pred_reads, pred_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_, pred_inner_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -872,17 +873,14 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
         }),
         "predecessor watcher must NOT delete shared remote_sessions.json entry on cooperative release"
     );
-    successor
-        .terminal_service
-        .remote()
-        .close("drain-ssh")
-        .await
-        .unwrap();
+    // The adopted PTY outlives its answer here; the next start's records say when it ended.
+    super::free_restored(&successor, "drain-ssh").await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn cooperative_drain_refuses_when_predecessor_is_not_draining() {
+    let _fence = super::FenceSeed::free();
     let (dir, predecessor) = fixture();
     let legacy_sock = dir
         .path()
@@ -921,6 +919,7 @@ async fn cooperative_drain_refuses_when_predecessor_is_not_draining() {
 #[cfg(unix)]
 #[tokio::test]
 async fn concurrent_remote_session_details_never_returns_null_during_cooperative_drain() {
+    let _fence = super::FenceSeed::free();
     let (dir, _) = fixture();
     let (_pred_reads, pred_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_, pred_inner_rx) = tokio::sync::mpsc::unbounded_channel();

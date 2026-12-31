@@ -132,6 +132,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_PROXY_CAPABILITY);
     capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_PROXY_CAPABILITY);
     capabilities.push(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY);
+    capabilities.push(crate::daemon::input_fencing::INPUT_FENCING_CAPABILITY);
     // Mirrors the daemon's GetCapabilities surface: handover advertises ownership transfer.
     #[cfg(unix)]
     capabilities.push("sessionOwnershipTransferV1");

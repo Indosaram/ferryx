@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub const REMOTE_SELECTION_REQUEST_EVENT: &str = "remote_selection_requested";
+
 pub async fn select_workspace(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -172,11 +174,9 @@ pub async fn select_workspace(
     };
 
     // Per-device selection (todo 11): record the selection as the requesting device's
-    // own focus. This replaces the retired `REMOTE_SELECTION_REQUEST_EVENT` desktop
-    // event, which asked the desktop shell to move its focus to match the phone — the
-    // phone moving the desktop's focus (IS-4). Desktop focus is now invariant under
-    // remote selection: only this device's own selection changes, so a socket bound to
-    // this device follows it while the desktop and every other device keep theirs.
+    // own focus. The desktop event is informational only: the desktop focus is invariant
+    // under remote selection, so only this device's own selection changes, and a socket
+    // bound to this device follows it while the desktop and every other device keep theirs.
     let device_selection = RemoteActiveDesktopSelection {
         workspace_id: Some(event_payload.workspace_id.clone()),
         worktree_slug: event_payload.worktree_slug.clone(),
@@ -186,6 +186,10 @@ pub async fn select_workspace(
         ..RemoteActiveDesktopSelection::default()
     };
     state.set_device_selection(&device.id, &device_selection);
+    state.emit_desktop_event(
+        REMOTE_SELECTION_REQUEST_EVENT,
+        serde_json::to_value(&event_payload).unwrap_or(serde_json::Value::Null),
+    );
 
     Ok(Json(event_payload))
 }
