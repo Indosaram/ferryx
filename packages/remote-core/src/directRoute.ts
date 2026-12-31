@@ -251,12 +251,13 @@ export async function raceAuthenticatedDirectRoute(
   }
 
   const pinned = options.pinnedAttachPubKey;
+  const probeRoute: ProbeRoute = (candidate, key, signal) => options.probeRoute(candidate, key, signal);
   const controller = new AbortController();
   const cancelDeadline = clock.after(options.timeoutMs ?? DEFAULT_AUTHENTICATED_PROBE_TIMEOUT_MS, () => controller.abort());
   let settled: SettledRoute[];
   try {
     settled = pinned
-      ? await Promise.all(direct.map((candidate) => settleRoute(candidate, pinned, options.probeRoute, controller.signal)))
+      ? await Promise.all(direct.map((candidate) => settleRoute(candidate, pinned, probeRoute, controller.signal)))
       : direct.map((candidate) => ({ candidate, ok: false as const, code: "UNAUTHENTICATED" as const }));
   } finally {
     cancelDeadline();
@@ -278,7 +279,7 @@ export async function raceAuthenticatedDirectRoute(
       origin: winner.candidate.url,
       kind: winner.candidate.type,
       rttMs: winner.rttMs,
-      observedAtMs: (options.now ?? clock.now)(),
+      observedAtMs: options.now ? options.now() : clock.now(),
     };
     return { transport: "direct", candidate: winner.candidate, route, rejected };
   }

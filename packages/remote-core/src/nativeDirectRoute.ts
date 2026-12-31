@@ -73,7 +73,7 @@ export interface NativeDirectRouteRaceOptions extends Omit<AuthenticatedRaceOpti
 /** Races the host's direct routes through the app's native Noise IK probe. */
 export function raceNativeDirectRoute(options: NativeDirectRouteRaceOptions): Promise<DirectRouteDecision> {
   return raceAuthenticatedDirectRoute(options.candidates, {
-    probeRoute: nativeProbeRoute(options.nativeDirectProbe, {
+    probeRoute: nativeProbeRoute((request, signal) => options.nativeDirectProbe(request, signal), {
       machineId: options.machineId,
       enrollmentEpoch: options.enrollmentEpoch,
       timeoutMs: options.timeoutMs,
@@ -83,6 +83,6 @@ export function raceNativeDirectRoute(options: NativeDirectRouteRaceOptions): Pr
     transportPreference: options.transportPreference,
     timeoutMs: options.timeoutMs,
     clock: options.clock,
-    now: options.now,
+    now: options.now && (() => options.now!()),
   });
 }

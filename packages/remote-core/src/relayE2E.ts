@@ -336,7 +336,7 @@ export function createRelayE2E<Socket>(ports: RelayE2EPorts<Socket>) {
     relayOrigin: string,
     bearer: string,
     machineId: string,
-    fetchImpl: FetchPort = ports.fetch,
+    fetchImpl: FetchPort = (url, init) => ports.fetch(url, init),
     signal?: AbortSignal,
   ): Promise<{ sessionId: string } & HomeRelayFields> {
     const controller = new AbortController();
@@ -418,8 +418,9 @@ export function createRelayE2E<Socket>(ports: RelayE2EPorts<Socket>) {
    * and reopened once it closes; every WebSocket gets its own fresh attach session.
    */
   function openRelayE2ETransport(params: OpenRelayE2ETransportParams): RelayE2EConnection {
-    const fetchImpl = params.deps?.fetch ?? ports.fetch;
-    const openTunnelImpl = params.deps?.openTunnel ?? ports.openTunnel;
+    const fetchImpl: FetchPort = (url, init) => (params.deps?.fetch ? params.deps.fetch(url, init) : ports.fetch(url, init));
+    const openTunnelImpl: typeof ports.openTunnel = (tunnel) =>
+      params.deps?.openTunnel ? params.deps.openTunnel(tunnel) : ports.openTunnel(tunnel);
     const attachKey = Promise.resolve(params.attachKey);
     // A key that cannot be created surfaces on the first request, never as an unhandled rejection.
     attachKey.catch(() => {});

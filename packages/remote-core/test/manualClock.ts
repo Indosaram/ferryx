@@ -27,3 +27,18 @@ export function manualClock(): ClockPort & { advance(ms: number): void } {
     },
   };
 }
+
+/** A clock whose methods read their object, as a native module does: a detached method throws. */
+export class StatefulClock implements ClockPort {
+  private readonly clock = manualClock();
+  constructor(private readonly startMs: number) {}
+  now(): number {
+    return this.startMs + this.clock.now();
+  }
+  after(ms: number, callback: () => void): () => void {
+    return this.clock.after(ms, callback);
+  }
+  every(ms: number, callback: () => void): () => void {
+    return this.clock.every(ms, callback);
+  }
+}

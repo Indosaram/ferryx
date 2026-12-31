@@ -1,5 +1,5 @@
-import { createRelayE2E, type RelayE2EPorts } from "../src/relayE2E";
-import { manualClock } from "./manualClock";
+import { createRelayE2E, RELAY_E2E_AWARE_HEADER, type OpenTunnelParams, type RelayE2EPorts } from "../src/relayE2E";
+import { manualClock, StatefulClock } from "./manualClock";
 
 const RELAY = "https://relay.example.test";
 
@@ -47,6 +47,42 @@ describe("relay client ports", () => {
     const refused = setup({ ticketRefusalStatus: () => 426 });
     await expect(refused.relay.remoteOpenSocket("https://192.168.0.10", "/api/v1/terminal/s1", "token"))
       .rejects.toMatchObject({ code: "REPAIR_REQUIRED" });
+  });
+
+  it("calls fetch and openTunnel on the object that supplies them", async () => {
+    const supplier = () => ({
+      calls: [] as string[],
+      async fetch(url: string) {
+        this.calls.push(url);
+        return new Response(JSON.stringify({ sessionId: "s1" }), { status: 200, headers: { [RELAY_E2E_AWARE_HEADER]: "1" } });
+      },
+      async openTunnel(params: OpenTunnelParams): Promise<never> {
+        this.calls.push(params.sessionId);
+        throw new Error("attach refused");
+      },
+    });
+    const allocation = `${RELAY}/api/v1/attach/session?e2e=1`;
+    const connect = { relayOrigin: RELAY, machineId: "m1", enrollmentEpoch: "1", machineAttachPublicKey: "machine-key", bearer: "device-token" };
+    const attachKey = { publicKey: "pub", privateKey: "priv" };
+
+    const ports = Object.assign(supplier(), {
+      clock: new StatefulClock(70),
+      fetchWithDeadline: async () => new Response(null),
+      apiUrl: (baseUrl: string, path: string) => `${baseUrl}${path}`,
+      pageOrigin: () => null,
+      ticketedSocketUrl: async () => "",
+      ticketRefusalStatus: () => null,
+      openSocket: (url: string) => url,
+      clientBuild: () => "test-build",
+    });
+    const relay = createRelayE2E<string>(ports);
+    await expect(relay.openRelayE2ETransport({ ...connect, attachKey }).fetchLike("/api/v1/sessions")).rejects.toThrow("attach refused");
+    expect(ports.calls).toEqual([allocation, "s1"]);
+    expect(await relay.allocateE2ESession(RELAY, "device-token", "m1")).toMatchObject({ sessionId: "s1" });
+
+    const deps = supplier();
+    await expect(relay.openRelayE2ETransport({ ...connect, attachKey, deps }).fetchLike("/api/v1/sessions")).rejects.toThrow("attach refused");
+    expect(deps.calls).toEqual([allocation, "s1"]);
   });
 
   it("asks an offline machine again only after the backoff on the injected clock", async () => {

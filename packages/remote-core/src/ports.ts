@@ -1,6 +1,7 @@
 /**
  * What the host app gives this package. ui binds them to the browser in
  * `ui/src/remote/platformPorts.ts`; the native app binds them to its own modules.
+ * The package always calls a port method on its object, so a port may be a class instance.
  */
 
 export interface ClockPort {
