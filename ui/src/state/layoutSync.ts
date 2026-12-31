@@ -253,21 +253,34 @@ export function worktreePathDigest(path: string): string {
   return high + low;
 }
 
+/** Mirrors `slug_from_worktree_path` of `worktree_naming.rs`. */
+function slugFromWorktreePath(path: string): string | undefined {
+  const parts = path.split(/[\\/]/);
+  const start = Math.max(parts.lastIndexOf(".ferryx-worktrees"), parts.lastIndexOf(".orca-worktrees"));
+  const below = start < 0 ? [] : parts.slice(start + 1).filter(Boolean);
+  if (below.length === 1) return below[0].startsWith("wt-") ? below[0].slice("wt-".length) : undefined;
+  return below.slice(1).join("/") || undefined;
+}
+
 /** The `worktreeKey` a document is bucketed under, or `undefined` for the workspace-level
  * document. Managed worktrees travel as their identity slug, the main checkout as `main`, and an
- * unmanaged external worktree as a digest - a raw path (or any part of one) never leaves the
- * machine.
+ * unmanaged external worktree as a digest. The rows of this desktop's own listing and of a saved
+ * session carry no identity: the folder names the slug there, as it does for the daemon. A digest keeps
+ * the path on the machine.
  */
 export function wireWorktreeKey(
   worktree: Pick<Worktree, "identity" | "path"> | undefined,
   repoRoot?: string | null,
 ): string | undefined {
-  const slug = worktree?.identity?.slug;
-  if (typeof slug === "string" && WORKTREE_SLUG_PATTERN.test(slug) && !slug.includes("..")) return `wt:${slug}`;
+  const isSafe = (slug: string | undefined) => typeof slug === "string" && WORKTREE_SLUG_PATTERN.test(slug) && !slug.includes("..");
+  const named = worktree?.identity?.slug;
+  if (isSafe(named)) return `wt:${named}`;
   const path = worktree?.path;
   if (typeof path !== "string" || !path) return undefined;
   if (path === "." || (typeof repoRoot === "string" && repoRoot !== ""
     && (isSameWorktreePath(path, repoRoot) || canonicalWirePath(path) === canonicalWirePath(repoRoot)))) return "main";
+  const slug = slugFromWorktreePath(path);
+  if (isSafe(slug)) return `wt:${slug}`;
   return `ext:${worktreePathDigest(path)}`;
 }
 
@@ -1452,6 +1465,11 @@ export type LayoutSyncLoopOptions = {
    * the document back once something changed here; without this it gets it back at once.
    */
   isEvicted?: () => Promise<boolean>;
+  /**
+   * Whether the owner still runs that gave the last document. A lower revision then starts a document
+   * it had dropped, from a window that knew the last one: what it lacks was closed.
+   */
+  isSameOwner?: () => Promise<boolean>;
   /** Since when an incomplete list holds back the first document; shared by the loops of the document. */
   listWait?: ListWait;
 };
@@ -2220,6 +2238,7 @@ export function createLayoutSyncLoop({
   onDocument,
   onPut,
   isEvicted,
+  isSameOwner,
   listWait = { since: null },
 }: LayoutSyncLoopOptions): LayoutSyncLoop {
   // The document last read from or accepted by the owner; `null` until it answered once.
@@ -2846,7 +2865,9 @@ export function createLayoutSyncLoop({
       return "news";
     }
     // A lower revision comes from an owner that lost documents. What it lacks was not closed.
-    const base = known && doc.revision < known.revision ? [] : known?.tabs ?? null;
+    const isStartedOver = known !== null && doc.revision < known.revision && !(await isSameOwner?.());
+    if (stopped) return "unjudged";
+    const base = isStartedOver ? [] : known?.tabs ?? null;
     const seed = isPaired && known?.revision === 0 && ownerSessions !== undefined && canSeed?.() === true;
     const rebased = await rebase(doc.tabs, base, { check: true, seed, later: !isPaired, fromStart: (known?.revision ?? 0) === 0 ? doc.revision : undefined });
     if (stopped || !rebased) return "unjudged";

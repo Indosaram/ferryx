@@ -3,10 +3,10 @@ import { useEffect, useRef } from "react";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import { isAccountPlaceholderWorkspaceId } from "../lib/effectiveProjects";
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
-import { isPairedProxySessionId } from "../lib/remoteProject";
-import { listTerminalInventory, onWorkspaceLayoutChanged, type WorkspaceLayoutChange } from "../lib/tauri";
+import { onHostCapabilities } from "../lib/paneContinuity";
+import { onWorkspaceLayoutChanged, type WorkspaceLayoutChange } from "../lib/tauri";
 import type { RegisteredProject, Worktree } from "../lib/types";
-import { createLayoutDocument, epochOf, forgetAdoptedOwners, layoutContentRoot } from "./layoutDocument";
+import { createLayoutDocument, forgetAdoptedOwners, layoutContentRoot, localDaemonEpoch } from "./layoutDocument";
 import { documentSettled, hasDocumentLoop, onLayoutEdit, takeOverDocument } from "./layoutMemories";
 import { settledWithin, wireWorktreeKey } from "./layoutSync";
 import { readyPairedHost } from "./pairedProjectWorktrees";
@@ -18,6 +18,8 @@ import { createInitialState, releaseRemovedTabs, type WorkspaceAction, type Work
 
 const MAX_PASSES = 4;
 const MAX_PASSES_PER_PAIRED_HOST = 2;
+/** One place stays for this machine: a paired one that does not answer keeps its places for long. */
+const MAX_PAIRED_PASSES = MAX_PASSES - 1;
 const FIRST_RETRY_MS = 5_000;
 const LAST_RETRY_MS = 60_000;
 const FULL_PASS_AGE_MS = 60_000;
@@ -72,6 +74,8 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
     workspaceId === options().openWorkspaceId
     && isSameWorktreePath(options().getState(workspaceId)?.activeWorktreePath ?? "", worktree.path);
 
+  /** Paired machines that said they share no layouts. They are not asked again until they reconnect or say otherwise. */
+  const withoutLayouts = new Set<string>();
   // One adapter per pairing, so that what the owner supports is asked once.
   const adapters = new Map<string, { generation: string; adapter: PairedDaemonProjectAdapter }>();
   const adapterOf = ({ hostId, generation }: NonNullable<ParkedDocument["host"]>): PairedDaemonProjectAdapter => {
@@ -90,8 +94,7 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
     if (held && !isFresh) return held;
     const asked = host
       ? adapterOf(host).capabilities().then(({ daemonEpoch }) => daemonEpoch)
-      : listTerminalInventory().then((rows) => epochOf(rows
-        .filter((row) => row.running !== false && !isPairedProxySessionId(row.sessionId)).map((row) => row.daemonEpoch)));
+      : localDaemonEpoch();
     epochs.set(key, asked);
     asked.catch(() => { if (epochs.get(key) === asked) epochs.delete(key); });
     return asked;
@@ -210,7 +213,7 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
     if (isStopped) return;
     if (isAskedAgain) retries.delete(key);
     if (isAskedAgain) ask(key, true);
-    else if (outcome === "settled" || !documents.has(key)) retries.delete(key);
+    else if (outcome === "settled" || !documents.has(key) || withoutLayouts.has(documents.get(key)?.host?.hostId ?? "")) retries.delete(key);
     else {
       const failures = retries.get(key)?.failures ?? 0;
       retries.set(key, {
@@ -228,14 +231,15 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
     for (const key of [...queue]) {
       if (isStopped || running.size >= MAX_PASSES) return;
       const document = documents.get(key);
-      if (!document || isOnScreen(document)) {
+      if (!document || isOnScreen(document) || withoutLayouts.has(document.host?.hostId ?? "")) {
         queue = queue.filter((queued) => queued !== key);
         continue;
       }
       // The loop of a worktree that just left the screen ends with the next render.
       if (hasDocumentLoop(document)) continue;
       const host = document.host?.hostId ?? null;
-      if (host && [...running.values()].filter((other) => other.host === host).length >= MAX_PASSES_PER_PAIRED_HOST) continue;
+      const paired = [...running.values()].flatMap((other) => other.host ?? []);
+      if (host && (paired.length >= MAX_PAIRED_PASSES || paired.filter((other) => other === host).length >= MAX_PASSES_PER_PAIRED_HOST)) continue;
       queue = queue.filter((queued) => queued !== key);
       running.set(key, { host, isAskedAgain: false });
       void pass(key, document).catch((error: unknown) => {
@@ -248,6 +252,11 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
   /** Asks for a pass over every document that can be synced now and could not before. */
   function reconcile(): void {
     if (isStopped) return;
+    for (const [hostId, { generation }] of adapters) {
+      if (readyPairedHost(remoteHostStore.getState(), hostId)?.generation === generation) continue;
+      adapters.delete(hostId);
+      withoutLayouts.delete(hostId);
+    }
     const before = documents;
     documents = listDocuments();
     if (fullPassAt === null && documents.size > 0) fullPassAt = Date.now();
@@ -277,6 +286,17 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
         const ownerId = document.host ? document.project.remoteWorkspaceId : document.workspaceId;
         if (documentHost === hostId && ownerId === workspaceId && document.worktreeKey === worktreeKey) ask(key, true);
       }
+      runQueued();
+    },
+    answered(hostId: string, capabilities: readonly string[]): void {
+      if (!capabilities.includes("layoutSyncV1")) {
+        withoutLayouts.add(hostId);
+        return;
+      }
+      if (!withoutLayouts.delete(hostId)) return;
+      // Its adapter remembers the old answer.
+      adapters.delete(hostId);
+      for (const [key, document] of documents) if (document.host?.hostId === hostId) ask(key);
       runQueued();
     },
     edited({ workspaceId, worktreeKey }: { workspaceId: string; worktreeKey: string | undefined }): void {
@@ -330,6 +350,7 @@ export function useParkedLayoutSync(options: UseParkedLayoutSyncOptions): void {
       else unlisten = stop;
     }).catch((error: unknown) => console.warn("Layout changes are not announced here:", error));
     const stopEdits = onLayoutEdit(created.edited);
+    const stopCapabilities = onHostCapabilities(created.answered);
     const stopHosts = remoteHostStore.subscribe(created.reconcile);
     const stopOwners = watchParkedOwners(() => optionsRef.current.openWorkspaceId);
     window.addEventListener("focus", created.focused);
@@ -339,6 +360,7 @@ export function useParkedLayoutSync(options: UseParkedLayoutSyncOptions): void {
       created.stop();
       unlisten?.();
       stopEdits();
+      stopCapabilities();
       stopHosts();
       stopOwners();
       window.removeEventListener("focus", created.focused);

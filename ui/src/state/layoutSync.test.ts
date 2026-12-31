@@ -733,6 +733,19 @@ describe("wireWorktreeKey", () => {
     expect(wireWorktreeKey(paired, "/Users/alice/repo")).toBe("wt:feat-1");
   });
 
+  // The same names as the daemon gives them (`slug_from_worktree_path` in `worktree_naming.rs`).
+  it.each([
+    ["/repo/.ferryx-worktrees/ws/feat-1", "wt:feat-1"],
+    ["C:\\repo\\.ferryx-worktrees\\ws\\feat-1\\", "wt:feat-1"],
+    ["/repo/.orca-worktrees/ws/old", "wt:old"],
+    ["/repo/.orca-worktrees/wt-old", "wt:old"],
+  ])("names the managed worktree %s without an identity by its folder", (path, key) => {
+    expect(wireWorktreeKey({ path }, "/repo")).toBe(key);
+    expect(wireWorktreeKey({ path, identity: null }, "/repo")).toBe(key);
+    // Registered as a project of its own, it is that project's main checkout.
+    expect(wireWorktreeKey({ path }, path)).toBe("main");
+  });
+
   it("names the main checkout `main` and never a path", () => {
     expect(wireWorktreeKey(worktree("/Users/alice/repo"), "/Users/alice/repo/")).toBe("main");
     expect(wireWorktreeKey(worktree("."), "/Users/alice/repo")).toBe("main");

@@ -111,11 +111,19 @@ export function paneContinuityNotice(
 // without another round trip.
 const hostSupport = new Map<string, boolean>();
 const gainListeners = new Set<(hostId: string) => void>();
+const capabilityListeners = new Set<(hostId: string, capabilities: readonly string[]) => void>();
 
 export function notePaneContinuitySupport(hostId: string, capabilities: readonly string[]): void {
   const gained = hostSupport.get(hostId) === false && capabilities.includes(PANE_CONTINUITY_CAPABILITY);
   hostSupport.set(hostId, capabilities.includes(PANE_CONTINUITY_CAPABILITY));
   if (gained) for (const listener of [...gainListeners]) listener(hostId);
+  for (const listener of [...capabilityListeners]) listener(hostId, capabilities);
+}
+
+/** Tells every answer of a paired machine about what it can do. */
+export function onHostCapabilities(listener: (hostId: string, capabilities: readonly string[]) => void): () => void {
+  capabilityListeners.add(listener);
+  return () => { capabilityListeners.delete(listener); };
 }
 
 /** Tells when a host that lacked the capability has it, as after an update. */
