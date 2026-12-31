@@ -1248,7 +1248,7 @@ function persistedDocuments(
  * Whether only the owner wrote the document, one tab for each new session. Nobody closed or moved
  * anything in it, so saved tabs it lacks were never published rather than closed elsewhere.
  */
-function isOwnerPlaced(doc: SharedLayout): boolean {
+function holdsOnlyOwnerTabs(doc: SharedLayout): boolean {
   return doc.revision === doc.tabs.length && doc.tabs.every((tab) => tab.id.startsWith("tab:owner-"));
 }
 
@@ -1292,7 +1292,7 @@ export async function publishPersistedLayouts(
       const current = await transport.get(null);
       if (!current) return null;
       const wasSynced = worktreeKey !== undefined && publishedFor(workspace.workspaceId, worktreeKey) !== undefined;
-      if (current.revision !== 0 && (wasSynced || !isOwnerPlaced(current))) {
+      if (current.revision !== 0 && (wasSynced || !holdsOnlyOwnerTabs(current))) {
         confirmedPublished?.add(confirmation);
         return null;
       }
@@ -1338,7 +1338,7 @@ export async function publishPersistedLayouts(
       if (tabs.length === 0) return null;
       const result = await transport.put(current.revision, tabs);
       // The daemon may have placed one more session meanwhile; the next call adds the tabs to that.
-      if (!result.conflict || (result.layout.revision > 0 && !isOwnerPlaced(result.layout))) {
+      if (!result.conflict || (result.layout.revision > 0 && !holdsOnlyOwnerTabs(result.layout))) {
         confirmedPublished?.add(confirmation);
       }
       return result.conflict ? null : workspace.workspaceId;
