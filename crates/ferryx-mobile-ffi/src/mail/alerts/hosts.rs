@@ -3,19 +3,17 @@
 //! encrypted route (`PUT /api/v1/mail/watcher`, sent by the webview). Revoking removes the hash,
 //! which is retried until the relay confirmed it.
 
-use std::sync::Arc;
-
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{client, gate, Alerts, AlertsError, NewMailbox, Relay, State, CONFIRM_WAIT};
-use crate::mail::commands::{blocking, MailCommandError, MailHost};
+use super::{client, gate, Alerts, AlertsError, NewMailbox, State};
+use crate::mail::commands::{MailAccess, MailCommandError};
 
 /// What the webview sends to the selected computer.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct HostWatchRequest {
     pub account_email: String,
@@ -163,62 +161,34 @@ pub(super) fn account(account_id: &str) -> Result<(String, String), MailCommandE
     Ok((account.email, provider.to_string()))
 }
 
-async fn on_alerts<T: Send + 'static>(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: &str,
-    work: impl FnOnce(&Alerts) -> Result<T, MailCommandError> + Send + 'static,
-) -> Result<T, MailCommandError> {
-    mail.authorize(launch)?;
-    let host = Arc::clone(mail.inner());
-    blocking(move || {
-        host.ensure_open()?;
-        let platform = host.platform()?;
-        work(&Alerts::new(platform.as_ref(), Relay::from_build()).waiting(CONFIRM_WAIT))
-    })
-    .await
-}
+impl MailAccess {
+    /// Gmail needs the token of [`MailAccess::google_id_token`] when the account has no mailbox
+    /// yet.
+    pub async fn select_alert_host(
+        &self,
+        account_id: String,
+        google_id_token: Option<String>,
+    ) -> Result<HostWatchRequest, MailCommandError> {
+        self.on_alerts(move |alerts| {
+            let (email, provider) = account(&account_id)?;
+            let mailbox = NewMailbox {
+                provider,
+                google_id_token,
+                ..NewMailbox::default()
+            };
+            if !alerts
+                .mailbox(&account_id)?
+                .is_some_and(|mailbox| mailbox.handle.is_some())
+            {
+                alerts.register_first()?;
+            }
+            Ok(alerts.select_host(&account_id, &email, &mailbox)?)
+        })
+        .await
+    }
 
-fn failed(error: AlertsError) -> MailCommandError {
-    MailCommandError::new(&error.code(), error.to_string())
-}
-
-/// Gmail needs the ID token of `cmd_mail_google_id_token` when the account has no mailbox yet.
-#[tauri::command]
-pub async fn cmd_mail_alerts_host_select(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-    account_id: String,
-    google_id_token: Option<String>,
-) -> Result<HostWatchRequest, MailCommandError> {
-    on_alerts(mail, &launch, move |alerts| {
-        let (email, provider) = account(&account_id)?;
-        let mailbox = NewMailbox {
-            provider,
-            google_id_token,
-            ..NewMailbox::default()
-        };
-        if !alerts
-            .mailbox(&account_id)
-            .map_err(failed)?
-            .is_some_and(|mailbox| mailbox.handle.is_some())
-        {
-            alerts.register_first().map_err(failed)?;
-        }
-        alerts
-            .select_host(&account_id, &email, &mailbox)
-            .map_err(failed)
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn cmd_mail_alerts_host_remove(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-    account_id: String,
-) -> Result<(), MailCommandError> {
-    on_alerts(mail, &launch, move |alerts| {
-        alerts.remove_host(&account_id).map_err(failed)
-    })
-    .await
+    pub async fn remove_alert_host(&self, account_id: String) -> Result<(), MailCommandError> {
+        self.on_alerts(move |alerts| Ok(alerts.remove_host(&account_id)?))
+            .await
+    }
 }

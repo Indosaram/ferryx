@@ -127,14 +127,14 @@ mod tests {
     use crate::push::fields_from_apns;
 
     const FIXTURES: [&str; 8] = [
-        include_str!("../../../../crates/ferryx-push/fixtures/attention-notice.json"),
-        include_str!("../../../../crates/ferryx-push/fixtures/gmail-changed.json"),
-        include_str!("../../../../crates/ferryx-push/fixtures/outlook-arrived.json"),
-        include_str!("../../../../crates/ferryx-push/fixtures/refresh-pulse.json"),
-        include_str!("../../../../crates/ferryx-push/fixtures/registration-nonce.json"),
-        include_str!("../../../../crates/ferryx-push/fixtures/sealed-envelope.json"),
-        include_str!("../../../../crates/ferryx-push/fixtures/subscription-action.json"),
-        include_str!("../../../../crates/ferryx-push/fixtures/watched-arrived.json"),
+        include_str!("../../../ferryx-push/fixtures/attention-notice.json"),
+        include_str!("../../../ferryx-push/fixtures/gmail-changed.json"),
+        include_str!("../../../ferryx-push/fixtures/outlook-arrived.json"),
+        include_str!("../../../ferryx-push/fixtures/refresh-pulse.json"),
+        include_str!("../../../ferryx-push/fixtures/registration-nonce.json"),
+        include_str!("../../../ferryx-push/fixtures/sealed-envelope.json"),
+        include_str!("../../../ferryx-push/fixtures/subscription-action.json"),
+        include_str!("../../../ferryx-push/fixtures/watched-arrived.json"),
     ];
 
     #[test]

@@ -8,8 +8,9 @@ use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2_ui_kit::{UIApplication, UIApplicationState, UIBackgroundTaskInvalid};
 
-pub struct BackgroundTask<R: tauri::Runtime> {
-    app: tauri::AppHandle<R>,
+use crate::platform::on_main;
+
+pub struct BackgroundTask {
     identifier: Arc<AtomicUsize>,
 }
 
@@ -26,14 +27,11 @@ fn finish(identifier: &AtomicUsize, main: MainThreadMarker) {
     }
 }
 
-impl<R: tauri::Runtime> BackgroundTask<R> {
-    pub fn begin(app: &tauri::AppHandle<R>) -> Self {
+impl BackgroundTask {
+    pub fn begin() -> Self {
         let identifier = Arc::new(AtomicUsize::new(invalid()));
         let slot = Arc::clone(&identifier);
-        let scheduled = app.run_on_main_thread(move || {
-            let Some(main) = MainThreadMarker::new() else {
-                return;
-            };
+        let begin = move |main: MainThreadMarker| {
             let expired = Arc::clone(&slot);
             let handler = RcBlock::new(move || {
                 // UIKit calls the expiry handler on the main thread.
@@ -44,39 +42,25 @@ impl<R: tauri::Runtime> BackgroundTask<R> {
             let task = UIApplication::sharedApplication(main)
                 .beginBackgroundTaskWithExpirationHandler(Some(&handler));
             slot.store(task, Ordering::SeqCst);
-        });
-        if let Err(error) = scheduled {
-            eprintln!("no iOS background task for mail: {error}");
-        }
-        Self {
-            app: app.clone(),
-            identifier,
-        }
+        };
+        on_main(begin);
+        Self { identifier }
     }
 
     pub fn end(self) {
         let identifier = self.identifier;
-        let scheduled = self.app.run_on_main_thread(move || {
-            if let Some(main) = MainThreadMarker::new() {
-                finish(&identifier, main);
-            }
-        });
-        if let Err(error) = scheduled {
-            eprintln!("the iOS background task for mail was not ended: {error}");
-        }
+        on_main(move |main| finish(&identifier, main));
     }
 }
 
-pub async fn in_background<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+pub async fn in_background() -> bool {
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    let scheduled = app.run_on_main_thread(move || {
-        if let Some(main) = MainThreadMarker::new() {
-            let state = UIApplication::sharedApplication(main).applicationState();
-            let _ = sender.send(state == UIApplicationState::Background);
-        }
+    on_main(move |main| {
+        let state = UIApplication::sharedApplication(main).applicationState();
+        let _ = sender.send(state == UIApplicationState::Background);
     });
     // Without an answer the workers stop: they must not outlive the foreground.
-    scheduled.is_err() || receiver.await.unwrap_or(true)
+    receiver.await.unwrap_or(true)
 }
 
 /// Whether iOS launched the process for a background event. Call on the main thread.

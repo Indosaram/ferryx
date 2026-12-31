@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use super::settings::AlertChange;
 use super::{gate, report, Alerts, AlertsError, NewMailbox, PhoneMailbox, Relay, State};
 use crate::mail::arrivals::Slot;
-use crate::mail::commands::{blocking, MailCommandError, MailHost};
+use crate::mail::commands::{MailAccess, MailCommandError};
 use crate::push::hook::HookOutcome;
 use crate::push::signal::{MailSignal, SignalKind};
 use crate::push::{Router, Syncer};
@@ -488,45 +488,41 @@ pub(super) fn register_handler(router: &Router, relay: Relay) {
     );
 }
 
-/// The agree action (`on`, with the consent version the screen showed) or turning the switch off.
-#[tauri::command]
-pub async fn cmd_mail_alert_fast(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-    account_id: String,
-    on: bool,
-    consent_version: Option<u32>,
-) -> Result<AlertChange, MailCommandError> {
-    mail.authorize(&launch)?;
-    let host = Arc::clone(mail.inner());
-    blocking(move || {
-        host.ensure_open()?;
-        let platform = host.platform()?;
-        let alerts =
-            Alerts::new(platform.as_ref(), Relay::from_build()).waiting(super::CONFIRM_WAIT);
-        let outcome = if on {
-            alerts.turn_fast_on(
+impl MailAccess {
+    /// The agree action (`on`, with the consent version the screen showed) or turning the switch
+    /// off.
+    pub async fn set_fast_alerts(
+        &self,
+        account_id: String,
+        on: bool,
+        consent_version: Option<u32>,
+    ) -> Result<AlertChange, MailCommandError> {
+        self.on_alerts(move |alerts| {
+            if !on {
+                alerts.turn_fast_off(&account_id)?;
+                return Ok(AlertChange::default());
+            }
+            let change = alerts.turn_fast_on(
                 &account_id,
                 consent_version.unwrap_or_default(),
                 &FastSources::store(),
-            )
-        } else {
-            alerts
-                .turn_fast_off(&account_id)
-                .map(|()| AlertChange::default())
-        };
-        let change =
-            outcome.map_err(|error| MailCommandError::new(&error.code(), error.to_string()))?;
-        if on && alerts.fast_on(&account_id).unwrap_or(false) {
-            // The computer's capability is gone; it is not offered to reconnect.
-            let ctx = ferryx_mail::state::ctx()
-                .map_err(|error| MailCommandError::new("MAIL_UNAVAILABLE", error.to_string()))?;
-            ctx.with_db(|conn| ferryx_mail::alert_policy::set_computer(conn, &account_id, None))
-                .map_err(|error| MailCommandError::new("MAIL_UNAVAILABLE", error.to_string()))?;
-        }
-        Ok(change)
-    })
-    .await
+            )?;
+            if alerts.fast_on(&account_id).unwrap_or(false) {
+                // The computer's capability is gone; it is not offered to reconnect.
+                ferryx_mail::state::ctx()
+                    .and_then(|ctx| {
+                        ctx.with_db(|conn| {
+                            ferryx_mail::alert_policy::set_computer(conn, &account_id, None)
+                        })
+                    })
+                    .map_err(|error| {
+                        MailCommandError::new("MAIL_UNAVAILABLE", error.to_string())
+                    })?;
+            }
+            Ok(change)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

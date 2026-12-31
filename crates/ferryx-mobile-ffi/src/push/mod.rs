@@ -9,7 +9,7 @@ use std::time::Instant;
 use serde_json::{Map, Value};
 
 use crate::mail::alerts;
-use crate::mail::commands::{MailCommandError, MailHost};
+use crate::mail::commands::{MailAccess, MailCommandError, MailHost};
 use crate::mail::keystore::MailPlatform;
 
 #[cfg(target_os = "android")]
@@ -64,7 +64,7 @@ pub trait Syncer: Send + Sync {
 
 pub type Handler = Arc<dyn Fn(&MailSignal, &dyn Syncer, Instant) -> HookOutcome + Send + Sync>;
 
-pub struct Router {
+pub(crate) struct Router {
     handlers: RwLock<HashMap<SignalKind, Handler>>,
 }
 
@@ -154,7 +154,7 @@ impl Router {
 
 /// The router every hook of this process uses; later alert work registers here.
 #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
-pub fn router() -> &'static Router {
+pub(crate) fn router() -> &'static Router {
     static ROUTER: OnceLock<Router> = OnceLock::new();
     ROUTER.get_or_init(|| {
         let router = Router::new();
@@ -171,46 +171,47 @@ pub fn attach_app(mail: Arc<MailHost>) {
     let _ = APP.set(mail);
 }
 
-#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
-fn attached_app() -> Option<Arc<MailHost>> {
+pub(crate) fn attached_app() -> Option<Arc<MailHost>> {
     APP.get().map(Arc::clone)
 }
 
-/// The "mail alerts" tap: asks for permission and obtains the push token.
-#[tauri::command]
-pub async fn cmd_mail_push_enable(
-    app: tauri::AppHandle,
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-) -> Result<PushEnableResult, MailCommandError> {
-    mail.authorize(&launch)?;
-    let result = request_push(app)
-        .await
-        .map_err(|error| MailCommandError::new("MAIL_PUSH_UNAVAILABLE", error))?;
-    // Registration runs on its own; its failure shows in the alert settings (`cmd_mail_alert_overview`).
-    if result.granted {
-        if let Ok(platform) = mail.platform() {
-            alerts::spawn_enable(platform);
+impl MailAccess {
+    /// The "mail alerts" tap: asks for permission and obtains the push token.
+    pub async fn enable_push(&self) -> Result<PushEnableResult, MailCommandError> {
+        let mail = self.host();
+        let result = request_push(mail)
+            .await
+            .map_err(|error| MailCommandError::new("MAIL_PUSH_UNAVAILABLE", error))?;
+        // Registration runs on its own; its failure shows in the alert settings
+        // ([`MailAccess::alert_overview`]).
+        if result.granted {
+            if let Ok(platform) = mail.platform() {
+                alerts::spawn_enable(platform);
+            }
         }
+        Ok(result)
     }
-    Ok(result)
 }
 
-async fn request_push(app: tauri::AppHandle) -> Result<PushEnableResult, String> {
-    #[cfg(target_os = "ios")]
-    return ios::enable(app).await;
-    #[cfg(target_os = "android")]
-    {
-        let _ = app;
-        tauri::async_runtime::spawn_blocking(android::enable)
-            .await
-            .map_err(|error| error.to_string())?
-    }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    {
-        let _ = app;
-        Err("only iOS and Android receive mail pushes".to_string())
-    }
+/// The prompt and the APNs registration need the app's notification delegate.
+#[cfg(target_os = "ios")]
+async fn request_push(mail: &MailHost) -> Result<PushEnableResult, String> {
+    let shell = mail
+        .shell()
+        .ok_or_else(|| "only the running app asks for the push permission".to_string())?;
+    shell.enable_push().await.map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "android")]
+async fn request_push(_: &MailHost) -> Result<PushEnableResult, String> {
+    crate::runtime::spawn_blocking(android::enable)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn request_push(_: &MailHost) -> Result<PushEnableResult, String> {
+    Err("only iOS and Android receive mail pushes".to_string())
 }
 
 #[cfg(test)]

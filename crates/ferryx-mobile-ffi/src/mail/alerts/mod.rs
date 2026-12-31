@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 
 pub use client::Relay;
 
-use super::commands::MailHost;
+use super::commands::{blocking, MailAccess, MailCommandError, MailHost};
 use super::keystore::{self, MailPlatform};
 use crate::push::hook::HookOutcome;
 use crate::push::registration::TokenStore;
@@ -903,6 +903,28 @@ fn handle_of(mailboxes: &[Value], collapse_id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+impl From<AlertsError> for MailCommandError {
+    fn from(error: AlertsError) -> Self {
+        Self::new(&error.code(), error.to_string())
+    }
+}
+
+impl MailAccess {
+    /// Runs a command of the alert screens on the open store.
+    async fn on_alerts<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Alerts) -> Result<T, MailCommandError> + Send + 'static,
+    ) -> Result<T, MailCommandError> {
+        let host = Arc::clone(self.host());
+        blocking(move || {
+            host.ensure_open()?;
+            let platform = host.platform()?;
+            work(&Alerts::new(platform.as_ref(), Relay::from_build()).waiting(CONFIRM_WAIT))
+        })
+        .await
+    }
+}
+
 fn report(result: Result<(), AlertsError>) {
     if let Err(error) = result {
         eprintln!("mail alerts are unavailable: {error}");
@@ -910,7 +932,7 @@ fn report(result: Result<(), AlertsError>) {
 }
 
 /// Runs what is due on its own thread, so neither mail nor the UI waits for the relay.
-pub(crate) fn spawn_run(platform: Box<dyn MailPlatform>, reason: Reason) {
+pub fn spawn_run(platform: Box<dyn MailPlatform>, reason: Reason) {
     spawn(platform, move |alerts| {
         let outcome = alerts.run(reason);
         alerts.maintain_if_open();
@@ -1001,7 +1023,7 @@ pub(crate) fn spawn_launch_run(mail: Arc<MailHost>, reason: Reason) {
 
 /// An attention notice was tapped on a platform that may not have a context yet: the foreground
 /// run that follows the tap takes it.
-pub(crate) fn attention_tapped() {
+pub fn attention_tapped() {
     ATTENTION_TAPPED.store(true, Ordering::SeqCst);
 }
 

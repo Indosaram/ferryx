@@ -118,8 +118,8 @@ pub struct MailStoreKey {
     pub key: Zeroizing<[u8; 32]>,
 }
 
-/// The platform of the running app. Android reads the activity's context, so a process woken
-/// without an activity uses `android::AndroidKeystore::from_context` instead.
+/// The platform of this process. Android needs its application context first
+/// (`crate::android::initialize`) and reports [`MailKeyError::Unavailable`] without it.
 pub fn app_platform() -> Result<Box<dyn MailPlatform>, MailKeyError> {
     #[cfg(target_os = "ios")]
     return Ok(Box::new(ios::IosKeychain));

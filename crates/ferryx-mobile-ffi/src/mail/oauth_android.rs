@@ -1,58 +1,25 @@
 //! Android: a JNI bridge to `com.ferryx.mobile.MailAuthBridge`
 //! (`mobile/android-templates/MailAuthBridge.kt`, installed by `scripts/init-android.mjs`).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use ferryx_mail::oauth::host_token::{
     set_host_token_provider, HostToken, HostTokenError, HostTokenProvider, HostTokenRequest,
 };
 use ferryx_mail::oauth::native;
-use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
-use jni::{JNIEnv, JavaVM};
+use jni::objects::{JString, JValue};
 
 use super::commands::MailCommandError;
+use crate::android::{with_class, BridgeCallError};
 
 const BRIDGE_CLASS: &str = "com.ferryx.mobile.MailAuthBridge";
 /// Google's authorization result carries no lifetime; ask again well inside the usual hour.
 const TOKEN_REUSE_MINUTES: i64 = 15;
 
-/// The context of a process without an activity (a push or a periodic job), where ndk-context
-/// is never filled.
-static APP: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
-
 /// Calls a `@JvmStatic` bridge method `(Context, String..)` that returns a `String`. A thrown
 /// exception's message is the error code.
 fn call(method: &str, arguments: &[&str]) -> Result<String, String> {
-    let unavailable = |_| "OAUTH_UNAVAILABLE".to_string();
-    let borrowed_vm;
-    let borrowed_context;
-    let (vm, context): (&JavaVM, &JObject) = match APP.get() {
-        Some((vm, context)) => (vm, context.as_obj()),
-        None => {
-            let android = ndk_context::android_context();
-            // SAFETY: ndk-context hands out the process JavaVM and a global reference to the
-            // application context, both alive for the whole process.
-            borrowed_vm = unsafe { JavaVM::from_raw(android.vm().cast()) }.map_err(unavailable)?;
-            borrowed_context = unsafe { JObject::from_raw(android.context().cast()) };
-            (&borrowed_vm, &borrowed_context)
-        }
-    };
-    let mut guard = vm.attach_current_thread().map_err(unavailable)?;
-    let env: &mut JNIEnv = &mut guard;
-    let outcome = env.with_local_frame(32, |env| -> jni::errors::Result<String> {
-        // A native worker thread sees only the system class loader.
-        let loader = env
-            .call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
-            .l()?;
-        let name = env.new_string(BRIDGE_CLASS)?;
-        let class = env
-            .call_method(
-                &loader,
-                "loadClass",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                &[JValue::Object(&name)],
-            )?
-            .l()?;
+    with_class(BRIDGE_CLASS, |env, class, context| {
         let strings = arguments
             .iter()
             .map(|argument| env.new_string(argument))
@@ -64,33 +31,19 @@ fn call(method: &str, arguments: &[&str]) -> Result<String, String> {
             "Ljava/lang/String;".repeat(arguments.len())
         );
         let answer = env
-            .call_static_method(&JClass::from(class), method, &signature, &values)?
+            .call_static_method(class, method, &signature, &values)?
             .l()?;
         let answer = JString::from(answer);
         let answer = env.get_string(&answer)?.into();
         Ok(answer)
-    });
-    outcome.map_err(|_| exception_code(env).unwrap_or_else(|| "OAUTH_UNAVAILABLE".to_string()))
-}
-
-/// The pending exception's message, clearing it.
-fn exception_code(env: &mut JNIEnv) -> Option<String> {
-    let throwable = env.exception_occurred().ok()?;
-    env.exception_clear().ok()?;
-    if throwable.is_null() {
-        return None;
-    }
-    let message = env
-        .call_method(&throwable, "getMessage", "()Ljava/lang/String;", &[])
-        .ok()?
-        .l()
-        .ok()?;
-    if message.is_null() {
-        return None;
-    }
-    let message = JString::from(message);
-    let code = env.get_string(&message).ok()?.into();
-    Some(code)
+    })
+    .map_err(|error| match error {
+        BridgeCallError::Exception {
+            message: Some(code),
+            ..
+        } => code,
+        _ => "OAUTH_UNAVAILABLE".to_string(),
+    })
 }
 
 fn command_error(code: String) -> MailCommandError {
@@ -146,13 +99,7 @@ impl HostTokenProvider for AndroidTokens {
 }
 
 /// Lets the engine renew Gmail tokens, also from background work. Called wherever the mail
-/// keystore is opened from a `Context`, so every process that can sync has a provider.
-pub(super) fn register_host_tokens(env: &mut JNIEnv, context: &JObject) -> jni::errors::Result<()> {
-    if APP.get().is_none() {
-        let app = (env.get_java_vm()?, env.new_global_ref(context)?);
-        // A concurrent caller stored the same process's context.
-        let _ = APP.set(app);
-    }
+/// keystore is opened, so every process that can sync has a provider.
+pub(super) fn register_host_tokens() {
     set_host_token_provider(Arc::new(AndroidTokens));
-    Ok(())
 }

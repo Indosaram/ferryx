@@ -3,9 +3,9 @@
 //! The token is served by the `ferryx-mail` custom protocol, whose CORS header names only the
 //! bundled app origin: a preview's request carries its own origin and is refused.
 
+use http::{header, Method, Request, Response, StatusCode};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use tauri::http::{header, Method, Request, Response, StatusCode};
 
 pub const SCHEME: &str = "ferryx-mail";
 

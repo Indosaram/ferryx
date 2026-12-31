@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ferryx_mail::oauth::native::{self, NativeSignIn, Purpose, SignInError, SignedIn};
 use serde::Serialize;
-use serde_json::{json, Value};
-use tauri::{Emitter, Manager, State};
+use serde_json::json;
 use tokio::sync::oneshot;
 
-use super::commands::{blocking, MailCommandError, MailHost};
+use super::commands::{blocking, MailAccess, MailCommandError, MailHost};
+use crate::runtime;
 
 const BUNDLE_ID: &str = "com.ferryx.mobile";
 const GOOGLE_SUFFIX: &str = ".apps.googleusercontent.com";
@@ -19,8 +19,6 @@ const GOOGLE_SUFFIX: &str = ".apps.googleusercontent.com";
 const REDIRECT_FILE: &str = "mail-oauth-redirect";
 /// The code of a sign-in that failed with no command waiting for it, until the UI shows it.
 const FAILURE_FILE: &str = "mail-oauth-failure";
-/// Announces that such a sign-in finished, well or badly.
-const SIGN_IN_EVENT: &str = "ferryx-mail:sign-in";
 
 /// Build settings. An absent one makes the sign-in that needs it report "not configured".
 #[derive(Debug, Clone, Copy, Default)]
@@ -261,13 +259,12 @@ fn take_failure(data_dir: &std::path::Path) -> Option<String> {
 /// Android: the app is in front again, or just launched. A redirect goes to the waiting command,
 /// or is finished here when the process that started the sign-in is gone. Returning without one
 /// ends the wait; the attempt stays valid should the browser still deliver it.
-pub fn resume<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+pub fn resume(host: &Arc<MailHost>) {
     if !cfg!(target_os = "android") {
         return;
     }
-    let host = Arc::clone(app.state::<Arc<MailHost>>().inner());
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let host = Arc::clone(host);
+    runtime::spawn_blocking(move || {
         let data_dir = match host.data_dir() {
             Ok(data_dir) => data_dir,
             Err(error) => return eprintln!("sign-in redirect not read: {}", error.code),
@@ -279,8 +276,8 @@ pub fn resume<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
             eprintln!("sign-in did not finish after a restart: {}", error.code);
             record_failure(&data_dir, &error.code);
         }
-        if let Err(error) = app.emit(SIGN_IN_EVENT, ()) {
-            eprintln!("the sign-in result was not announced: {error}");
+        if let Some(shell) = host.shell() {
+            shell.sign_in_finished();
         }
     });
 }
@@ -319,7 +316,6 @@ struct Attempt {
 
 /// Opens the provider page, waits for the redirect and exchanges it.
 async fn browser_sign_in(
-    window: tauri::WebviewWindow,
     host: Arc<MailHost>,
     attempt: Attempt,
 ) -> Result<(String, SignedIn), MailCommandError> {
@@ -339,7 +335,7 @@ async fn browser_sign_in(
     })
     .await?;
     let receiver = wait();
-    let redirect = match open_page(&window, &started.auth_url, &scheme) {
+    let redirect = match open_page(&started.auth_url, &scheme) {
         Ok(()) => receiver.await.unwrap_or_else(|_| Err(cancelled())),
         Err(error) => Err(error),
     };
@@ -359,24 +355,20 @@ async fn browser_sign_in(
 }
 
 #[cfg(target_os = "ios")]
-fn open_page(
-    window: &tauri::WebviewWindow,
-    url: &str,
-    scheme: &str,
-) -> Result<(), MailCommandError> {
-    super::oauth_ios::present(window, url.to_string(), scheme.to_string(), |redirect| {
+fn open_page(url: &str, scheme: &str) -> Result<(), MailCommandError> {
+    super::oauth_ios::present(url.to_string(), scheme.to_string(), |redirect| {
         deliver(redirect.ok_or_else(cancelled));
-    })
-    .map_err(|error| MailCommandError::new("OAUTH_FAILED", error))
+    });
+    Ok(())
 }
 
 #[cfg(target_os = "android")]
-fn open_page(_: &tauri::WebviewWindow, url: &str, _: &str) -> Result<(), MailCommandError> {
+fn open_page(url: &str, _: &str) -> Result<(), MailCommandError> {
     super::oauth_android::open_browser(url)
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn open_page(_: &tauri::WebviewWindow, _: &str, _: &str) -> Result<(), MailCommandError> {
+fn open_page(_: &str, _: &str) -> Result<(), MailCommandError> {
     Err(unsupported())
 }
 
@@ -411,141 +403,117 @@ fn google_authorization(_: &MailHost, _: Option<&str>) -> Result<(), MailCommand
     Err(unsupported())
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, uniffi::Record)]
 pub struct OAuthStarted {
     pub state: String,
 }
 
-/// Resolves when the account exists; a refusal, denial or cancellation rejects.
-#[tauri::command]
-pub async fn cmd_mail_oauth_start(
-    window: tauri::WebviewWindow,
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    provider: String,
-    reauthorize_account_id: String,
-) -> Result<OAuthStarted, MailCommandError> {
-    mail.authorize(&launch)?;
-    let host = Arc::clone(mail.inner());
-    // A new attempt replaces the failure of an earlier one.
-    let stale = Arc::clone(&host);
-    blocking(move || {
-        take_failure(&stale.data_dir()?);
-        Ok(())
-    })
-    .await?;
-    let reauthorize = Some(reauthorize_account_id).filter(|id| !id.is_empty());
-    let state = match route(platform()?, &provider, BUILD_CONFIG)? {
-        Route::GoogleAuthorization => {
-            blocking(move || google_authorization(&host, reauthorize.as_deref())).await?;
-            "google-authorization".to_string()
-        }
-        Route::Browser(browser) => {
-            let attempt = Attempt {
-                provider,
-                browser,
-                purpose: Purpose::Account,
-                reauthorize_account_id: reauthorize,
-                nonce: None,
-            };
-            browser_sign_in(window, host, attempt).await?.0
-        }
-    };
-    Ok(OAuthStarted { state })
+/// Whether a cancellation ended a sign-in.
+#[derive(Debug, Clone, Copy, Serialize, uniffi::Record)]
+pub struct OAuthCancelled {
+    pub accepted: bool,
 }
 
-/// The code of a sign-in that failed while nothing was waiting for it, for example after the
-/// system killed the app behind the browser. Returned once.
-#[tauri::command]
-pub async fn cmd_mail_oauth_take_failure(
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-) -> Result<Option<String>, MailCommandError> {
-    mail.authorize(&launch)?;
-    let host = Arc::clone(mail.inner());
-    blocking(move || Ok(take_failure(&host.data_dir()?))).await
+/// The system browser of Android is not the app's to close.
+fn close_page() {
+    #[cfg(target_os = "ios")]
+    super::oauth_ios::cancel();
 }
 
-#[tauri::command]
-pub async fn cmd_mail_oauth_cancel(
-    app: tauri::AppHandle,
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    state: String,
-) -> Result<Value, MailCommandError> {
-    mail.authorize(&launch)?;
-    close_page(&app);
-    let delivered = deliver(Err(cancelled()));
-    let host = Arc::clone(mail.inner());
-    let dropped = blocking(move || forget(&host, &state)).await?;
-    Ok(json!({ "accepted": delivered || dropped }))
-}
+impl MailAccess {
+    /// Resolves when the account exists; a refusal, denial or cancellation rejects.
+    pub async fn oauth_start(
+        &self,
+        provider: String,
+        reauthorize_account_id: String,
+    ) -> Result<OAuthStarted, MailCommandError> {
+        let host = Arc::clone(self.host());
+        // A new attempt replaces the failure of an earlier one.
+        let stale = Arc::clone(&host);
+        blocking(move || {
+            take_failure(&stale.data_dir()?);
+            Ok(())
+        })
+        .await?;
+        let reauthorize = Some(reauthorize_account_id).filter(|id| !id.is_empty());
+        let state = match route(platform()?, &provider, BUILD_CONFIG)? {
+            Route::GoogleAuthorization => {
+                blocking(move || google_authorization(&host, reauthorize.as_deref())).await?;
+                "google-authorization".to_string()
+            }
+            Route::Browser(browser) => {
+                let attempt = Attempt {
+                    provider,
+                    browser,
+                    purpose: Purpose::Account,
+                    reauthorize_account_id: reauthorize,
+                    nonce: None,
+                };
+                browser_sign_in(host, attempt).await?.0
+            }
+        };
+        Ok(OAuthStarted { state })
+    }
 
-#[cfg(target_os = "ios")]
-fn close_page(app: &tauri::AppHandle) {
-    super::oauth_ios::cancel(app);
-}
+    /// The code of a sign-in that failed while nothing was waiting for it, for example after the
+    /// system killed the app behind the browser. Returned once.
+    pub async fn oauth_take_failure(&self) -> Result<Option<String>, MailCommandError> {
+        let host = Arc::clone(self.host());
+        blocking(move || Ok(take_failure(&host.data_dir()?))).await
+    }
 
-/// The system browser is not the app's to close.
-#[cfg(not(target_os = "ios"))]
-fn close_page(_: &tauri::AppHandle) {}
+    pub async fn oauth_cancel(&self, state: String) -> Result<OAuthCancelled, MailCommandError> {
+        close_page();
+        let delivered = deliver(Err(cancelled()));
+        let host = Arc::clone(self.host());
+        let dropped = blocking(move || forget(&host, &state)).await?;
+        Ok(OAuthCancelled {
+            accepted: delivered || dropped,
+        })
+    }
 
-/// The separate Graph `Mail.ReadBasic` consent that Outlook new-mail alerts need.
-#[tauri::command]
-pub async fn cmd_mail_graph_alerts_consent(
-    window: tauri::WebviewWindow,
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    account_id: String,
-) -> Result<(), MailCommandError> {
-    mail.authorize(&launch)?;
-    let Route::Browser(browser) = route(platform()?, "outlook", BUILD_CONFIG)? else {
-        return Err(unsupported());
-    };
-    let attempt = Attempt {
-        provider: "outlook".to_string(),
-        browser,
-        purpose: Purpose::MailAlerts,
-        reauthorize_account_id: Some(account_id),
-        nonce: None,
-    };
-    browser_sign_in(window, Arc::clone(mail.inner()), attempt)
-        .await
-        .map(drop)
-}
+    /// The separate Graph `Mail.ReadBasic` consent that Outlook new-mail alerts need.
+    pub async fn graph_alerts_consent(&self, account_id: String) -> Result<(), MailCommandError> {
+        let Route::Browser(browser) = route(platform()?, "outlook", BUILD_CONFIG)? else {
+            return Err(unsupported());
+        };
+        let attempt = Attempt {
+            provider: "outlook".to_string(),
+            browser,
+            purpose: Purpose::MailAlerts,
+            reauthorize_account_id: Some(account_id),
+            nonce: None,
+        };
+        browser_sign_in(Arc::clone(self.host()), attempt)
+            .await
+            .map(drop)
+    }
 
-/// A Google ID token for relay registration. It is returned to the caller and never stored.
-#[tauri::command]
-pub async fn cmd_mail_google_id_token(
-    window: tauri::WebviewWindow,
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    nonce: String,
-) -> Result<String, MailCommandError> {
-    mail.authorize(&launch)?;
-    match platform()? {
-        Platform::Android => {
-            let client_id = required(
-                BUILD_CONFIG.google_server_client_id,
-                "FERRYX_GOOGLE_SERVER_CLIENT_ID",
-            )?;
-            google_id_token(client_id, nonce).await
-        }
-        Platform::Ios => {
-            let Route::Browser(browser) = route(Platform::Ios, "gmail", BUILD_CONFIG)? else {
-                return Err(unsupported());
-            };
-            let attempt = Attempt {
-                provider: "gmail".to_string(),
-                browser,
-                purpose: Purpose::IdentityToken,
-                reauthorize_account_id: None,
-                nonce: Some(nonce),
-            };
-            let host = Arc::clone(mail.inner());
-            match browser_sign_in(window, host, attempt).await?.1 {
-                SignedIn::IdentityToken(token) => Ok(token),
-                SignedIn::Account(_) => Err(unsupported()),
+    /// A Google ID token for relay registration. It is returned to the caller and never stored.
+    pub async fn google_id_token(&self, nonce: String) -> Result<String, MailCommandError> {
+        match platform()? {
+            Platform::Android => {
+                let client_id = required(
+                    BUILD_CONFIG.google_server_client_id,
+                    "FERRYX_GOOGLE_SERVER_CLIENT_ID",
+                )?;
+                google_id_token(client_id, nonce).await
+            }
+            Platform::Ios => {
+                let Route::Browser(browser) = route(Platform::Ios, "gmail", BUILD_CONFIG)? else {
+                    return Err(unsupported());
+                };
+                let attempt = Attempt {
+                    provider: "gmail".to_string(),
+                    browser,
+                    purpose: Purpose::IdentityToken,
+                    reauthorize_account_id: None,
+                    nonce: Some(nonce),
+                };
+                match browser_sign_in(Arc::clone(self.host()), attempt).await?.1 {
+                    SignedIn::IdentityToken(token) => Ok(token),
+                    SignedIn::Account(_) => Err(unsupported()),
+                }
             }
         }
     }

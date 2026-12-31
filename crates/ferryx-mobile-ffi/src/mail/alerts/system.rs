@@ -3,9 +3,9 @@
 
 use serde::Deserialize;
 
-use crate::mail::commands::{MailCommandError, MailHost};
+use crate::mail::commands::{MailAccess, MailCommandError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "lowercase")]
 pub enum SettingsScreen {
     Notifications,
@@ -66,18 +66,15 @@ pub(super) fn notifications_allowed() -> Result<bool, String> {
 }
 
 #[cfg(target_os = "ios")]
-fn open(app: &tauri::AppHandle, _: SettingsScreen) -> Result<(), String> {
+fn open(_: SettingsScreen) -> Result<(), String> {
     use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::MainThreadMarker;
     use objc2_foundation::NSURL;
     use objc2_ui_kit::{UIApplication, UIApplicationOpenSettingsURLString};
 
-    app.run_on_main_thread(|| {
-        let (Some(main), Some(dictionary)) =
-            (MainThreadMarker::new(), AnyClass::get(c"NSDictionary"))
-        else {
+    crate::platform::on_main(|main| {
+        let Some(dictionary) = AnyClass::get(c"NSDictionary") else {
             eprintln!("the settings were not opened");
             return;
         };
@@ -98,12 +95,12 @@ fn open(app: &tauri::AppHandle, _: SettingsScreen) -> Result<(), String> {
                 completionHandler: None::<&block2::DynBlock<dyn Fn(Bool)>>
             ]
         };
-    })
-    .map_err(|error| error.to_string())
+    });
+    Ok(())
 }
 
 #[cfg(target_os = "android")]
-fn open(_: &tauri::AppHandle, screen: SettingsScreen) -> Result<(), String> {
+fn open(screen: SettingsScreen) -> Result<(), String> {
     use jni::objects::JValue;
 
     /// `Intent.FLAG_ACTIVITY_NEW_TASK`: started from the application context.
@@ -146,17 +143,12 @@ fn open(_: &tauri::AppHandle, screen: SettingsScreen) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn open(_: &tauri::AppHandle, _: SettingsScreen) -> Result<(), String> {
+fn open(_: SettingsScreen) -> Result<(), String> {
     Err("this platform has no mobile settings".to_string())
 }
 
-#[tauri::command]
-pub fn cmd_mail_alert_open_settings(
-    app: tauri::AppHandle,
-    mail: tauri::State<'_, std::sync::Arc<MailHost>>,
-    launch: String,
-    screen: SettingsScreen,
-) -> Result<(), MailCommandError> {
-    mail.authorize(&launch)?;
-    open(&app, screen).map_err(|error| MailCommandError::new("MAIL_SETTINGS_UNAVAILABLE", error))
+impl MailAccess {
+    pub fn open_alert_settings(&self, screen: SettingsScreen) -> Result<(), MailCommandError> {
+        open(screen).map_err(|error| MailCommandError::new("MAIL_SETTINGS_UNAVAILABLE", error))
+    }
 }

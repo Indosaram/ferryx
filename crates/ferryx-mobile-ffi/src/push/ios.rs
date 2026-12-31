@@ -1,6 +1,7 @@
-//! iOS background hooks: relay signals delivered to the remote-notification fetch handler
-//! (installed by `apns`) and the `BGAppRefreshTask` periodic run.
+//! iOS background hooks for the app delegate: the relay signals its remote-notification handler
+//! passes on, and the `BGAppRefreshTask` periodic run.
 
+use std::ffi::{c_char, CStr};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
@@ -12,9 +13,9 @@ use objc2_foundation::{NSError, NSString};
 use serde_json::{Map, Value};
 
 use super::hook::{complete_within, Completion, HookOutcome};
-use super::registration::{PushEnableResult, TokenStore};
+use super::registration::TokenStore;
 use super::sync::PhoneSync;
-use super::{attached_app, router, Trigger, REFRESH_TASK_ID};
+use super::{attached_app, fields_from_apns, router, Trigger, REFRESH_TASK_ID};
 use crate::mail::{alerts, keystore};
 
 /// The app target links it through `scripts/ios-patches.mjs`.
@@ -74,7 +75,7 @@ pub fn handle_signal(fields: Map<String, Value>, handler: &Block<dyn Fn(usize)>)
             }
             HookOutcome::TimedOut | HookOutcome::Failed => FETCH_FAILED,
         };
-        crate::apns::on_main_thread(move || handler.get().call((result,)));
+        crate::platform::on_main(move |_| handler.get().call((result,)));
     });
     start(Trigger::Signal(fields), completion);
 }
@@ -175,17 +176,61 @@ pub fn store_token(token: &str, sandbox: bool) {
     }
 }
 
-/// The permission prompt; the token reaches [`store_token`] through the APNs delegate.
-pub async fn enable(app: tauri::AppHandle) -> Result<PushEnableResult, String> {
-    match crate::apns::request_push_permission(app).await {
-        Ok(registration) => Ok(PushEnableResult {
-            granted: true,
-            token_stored: registration.is_some(),
-        }),
-        Err(reason) if reason.starts_with(crate::apns::PERMISSION_DENIED) => Ok(PushEnableResult {
-            granted: false,
-            token_stored: false,
-        }),
-        Err(reason) => Err(reason),
+/// Text a C caller passed; `None` for null or invalid UTF-8.
+///
+/// # Safety
+///
+/// `text` is null or a NUL-terminated string that lives until this returns.
+unsafe fn text(text: *const c_char) -> Option<String> {
+    if text.is_null() {
+        return None;
     }
+    // SAFETY: passed on to the caller.
+    unsafe { CStr::from_ptr(text) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+/// [`register_refresh_task`] for a Swift app delegate. iOS ends an app that calls it after it
+/// finished launching.
+#[no_mangle]
+pub extern "C" fn ferryx_push_register_refresh_task() {
+    register_refresh_task();
+}
+
+/// [`store_token`] for a Swift app delegate, with the token in hexadecimal. Returns at once.
+///
+/// # Safety
+///
+/// `token` is null or a NUL-terminated string that lives until this returns.
+#[no_mangle]
+pub unsafe extern "C" fn ferryx_push_store_token(token: *const c_char, sandbox: bool) {
+    // SAFETY: passed on to the caller.
+    if let Some(token) = unsafe { text(token) } {
+        crate::runtime::spawn_blocking(move || store_token(&token, sandbox));
+    }
+}
+
+/// [`handle_signal`] for a Swift app delegate, with `userInfo` as JSON. `false`: it is no relay
+/// signal, and `completion` is still the caller's to call. Otherwise it is called exactly once,
+/// on the main thread, with a `UIBackgroundFetchResult`.
+///
+/// # Safety
+///
+/// `user_info` is null or a NUL-terminated string that lives until this returns.
+#[no_mangle]
+pub unsafe extern "C" fn ferryx_push_handle_signal(
+    user_info: *const c_char,
+    completion: &Block<dyn Fn(usize)>,
+) -> bool {
+    // SAFETY: passed on to the caller.
+    let fields = unsafe { text(user_info) }
+        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+        .and_then(|info| fields_from_apns(&info));
+    let Some(fields) = fields else {
+        return false;
+    };
+    handle_signal(fields, completion);
+    true
 }

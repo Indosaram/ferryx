@@ -2,8 +2,10 @@
 //! attachment cache are ever handed out.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::commands::MailCommandError;
+use super::shell::{MailShell, ShellError};
 
 /// Types a phone runs, installs or scripts when opened. They can still be saved or shared.
 const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
@@ -22,7 +24,7 @@ const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
     "mobileconfig",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum Handoff {
     Open,
     Save,
@@ -80,8 +82,8 @@ fn refuse_dangerous(name: &str) -> Result<(), MailCommandError> {
 }
 
 /// `Ok(false)`: the user dismissed the sheet.
-pub async fn hand_off(
-    window: &tauri::WebviewWindow,
+pub(super) async fn hand_off(
+    shell: Option<Arc<dyn MailShell>>,
     file: PathBuf,
     action: Handoff,
 ) -> Result<bool, MailCommandError> {
@@ -89,60 +91,17 @@ pub async fn hand_off(
     if action == Handoff::Open {
         refuse_dangerous(&name)?;
     }
-    platform_hand_off(window, file, name, action).await
-}
-
-/// iOS offers opening in another app, Save to Files and sharing from the one share sheet.
-#[cfg(target_os = "ios")]
-async fn platform_hand_off(
-    window: &tauri::WebviewWindow,
-    file: PathBuf,
-    name: String,
-    _action: Handoff,
-) -> Result<bool, MailCommandError> {
-    let failed = |error: String| MailCommandError::new("MAIL_STORAGE", error);
-    // A copy under the sender's name, removed when the sheet closes. Each hand-off has its own
-    // directory: a second one, refused while a sheet is up, must not remove the first's file.
-    static HANDOFFS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "ferryx-attachment-{}-{}",
-        std::process::id(),
-        HANDOFFS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).map_err(|error| failed(error.to_string()))?;
-    let staged = dir.join(name);
-    std::fs::copy(&file, &staged).map_err(|error| failed(error.to_string()))?;
-    let outcome = match crate::share::present(window, staged) {
-        Ok(mut receiver) => Ok(receiver.recv().await.unwrap_or(false)),
-        Err(error) => Err(failed(error)),
-    };
-    let _ = std::fs::remove_dir_all(&dir);
-    outcome
-}
-
-#[cfg(target_os = "android")]
-async fn platform_hand_off(
-    _window: &tauri::WebviewWindow,
-    file: PathBuf,
-    name: String,
-    action: Handoff,
-) -> Result<bool, MailCommandError> {
-    let method = match action {
-        Handoff::Open => "open",
-        Handoff::Save => "save",
-        Handoff::Share => "share",
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::share::call_bridge(
-            "com.ferryx.mobile.MailAttachmentBridge",
-            method,
-            &file.to_string_lossy(),
-            &name,
+    let shell = shell.ok_or_else(|| {
+        MailCommandError::new(
+            "MAIL_UNSUPPORTED",
+            "attachments are handed over only by the running app",
         )
-    })
-    .await
-    .map_err(|error| MailCommandError::new("MAIL_FAILED", error.to_string()))?
-    .map_err(|code| match code.as_deref() {
+    })?;
+    platform_hand_off(shell.as_ref(), file, name, action).await
+}
+
+fn refused(ShellError::Refused { code, message }: ShellError) -> MailCommandError {
+    match code.as_deref() {
         Some("ATTACHMENT_NO_APP") => MailCommandError::new(
             "MAIL_ATTACHMENT_NO_APP",
             "no app on this phone opens this attachment",
@@ -151,21 +110,50 @@ async fn platform_hand_off(
             "MAIL_UNSUPPORTED",
             "saving to Downloads needs Android 10; share the attachment instead",
         ),
-        _ => MailCommandError::new("MAIL_STORAGE", "the attachment could not be handed over"),
-    })
+        _ => MailCommandError::new("MAIL_STORAGE", message),
+    }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+/// iOS offers opening in another app, Save to Files and sharing from the one share sheet, which
+/// shows the name of the file itself.
+#[cfg(target_os = "ios")]
 async fn platform_hand_off(
-    _window: &tauri::WebviewWindow,
-    _file: PathBuf,
-    _name: String,
-    _action: Handoff,
+    shell: &dyn MailShell,
+    file: PathBuf,
+    name: String,
+    action: Handoff,
 ) -> Result<bool, MailCommandError> {
-    Err(MailCommandError::new(
-        "MAIL_UNSUPPORTED",
-        "attachments are handed over only on iOS and Android",
-    ))
+    let failed = |error: std::io::Error| MailCommandError::new("MAIL_STORAGE", error.to_string());
+    // A copy under the sender's name, removed when the sheet closes. Each hand-off has its own
+    // directory: a second one, refused while a sheet is up, must not remove the first's file.
+    static HANDOFFS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ferryx-attachment-{}-{}",
+        std::process::id(),
+        HANDOFFS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).map_err(failed)?;
+    let staged = dir.join(&name);
+    std::fs::copy(&file, &staged).map_err(failed)?;
+    let outcome = shell
+        .hand_off(staged.to_string_lossy().into_owned(), name, action)
+        .await
+        .map_err(refused);
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome
+}
+
+#[cfg(not(target_os = "ios"))]
+async fn platform_hand_off(
+    shell: &dyn MailShell,
+    file: PathBuf,
+    name: String,
+    action: Handoff,
+) -> Result<bool, MailCommandError> {
+    shell
+        .hand_off(file.to_string_lossy().into_owned(), name, action)
+        .await
+        .map_err(refused)
 }
 
 #[cfg(test)]

@@ -3,14 +3,14 @@
 //! sends mail. The texts come from the webview, which owns the locale catalog.
 #![cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use ferryx_mail::host;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::State;
 
-use super::commands::{blocking, MailCommandError, MailHost};
+use super::commands::{blocking, MailAccess, MailCommandError};
+use crate::runtime;
 
 /// Notification identifiers of scheduled sends; the rest of the identifier is the row id.
 const SCHEDULED_PREFIX: &str = "mail-scheduled:";
@@ -20,7 +20,7 @@ pub(super) const OUTBOX_ID: &str = "mail-outbox-unsent";
 const DUE_SOON_MS: i64 = 60_000;
 
 /// One pending `confirm` send as the webview lists it.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduledNotice {
     pub id: String,
@@ -29,7 +29,7 @@ pub struct ScheduledNotice {
     pub body: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, uniffi::Record)]
 pub struct NoticeSync {
     /// False when the OS does not let the app post notifications.
     pub permission: bool,
@@ -37,13 +37,12 @@ pub struct NoticeSync {
 
 /// Whether `identifier` is a due scheduled send. iOS shows that one even in front: the in-app
 /// prompt exists only while the mail view is open.
-#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
-pub(crate) fn is_due_notice(identifier: &str) -> bool {
+pub fn is_due_notice(identifier: &str) -> bool {
     identifier.starts_with(SCHEDULED_PREFIX)
 }
 
-/// The tap link of a scheduled send, accepted by `apns::validate_tap_url`.
-pub(super) fn tap_link(id: &str) -> String {
+/// The tap link of a scheduled send. The app opens only links it validated, and accepts this one.
+pub fn tap_link(id: &str) -> String {
     format!("/?panel=mail&scheduled={id}")
 }
 
@@ -139,41 +138,32 @@ fn failed(error: String) -> MailCommandError {
     MailCommandError::new("MAIL_NOTICE_UNAVAILABLE", error)
 }
 
-#[tauri::command]
-pub async fn cmd_mail_notice_sync(
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    notices: Vec<ScheduledNotice>,
-) -> Result<NoticeSync, MailCommandError> {
-    mail.authorize(&launch)?;
-    blocking(move || {
-        let _one = SYNC.lock().unwrap_or_else(PoisonError::into_inner);
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        return apply(&platform().map_err(failed)?, &notices, now_ms()).map_err(failed);
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        {
-            let _ = notices;
-            Err(failed("only iOS and Android post mail notices".to_string()))
-        }
-    })
-    .await
-}
+impl MailAccess {
+    pub async fn sync_notices(
+        &self,
+        notices: Vec<ScheduledNotice>,
+    ) -> Result<NoticeSync, MailCommandError> {
+        blocking(move || {
+            let _one = SYNC.lock().unwrap_or_else(PoisonError::into_inner);
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            return apply(&platform().map_err(failed)?, &notices, now_ms()).map_err(failed);
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            {
+                let _ = notices;
+                Err(failed("only iOS and Android post mail notices".to_string()))
+            }
+        })
+        .await
+    }
 
-/// The text of the "not sent yet" notice, in the user's language.
-#[tauri::command]
-pub fn cmd_mail_notice_outbox_text(
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    title: String,
-    body: String,
-) -> Result<(), MailCommandError> {
-    mail.authorize(&launch)?;
-    *OUTBOX_TEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some((title, body));
-    Ok(())
+    /// The text of the "not sent yet" notice, in the user's language.
+    pub fn set_outbox_text(&self, title: String, body: String) {
+        *OUTBOX_TEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some((title, body));
+    }
 }
 
 fn list(method: &str) -> Result<Value, String> {
-    tauri::async_runtime::block_on(ferryx_mail::dispatch::dispatch(method, json!([""])))
+    runtime::block_on(ferryx_mail::dispatch::dispatch(method, json!([""])))
         .map_err(|error| error.to_string())
 }
 
@@ -184,7 +174,7 @@ pub(super) async fn backgrounded() {
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let Some((title, body)) = text else { return };
-    let posted = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+    let posted = runtime::spawn_blocking(move || -> Result<(), String> {
         if !host::is_open()
             || !has_unsent(&list("ListOutbox")?, &list("ListScheduledSends")?, now_ms())
         {
@@ -207,7 +197,7 @@ pub(super) async fn backgrounded() {
 /// The app is in front again: the "not sent yet" notice has served its purpose.
 pub(super) fn foregrounded() {
     #[cfg(any(target_os = "ios", target_os = "android"))]
-    tauri::async_runtime::spawn_blocking(|| {
+    runtime::spawn_blocking(|| {
         if let Err(error) = platform().and_then(|platform| platform.remove(OUTBOX_ID)) {
             eprintln!("the unsent mail notice was not removed: {error}");
         }
@@ -302,12 +292,6 @@ mod tests {
             apply(&fake, &[notice("a", 100)], 0),
             Ok(NoticeSync { permission: false })
         );
-    }
-
-    #[test]
-    fn the_tap_link_of_a_scheduled_send_is_an_accepted_link() {
-        let link = tap_link("0b0e6b3e-1111-4222-8333-abcdefabcdef");
-        assert_eq!(crate::apns::validate_tap_url(&link), Some(link.clone()));
     }
 
     #[test]

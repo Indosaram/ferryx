@@ -2,7 +2,7 @@
 //! directories until a compose screen takes them.
 //!
 //! Android's `ShareReceiveActivity` and the iOS share extension write the entries; iOS links arrive
-//! through [`plugin`]. Taking an entry reads it and removes it, so it opens exactly one draft.
+//! through [`links_opened`]. Taking an entry reads it and removes it, so it opens exactly one draft.
 
 use std::fs;
 use std::io;
@@ -13,11 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
-use tauri::State;
 
-use super::commands::{MailCommandError, MailHost};
+use super::commands::{blocking, MailAccess, MailCommandError, MailHost};
 
-pub const EVENT: &str = "ferryx-mail:inbound";
 /// The largest total any provider accepts; the composer applies the account's own limit.
 pub const MAX_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_FILES: usize = 10;
@@ -25,13 +23,13 @@ const MAX_TEXT_BYTES: u64 = 256 * 1024;
 const MAILTO_MARKER: &str = ".mailto";
 const MANIFEST: &str = "manifest.json";
 
-#[derive(Debug, Default, Serialize, PartialEq)]
+#[derive(Debug, Default, Serialize, PartialEq, uniffi::Record)]
 pub struct InboundFile {
     pub filename: String,
     pub data: String,
 }
 
-#[derive(Debug, Default, Serialize, PartialEq)]
+#[derive(Debug, Default, Serialize, PartialEq, uniffi::Record)]
 pub struct InboundCompose {
     pub mailto: Option<String>,
     pub text: Option<String>,
@@ -142,7 +140,6 @@ pub fn store_mailto(root: &Path, url: &str) -> io::Result<bool> {
 }
 
 /// Links the app itself received (iOS).
-#[cfg(any(target_os = "ios", test))]
 const LINK_INBOX: &str = "mail-inbound";
 
 #[cfg(target_os = "android")]
@@ -196,45 +193,29 @@ fn app_group_dir() -> Option<PathBuf> {
     }
 }
 
-#[tauri::command]
-pub async fn cmd_mail_take_inbound(
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-) -> Result<Option<InboundCompose>, MailCommandError> {
-    mail.authorize(&launch)?;
-    let host = Arc::clone(mail.inner());
-    tauri::async_runtime::spawn_blocking(
-        move || -> Result<Option<InboundCompose>, MailCommandError> {
+impl MailAccess {
+    pub async fn take_inbound(&self) -> Result<Option<InboundCompose>, MailCommandError> {
+        let host = Arc::clone(self.host());
+        blocking(move || {
             let data_dir = host.data_dir()?;
             take_next(&inboxes(&data_dir), MAX_TOTAL_BYTES)
                 .map_err(|error| MailCommandError::new("MAIL_STORAGE", error.to_string()))
-        },
-    )
-    .await
-    .map_err(|error| MailCommandError::new("MAIL_FAILED", format!("mail task: {error}")))?
-}
-
-/// Receives the URLs iOS opens the app with, at launch and while running.
-pub fn plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
-    tauri::plugin::Builder::new("mail-inbound")
-        .on_event(|_app, _event| {
-            #[cfg(target_os = "ios")]
-            if let tauri::RunEvent::Opened { urls } = _event {
-                opened(_app, urls);
-            }
         })
-        .build()
+        .await
+    }
 }
 
-#[cfg(target_os = "ios")]
-fn opened<R: tauri::Runtime>(app: &tauri::AppHandle<R>, urls: &[tauri::Url]) {
-    use tauri::{Emitter, Manager};
-
+/// Takes the links iOS opened the app with, at launch and while running. `true`: something waits
+/// for a compose screen. Blocking, but only for a small file: a link that arrives at launch must
+/// be kept before the first screen asks.
+pub fn links_opened(mail: &MailHost, links: &[String]) -> bool {
     let mut waiting = false;
-    for url in urls {
+    for link in links {
+        let Ok(url) = url::Url::parse(link) else {
+            continue;
+        };
         match url.scheme() {
-            "mailto" => match app
-                .state::<Arc<MailHost>>()
+            "mailto" => match mail
                 .data_dir()
                 .map_err(|error| error.message)
                 .and_then(|dir| {
@@ -249,11 +230,7 @@ fn opened<R: tauri::Runtime>(app: &tauri::AppHandle<R>, urls: &[tauri::Url]) {
             _ => {}
         }
     }
-    if waiting {
-        if let Err(error) = app.emit(EVENT, ()) {
-            eprintln!("mail link was not announced: {error}");
-        }
-    }
+    waiting
 }
 
 #[cfg(test)]

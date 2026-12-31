@@ -107,7 +107,7 @@ pub trait PushSystem {
     fn token(&self) -> Result<Option<(String, bool)>, String>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct PushEnableResult {
     pub granted: bool,

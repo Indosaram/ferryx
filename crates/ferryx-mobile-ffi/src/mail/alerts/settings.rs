@@ -4,15 +4,13 @@
 //!
 //! All operations block on the keystore, the disk and the network.
 
-use std::sync::Arc;
-
 use ferryx_mail::alert_policy::{self, AlertComputer, AlertMode, AlertPreview, AlertRule};
 use serde::Serialize;
 
 use super::fast;
 use super::watches::{Provider, Sources, Watch, WatchFailure};
-use super::{system, Alerts, AlertsError, Relay, State, CONFIRM_WAIT};
-use crate::mail::commands::{blocking, MailCommandError, MailHost};
+use super::{system, Alerts, AlertsError, State};
+use crate::mail::commands::{MailAccess, MailCommandError};
 
 /// Whether this build's notification extension can withdraw a Gmail alert, which needs Apple's
 /// filtering entitlement (`ios-patches.mjs`).
@@ -22,7 +20,7 @@ fn filtering() -> bool {
     IOS_FILTERING == Some("1")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, uniffi::Enum)]
 #[serde(rename_all = "camelCase")]
 pub enum AlertState {
     Off,
@@ -37,7 +35,7 @@ pub enum AlertState {
     Unavailable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, uniffi::Enum)]
 #[serde(rename_all = "camelCase")]
 pub enum AlertReason {
     /// Notifications are not allowed for Ferryx.
@@ -187,7 +185,7 @@ pub fn state_of(facts: &Facts) -> (AlertState, Option<AlertReason>) {
 }
 
 /// What turning an account's alerts on or off left to do.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertChange {
     /// The stable code of what stopped the alerts from being set up.
@@ -281,7 +279,7 @@ impl Alerts<'_> {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct ChosenComputer {
     pub key: String,
@@ -290,7 +288,7 @@ pub struct ChosenComputer {
     pub handle: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountAlert {
     pub account_id: String,
@@ -309,12 +307,12 @@ pub struct AccountAlert {
     pub fast: Option<FastRow>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct FastRow {
     pub on: bool,
     /// Why this build cannot offer fast alerts.
-    pub unavailable: Option<&'static str>,
+    pub unavailable: Option<String>,
     /// Checked about every 5 minutes (POP3, Naver) rather than within 1 to 2.
     pub slow: bool,
     /// The incoming server, which picks the app password guide.
@@ -323,10 +321,10 @@ pub struct FastRow {
     pub consent_version: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, uniffi::Record)]
 pub struct AlertOverview {
     pub permission: Option<bool>,
-    pub platform: &'static str,
+    pub platform: String,
     /// The iPhone notification extension may show nothing (Apple's filtering entitlement).
     pub filtering: bool,
     pub accounts: Vec<AccountAlert>,
@@ -346,7 +344,9 @@ fn fast_row(account_id: &str, state: &State) -> Result<Option<FastRow>, MailComm
     }
     Ok(Some(FastRow {
         on: state.fast.get(account_id).is_some_and(|record| record.on),
-        unavailable: ferryx_mail_seal::pinned_key().err().map(fast::key_code),
+        unavailable: ferryx_mail_seal::pinned_key()
+            .err()
+            .map(|error| fast::key_code(error).to_string()),
         slow: fast::slow(account.protocol, &account.imap_host),
         server: account.imap_host,
         consent_version: fast::CONSENT_VERSION,
@@ -367,17 +367,13 @@ fn unavailable(error: impl std::fmt::Display) -> MailCommandError {
     MailCommandError::new("MAIL_UNAVAILABLE", error.to_string())
 }
 
-fn failed(error: AlertsError) -> MailCommandError {
-    MailCommandError::new(&error.code(), error.to_string())
-}
-
 /// Makes this phone's server side follow settings another device changed: an account turned off
 /// loses it, an account turned on gets its provider watch.
 pub(crate) fn follow_synced_rules(alerts: &Alerts) -> Result<(), MailCommandError> {
     let ctx = ferryx_mail::state::ctx().map_err(unavailable)?;
     let accounts = ferryx_mail::read::list_accounts(&ctx).map_err(unavailable)?;
-    let watches = alerts.watches().map_err(failed)?;
-    let state = alerts.load().map_err(failed)?.unwrap_or_default();
+    let watches = alerts.watches()?;
+    let state = alerts.load()?.unwrap_or_default();
     for account in accounts {
         let (rule, turned_on) = ctx
             .with_db(|conn| {
@@ -396,15 +392,11 @@ pub(crate) fn follow_synced_rules(alerts: &Alerts) -> Result<(), MailCommandErro
                 .get(&account.id)
                 .is_some_and(|mailbox| mailbox.handle.is_some());
         if rule.mode == AlertMode::Off && held {
-            alerts
-                .alerts_off(&account.id, &Sources::store())
-                .map_err(failed)?;
+            alerts.alerts_off(&account.id, &Sources::store())?;
         }
         if rule.mode != AlertMode::Off
             && turned_on
-            && alerts
-                .follow_turned_on(&account.id, &Sources::store())
-                .map_err(failed)?
+            && alerts.follow_turned_on(&account.id, &Sources::store())?
         {
             ctx.with_db(|conn| alert_policy::clear_turned_on(conn, &account.id))
                 .map_err(unavailable)?;
@@ -428,9 +420,9 @@ fn overview(alerts: &Alerts) -> Result<AlertOverview, MailCommandError> {
         .ok();
     let downgraded = crate::mail::delivery::downgraded()
         .map_err(|error| MailCommandError::new("MAIL_ALERTS_DELIVERY", error))?;
-    let watches = alerts.watches().map_err(failed)?;
-    let hosts = alerts.hosts().map_err(failed)?;
-    let state = alerts.load().map_err(failed)?.unwrap_or_default();
+    let watches = alerts.watches()?;
+    let hosts = alerts.hosts()?;
+    let state = alerts.load()?.unwrap_or_default();
     let removed_pending = state.deletions.iter().any(|d| !ids.contains(&d.account_id));
     let mut accounts = Vec::with_capacity(ids.len());
     for account_id in ids {
@@ -481,7 +473,7 @@ fn overview(alerts: &Alerts) -> Result<AlertOverview, MailCommandError> {
                 label: chosen.label,
                 handle: state.hosts.get(&account_id).cloned(),
             }),
-            removal_pending: removing || alerts.deletion_pending(&account_id).map_err(failed)?,
+            removal_pending: removing || alerts.deletion_pending(&account_id)?,
             account_id,
             email,
             provider,
@@ -495,92 +487,69 @@ fn overview(alerts: &Alerts) -> Result<AlertOverview, MailCommandError> {
     }
     Ok(AlertOverview {
         permission,
-        platform: platform_name(),
+        platform: platform_name().to_string(),
         filtering: filtering(),
         accounts,
         removed_pending,
     })
 }
 
-async fn on_alerts<T: Send + 'static>(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: &str,
-    work: impl FnOnce(&Alerts) -> Result<T, MailCommandError> + Send + 'static,
-) -> Result<T, MailCommandError> {
-    mail.authorize(launch)?;
-    let host = Arc::clone(mail.inner());
-    blocking(move || {
-        host.ensure_open()?;
-        let platform = host.platform()?;
-        work(&Alerts::new(platform.as_ref(), Relay::from_build()).waiting(CONFIRM_WAIT))
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn cmd_mail_alert_overview(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-) -> Result<AlertOverview, MailCommandError> {
-    let host = Arc::clone(mail.inner());
-    let shown = on_alerts(mail, &launch, overview).await?;
-    // A queued deletion is sent again while the screen waits for it.
-    if shown.removed_pending || shown.accounts.iter().any(|account| account.removal_pending) {
-        if let Ok(platform) = host.platform() {
-            super::spawn_run(platform, super::Reason::Background);
+impl MailAccess {
+    pub async fn alert_overview(&self) -> Result<AlertOverview, MailCommandError> {
+        let shown = self.on_alerts(overview).await?;
+        // A queued deletion is sent again while the screen waits for it.
+        if shown.removed_pending || shown.accounts.iter().any(|account| account.removal_pending) {
+            if let Ok(platform) = self.host().platform() {
+                super::spawn_run(platform, super::Reason::Background);
+            }
         }
+        Ok(shown)
     }
-    Ok(shown)
-}
 
-/// Saves the account's setting, then makes the server side follow it. `new_mail` is the
-/// localized "New mail". Gmail needs the ID token of `cmd_mail_google_id_token` when the account
-/// has no mailbox yet.
-#[tauri::command]
-pub async fn cmd_mail_alert_set(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-    account_id: String,
-    mode: AlertMode,
-    preview: AlertPreview,
-    new_mail: String,
-    google_id_token: Option<String>,
-) -> Result<AlertChange, MailCommandError> {
-    on_alerts(mail, &launch, move |alerts| {
-        let ctx = ferryx_mail::state::ctx().map_err(unavailable)?;
-        ctx.with_db(|conn| {
-            alert_policy::set_new_mail_text(conn, &new_mail)?;
-            alert_policy::set_rule(conn, &account_id, AlertRule { mode, preview })
+    /// Saves the account's setting, then makes the server side follow it. `new_mail` is the
+    /// localized "New mail". Gmail needs the token of [`MailAccess::google_id_token`] when the
+    /// account has no mailbox yet.
+    pub async fn set_alert(
+        &self,
+        account_id: String,
+        mode: AlertMode,
+        preview: AlertPreview,
+        new_mail: String,
+        google_id_token: Option<String>,
+    ) -> Result<AlertChange, MailCommandError> {
+        self.on_alerts(move |alerts| {
+            let ctx = ferryx_mail::state::ctx().map_err(unavailable)?;
+            ctx.with_db(|conn| {
+                alert_policy::set_new_mail_text(conn, &new_mail)?;
+                alert_policy::set_rule(conn, &account_id, AlertRule { mode, preview })
+            })
+            .map_err(unavailable)?;
+            let sources = Sources::store();
+            let change = if mode == AlertMode::Off {
+                alerts.alerts_off(&account_id, &sources)
+            } else {
+                alerts.alerts_on(&account_id, &sources, google_id_token)
+            }?;
+            // The preview decides what the notification extension may name.
+            alerts.publish_extension();
+            Ok(change)
         })
-        .map_err(unavailable)?;
-        let sources = Sources::store();
-        let change = if mode == AlertMode::Off {
-            alerts.alerts_off(&account_id, &sources)
-        } else {
-            alerts.alerts_on(&account_id, &sources, google_id_token)
-        }
-        .map_err(failed)?;
-        // The preview decides what the notification extension may name.
-        alerts.publish_extension();
-        Ok(change)
-    })
-    .await
-}
+        .await
+    }
 
-/// Remembers (or forgets) the computer chosen for the account, after it accepted the watch.
-#[tauri::command]
-pub async fn cmd_mail_alert_computer(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-    account_id: String,
-    computer: Option<AlertComputer>,
-) -> Result<(), MailCommandError> {
-    on_alerts(mail, &launch, move |_| {
-        let ctx = ferryx_mail::state::ctx().map_err(unavailable)?;
-        ctx.with_db(|conn| alert_policy::set_computer(conn, &account_id, computer.as_ref()))
-            .map_err(unavailable)
-    })
-    .await
+    /// Remembers (or forgets) the computer chosen for the account, after it accepted the watch.
+    pub async fn set_alert_computer(
+        &self,
+        account_id: String,
+        computer: Option<AlertComputer>,
+    ) -> Result<(), MailCommandError> {
+        self.on_alerts(move |_| {
+            let ctx = ferryx_mail::state::ctx().map_err(unavailable)?;
+            ctx.with_db(|conn| alert_policy::set_computer(conn, &account_id, computer.as_ref()))
+                .map_err(unavailable)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

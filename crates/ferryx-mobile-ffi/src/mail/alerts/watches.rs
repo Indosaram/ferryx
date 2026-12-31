@@ -5,7 +5,7 @@
 //! All operations block on the keystore, the disk and the network.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ferryx_mail::account::{self, ImapAuth, GRAPH_MAIL_ALERTS};
@@ -17,7 +17,7 @@ use ferryx_mail::watch::{
 use serde::{Deserialize, Serialize};
 
 use super::{client, gate, storage, Alerts, AlertsError, MailboxSettings, NewMailbox, Relay};
-use crate::mail::commands::{blocking, MailCommandError, MailHost};
+use crate::mail::commands::{MailAccess, MailCommandError, MailHost};
 use crate::mail::keystore::{self, MailPlatform};
 use crate::push::signal::{MailSignal, SubscriptionAction};
 
@@ -661,35 +661,17 @@ pub(crate) fn account_removing(mail: &MailHost, account_id: &str) {
     }
 }
 
-async fn on_alerts<T: Send + 'static>(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: &str,
-    work: impl FnOnce(&Alerts) -> Result<T, WatchFailure> + Send + 'static,
-) -> Result<T, MailCommandError> {
-    mail.authorize(launch)?;
-    let host = Arc::clone(mail.inner());
-    blocking(move || {
-        host.ensure_open()?;
-        let platform = host.platform()?;
-        work(&Alerts::new(platform.as_ref(), Relay::from_build()))
-            .map_err(|failure| MailCommandError::new(&failure.code(), failure.to_string()))
-    })
-    .await
-}
-
-/// The accounts whose watch waits for the user.
-#[tauri::command]
-pub async fn cmd_mail_alerts_attention(
-    mail: tauri::State<'_, Arc<MailHost>>,
-    launch: String,
-) -> Result<Vec<String>, MailCommandError> {
-    on_alerts(mail, &launch, |alerts| {
-        Ok(alerts
-            .watches()?
-            .into_iter()
-            .filter(|(_, watch)| watch.needs_app)
-            .map(|(id, _)| id)
-            .collect())
-    })
-    .await
+impl MailAccess {
+    /// The accounts whose watch waits for the user.
+    pub async fn alerts_attention(&self) -> Result<Vec<String>, MailCommandError> {
+        self.on_alerts(|alerts| {
+            Ok(alerts
+                .watches()?
+                .into_iter()
+                .filter(|(_, watch)| watch.needs_app)
+                .map(|(id, _)| id)
+                .collect())
+        })
+        .await
+    }
 }

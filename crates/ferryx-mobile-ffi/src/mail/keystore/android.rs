@@ -6,46 +6,48 @@
 
 use std::path::{Path, PathBuf};
 
-use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JThrowable, JValue};
-use jni::{JNIEnv, JavaVM};
+use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
+use jni::JNIEnv;
 use zeroize::Zeroizing;
 
 use super::{KeystoreError, MailPlatform};
+use crate::android::{with_class, with_context, BridgeCallError};
 
 const BRIDGE_CLASS: &str = "com.ferryx.mobile.MailKeystoreBridge";
 /// The message of the bridge exception for a blob that can never be unwrapped.
 const MALFORMED: &str = "MAIL_KEY_MALFORMED";
 
-pub struct AndroidKeystore {
-    vm: JavaVM,
-    context: GlobalRef,
-}
+/// Usable only once [`crate::android`] has the application context.
+pub struct AndroidKeystore(());
 
-fn unavailable(error: jni::errors::Error) -> KeystoreError {
-    KeystoreError::Unavailable(format!("Android keystore bridge: {error}"))
+impl From<BridgeCallError> for KeystoreError {
+    fn from(error: BridgeCallError) -> Self {
+        match error {
+            BridgeCallError::Exception { text, .. } if text.ends_with(MALFORMED) => Self::Malformed,
+            BridgeCallError::Exception { text, .. } => Self::Unavailable(text),
+            error => Self::Unavailable(format!("Android keystore bridge: {error}")),
+        }
+    }
 }
 
 impl AndroidKeystore {
     /// For a JNI entry point that has no activity (a push or a periodic job): pass the `Context`
     /// Java handed in.
     pub fn from_context(env: &mut JNIEnv, context: &JObject) -> Result<Self, KeystoreError> {
-        // Gmail tokens come from the phone, also in a process that only syncs.
-        crate::mail::oauth_android::register_host_tokens(env, context).map_err(unavailable)?;
-        Ok(Self {
-            vm: env.get_java_vm().map_err(unavailable)?,
-            context: env.new_global_ref(context).map_err(unavailable)?,
-        })
+        crate::android::remember(env, context)?;
+        Ok(Self::ready())
     }
 
-    /// The context of the running app. Panics in `ndk-context` if no activity ever started.
+    /// For a process whose context was already passed in.
     pub fn from_app() -> Result<Self, KeystoreError> {
-        let android = ndk_context::android_context();
-        // SAFETY: ndk-context hands out the process JavaVM and a global reference to the
-        // application context, both alive for the whole process.
-        let vm = unsafe { JavaVM::from_raw(android.vm().cast()) }.map_err(unavailable)?;
-        let context = unsafe { JObject::from_raw(android.context().cast()) };
-        let mut guard = vm.attach_current_thread().map_err(unavailable)?;
-        Self::from_context(&mut guard, &context)
+        with_context(|_, _| Ok(()))?;
+        Ok(Self::ready())
+    }
+
+    fn ready() -> Self {
+        // Gmail tokens come from the phone, also in a process that only syncs.
+        crate::mail::oauth_android::register_host_tokens();
+        Self(())
     }
 
     /// Runs `work` with the bridge class and the application context on an attached thread.
@@ -57,54 +59,7 @@ impl AndroidKeystore {
             &JObject<'static>,
         ) -> jni::errors::Result<T>,
     ) -> Result<T, KeystoreError> {
-        let mut guard = self.vm.attach_current_thread().map_err(unavailable)?;
-        let env: &mut JNIEnv = &mut guard;
-        let context = self.context.as_obj();
-        let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<T> {
-            // A native worker thread sees only the system class loader; app classes come from
-            // the context's loader.
-            let loader = env
-                .call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
-                .l()?;
-            let name = env.new_string(BRIDGE_CLASS)?;
-            let class = env
-                .call_method(
-                    &loader,
-                    "loadClass",
-                    "(Ljava/lang/String;)Ljava/lang/Class;",
-                    &[JValue::Object(&name)],
-                )?
-                .l()?;
-            work(env, &JClass::from(class), context)
-        });
-        outcome.map_err(|error| match error {
-            jni::errors::Error::JavaException => take_exception(env),
-            error => unavailable(error),
-        })
-    }
-}
-
-/// The pending Java exception as a typed error, clearing it.
-fn take_exception(env: &mut JNIEnv) -> KeystoreError {
-    let throwable: Option<JThrowable> = env.exception_occurred().ok();
-    let _ = env.exception_clear();
-    let message = throwable
-        .and_then(|throwable| {
-            env.call_method(&throwable, "toString", "()Ljava/lang/String;", &[])
-                .and_then(|value| value.l())
-                .ok()
-        })
-        .filter(|object| !object.is_null())
-        .and_then(|object| {
-            env.get_string(&JString::from(object))
-                .ok()
-                .map(String::from)
-        })
-        .unwrap_or_else(|| "Java exception".to_string());
-    if message.ends_with(MALFORMED) {
-        KeystoreError::Malformed
-    } else {
-        KeystoreError::Unavailable(message)
+        Ok(with_class(BRIDGE_CLASS, work)?)
     }
 }
 

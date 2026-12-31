@@ -3,51 +3,26 @@
 //! activity: the Kotlin object loads this library and passes the application context.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+use jni::objects::{JClass, JObject, JString, JValue};
 use jni::sys::jint;
-use jni::{JNIEnv, JavaVM};
+use jni::JNIEnv;
 
 use super::hook::{run_bounded, HookOutcome};
 use super::registration::{self, PushEnableResult, PushSystem, TokenStore};
 use super::sync::PhoneSync;
 use super::{attached_app, router, Trigger};
+use crate::android::{with_class, BridgeCallError};
 use crate::mail::alerts::{Alerts, Reason, Relay};
 use crate::mail::keystore::android::AndroidKeystore;
 
 /// FCM expects `onMessageReceived` to return within about 20 seconds.
 const MESSAGE_BUDGET: Duration = Duration::from_secs(18);
 
-static APP_CONTEXT: OnceLock<GlobalRef> = OnceLock::new();
-/// Kept beside [`APP_CONTEXT`]: `ndk_context` is empty in a process woken without the activity.
-static APP_VM: OnceLock<JavaVM> = OnceLock::new();
-
-/// What the activity's startup would have done: the certificate verifier needs the JVM and the
-/// application context before the first TLS connection.
-fn prepare_process(env: &mut JNIEnv, context: &JObject) -> Result<(), String> {
-    let failed = |error: jni::errors::Error| error.to_string();
-    let process_vm = env.get_java_vm().map_err(failed)?;
-    let global = match APP_CONTEXT.get() {
-        Some(global) => global,
-        None => {
-            let global = env.new_global_ref(context).map_err(failed)?;
-            APP_CONTEXT.get_or_init(|| global)
-        }
-    };
-    let vm = APP_VM.get_or_init(|| process_vm);
-    // SAFETY: the process JavaVM and a global reference that lives as long as the process.
-    unsafe {
-        ferryx_mail_core::tls::init_android_tls(
-            vm.get_java_vm_pointer().cast(),
-            global.as_obj().as_raw().cast(),
-        )
-    }
-}
-
 fn syncer(env: &mut JNIEnv, context: &JObject) -> Result<PhoneSync, String> {
-    prepare_process(env, context)?;
+    // What the activity's startup would have done.
+    crate::android::initialize(env, context)?;
     Ok(match attached_app() {
         Some(app) => PhoneSync::App(app),
         None => PhoneSync::Cold(Box::new(
@@ -145,7 +120,7 @@ pub extern "system" fn Java_com_ferryx_mobile_PushBridge_nativeOnToken<'local>(
 }
 
 /// Calls `work` with a class of the app and the application context; `None` when the build
-/// does not have the class.
+/// does not have the class: one without google-services.json has no FCM classes.
 pub(crate) fn with_app_class<T>(
     name: &str,
     work: impl for<'local> FnOnce(
@@ -154,44 +129,11 @@ pub(crate) fn with_app_class<T>(
         &JObject<'static>,
     ) -> jni::errors::Result<T>,
 ) -> Result<Option<T>, String> {
-    let failed = |error: jni::errors::Error| error.to_string();
-    let (vm, context) = match (APP_VM.get(), APP_CONTEXT.get()) {
-        (Some(vm), Some(context)) => (vm.get_java_vm_pointer(), context.as_obj().as_raw()),
-        _ => {
-            let android = ndk_context::android_context();
-            (android.vm().cast(), android.context().cast())
-        }
-    };
-    // SAFETY: the process JavaVM and a global reference to the application context, both
-    // alive for the whole process.
-    let vm = unsafe { JavaVM::from_raw(vm) }.map_err(failed)?;
-    let context = unsafe { JObject::from_raw(context) };
-    let mut guard = vm.attach_current_thread().map_err(failed)?;
-    let env: &mut JNIEnv = &mut guard;
-    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<Option<T>> {
-        let loader = env
-            .call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
-            .l()?;
-        let name = env.new_string(name)?;
-        let class = env
-            .call_method(
-                &loader,
-                "loadClass",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                &[JValue::Object(&name)],
-            )
-            .and_then(|value| value.l());
-        let Ok(class) = class else {
-            // A build without google-services.json has no FCM classes.
-            env.exception_clear()?;
-            return Ok(None);
-        };
-        work(env, &JClass::from(class), &context).map(Some)
-    });
-    outcome.map_err(|error| {
-        let _ = env.exception_clear();
-        failed(error)
-    })
+    match with_class(name, work) {
+        Ok(value) => Ok(Some(value)),
+        Err(BridgeCallError::MissingClass) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// The permission prompt and FCM token of the running app.

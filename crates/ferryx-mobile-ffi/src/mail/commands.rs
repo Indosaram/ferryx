@@ -1,19 +1,20 @@
-//! The mail commands of the phone app. `call` delegates to `ferryx_mail::dispatch`; no method is
-//! reimplemented here. Every command takes the per-launch token as `launch`.
+//! The mail host of the phone app and its commands. `call` delegates to `ferryx_mail::dispatch`;
+//! no method is reimplemented here. Every command is a method of [`MailAccess`], which a web page
+//! gets only for the per-launch token.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ferryx_mail::host::{self, MailEvent};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::ipc::Channel;
-use tauri::{Manager, State};
 
 use super::attachments::{self, Handoff};
-use super::events::EventHub;
+use super::events::{EventHub, Sink};
 use super::gate::LaunchToken;
 use super::keystore::{self, MailKeyError, MailPlatform};
 use super::lifecycle::{HostEngine, Lifecycle, BACKGROUND_GRACE, SEND_GRACE};
+use super::shell::MailShell;
+use crate::runtime;
 
 /// Loopback sign-in methods; the phone signs in through `super::oauth`.
 const UNSUPPORTED_METHODS: &[&str] = &[
@@ -51,7 +52,7 @@ impl From<MailKeyError> for MailCommandError {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, uniffi::Record)]
 pub struct MailStatus {
     pub configured: bool,
     pub opened: bool,
@@ -68,7 +69,13 @@ pub struct MailHost {
     attached: Mutex<bool>,
     /// Calls under way, which may be sending.
     calls: tokio::sync::watch::Sender<usize>,
+    shell: Mutex<Option<Arc<dyn MailShell>>>,
 }
+
+/// The right to use mail. Every command is a method of this type, so none is reachable without
+/// the launch token or native code.
+#[derive(Clone)]
+pub struct MailAccess(Arc<MailHost>);
 
 struct CallInFlight<'a>(&'a tokio::sync::watch::Sender<usize>);
 
@@ -81,7 +88,7 @@ impl Drop for CallInFlight<'_> {
 pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, MailCommandError> + Send + 'static,
 ) -> Result<T, MailCommandError> {
-    tauri::async_runtime::spawn_blocking(work)
+    runtime::spawn_blocking(work)
         .await
         .map_err(|error| MailCommandError::new("MAIL_FAILED", format!("mail task: {error}")))?
 }
@@ -95,6 +102,7 @@ impl MailHost {
             lifecycle: Lifecycle::new(Box::new(HostEngine)),
             attached: Mutex::new(false),
             calls: tokio::sync::watch::channel(0).0,
+            shell: Mutex::new(None),
         }
     }
 
@@ -110,6 +118,19 @@ impl MailHost {
         &self.token
     }
 
+    /// Called by the running app; the latest one counts. A process without it (a push, a periodic
+    /// job) still syncs.
+    pub fn attach_shell(&self, shell: Arc<dyn MailShell>) {
+        *self.shell.lock().unwrap_or_else(PoisonError::into_inner) = Some(shell);
+    }
+
+    pub(crate) fn shell(&self) -> Option<Arc<dyn MailShell>> {
+        self.shell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub(crate) fn platform(&self) -> Result<Box<dyn MailPlatform>, MailKeyError> {
         (self.platform)()
     }
@@ -119,15 +140,21 @@ impl MailHost {
         Ok((self.platform)()?.data_dir().map_err(MailKeyError::from)?)
     }
 
-    pub(crate) fn authorize(&self, launch: &str) -> Result<(), MailCommandError> {
+    /// Admits a web page that knows this launch's token.
+    pub fn authorize(self: &Arc<Self>, launch: &str) -> Result<MailAccess, MailCommandError> {
         if self.token.matches(launch) {
-            Ok(())
+            Ok(MailAccess(Arc::clone(self)))
         } else {
             Err(MailCommandError::new(
                 "MAIL_DENIED",
                 "mail commands are only available to the Ferryx app",
             ))
         }
+    }
+
+    /// Admits native app code. Never answer a web page from it.
+    pub fn native_access(self: &Arc<Self>) -> MailAccess {
+        MailAccess(Arc::clone(self))
     }
 
     /// Opens the store on first use and starts its workers in the foreground. Blocking.
@@ -144,7 +171,7 @@ impl MailHost {
         let store = keystore::open_store_key(platform.as_ref())?;
         let events = host::open_idle(&store.data_dir, *store.key)
             .map_err(|error| MailCommandError::new("MAIL_UNAVAILABLE", error.to_string()))?;
-        tauri::async_runtime::spawn(Arc::clone(&self.events).pump(events.subscribe()));
+        runtime::spawn(Arc::clone(&self.events).pump(events.subscribe()));
         self.events.publish(&MailEvent::Lifecycle {
             state: "ready".into(),
             generation: 1,
@@ -189,58 +216,14 @@ impl MailHost {
         Ok(accounts.into_iter().map(|account| account.id).collect())
     }
 
+    /// [`MailAccess::call`] for a caller that has to show the launch token.
     pub async fn call(
         self: Arc<Self>,
         launch: &str,
         method: String,
         args: Value,
     ) -> Result<Value, MailCommandError> {
-        self.authorize(launch)?;
-        if UNSUPPORTED_METHODS.contains(&method.as_str()) {
-            let mut error = MailCommandError::new(
-                "MAIL_UNSUPPORTED",
-                format!("{method} is not available on this phone yet"),
-            );
-            error.details = json!({ "method": method, "feature": "oauth" });
-            return Err(error);
-        }
-        // Parts of the engine read the store before their first await, so the whole call runs
-        // on a blocking thread.
-        blocking(move || {
-            self.ensure_open()?;
-            self.calls.send_modify(|count| *count += 1);
-            let _in_flight = CallInFlight(&self.calls);
-            let removed = (method == "DeleteAccount")
-                .then(|| args.get(0).and_then(Value::as_str).map(str::to_string))
-                .flatten();
-            if let Some(account_id) = &removed {
-                // While the account's tokens still exist.
-                super::alerts::watches::account_removing(&self, account_id);
-            }
-            let result =
-                tauri::async_runtime::block_on(ferryx_mail::dispatch::dispatch(&method, args))
-                    .map_err(|error| MailCommandError::new(error.code(), error.to_string()))?;
-            if let Some(account_id) = removed {
-                super::alerts::account_removed(&self, &account_id);
-                super::delivery::reconcile_periodic(&self);
-            }
-            if method == "UpdateAccount" {
-                super::alerts::account_changed(&self);
-            }
-            if matches!(
-                method.as_str(),
-                "MuteThread"
-                    | "UnmuteThread"
-                    | "CreateMailRule"
-                    | "UpdateMailRule"
-                    | "DeleteMailRule"
-                    | "ReorderMailRules"
-            ) {
-                super::alerts::decisions_changed(&self);
-            }
-            Ok(result)
-        })
-        .await
+        self.authorize(launch)?.call(method, args).await
     }
 
     /// Resolves once no call and no worker delivery is under way.
@@ -256,34 +239,175 @@ impl MailHost {
     }
 }
 
+impl MailAccess {
+    pub(crate) fn host(&self) -> &Arc<MailHost> {
+        &self.0
+    }
+
+    pub async fn call(&self, method: String, args: Value) -> Result<Value, MailCommandError> {
+        if UNSUPPORTED_METHODS.contains(&method.as_str()) {
+            let mut error = MailCommandError::new(
+                "MAIL_UNSUPPORTED",
+                format!("{method} is not available on this phone yet"),
+            );
+            error.details = json!({ "method": method, "feature": "oauth" });
+            return Err(error);
+        }
+        // Parts of the engine read the store before their first await, so the whole call runs
+        // on a blocking thread.
+        let host = Arc::clone(&self.0);
+        blocking(move || {
+            host.ensure_open()?;
+            host.calls.send_modify(|count| *count += 1);
+            let _in_flight = CallInFlight(&host.calls);
+            let removed = (method == "DeleteAccount")
+                .then(|| args.get(0).and_then(Value::as_str).map(str::to_string))
+                .flatten();
+            if let Some(account_id) = &removed {
+                // While the account's tokens still exist.
+                super::alerts::watches::account_removing(&host, account_id);
+            }
+            let result = runtime::block_on(ferryx_mail::dispatch::dispatch(&method, args))
+                .map_err(|error| MailCommandError::new(error.code(), error.to_string()))?;
+            if let Some(account_id) = removed {
+                super::alerts::account_removed(&host, &account_id);
+                super::delivery::reconcile_periodic(&host);
+            }
+            if method == "UpdateAccount" {
+                super::alerts::account_changed(&host);
+            }
+            if matches!(
+                method.as_str(),
+                "MuteThread"
+                    | "UnmuteThread"
+                    | "CreateMailRule"
+                    | "UpdateMailRule"
+                    | "DeleteMailRule"
+                    | "ReorderMailRules"
+            ) {
+                super::alerts::decisions_changed(&host);
+            }
+            Ok(result)
+        })
+        .await
+    }
+
+    pub async fn status(&self) -> Result<MailStatus, MailCommandError> {
+        let host = Arc::clone(&self.0);
+        blocking(move || {
+            Ok(MailStatus {
+                configured: host.configured()?,
+                opened: host::is_open(),
+            })
+        })
+        .await
+    }
+
+    /// Subscribes without creating or opening the store.
+    pub fn subscribe(&self, sink: Sink) -> u64 {
+        self.0.events.subscribe(sink)
+    }
+
+    pub fn unsubscribe(&self, subscription: u64) {
+        self.0.events.unsubscribe(subscription);
+    }
+
+    /// Opens, saves or shares a fetched attachment. `false`: the user dismissed the sheet and
+    /// nothing was saved.
+    pub async fn hand_off(&self, path: String, action: Handoff) -> Result<bool, MailCommandError> {
+        let host = Arc::clone(&self.0);
+        let file = blocking(move || host.attachment(&path)).await?;
+        attachments::hand_off(self.0.shell(), file, action).await
+    }
+
+    /// The bytes of a fetched attachment, for inline previews.
+    pub async fn read_attachment(&self, path: String) -> Result<Vec<u8>, MailCommandError> {
+        let host = Arc::clone(&self.0);
+        blocking(move || {
+            let file = host.attachment(&path)?;
+            std::fs::read(file)
+                .map_err(|error| MailCommandError::new("MAIL_STORAGE", error.to_string()))
+        })
+        .await
+    }
+
+    /// Deletes an unreadable store and its key once the user confirmed it.
+    pub async fn reset(&self, confirmed: bool) -> Result<(), MailCommandError> {
+        let host = Arc::clone(&self.0);
+        blocking(move || {
+            let platform = (host.platform)()?;
+            keystore::reset_store(platform.as_ref(), confirmed)?;
+            super::alerts::all_accounts_removed(&host);
+            super::delivery::reconcile_periodic(&host);
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// The mail host of the running app. The first call makes it and connects the background hooks to
+/// it; a process a hook started has none.
+pub fn app_host() -> Result<Arc<MailHost>, MailCommandError> {
+    static GATE: Mutex<()> = Mutex::new(());
+    let _gate = GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(mail) = crate::push::attached_app() {
+        return Ok(mail);
+    }
+    // Without randomness there is no launch token, and without it no mail command is safe.
+    let mail = MailHost::for_app()
+        .map(Arc::new)
+        .map_err(|error| MailCommandError::new("MAIL_UNAVAILABLE", error.to_string()))?;
+    crate::push::attach_app(Arc::clone(&mail));
+    super::arrivals::follow_workers(&mail);
+    Ok(mail)
+}
+
+/// The app has launched: opens an existing store and runs what the launch owes. Call it after
+/// [`MailHost::attach_shell`] and, on Android, `android::initialize`.
+pub fn on_launch(mail: &Arc<MailHost>, in_background: bool) {
+    // A launch for a push or a refresh task starts no workers.
+    if in_background {
+        mail.lifecycle.background();
+    }
+    let opening = Arc::clone(mail);
+    runtime::spawn_blocking(move || opening.open_configured());
+    // An Android sign-in redirect may be what started this process.
+    super::oauth::resume(mail);
+    // Registration, queued deletions and the check-in of this launch.
+    let reason = if in_background {
+        super::alerts::Reason::Background
+    } else {
+        super::alerts::foreground_reason()
+    };
+    super::alerts::spawn_launch_run(Arc::clone(mail), reason);
+}
+
 /// The app left the foreground: keep the workers for the grace period, then stop them.
-pub fn on_background<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    let host = Arc::clone(app.state::<Arc<MailHost>>().inner());
+pub fn on_background(host: &Arc<MailHost>) {
+    #[cfg(target_os = "ios")]
+    crate::push::ios::schedule_refresh();
+    let host = Arc::clone(host);
     let generation = host.lifecycle.background();
     super::oauth::suspended();
     // A closed app relies on the periodic job, so it is scheduled or cancelled on the way out.
     let periodic = Arc::clone(&host);
-    tauri::async_runtime::spawn_blocking(move || super::delivery::reconcile_periodic(&periodic));
+    runtime::spawn_blocking(move || super::delivery::reconcile_periodic(&periodic));
     #[cfg(target_os = "ios")]
-    let task = super::lifecycle_ios::BackgroundTask::begin(app);
-    #[cfg(target_os = "ios")]
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    let task = super::lifecycle_ios::BackgroundTask::begin();
+    runtime::spawn(async move {
         tokio::time::sleep(BACKGROUND_GRACE).await;
         // iOS also reports a pulled-down notification shade as suspended, and may not
         // report the return from it: stop only an app that really is in the background.
         #[cfg(target_os = "ios")]
-        while host.lifecycle.is_current(generation)
-            && !super::lifecycle_ios::in_background(&app).await
+        while host.lifecycle.is_current(generation) && !super::lifecycle_ios::in_background().await
         {
             tokio::time::sleep(BACKGROUND_GRACE).await;
         }
         if host.lifecycle.is_current(generation) {
             let expiring = Arc::clone(&host);
-            let stopped =
-                tauri::async_runtime::spawn_blocking(move || expiring.lifecycle.expire(generation))
-                    .await
-                    .unwrap_or(false);
+            let stopped = runtime::spawn_blocking(move || expiring.lifecycle.expire(generation))
+                .await
+                .unwrap_or(false);
             if stopped {
                 if tokio::time::timeout(SEND_GRACE, host.settled())
                     .await
@@ -300,15 +424,15 @@ pub fn on_background<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 /// The app came back: restart workers that the grace period stopped.
-pub fn on_foreground<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    super::oauth::resume(app);
+pub fn on_foreground(host: &Arc<MailHost>) {
+    super::oauth::resume(host);
     super::notices::foregrounded();
-    let host = Arc::clone(app.state::<Arc<MailHost>>().inner());
+    let host = Arc::clone(host);
     if let Ok(platform) = host.platform() {
         super::alerts::spawn_run(platform, super::alerts::foreground_reason());
     }
     let restart = host.lifecycle.foreground();
-    tauri::async_runtime::spawn_blocking(move || {
+    runtime::spawn_blocking(move || {
         if restart {
             if let Err(error) = host.lifecycle.start_if_foreground() {
                 eprintln!("mail workers did not restart: {error}");
@@ -327,157 +451,6 @@ pub fn on_foreground<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
             }
         }
     });
-}
-
-#[tauri::command]
-pub async fn cmd_mail_call(
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    method: String,
-    args: Value,
-) -> Result<Value, MailCommandError> {
-    Arc::clone(mail.inner()).call(&launch, method, args).await
-}
-
-#[tauri::command]
-pub async fn cmd_mail_status(
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-) -> Result<MailStatus, MailCommandError> {
-    mail.authorize(&launch)?;
-    let host = Arc::clone(mail.inner());
-    blocking(move || {
-        Ok(MailStatus {
-            configured: host.configured()?,
-            opened: host::is_open(),
-        })
-    })
-    .await
-}
-
-/// Subscribes without creating or opening the store.
-#[tauri::command]
-pub fn cmd_mail_subscribe(
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    on_event: Channel<MailEvent>,
-) -> Result<u64, MailCommandError> {
-    mail.authorize(&launch)?;
-    Ok(mail
-        .events
-        .subscribe(Box::new(move |event| on_event.send(event.clone()).is_ok())))
-}
-
-#[tauri::command]
-pub fn cmd_mail_unsubscribe(
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    subscription: u64,
-) -> Result<(), MailCommandError> {
-    mail.authorize(&launch)?;
-    mail.events.unsubscribe(subscription);
-    Ok(())
-}
-
-async fn hand_off(
-    window: tauri::WebviewWindow,
-    mail: Arc<MailHost>,
-    launch: String,
-    path: String,
-    action: Handoff,
-) -> Result<bool, MailCommandError> {
-    mail.authorize(&launch)?;
-    let file = blocking(move || mail.attachment(&path)).await?;
-    attachments::hand_off(&window, file, action).await
-}
-
-#[tauri::command]
-pub async fn cmd_mail_open_attachment(
-    window: tauri::WebviewWindow,
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    path: String,
-) -> Result<bool, MailCommandError> {
-    hand_off(
-        window,
-        Arc::clone(mail.inner()),
-        launch,
-        path,
-        Handoff::Open,
-    )
-    .await
-}
-
-/// `false`: the user dismissed the sheet and nothing was saved.
-#[tauri::command]
-pub async fn cmd_mail_save_attachment(
-    window: tauri::WebviewWindow,
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    path: String,
-) -> Result<bool, MailCommandError> {
-    hand_off(
-        window,
-        Arc::clone(mail.inner()),
-        launch,
-        path,
-        Handoff::Save,
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn cmd_mail_share_attachment(
-    window: tauri::WebviewWindow,
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    path: String,
-) -> Result<bool, MailCommandError> {
-    hand_off(
-        window,
-        Arc::clone(mail.inner()),
-        launch,
-        path,
-        Handoff::Share,
-    )
-    .await
-}
-
-/// The bytes of a fetched attachment, for inline previews.
-#[tauri::command]
-pub async fn cmd_mail_read_attachment(
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    path: String,
-) -> Result<tauri::ipc::Response, MailCommandError> {
-    mail.authorize(&launch)?;
-    let host = Arc::clone(mail.inner());
-    blocking(move || {
-        let file = host.attachment(&path)?;
-        std::fs::read(file)
-            .map(tauri::ipc::Response::new)
-            .map_err(|error| MailCommandError::new("MAIL_STORAGE", error.to_string()))
-    })
-    .await
-}
-
-/// Deletes an unreadable store and its key once the user confirmed it.
-#[tauri::command]
-pub async fn cmd_mail_reset(
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-    confirmed: bool,
-) -> Result<(), MailCommandError> {
-    mail.authorize(&launch)?;
-    let host = Arc::clone(mail.inner());
-    blocking(move || {
-        let platform = (host.platform)()?;
-        keystore::reset_store(platform.as_ref(), confirmed)?;
-        super::alerts::all_accounts_removed(&host);
-        super::delivery::reconcile_periodic(&host);
-        Ok(())
-    })
-    .await
 }
 
 #[cfg(test)]

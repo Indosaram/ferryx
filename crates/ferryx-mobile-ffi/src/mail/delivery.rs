@@ -1,15 +1,14 @@
 //! Android delivery: the periodic sync job that runs while a mail account exists, and whether
 //! FCM downgraded a mail signal (`MailPolicy.kt`), which makes every alert account best effort.
 
-use serde::Serialize;
-use tauri::State;
-
 use std::sync::Arc;
 
-use super::alerts::{Alerts, Relay};
-use super::commands::{blocking, MailCommandError, MailHost};
+use serde::Serialize;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+use super::alerts::{Alerts, Relay};
+use super::commands::{blocking, MailAccess, MailCommandError, MailHost};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertDelivery {
     pub best_effort: bool,
@@ -79,47 +78,44 @@ fn has_account(mail: &MailHost) -> Result<bool, String> {
     Ok(!accounts.is_empty())
 }
 
-#[tauri::command]
-pub async fn cmd_mail_alerts_delivery(
-    mail: State<'_, Arc<MailHost>>,
-    launch: String,
-) -> Result<AlertDelivery, MailCommandError> {
-    mail.authorize(&launch)?;
-    let host = Arc::clone(mail.inner());
-    blocking(move || {
-        let failed = |message: String| MailCommandError::new("MAIL_ALERTS_DELIVERY", message);
-        let platform = host.platform()?;
-        let alerts = Alerts::new(platform.as_ref(), Relay::from_build());
-        let mut watches = alerts.watches().map_err(|error| failed(error.code()))?;
-        watches.retain(|_, watch| !watch.removing);
-        let hosts = alerts.hosts().map_err(|error| failed(error.code()))?;
-        let mut late_account_ids: Vec<String> = watches
-            .iter()
-            .filter(|(_, watch)| watch.held_elsewhere)
-            .map(|(id, _)| id.clone())
-            .chain(
-                hosts
-                    .iter()
-                    .filter(|h| h.late)
-                    .map(|h| h.account_id.clone()),
-            )
-            .collect();
-        late_account_ids.sort();
-        late_account_ids.dedup();
-        let mut account_ids: Vec<String> = watches.into_keys().collect();
-        account_ids.extend(hosts.into_iter().map(|host| host.account_id));
-        account_ids.extend(
-            alerts
-                .fast_accounts()
-                .map_err(|error| failed(error.code()))?,
-        );
-        account_ids.sort();
-        account_ids.dedup();
-        Ok(AlertDelivery {
-            best_effort: downgraded().map_err(failed)?,
-            account_ids,
-            late_account_ids,
+impl MailAccess {
+    pub async fn alerts_delivery(&self) -> Result<AlertDelivery, MailCommandError> {
+        let host = Arc::clone(self.host());
+        blocking(move || {
+            let failed = |message: String| MailCommandError::new("MAIL_ALERTS_DELIVERY", message);
+            let platform = host.platform()?;
+            let alerts = Alerts::new(platform.as_ref(), Relay::from_build());
+            let mut watches = alerts.watches().map_err(|error| failed(error.code()))?;
+            watches.retain(|_, watch| !watch.removing);
+            let hosts = alerts.hosts().map_err(|error| failed(error.code()))?;
+            let mut late_account_ids: Vec<String> = watches
+                .iter()
+                .filter(|(_, watch)| watch.held_elsewhere)
+                .map(|(id, _)| id.clone())
+                .chain(
+                    hosts
+                        .iter()
+                        .filter(|h| h.late)
+                        .map(|h| h.account_id.clone()),
+                )
+                .collect();
+            late_account_ids.sort();
+            late_account_ids.dedup();
+            let mut account_ids: Vec<String> = watches.into_keys().collect();
+            account_ids.extend(hosts.into_iter().map(|host| host.account_id));
+            account_ids.extend(
+                alerts
+                    .fast_accounts()
+                    .map_err(|error| failed(error.code()))?,
+            );
+            account_ids.sort();
+            account_ids.dedup();
+            Ok(AlertDelivery {
+                best_effort: downgraded().map_err(failed)?,
+                account_ids,
+                late_account_ids,
+            })
         })
-    })
-    .await
+        .await
+    }
 }
