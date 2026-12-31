@@ -502,30 +502,34 @@ pub async fn handle_terminal_grid_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
-                        use crate::remote::input_fence::{classify_input, input_fence, InputFenceVerdict};
+                        use crate::remote::input_fence::{
+                            classify_input, input_fence, InputFenceVerdict,
+                        };
                         let admitted = matches!(
-                            input_fence()
-                                .lock()
-                                .admit_and_note(&session_id_clone, &input_device, classify_input(&bytes)),
+                            input_fence().lock().admit_and_note(
+                                &session_id_clone,
+                                &input_device,
+                                classify_input(&bytes)
+                            ),
                             InputFenceVerdict::Admitted { .. }
                         );
                         if admitted {
-                        note_remote_input(&read_state, &bytes);
-                        agent_control_service::note_raw_write(
-                            &input_marks,
-                            &session_id_clone,
-                            &bytes,
-                        );
-                        agent_control_service::note_human_keystrokes_bytes(
-                            &session_id_clone,
-                            &bytes,
-                        );
-                        let _ = session_backend.write_input(&session_id_clone, &bytes).await;
-                        // A chat submit right behind these keys waits for the pane to read them.
-                        reference_chat_runtime().input.note_raw_input(
-                            &session_id_clone,
-                            reference_input::SystemReferenceClock.now_ms(),
-                        );
+                            note_remote_input(&read_state, &bytes);
+                            agent_control_service::note_raw_write(
+                                &input_marks,
+                                &session_id_clone,
+                                &bytes,
+                            );
+                            agent_control_service::note_human_keystrokes_bytes(
+                                &session_id_clone,
+                                &bytes,
+                            );
+                            let _ = session_backend.write_input(&session_id_clone, &bytes).await;
+                            // A chat submit right behind these keys waits for the pane to read them.
+                            reference_chat_runtime().input.note_raw_input(
+                                &session_id_clone,
+                                reference_input::SystemReferenceClock.now_ms(),
+                            );
                         }
                     }
                 }
@@ -573,23 +577,31 @@ pub async fn handle_terminal_grid_socket(
                             {
                                 // An interrupt is typing: the fence refuses a non-holder's
                                 // Ctrl-C so it never reaches the program (todo 12).
-                                use crate::remote::input_fence::{input_fence, InputFenceVerdict, InputKind};
+                                use crate::remote::input_fence::{
+                                    input_fence, InputFenceVerdict, InputKind,
+                                };
                                 let admitted = matches!(
-                                    input_fence()
-                                        .lock()
-                                        .admit_and_note(&session_id_clone, &input_device, InputKind::Typing),
+                                    input_fence().lock().admit_and_note(
+                                        &session_id_clone,
+                                        &input_device,
+                                        InputKind::Typing
+                                    ),
                                     InputFenceVerdict::Admitted { .. }
                                 );
                                 if admitted {
-                                let generation = recv_recovery_state
-                                    .read()
-                                    .as_ref()
-                                    .map(|status| status.generation);
-                                if let Some(generation) = generation {
-                                    let _ = session_backend
-                                        .write_generation(&session_id_clone, generation, b"\x03")
-                                        .await;
-                                }
+                                    let generation = recv_recovery_state
+                                        .read()
+                                        .as_ref()
+                                        .map(|status| status.generation);
+                                    if let Some(generation) = generation {
+                                        let _ = session_backend
+                                            .write_generation(
+                                                &session_id_clone,
+                                                generation,
+                                                b"\x03",
+                                            )
+                                            .await;
+                                    }
                                 }
                             }
                             if let ClientControlMessage::RemoteResize { cols, rows, .. } = ctrl {
@@ -611,10 +623,11 @@ pub async fn handle_terminal_grid_socket(
                             }
                             if matches!(ctrl, ClientControlMessage::InputTakeover) {
                                 if can_control {
-                                    let answer = crate::remote::server::input_writes::input_takeover_message(
-                                        &input_device,
-                                        &session_id_clone,
-                                    );
+                                    let answer =
+                                        crate::remote::server::input_writes::input_takeover_message(
+                                            &input_device,
+                                            &session_id_clone,
+                                        );
                                     if !send_bounded_grid_message(&recv_tx, answer).await {
                                         break;
                                     }
@@ -634,8 +647,13 @@ pub async fn handle_terminal_grid_socket(
                             && can_control
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
-                            if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl, &input_device).await
+                            if let Some(answer) = local_remote_write(
+                                &read_state,
+                                &session_id_clone,
+                                &ctrl,
+                                &input_device,
+                            )
+                            .await
                             {
                                 if !send_bounded_grid_message(&recv_tx, answer).await {
                                     break;
@@ -696,11 +714,15 @@ pub async fn handle_terminal_grid_socket(
                                 if can_control && signal == "interrupt" {
                                     // An interrupt is typing: the fence refuses a non-holder's
                                     // Ctrl-C so it never reaches the program (todo 12).
-                                    use crate::remote::input_fence::{input_fence, InputFenceVerdict, InputKind};
+                                    use crate::remote::input_fence::{
+                                        input_fence, InputFenceVerdict, InputKind,
+                                    };
                                     let admitted = matches!(
-                                        input_fence()
-                                            .lock()
-                                            .admit_and_note(&session_id_clone, &input_device, InputKind::Typing),
+                                        input_fence().lock().admit_and_note(
+                                            &session_id_clone,
+                                            &input_device,
+                                            InputKind::Typing
+                                        ),
                                         InputFenceVerdict::Admitted { .. }
                                     );
                                     if admitted {
@@ -713,10 +735,11 @@ pub async fn handle_terminal_grid_socket(
                             ClientControlMessage::Ping => {}
                             ClientControlMessage::InputTakeover => {
                                 if can_control {
-                                    let answer = crate::remote::server::input_writes::input_takeover_message(
-                                        &input_device,
-                                        &session_id_clone,
-                                    );
+                                    let answer =
+                                        crate::remote::server::input_writes::input_takeover_message(
+                                            &input_device,
+                                            &session_id_clone,
+                                        );
                                     if !send_bounded_grid_message(&recv_tx, answer).await {
                                         break;
                                     }

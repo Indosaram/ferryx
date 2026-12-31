@@ -1182,11 +1182,15 @@ pub async fn handle_machine_terminal_socket(
                         // a held pane refuses its bytes before any reaches the program.
                         let input_device =
                             crate::remote::input_fence::InputDevice::PairedHost(device.id.clone());
-                        use crate::remote::input_fence::{classify_input, input_fence, InputFenceVerdict};
+                        use crate::remote::input_fence::{
+                            classify_input, input_fence, InputFenceVerdict,
+                        };
                         let admitted = matches!(
-                            input_fence()
-                                .lock()
-                                .admit_and_note(&target.session_id, &input_device, classify_input(&bytes)),
+                            input_fence().lock().admit_and_note(
+                                &target.session_id,
+                                &input_device,
+                                classify_input(&bytes)
+                            ),
                             InputFenceVerdict::Admitted { .. }
                         );
                         if !admitted {
@@ -1326,16 +1330,24 @@ pub async fn handle_machine_terminal_socket(
                                 // An interrupt is typing: the fence refuses a non-holder's
                                 // Ctrl-C so it never reaches the program (todo 12).
                                 let input_device =
-                                    crate::remote::input_fence::InputDevice::PairedHost(device.id.clone());
-                                use crate::remote::input_fence::{input_fence, InputFenceVerdict, InputKind};
+                                    crate::remote::input_fence::InputDevice::PairedHost(
+                                        device.id.clone(),
+                                    );
+                                use crate::remote::input_fence::{
+                                    input_fence, InputFenceVerdict, InputKind,
+                                };
                                 let admitted = matches!(
-                                    input_fence()
-                                        .lock()
-                                        .admit_and_note(&target.session_id, &input_device, InputKind::Typing),
+                                    input_fence().lock().admit_and_note(
+                                        &target.session_id,
+                                        &input_device,
+                                        InputKind::Typing
+                                    ),
                                     InputFenceVerdict::Admitted { .. }
                                 );
                                 if !admitted {
-                                    return Err(crate::remote::input_fence::INPUT_HELD_CODE.to_string());
+                                    return Err(
+                                        crate::remote::input_fence::INPUT_HELD_CODE.to_string()
+                                    );
                                 }
                                 #[cfg(feature = "local-split-qa")]
                                 let obs_seq = machine_delivery_observer::record_ingress(

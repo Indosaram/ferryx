@@ -836,8 +836,8 @@ async fn stored_order_match(
         })
     });
     // 3. Exact lifecycle key match.
-    let exact_key = ci_managed
-        .or_else(|| stored.iter().position(|(stored_key, _)| stored_key == key));
+    let exact_key =
+        ci_managed.or_else(|| stored.iter().position(|(stored_key, _)| stored_key == key));
     // 4. Windows drive ASCII case-insensitive `p:` match restricted to exact same key_workspace.
     let matched = exact_key.or_else(|| {
         if !drive || !key.starts_with("p:") {
@@ -1134,8 +1134,15 @@ pub async fn reorder(
     for key in keys {
         let (canonical_key, path) = resolve_order_row(&mut tx, workspace_id, key).await?;
         if written_set.insert(canonical_key.clone()) {
-            write_order_row(&mut tx, workspace_id, &canonical_key, &path, next_written_pos, now)
-                .await?;
+            write_order_row(
+                &mut tx,
+                workspace_id,
+                &canonical_key,
+                &path,
+                next_written_pos,
+                now,
+            )
+            .await?;
             next_written_pos += 1;
         }
     }
@@ -2973,7 +2980,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reorder_deduplicates_canonical_keys_and_push_waves_unmentioned_live_rows_without_touching_metadata_or_archived() {
+    async fn reorder_deduplicates_canonical_keys_and_push_waves_unmentioned_live_rows_without_touching_metadata_or_archived(
+    ) {
         let pool = crate::storage::memory().await.expect("memory database");
         let old_ts = "2026-01-01T00:00:00Z";
         let new_ts = "2026-01-05T00:00:00Z";
@@ -3024,12 +3032,24 @@ mod tests {
         assert_eq!(stored(&pool, "w:ferryx/a").await.position, 1);
 
         let offline_after = stored(&pool, "w:ferryx/offline").await;
-        assert_eq!(offline_after.position, 2, "colliding unmentioned row pushed to >= n");
-        assert_eq!(offline_after.revision, offline_before.revision, "revision unchanged for 5s undo guard");
-        assert_eq!(offline_after.updated_at, offline_before.updated_at, "updated_at unchanged for 7-day auto-settle");
+        assert_eq!(
+            offline_after.position, 2,
+            "colliding unmentioned row pushed to >= n"
+        );
+        assert_eq!(
+            offline_after.revision, offline_before.revision,
+            "revision unchanged for 5s undo guard"
+        );
+        assert_eq!(
+            offline_after.updated_at, offline_before.updated_at,
+            "updated_at unchanged for 7-day auto-settle"
+        );
 
         let far_after = stored(&pool, "w:ferryx/far").await;
-        assert_eq!(far_after.position, far_before.position, "non-colliding row untouched");
+        assert_eq!(
+            far_after.position, far_before.position,
+            "non-colliding row untouched"
+        );
 
         let arch_after = stored(&pool, "w:ferryx/arch").await;
         assert_eq!(arch_after.state, "archived");
@@ -3081,7 +3101,9 @@ mod tests {
 
         assert_eq!(stored(&pool, "w:ferryx/feat").await.state, "pinned");
         assert_eq!(
-            stored(&pool, "p:mach-air~ferryx/code/ferryx").await.workspace_id,
+            stored(&pool, "p:mach-air~ferryx/code/ferryx")
+                .await
+                .workspace_id,
             "mach-air~ferryx"
         );
 
@@ -3104,7 +3126,10 @@ mod tests {
             ["w:ssh:box:ferryx/feat", "p:mach-air~ferryx/code/ferryx"]
         );
         assert_eq!(order["ferryx"], ["w:ferryx/feat"]);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 3);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await,
+            3
+        );
     }
 
     #[tokio::test]
@@ -3141,7 +3166,10 @@ mod tests {
         .await
         .expect("win ci reorder");
 
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 2);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await,
+            2
+        );
         let order = order_by_workspace(&pool, NOW).await.expect("order");
         assert_eq!(
             order["mach-win~ferryx"],
@@ -3172,8 +3200,14 @@ mod tests {
         )
         .await
         .expect("win ci reconcile");
-        assert_eq!(stored(&pool, "w:mach-win~ferryx/other").await.state, "pinned");
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 3);
+        assert_eq!(
+            stored(&pool, "w:mach-win~ferryx/other").await.state,
+            "pinned"
+        );
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await,
+            3
+        );
     }
 
     #[tokio::test]
@@ -3213,11 +3247,17 @@ mod tests {
 
         let order = order_by_workspace(&pool, NOW).await.expect("order");
         assert_eq!(order["mach-win~ferryx"][0], "w:mach-win~ferryx/feat");
-        assert_eq!(order["mach-win~ferryx"][1], "p:mach-win~ferryx/C:/Users/Dev/BrandNew");
+        assert_eq!(
+            order["mach-win~ferryx"][1],
+            "p:mach-win~ferryx/C:/Users/Dev/BrandNew"
+        );
         // The stale lowercase `p:` alias was converged/removed and the case-variant duplicate
         // `c:/users/dev/brandnew` did NOT create a second row.
         assert_eq!(order["mach-win~ferryx"].len(), 2);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 2);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await,
+            2
+        );
 
         // Cross-section move of an unqualified Windows `p:` key with different casing moves the
         // existing row rather than inserting a duplicate.
@@ -3238,14 +3278,20 @@ mod tests {
         .await
         .expect("cross-section win ci reorder");
         assert_eq!(
-            stored(&pool, "p:plain/C:/Users/Dev/Cross").await.workspace_id,
+            stored(&pool, "p:plain/C:/Users/Dev/Cross")
+                .await
+                .workspace_id,
             "group-plain"
         );
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 3);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await,
+            3
+        );
     }
 
     #[test]
-    fn identifier_reading_ssh_owner_recognizes_three_part_ssh_sortable_ids_without_misreading_two_part_ones() {
+    fn identifier_reading_ssh_owner_recognizes_three_part_ssh_sortable_ids_without_misreading_two_part_ones(
+    ) {
         let three_part =
             identifier_readings("sidebar-worktree:mach-air~ferryx:ssh:box:ferryx:/code/ferryx");
         assert_eq!(three_part[0].owner(), None);

@@ -37,7 +37,8 @@ const _: () = assert!(
         <= 10 * 1024 * 1024
 );
 /// Stands in the output where some of it was missed.
-const GAP_SEAM: &[u8] = b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
+const GAP_SEAM: &[u8] =
+    b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
 /// Ends whatever a killed program left on: an open control string, colours, a hidden cursor,
 /// keypad, mouse, focus, paste and synchronized modes, a scroll region (which homes the cursor, so
 /// it is saved around it), the alternate charset, modifyOtherKeys, the kitty keyboard flags and an
@@ -3221,7 +3222,11 @@ impl TerminalOutputHub {
         }
         hub.buffer.retained.seal();
         if history.partial {
-            tracing::warn!(session_id, lost, "only part of a lost pane's scrollback was restored");
+            tracing::warn!(
+                session_id,
+                lost,
+                "only part of a lost pane's scrollback was restored"
+            );
             hub.note_missing_history();
         }
         let retained = hub.buffer.retained.retained_bytes();

@@ -140,8 +140,8 @@ impl DeviceFocusStore {
 mod tests {
     use super::*;
     use crate::remote::server::watch_device_session_focus;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn sel(session_id: &str) -> DeviceSelection {

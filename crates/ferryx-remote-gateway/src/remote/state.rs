@@ -1,8 +1,8 @@
 use crate::remote::auth::{write_private_json, AuthManager};
 use crate::remote::backend::RemoteSessionBackend;
-use crate::remote::device_grants::DeviceGrantStore;
 use crate::remote::browser_admission::AdmissionController;
 use crate::remote::browser_backend::RemoteBrowserBackend;
+use crate::remote::device_grants::DeviceGrantStore;
 use crate::remote::protocol::{RemoteActiveDesktopSelection, RemoteEventMessage};
 use crate::terminal::TerminalService;
 use crate::worktree::WorkspaceRegistry;
@@ -719,8 +719,7 @@ pub struct RemoteGatewayState {
     pub identity_dir: Option<PathBuf>,
     /// In-memory cache of the loaded machine identity keyed by its directory path so hot routes
     /// (`createSession`, terminal WS upgrade) avoid blocking disk reads of `identity.json`.
-    pub identity_cache:
-        parking_lot::Mutex<Option<(PathBuf, crate::remote::auth::MachineIdentity)>>,
+    pub identity_cache: parking_lot::Mutex<Option<(PathBuf, crate::remote::auth::MachineIdentity)>>,
     #[cfg(any(test, feature = "test-support"))]
     pub identity_probe: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -838,8 +837,7 @@ pub struct RemoteGatewayState {
     pub socket_tickets:
         parking_lot::Mutex<std::collections::HashMap<String, (String, String, u64)>>,
     /// Active capability-token media streams served on `/api/v1/workspace/worktree-file-stream/{token}`.
-    pub worktree_file_streams:
-        Arc<crate::remote::worktree_file_stream::WorktreeFileStreamRegistry>,
+    pub worktree_file_streams: Arc<crate::remote::worktree_file_stream::WorktreeFileStreamRegistry>,
     pub host_lease: Arc<crate::remote::direct_lease::HostLeaseState>,
     /// Loopback source address of each live direct bridge stream -> its QUIC datagram peer.
     pub direct_datagram_peers: Arc<crate::paired_host::direct::datagram::LoopbackPeerRegistry>,
@@ -1183,16 +1181,15 @@ impl RemoteGatewayState {
             .and_then(|path| path.parent())
             .map(PathBuf::from);
         let auth_manager = Arc::new(AuthManager::with_persistence(auth_path));
-        let device_grants = Arc::new(DeviceGrantStore::load(
-            identity_dir
-                .as_ref()
-                .map(|dir| dir.join(crate::remote::device_grants::DEVICE_GRANTS_FILE)),
-        ));
+        let device_grants =
+            Arc::new(DeviceGrantStore::load(identity_dir.as_ref().map(|dir| {
+                dir.join(crate::remote::device_grants::DEVICE_GRANTS_FILE)
+            })));
         // Grants of devices pruned while the daemon was down (idle expiry,
         // revocation journal) must not survive a restart either.
-        if let Err(error) = device_grants.retain_devices(&|device_id| {
-            auth_manager.live_device(device_id).is_some()
-        }) {
+        if let Err(error) =
+            device_grants.retain_devices(&|device_id| auth_manager.live_device(device_id).is_some())
+        {
             tracing::warn!("dropping grants of unpaired devices failed: {error}");
         }
         let agent_control_path = identity_dir
@@ -1257,9 +1254,8 @@ impl RemoteGatewayState {
                 exec_jobs.revoke_device(device_id);
             }));
         }
-        let worktree_file_streams = Arc::new(
-            crate::remote::worktree_file_stream::WorktreeFileStreamRegistry::new(),
-        );
+        let worktree_file_streams =
+            Arc::new(crate::remote::worktree_file_stream::WorktreeFileStreamRegistry::new());
         {
             let worktree_file_streams = Arc::clone(&worktree_file_streams);
             auth_manager.on_device_revoked(Arc::new(move |device_id: &str| {
@@ -1846,11 +1842,10 @@ impl RemoteGatewayState {
                 .values()
                 .flat_map(|ids| ids.iter().cloned())
                 .collect();
-            if let Err(error) = self.device_grants.seed_pre_grant_device(
-                &device.id,
-                workspaces,
-                Some(session_ids),
-            ) {
+            if let Err(error) =
+                self.device_grants
+                    .seed_pre_grant_device(&device.id, workspaces, Some(session_ids))
+            {
                 tracing::warn!("seeding a pre-grant device's grant failed: {error}");
             }
         }

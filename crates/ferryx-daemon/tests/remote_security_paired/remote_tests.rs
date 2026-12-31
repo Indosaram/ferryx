@@ -32,8 +32,7 @@ fn grant_device(
         .grant(ferryx_remote_gateway::remote::device_grants::DeviceGrant {
             device_id: device_id.to_string(),
             allowed_workspaces: vec![workspace_id.to_string()],
-            allowed_sessions: sessions
-                .map(|ids| ids.iter().map(|id| id.to_string()).collect()),
+            allowed_sessions: sessions.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
             seeded: true,
             epoch: 0,
         })
@@ -757,7 +756,12 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
     // Per-device grants (todo 9): the control device holds BOTH sessions (so the
     // listing shows both and it can attach s1), while a second device holds only
     // s1 so the attach gate refuses its s2 request (a session outside its grant).
-    grant_device(&state, &device_ctrl.id, "ws1", Some(&[s1.as_str(), s2.as_str()]));
+    grant_device(
+        &state,
+        &device_ctrl.id,
+        "ws1",
+        Some(&[s1.as_str(), s2.as_str()]),
+    );
     let code_narrow = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
@@ -2265,7 +2269,12 @@ async fn test_connected_terminal_websocket_closed_when_own_device_selection_chan
         .expect("pair ctrl");
 
     // Per-device grant (todo 9): the device may attach both sessions of ws1.
-    grant_device(&state, &device_ctrl.id, "ws1", Some(&[s1.as_str(), s2.as_str()]));
+    grant_device(
+        &state,
+        &device_ctrl.id,
+        "ws1",
+        Some(&[s1.as_str(), s2.as_str()]),
+    );
 
     // 1. Declare the desktop selection as session s1 and give the device its own
     // matching selection (todo 11): the phone focuses s1 independently of the
@@ -2490,16 +2499,17 @@ async fn test_daemon_owned_remote_chain_end_to_end() {
         .expect("device id")
         .to_string();
     // Per-device grant (todo 9): the control device may attach the focused session.
-    server.remote_state().device_grants.grant(
-        ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+    server
+        .remote_state()
+        .device_grants
+        .grant(ferryx_remote_gateway::remote::device_grants::DeviceGrant {
             device_id: pair_device_id.clone(),
             allowed_workspaces: vec![ws_id.to_string()],
             allowed_sessions: None,
             seeded: true,
             epoch: 0,
-        },
-    )
-    .expect("grant control device workspace");
+        })
+        .expect("grant control device workspace");
 
     // 7. Verify authenticated HTTP health & state exposes exactly that focused session
     let (health_status, health_body) =
@@ -2670,22 +2680,26 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
     assert_eq!(pair_status, 200);
     let pair_response: serde_json::Value =
         serde_json::from_str(&pair_body).expect("pair response JSON");
-    let token = pair_response["token"].as_str().expect("pair token").to_string();
+    let token = pair_response["token"]
+        .as_str()
+        .expect("pair token")
+        .to_string();
     let mirror_device_id = pair_response["device"]["id"]
         .as_str()
         .expect("mirror device id")
         .to_string();
     // Per-device grant (todo 9): the mirror device may attach the worktree session.
-    server.remote_state().device_grants.grant(
-        ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+    server
+        .remote_state()
+        .device_grants
+        .grant(ferryx_remote_gateway::remote::device_grants::DeviceGrant {
             device_id: mirror_device_id.clone(),
             allowed_workspaces: vec![workspace_id.to_string()],
             allowed_sessions: None,
             seeded: true,
             epoch: 0,
-        },
-    )
-    .expect("grant mirror device workspace");
+        })
+        .expect("grant mirror device workspace");
 
     let create_body = format!(
         r#"{{"workspaceId":"{workspace_id}","worktree":{{"wsId":"{workspace_id}","slug":"{worktree_slug}"}},"baseRef":null}}"#

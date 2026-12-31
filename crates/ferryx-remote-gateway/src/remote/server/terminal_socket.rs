@@ -22,10 +22,7 @@ pub fn grant_refusal_response(
 ) -> (StatusCode, String) {
     let code = refusal.code();
     let action = refusal.action().as_str();
-    (
-        StatusCode::FORBIDDEN,
-        format!("{code}|action={action}"),
-    )
+    (StatusCode::FORBIDDEN, format!("{code}|action={action}"))
 }
 
 pub async fn ws_terminal_handler(
@@ -421,30 +418,34 @@ pub async fn handle_terminal_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
-                        use crate::remote::input_fence::{classify_input, input_fence, InputFenceVerdict};
+                        use crate::remote::input_fence::{
+                            classify_input, input_fence, InputFenceVerdict,
+                        };
                         let admitted = matches!(
-                            input_fence()
-                                .lock()
-                                .admit_and_note(&session_id_clone, &input_device, classify_input(&bytes)),
+                            input_fence().lock().admit_and_note(
+                                &session_id_clone,
+                                &input_device,
+                                classify_input(&bytes)
+                            ),
                             InputFenceVerdict::Admitted { .. }
                         );
                         if admitted {
-                        note_remote_input(&read_state, &bytes);
-                        agent_control_service::note_raw_write(
-                            &input_marks,
-                            &session_id_clone,
-                            &bytes,
-                        );
-                        agent_control_service::note_human_keystrokes_bytes(
-                            &session_id_clone,
-                            &bytes,
-                        );
-                        let _ = session_backend.write_input(&session_id_clone, &bytes).await;
-                        // A chat submit right behind these keys waits for the pane to read them.
-                        reference_chat_runtime().input.note_raw_input(
-                            &session_id_clone,
-                            reference_input::SystemReferenceClock.now_ms(),
-                        );
+                            note_remote_input(&read_state, &bytes);
+                            agent_control_service::note_raw_write(
+                                &input_marks,
+                                &session_id_clone,
+                                &bytes,
+                            );
+                            agent_control_service::note_human_keystrokes_bytes(
+                                &session_id_clone,
+                                &bytes,
+                            );
+                            let _ = session_backend.write_input(&session_id_clone, &bytes).await;
+                            // A chat submit right behind these keys waits for the pane to read them.
+                            reference_chat_runtime().input.note_raw_input(
+                                &session_id_clone,
+                                reference_input::SystemReferenceClock.now_ms(),
+                            );
                         }
                     }
                 }
@@ -492,23 +493,31 @@ pub async fn handle_terminal_socket(
                             {
                                 // An interrupt is typing: the fence refuses a non-holder's
                                 // Ctrl-C so it never reaches the program (todo 12).
-                                use crate::remote::input_fence::{input_fence, InputFenceVerdict, InputKind};
+                                use crate::remote::input_fence::{
+                                    input_fence, InputFenceVerdict, InputKind,
+                                };
                                 let admitted = matches!(
-                                    input_fence()
-                                        .lock()
-                                        .admit_and_note(&session_id_clone, &input_device, InputKind::Typing),
+                                    input_fence().lock().admit_and_note(
+                                        &session_id_clone,
+                                        &input_device,
+                                        InputKind::Typing
+                                    ),
                                     InputFenceVerdict::Admitted { .. }
                                 );
                                 if admitted {
-                                let generation = recv_recovery_state
-                                    .read()
-                                    .as_ref()
-                                    .map(|status| status.generation);
-                                if let Some(generation) = generation {
-                                    let _ = session_backend
-                                        .write_generation(&session_id_clone, generation, b"\x03")
-                                        .await;
-                                }
+                                    let generation = recv_recovery_state
+                                        .read()
+                                        .as_ref()
+                                        .map(|status| status.generation);
+                                    if let Some(generation) = generation {
+                                        let _ = session_backend
+                                            .write_generation(
+                                                &session_id_clone,
+                                                generation,
+                                                b"\x03",
+                                            )
+                                            .await;
+                                    }
                                 }
                             }
                             if ok && matches!(ctrl, ClientControlMessage::RemoteResize { .. }) {
@@ -516,10 +525,11 @@ pub async fn handle_terminal_socket(
                             }
                             if matches!(ctrl, ClientControlMessage::InputTakeover) {
                                 if can_control {
-                                    let answer = crate::remote::server::input_writes::input_takeover_message(
-                                        &input_device,
-                                        &session_id_clone,
-                                    );
+                                    let answer =
+                                        crate::remote::server::input_writes::input_takeover_message(
+                                            &input_device,
+                                            &session_id_clone,
+                                        );
                                     if input_answer_tx.send(answer).await.is_err() {
                                         break;
                                     }
@@ -539,8 +549,13 @@ pub async fn handle_terminal_socket(
                             && can_control
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
-                            if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl, &input_device).await
+                            if let Some(answer) = local_remote_write(
+                                &read_state,
+                                &session_id_clone,
+                                &ctrl,
+                                &input_device,
+                            )
+                            .await
                             {
                                 if input_answer_tx.send(answer).await.is_err() {
                                     break;
@@ -594,11 +609,15 @@ pub async fn handle_terminal_socket(
                                 if can_control && signal == "interrupt" {
                                     // An interrupt is typing: the fence refuses a non-holder's
                                     // Ctrl-C so it never reaches the program (todo 12).
-                                    use crate::remote::input_fence::{input_fence, InputFenceVerdict, InputKind};
+                                    use crate::remote::input_fence::{
+                                        input_fence, InputFenceVerdict, InputKind,
+                                    };
                                     let admitted = matches!(
-                                        input_fence()
-                                            .lock()
-                                            .admit_and_note(&session_id_clone, &input_device, InputKind::Typing),
+                                        input_fence().lock().admit_and_note(
+                                            &session_id_clone,
+                                            &input_device,
+                                            InputKind::Typing
+                                        ),
                                         InputFenceVerdict::Admitted { .. }
                                     );
                                     if admitted {
@@ -611,10 +630,11 @@ pub async fn handle_terminal_socket(
                             ClientControlMessage::Ping => {}
                             ClientControlMessage::InputTakeover => {
                                 if can_control {
-                                    let answer = crate::remote::server::input_writes::input_takeover_message(
-                                        &input_device,
-                                        &session_id_clone,
-                                    );
+                                    let answer =
+                                        crate::remote::server::input_writes::input_takeover_message(
+                                            &input_device,
+                                            &session_id_clone,
+                                        );
                                     if input_answer_tx.send(answer).await.is_err() {
                                         break;
                                     }
@@ -738,8 +758,7 @@ mod tests {
     #[test]
     fn grant_refusals_are_distinct_typed_codes_with_the_right_client_action() {
         // Case 1: device never granted -> approve.
-        let (not_granted_status, not_granted_body) =
-            grant_refusal_response(GrantRefusal::NoGrant);
+        let (not_granted_status, not_granted_body) = grant_refusal_response(GrantRefusal::NoGrant);
         assert_eq!(not_granted_status, StatusCode::FORBIDDEN);
         assert!(not_granted_body.starts_with(SESSION_NOT_GRANTED_TO_DEVICE));
         assert!(not_granted_body.ends_with("action=approve"));
@@ -755,8 +774,7 @@ mod tests {
         assert_ne!(not_granted_body, out_of_scope_body);
 
         // A workspace outside the grant is a re-select scope refusal too.
-        let (_, wrong_workspace_body) =
-            grant_refusal_response(GrantRefusal::WorkspaceNotGranted);
+        let (_, wrong_workspace_body) = grant_refusal_response(GrantRefusal::WorkspaceNotGranted);
         assert!(wrong_workspace_body.starts_with(SESSION_OUT_OF_DEVICE_SCOPE));
         assert!(wrong_workspace_body.ends_with("action=reselect"));
 

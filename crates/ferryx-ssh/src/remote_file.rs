@@ -535,10 +535,10 @@ pub async fn download_ssh_file_to_dir(
     }
     let env = runtime::detect(host).await?;
     let windows = env.platform == RemotePlatform::Windows;
-    let reader = crate::sftp_stream::SshRemoteFileReader::open(host, trimmed, None, windows).await?;
+    let reader =
+        crate::sftp_stream::SshRemoteFileReader::open(host, trimmed, None, windows).await?;
     let dir_for_open = download_dir.clone();
-    let (temp_path, file) =
-        run_blocking(move || open_download_temp_file(&dir_for_open)).await?;
+    let (temp_path, file) = run_blocking(move || open_download_temp_file(&dir_for_open)).await?;
     let (remote_path, byte_length, mut temp_guard) =
         stream_ssh_reader_to_file(reader, temp_path.clone(), file).await?;
     temp_guard.disarm();
@@ -565,7 +565,8 @@ pub async fn download_workspace_ssh_file(
     cwd: Option<String>,
     to_downloads: bool,
 ) -> Result<RemoteFileFetched, IpcError> {
-    let reader = open_workspace_ssh_file_reader(host_store, workspace_id.clone(), path, cwd).await?;
+    let reader =
+        open_workspace_ssh_file_reader(host_store, workspace_id.clone(), path, cwd).await?;
     let resolved_path = reader.resolved_path().to_string();
     let cache_target = remote_cache_path(&cache_root, &workspace_id, &resolved_path);
     let (temp_path, file) = {
@@ -630,9 +631,15 @@ pub async fn fetch_workspace_remote_file(
         let remote_path = windows_remote_target_path(&path, base)?;
         // powershell.exe ships with every supported Windows release and runs
         // regardless of the host's OpenSSH DefaultShell (cmd, powershell or pwsh).
-        let command = RemoteExecutor::Powershell
-            .command(&windows_remote_read_script_with_limit(&remote_path, max_bytes));
-        (remote_path, command, windows_remote_wire_limit_for(max_bytes))
+        let command = RemoteExecutor::Powershell.command(&windows_remote_read_script_with_limit(
+            &remote_path,
+            max_bytes,
+        ));
+        (
+            remote_path,
+            command,
+            windows_remote_wire_limit_for(max_bytes),
+        )
     } else {
         let remote_path = remote_target_path(&path, base)?;
         let command = remote_read_command_with_limit(&remote_path, max_bytes);

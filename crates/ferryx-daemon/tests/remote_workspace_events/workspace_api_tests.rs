@@ -1355,10 +1355,7 @@ async fn desktop_scope_retains_offline_members_without_registering_or_deleting_l
     release_tx.send(()).unwrap();
     let recovered = read.await.unwrap();
     assert_eq!(recovered.status().as_u16(), 200);
-    assert_eq!(
-        observed_count.load(std::sync::atomic::Ordering::Acquire),
-        2
-    );
+    assert_eq!(observed_count.load(std::sync::atomic::Ordering::Acquire), 2);
     let recovered: super::machine_protocol::Projects = serde_json::from_slice(
         &axum::body::to_bytes(recovered.into_body(), 65536)
             .await
@@ -1600,15 +1597,15 @@ async fn session_reads_are_isolated_from_saturated_project_reads_and_worktree_ga
 }
 
 #[tokio::test]
-async fn dirty_worktree_observation_does_not_invalidate_project_inventory_or_other_workspace_delete()
-{
+async fn dirty_worktree_observation_does_not_invalidate_project_inventory_or_other_workspace_delete(
+) {
     use axum::{
         body::Bytes,
         extract::{Path, Query, State},
         http::HeaderMap,
     };
-    let (root, server, token, ws_a, ws_b, wt_b_path) = ferryx_foundation::blocking::run_blocking(
-        || {
+    let (root, server, token, ws_a, ws_b, wt_b_path) =
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let repo_a = root.path().join("repo-a");
             let repo_b = root.path().join("repo-b");
@@ -1671,10 +1668,9 @@ async fn dirty_worktree_observation_does_not_invalidate_project_inventory_or_oth
                 })
                 .unwrap();
             Ok((root, server, token, ws_a, ws_b, wt_b))
-        },
-    )
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
 
     let state = server.remote_state().clone();
     let service = state.machine_services.as_ref().unwrap().workspaces.clone();

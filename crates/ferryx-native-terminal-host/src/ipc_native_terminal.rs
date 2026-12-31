@@ -96,10 +96,16 @@ pub struct NativeTerminalScrollbarReceipt {
 pub enum NativeTerminalScrollBehavior {
     Top,
     Bottom,
-    Delta { rows: isize },
-    Row { offset: usize },
+    Delta {
+        rows: isize,
+    },
+    Row {
+        offset: usize,
+    },
     /// Jump this many OSC 133 shell prompts; negative is towards older prompts.
-    Prompt { delta: isize },
+    Prompt {
+        delta: isize,
+    },
 }
 
 impl NativeTerminalScrollBehavior {
