@@ -2,6 +2,7 @@ import { NavigationContainer } from "@react-navigation/native";
 import { StyleSheet } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
+import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
 import { RootStack } from "./navigation/RootStack";
 import { createMemoryThemeStorage, navigationTheme, ThemeProvider, useTheme } from "./ui";
@@ -11,11 +12,14 @@ const themeStorage = createMemoryThemeStorage();
 export function App() {
   return (
     <GestureHandlerRootView style={styles.root}>
-      <KeyboardProvider>
-        <ThemeProvider storage={themeStorage}>
-          <Navigation />
-        </ThemeProvider>
-      </KeyboardProvider>
+      {/* The sheets' options read the insets above the navigator, which brings no provider of its own up there. */}
+      <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+        <KeyboardProvider>
+          <ThemeProvider storage={themeStorage}>
+            <Navigation />
+          </ThemeProvider>
+        </KeyboardProvider>
+      </SafeAreaProvider>
     </GestureHandlerRootView>
   );
 }
