@@ -120,6 +120,8 @@ pub struct DiscoveredModel {
     pub id: String,
     pub label: String,
     pub efforts: Vec<String>,
+    /// The context window in tokens, when the CLI names it.
+    pub context_tokens: Option<u64>,
 }
 
 /// The probe's model list and the id it marked current, if it marked one.
@@ -399,6 +401,7 @@ pub fn parse_grok_models(stdout: &str) -> Result<DiscoveredModels, DiscoveryErro
             continue;
         }
         models.push(DiscoveredModel {
+            context_tokens: None,
             label: label_from_model_id(id),
             id: id.to_string(),
             efforts: Vec::new(),
@@ -496,6 +499,7 @@ fn interpret_claude_response(response: &Value) -> Result<DiscoveredModels, Disco
         }
         let label = text(obj.get("displayName")).unwrap_or_else(|| id.clone());
         models.push(DiscoveredModel {
+            context_tokens: None,
             id,
             label,
             efforts: claude_efforts(obj),
@@ -677,6 +681,7 @@ fn absorb_codex_rows(
         }
         let label = text(obj.get("displayName")).unwrap_or_else(|| id.clone());
         models.push(DiscoveredModel {
+            context_tokens: None,
             id,
             label,
             efforts: codex_efforts(obj.get("supportedReasoningEfforts")),
@@ -890,6 +895,7 @@ pub fn parse_pi_available_models(stdout: &str) -> Result<DiscoveredModels, Disco
         let id = format!("{provider}/{name}");
         if seen.insert(id.clone()) {
             models.push(DiscoveredModel {
+                context_tokens: model["contextWindow"].as_u64(),
                 label: id.clone(),
                 id,
                 efforts: model["supportedThinkingLevels"]
@@ -924,6 +930,7 @@ pub fn parse_opencode_models(stdout: &str) -> Result<DiscoveredModels, Discovery
         }
         if seen.insert(line.to_string()) {
             models.push(DiscoveredModel {
+                context_tokens: None,
                 id: line.to_string(),
                 label: line.to_string(),
                 efforts: Vec::new(),
@@ -969,6 +976,7 @@ pub fn parse_antigravity_models(stdout: &str) -> Result<DiscoveredModels, Discov
                 ]
             };
             models.push(DiscoveredModel {
+                context_tokens: None,
                 id: id.to_string(),
                 label: label.to_string(),
                 efforts,
@@ -1274,7 +1282,7 @@ mod tests {
             "\n",
             r#"{"type":"extension_ui_request","id":"1","method":"setStatus","statusText":null}"#,
             "\n",
-            r#"{"id":"1","type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"gpt-6-luna","name":"GPT 6 Luna","provider":"mahoquot","supportedThinkingLevels":["off","low","high"]},{"id":"deepseek/deepseek-v4","provider":"mahoquot"},{"id":"gpt-6-luna","provider":"mahoquot"}]}}"#,
+            r#"{"id":"1","type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"gpt-6-luna","name":"GPT 6 Luna","provider":"mahoquot","contextWindow":272000,"supportedThinkingLevels":["off","low","high"]},{"id":"deepseek/deepseek-v4","provider":"mahoquot"},{"id":"gpt-6-luna","provider":"mahoquot"}]}}"#,
             "\n",
         );
         let maho = parse_pi_available_models(maho_out).expect("maho models");
@@ -1283,6 +1291,8 @@ mod tests {
         assert_eq!(maho.models[0].efforts, ["off", "low", "high"]);
         assert_eq!(maho.models[1].id, "mahoquot/deepseek/deepseek-v4");
         assert!(maho.models[1].efforts.is_empty());
+        assert_eq!(maho.models[0].context_tokens, Some(272_000));
+        assert_eq!(maho.models[1].context_tokens, None);
         for nothing in [
             "",
             "No models available. Run mhc auth login.\n",

@@ -292,14 +292,7 @@ export function referenceTurnUsageText(meta: ReferenceTurnMeta | null | undefine
 
 export interface ReferenceTokenSummary {
   readonly totalTokens: number;
-  readonly compactLabel: string;
   readonly detailLabel: string;
-}
-
-function formatCompactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}M tok`;
-  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1).replace(/\.0$/, "")}k tok`;
-  return `${tokens} tok`;
 }
 
 /**
@@ -325,7 +318,6 @@ export function latestReferenceTokenUsage(
     const detailLabel = referenceTurnUsageText(meta) ?? `${totalTokens} tokens`;
     return {
       totalTokens,
-      compactLabel: formatCompactTokens(totalTokens),
       detailLabel,
     };
   }

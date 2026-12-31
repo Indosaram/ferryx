@@ -34,7 +34,7 @@ export interface ComposerControlPillProps {
   readonly sections: readonly ComposerPillSection[];
   readonly icon?: React.ReactNode;
   /** The icon stands for the values too, which are then only said aloud. */
-  readonly iconOnly?: boolean;
+  readonly shrinks?: boolean;
   /** Said in the trigger while nothing is chosen; the label when absent. */
   readonly placeholder?: string;
   readonly badge?: boolean;
@@ -62,7 +62,7 @@ export function ComposerControlPill({
   sections,
   icon,
   badge = false,
-  iconOnly = false,
+  shrinks = false,
   placeholder,
   valueText,
   disabled = false,
@@ -198,7 +198,7 @@ export function ComposerControlPill({
           <span
             data-testid={section.testId}
             data-value={section.value ?? ""}
-            className={iconOnly ? "sr-only" : cn("min-w-0 truncate", !chosen?.icon && "text-chat-foreground")}
+            className={cn("min-w-0 truncate", !chosen?.icon && "text-chat-foreground")}
           >
             {chosen?.icon ?? chosen?.label ?? section.value}
           </span>
@@ -218,7 +218,7 @@ export function ComposerControlPill({
 
   if (!desktop) {
     return (
-      <div className="relative flex min-w-0 shrink-0">
+      <div className={cn("relative flex min-w-0", !shrinks && "shrink-0")}>
         {trigger}
         {sheetHost ? createPortal(sheet, sheetHost) : sheet}
       </div>
@@ -226,7 +226,7 @@ export function ComposerControlPill({
   }
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={setOpen} modal={false}>
-      <div className="relative flex min-w-0 shrink-0">
+      <div className={cn("relative flex min-w-0", !shrinks && "shrink-0")}>
         <PopoverPrimitive.Trigger asChild>{trigger}</PopoverPrimitive.Trigger>
       </div>
       <PopoverPrimitive.Portal>

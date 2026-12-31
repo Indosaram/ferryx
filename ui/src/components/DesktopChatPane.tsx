@@ -254,6 +254,7 @@ export function DesktopChatPane({
             headerPr={prBadge}
             workspaceLabel={resolvedWorkspaceLabel}
             worktreeLabel={worktreeLabel}
+            onOpenTerminal={onViewTerminal}
             agentType={session.agentType ?? null}
             continuationOffers={continuationOffers}
             onContinueInNewPane={onContinueInNewPane}

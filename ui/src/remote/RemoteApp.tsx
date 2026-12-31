@@ -11205,10 +11205,10 @@ export const RemoteHostConnection: React.FC<{
                     aria-label={`${tr("Model and reasoning", "모델과 추론")} (${[activeHarness.label, runningModelName].filter(Boolean).join(", ")})`}
                     title={`${activeHarness.label} · ${runningModelName ?? effortLabel}`}
                     onClick={openModelSheet}
-                    className="inline-flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="inline-flex h-11 min-w-0 items-center gap-1.5 rounded-full px-2 text-sm text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
-                    {/* A logo fills its box; the line icons beside it leave a margin inside their size-5. */}
                     <HarnessIcon id={activeHarness.id} className="size-4 shrink-0" />
+                    <span className="truncate text-chat-foreground">{runningModelName ?? activeHarness.label}</span>
                   </button>
                 ) : undefined;
                 return (
@@ -11359,6 +11359,9 @@ export const RemoteHostConnection: React.FC<{
                     : chatComposerPlaceholder
                 }
                 harnessTrigger={mobileHarnessTrigger}
+                hostLabel={activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : undefined}
+                onOpenWorkspaces={() => setSelectorOpen(true)}
+                onOpenTerminal={() => setViewMode("terminal")}
                 minimalEmptyState={false}
                 emptyState={
                   chatHistoryPending ? (

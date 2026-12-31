@@ -499,6 +499,7 @@ pub fn composer_from_models(
         .models
         .iter()
         .map(|model| ReferenceComposerModelChoice {
+            context_tokens: model.context_tokens,
             id: model.id.clone(),
             label: model.label.clone(),
             efforts: if omit_choice_efforts {
@@ -2597,6 +2598,7 @@ mod tests {
             &model_discovery::DiscoveredModels {
                 current: None,
                 models: vec![model_discovery::DiscoveredModel {
+                    context_tokens: None,
                     id: "gpt".into(),
                     label: "GPT".into(),
                     efforts: Vec::new(),
@@ -2671,11 +2673,13 @@ mod tests {
                 current: Some("gpt-6-astra".into()),
                 models: vec![
                     model_discovery::DiscoveredModel {
+                        context_tokens: None,
                         id: "gpt-6-astra".into(),
                         label: "GPT-6-Astra".into(),
                         efforts: vec!["low".into(), "medium".into(), "high".into()],
                     },
                     model_discovery::DiscoveredModel {
+                        context_tokens: None,
                         id: "gpt-6-sol".into(),
                         label: "GPT-6-Sol".into(),
                         efforts: vec!["low".into(), "medium".into(), "high".into()],
@@ -2833,6 +2837,7 @@ mod tests {
         let discovered = DiscoveredModels {
             current: Some("mahoquot/default".into()),
             models: vec![model_discovery::DiscoveredModel {
+                context_tokens: None,
                 id: "mahoquot/picked".into(),
                 label: "Picked".into(),
                 efforts: Vec::new(),
@@ -3365,6 +3370,7 @@ mod tests {
         let models = DiscoveredModels {
             current: Some("m-1".into()),
             models: vec![model_discovery::DiscoveredModel {
+                context_tokens: None,
                 id: "m-1".into(),
                 label: "M1".into(),
                 efforts: vec!["low".into(), "high".into()],

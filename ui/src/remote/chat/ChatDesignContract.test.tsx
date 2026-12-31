@@ -71,6 +71,15 @@ describe("chat design contract", () => {
     },
   );
 
+  /** Both densities share one row: attach and access on the left, the model beside send on the right. */
+  function expectGroups() {
+    const attach = screen.getByTestId("attach-file-button");
+    const model = screen.getByTestId("composer-session-options").parentElement;
+    expect(screen.getByTestId("composer-access-options").parentElement).toContainElement(attach);
+    expect(model).not.toContainElement(attach);
+    expect(model).toContainElement(screen.getByTestId("send-button"));
+  }
+
   it("keeps mobile composer controls at touch size and desktop ones compact and quiet", () => {
     everyControl("mobile");
     const mobileForm = screen.getByTestId("mobile-chat-composer");
@@ -80,10 +89,7 @@ describe("chat design contract", () => {
     expect(mobileHost).toHaveClass("rounded-[20px]");
     expect(mobilePill).toHaveClass("min-h-11", "min-w-11", "rounded-full");
     expect(screen.getByTestId("chat-composer-textarea")).toHaveClass("text-base");
-    // Mobile keeps session options beside the attach button on the left.
-    expect(screen.getByTestId("composer-session-options").parentElement).toContainElement(
-      screen.getByTestId("attach-file-button"),
-    );
+    expectGroups();
     cleanup();
 
     everyControl("desktop");
@@ -98,16 +104,7 @@ describe("chat design contract", () => {
     expect(screen.getByTestId("chat-composer-textarea")).toHaveClass("text-sm");
     expect(screen.getByTestId("attach-file-button")).toHaveClass("size-7");
     expect(screen.getByTestId("send-button")).toHaveClass("size-8");
-    // Desktop follows t3code order: attach and access on the left, the model and its level beside send.
-    expect(screen.getByTestId("composer-access-options").parentElement).toContainElement(
-      screen.getByTestId("attach-file-button"),
-    );
-    expect(screen.getByTestId("composer-session-options").parentElement).not.toContainElement(
-      screen.getByTestId("attach-file-button"),
-    );
-    expect(screen.getByTestId("composer-session-options").parentElement).toContainElement(
-      screen.getByTestId("send-button"),
-    );
+    expectGroups();
   });
 
   it("matches t3code desktop column, header hierarchy, and recorded token usage while preserving mobile", () => {
@@ -148,10 +145,7 @@ describe("chat design contract", () => {
     ).toBeTruthy();
     expect(subtitle).toHaveClass("min-w-0", "shrink", "truncate");
     expect(title).toHaveClass("min-w-10", "flex-1", "truncate");
-    const usage = screen.getByTestId("chat-token-usage");
-    expect(usage).toHaveTextContent("1.6k tok");
-    expect(usage).toHaveAttribute("title", "opus · 1200 in · 400 out");
-    expect(usage).toHaveClass("h-7", "px-1.5", "text-xs");
+    expect(screen.getByTestId("composer-context-ring").title).toContain("opus · 1200 in · 400 out");
     cleanup();
 
     render(
@@ -166,7 +160,7 @@ describe("chat design contract", () => {
     expect(screen.getByTestId("chat-reading-column")).toHaveClass("max-w-[780px]");
     expect(screen.getByTestId("mobile-chat-header")).toHaveClass("px-1", "py-1");
     expect(screen.getByTestId("chat-header-subtitle")).toHaveClass("font-mono", "text-xs");
-    expect(screen.queryByTestId("chat-token-usage")).not.toBeInTheDocument();
+    expect(screen.getByTestId("composer-context-ring").title).toContain("opus · 1200 in · 400 out");
   });
 
   it("keeps ToolCallCard expanded panels flat indented on desktop and bordered on mobile", () => {
@@ -292,7 +286,6 @@ describe("chat design contract", () => {
     expect(desktop.userBubble).toContain("rounded-2xl");
     expect(desktop.userBubble).toContain("text-sm");
     expect(desktop.header).toBe("h-10 px-3");
-    expect(desktop.headerTokenUsage).toBe("h-7 px-1.5 text-xs");
     expect(desktop.messageActionsPinned).toBe("opacity-100");
     expect(desktop.toolCallBody).toBe("border-l-2 border-chat-border pl-3");
     expect(desktop.decisionShelfAction).toBe("h-7 text-xs");
@@ -305,7 +298,6 @@ describe("chat design contract", () => {
     expect(mobile.userBubble).toContain("border-chat-border/50");
     expect(mobile.userBubble).toContain("text-base");
     expect(mobile.input).toContain("text-base");
-    expect(mobile.headerTokenUsage).toBe("");
     expect(mobile.messageActionsPinned).toBe("");
     expect(mobile.toolCallBody).toBe("rounded-lg border border-chat-border bg-chat-surface px-3 py-2");
     expect(mobile.decisionShelfAction).toBe("min-h-11");

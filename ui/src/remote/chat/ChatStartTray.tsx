@@ -1,0 +1,54 @@
+import { ChevronDown, Laptop, Layers, Terminal } from "lucide-react";
+import { cn } from "../../lib/cn";
+import { tr } from "../../mail/app/i18n/language";
+import { useChatDensity } from "./ChatDensityContext";
+
+type ChatStartTrayProps = {
+  readonly workspace?: string;
+  readonly checkout?: string | null;
+  readonly host?: string;
+  readonly onOpenWorkspaces?: () => void;
+  readonly onOpenTerminal?: () => void;
+};
+
+/** Under the message box of an empty chat: where its agent will work, and the way to its terminal. */
+export function ChatStartTray({ workspace, checkout, host, onOpenWorkspaces, onOpenTerminal }: ChatStartTrayProps) {
+  const desktop = useChatDensity() === "desktop";
+  const place = [...new Set([workspace?.trim(), checkout?.trim()].filter(Boolean))].join(" · ");
+  if (!place && !host && !onOpenTerminal) return null;
+  const changeWorkspace = tr("Change workspace", "워크스페이스 바꾸기");
+  const item = cn("flex min-w-0 items-center gap-1.5", desktop ? "h-7" : "h-11");
+  const button = "rounded-md transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  const placeBody = (
+    <>
+      <Layers aria-hidden="true" className="size-4 shrink-0" />
+      <span className="truncate">{place}</span>
+    </>
+  );
+  return (
+    <div data-testid="chat-start-tray" className="mx-3 flex items-center gap-4 rounded-b-2xl bg-chat-surface-raised/50 px-3 text-xs text-chat-foreground-secondary">
+      {place ? (
+        onOpenWorkspaces ? (
+          <button type="button" data-testid="chat-start-workspace" aria-label={`${changeWorkspace}: ${place}`} title={changeWorkspace} onClick={onOpenWorkspaces} className={cn(item, button)}>
+            {placeBody}
+            <ChevronDown aria-hidden="true" className="size-3 shrink-0" />
+          </button>
+        ) : (
+          <span className={item}>{placeBody}</span>
+        )
+      ) : null}
+      {host ? (
+        <span className={item}>
+          <Laptop aria-hidden="true" className="size-4 shrink-0" />
+          <span className="truncate">{host}</span>
+        </span>
+      ) : null}
+      {onOpenTerminal ? (
+        <button type="button" data-testid="chat-start-terminal" onClick={onOpenTerminal} className={cn(item, button, "ml-auto shrink-0")}>
+          <Terminal aria-hidden="true" className="size-4 shrink-0" />
+          <span>{tr("Open terminal", "터미널 열기")}</span>
+        </button>
+      ) : null}
+    </div>
+  );
+}

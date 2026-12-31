@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AudioLines, Loader2, Radio, Square } from "lucide-react";
+import { AudioLines, Loader2, Square } from "lucide-react";
 import { cn } from "../../lib/cn";
 import {
   getAttachedLiveVoicePort,
@@ -33,6 +33,8 @@ export interface VoiceConversationButtonProps {
   readonly threadId?: string | null;
   /** Optional observer for raw Live Voice V2 server events. */
   readonly onLiveEvent?: (event: LiveVoiceServerEvent) => void;
+  /** Told when a turn or call starts and ends: unmounting the button before that ends it. */
+  readonly onActiveChange?: (active: boolean) => void;
 }
 
 type Phase = "idle" | "recording" | "working" | "playing" | "live";
@@ -49,6 +51,7 @@ export function VoiceConversationButton({
   livePort,
   threadId,
   onLiveEvent,
+  onActiveChange,
 }: VoiceConversationButtonProps) {
   const resolvedLivePort = useMemo<LiveVoicePort | null>(() => {
     if (livePort === null) return null;
@@ -59,7 +62,6 @@ export function VoiceConversationButton({
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState<string | null>(null);
   const [liveCaps, setLiveCaps] = useState<LiveVoiceCapabilities | null>(null);
-  const [handsFree, setHandsFree] = useState<boolean>(Boolean(continuous));
   const [liveProvider, setLiveProvider] = useState<LiveVoiceProvider | null>(null);
   const [liveCaption, setLiveCaption] = useState<string | null>(null);
 
@@ -69,10 +71,6 @@ export function VoiceConversationButton({
   const liveChannelRef = useRef<LiveVoiceAudioChannel | null>(null);
   const liveSessionIdRef = useRef<string | null>(null);
   const lastUserCaptionRef = useRef<string>("");
-
-  useEffect(() => {
-    if (continuous !== undefined) setHandsFree(continuous);
-  }, [continuous]);
 
   useEffect(() => {
     mounted.current = true;
@@ -101,9 +99,6 @@ export function VoiceConversationButton({
       .then((caps) => {
         if (!active) return;
         setLiveCaps(caps);
-        if (caps.available && continuous === undefined) {
-          setHandsFree(true);
-        }
       })
       .catch(() => {
         if (active) setLiveCaps(null);
@@ -111,9 +106,10 @@ export function VoiceConversationButton({
     return () => {
       active = false;
     };
-  }, [continuous, resolvedLivePort]);
+  }, [resolvedLivePort]);
 
   const liveAvailable = liveCaps?.available === true && resolvedLivePort !== null;
+  const handsFree = continuous ?? liveAvailable;
   const useLiveNow = liveAvailable && handsFree;
   const unavailable = useLiveNow ? null : conversationAvailability(status);
   const blocked = disabled || unavailable !== null;
@@ -248,6 +244,8 @@ export function VoiceConversationButton({
   }, [phase, port, stopLive]);
 
   const active = phase === "recording" || phase === "playing" || phase === "live";
+  const inUse = phase !== "idle";
+  useEffect(() => onActiveChange?.(inUse), [inUse, onActiveChange]);
   const label =
     phase === "live"
       ? tr("Stop live voice", "실시간 음성 중지")
@@ -268,30 +266,9 @@ export function VoiceConversationButton({
         ? tr("Stop and send what you said", "중지하고 말한 내용 보내기")
         : label);
 
-  const showModeToggle = liveAvailable || continuous !== undefined;
-
   return (
     <div className={cn("flex min-w-0 flex-col items-end gap-1", className)}>
       <div className="flex items-center gap-1.5">
-        {showModeToggle ? (
-          <button
-            type="button"
-            data-testid="voice-conversation-live-toggle"
-            aria-label={liveAvailable ? tr("Toggle live voice mode", "실시간 음성 켜기/끄기") : tr("Toggle continuous hands-free voice", "연속 핸즈프리 음성 켜기/끄기")}
-            aria-pressed={handsFree}
-            disabled={disabled || active || phase === "working"}
-            onClick={() => setHandsFree((current) => !current)}
-            className={cn(
-              "inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
-              handsFree
-                ? "border-status-working/40 bg-status-working/15 text-status-working"
-                : "border-chat-border bg-transparent text-chat-foreground-secondary hover:bg-chat-surface-hover",
-            )}
-          >
-            <Radio aria-hidden="true" className="size-3" />
-            <span>{liveAvailable ? tr("Live", "실시간") : tr("Hands-free", "핸즈프리")}</span>
-          </button>
-        ) : null}
         <button
           type="button"
           data-testid="voice-conversation-button"
@@ -306,7 +283,7 @@ export function VoiceConversationButton({
             "group-data-[voice=primary]/voice:size-[var(--voice-size,2rem)]",
             phase === "recording" || phase === "live"
               ? "bg-chat-danger text-chat-screen"
-              : "text-chat-foreground hover:bg-chat-surface-hover group-data-[voice=primary]/voice:bg-chat-primary group-data-[voice=primary]/voice:text-chat-primary-foreground group-data-[voice=primary]/voice:hover:bg-chat-primary/90",
+              : "text-chat-foreground hover:bg-chat-surface-hover group-data-[voice=primary]/voice:bg-chat-foreground group-data-[voice=primary]/voice:text-chat-screen group-data-[voice=primary]/voice:hover:bg-chat-foreground/90",
           )}
         >
           {phase === "working" ? (

@@ -47,6 +47,14 @@ export interface ComposerControlNotice {
   readonly message: string;
 }
 
+export interface ComposerContextUsage {
+  readonly usedTokens: number;
+  /** Absent when the agent does not say how much its model holds. */
+  readonly limitTokens?: number;
+  /** The recorded counts of the last turn, for the ring's tooltip. */
+  readonly detail?: string;
+}
+
 /**
  * The message box of the reference chat (plan task 12).
  *
@@ -165,6 +173,10 @@ export interface MobileChatComposerProps {
   /** Host-side transcription on the paired computer; used when the person turned it on. */
   readonly hostStt?: HostSttOption | null;
   /** Compact harness/model trigger rendered beside mic/send inside the composer pill. */
+  /** How full the model's context is; null while nothing is known about it. */
+  readonly contextUsage?: ComposerContextUsage | null;
+  /** Drawn under the card, attached to it. */
+  readonly tray?: React.ReactNode;
   readonly harnessTrigger?: React.ReactNode;
   /** Set by an owner that knows its own choices; they replace those read from the agent. */
   readonly settings?: ComposerSettings;
@@ -184,8 +196,6 @@ export interface MobileChatComposerProps {
   readonly submitDisabled?: boolean;
   /** Show a loading spinner in the primary submit slot while a send is in flight. */
   readonly submitting?: boolean;
-  /** Optional primary control rendered in place of Send while the draft is empty (e.g. Live voice). */
-  readonly emptyPrimaryAction?: React.ReactNode;
   /** Override test ids when a host surface keeps an existing DOM contract. */
   readonly inputTestId?: string;
   readonly sendTestId?: string;

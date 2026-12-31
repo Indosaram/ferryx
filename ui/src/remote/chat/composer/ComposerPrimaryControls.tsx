@@ -108,7 +108,6 @@ export interface ComposerPrimaryControlsProps {
   readonly sendTestId?: string;
   readonly submitting?: boolean;
   readonly textEmpty?: boolean;
-  readonly emptyPrimaryAction?: React.ReactNode;
 }
 
 /**
@@ -139,11 +138,16 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
   sendTestId = "send-button",
   submitting = false,
   textEmpty = false,
-  emptyPrimaryAction,
 }) => {
   const dc = chatDensityClasses(density);
   const toolButton = composerToolButtonClass(density);
   const roundAction = roundActionClass(density);
+  const desktop = density === "desktop";
+  const [voiceActive, setVoiceActive] = useState(false);
+  // A talk button that cannot run (voice not set up, or its status unknown) would only take Send's place.
+  const showsVoice =
+    voiceConversation !== undefined &&
+    (voiceActive || (showsSend && textEmpty && !submitting && conversationAvailability(voiceConversation.status) === null));
   const sendButton = submitting ? (
     <button
       type="button"
@@ -155,14 +159,6 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
     >
       <Loader2 aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
     </button>
-  ) : textEmpty && emptyPrimaryAction && !disabled ? (
-    <span
-      data-voice="primary"
-      className="group/voice flex shrink-0"
-      style={{ ["--voice-size" as string]: density === "desktop" ? "2rem" : "2.5rem" }}
-    >
-      {emptyPrimaryAction}
-    </span>
   ) : (
     <button
       type="button"
@@ -200,13 +196,6 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   <Mic aria-hidden="true" className={dc.composerIcon} />
                 </button>
               )}
-              {/* One mic: with dictation on offer, a talk button that cannot run (voice not set up on
-                  the hub, or its status still unknown) would only sit beside it as a second, dead one. */}
-              {voiceConversation &&
-              (!dictationAvailable || conversationAvailability(voiceConversation.status) === null) ? (
-                <VoiceConversationButton {...voiceConversation} />
-              ) : null}
-
               {showsInterrupt && (
                 <button
                   type="button"
@@ -234,7 +223,17 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                 </button>
               )}
               {stopInPrimarySlot ? stopButton : null}
-              {showsSend ? sendButton : null}
+              {/* An empty box offers the conversation where Send goes; a started one stays until it ends. */}
+              {voiceConversation && showsVoice ? (
+                <span
+                  data-voice="primary"
+                  className="group/voice flex shrink-0"
+                  style={{ ["--voice-size" as string]: desktop ? "2rem" : "2.5rem" }}
+                >
+                  <VoiceConversationButton {...voiceConversation} disabled={voiceConversation.disabled || disabled} onActiveChange={setVoiceActive} />
+                </span>
+              ) : null}
+              {showsSend && (!showsVoice || !textEmpty) ? sendButton : null}
               {primaryFollowUp === "queue" && (
                 <button
                   type="button"

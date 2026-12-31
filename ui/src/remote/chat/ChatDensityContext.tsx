@@ -145,8 +145,6 @@ export interface ChatDensityClasses {
   readonly headerTitle: string;
   /** Header subtitle / breadcrumb context typography. */
   readonly headerSubtitle: string;
-  /** Header token-usage badge sizing and typography. */
-  readonly headerTokenUsage: string;
   /** Header Chat/Terminal view switch sizing. */
   /** Scroll-to-latest floating pill button sizing. */
   readonly scrollPill: string;
@@ -214,7 +212,6 @@ const DESKTOP: ChatDensityClasses = {
   headerTitleAlone: "",
   headerTitle: "text-sm font-medium",
   headerSubtitle: "text-sm text-chat-foreground-secondary",
-  headerTokenUsage: "h-7 px-1.5 text-xs",
   scrollPill: "min-h-8 px-3 text-xs",
 };
 
@@ -227,16 +224,16 @@ const MOBILE: ChatDensityClasses = {
   userBubble: "rounded-2xl border border-chat-border/50 px-3.5 py-2.5 text-base leading-[1.6]",
   assistantBubble: "",
   composerForm:
-    "mx-auto mb-2 flex w-[calc(100%-1.5rem)] max-w-[60rem] flex-col rounded-xl bg-chat-composer-panel pb-safe select-none",
+    "mx-auto mb-2 flex w-full max-w-[60rem] flex-col rounded-xl bg-chat-composer-panel pb-safe select-none",
   footerGutter: "",
   composerInner: "mx-auto flex w-full max-w-[780px] flex-col px-3 py-2",
   composerSurface: "rounded-[20px]",
   input: "min-h-11 px-3.5 pt-2.5 text-base",
-  composerControlsRow: "px-2 pb-1.5 pt-0.5",
-  composerLeftGroup: "min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)]",
-  composerRightGroup: "shrink-0 items-center gap-1",
-  sessionOptionsWrap: "shrink-0 flex-nowrap gap-1",
-  pill: "min-h-11 min-w-11 justify-center rounded-full bg-transparent px-2.5 text-[13.5px] text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground",
+  composerControlsRow: "px-1 pb-1.5 pt-0.5",
+  composerLeftGroup: "shrink-0 items-center",
+  composerRightGroup: "min-w-0 flex-1 items-center justify-end",
+  sessionOptionsWrap: "min-w-0 flex-nowrap gap-1",
+  pill: "min-h-11 min-w-11 justify-center rounded-full bg-transparent px-1.5 text-[13.5px] text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground",
   optionRow: "min-h-11 text-[15px]",
   optionInput: "min-h-11 text-base",
   iconButton: "size-11",
@@ -280,7 +277,6 @@ const MOBILE: ChatDensityClasses = {
   headerTitleAlone: "pl-2",
   headerTitle: "text-sm font-semibold",
   headerSubtitle: "font-mono text-xs text-chat-foreground-secondary",
-  headerTokenUsage: "",
   scrollPill: "min-h-11 px-4 text-sm",
 };
 

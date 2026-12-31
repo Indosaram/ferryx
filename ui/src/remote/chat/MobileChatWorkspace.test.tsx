@@ -72,7 +72,7 @@ describe("MobileChatWorkspace", () => {
     expect(screen.getByTestId("chat-empty-state")).toBeInTheDocument();
     // Sized by the stream, not the layout viewport: vh ignores the soft keyboard (QA round 2).
     expect(screen.getByTestId("chat-empty-state").className).not.toMatch(/vh\]/);
-    expect(screen.getByTestId("chat-empty-context")).toHaveTextContent(/^main$/);
+    expect(screen.getByTestId("chat-start-tray")).toHaveTextContent("ferryx-ui · main");
     expect(screen.getByText("Messages go to the agent in this session's terminal.")).toBeInTheDocument();
     expect(screen.queryByText("How can I help you today?")).not.toBeInTheDocument();
     expect(screen.queryByTestId(/starter-prompt-/)).not.toBeInTheDocument();
@@ -83,7 +83,7 @@ describe("MobileChatWorkspace", () => {
     render(<MobileChatWorkspace messages={[]} onSendMessage={vi.fn()} worktreeLabel="ferryx" />);
 
     expect(screen.getByTestId("chat-draft-hero")).toHaveTextContent("What should we build in ferryx?");
-    expect(screen.queryByTestId("chat-empty-context")).toBeNull();
+    expect(screen.getByTestId("chat-start-tray")).toHaveTextContent(/^ferryx$/);
   });
 
   it("2. header shows monospace workspace · worktree subtitle when provided", () => {
@@ -766,7 +766,25 @@ describe("MobileChatWorkspace", () => {
     );
     const hero = screen.getByTestId("chat-draft-hero");
     expect(hero).toHaveTextContent("What should we build in maho-workspace?");
-    expect(screen.getByTestId("chat-empty-context")).toHaveTextContent(/^feature\/mobile-chat$/);
+    expect(screen.getByTestId("chat-start-tray")).toHaveTextContent("maho-workspace · feature/mobile-chat");
+  });
+
+  it("fills the context ring from the model's own limit and leaves it empty without one", () => {
+    const capabilities = (contextTokens?: number) => ({
+      models: { current: "m", choices: [{ id: "m", label: "M", efforts: [], contextTokens }], apply: "command" as const },
+      options: [],
+      slashCommands: [],
+      followUp: { queue: false, steer: false },
+    });
+    const messages: MobileChatMessageProps[] = [
+      { id: "a1", role: "assistant", content: "Done.", timestamp: 1, referenceMeta: { provider: "maho", model: "M", usage: { inputTokens: 40_000, cacheReadTokens: 10_000 } } },
+    ];
+    const { rerender } = render(<MobileChatWorkspace messages={messages} onSendMessage={vi.fn()} composerCapabilities={capabilities(200_000)} />);
+    expect(screen.getByTestId("composer-context-ring").title).toContain("25% (50K / 200K)");
+    expect(screen.getByTestId("composer-context-ring").querySelectorAll("circle")).toHaveLength(2);
+    rerender(<MobileChatWorkspace messages={messages} onSendMessage={vi.fn()} composerCapabilities={capabilities()} />);
+    expect(screen.getByTestId("composer-context-ring").title).not.toContain("%");
+    expect(screen.getByTestId("composer-context-ring").querySelectorAll("circle")).toHaveLength(1);
   });
 
   it("draft hero falls back to the workspace label and then to the bare question", () => {

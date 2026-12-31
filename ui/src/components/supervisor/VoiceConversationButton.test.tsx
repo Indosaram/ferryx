@@ -114,8 +114,6 @@ describe("VoiceConversationButton", () => {
       />,
     );
 
-    expect(screen.getByTestId("voice-conversation-live-toggle")).toHaveAttribute("aria-pressed", "true");
-
     await act(async () => {
       fireEvent.click(screen.getByTestId("voice-conversation-button"));
     });
@@ -181,8 +179,7 @@ describe("VoiceConversationButton", () => {
       />,
     );
 
-    const toggle = await screen.findByTestId("voice-conversation-live-toggle");
-    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await act(async () => undefined);
 
     await act(async () => {
       fireEvent.click(screen.getByTestId("voice-conversation-button"));

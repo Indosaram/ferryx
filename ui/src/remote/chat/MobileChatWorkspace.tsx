@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ChatStartTray } from "./ChatStartTray";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ChevronDown, ChevronLeft, GitBranch, GitPullRequest } from "lucide-react";
 import { cn } from "../../lib/cn";
@@ -127,6 +128,10 @@ export interface MobileChatWorkspaceProps {
   readonly activityLabel?: string;
   readonly workspaceLabel?: string;
   readonly worktreeLabel?: string;
+  /** The computer the agent runs on; named under the box while the chat is empty. */
+  readonly hostLabel?: string;
+  readonly onOpenWorkspaces?: () => void;
+  readonly onOpenTerminal?: () => void;
   /** The agent detected in the pane (registry id); null or absent for a plain shell. */
   readonly agentType?: string | null;
 
@@ -302,7 +307,6 @@ export interface MobileChatWorkspaceProps {
   readonly composerAttachAccept?: string;
   readonly composerSubmitDisabled?: boolean;
   readonly composerSubmitting?: boolean;
-  readonly composerEmptyPrimaryAction?: React.ReactNode;
   readonly composerInputTestId?: string;
   readonly composerSendTestId?: string;
   readonly composerStopTestId?: string;
@@ -558,6 +562,9 @@ const MobileChatWorkspaceBody: React.FC<
   activityLabel,
   workspaceLabel,
   worktreeLabel,
+  hostLabel,
+  onOpenWorkspaces,
+  onOpenTerminal,
   agentType = null,
   showHeader = true,
   continuationModes,
@@ -654,7 +661,6 @@ const MobileChatWorkspaceBody: React.FC<
   composerAttachAccept,
   composerSubmitDisabled,
   composerSubmitting,
-  composerEmptyPrimaryAction,
   composerInputTestId,
   composerSendTestId,
   composerStopTestId,
@@ -1074,8 +1080,6 @@ const MobileChatWorkspaceBody: React.FC<
 
   // The project name t3code's draft hero headings carry: the pane's worktree, else the workspace.
   const heroProject = workspaceLabel?.trim() || worktreeLabel?.trim() || null;
-  // The checkout under the question, unless the question already named it.
-  const heroCheckout = worktreeLabel?.trim() && worktreeLabel.trim() !== heroProject ? worktreeLabel.trim() : null;
 
   // Zen keeps the reply that closes a turn; a legacy turn carries no phase to say which it is.
   const finalIds = useMemo(() => finalReplyIds(messages), [messages]);
@@ -1093,7 +1097,12 @@ const MobileChatWorkspaceBody: React.FC<
       return kept.calls;
     };
   }, [toolCallVisibility]);
-  const tokenUsage = useMemo(() => (desktop ? latestReferenceTokenUsage(messages) : null), [desktop, messages]);
+  const contextLimit = composerCapabilities?.models?.choices.find((choice) => choice.id === composerCapabilities.models?.current)?.contextTokens;
+  const contextUsage = useMemo(() => {
+    const spent = latestReferenceTokenUsage(messages);
+    if (!contextLimit && spent === null) return null;
+    return { usedTokens: spent?.totalTokens ?? 0, limitTokens: contextLimit, detail: spent?.detailLabel };
+  }, [contextLimit, messages]);
   const resolvedHeaderSubtitle = headerSubtitle
     ? headerSubtitle
     : workspaceLabel
@@ -1297,20 +1306,6 @@ const MobileChatWorkspaceBody: React.FC<
 
           {desktop ? checkoutChips : null}
 
-          {tokenUsage !== null ? (
-            <span
-              data-testid="chat-token-usage"
-              title={tokenUsage.detailLabel}
-              aria-label={tokenUsage.detailLabel}
-              className={cn(
-                "inline-flex shrink-0 items-center font-mono tabular-nums text-chat-foreground-tertiary",
-                dc.headerTokenUsage,
-              )}
-            >
-              {tokenUsage.compactLabel}
-            </span>
-          ) : null}
-
           {headerActions}
         </div>
       </header>
@@ -1398,14 +1393,6 @@ const MobileChatWorkspaceBody: React.FC<
                   "What should we build?"
                 )}
               </h1>
-              {heroCheckout ? (
-                <div
-                  data-testid="chat-empty-context"
-                  className="mt-2 truncate text-sm text-chat-foreground-secondary"
-                >
-                  {heroCheckout}
-                </div>
-              ) : null}
               {emptyStateActions ? (
                 <p className="mx-auto mt-2 max-w-xs text-xs leading-relaxed text-chat-foreground-secondary">
                   {tr("Type a message below to start chatting, or pick an agent.", "아래에 메시지를 입력해 대화를 시작하거나 에이전트를 고르세요.")}
@@ -1656,12 +1643,16 @@ const MobileChatWorkspaceBody: React.FC<
             warningAction={composerWarningAction}
             onSend={onSendMessage}
             harnessTrigger={harnessTrigger}
+            contextUsage={contextUsage}
+            tray={hasMessages ? null : (
+              <ChatStartTray workspace={workspaceLabel} checkout={worktreeLabel ?? headerBranch} host={hostLabel} onOpenWorkspaces={onOpenWorkspaces} onOpenTerminal={onOpenTerminal} />
+            )}
             voiceConversation={voiceConversation}
             onStop={onStopExecution}
             onInterrupt={onInterrupt}
             isRunning={isRunning}
             disabled={disabled}
-            placeholder={composerPlaceholder}
+            placeholder={composerPlaceholder ?? (hasMessages ? undefined : CHAT_COPY.askAnything)}
             composerCapabilities={composerCapabilities}
             agentType={agentType}
             harnessChoices={harnessChoices}
@@ -1680,7 +1671,6 @@ const MobileChatWorkspaceBody: React.FC<
             attachAccept={composerAttachAccept}
             submitDisabled={composerSubmitDisabled}
             submitting={composerSubmitting}
-            emptyPrimaryAction={composerEmptyPrimaryAction}
             inputTestId={composerInputTestId}
             sendTestId={composerSendTestId}
             stopTestId={composerStopTestId}

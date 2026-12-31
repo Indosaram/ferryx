@@ -394,7 +394,6 @@ describe("desktop flat work log and token summary", () => {
       ]),
     ).toEqual({
       totalTokens: 3250,
-      compactLabel: "3.3k tok",
       detailLabel: "opus · 1000 in · 250 out · 2000 cache read",
     });
   });
@@ -412,7 +411,6 @@ describe("desktop flat work log and token summary", () => {
       ]),
     ).toEqual({
       totalTokens: 101_000,
-      compactLabel: "101k tok",
       detailLabel: "gpt · 100000 in · 1000 out · 90000 cache read",
     });
   });

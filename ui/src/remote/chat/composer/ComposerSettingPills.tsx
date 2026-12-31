@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { ChevronRight, Gauge, ListChecks, Lock, PencilLine, ShieldAlert, SlidersHorizontal } from "lucide-react";
+import { Gauge, ListChecks, Lock, PencilLine, ShieldAlert, SlidersHorizontal } from "lucide-react";
 import { EffortSlider, HarnessLogo, SupervisorModelPicker, effortLabel, type PickerHarness } from "../../../components/supervisorChat/SupervisorModelPicker";
 import { cn } from "../../../lib/cn";
 import { readModelFavorites, writeModelFavorites } from "../../../lib/supervisorModelFavorites";
@@ -99,13 +99,8 @@ export function ComposerSettingPills({ only, access, model, level, modeSections 
       ]
     : [...modeSections];
 
-  // The picker's column repeats the level button on a desktop; a phone keeps one place for it.
-  const pickerHarnesses =
-    model && level && !desktop
-      ? model.harnesses.map((harness) => ({ ...harness, models: harness.models.map(({ efforts: _efforts, ...rest }) => rest) }))
-      : model?.harnesses;
   const modelSections: ComposerPillSection[] =
-    model && pickerHarnesses
+    model
       ? [
           {
             testId: "composer-model-control",
@@ -115,7 +110,7 @@ export function ComposerSettingPills({ only, access, model, level, modeSections 
             onSelect: (id) => model.onSelect(model.harnessId, id, () => setModelOpen(false)),
             content: (close) => (
               <SupervisorModelPicker
-                harnesses={pickerHarnesses}
+                harnesses={model.harnesses}
                 selectedHarnessId={model.harnessId}
                 selectedModelId={model.modelId}
                 onSelect={(harnessId, modelId) => model.onSelect(harnessId, modelId, close)}
@@ -132,36 +127,25 @@ export function ComposerSettingPills({ only, access, model, level, modeSections 
         ]
       : [];
 
-  const levelSections: ComposerPillSection[] = level
+  // The model picker sets the level of the model in use; a button beside it would repeat that.
+  const ownLevel = model?.modelId ? undefined : level;
+  const levelSections: ComposerPillSection[] = ownLevel
     ? [
         {
-          testId: level.testId,
-          label: level.label,
-          value: level.current,
+          testId: ownLevel.testId,
+          label: ownLevel.label,
+          value: ownLevel.current,
           inTrigger: false,
-          options: level.levels.map((value) => ({ value, label: effortLabel(value) })),
-          onSelect: level.onChange,
+          options: ownLevel.levels.map((value) => ({ value, label: effortLabel(value) })),
+          onSelect: ownLevel.onChange,
           narrow: true,
           content: desktop
-            ? (close) => (
+            ? () => (
                 <div className="flex w-64 max-w-full flex-col items-center gap-3 px-3 pb-3 pt-2 text-chat-foreground">
                   <div className="flex flex-col items-center">
-                    <span aria-live="polite" className="text-sm font-semibold">{effortLabel(level.current)}</span>
-                    {model?.modelName ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          close();
-                          setModelOpen(true);
-                        }}
-                        className="flex items-center gap-0.5 rounded px-1.5 py-0.5 text-xs text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                      >
-                        {model.modelName}
-                        <ChevronRight aria-hidden="true" className="size-3" />
-                      </button>
-                    ) : null}
+                    <span aria-live="polite" className="text-sm font-semibold">{effortLabel(ownLevel.current)}</span>
                   </div>
-                  <EffortSlider efforts={level.levels} effort={level.current} onEffortChange={level.onChange} orientation="horizontal" />
+                  <EffortSlider efforts={ownLevel.levels} effort={ownLevel.current} onEffortChange={ownLevel.onChange} orientation="horizontal" />
                 </div>
               )
             : undefined,
@@ -174,7 +158,7 @@ export function ComposerSettingPills({ only, access, model, level, modeSections 
   const showsAccess = only !== "model" && accessSections.length > 0;
   const showsTune = only !== "access" && levelSections.length > 0;
   if (!showsModel && !showsAccess && !showsTune) return null;
-  const TuneIcon = level ? Gauge : SlidersHorizontal;
+  const TuneIcon = ownLevel ? Gauge : SlidersHorizontal;
 
   return (
     <div
@@ -190,8 +174,8 @@ export function ComposerSettingPills({ only, access, model, level, modeSections 
           label={model.label ?? "Model"}
           sections={modelSections}
           align={popoverAlign}
-          icon={model.logo === null ? undefined : <HarnessLogo logo={model.logo} className={cn("shrink-0", dc.composerIcon)} />}
-          iconOnly={!desktop}
+          icon={model.logo === null ? undefined : <HarnessLogo logo={model.logo} className="size-4 shrink-0" />}
+          shrinks
           placeholder={model.placeholder ?? "Choose a model"}
           open={modelOpen}
           onOpenChange={setModelOpen}
@@ -202,7 +186,7 @@ export function ComposerSettingPills({ only, access, model, level, modeSections 
         <ComposerControlPill
           testId="composer-tune-pill"
           label="Session options"
-          valueText={level ? `${level.label} ${effortLabel(level.current)}` : undefined}
+          valueText={ownLevel ? `${ownLevel.label} ${effortLabel(ownLevel.current)}` : undefined}
           sections={levelSections}
           align={popoverAlign}
           icon={<TuneIcon aria-hidden="true" className={cn("shrink-0", dc.composerIcon)} />}

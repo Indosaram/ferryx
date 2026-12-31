@@ -702,6 +702,9 @@ pub struct ReferenceComposerModelChoice {
     pub id: String,
     pub label: String,
     pub efforts: Vec<String>,
+    /// The model's context window in tokens; absent when its CLI does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
 }
 
 /// Model controls for one target. `null` on the parent document hides them.

@@ -292,6 +292,8 @@ export interface ReferenceComposerModelChoice {
   readonly id: string;
   readonly label: string;
   readonly efforts: readonly string[];
+  /** The model's context window in tokens; absent when its agent does not say. */
+  readonly contextTokens?: number;
 }
 
 export interface ReferenceComposerModels {

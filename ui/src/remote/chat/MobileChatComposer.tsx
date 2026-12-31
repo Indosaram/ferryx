@@ -5,6 +5,7 @@ import { CHAT_ATTACHMENTS_NOT_QUEUEABLE } from "../../lib/supervisorChatTypes";
 import type { ChatAttachment } from "./MobileChatComponents";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
+import { ComposerContextRing } from "./composer/ComposerContextRing";
 import { ComposerSessionOptions } from "./composer/ComposerSessionOptions";
 import { ComposerSettingPills } from "./composer/ComposerSettingPills";
 import { ComposerCitationChips, ComposerQueueTray, ComposerStashMenu } from "./composer/ComposerQueueTray";
@@ -109,6 +110,8 @@ export const MobileChatComposer = React.forwardRef<
   onInterrupt,
   hostStt = null,
   harnessTrigger,
+  contextUsage = null,
+  tray,
   settings,
   cardHeader,
   cardNotice,
@@ -118,7 +121,6 @@ export const MobileChatComposer = React.forwardRef<
   attachAccept,
   submitDisabled = false,
   submitting = false,
-  emptyPrimaryAction,
   inputTestId = "chat-composer-textarea",
   sendTestId = "send-button",
   stopTestId = "stop-button",
@@ -151,7 +153,6 @@ export const MobileChatComposer = React.forwardRef<
     clearSentField,
   } = draft;
   const density = useChatDensity();
-  const desktop = density === "desktop";
   const dc = chatDensityClasses(density);
   const { stopArmed, handleStop } = useArmedStop(isRunning, onStop);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
@@ -534,7 +535,7 @@ export const MobileChatComposer = React.forwardRef<
             onCompositionStart={handleCompositionStart}
             onCompositionEnd={handleCompositionEnd}
             className={cn(
-              "w-full resize-none bg-transparent font-sans text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none focus-visible:outline-none max-h-[min(220px,28dvh)] overflow-y-auto leading-relaxed scrollbar-sleek",
+              "w-full resize-none bg-transparent font-sans text-chat-foreground placeholder:truncate placeholder:text-chat-foreground-tertiary focus:outline-none focus-visible:outline-none max-h-[min(220px,28dvh)] overflow-y-auto leading-relaxed scrollbar-sleek",
               dc.input,
             )}
           />
@@ -558,12 +559,13 @@ export const MobileChatComposer = React.forwardRef<
                   <Plus aria-hidden="true" className={dc.composerIcon} />
                 </button>
               ) : null}
-              {harnessTrigger}
-              {sessionOptions(desktop ? "access" : undefined)}
+              {sessionOptions("access")}
             </div>
 
             <div className={cn("flex", dc.composerRightGroup)}>
-              {desktop ? sessionOptions("model") : null}
+              {harnessTrigger}
+              {sessionOptions("model")}
+              <ComposerContextRing usage={contextUsage} />
               <ComposerPrimaryControls
                 density={density}
                 disabled={disabled}
@@ -588,7 +590,6 @@ export const MobileChatComposer = React.forwardRef<
                 sendTestId={sendTestId}
                 submitting={submitting}
                 textEmpty={text.trim().length === 0 && attachments.length === 0 && !cardHeader}
-                emptyPrimaryAction={emptyPrimaryAction}
               />
             </div>
           </div>
@@ -599,6 +600,7 @@ export const MobileChatComposer = React.forwardRef<
           ) : null}
           {cardOverlay}
         </div>
+        {tray}
       </div>
     </div>
   );

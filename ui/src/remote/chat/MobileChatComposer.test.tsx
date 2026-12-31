@@ -681,6 +681,11 @@ describe("composer capabilities and dictation", () => {
     const talk = screen.getByTestId("voice-conversation-button");
     expect(talk.querySelector(".lucide-mic")).toBeNull();
     expect(screen.getAllByRole("button").filter((button) => button.querySelector(".lucide-mic"))).toHaveLength(1);
+    // It holds Send's place while the box is empty and hands it over once there is text.
+    expect(screen.queryByTestId("send-button")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "hello" } });
+    expect(screen.getByTestId("send-button")).toBeEnabled();
+    expect(screen.queryByTestId("voice-conversation-button")).not.toBeInTheDocument();
   });
 
   it("does not send on plain Enter while a soft touch keyboard is open, while hardware/fine-pointer Enter still sends", () => {
