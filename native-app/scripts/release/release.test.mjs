@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { crc32, deflateRawSync } from "node:zlib";
 import { differences, fingerprint } from "./config-check.mjs";
 import { findSecrets, inspect, overBudget, scan, sizeOf } from "./inspect.mjs";
 import { relayHostId, remoteScript } from "./release.mjs";
@@ -14,6 +15,30 @@ import published from "./published.json";
 const temporary = () => mkdtempSync(path.join(tmpdir(), "ferryx-release-test-"));
 // Assembled at run time, so that this file does not itself hold anything a scanner reports.
 const fakeSecret = ["GOCSPX", "plantedfakevalue123456"].join("-");
+
+/** One compressed entry, as an APK holds it; build hosts have no zip tool. */
+function zipOf(name, content) {
+  const data = deflateRawSync(content);
+  const entry = Buffer.from(name);
+  const sizes = Buffer.alloc(12);
+  sizes.writeUInt32LE(crc32(content), 0);
+  sizes.writeUInt32LE(data.length, 4);
+  sizes.writeUInt32LE(content.length, 8);
+  const lengths = Buffer.alloc(4);
+  lengths.writeUInt16LE(entry.length, 0);
+  const header = Buffer.from([0x50, 0x4b, 3, 4, 20, 0, 0, 0, 8, 0, 0, 0, 0x21, 0]);
+  const local = Buffer.concat([header, sizes, lengths, entry, data]);
+  const central = Buffer.concat([
+    Buffer.from([0x50, 0x4b, 1, 2, 20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0x21, 0]), sizes, lengths, Buffer.alloc(14), entry,
+  ]);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(local.length, 16);
+  return Buffer.concat([local, central, end]);
+}
 
 describe("build number", () => {
   const rows = [{ buildNumber: 1004046 }, { buildNumber: 2000003 }];
@@ -40,9 +65,8 @@ describe("inspection of an artifact", () => {
   test("finds a secret inside a compressed archive entry", () => {
     const root = temporary();
     try {
-      mkdirSync(path.join(root, "app/assets"), { recursive: true });
-      writeFileSync(path.join(root, "app/assets/index.android.bundle"), `\u0000${"x".repeat(4096)}${fakeSecret}\u0000`);
-      execFileSync("zip", ["-qr", path.join(root, "app.apk"), "."], { cwd: path.join(root, "app") });
+      const bundle = Buffer.from(`\u0000${"x".repeat(4096)}${fakeSecret}\u0000`);
+      writeFileSync(path.join(root, "app.apk"), zipOf("assets/index.android.bundle", bundle));
       expect(scan(path.join(root, "app.apk"))).toEqual(["Google client secret in assets/index.android.bundle"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
