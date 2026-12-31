@@ -1,4 +1,4 @@
-import { createFerryxCore, type NativeCore, type NativeTunnel } from "./core";
+import { createFerryxCore, FerryxCoreError, MAX_WRITE_QUEUE_BYTES, type NativeCore, type NativeTunnel } from "./core";
 
 const PARAMS = {
   machineId: "m1",
@@ -75,6 +75,39 @@ test("a stream that broke never reads as finished", async () => {
   await expect(second).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
   await expect(tunnel.read()).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
   expect(tunnel.isClosed).toBe(true);
+});
+
+test("a broken stream frees the native object without being asked", async () => {
+  const { tunnel, reads, handle } = await opened();
+  const read = tunnel.read();
+  reads[0]!.reject(new NativeRefusal("broken"));
+  await expect(read).rejects.toBeInstanceOf(FerryxCoreError);
+  await tunnel.close();
+  expect([handle.closes, handle.destroys]).toEqual([1, 1]);
+});
+
+test("writes that pile up on a stalled link end the tunnel instead of growing", async () => {
+  const fake = fakeTunnel();
+  fake.handle.write = () => new Promise(() => {});
+  const core = createFerryxCore(fakeNative({ openTunnel: async () => fake.handle }));
+  const tunnel = await core.openTunnel(PARAMS, { timeoutMs: 1000 });
+  void tunnel.write(new Uint8Array(MAX_WRITE_QUEUE_BYTES));
+  await expect(tunnel.write(new Uint8Array(1))).rejects.toMatchObject({ code: "UNREACHABLE" });
+  expect(fake.handle.closes).toBe(1);
+});
+
+test("closing everything ends open tunnels and rejects those still opening", async () => {
+  const { core, handle } = await opened();
+  let carrierCloses = 0;
+  const pending = createFerryxCore(fakeNative({ openTunnelOver: () => new Promise(() => {}) }));
+  const opening = pending.openTunnelOver(
+    PARAMS,
+    { receive: async () => undefined, send: async () => {}, close: () => void (carrierCloses += 1) },
+    { timeoutMs: 1000 },
+  );
+  await Promise.all([core.closeAll(), pending.closeAll()]);
+  await expect(opening).rejects.toMatchObject({ code: "ABORTED" });
+  expect([handle.closes, carrierCloses]).toEqual([1, 1]);
 });
 
 test("a write of part of a buffer sends that part alone", async () => {

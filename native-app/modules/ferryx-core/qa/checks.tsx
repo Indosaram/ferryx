@@ -177,6 +177,19 @@ async function run(line: (value: string) => void) {
     return result;
   });
 
+  /** Many writes in flight at once must arrive in the order of the calls. */
+  const overlapping = async (tunnel: FerryxTunnel) => {
+    await tunnel.write(text("ECHO\n"));
+    const pieces = Array.from({ length: 512 }, (_, index) => new Uint8Array(4096).fill(index % 251));
+    const writes = pieces.map((piece) => tunnel.write(piece));
+    const [echoed] = await Promise.all([readExactly(tunnel, 512 * 4096), ...writes]);
+    const wrong = pieces.findIndex((piece, index) =>
+      echoed.subarray(index * 4096, (index + 1) * 4096).some((byte) => byte !== piece[0]),
+    );
+    await tunnel.close();
+    if (wrong >= 0) throw new Error(`write ${wrong} arrived out of order`);
+    return "512 writes in call order";
+  };
   const overDataChannel = async () => {
     const webrtc = await negotiateWebRtcCarrier({
       iceServers: [],
@@ -196,6 +209,11 @@ async function run(line: (value: string) => void) {
     await tunnel.close();
     return `${result}, carrier ${await webrtc.closed}`;
   };
+  await check("overlapping writes, direct", async () => overlapping(await open()));
+  await check("overlapping writes, data channel", async () => {
+    const { webrtc, params } = await overDataChannel();
+    return overlapping(await core.openTunnelOver(params, byteCarrier(webrtc.carrier), { timeoutMs: TIMEOUT }));
+  });
   for (let run = 1; run <= 20; run += 1) {
     await check(`10 MB over a WebRTC data channel, run ${run} of 20`, () => overNewChannel());
   }

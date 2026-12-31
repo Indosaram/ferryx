@@ -73,6 +73,9 @@ export interface NativeCore {
   errorCode(error: unknown): CoreErrorCode | null;
 }
 
+/** Unfinished writes a tunnel holds before it gives up; a stalled link would grow them without end. */
+export const MAX_WRITE_QUEUE_BYTES = 32 * 1024 * 1024;
+
 /** The bytes of `view` alone; copies only when it is a part of a larger buffer. */
 function exactBuffer(view: Uint8Array): ArrayBuffer {
   const { buffer, byteOffset, byteLength } = view;
@@ -97,6 +100,9 @@ export interface FerryxTunnel {
 }
 
 export function createFerryxCore(native: NativeCore) {
+  /** Open tunnels and tunnels still opening, each with what ends it. */
+  const live = new Set<() => Promise<void>>();
+
   function typed(error: unknown): FerryxCoreError {
     if (error instanceof FerryxCoreError) return error;
     const code = native.errorCode(error);
@@ -116,18 +122,30 @@ export function createFerryxCore(native: NativeCore) {
     let ended = false;
     let failure: FerryxCoreError | null = null;
     let closing: Promise<void> | null = null;
+    let queuedBytes = 0;
+    const close = () => {
+      live.delete(close);
+      closing ??= call(() => handle.close()).finally(() => handle.uniffiDestroy());
+      return closing;
+    };
+    /** A broken stream is over for good: keep why, and free the native object. */
+    const fail = (error: FerryxCoreError) => {
+      failure ??= error;
+      close().catch(() => {});
+      return failure;
+    };
+    live.add(close);
     return {
       async read() {
-        if (closing) return new Uint8Array(0);
         if (failure) throw failure;
-        if (ended) return new Uint8Array(0);
+        if (closing || ended) return new Uint8Array(0);
         let bytes: ArrayBuffer | undefined;
         try {
           bytes = await handle.read();
         } catch (error) {
+          if (failure) throw failure;
           if (closing) return new Uint8Array(0);
-          failure ??= typed(error);
-          throw failure;
+          throw fail(typed(error));
         }
         if (bytes !== undefined) return new Uint8Array(bytes);
         // An end that arrives after another read failed is not the machine finishing the stream.
@@ -136,15 +154,21 @@ export function createFerryxCore(native: NativeCore) {
         return new Uint8Array(0);
       },
       async write(bytes) {
-        if (closing) throw new FerryxCoreError("UNREACHABLE", "the tunnel is closed");
+        if (closing) throw failure ?? new FerryxCoreError("UNREACHABLE", "the tunnel is closed");
+        if (queuedBytes > 0 && queuedBytes + bytes.byteLength > MAX_WRITE_QUEUE_BYTES) {
+          throw fail(new FerryxCoreError("UNREACHABLE", "too many writes are waiting on the tunnel"));
+        }
         // Taken now: the caller may reuse its buffer while the write waits.
         const buffer = exactBuffer(bytes);
-        await call(() => handle.write(buffer));
+        queuedBytes += buffer.byteLength;
+        try {
+          // Not behind an await: the writes go out in the order of these calls.
+          await call(() => handle.write(buffer));
+        } finally {
+          queuedBytes -= buffer.byteLength;
+        }
       },
-      close() {
-        closing ??= call(() => handle.close()).finally(() => handle.uniffiDestroy());
-        return closing;
-      },
+      close,
       get isClosed() {
         return ended || failure !== null || closing !== null;
       },
@@ -160,21 +184,25 @@ export function createFerryxCore(native: NativeCore) {
     }
     return new Promise((resolve, reject) => {
       let cancelled = false;
-      const onAbort = () => {
+      const onAbort = async () => {
         cancelled = true;
+        live.delete(onAbort);
         abandon?.();
         reject(aborted());
       };
+      live.add(onAbort);
       signal?.addEventListener("abort", onAbort, { once: true });
       call(start).then(
         (handle) => {
           signal?.removeEventListener("abort", onAbort);
+          live.delete(onAbort);
           const tunnel = wrap(handle);
           if (cancelled) tunnel.close().catch(() => {});
           else resolve(tunnel);
         },
         (error) => {
           signal?.removeEventListener("abort", onAbort);
+          live.delete(onAbort);
           reject(error);
         },
       );
@@ -187,6 +215,13 @@ export function createFerryxCore(native: NativeCore) {
     openTunnelOver: (params: TunnelParams, carrier: NativeByteCarrier, { timeoutMs, signal }: OpenOptions) =>
       // Closing the carrier ends a handshake that is waiting on it.
       open(() => native.openTunnelOver(params, carrier, timeoutMs), signal, () => carrier.close()),
+    /**
+     * Ends every tunnel, open or opening. Call it before reloading the JavaScript: the native side
+     * outlives it, and each tunnel over a carrier holds a thread until it is closed.
+     */
+    async closeAll(): Promise<void> {
+      await Promise.all([...live].map((end) => end()));
+    },
     probeDirectRoute: (request: ProbeRequest) => call(() => native.probeDirectRoute(request)),
     attachPublicKey: () => call(() => native.attachPublicKey()),
     forgetMachineKey: (machineId: string) => call(() => native.forgetMachineKey(machineId)),
