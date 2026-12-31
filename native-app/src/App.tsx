@@ -1,22 +1,30 @@
-import { DarkTheme, DefaultTheme, NavigationContainer } from "@react-navigation/native";
-import { StatusBar } from "expo-status-bar";
-import { StyleSheet, useColorScheme } from "react-native";
+import { NavigationContainer } from "@react-navigation/native";
+import { StyleSheet } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 
 import { RootStack } from "./navigation/RootStack";
+import { createMemoryThemeStorage, navigationTheme, ThemeProvider, useTheme } from "./ui";
+
+const themeStorage = createMemoryThemeStorage();
 
 export function App() {
-  const dark = useColorScheme() === "dark";
   return (
     <GestureHandlerRootView style={styles.root}>
       <KeyboardProvider>
-        <NavigationContainer theme={dark ? DarkTheme : DefaultTheme}>
-          <RootStack />
-        </NavigationContainer>
-        <StatusBar style="auto" />
+        <ThemeProvider storage={themeStorage}>
+          <Navigation />
+        </ThemeProvider>
       </KeyboardProvider>
     </GestureHandlerRootView>
+  );
+}
+
+function Navigation() {
+  return (
+    <NavigationContainer theme={navigationTheme(useTheme())}>
+      <RootStack />
+    </NavigationContainer>
   );
 }
 

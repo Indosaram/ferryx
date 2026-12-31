@@ -1,4 +1,5 @@
 import { act, renderHook } from "@testing-library/react-native";
+import { NavigationBar } from "expo-navigation-bar";
 import { setStatusBarStyle } from "expo-status-bar";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,6 +14,8 @@ import { createMemoryThemeStorage, type ThemeStorage } from "./storage";
 import { THEME_IMPORT_ERROR, ThemeProvider, useTheme } from "./ThemeProvider";
 
 jest.mock("expo-status-bar", () => ({ ...jest.requireActual("expo-status-bar"), setStatusBarStyle: jest.fn() }));
+
+jest.mock("expo-navigation-bar", () => ({ NavigationBar: { setStyle: jest.fn() } }));
 
 const names = Object.keys(COLOR_TOKENS) as (keyof typeof COLOR_TOKENS)[];
 const [nightfall, paper, vscode, broken, unknownColor] = sampleThemes.map(sample => sample.source) as [string, string, string, string, string];
@@ -119,6 +122,17 @@ test.each(["ios", "android"] as const)("on %s the status bar follows the theme, 
   expect(shown()).toBe("dark");
   await act(() => void result.current.theme.importTheme(nightfall));
   expect(shown()).toBe("light");
+  platform.restore();
+});
+
+test("Android's navigation bar takes the app's appearance when it differs from the system's", async () => {
+  const platform = jest.replaceProperty(Platform, "OS", "android");
+  const setStyle = jest.mocked(NavigationBar.setStyle);
+  const { result } = await openTheme();
+  await act(() => result.current.setMode("light"));
+  expect(setStyle).toHaveBeenLastCalledWith("light");
+  await act(() => void result.current.importTheme(nightfall));
+  expect(setStyle).toHaveBeenLastCalledWith("dark");
   platform.restore();
 });
 

@@ -41,11 +41,17 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
     );
   }
   return (
-    <View style={{ paddingBottom: Platform.OS === "ios" ? Math.max(insets.bottom, space.l) : insets.bottom + space.l }}>
+    <View style={{ paddingBottom: bottomPadding(insets.bottom) }}>
       {head}
       {children}
     </View>
   );
+}
+
+/** The iPhone sheet already ends above the home indicator: padding for it again leaves an empty band. */
+function bottomPadding(inset: number): number {
+  if (Platform.OS !== "ios") return inset + space.l;
+  return Platform.isPad || inset === 0 ? space.l : 0;
 }
 
 const styles = StyleSheet.create({

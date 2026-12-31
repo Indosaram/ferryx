@@ -32,14 +32,15 @@ function statusBar(scheme: Theme["scheme"]): NativeStackNavigationOptions {
 
 /**
  * Screen options of every native stack. Headers, transitions, the iOS back swipe and Android's back
- * gesture stay the platform's own; with reduced motion a screen fades instead of sliding.
+ * gesture stay the platform's own. With reduced motion nothing slides: iOS fades, and Android, whose
+ * fade looks like its default transition, cuts.
  */
 export function useStackOptions(): NativeStackNavigationOptions {
   const { colors, scheme } = useTheme();
   const reduced = useReducedMotion();
   return {
     ...statusBar(scheme),
-    animation: reduced ? "fade" : "default",
+    animation: reduced ? (Platform.OS === "android" ? "none" : "fade") : "default",
     contentStyle: { backgroundColor: colors.screen },
     headerBackButtonDisplayMode: "minimal",
     headerShadowVisible: false,
@@ -56,10 +57,11 @@ export const largeTitle: NativeStackNavigationOptions = { headerLargeTitleEnable
  */
 export function useSheetOptions(): (options?: { detents?: number[] }) => NativeStackNavigationOptions {
   const { colors, scheme } = useTheme();
+  const reduced = useReducedMotion();
   return ({ detents } = {}) => ({
     ...statusBar(scheme),
     presentation: "formSheet",
-    animation: "default",
+    animation: reduced && Platform.OS === "android" ? "none" : "default",
     headerShown: false,
     sheetAllowedDetents: detents ?? "fitToContents",
     sheetGrabberVisible: true,
