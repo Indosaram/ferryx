@@ -171,8 +171,11 @@ pub extern "C" fn ferryx_car_live_start(
     .unwrap_or_else(|_| panic_error_c_string())
 }
 
+/// # Safety
+/// `session_id` is null or a NUL-terminated string, and `pcm` is null or points to `len` readable
+/// bytes, both for the duration of the call.
 #[no_mangle]
-pub extern "C" fn ferryx_car_live_push_pcm(
+pub unsafe extern "C" fn ferryx_car_live_push_pcm(
     session_id: *const c_char,
     pcm: *const u8,
     len: usize,
@@ -225,8 +228,10 @@ pub extern "C" fn ferryx_car_live_stop(session_id: *const c_char) -> i32 {
     .unwrap_or(-1)
 }
 
+/// # Safety
+/// `ptr` is null or a string one of these functions returned that has not been freed yet.
 #[no_mangle]
-pub extern "C" fn ferryx_car_free_string(ptr: *mut c_char) {
+pub unsafe extern "C" fn ferryx_car_free_string(ptr: *mut c_char) {
     if ptr.is_null() {
         return;
     }
