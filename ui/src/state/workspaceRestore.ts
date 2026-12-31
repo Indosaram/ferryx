@@ -16,6 +16,7 @@ import { defaultTauriTransport } from "../lib/terminalTransport/tauriTransport";
 import { isTerminalTab, type PersistedWorkspaceSession } from "../lib/types";
 import { switchDebug } from "../lib/switchDebug";
 import { getHmrWorkspaceState } from "./hmrWorkspaceState";
+import { recallLayoutRecords } from "./layoutMemories";
 import { recallPublished } from "./layoutSync";
 import { getWorkspaceSnapshot, setSavedSessionUnread, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import type { WorkspaceState } from "./workspaceStore";
@@ -201,7 +202,10 @@ export function prepareDiskRestoredState(
 /** How long a closed window's panes wait for one owner's answer. */
 export const OWNER_ANSWER_TIMEOUT_MS = 10_000;
 
-/** One workspace of a saved session, read against what the daemon runs now. */
+/**
+ * One workspace of a saved session, read against what the daemon runs now. The file can be another
+ * window's: its unsent layout edits belong to that window's layout and are not taken in here.
+ */
 export async function readSavedWorkspace(workspaceId: string, saved: PersistedWorkspaceSession): Promise<WorkspaceState | null> {
   recallPublished(saved);
   const [live, hostBootMs] = await Promise.all([
@@ -232,7 +236,7 @@ export async function preloadWorkspaceSnapshots(
     }
     return;
   }
-  recallPublished(persistedSession);
+  recallLayoutRecords(persistedSession);
   const [liveBackendIds, hostBootMs] = await Promise.all([
     Promise.resolve().then(() => listLiveBackendSessionIdsFn()).catch((error: unknown) => {
       // Inventory failure is uncertainty, not loss of the persisted identity. Loading
@@ -395,7 +399,7 @@ export function useWorkspaceRestore({
           });
           return;
         }
-        recallPublished(session);
+        recallLayoutRecords(session);
 
         const [liveBackendIds, hostBootMs] = await Promise.all([
           Promise.resolve().then(() => listLiveBackendSessionIdsFn()).catch((error: unknown) => {

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "r
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
 import { isAgentReplacement } from "../lib/agentResume";
 import { extractBrowserErrorCode, navigateBrowser } from "../lib/browserTauri";
+import { withUnavailableProjects } from "../lib/effectiveProjects";
 import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
 import { mapLimit } from "../lib/mapLimit";
 import { isPaneEnded, NO_RECORD_REASON, onPaneContinuityGained, OWNER_ENDED_REASON, paneContinuitySupport, recordedEnd } from "../lib/paneContinuity";
@@ -17,6 +18,7 @@ import type { AgentProviderSession, PaneContinuity, RegisteredProject, TerminalS
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
   applySharedLayout,
+  canShowSharedTab,
   deepEqualJson,
   createLayoutSyncLoop,
   createLeafSessionResolver,
@@ -28,13 +30,13 @@ import {
   leafAgentIdentity,
   sessionsShownAt,
   settledWithin,
+  takenUp,
   toSharedLayout,
   unshownSharedTabs,
   withoutLost,
   withUnshownTabs,
   wireWorktreeKey,
   worktreeLayoutKey,
-  type LayoutSyncMemory,
   type LayoutSyncTransport,
   type OwnerSessionList,
   type SharedLayout,
@@ -44,6 +46,19 @@ import {
   notePublished,
   publishedFor,
 } from "./layoutSync";
+import {
+  forgetWorkspace,
+  getLayoutMemory,
+  getLayoutStart,
+  layoutDocumentAt,
+  requestLayoutSave,
+  runDocumentLoop,
+  setLayoutStart,
+  takeLateAnswer,
+  updateLayoutMemory,
+  type DocumentLoop,
+  type LayoutMemory,
+} from "./layoutMemories";
 import { remoteHostStore } from "./remoteHostStore";
 import { createStandaloneFollow } from "./standaloneFollow";
 import { isWorkspaceUnread } from "./workspaceRestore";
@@ -215,7 +230,10 @@ async function missingPairedPane(
 
 export type UseLayoutSyncOptions = {
   project: RegisteredProject;
-  /** Every registered project; what is remembered about one that left the list is dropped. */
+  /**
+   * Every registered project; what is remembered about one that left the list is dropped, unless a
+   * placeholder stands for it. Omitted while the list is not complete.
+   */
   projects?: readonly RegisteredProject[];
   state: WorkspaceState;
   /**
@@ -284,20 +302,12 @@ export function useLayoutSync({
   const orderRef = useRef<string[]>([]);
   const prevLayoutRef = useRef<WorkspaceState["layout"] | null>(null);
   const prevIdsRef = useRef<Map<string, string>>(new Map());
-  // What each document's last loop knew, so switching away and back loses no edit it had not sent.
-  const memoriesRef = useRef<Map<string, { workspaceId: string; memory: LayoutSyncMemory }>>(new Map());
   const loopRef = useRef<ReturnType<typeof createLayoutSyncLoop> | null>(null);
-  // What this window first showed of each worktree whose loop has not run yet: the person can edit
-  // it long before the project is registered, and the first loop's edits count from here.
-  const startsRef = useRef<Map<string, {
-    workspaceId: string;
-    first: WorkspaceState;
-    /** As last seen on screen. */
-    last: WorkspaceState;
-    /** What each time off the screen made of it (see `withoutLost`). */
-    parked: [before: WorkspaceState, after: WorkspaceState][];
-  }>>(new Map());
   const shownStartRef = useRef<string | null>(null);
+  // What the stored memory of a document without a loop was last compared with.
+  const comparedRef = useRef<(Pick<WorkspaceState, "layout" | "sessions"> & { documentKey: string }) | null>(null);
+  // The layout the running loop knows; one saved before the loop read it is saved once more after.
+  const readLayoutRef = useRef<WorkspaceState["layout"] | null>(null);
 
   const paired = project.target?.kind === "pairedDaemon" ? project : null;
   const isPaired = paired !== null;
@@ -362,14 +372,24 @@ export function useLayoutSync({
       layout.activeTabId,
     ), [contentRoot, isPaired, pairedHostBackends]);
 
+  /** Puts what `memory` says about the document beside the layout on screen. */
+  const showMemory = useCallback((memory: LayoutMemory | null) => {
+    orderRef.current = memory?.mine.map((tab) => tab.id) ?? [];
+    unshownRef.current = memory?.unshown.filter(({ tab }) => !canShowSharedTab(tab, { workspaceRoot: contentRoot, workspaceId })) ?? [];
+    followRef.current = createStandaloneFollow();
+  }, [contentRoot, workspaceId]);
+
   const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
   const documentKey = JSON.stringify([workspaceId, hostId, remoteWorkspaceId, wireKey]);
 
   // By path: the document's key changes when the first listing names the worktree.
   const startKey = JSON.stringify([workspaceId, localWorktreePath]);
 
-  // Depends on neither registration nor restore: the saved panes are on screen before both. An
-  // empty layout is no start, as the saved one can follow it.
+  // The person can edit a layout long before its project is registered, and while its machine is
+  // offline. What a first loop's edits count from is kept here; where a loop ran before, also
+  // before a restart, its memory is kept in step instead. Depends on neither registration nor
+  // restore: the saved panes are on screen before both. An empty layout is no start, as the saved
+  // one can follow it.
   useEffect(() => {
     const live = stateRef.current;
     const isReturning = shownStartRef.current !== startKey;
@@ -377,7 +397,22 @@ export function useLayoutSync({
     if (live.workspaceId !== undefined && live.workspaceId !== workspaceId) return;
     if (localWorktreePath !== null && live.activeWorktreePath !== localWorktreePath) return;
     const isEmpty = live.layout.tabs.length === 0;
-    const start = startsRef.current.get(startKey);
+    const start = getLayoutStart(workspaceId, localWorktreePath);
+    const documentId = loopRef.current ? null : layoutDocumentAt(workspaceId, localWorktreePath);
+    const held = documentId && getLayoutMemory(documentId);
+    if (documentId && held) {
+      setLayoutStart(workspaceId, localWorktreePath, null);
+      if (isEmpty && isWorkspaceUnread(workspaceId)) return;
+      const compared = comparedRef.current;
+      if (compared?.documentKey !== documentKey || held.isRecalled) showMemory(held.memory);
+      else if (compared.layout === live.layout && compared.sessions === live.sessions) return;
+      comparedRef.current = { documentKey, layout: live.layout, sessions: live.sessions };
+      updateLayoutMemory(documentId, {
+        ...takenUp(held.memory, readShared(live.layout, live.sessions), held.isRecalled),
+        unshown: unshownRef.current,
+      });
+      return;
+    }
     if (start) {
       if (isReturning) {
         if (isEmpty) return;
@@ -385,9 +420,9 @@ export function useLayoutSync({
       }
       start.last = live;
       // The saved layout was never read and comes now: what was opened and closed before is not its start.
-      if (isEmpty && isWorkspaceUnread(workspaceId)) startsRef.current.delete(startKey);
-    } else if (!isEmpty && !loopRef.current && !memoriesRef.current.has(documentKey)) {
-      startsRef.current.set(startKey, { workspaceId, first: live, last: live, parked: [] });
+      if (isEmpty && isWorkspaceUnread(workspaceId)) setLayoutStart(workspaceId, localWorktreePath, null);
+    } else if (!isEmpty && !loopRef.current) {
+      setLayoutStart(workspaceId, localWorktreePath, { first: live, last: live, parked: [] });
     }
     shownStartRef.current = startKey;
   });
@@ -395,6 +430,18 @@ export function useLayoutSync({
   useEffect(() => {
     if (!enabled) return;
     if (isPaired && (!adapter || !remoteWorkspaceId)) return;
+    const documentId = { workspaceId, worktreeKey: wireKey };
+    const held = getLayoutMemory(documentId);
+    // What the owner's list last said, and what it had said when it last answered for this document.
+    let listedEpoch: string | null = null;
+    let daemonEpoch = held?.memory.daemonEpoch ?? null;
+    let isAnswered = false;
+    const noteEpochs = (epochs: (string | null | undefined)[]) => {
+      const [epoch, ...others] = new Set(epochs);
+      listedEpoch = others.length === 0 ? epoch ?? null : null;
+      // The first document is asked for before the first list.
+      if (isAnswered) daemonEpoch ??= listedEpoch;
+    };
     const owner = adapter && remoteWorkspaceId && isPaired
       ? pairedTransport(adapter, remoteWorkspaceId, wireKey)
       : layoutSyncHostTransport(workspaceId, wireKey);
@@ -406,20 +453,24 @@ export function useLayoutSync({
     const transport: LayoutSyncTransport = {
       get: async (afterRevision) => {
         const doc = await owner.get(afterRevision);
+        if (doc && doc.revision > 0) {
+          daemonEpoch = listedEpoch;
+          isAnswered = true;
+        }
         if (doc && afterRevision === null) await shellsOpened();
         return doc;
       },
       put: async (baseRevision, tabs) => {
         const result = await owner.put(baseRevision, tabs);
+        daemonEpoch = listedEpoch;
+        isAnswered = true;
         // Another edit was sent meanwhile: this answer is the first document then.
         if (result.conflict && baseRevision === 0) await shellsOpened();
         return result;
       },
     };
-    const resume = memoriesRef.current.get(documentKey)?.memory;
-    orderRef.current = resume?.mine.map((tab) => tab.id) ?? [];
-    unshownRef.current = [];
-    followRef.current = createStandaloneFollow();
+    showMemory(held?.memory ?? null);
+    comparedRef.current = null;
     // Every async continuation below runs after this effect may have been torn down by a
     // workspace switch, a worktree switch or unmount; none of them may dispatch then.
     let cancelled = false;
@@ -742,6 +793,7 @@ export function useLayoutSync({
       const started = Date.now();
       if (!isPaired) {
         const listed = await listTerminalInventory();
+        noteEpochs(listed.filter((row) => row.running !== false && !isPairedProxySessionId(row.sessionId)).map((row) => row.daemonEpoch));
         const worktrees = stateRef.current.worktrees.map((worktree) => worktree.path);
         const rows = ownerLayoutSessions(listed.map((row) => ({
           target: { sessionId: row.sessionId }, cwd: row.worktreePath ?? "", running: row.running !== false,
@@ -764,6 +816,7 @@ export function useLayoutSync({
       }
       if (!adapter || !remoteWorkspaceId) return null;
       const listed = await adapter.sessions(remoteWorkspaceId);
+      noteEpochs(listed.sessions.filter((row) => row.running).map((row) => row.target.daemonEpoch));
       const worktrees = stateRef.current.worktrees.map((worktree) => worktree.path);
       const rows = ownerLayoutSessions(listed.sessions, wireKey ?? "", project.repoRoot, localWorktreePath, worktrees)
         .map((row, index) => ({
@@ -904,18 +957,31 @@ export function useLayoutSync({
       }
     };
 
-    const start = startsRef.current.get(startKey);
-    startsRef.current.delete(startKey);
+    const start = getLayoutStart(workspaceId, localWorktreePath);
+    setLayoutStart(workspaceId, localWorktreePath, null);
     const now = stateRef.current;
     const isEdited = start && (start.first.layout !== now.layout || start.first.sessions !== now.sessions);
     // It came back without any tab.
     if (start && shownStartRef.current !== startKey) start.parked.push([start.last, now]);
     const shared = ({ layout, sessions }: WorkspaceState) => readShared(layout, sessions);
+    let owesSave = false;
+    let leftUnshown: UnshownSharedTab[] | null = null;
+    const running: DocumentLoop = {
+      memory: () => ({ ...loop.memory(), unshown: leftUnshown ?? unshownRef.current, daemonEpoch }),
+      localChanged: () => loop.localChanged(),
+      onSave: (saved) => {
+        owesSave ||= saved.activeWorktreePath === localWorktreePath && saved.layout !== readLayoutRef.current;
+      },
+    };
     const loop = createLayoutSyncLoop({
-      resume,
+      resume: held?.memory,
       published: publishedFor(workspaceId, wireKey ?? ""),
       onDocument: (doc) => notePublished(workspaceId, wireKey ?? "", doc),
-      start: isEdited
+      onPut: () => {
+        if (cancelled) takeLateAnswer(documentId, running);
+        requestLayoutSave(workspaceId);
+      },
+      start: held ? (held.isRecalled && stillCurrent() ? shared(now) : undefined) : isEdited
         ? start.parked.reduce((tabs, [before, after]) => withoutLost(tabs, shared(before), shared(after)), shared(start.first))
         : undefined,
       transport,
@@ -934,7 +1000,13 @@ export function useLayoutSync({
       },
       ...(isPaired ? { canSeed } : {}),
       placesTabless: () => wireKey !== undefined && (isPaired ? canSeed() === true : isLocal),
-      readLocal: () => (stillCurrent() ? localTabs() : null),
+      readLocal: () => {
+        if (!stillCurrent()) return null;
+        readLayoutRef.current = stateRef.current.layout;
+        if (owesSave) requestLayoutSave(workspaceId);
+        owesSave = false;
+        return localTabs();
+      },
       applyRemote,
       onPublished: (doc) => {
         orderRef.current = doc.tabs.map((tab) => tab.id);
@@ -946,6 +1018,7 @@ export function useLayoutSync({
       debounceMs,
     });
     loopRef.current = loop;
+    const leave = runDocumentLoop(documentId, localWorktreePath, running);
     snapshotRef.current = JSON.stringify(readShared(stateRef.current.layout, stateRef.current.sessions));
     prevLayoutRef.current = stateRef.current.layout;
     recordPublishedIds(stateRef.current.sessions, prevIdsRef.current);
@@ -974,21 +1047,22 @@ export function useLayoutSync({
       prevLayoutRef.current = null;
       prevIdsRef.current.clear();
       loop.stop();
-      memoriesRef.current.set(documentKey, { workspaceId, memory: loop.memory() });
+      leftUnshown = unshownRef.current;
+      leave();
     };
-  }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, readShared, project.repoRoot, contentRoot, documentKey, startKey, hostId, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
+  }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, readShared, showMemory, project.repoRoot, contentRoot, documentKey, startKey, hostId, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
 
-  // Runs after the cleanup above, so the memory of a project removed while shown goes too.
+  // Runs after the cleanup above, so the memory of a project removed while shown goes too. One that
+  // was never listed keeps its saved memory: it can enter the list later, with its saved layout.
+  const knownProjectsRef = useRef<readonly RegisteredProject[]>([]);
   useEffect(() => {
     if (!projects) return;
-    for (const [key, { workspaceId: remembered }] of memoriesRef.current) {
-      if (!projects.some((item) => item.workspaceId === remembered)) memoriesRef.current.delete(key);
-    }
-    for (const [key, { workspaceId: started }] of startsRef.current) {
-      if (!projects.some((item) => item.workspaceId === started)) startsRef.current.delete(key);
-    }
+    const known = withUnavailableProjects(knownProjectsRef.current, projects);
+    const isKnown = (id: string) => known.some((item) => item.workspaceId === id);
+    for (const { workspaceId: before } of knownProjectsRef.current) if (!isKnown(before)) forgetWorkspace(before);
+    knownProjectsRef.current = known;
     for (const [proxy, { workspaceId: adoptedIn }] of adoptedOwnersRef.current) {
-      if (!projects.some((item) => item.workspaceId === adoptedIn)) adoptedOwnersRef.current.delete(proxy);
+      if (!isKnown(adoptedIn)) adoptedOwnersRef.current.delete(proxy);
     }
   }, [projects, workspaceId]);
 
@@ -1023,7 +1097,10 @@ export function useLayoutSync({
     prevLayoutRef.current = state.layout;
     recordPublishedIds(state.sessions, prevIdsRef.current);
     const key = JSON.stringify(readShared(state.layout, state.sessions));
-    if (key === snapshotRef.current) return;
+    if (key === snapshotRef.current) {
+      readLayoutRef.current = state.layout;
+      return;
+    }
     snapshotRef.current = key;
     loop.localChanged();
   }, [state.layout, state.sessions, readShared, proxyOwnersVersion]);

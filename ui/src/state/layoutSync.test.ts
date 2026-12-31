@@ -15,6 +15,7 @@ import {
   type PersistedWorkspaceSession,
 } from "../lib/types";
 import { createLayoutState, layoutReducer } from "./layout";
+import { captureLayoutRecords, withLayoutRecords } from "./layoutMemories";
 import {
   applySharedLayout,
   applySharedLayoutToState,
@@ -29,7 +30,6 @@ import {
   publishPersistedLayouts,
   recallPublished,
   settledWithin,
-  withPublished,
   sharedFileRelPath,
   toRevision,
   toSharedLayout,
@@ -2210,6 +2210,8 @@ describe("a window that starts with panes against an existing document", () => {
 describe("the published content saved with a session", () => {
   const sessionOf = (workspaces: Record<string, object>) =>
     ({ version: 3, timestamp: 0, activeWorkspaceId: "", workspaces }) as unknown as PersistedWorkspaceSession;
+  const saved = (session: PersistedWorkspaceSession, workspaceId: string) => withLayoutRecords(session, workspaceId,
+    captureLayoutRecords(workspaceId, { worktrees: [], activeWorktreePath: null, sessions: {}, layout: createLayoutState() }));
   const doc: SharedLayout = {
     ...emptyDoc(7),
     tabs: [
@@ -2221,7 +2223,7 @@ describe("the published content saved with a session", () => {
 
   it("is written with its workspace and read back after a restart", () => {
     notePublished("published-noted", "main", doc);
-    const written = JSON.parse(JSON.stringify(withPublished(sessionOf({ "published-noted": {} })))) as PersistedWorkspaceSession;
+    const written = JSON.parse(JSON.stringify(saved(sessionOf({ "published-noted": {} }), "published-noted"))) as PersistedWorkspaceSession;
     expect(written.workspaces["published-noted"]).toEqual({ sharedContent: { main: record } });
 
     recallPublished(sessionOf({ "published-read": written.workspaces["published-noted"] }));
@@ -2233,7 +2235,14 @@ describe("the published content saved with a session", () => {
     recallPublished(old);
     expect(publishedFor("published-old", "main")).toBeUndefined();
     expect(publishedFor("published-broken", "main")).toBeUndefined();
-    expect(withPublished(old)).toEqual(old);
+    expect(saved(saved(old, "published-old"), "published-broken")).toEqual(old);
+  });
+
+  it("is left as the file has it for a workspace whose layout was not saved", () => {
+    notePublished("published-saved", "main", doc);
+    notePublished("published-other", "main", { ...doc, revision: 8 });
+    const stored = { "published-saved": {}, "published-other": { sharedContent: { main: record } } };
+    expect(saved(sessionOf(stored), "published-saved").workspaces).toEqual({ ...stored, "published-saved": { sharedContent: { main: record } } });
   });
 });
 

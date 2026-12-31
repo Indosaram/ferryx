@@ -4456,6 +4456,69 @@ describe("App project workspace flow", () => {
     expect(native.saveSession).toHaveBeenCalledTimes(saves);
   });
 
+  /** A document no loop of the App reads, so only this test changes what is known about it. */
+  const layoutMemoryAt = async (workspaceId: string) => {
+    const { runDocumentLoop } = await import("./state/layoutMemories");
+    let revision = 1;
+    // Without a path: a worktree that is in no listing is not saved.
+    const leave = runDocumentLoop({ workspaceId, worktreeKey: "wt:elsewhere" }, null, {
+      memory: () => ({
+        known: { workspaceId, worktreeKey: "wt:elsewhere", revision, tabs: [] }, seen: [], unanswered: [], mine: [],
+        doubted: new Set(), named: new Set(), unshown: [], daemonEpoch: null,
+      }),
+      localChanged: () => {},
+    });
+    return { leave, become: (next: number) => { revision = next; } };
+  };
+  const savedRevision = (workspaceId: string) =>
+    native.saveSession.mock.lastCall?.[0].workspaces[workspaceId]?.layoutMemory?.["wt:elsewhere"]?.known.revision;
+
+  it("saves the unsent layout edits as they were when the save was asked for", async () => {
+    native.registerProject.mockResolvedValue({ workspaceId: "default", repoRoot: "/repo/main" });
+    const { flushCloseGuards } = await import("./lib/updater");
+    const memory = await layoutMemoryAt("default");
+    render(<App />);
+    await act(async () => { await flushCloseGuards(); });
+
+    let finishSave!: () => void;
+    native.saveSession.mockClear();
+    native.saveSession.mockImplementationOnce(() => new Promise<void>((resolve) => { finishSave = resolve; }));
+    let saves!: Promise<unknown>;
+    await act(async () => {
+      memory.become(2);
+      const first = flushCloseGuards();
+      await waitFor(() => expect(native.saveSession).toHaveBeenCalledTimes(1));
+      memory.become(3);
+      saves = Promise.all([first, flushCloseGuards()]);
+      memory.become(4);
+      finishSave();
+      await saves;
+    });
+    expect(savedRevision("default")).toBe(3);
+    memory.leave();
+  });
+
+  it("saves the unsent layout edits of a parked project without opening it next", async () => {
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([
+      { workspaceId: "default", repoRoot: "/repo/main" }, { workspaceId: "parked", repoRoot: "/repo/parked" },
+    ]));
+    native.registerProject.mockImplementation(async ({ workspaceId, repoPath }: { workspaceId: string; repoPath: string }) => ({ workspaceId, repoRoot: repoPath }));
+    const { flushCloseGuards } = await import("./lib/updater");
+    const { requestLayoutSave } = await import("./state/layoutMemories");
+    render(<App />);
+    await act(async () => { await flushCloseGuards(); });
+    const memory = await layoutMemoryAt("parked");
+    setWorkspaceSnapshot("parked", {
+      workspaceId: "parked", activeWorktreePath: "/repo/parked", sessions: {},
+      layout: createLayoutState([{ id: "mail", kind: "mail", label: "Mail", sessionId: "" }]),
+      worktrees: [{ path: "/repo/parked", head: "", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null }],
+    });
+    act(() => requestLayoutSave("parked"));
+    await waitFor(() => expect(savedRevision("parked")).toBe(1));
+    expect(native.saveSession.mock.lastCall?.[0].activeWorkspaceId).toBe("default");
+    memory.leave();
+  });
+
   it("conditionally mounts SettingsDialog and CommandPalette only when open", () => {
     native.registerProject.mockResolvedValue({ workspaceId: "default", repoRoot: "." });
     render(<App />);
@@ -4754,6 +4817,35 @@ describe("App project workspace flow", () => {
         warn.mockRestore();
       }
     });
+
+  it("saves a taken-over project that another window added with its git data and host", async () => {
+    const { discard } = await waitingFile({ other: "kept", there: "on-machine" }, false);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      render(<App />);
+      await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-gone", ["there"]));
+      native.listTerminalSessions.mockResolvedValue([{ sessionId: "on-machine", worktreePath: "/repo/main", running: true }]);
+      const added = { workspaceId: "there", repoRoot: "/repo/main", gitRemote: "git@example.test:there.git", hostLabel: "There" };
+      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([...["default", "other"].map((workspaceId) => ({ workspaceId, repoRoot: "/repo/main" })), added]));
+      native.saveSession.mockClear();
+      const shorten = discard.getMockImplementation() as (label: string, keep?: string[]) => Promise<void>;
+      const settled = new Promise<void>((resolve) => {
+        discard.mockImplementation(async (label: string, keep?: string[]) => {
+          await shorten(label, keep);
+          if (!keep) resolve();
+        });
+      });
+      act(() => { window.dispatchEvent(new Event("focus")); });
+      // Nothing renders before this ends, so the save cannot read a list that a render brought up to date.
+      await act(() => settled);
+      const [first] = native.saveSession.mock.calls.flatMap(([session]) => session.workspaces.there ?? []);
+      expect(first).toMatchObject({ gitRemote: added.gitRemote, hostLabel: added.hostLabel });
+    } finally {
+      cleanup();
+      clearWorkspaceSnapshot();
+      warn.mockRestore();
+    }
+  });
 
   it("neither loses nor doubles a pane when the app quit after saving it but before shortening the file", async () => {
     const { discard, stored, listMachineProject } = await waitingFile({ other: "kept", there: "on-machine" }, true);
@@ -7762,6 +7854,32 @@ describe("App project workspace flow", () => {
       await waitFor(() => expect(shown()).toEqual(["beta", PAIRED_ALPHA]), settled);
       shutdown();
       expect(storedProjectIds(b)).toEqual(["beta", PAIRED_ALPHA]);
+    });
+
+    it("saves the unsent layout edits of a paired project whose machine went offline", async () => {
+      hostProjects.mockResolvedValue(HOST_A_PROJECTS);
+      const { b } = await syncBothMachines();
+      const { requestLayoutSave } = await import("./state/layoutMemories");
+      await boot(b);
+      await act(async () => { remoteHostStore.setState(pairedHostState); });
+      await waitFor(() => expect(shown()).toContain(PAIRED_ALPHA), settled);
+      const memory = await layoutMemoryAt(PAIRED_ALPHA);
+      setWorkspaceSnapshot(PAIRED_ALPHA, {
+        workspaceId: PAIRED_ALPHA, activeWorktreePath: "/repo/alpha", sessions: {},
+        layout: createLayoutState([{ id: "mail", kind: "mail", label: "Mail", sessionId: "" }]),
+        worktrees: [{ path: "/repo/alpha", head: "", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null }],
+      });
+
+      await act(async () => { remoteHostStore.setState((state) => ({ ...state, hosts: {} })); });
+      await waitFor(() => expect(shown()).toContain("account:m-a/alpha"), settled);
+      expect(shown()).not.toContain(PAIRED_ALPHA);
+      act(() => requestLayoutSave(PAIRED_ALPHA));
+      await waitFor(() => expect(savedRevision(PAIRED_ALPHA)).toBe(1), settled);
+      expect(native.saveSession.mock.lastCall?.[0].workspaces[PAIRED_ALPHA]).toMatchObject({
+        repoRoot: "/repo/alpha", remoteWorkspaceId: "alpha", target: { kind: "pairedDaemon", hostId: PAIRED_HOST_ID },
+      });
+      memory.leave();
+      clearWorkspaceSnapshot(PAIRED_ALPHA);
     });
 
     it("a local ssh:* project whose machine was forgotten during importLocal backfills once when the machine returns and stays removed after delete", async () => {

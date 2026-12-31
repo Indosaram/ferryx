@@ -1,4 +1,5 @@
 import { setHmrWorkspaceState } from "./hmrWorkspaceState";
+import { noteLayoutRemoval } from "./layoutMemories";
 import { getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import { workspaceReducer, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
 
@@ -36,6 +37,7 @@ export function createOwnedWorkspaceAccess(
       if (next === snapshot) return;
       setWorkspaceSnapshot(ownerWorkspaceId, next);
       setHmrWorkspaceState(ownerWorkspaceId, next);
+      noteLayoutRemoval(action, ownerWorkspaceId, snapshot, next);
     },
   };
 }

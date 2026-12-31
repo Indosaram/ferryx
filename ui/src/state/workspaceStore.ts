@@ -109,6 +109,7 @@ import type {
   Worktree,
   WorktreeIdentity,
 } from "../lib/types";
+import { noteLayoutRemoval } from "./layoutMemories";
 import { settledWithin } from "./layoutSync";
 import { createLayoutState, createTabForPaneContent, getFocusedGroupId, getGroupForTab, getTabsForGroup, layoutReducer, pruneTabWithoutSessions } from "./layout";
 import { collectLeafIds, type PaneDirection, type PaneView, type ResolvedSeam } from "./paneTree";
@@ -1856,6 +1857,7 @@ function useWorkspaceStoreCore({
           setHmrWorkspaceState(owningWorkspaceId, nextState);
           setWorkspaceSnapshot(owningWorkspaceId, nextState);
           workspaceStateStore.setState(nextState);
+          noteLayoutRemoval(preparedAction, owningWorkspaceId, previous, nextState);
         }
 
         if (action.type === "ACTIVATE_TAB" || action.type === "FOCUS_PANE" || action.type === "SELECT_WORKTREE") {
@@ -1888,6 +1890,7 @@ function useWorkspaceStoreCore({
     const next = workspaceReducer(snapshot, action);
     setWorkspaceSnapshot(owner, next);
     setHmrWorkspaceState(owner, next);
+    noteLayoutRemoval(action, owner, snapshot, next);
   }, [dispatch]);
 
   useLayoutEffect(() => {

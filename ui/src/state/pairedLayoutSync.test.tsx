@@ -32,6 +32,7 @@ import { createLayoutState, layoutReducer } from "./layout";
 import type { SharedTab } from "./layoutSync";
 import { remoteHostKey, remoteHostStore } from "./remoteHostStore";
 import { useLayoutSync, usePairedLayoutAdapter } from "./useLayoutSync";
+import { clearWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import { workspaceReducer, type WorkspaceState } from "./workspaceStore";
 
 const REPO_ROOT = "/home/test/app";
@@ -269,6 +270,7 @@ it("gives a phone's terminal its tab without an announcement, also once the owne
   expect(one.tabs()).toEqual(["near", "tab:owner-pty-phone"]);
 
   cleanup();
+  clearWorkspaceSnapshot();
   resetPaneContinuitySupport();
   ownerMachine({ running, tabs, restoresPanes: false }).tabless.add("pty-phone");
   const two = desktop({ near: paneOf("pty-1") });

@@ -2071,7 +2071,7 @@ describe("persistedSessionFingerprint", () => {
     expect(persistedSessionFingerprint(relabelled)).not.toBe(persistedSessionFingerprint(first));
   });
 
-  it("stays stable across shallow withPublished wrappers and detects sharedContent or top-level changes", () => {
+  it("stays stable across shallow withLayoutRecords wrappers and detects sharedContent or top-level changes", () => {
     const first = serializeWorkspaceState("default", "/workspace/main", workspaceState());
     const wrappedOnce = {
       ...first,

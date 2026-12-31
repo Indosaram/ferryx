@@ -300,7 +300,7 @@ import { groupProjects } from "./lib/projectGrouping";
 import { useAccountProjects } from "./lib/useAccountProjects";
 import { markSessionsKeptOnRemove, type SessionsKeptEntry } from "./lib/sessionsKeptOnRemove";
 import { accountSidebarCacheIsSource } from "./lib/accountSidebarSync";
-import { isAccountPlaceholderWorkspaceId, releaseEffectiveProjects, setEffectiveProjects } from "./lib/effectiveProjects";
+import { isAccountPlaceholderWorkspaceId, releaseEffectiveProjects, setEffectiveProjects, withUnavailableProjects } from "./lib/effectiveProjects";
 import { getStoredAccount } from "./remote/accountSession";
 import { scheduleAgentAutoResume, startAgentAutoResumeWatcher } from "./lib/agentAutoResume";
 import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON, setSessionRebindHandler, setSessionSleeping } from "./lib/sessionLifecycle";
@@ -377,7 +377,8 @@ import { describeLadderRow, listShortcutTargets, type ShortcutTarget } from "./s
 import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { useUnsavedPanes } from "./state/useUnsavedPanes";
-import { publishPersistedLayouts, withPublished } from "./state/layoutSync";
+import { captureLayoutRecords, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
+import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees, readyPairedHost } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
@@ -1883,6 +1884,12 @@ function WorkspaceApp({
 
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
+  /** The projects whose layout is saved: a listed one stays while only a placeholder stands for it. */
+  const savedProjectsRef = useRef(projects);
+  savedProjectsRef.current = membershipProjects !== null
+    ? withUnavailableProjects(savedProjectsRef.current, projects)
+    // Before the document has been resolved once, the list lacks projects nobody removed.
+    : [...projects, ...savedProjectsRef.current.filter((saved) => !projects.some((project) => project.workspaceId === saved.workspaceId))];
   const activeProjectRef = useRef(activeProject);
   activeProjectRef.current = activeProject;
 
@@ -2818,7 +2825,8 @@ function WorkspaceApp({
       },
     ).catch((error) => console.error("Layout sync publish failed:", error));
   }, [stateRef]);
-  const persistSessionStrict = useCallback((workspaceId: string, repoRoot: string, currentState: WorkspaceState, current?: () => boolean) => {
+  const persistSessionStrict = useCallback((workspaceId: string, repoRoot: string, currentState: WorkspaceState, current?: () => boolean, isShown = true) => {
+    const records = captureLayoutRecords(workspaceId, currentState);
     return enqueueStrictPersistence(saveChainRef, async () => {
         if (current && !current()) throw new Error("Recovery admission cancelled");
         let existing = cachedLoadedSessionRef.current;
@@ -2829,13 +2837,14 @@ function WorkspaceApp({
             throw error;
           });
         }
-        const session = withPublished(serializeWorkspaceState(
+        const session = withLayoutRecords(serializeWorkspaceState(
           workspaceId,
           repoRoot,
           currentState,
           existing,
-          projectsRef.current.find((project) => project.workspaceId === workspaceId),
-        ));
+          savedProjectsRef.current.find((project) => project.workspaceId === workspaceId),
+        ), workspaceId, records);
+        if (!isShown && existing) session.activeWorkspaceId = existing.activeWorkspaceId;
         if (current && !current()) throw new Error("Recovery admission cancelled");
         cachedLoadedSessionRef.current = session;
         const fingerprint = persistedSessionFingerprint(session);
@@ -2871,11 +2880,33 @@ function WorkspaceApp({
       return persistSessionStrict(workspaceId, project.repoRoot, snapshot, current);
     });
   }, [persistSessionStrict]);
-  const persistSession = useCallback((workspaceId: string, repoRoot: string, currentState: WorkspaceState) => {
-    return persistSessionStrict(workspaceId, repoRoot, currentState).catch((error) => {
+  const persistSession = useCallback((workspaceId: string, repoRoot: string, currentState: WorkspaceState, isShown = true) => {
+    return persistSessionStrict(workspaceId, repoRoot, currentState, undefined, isShown).catch((error) => {
       console.error("Failed to save workspace session:", error);
     });
   }, [persistSessionStrict]);
+
+  // A put, its answer and a pane closed in a parked layout change the saved records, not the layout shown.
+  useEffect(() => {
+    const timers = new Map<string, ReturnType<typeof setTimeout>>();
+    setLayoutSaver((workspaceId) => {
+      if (timers.has(workspaceId)) return;
+      timers.set(workspaceId, setTimeout(() => {
+        timers.delete(workspaceId);
+        const project = savedProjectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);
+        const shown = stateRef.current;
+        const isShown = (shown.workspaceId ?? activeProjectRef.current.workspaceId) === workspaceId;
+        const owned = isShown ? shown : getWorkspaceSnapshot(workspaceId);
+        // A saved layout that was not read yet must not be replaced.
+        if (!project || !owned || owned.worktrees.length === 0 || isWorkspaceUnread(workspaceId)) return;
+        void persistSession(workspaceId, project.repoRoot, owned, isShown);
+      }, 500));
+    });
+    return () => {
+      setLayoutSaver(undefined);
+      for (const timer of timers.values()) clearTimeout(timer);
+    };
+  }, [persistSession, stateRef]);
 
   // Layout sync: after a local layout change the host publishes it (300ms debounce) and every
   // window long-polls for remote changes. A remote document only reshapes this view.
@@ -2883,7 +2914,7 @@ function WorkspaceApp({
   const targetHostPlatform = useTargetHostPlatform(activeProject);
   useLayoutSync({
     project: activeProject,
-    projects,
+    projects: membershipProjects === null ? undefined : projects,
     state,
     getState: () => stateRef.current,
     dispatch: dispatchWorkspaceAction,
@@ -4240,7 +4271,7 @@ function WorkspaceApp({
     // project's persisted session, so save it under its own owner instead of
     // discarding the newest state of the project being left.
     if (owner !== activeProject.workspaceId) {
-      const outgoing = projectsRef.current.find((project) => project.workspaceId === owner);
+      const outgoing = savedProjectsRef.current.find((project) => project.workspaceId === owner);
       if (outgoing) void persistSession(owner, outgoing.repoRoot, stateRef.current);
       return;
     }
@@ -6472,6 +6503,7 @@ function WorkspaceApp({
           if (!projectsRef.current.some((candidate) => candidate.workspaceId === workspaceId)) {
             // Added in another window; the save below reads the list before the next render.
             projectsRef.current = [...projectsRef.current, owner];
+            savedProjectsRef.current = [...savedProjectsRef.current.filter((candidate) => candidate.workspaceId !== workspaceId), owner];
             addLocalProject(owner);
           }
           await persistSessionStrict(workspaceId, owner.repoRoot, getWorkspaceSnapshot(workspaceId)!);

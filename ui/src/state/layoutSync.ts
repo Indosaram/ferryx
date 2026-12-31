@@ -444,6 +444,11 @@ function rebuildStandaloneTab(sharedTab: SharedTab, options: ApplySharedLayoutOp
   return null;
 }
 
+/** Whether this window can show a document tab without a pane tree that it has no tab for. */
+export function canShowSharedTab(tab: SharedTab, options: ApplySharedLayoutOptions): boolean {
+  return rebuildStandaloneTab(tab, options) !== null;
+}
+
 /** `tab` showing what the document names, keeping its id and live objects; `null` when nothing applies. */
 function followContent(tab: WorkspaceTab, sharedTab: SharedTab, options: ApplySharedLayoutOptions): WorkspaceTab | null {
   const content = sharedTab.content;
@@ -1377,7 +1382,7 @@ export function notePublished(workspaceId: string, worktreeKey: string, doc: Sha
 /** Takes in the records of a saved session; one noted since this window started is newer. */
 export function recallPublished(saved: PersistedWorkspaceSession): void {
   for (const [workspaceId, workspace] of Object.entries(saved.workspaces ?? {})) {
-    const stored: unknown = (workspace as { sharedContent?: unknown }).sharedContent;
+    const stored = workspace.sharedContent;
     if (!stored || typeof stored !== "object") continue;
     const records = publishedContent.get(workspaceId) ?? new Map<string, PublishedContent>();
     for (const [worktreeKey, value] of Object.entries(stored)) {
@@ -1389,15 +1394,15 @@ export function recallPublished(saved: PersistedWorkspaceSession): void {
   }
 }
 
-/** `session` with the records of its workspaces, to be saved. */
-export function withPublished(session: PersistedWorkspaceSession): PersistedWorkspaceSession {
-  return {
-    ...session,
-    workspaces: Object.fromEntries(Object.entries(session.workspaces).map(([workspaceId, workspace]) => {
-      const records = publishedContent.get(workspaceId);
-      return [workspaceId, records?.size ? { ...workspace, sharedContent: Object.fromEntries(records) } : workspace];
-    })),
-  };
+/** Without a workspace, the records of all of them. */
+export function forgetPublished(workspaceId?: string): void {
+  if (workspaceId === undefined) publishedContent.clear();
+  else publishedContent.delete(workspaceId);
+}
+
+/** The records of one workspace, to be saved with its layout. */
+export function publishedRecords(workspaceId: string): Record<string, PublishedContent> {
+  return Object.fromEntries(publishedContent.get(workspaceId) ?? []);
 }
 
 export type LayoutSyncLoopOptions = {
@@ -1431,15 +1436,20 @@ export type LayoutSyncLoopOptions = {
   debounceMs?: number;
   /** What an earlier loop for the same document left behind (see `LayoutSyncLoop.memory`). */
   resume?: LayoutSyncMemory;
-  /** The layout as it was before anyone could edit it here; without it, what `readLocal` answers first. */
+  /**
+   * The layout as it was before anyone could edit it here; without it, what `readLocal` answers
+   * first. Beside `resume` it is the layout a restart restored for that memory (see `takenUp`).
+   */
   start?: SharedTab[];
   /** What the saved session says the last shared document held (see `PublishedContent`). */
   published?: PublishedContent;
   /** Told every document this loop records until its stop: the next loop may have told a newer one since. */
   onDocument?: (doc: SharedLayout) => void;
+  /** `memory` holds a put that is about to be sent, or what its answer made of it, also after a stop. */
+  onPut?: () => void;
 };
 
-type SentLayout = { revision: number; tabs: string; mine: SharedTab[] };
+export type SentLayout = { revision: number; tabs: string; mine: SharedTab[] };
 
 /** Something the loop comes back to. A single pass sets no timer: there it only marks what is left. */
 type Wait = { timer?: ReturnType<typeof setTimeout> };
@@ -2079,6 +2089,79 @@ export function withoutLost(tabs: SharedTab[], last: SharedTab[], now: SharedTab
   });
 }
 
+/**
+ * `tabs`, a layout as it was last read, after an action made `now` of `last`. Only what the action
+ * changed is applied: what the layout had lost before, or never read back as it is, stays as it was read.
+ */
+export function withEdit(tabs: SharedTab[], last: SharedTab[], now: SharedTab[]): SharedTab[] {
+  const read = (layout: SharedTab[]) => withoutLost(layout, last, tabs);
+  return mergeLayouts({ base: tabs, seen: read(last), mine: read(now), theirs: tabs }).view;
+}
+
+/** What this window had sent when `doc` is a put of its own whose answer is still out. */
+function sentAs(unanswered: readonly SentLayout[], doc: SharedLayout): SentLayout | undefined {
+  return unanswered.find((sent) => sent.revision === doc.revision && sent.tabs === canonicalJson(doc.tabs));
+}
+
+/** `memory` once `doc` turns out to be a put of it that arrived; `null` when it is none. */
+export function withAnswer<Memory extends LayoutSyncMemory>(memory: Memory, doc: SharedLayout): Memory | null {
+  const sent = sentAs(memory.unanswered, doc);
+  return sent ? { ...memory, known: doc, seen: editBaseline(doc.tabs, doc.tabs, sent.mine), unanswered: [] } : null;
+}
+
+/**
+ * `withoutLost` for a layout that was saved and restored: `last` is how it was read before the save,
+ * `restored` how it came back. What was not edited, so is the same in `tabs` and `last`, takes the form
+ * it came back in: whatever a restart rewrites, such as a label or an agent type, is then no edit.
+ */
+function asRestored(tabs: SharedTab[], last: SharedTab[], restored: SharedTab[]): SharedTab[] {
+  const tabsBefore = new Map(tabs.map((tab) => [tab.id, tab]));
+  const lastTabs = new Map(last.map((tab) => [tab.id, tab]));
+  const restoredTabs = new Map(restored.map((tab) => [tab.id, tab]));
+  const lastLeaves = leavesByKey(last);
+  const restoredLeaves = leavesByKey(restored);
+  const kept = withoutLost(tabs, last, restored).map((tab) => {
+    const before = tabsBefore.get(tab.id);
+    const read = lastTabs.get(tab.id);
+    const now = restoredTabs.get(tab.id);
+    if (!before || !read || !now) return tab;
+    const formOf = <Key extends keyof SharedTab>(field: Key): SharedTab[Key] =>
+      same(before[field], read[field]) ? now[field] : tab[field];
+    return {
+      ...tab,
+      kind: formOf("kind"),
+      label: formOf("label"),
+      pinned: formOf("pinned"),
+      content: formOf("content"),
+      paneTree: same(before.paneTree, read.paneTree) ? now.paneTree : mapPane(tab.paneTree, (leaf) => {
+        const key = paneKey(tab.id, leaf.leafId);
+        return same(leaf, lastLeaves.get(key)) ? restoredLeaves.get(key) ?? leaf : leaf;
+      }),
+    };
+  });
+  if (movedIds(tabIdsOf(tabs), tabIdsOf(last)).size > 0) return kept;
+  const byId = new Map(kept.map((tab) => [tab.id, tab]));
+  return inSequence(tabIdsOf(kept), tabIdsOf(restored).filter((id) => byId.has(id))).flatMap((id) => byId.get(id) ?? []);
+}
+
+/**
+ * `memory` for the layout `now`, which was not on screen since it was read. What it lost since was
+ * closed by nobody. What `seen` held and the last read lacked was closed here: it stays, and with it
+ * the close. `isRestored` tells that `now` went through a save and a restart.
+ *
+ * Known limit: a kill between an edit and the next save loses that edit. It can show a closed tab
+ * again; it never closes one.
+ */
+export function takenUp<Memory extends LayoutSyncMemory>(memory: Memory, now: SharedTab[], isRestored: boolean): Memory {
+  const take = (tabs: SharedTab[]) => (isRestored ? asRestored : withoutLost)(tabs, memory.mine, now);
+  return {
+    ...memory,
+    seen: memory.seen && take(memory.seen),
+    unanswered: memory.unanswered.map((sent) => ({ ...sent, mine: take(sent.mine) })),
+    mine: now,
+  };
+}
+
 /** The tab for a session that has no place. Its ids come from the session, so two windows writing at once name the same tab. */
 function ownerTab(session: string, label: string, leaf: Partial<SharedLeaf>): SharedTab {
   return {
@@ -2126,6 +2209,7 @@ export function createLayoutSyncLoop({
   start: startedWith,
   published,
   onDocument,
+  onPut,
 }: LayoutSyncLoopOptions): LayoutSyncLoop {
   // The document last read from or accepted by the owner; `null` until it answered once.
   let known: SharedLayout | null = null;
@@ -2180,10 +2264,8 @@ export function createLayoutSyncLoop({
   // that it arrived: an owner that lost documents can have it too.
   let unanswered: SentLayout[] = [];
   let lastMine: SharedTab[] = resume?.mine ?? [];
-  // `resume` was not compared yet with the layout as it is now (see `takeUp`).
+  // `resume` was not compared yet with the layout as it is now (see `takenUp`).
   let isResuming = resume !== undefined;
-  const savedUnanswered = (doc: SharedLayout) =>
-    unanswered.find((sent) => sent.revision === doc.revision && sent.tabs === canonicalJson(doc.tabs));
   // A pending back-off after an empty poll. Its timer is separate from the publish debounce so a
   // local change can never cancel the pause and strand the poll loop.
   let paused: (() => void) | null = null;
@@ -2241,7 +2323,7 @@ export function createLayoutSyncLoop({
     try {
       const tabs = readLocal();
       if (tabs) {
-        if (isResuming) takeUp(tabs);
+        if (isResuming) takeUp(tabs, false);
         lastMine = tabs;
         remembered(tabs);
       }
@@ -2252,16 +2334,19 @@ export function createLayoutSyncLoop({
     }
   }
 
-  /** Drops from what the last loop left whatever the layout lost since without an edit. */
-  function takeUp(now: SharedTab[]) {
+  function memory(): LayoutSyncMemory {
+    return { known, seen, unanswered, doubted, mine: lastMine, named };
+  }
+
+  function takeUp(now: SharedTab[], isRestored: boolean) {
     isResuming = false;
-    seen = seen && withoutLost(seen, lastMine, now);
-    unanswered = unanswered.map((sent) => ({ ...sent, mine: withoutLost(sent.mine, lastMine, now) }));
+    ({ seen, unanswered, mine: lastMine } = takenUp(memory(), now, isRestored));
   }
 
   if (resume) {
     ({ known, seen, unanswered, doubted } = resume);
     pending = true;
+    if (startedWith) takeUp(startedWith, true);
     localDocument();
   } else {
     seen = startedWith ?? localDocument();
@@ -2459,6 +2544,7 @@ export function createLayoutSyncLoop({
     // Any may be it, so the bound keeps the first sends (made as the owner went away) and the
     // latest (made as it came back).
     if (unanswered.length > MAX_UNANSWERED_PUTS) unanswered.splice(MAX_UNANSWERED_PUTS / 2, 1);
+    onPut?.();
   }
 
   /**
@@ -2468,13 +2554,14 @@ export function createLayoutSyncLoop({
    */
   async function send(baseRevision: number, tabs: SharedTab[], mine: SharedTab[]) {
     const { layout, conflict } = await transport.put(baseRevision, tabs);
-    const sent = conflict ? savedUnanswered(layout) : undefined;
+    const sent = conflict ? sentAs(unanswered, layout) : undefined;
     if (sent) recordOwn(layout, sent);
     if (!conflict) {
       record({ ...layout, tabs });
       seen = mine;
       unread = true;
     }
+    onPut?.();
     return { layout, conflict, isOwn: sent !== undefined };
   }
 
@@ -2709,7 +2796,7 @@ export function createLayoutSyncLoop({
    */
   async function adopt(doc: SharedLayout, after: number | null, held: SharedLayout | null): Promise<"news" | "same" | "unjudged"> {
     // This window's own write whose answer was lost; an edit made since goes on top of it.
-    const sent = savedUnanswered(doc);
+    const sent = sentAs(unanswered, doc);
     if (sent) {
       recordOwn(doc, sent);
       return "news";
@@ -2857,6 +2944,6 @@ export function createLayoutSyncLoop({
     panesChanged,
     flush,
     revision: () => known?.revision ?? 0,
-    memory: () => ({ known, seen, unanswered, doubted, mine: lastMine, named }),
+    memory,
   };
 }

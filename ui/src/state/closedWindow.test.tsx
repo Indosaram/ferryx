@@ -12,6 +12,7 @@ vi.mock("../lib/terminalTransport/tauriTransport", () => ({ defaultTauriTranspor
 import type { PersistedWorkspaceSession } from "../lib/types";
 import { moveClosedWindowPanes } from "./closedWindow";
 import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
+import { getLayoutMemory } from "./layoutMemories";
 import { shownPanes } from "./shownPanes";
 import { createLayoutState } from "./layout";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
@@ -232,7 +233,17 @@ describe("moving the panes of a closed window", () => {
     const main = await openMain([{ id: "main", backend: "b-main" }]);
     // What a switch away from a project that could not open leaves behind.
     setWorkspaceSnapshot("other", { workspaceId: "other", activeWorktreePath: null, worktrees: [], sessions: {}, layout: createLayoutState() });
-    await main.move(saved({ other: [{ id: "theirs", backend: "b-theirs" }] }), "other", saved({ other: [{ id: "ours", backend: "b-ours" }] }));
+    const file = (id: string, revision: number) => {
+      const session = saved({ other: [{ id, backend: `b-${id}` }] });
+      session.workspaces.other.layoutMemory = { main: {
+        known: { workspaceId: "other", worktreeKey: "main", revision, tabs: [] }, seen: [], unanswered: [], mine: [],
+        doubted: [], named: [], unshown: [], daemonEpoch: null, worktreePath: "/repo",
+      } };
+      return session;
+    };
+    await main.move(file("theirs", 9), "other", file("ours", 3));
     expect(shown(getWorkspaceSnapshot("other"))).toEqual(["ours@/repo", "theirs@/repo"]);
+    // The unsent edits that go with a layout are read from the same file.
+    expect(getLayoutMemory({ workspaceId: "other", worktreeKey: "main" })?.memory.known?.revision).toBe(3);
   });
 });

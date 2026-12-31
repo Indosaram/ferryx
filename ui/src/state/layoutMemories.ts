@@ -1,0 +1,342 @@
+import type { PersistedWorkspaceSession } from "../lib/types";
+import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
+import {
+  decodeSharedLayout,
+  deepEqualJson,
+  forgetPublished,
+  inDocumentOrder,
+  publishedRecords,
+  recallPublished,
+  toSharedLayout,
+  withAnswer,
+  withEdit,
+  type LayoutSyncMemory,
+  type PublishedContent,
+  type SentLayout,
+  type SharedLayout,
+  type SharedTab,
+  type UnshownSharedTab,
+} from "./layoutSync";
+import { forgetWithSnapshot } from "./workspaceSnapshotCache";
+import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
+
+/** What tells the unsent edits of one document, while a loop syncs it, while none does, and after a restart. */
+export type LayoutMemory = LayoutSyncMemory & {
+  /** The document's tabs this build cannot show. They are part of `mine` and `seen`. */
+  unshown: readonly UnshownSharedTab[];
+  /** Of the daemon that `known` came from; `null` when it did not tell. */
+  daemonEpoch: string | null;
+};
+
+/** The loop that syncs a document now; it answers for the document instead of the stored memory. */
+export type DocumentLoop = {
+  memory: () => LayoutMemory;
+  localChanged: () => void;
+  /** `state` is about to be saved with `memory`. */
+  onSave?: (state: WorkspaceState) => void;
+};
+
+/** One worktree of a project; without a key, the workspace-level document. */
+export type LayoutDocumentId = { workspaceId: string; worktreeKey: string | undefined };
+
+type Entry = {
+  /** Where the worktree is on this machine: after a restart nothing names its key until its owner lists it. */
+  worktreePath: string | null;
+  memory: LayoutMemory | null;
+  /** `memory` comes from a saved session, and no layout was compared with it yet (see `takenUp` in layoutSync.ts). */
+  isRecalled: boolean;
+  loop: DocumentLoop | null;
+  /** The loop `memory` is from. A put it sent can still be answered. */
+  leftBy: DocumentLoop | null;
+  /** An edit the loop did not read yet: `mine` stands for `read` until it reads again. */
+  edited: { read: SharedTab[]; mine: SharedTab[] } | null;
+};
+
+/** By workspace, then by worktree key, which is empty for the workspace-level document. */
+const entries = new Map<string, Map<string, Entry>>();
+
+function entryOf({ workspaceId, worktreeKey = "" }: LayoutDocumentId): Entry | undefined {
+  return entries.get(workspaceId)?.get(worktreeKey);
+}
+
+function addEntry({ workspaceId, worktreeKey = "" }: LayoutDocumentId, entry: Entry): Entry {
+  const documents = entries.get(workspaceId) ?? new Map<string, Entry>();
+  entries.set(workspaceId, documents.set(worktreeKey, entry));
+  return entry;
+}
+
+function isAt(entry: Entry, worktreePath: string | null): boolean {
+  return entry.worktreePath === null || worktreePath === null
+    ? entry.worktreePath === worktreePath
+    : isSameWorktreePath(entry.worktreePath, worktreePath);
+}
+
+/** The document something is known about for a worktree that may not be listed yet. */
+export function layoutDocumentAt(workspaceId: string, worktreePath: string | null): LayoutDocumentId | null {
+  const keys = [...entries.get(workspaceId) ?? []].flatMap(([key, entry]) => (isAt(entry, worktreePath) ? [key] : []));
+  // Before a managed worktree is listed it can only be named by its path, which is then not its document.
+  const worktreeKey = keys.find((key) => !key.startsWith("ext:")) ?? keys[0];
+  return worktreeKey === undefined ? null : { workspaceId, worktreeKey };
+}
+
+function currentOf(entry: Entry): LayoutMemory | null {
+  const memory = entry.loop ? entry.loop.memory() : entry.memory;
+  return memory && entry.edited?.read === memory.mine ? { ...memory, mine: entry.edited.mine } : memory;
+}
+
+/** What is known about the unsent edits of a document now, from its loop while one runs. */
+export function getLayoutMemory(document: LayoutDocumentId): { memory: LayoutMemory; isRecalled: boolean } | null {
+  const entry = entryOf(document);
+  const memory = entry && currentOf(entry);
+  return memory ? { memory, isRecalled: entry.loop === null && entry.isRecalled } : null;
+}
+
+/** Puts the stored memory of a document without a running loop in step with the layout on screen. */
+export function updateLayoutMemory(document: LayoutDocumentId, memory: LayoutMemory): void {
+  const entry = entryOf(document);
+  if (!entry || entry.loop) return;
+  entry.memory = memory;
+  entry.isRecalled = false;
+  entry.leftBy = null;
+}
+
+/**
+ * Lets `loop` answer for the document. The returned function ends that and keeps what it leaves; one
+ * that another loop followed leaves nothing.
+ */
+export function runDocumentLoop(document: LayoutDocumentId, worktreePath: string | null, loop: DocumentLoop): () => void {
+  addEntry(document, { worktreePath, memory: null, isRecalled: false, loop, leftBy: null, edited: null });
+  return () => {
+    const entry = entryOf(document);
+    if (entry?.loop !== loop) return;
+    addEntry(document, { worktreePath, memory: currentOf(entry), isRecalled: false, loop: null, leftBy: loop, edited: null });
+  };
+}
+
+/**
+ * Takes in an answer that a stopped loop got. Once its memory was used, by a next loop or by the
+ * layout on screen, only an answer to a put that is still open there says something new.
+ */
+export function takeLateAnswer(document: LayoutDocumentId, loop: DocumentLoop): void {
+  const entry = entryOf(document);
+  if (!entry?.memory) return;
+  const answered = loop.memory();
+  // An edit of the parked layout since is only in the stored `mine`.
+  if (entry.leftBy === loop) entry.memory = { ...answered, mine: entry.memory.mine };
+  else if (answered.known) entry.memory = withAnswer(entry.memory, answered.known) ?? entry.memory;
+}
+
+/** What a window first showed of a worktree that nothing is known about yet (see `useLayoutSync`). */
+export type LayoutStart = {
+  first: WorkspaceState;
+  /** As last seen on screen. */
+  last: WorkspaceState;
+  /** What each time off the screen made of it (see `withoutLost`). */
+  parked: [before: WorkspaceState, after: WorkspaceState][];
+};
+
+/** By workspace, then by worktree path: the document's key changes when the first listing names the worktree. */
+const starts = new Map<string, Map<string | null, LayoutStart>>();
+
+export function getLayoutStart(workspaceId: string, worktreePath: string | null): LayoutStart | undefined {
+  return starts.get(workspaceId)?.get(worktreePath);
+}
+
+export function setLayoutStart(workspaceId: string, worktreePath: string | null, start: LayoutStart | null): void {
+  const worktrees = starts.get(workspaceId) ?? new Map<string | null, LayoutStart>();
+  if (start) worktrees.set(worktreePath, start);
+  else worktrees.delete(worktreePath);
+  starts.set(workspaceId, worktrees);
+}
+
+export function forgetWorkspace(workspaceId: string): void {
+  entries.delete(workspaceId);
+  starts.delete(workspaceId);
+}
+
+forgetWithSnapshot((workspaceId) => {
+  forgetPublished(workspaceId);
+  if (workspaceId !== undefined) {
+    forgetWorkspace(workspaceId);
+    return;
+  }
+  entries.clear();
+  starts.clear();
+});
+
+/** The layout of the worktree `entry` is about. A parked copy of the active worktree is not the one shown. */
+function layoutAt(state: WorkspaceState, entry: Entry): WorkspaceState["layout"] | undefined {
+  if (isAt(entry, state.activeWorktreePath)) return state.layout;
+  return Object.entries(state.worktreeLayouts ?? {}).find(([path]) => isAt(entry, path))?.[1];
+}
+
+/**
+ * What changes a document because a person or a tool asked for that. A listing, a restore or the end
+ * of a session is no such change; for `SESSION_CLOSED` the owner removes the pane itself. The file a
+ * tab shows (`UPDATE_FILE_TAB`) changes only in the layout on screen, which its loop reads.
+ */
+const EDITS: ReadonlySet<WorkspaceAction["type"]> = new Set([
+  "ADD_TAB_WITH_SESSION", "BROWSER_SESSION_GONE", "CLOSE_PANE", "CLOSE_TAB", "DETACH_PANE_TO_TAB", "EQUALIZE_PANE_RUN",
+  "LOCAL_SPLIT_REMOVE", "MOVE_TAB_TO_GROUP", "MOVE_TAB_TO_PANE_SPLIT", "MOVE_TAB_TO_SPLIT", "RENAME_TAB", "REORDER_TAB",
+  "SET_PANE_RATIO", "SET_TAB_PINNED", "SPLIT_PANE", "SWAP_PANES", "UPDATE_BROWSER_TAB",
+]);
+
+/**
+ * Call once `after` can be read. What `action` removed from or changed in a layout nobody reads, or
+ * did not read yet, is applied to the stored `mine` too. A restart then tells it from what was lost or
+ * rewritten, and it is sent.
+ */
+export function noteLayoutRemoval(action: WorkspaceAction, workspaceId: string, before: WorkspaceState, after: WorkspaceState): void {
+  if (!EDITS.has(action.type)) return;
+  for (const entry of entries.get(workspaceId)?.values() ?? []) {
+    const from = layoutAt(before, entry);
+    const to = layoutAt(after, entry);
+    const memory = currentOf(entry);
+    if (!from || !to || from === to || !memory) continue;
+    const order = memory.mine.map((tab) => tab.id);
+    const read = (layout: WorkspaceState["layout"], { sessions }: WorkspaceState) => inDocumentOrder(
+      toSharedLayout(layout, sessions), Object.values(layout.tabGroups ?? {}).map((group) => group.tabIds), order, layout.activeTabId,
+    );
+    const last = read(from, before);
+    const now = read(to, after);
+    if (deepEqualJson(last, now)) continue;
+    const mine = withEdit(memory.mine, last, now);
+    if (entry.loop) {
+      // The layout on screen is saved with this in any case.
+      entry.edited = { read: entry.loop.memory().mine, mine };
+      entry.loop.localChanged();
+      continue;
+    }
+    entry.memory = { ...memory, mine };
+    requestLayoutSave(workspaceId);
+  }
+}
+
+let saveLayout: ((workspaceId: string) => void) | undefined;
+
+/** `save` writes the layout of a workspace and its records soon. */
+export function setLayoutSaver(save: typeof saveLayout): void {
+  saveLayout = save;
+}
+
+/** What is known about unsent edits changed without the layout, so nothing else saves it. */
+export function requestLayoutSave(workspaceId: string): void {
+  saveLayout?.(workspaceId);
+}
+
+/** How many of the sessions a document named are saved; those still shown are named again when read. */
+const MAX_SAVED_NAMES = 1_000;
+
+type SavedMemory = Omit<LayoutMemory, "doubted" | "named"> & { doubted: string[]; named: string[]; worktreePath: string | null };
+
+const hasUnsentEdit = ({ seen, mine, unanswered }: LayoutMemory): boolean =>
+  unanswered.length > 0 || !deepEqualJson(seen ?? [], mine);
+
+/** What is saved beside the layout of a workspace. */
+export type LayoutRecords = { sharedContent?: Record<string, PublishedContent>; layoutMemory?: Record<string, SavedMemory> };
+
+/**
+ * The records of `workspaceId` for a save of `state`. Take them when the save is asked for: they
+ * describe the layout of that moment, not the one of when the file is written.
+ */
+export function captureLayoutRecords(workspaceId: string, state: WorkspaceState): LayoutRecords {
+  const sharedContent = publishedRecords(workspaceId);
+  const layoutMemory = Object.fromEntries([...entries.get(workspaceId) ?? []].flatMap(([worktreeKey, entry]): [string, SavedMemory][] => {
+    entry.loop?.onSave?.(state);
+    const memory = currentOf(entry);
+    // A deleted worktree is in no listing, and its layout is not saved either. It is kept here, and an
+    // unsent edit in the file too, as a listing can be wrong for a while.
+    const isGone = entry.worktreePath !== null && !isAt(entry, state.activeWorktreePath)
+      && !state.worktrees.some((worktree) => isAt(entry, worktree.path));
+    return memory && (!isGone || hasUnsentEdit(memory))
+      ? [[worktreeKey, {
+        ...memory,
+        doubted: [...memory.doubted],
+        named: [...memory.named].slice(-MAX_SAVED_NAMES),
+        worktreePath: entry.worktreePath,
+      }]]
+      : [];
+  }));
+  return {
+    ...(Object.keys(sharedContent).length > 0 ? { sharedContent } : {}),
+    ...(Object.keys(layoutMemory).length > 0 ? { layoutMemory } : {}),
+  };
+}
+
+/** `session` with the records of the one workspace whose layout it holds anew; the others keep theirs, as they keep their layout. */
+export function withLayoutRecords(session: PersistedWorkspaceSession, workspaceId: string, records: LayoutRecords): PersistedWorkspaceSession {
+  return { ...session, workspaces: { ...session.workspaces, [workspaceId]: { ...session.workspaces[workspaceId], ...records } } };
+}
+
+function invalid(what: string): never {
+  throw new Error(`INVALID_LAYOUT_MEMORY:${what}`);
+}
+
+function decodeTabs(value: unknown): SharedTab[] {
+  return decodeSharedLayout({ workspaceId: "saved", revision: 0, tabs: value }).tabs;
+}
+
+function decodeList<Item>(value: unknown, item: (raw: unknown) => Item, what: string): Item[] {
+  return Array.isArray(value) ? value.map(item) : invalid(what);
+}
+
+const decodeText = (value: unknown): string => (typeof value === "string" ? value : invalid("text"));
+const decodeCount = (value: unknown): number => (Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : invalid("count"));
+
+/** Throws on anything a loop could not have left: half a memory could turn a loss into a close. */
+function decodeLayoutMemory(value: unknown): Pick<SavedRecord, "memory" | "worktreePath"> {
+  if (!value || typeof value !== "object") invalid("memory");
+  const saved = value as Record<keyof SavedMemory, unknown>;
+  const known: SharedLayout | null = saved.known === null ? null : decodeSharedLayout(saved.known);
+  const memory: LayoutMemory = {
+    known,
+    seen: saved.seen === null ? null : decodeTabs(saved.seen),
+    unanswered: decodeList(saved.unanswered, (raw): SentLayout => {
+      const { revision, tabs, mine } = raw as Record<keyof SentLayout, unknown>;
+      return { revision: decodeCount(revision), tabs: decodeText(tabs), mine: decodeTabs(mine) };
+    }, "unanswered"),
+    mine: decodeTabs(saved.mine),
+    doubted: new Set(decodeList(saved.doubted, decodeText, "doubted")),
+    named: new Set(decodeList(saved.named, decodeText, "named")),
+    unshown: decodeList(saved.unshown, (raw): UnshownSharedTab => {
+      const { index, tab } = raw as Record<keyof UnshownSharedTab, unknown>;
+      return { index: decodeCount(index), tab: decodeTabs([tab])[0] ?? invalid("unshown") };
+    }, "unshown"),
+    daemonEpoch: saved.daemonEpoch === null ? null : decodeText(saved.daemonEpoch),
+  };
+  return { memory, worktreePath: saved.worktreePath === null ? null : decodeText(saved.worktreePath) };
+}
+
+type SavedRecord = { document: LayoutDocumentId; memory: LayoutMemory; worktreePath: string | null };
+
+/** The memories saved for one workspace; a damaged one counts as none. */
+function savedMemories(saved: PersistedWorkspaceSession, workspaceId: string): SavedRecord[] {
+  const stored: unknown = saved.workspaces[workspaceId]?.layoutMemory;
+  if (!stored || typeof stored !== "object") return [];
+  return Object.entries(stored).flatMap(([worktreeKey, value]): SavedRecord[] => {
+    try {
+      return [{ document: { workspaceId, worktreeKey }, ...decodeLayoutMemory(value) }];
+    } catch (error) {
+      console.warn(`The saved layout edits of ${workspaceId} (${worktreeKey || "workspace"}) are unreadable:`, error);
+      return [];
+    }
+  });
+}
+
+/** Whether `saved` holds an edit of a layout of the workspace that its owner did not get. */
+export function hasSavedUnsentEdit(saved: PersistedWorkspaceSession, workspaceId: string): boolean {
+  return savedMemories(saved, workspaceId).some(({ memory }) => hasUnsentEdit(memory));
+}
+
+/** Takes in the memories saved for one workspace. What this window knows already is newer. */
+export function recallLayoutMemories(saved: PersistedWorkspaceSession, workspaceId: string): void {
+  for (const { document, memory, worktreePath } of savedMemories(saved, workspaceId)) {
+    if (!entryOf(document)) addEntry(document, { memory, worktreePath, isRecalled: true, loop: null, leftBy: null, edited: null });
+  }
+}
+
+/** Takes in every record of a saved session. */
+export function recallLayoutRecords(saved: PersistedWorkspaceSession): void {
+  recallPublished(saved);
+  for (const workspaceId of Object.keys(saved.workspaces ?? {})) recallLayoutMemories(saved, workspaceId);
+}

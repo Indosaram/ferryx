@@ -1,9 +1,10 @@
-import { isAccountPlaceholderWorkspaceId } from "../lib/effectiveProjects";
+import { isListedAsUnavailable } from "../lib/effectiveProjects";
 import { hasLiveWorkspaceSessions } from "../lib/projectPromotion";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
-import type { PersistedWorkspaceSession, RegisteredProject, TerminalSession, TerminalSessionList, Worktree } from "../lib/types";
+import type { LayoutState, PersistedWorkspaceSession, RegisteredProject, TerminalSession, TerminalSessionList, Worktree } from "../lib/types";
 import { withTimeout } from "../lib/withTimeout";
-import { createLayoutState } from "./layout";
+import { createLayoutState, pruneTabWithoutSessions } from "./layout";
+import { hasSavedUnsentEdit, recallLayoutMemories, recallLayoutRecords } from "./layoutMemories";
 import { isRecordedEnded, ownerHeldSessions } from "./ownerHeldSessions";
 import { canonicalPath, shownPanes, type ShownPane } from "./shownPanes";
 import { isWorkspaceUnread, OWNER_ANSWER_TIMEOUT_MS, prepareDiskRestoredState, readSavedWorkspace } from "./workspaceRestore";
@@ -25,6 +26,19 @@ function withFreeId(session: TerminalSession, taken: WorkspaceState["sessions"])
   const id = `session:${crypto.randomUUID()}`;
   return { ...session, id, ...(session.attachTuple
     ? { attachTuple: { ...session.attachTuple, frontendSessionId: id, paneIdentity: id, bindingKey: "" } } : {}) };
+}
+
+/** `saved` without the terminal panes of `left`, for a window that shows nothing else of the workspace. */
+function withoutPanes(saved: WorkspaceState, left: ReadonlySet<string>): WorkspaceState {
+  const isKept = (sessionId: string) => !left.has(sessionId);
+  const prune = (layout: LayoutState) => layout.tabs.reduce((next, tab) => pruneTabWithoutSessions(next, tab, isKept), layout);
+  return {
+    ...saved,
+    sessions: Object.fromEntries(Object.entries(saved.sessions).filter(([id]) => isKept(id))),
+    layout: prune(saved.layout),
+    worktreeLayouts: Object.fromEntries(Object.entries(saved.worktreeLayouts ?? {}).map(([path, layout]) => [path, prune(layout)])),
+    activityBySessionId: {},
+  };
 }
 
 export type MoveOptions = {
@@ -63,6 +77,10 @@ export type MovedProject = {
  * window settles them as it settles its own. Only a pane recorded as ended, or one shown here
  * already, stays out.
  *
+ * A project with unsent layout edits that this window has no layout of keeps the closed window's layout
+ * as it is, because the edits were made to that one. Known limit: beside a layout of its own they are
+ * dropped, so a tab closed there while its machine was out of reach comes back.
+ *
  * With `listTerminalSessions` only panes their owner lists as running, restoring or resumable move;
  * one closed since the file was written stays closed.
  */
@@ -80,7 +98,8 @@ export async function moveClosedWindowPanes(
   const all = shownPanes(saved);
   for (const { session } of all) if (session.backendSessionId) named.add(session.backendSessionId);
   let open = all.filter(({ session }) => !isRecordedEnded(session, workspaceId));
-  if (open.length === 0) return { changed: false, named, unknown: false };
+  const hasUnsent = hasSavedUnsentEdit(closed, workspaceId);
+  if (open.length === 0 && !hasUnsent) return { changed: false, named, unknown: false };
   // Shown here already: it still has to be saved, whatever its owner says, and is never added again.
   const snapshot = getWorkspaceSnapshot(workspaceId);
   const shownNow = snapshot ? shownPanes(snapshot) : [];
@@ -94,7 +113,9 @@ export async function moveClosedWindowPanes(
     const ssh = target?.kind === "ssh" && repoRoot
       ? { workspaceId, repoRoot, gitRoot, gitRemote, gitCommonDir, target } : undefined;
     if (ssh && duplicateOf?.(ssh) !== undefined) {
-      // Without a live pane it would fold again at once and take the moved tabs with it.
+      // Without a pane there is nothing to list it for; without a live one it would fold again at once
+      // and take the moved tabs with it.
+      if (open.length === 0) return { changed: false, named, unknown: false };
       if (!hasLiveWorkspaceSessions(Object.fromEntries(open.map(({ session }) => [session.id, session])))) {
         return { changed: false, named, unknown: true };
       }
@@ -102,13 +123,10 @@ export async function moveClosedWindowPanes(
     } else {
       // An account entry this desktop cannot open now is listed under its key (`<machine>/<id there>`)
       // instead of the project's own id, until the key leaves the document.
-      const ownerId = remoteWorkspaceId ?? workspaceId;
-      const mayBeUnavailable = projects.some(({ workspaceId: id }) =>
-        isAccountPlaceholderWorkspaceId(id) && id.slice(id.indexOf("/") + 1) === ownerId);
-      return { changed: false, named, unknown: mayBeUnavailable };
+      return { changed: false, named, unknown: isListedAsUnavailable(projects, { workspaceId, remoteWorkspaceId, target }) };
     }
   }
-  if (listTerminalSessions) {
+  if (listTerminalSessions && open.length > 0) {
     let unlookable = false;
     const held = await withTimeout(
       ownerHeldSessions(workspaceId, owner, listTerminalSessions, () => { unlookable = true; }),
@@ -122,7 +140,7 @@ export async function moveClosedWindowPanes(
     open = open.filter(({ session }) =>
       before.has(session.id) || (keepAsleep && asleep(session)) || held(session, false));
     if (unlookable) return { changed: false, named, unknown: true };
-    if (open.length === 0) return { changed: false, named, unknown: false };
+    if (open.length === 0 && !hasUnsent) return { changed: false, named, unknown: false };
   }
   // The mounted store ignores a snapshot written here, so panes added to the open project before its
   // own tabs are restored would be saved over them.
@@ -133,11 +151,20 @@ export async function moveClosedWindowPanes(
   let ownState: WorkspaceState | null | undefined;
   if (needsOwn()) {
     const own = await loadOwn();
+    if (own) recallLayoutRecords(own);
     ownState = own ? await readSavedWorkspace(workspaceId, own) : null;
   }
   // That was the last wait: from here on nothing else can change the workspace or the open project.
   if (isUnreadOpen()) return { changed: false, named, unknown: true, unread: true };
-  if (!getWorkspaceSnapshot(workspaceId) || (ownState && isWorkspaceUnread(workspaceId))) {
+  const isWhole = hasUnsent && ownState === null && needsOwn();
+  if (isWhole) {
+    recallLayoutMemories(closed, workspaceId);
+    const left = new Set(all.map(({ session }) => session.id));
+    for (const { session } of open) left.delete(session.id);
+    // Every pane wakes when it is opened, as a moved one does.
+    setWorkspaceSnapshot(workspaceId, prepareDiskRestoredState(workspaceId, withoutPanes(saved, left), "lazy"));
+    wakeLocalSessionRecovery(workspaceId);
+  } else if (!getWorkspaceSnapshot(workspaceId) || (ownState && isWorkspaceUnread(workspaceId))) {
     setWorkspaceSnapshot(workspaceId, ownState ? prepareDiskRestoredState(workspaceId, ownState)
       : { ...saved, workspaceId, sessions: {}, layout: createLayoutState(), worktreeLayouts: {}, activityBySessionId: {} });
   }

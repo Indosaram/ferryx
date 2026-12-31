@@ -1,4 +1,4 @@
-//! Scenarios A-L of the pane continuity plan.
+//! Scenarios A-K of the pane continuity plan, and L of the device continuity plan.
 
 use crate::harness::{
     bounded, pane_records, step, Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE,
@@ -1755,4 +1755,44 @@ async fn scenario_k_close_from_the_second_machine_removes_every_copy() {
         println!("scenario K second machine {origin:?}");
         close_everywhere(origin, true).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_l_close_while_the_owner_is_cut_off_survives_a_viewer_restart() {
+    let mut pair = Pair::start().await;
+    let closed = spawn(&pair, "closed", Some(1)).await;
+    let kept = spawn(&pair, "kept", Some(2)).await;
+    let tabs = json!([
+        tab("one", "terminal", leaf(&closed)),
+        tab("two", "terminal", leaf(&kept))
+    ]);
+    publish_from_owner(&pair, tabs).await;
+    let pid = process(&pair, &closed).pid;
+    let proxy = attach(&pair, &closed.session).await;
+    let client = pair.viewer.client();
+    let attached = bounded("the viewer's attach", client.attach(&proxy, None)).await;
+    let mut stream = attached.expect("attach the proxy").messages;
+    connection_until(&mut stream, "the proxy to connect", "Connected").await;
+    pair.route.cut.send_replace(true);
+    message_until(&mut stream, "the proxy to report the loss", |message| {
+        matches!(message, DaemonStreamMessage::RemoteStatus { state, .. }
+            if format!("{state:?}") != "Connected")
+    })
+    .await;
+
+    close_on_viewer(&pair, &proxy).await;
+    drop(stream);
+    pair.viewer.kill();
+    pair.viewer.start().await;
+    let (_, still) = owner_layout(&pair, None).await;
+    assert_eq!(session_of(&still, "closed"), closed.session);
+    assert_eq!(process(&pair, &closed).pid, pid);
+
+    pair.route.cut.send_replace(false);
+    assert_gone_everywhere(&pair, &closed.session, pid).await;
+    let (_, seen) = viewer_layout(&pair, None).await;
+    assert_eq!(session_of(&seen, "kept"), kept.session);
+    let (_, held) = owner_layout(&pair, None).await;
+    assert_eq!(session_of(&held, "kept"), kept.session);
+    process(&pair, &kept);
 }

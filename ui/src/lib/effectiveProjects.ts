@@ -70,3 +70,24 @@ export const ACCOUNT_PLACEHOLDER_PREFIX = "account:";
 export function isAccountPlaceholderWorkspaceId(workspaceId: string | null | undefined): boolean {
   return typeof workspaceId === "string" && workspaceId.startsWith(ACCOUNT_PLACEHOLDER_PREFIX);
 }
+
+/** Whether `projects` has only a placeholder for a project: its machine cannot be reached, and nobody removed it. */
+export function isListedAsUnavailable(
+  projects: readonly RegisteredProject[],
+  { workspaceId, remoteWorkspaceId, target }: Pick<RegisteredProject, "workspaceId" | "remoteWorkspaceId" | "target">,
+): boolean {
+  const ownerId = remoteWorkspaceId ?? workspaceId;
+  // The host id of a paired machine ends in its machine id (`remoteHostKey`); one from an older pairing does not.
+  const hostId = target?.kind === "pairedDaemon" && target.hostId.includes("/host/") ? target.hostId : null;
+  return projects.every((project) => project.workspaceId !== workspaceId) && projects.some(({ workspaceId: id }) => {
+    if (!isAccountPlaceholderWorkspaceId(id)) return false;
+    const separator = id.indexOf("/");
+    const machineId = id.slice(ACCOUNT_PLACEHOLDER_PREFIX.length, separator);
+    return id.slice(separator + 1) === ownerId && (hostId === null || hostId.endsWith(`/host/${encodeURIComponent(machineId)}`));
+  });
+}
+
+/** `projects` and those of `before` that they list as unavailable. */
+export function withUnavailableProjects(before: readonly RegisteredProject[], projects: readonly RegisteredProject[]): RegisteredProject[] {
+  return [...projects, ...before.filter((project) => isListedAsUnavailable(projects, project))];
+}

@@ -1282,6 +1282,10 @@ export interface PersistedWorkspace {
   worktreeLayouts?: Record<string, PersistedLayout>;
   terminalSessions: Record<string, PersistedTerminalSession>;
   activityBySessionId?: Record<string, import("./activity").TerminalActivity>;
+  /** Per worktree key, what the last shared document held; read by `recallPublished`. */
+  sharedContent?: unknown;
+  /** Per worktree key, what tells unsent layout edits from the document; read by `recallLayoutRecords`. */
+  layoutMemory?: unknown;
 }
 
 export interface PersistedWorkspaceSession {

@@ -3,6 +3,12 @@ import type { WorkspaceState } from "./workspaceStore";
 const snapshots = new Map<string, WorkspaceState>();
 const listeners = new Set<() => void>();
 let savedSessionUnread = false;
+const companions = new Set<(workspaceId?: string) => void>();
+
+/** What else is kept in memory about a workspace is forgotten with its snapshot. */
+export function forgetWithSnapshot(forget: (workspaceId?: string) => void): void {
+  companions.add(forget);
+}
 
 export function subscribeWorkspaceSnapshots(listener: () => void): () => void {
   listeners.add(listener);
@@ -39,6 +45,7 @@ export function listWorkspaceSnapshots(): ReadonlyArray<readonly [string, Worksp
 }
 
 export function clearWorkspaceSnapshot(workspaceId?: string): void {
+  for (const forget of companions) forget(workspaceId);
   if (workspaceId) {
     if (!snapshots.delete(workspaceId)) return;
     notify();

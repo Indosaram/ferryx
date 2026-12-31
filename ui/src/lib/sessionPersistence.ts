@@ -164,8 +164,8 @@ function cachedWorkspaceFingerprint(workspace: PersistedWorkspace): string {
   }
   const cached = persistedWorkspaceTokenCache.get(workspace);
   if (cached !== undefined) return cached;
-  // Sub-object caches keep this O(1) even when `withPublished` wraps an unchanged workspace in a
-  // new shallow object solely to attach `sharedContent`.
+  // Sub-object caches keep this O(1) even when `withLayoutRecords` wraps an unchanged workspace
+  // in a new shallow object solely to attach its records.
   const {
     layout,
     worktrees,
