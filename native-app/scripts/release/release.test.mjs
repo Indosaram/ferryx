@@ -1,0 +1,140 @@
+import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { differences, fingerprint } from "./config-check.mjs";
+import { findSecrets, inspect, overBudget, scan, sizeOf } from "./inspect.mjs";
+import { relayHostId, remoteScript } from "./release.mjs";
+import { keyFor, signingCommand } from "./sign-android.mjs";
+import { buildNumber, fromVersion } from "./version-code.mjs";
+import budgets from "./size-budget.json";
+import published from "./published.json";
+
+const temporary = () => mkdtempSync(path.join(tmpdir(), "ferryx-release-test-"));
+// Assembled at run time, so that this file does not itself hold anything a scanner reports.
+const fakeSecret = ["GOCSPX", "plantedfakevalue123456"].join("-");
+
+describe("build number", () => {
+  const rows = [{ buildNumber: 1004046 }, { buildNumber: 2000003 }];
+
+  test("is above every published build", () => {
+    expect(buildNumber({ version: "2.0.0", published: rows })).toBe(2000004);
+    expect(buildNumber({ version: "2.1.0", published: rows })).toBe(fromVersion("2.1.0"));
+  });
+
+  test("is above the builds recorded in published.json", () => {
+    const highest = Math.max(...published.builds.map(build => build.buildNumber));
+    expect(buildNumber({ version: "2.0.0", published: published.builds })).toBeGreaterThan(highest);
+  });
+
+  test("refuses a number that is not higher", () => {
+    for (const requested of ["2000003", "1004046"]) {
+      expect(() => buildNumber({ version: "2.0.0", published: rows, requested })).toThrow("not above the published build 2000003");
+    }
+    expect(() => buildNumber({ version: "2.0.0", published: rows, requested: "1.5" })).toThrow("positive integer");
+  });
+});
+
+describe("inspection of an artifact", () => {
+  test("finds a secret inside a compressed archive entry", () => {
+    const root = temporary();
+    try {
+      mkdirSync(path.join(root, "app/assets"), { recursive: true });
+      writeFileSync(path.join(root, "app/assets/index.android.bundle"), `\u0000${"x".repeat(4096)}${fakeSecret}\u0000`);
+      execFileSync("zip", ["-qr", path.join(root, "app.apk"), "."], { cwd: path.join(root, "app") });
+      expect(scan(path.join(root, "app.apk"))).toEqual(["Google client secret in assets/index.android.bundle"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finds key material and key files, not the bare PEM header a library carries", () => {
+    const header = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+    expect(findSecrets("lib/libcrypto.so", Buffer.from(`${header}\u0000`))).toEqual([]);
+    expect(findSecrets("assets/a", Buffer.from(`${header}\n${"A".repeat(64)}`))).toEqual(["private key"]);
+    expect(findSecrets("assets/release.keystore", Buffer.from("x"))).toEqual(["forbidden file"]);
+  });
+
+  test("fails an artifact over its budget and accepts one at it", () => {
+    const root = temporary();
+    try {
+      writeFileSync(path.join(root, "a"), "12345");
+      expect(sizeOf(root)).toBe(5);
+      expect(overBudget(5, { small: 5 }, "small")).toBeUndefined();
+      expect(overBudget(6, { small: 5 }, "small")).toContain("1 over its budget");
+      expect(() => overBudget(1, {}, "missing")).toThrow("no budget");
+      const big = path.join(root, "big");
+      writeFileSync(big, Buffer.alloc(budgets["android-apk"] + 1));
+      expect(inspect(big, "android-apk").findings).toHaveLength(1);
+      expect(() => execFileSync("bun", [path.join(import.meta.dir, "inspect.mjs"), big, "--budget", "android-apk"], { stdio: "ignore" })).toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test("two prebuild trees are compared file by file", () => {
+  const root = temporary();
+  try {
+    writeFileSync(path.join(root, "a"), "1");
+    const first = fingerprint(root);
+    expect(differences(first, fingerprint(root))).toEqual([]);
+    writeFileSync(path.join(root, "a"), "2");
+    writeFileSync(path.join(root, "b"), "");
+    expect(differences(first, fingerprint(root))).toEqual(["a", "b"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+describe("signing", () => {
+  const key = { keystore: "/k.jks", alias: "upload", storePassword: "store-pass", keyPassword: "key-pass" };
+
+  test("never puts a password on a command line", () => {
+    for (const artifact of ["app.apk", "app.aab"]) {
+      const { args, env } = signingCommand({ artifact, out: "out", key, tools: { apksigner: "apksigner" } });
+      expect(args.join(" ")).not.toContain("-pass store-pass");
+      expect(args).not.toContain("store-pass");
+      expect(args).not.toContain("key-pass");
+      expect(Object.values(env)).toEqual(["store-pass", "key-pass"]);
+    }
+  });
+
+  test("uses only a key that was named", () => {
+    expect(() => keyFor(undefined)).toThrow("--key must be one of local, debug, upload");
+    expect(keyFor("debug").alias).toBe("androiddebugkey");
+  });
+
+  test("reads the upload key beside its properties file", () => {
+    const root = temporary();
+    try {
+      writeFileSync(path.join(root, "keystore.properties"), "storeFile=up.jks\nkeyAlias=upload\nstorePassword=s\n");
+      expect(keyFor("upload", { propertiesFile: path.join(root, "keystore.properties") })).toEqual({
+        keystore: path.join(root, "up.jks"),
+        alias: "upload",
+        storePassword: "s",
+        keyPassword: "s",
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("release command", () => {
+  test("takes the relay host from the roster", () => {
+    const roster = "# hosts\nbox relay https://relay.example/host/954f96e7-aa priority=1\nother ssh-unix other";
+    expect(relayHostId(roster, "box")).toBe("954f96e7-aa");
+    expect(() => relayHostId(roster, "other")).toThrow("not a relay host");
+  });
+
+  test("builds the pushed commit and quotes what the caller passes", () => {
+    const script = remoteScript({
+      platform: "android", commit: "abc123", ref: "ci/x", worktree: "w", environment: { FERRYX_BUILD_NUMBER: "1'; rm -rf /" },
+    });
+    expect(script).toContain("checkout -q --force --detach abc123");
+    expect(script).toContain("export FERRYX_BUILD_NUMBER='1'\\''; rm -rf /'");
+    execFileSync("bash", ["-n", "-c", script]);
+  });
+});
