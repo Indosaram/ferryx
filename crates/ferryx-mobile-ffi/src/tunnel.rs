@@ -341,6 +341,8 @@ mod tests {
     const CARRIER_THREADS_LIMIT: usize = 4;
 
     const WAIT: Duration = Duration::from_secs(10);
+    /// The carrier threads are shared by the process: the test that ties all of them up runs alone.
+    static CARRIER_THREADS_IN_USE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
     /// Message 1 of the IK handshake with an empty payload: an ephemeral key, the sealed static
     /// key and a tag, behind a 4-byte length.
     const HANDSHAKE_MESSAGE: usize = 4 + 32 + 48 + 16;
@@ -496,6 +498,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tunnel_runs_over_a_carrier_that_javascript_owns() {
+        let _threads = CARRIER_THREADS_IN_USE.read().await;
         let machine = generate_attach_identity();
         let (carrier, serving) = carrier_to(&machine, "rtc-session");
         let dir = tempfile::tempdir().expect("temp");
@@ -582,6 +585,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_key_other_than_the_pinned_one_is_refused_before_any_byte() {
+        let _threads = CARRIER_THREADS_IN_USE.read().await;
         let dir = tempfile::tempdir().expect("temp");
         attach_bridge::record_pin(dir.path(), "m1", "1", "the pinned key").expect("pin");
         let machine = generate_attach_identity();
@@ -631,6 +635,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_abandoned_read_loses_no_byte() {
+        let _threads = CARRIER_THREADS_IN_USE.read().await;
         let machine = generate_attach_identity();
         let (carrier, _serving) = carrier_to(&machine, "rtc-session");
         let dir = tempfile::tempdir().expect("temp");
@@ -656,6 +661,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_carrier_is_closed_when_the_stream_ends_or_fails() {
+        let _threads = CARRIER_THREADS_IN_USE.read().await;
         // A frame that does not decrypt.
         let forged = [&20u32.to_be_bytes()[..], &[7u8; 20]].concat();
         for (last_words, expected) in [
@@ -760,6 +766,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_carrier_that_blocks_forever_holds_nothing_else_up() {
+        let _threads = CARRIER_THREADS_IN_USE.write().await;
         let gate = Arc::new(Gate::default());
         // Ends the test instead of hanging it when something waits on a stuck carrier.
         let (finished, watched) = std::sync::mpsc::channel::<()>();
