@@ -1,4 +1,4 @@
-//! Scenarios A-K of the pane continuity plan.
+//! Scenarios A-K of the pane continuity plan, and L: scrollback across a crash.
 
 use crate::harness::{
     bounded, pane_records, step, Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE,
@@ -1692,4 +1692,88 @@ async fn scenario_k_close_from_the_second_machine_removes_every_copy() {
         println!("scenario K second machine {origin:?}");
         close_everywhere(origin, true).await;
     }
+}
+
+/// Types `marker` into the owner's pane and waits until its scrollback log on disk holds it. A log
+/// has no change feed, so it is re-read. Returns the log.
+async fn logged(pair: &Pair, pane: &Pane, marker: &str) -> std::path::PathBuf {
+    fn find(dir: &std::path::Path, session: &str) -> Option<std::path::PathBuf> {
+        let log = dir.join("scrollback").join(session).join("00000000.log");
+        if log.is_file() {
+            return Some(log);
+        }
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .find_map(|entry| find(&entry.path(), session))
+    }
+    let client = pair.owner.client();
+    let input = format!("probe {marker}\r").into_bytes();
+    bounded("the probe", client.write_terminal(&pane.session, input))
+        .await
+        .expect("write to the pane");
+    bounded("the output to be on disk", async {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tick.tick().await;
+            let log = find(&pair.owner.root, &pane.session);
+            let held = log.as_ref().and_then(|log| std::fs::read(log).ok());
+            if held.is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains(marker)) {
+                return log.unwrap();
+            }
+        }
+    })
+    .await
+}
+
+/// Kills the owner under a shell that printed two markers, lets `damage` at the pane's log, and
+/// returns the reopened pane's session and history.
+async fn scrollback_after_a_kill(damage: impl Fn(&std::path::Path)) -> (Pair, String, String) {
+    let mut pair = Pair::start().await;
+    let shell = spawn(&pair, "shell", None).await;
+    let before = json!([tab("a", "terminal", leaf(&shell))]);
+    publish_from_owner(&pair, before.clone()).await;
+    logged(&pair, &shell, "early-marker").await;
+    let log = logged(&pair, &shell, "late-marker").await;
+    pair.owner.kill();
+    panes_hung_up(&pair).await;
+    damage(&log);
+    pair.restart_owner().await;
+    let tabs = assert_restored(&pair, std::slice::from_ref(&shell), &before).await;
+    let session = session_of(&tabs, "shell");
+    let client = pair.owner.client();
+    let shown = bounded("the reopened pane", client.attach(&session, None))
+        .await
+        .expect("attach");
+    let history = String::from_utf8_lossy(&shown.history).into_owned();
+    (pair, session, history)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_l_a_forced_kill_gives_the_scrollback_back() {
+    let (_pair, _, history) = scrollback_after_a_kill(|_| {}).await;
+    let late = history.find("late-marker").expect("the last output");
+    assert!(history.contains("early-marker"), "{history:?}");
+    let notice = history.find("interrupted").expect("the notice");
+    assert!(late < notice, "old output precedes the notice: {history:?}");
+    assert!(!history.contains("output stream gap"), "{history:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_l_a_torn_log_is_restored_in_part_and_says_so() {
+    let (pair, session, history) = scrollback_after_a_kill(|log| {
+        let log = std::fs::OpenOptions::new().write(true).open(log).unwrap();
+        log.set_len(log.metadata().unwrap().len() - 3).unwrap();
+    })
+    .await;
+    assert!(history.contains("early-marker"), "{history:?}");
+    assert!(history.contains("output stream gap"), "{history:?}");
+    // A client that thinks it is up to date is told that it is not.
+    let client = pair.owner.client();
+    let resumed = bounded("the resumed attach", client.attach(&session, Some(1)))
+        .await
+        .expect("attach");
+    assert!(resumed.gap.is_some());
 }

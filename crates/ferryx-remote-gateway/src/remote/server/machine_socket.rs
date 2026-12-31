@@ -1055,7 +1055,7 @@ pub async fn handle_machine_terminal_socket(
                 // Closed, or overflowed in a session that has ended since.
                 Err(_) => {
                     let status = match services.sessions.machine_exit_status(&target.session_id) {
-                        Some(crate::terminal::PtySessionState::Exited { code }) => {
+                        Some(crate::terminal::PtySessionState::Exited { code, .. }) => {
                             serde_json::json!({"type":"exit","target":target,"exit":{"code":code,"signal":null}})
                         }
                         _ => {
@@ -1178,6 +1178,20 @@ pub async fn handle_machine_terminal_socket(
                 }
                 match message {
                     Message::Binary(bytes) if bytes.len() <= 64 * 1024 => {
+                        // Input fencing (todo 12): the paired host types as a synthetic device;
+                        // a held pane refuses its bytes before any reaches the program.
+                        let input_device =
+                            crate::remote::input_fence::InputDevice::PairedHost(device.id.clone());
+                        use crate::remote::input_fence::{classify_input, input_fence, InputFenceVerdict};
+                        let admitted = matches!(
+                            input_fence()
+                                .lock()
+                                .admit_and_note(&target.session_id, &input_device, classify_input(&bytes)),
+                            InputFenceVerdict::Admitted { .. }
+                        );
+                        if !admitted {
+                            return Err(crate::remote::input_fence::INPUT_HELD_CODE.to_string());
+                        }
                         note_remote_input(&state, &bytes);
                         // Typing here makes this viewer the size driver, so its size takes over.
                         if !crate::daemon::session_service::is_terminal_report(&bytes)
@@ -1309,6 +1323,20 @@ pub async fn handle_machine_terminal_socket(
                                 signal,
                                 intent_id: _intent_id,
                             }) if supplied.0 == generation && signal == "interrupt" => {
+                                // An interrupt is typing: the fence refuses a non-holder's
+                                // Ctrl-C so it never reaches the program (todo 12).
+                                let input_device =
+                                    crate::remote::input_fence::InputDevice::PairedHost(device.id.clone());
+                                use crate::remote::input_fence::{input_fence, InputFenceVerdict, InputKind};
+                                let admitted = matches!(
+                                    input_fence()
+                                        .lock()
+                                        .admit_and_note(&target.session_id, &input_device, InputKind::Typing),
+                                    InputFenceVerdict::Admitted { .. }
+                                );
+                                if !admitted {
+                                    return Err(crate::remote::input_fence::INPUT_HELD_CODE.to_string());
+                                }
                                 #[cfg(feature = "local-split-qa")]
                                 let obs_seq = machine_delivery_observer::record_ingress(
                                     target,

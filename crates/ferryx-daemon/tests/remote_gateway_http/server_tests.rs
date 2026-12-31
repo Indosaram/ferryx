@@ -2275,18 +2275,26 @@ async fn test_spawn_shell_method() {
 }
 
 #[tokio::test]
-async fn test_active_session_focus_watcher_ignores_transient_none() {
-    let (tx, rx) = tokio::sync::watch::channel(Some("target-session".to_string()));
+async fn test_device_session_focus_watcher_ignores_transient_none() {
+    use ferryx_remote_gateway::remote::device_selection::DeviceSelection;
+    let selection = |session: &str| DeviceSelection {
+        workspace_id: Some("ws".to_string()),
+        worktree_slug: None,
+        session_id: Some(session.to_string()),
+        tab_id: None,
+    };
+    let (tx, rx) = tokio::sync::watch::channel(Some(selection("target-session")));
     let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let watcher = tokio::spawn(async move {
-        watch_active_session_focus(rx, "target-session", move || {
+        watch_device_session_focus(rx, "target-session", move || {
             let _ = close_tx.send(());
         })
         .await;
     });
 
-    // (a) send None -> the close signal must NOT fire within the test window
+    // (a) send None -> the close signal must NOT fire within the test window:
+    // a cleared selection is not "focus moved away" (todo 11).
     tx.send(None).expect("send None");
 
     let test_window = std::time::Duration::from_millis(50);
@@ -2301,15 +2309,15 @@ async fn test_active_session_focus_watcher_ignores_transient_none() {
         "watcher task should remain active on transient None"
     );
 
-    // (b) send Some(other) -> close signal fires
-    tx.send(Some("other-session".to_string()))
+    // (b) the device's own selection moves to a DIFFERENT session -> close fires.
+    tx.send(Some(selection("other-session")))
         .expect("send other session");
 
     let fired = tokio::time::timeout(std::time::Duration::from_millis(500), close_rx.recv()).await;
     assert_eq!(
         fired,
         Ok(Some(())),
-        "close signal must fire when focus changes to a different session"
+        "close signal must fire when the device's own selection moves to a different session"
     );
 
     let _ = watcher.await;

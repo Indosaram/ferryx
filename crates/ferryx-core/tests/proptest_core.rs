@@ -10,9 +10,8 @@ use ferryx_core::handover::{
 };
 use ferryx_core::protocol_kernels::{
     resolve_agent_state, sanitize_activity_state, AgentActivity, AgentBlockedKind, AgentOutcome,
-    AgentStateEffect, AgentStateInput, AgentStateOrigin, AgentStateWord, EpochFenceError,
-    ProgramReport, ProgramReportState, RemoteDesktopLock, SessionLifecycleRegistryKernel,
-    SessionProcessState,
+    AgentStateEffect, AgentStateInput, AgentStateOrigin, AgentStateWord, DeviceGrantKernel,
+    ProgramReport, ProgramReportState, SessionLifecycleRegistryKernel, SessionProcessState,
 };
 use ferryx_core::ring_buffer::{
     chunk_byte_offset, plan_ring_eviction, validate_chunk_sequence, ReplayGap,
@@ -527,7 +526,7 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// 5. SessionLifecycleRegistryKernel, AgentState kernel, RemoteDesktopLock
+// 5. SessionLifecycleRegistryKernel, AgentState kernel, DeviceGrantKernel
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -661,20 +660,36 @@ fn well_formed(activity: &AgentActivity) -> bool {
 }
 
 #[derive(Debug, Clone)]
-enum LockOp {
-    Acquire(u64),
-    Validate(u64),
-    Release(u64),
-    ClearIfEpoch(u64),
+enum GrantOp {
+    Grant { ws: Vec<u8>, sess: Option<Vec<u8>> },
+    Revoke,
+    Attach { ws: u8, sess: Option<u8> },
+    Detach,
+    Select { ws: u8, sess: Option<u8> },
+    Input,
 }
 
-fn arb_lock_op() -> impl Strategy<Value = LockOp> {
+fn arb_grant_op() -> impl Strategy<Value = GrantOp> {
     prop_oneof![
-        (0u64..8).prop_map(LockOp::Acquire),
-        (0u64..8).prop_map(LockOp::Validate),
-        (0u64..8).prop_map(LockOp::Release),
-        (0u64..8).prop_map(LockOp::ClearIfEpoch),
+        (
+            prop::collection::vec(0u8..3, 0..3),
+            prop::option::of(prop::collection::vec(0u8..3, 0..3))
+        )
+            .prop_map(|(ws, sess)| GrantOp::Grant { ws, sess }),
+        Just(GrantOp::Revoke),
+        (0u8..3, prop::option::of(0u8..3)).prop_map(|(ws, sess)| GrantOp::Attach { ws, sess }),
+        Just(GrantOp::Detach),
+        (0u8..3, prop::option::of(0u8..3)).prop_map(|(ws, sess)| GrantOp::Select { ws, sess }),
+        Just(GrantOp::Input),
     ]
+}
+
+fn ws_name(id: u8) -> String {
+    format!("w{id}")
+}
+
+fn sess_name(id: u8) -> String {
+    format!("s{id}")
 }
 
 proptest! {
@@ -863,85 +878,104 @@ proptest! {
     }
 
     #[test]
-    fn proptest_remote_desktop_lock_epoch_fencing(
-        initial_epoch in 0u64..4,
-        ops in prop::collection::vec(arb_lock_op(), 1..80)
+    fn proptest_device_grant_admission(
+        ops in prop::collection::vec(arb_grant_op(), 1..80)
     ) {
-        let mut lock = RemoteDesktopLock::new(initial_epoch);
-        let mut model_current = initial_epoch;
-        let mut model_locked: Option<u64> = None;
+        let mut k = DeviceGrantKernel::new();
+        // Reference model of the kernel's externally visible state.
+        let mut model_ws: Vec<String> = Vec::new();
+        let mut model_sess: Option<Vec<String>> = None;
+        let mut model_attached: Option<(String, Option<String>)> = None;
+        let mut model_epoch: u64 = 0;
+
+        let sel_in_grant = |ws: &[String],
+                            sess: &Option<Vec<String>>,
+                            w: &str,
+                            s: Option<&str>| {
+            !ws.is_empty()
+                && ws.iter().any(|x| x == w)
+                && match (sess, s) {
+                    (Some(list), Some(s)) => list.iter().any(|x| x == s),
+                    (None, _) => true,
+                    (Some(_), None) => true,
+                }
+        };
 
         for op in ops {
             match op {
-                LockOp::Acquire(epoch) => {
-                    let res = lock.acquire(epoch);
-                    if epoch < model_current {
-                        prop_assert_eq!(
-                            res,
-                            Err(EpochFenceError::StaleEpoch {
-                                current: model_current,
-                                received: epoch,
-                            })
-                        );
-                    } else if let Some(holder) = model_locked.filter(|&h| h >= epoch) {
-                        prop_assert_eq!(res, Err(EpochFenceError::AlreadyLocked { current: holder }));
-                    } else {
+                GrantOp::Grant { ws, sess } => {
+                    let ws: Vec<String> = ws.iter().map(|i| ws_name(*i)).collect();
+                    let sess = sess.map(|v| v.iter().map(|i| sess_name(*i)).collect::<Vec<_>>());
+                    k.grant(ws.clone(), sess.clone());
+                    model_ws = ws;
+                    model_sess = sess;
+                    model_epoch += 1;
+                }
+                GrantOp::Revoke => {
+                    k.revoke();
+                    model_ws = Vec::new();
+                    model_sess = None;
+                    model_epoch += 1;
+                }
+                GrantOp::Attach { ws, sess } => {
+                    let w = ws_name(ws);
+                    let s = sess.map(sess_name);
+                    let res = k.attach(&w, s.as_deref());
+                    let admissible = sel_in_grant(&model_ws, &model_sess, &w, s.as_deref());
+                    if admissible {
                         prop_assert_eq!(res, Ok(()));
-                        model_current = epoch;
-                        model_locked = Some(epoch);
-                    }
-                }
-                LockOp::Validate(epoch) => {
-                    let res = lock.validate_epoch(epoch);
-                    match model_locked {
-                        None => prop_assert_eq!(res, Err(EpochFenceError::NotLocked)),
-                        Some(holder) if holder != epoch => {
-                            prop_assert_eq!(
-                                res,
-                                Err(EpochFenceError::StaleEpoch {
-                                    current: holder,
-                                    received: epoch,
-                                })
-                            );
-                        }
-                        Some(_) => prop_assert_eq!(res, Ok(())),
-                    }
-                }
-                LockOp::Release(epoch) => {
-                    let res = lock.release(epoch);
-                    match model_locked {
-                        None => prop_assert_eq!(res, Err(EpochFenceError::NotLocked)),
-                        Some(holder) if holder != epoch => {
-                            prop_assert_eq!(
-                                res,
-                                Err(EpochFenceError::StaleEpoch {
-                                    current: holder,
-                                    received: epoch,
-                                })
-                            );
-                        }
-                        Some(_) => {
-                            prop_assert_eq!(res, Ok(()));
-                            model_locked = None;
-                        }
-                    }
-                }
-                LockOp::ClearIfEpoch(epoch) => {
-                    let cleared = lock.clear_if_epoch(epoch);
-                    if model_locked == Some(epoch) {
-                        prop_assert!(cleared);
-                        model_locked = None;
+                        model_attached = Some((w, s));
                     } else {
-                        prop_assert!(!cleared);
+                        prop_assert!(res.is_err());
+                        prop_assert_eq!(&k.attached().cloned(), &model_attached);
+                    }
+                }
+                GrantOp::Detach => {
+                    k.detach();
+                    model_attached = None;
+                }
+                GrantOp::Select { ws, sess } => {
+                    let w = ws_name(ws);
+                    let s = sess.map(sess_name);
+                    let res = k.select(&w, s.as_deref());
+                    let admissible = model_attached.is_some()
+                        && sel_in_grant(&model_ws, &model_sess, &w, s.as_deref());
+                    if admissible {
+                        prop_assert_eq!(res, Ok(()));
+                        model_attached = Some((w, s));
+                    } else {
+                        prop_assert!(res.is_err());
+                    }
+                }
+                GrantOp::Input => {
+                    let res = k.input();
+                    let admissible = match &model_attached {
+                        Some((w, s)) => sel_in_grant(&model_ws, &model_sess, w, s.as_deref()),
+                        None => false,
+                    };
+                    if admissible {
+                        prop_assert_eq!(res, Ok(()));
+                    } else {
+                        prop_assert!(res.is_err());
                     }
                 }
             }
 
-            // Current epoch is monotonically non-decreasing
-            prop_assert!(lock.current_epoch() >= model_current);
-            prop_assert_eq!(lock.current_epoch(), model_current);
-            prop_assert_eq!(lock.locked_epoch(), model_locked);
-            prop_assert_eq!(lock.is_locked(), model_locked.is_some());
+            // Invariants mirror the TLA spec.
+            // NoUngrantedAttach: an attach without a grant is never admitted.
+            if k.is_attached() {
+                prop_assert!(k.has_grant());
+            }
+            // NoInputAfterRevoke: a live attach's selection lies inside the current grant.
+            if let Some((w, s)) = k.attached() {
+                prop_assert!(sel_in_grant(
+                    &k.granted_workspaces,
+                    &k.granted_sessions,
+                    w,
+                    s.as_deref()
+                ));
+            }
+            prop_assert_eq!(k.epoch(), model_epoch);
         }
     }
 }

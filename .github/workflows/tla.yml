@@ -55,6 +55,7 @@ jobs:
           bun specs/tests/agent-state-mutants.mjs
           bun specs/tests/attention-lifecycle-mutants.mjs
           bun specs/tests/browser-mutants.mjs
+          bun specs/tests/remote-device-grant-mutants.mjs
 
       - name: Validate positive NDJSON traces against TLA+ trace specs
         run: |
@@ -63,7 +64,7 @@ jobs:
           bun scripts/run-tlc.mjs --trace DaemonHandoverTrace $T/handover_happy_commit.ndjson
           bun scripts/run-tlc.mjs --trace DaemonHandoverTrace $T/handover_rollback.ndjson
           bun scripts/run-tlc.mjs --trace SessionReplayGapTrace $T/session_replay_gap.valid.ndjson
-          bun scripts/run-tlc.mjs --trace RemoteDesktopLockTrace $T/remote_desktop_lock.valid.ndjson
+          bun scripts/run-tlc.mjs --trace RemoteDeviceGrantTrace $T/device_grant.valid.ndjson
           bun scripts/run-tlc.mjs --trace AgentStateTrace $T/agent_state.valid.ndjson
           bun scripts/run-tlc.mjs --trace AttentionLifecycleTrace $T/attention_lifecycle.valid.ndjson
 
@@ -73,7 +74,9 @@ jobs:
           bash scripts/verify-rejected-traces.sh /tmp/ferryx-traces <<'PAIRS'
           DaemonHandoverTrace invalid_active_to_retired.ndjson ~EventuallyFinished
           SessionReplayGapTrace session_replay_gap.negative.ndjson -
-          RemoteDesktopLockTrace remote_desktop_lock.negative.ndjson -
+          DeviceGrantTrace device_grant.negative.attach.ndjson NoUngrantedAttach
+          DeviceGrantTrace device_grant.negative.input.ndjson NoInputAfterRevoke
+          DeviceGrantTrace device_grant.negative.select.ndjson DeviceIsolation
           AgentStateTrace agent_state.negative.ndjson ProtocolNeverOverridesAgent
           AgentStateTrace agent_state.negative_discovery.ndjson NoClobberAuthoritative
           AgentStateTrace agent_state.negative_sanitize.ndjson PresentedWhitelist
@@ -88,6 +91,7 @@ jobs:
           AttentionLifecycleTrace attention_lifecycle.negative.BadgeMatchesSnapshot.ndjson BadgeMatchesSnapshot
           AttentionLifecycleTrace attention_lifecycle.negative.CaptureGuardSuppressesAllPushKinds.ndjson CaptureGuardSuppressesAllPushKinds
           AttentionLifecycleTrace attention_lifecycle.negative.SessionMatchesModel.ndjson SessionMatchesModel
+          AttentionLifecycleTrace attention_lifecycle.negative.SessionDeathIsShown.ndjson SessionMatchesModel
           PAIRS
 
   # The daemon crate needs the Ghostty submodule, Zig and the FFmpeg SDK, which the farm-test recipe sets up.

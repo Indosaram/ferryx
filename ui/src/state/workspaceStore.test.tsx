@@ -380,6 +380,53 @@ describe("useWorkspaceStore terminal ownership", () => {
     unmount();
   });
 
+  it("opens a tab in the source session's live directory, keeping its worktree and carried-over name", async () => {
+    const { services } = createServices();
+    services.spawnTerminalDetailed = vi.fn(async () => ({
+      sessionId: "backend-here", session: { cwd: "/repo/main/packages/api" },
+    }));
+    const { result } = renderHook(() =>
+      useWorkspaceStore({ workspaceId: "ws-main", initialWorktrees: [worktree], services }),
+    );
+    let tabId = "";
+    await act(async () => {
+      tabId = openedTab(await result.current.openTab(worktree, undefined, undefined, undefined, undefined, {
+        cwd: worktree.path, inheritFromSessionId: "source-backend", customLabel: "api",
+      }));
+    });
+
+    expect(services.spawnTerminalDetailed).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ cwd: null, inheritFromSessionId: "source-backend" }),
+    );
+    const tab = result.current.state.layout.tabs.find((candidate) => candidate.id === tabId) as TerminalTab;
+    expect(tab.customLabel).toBe("api");
+    expect(result.current.state.sessions[tab.sessionId]).toMatchObject({
+      backendSessionId: "backend-here", cwd: "/repo/main/packages/api", worktreePath: worktree.path,
+    });
+  });
+
+  it("opens the tab at the worktree root when the source session's directory is outside it", async () => {
+    const { services } = createServices();
+    const spawn = vi.fn<NonNullable<WorkspaceServices["spawnTerminalDetailed"]>>()
+      .mockRejectedValueOnce({ code: "PATH_OUTSIDE_WORKSPACE", message: "outside", details: {} })
+      .mockResolvedValueOnce({ sessionId: "backend-root", session: { cwd: worktree.path } });
+    services.spawnTerminalDetailed = spawn;
+    const { result } = renderHook(() =>
+      useWorkspaceStore({ workspaceId: "ws-main", initialWorktrees: [worktree], services }),
+    );
+    await act(async () => {
+      openedTab(await result.current.openTab(worktree, undefined, undefined, undefined, undefined, {
+        cwd: "/tmp", inheritFromSessionId: "source-backend",
+      }));
+    });
+
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(spawn.mock.calls[1][0]).toMatchObject({ cwd: worktree.path, inheritFromSessionId: null });
+    expect(Object.values(result.current.state.sessions)).toEqual([
+      expect.objectContaining({ backendSessionId: "backend-root", cwd: worktree.path }),
+    ]);
+  });
+
   it("forwards a per-tab shell override to the backend spawn", async () => {
     const { services } = createServices();
     const { result } = renderHook(() =>

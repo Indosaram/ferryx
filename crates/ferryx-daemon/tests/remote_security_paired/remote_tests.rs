@@ -15,6 +15,31 @@ mod ssh;
 #[path = "machine_auth_tests.rs"]
 mod machine_auth;
 
+/// Grants `device_id` the sessions of `workspace_id` (todo 9 per-device grant).
+/// A `None` `sessions` grants every session in the workspace; a `Some` pins the
+/// device to that subset. Under the retired single-desktop-selection lock a
+/// paired device attached whatever the desktop focused; the grant model refuses
+/// any attach outside the device's grant, so fixtures stage the grant they mean
+/// to exercise.
+fn grant_device(
+    state: &RemoteGatewayState,
+    device_id: &str,
+    workspace_id: &str,
+    sessions: Option<&[&str]>,
+) {
+    state
+        .device_grants
+        .grant(ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+            device_id: device_id.to_string(),
+            allowed_workspaces: vec![workspace_id.to_string()],
+            allowed_sessions: sessions
+                .map(|ids| ids.iter().map(|id| id.to_string()).collect()),
+            seeded: true,
+            epoch: 0,
+        })
+        .expect("grant device sessions");
+}
+
 #[test]
 fn test_auth_manager_pairing_and_revocation() {
     let auth = AuthManager::new();
@@ -716,7 +741,7 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
     let code_ctrl = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token_ctrl, _) = state
+    let (token_ctrl, device_ctrl) = state
         .auth_manager
         .exchange_pairing_code(&code_ctrl, "ControlDevice")
         .expect("pair ctrl");
@@ -728,6 +753,19 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
         .auth_manager
         .exchange_pairing_code(&code_view, "ViewDevice")
         .expect("pair view");
+
+    // Per-device grants (todo 9): the control device holds BOTH sessions (so the
+    // listing shows both and it can attach s1), while a second device holds only
+    // s1 so the attach gate refuses its s2 request (a session outside its grant).
+    grant_device(&state, &device_ctrl.id, "ws1", Some(&[s1.as_str(), s2.as_str()]));
+    let code_narrow = state
+        .auth_manager
+        .issue_mirror_test_grant(DevicePermission::Control);
+    let (token_narrow, device_narrow) = state
+        .auth_manager
+        .exchange_pairing_code(&code_narrow, "NarrowDevice")
+        .expect("pair narrow");
+    grant_device(&state, &device_narrow.id, "ws1", Some(&[s1.as_str()]));
 
     // 1. Without active selection set:
     // GET /api/v1/sessions must still return ALL running daemon sessions: listing
@@ -837,20 +875,22 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
     ws_listed_ids.sort();
     assert_eq!(ws_listed_ids, expected_ids);
 
-    // Attach to s2 (background session) MUST return 403 Forbidden even though PTY exists
+    // Attach to s2 with the device granted ONLY s1 MUST return 403 Forbidden even
+    // though the PTY exists: s2 is neither the granted-and-declared active session,
+    // so the admission gate refuses it (todo 9/10).
     let ws_status_s2 =
-        ws_handshake_status(addr, &format!("/api/v1/terminal/{s2}"), Some(&token_ctrl)).await;
+        ws_handshake_status(addr, &format!("/api/v1/terminal/{s2}"), Some(&token_narrow)).await;
     assert_eq!(
         ws_status_s2, 403,
-        "Attach to background session s2 must return 403 Forbidden"
+        "Attach to a session outside the device's grant must return 403 Forbidden"
     );
 
-    // Attach to s1 (active session) succeeds (101 Switching Protocols)
+    // Attach to s1 (granted session) succeeds (101 Switching Protocols)
     let ws_status_s1 =
         ws_handshake_status(addr, &format!("/api/v1/terminal/{s1}"), Some(&token_ctrl)).await;
     assert_eq!(
         ws_status_s1, 101,
-        "Attach to active session s1 must succeed with 101 Switching Protocols"
+        "Attach to the granted session s1 must succeed with 101 Switching Protocols"
     );
 
     // 3. Mobile selection request route
@@ -888,8 +928,10 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
         "Unregistered workspace selection must return 400 Bad Request"
     );
 
-    // Control device selects registered workspace -> 200 OK and emits safe desktop event
-    let (status, _) = http_request(
+    // Control device selects registered workspace -> 200 OK. The selection is
+    // recorded as the REQUESTING DEVICE'S OWN focus (todo 11): no desktop event
+    // is emitted, and the desktop's own selection is left untouched.
+    let (status, body) = http_request(
         addr,
         "POST",
         "/api/v1/workspace/select",
@@ -898,16 +940,23 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
     )
     .await;
     assert_eq!(status, 200);
-
-    let received = event_received.lock().take().expect("event was emitted");
-    assert_eq!(received.0, "remote_selection_requested");
-    assert_eq!(received.1["workspaceId"], "ws1");
-    // Verify NEVER a local absolute path, cwd, or repoRoot in payload
-    let serialized_payload = received.1.to_string();
+    let payload: serde_json::Value = serde_json::from_str(&body).expect("parse select payload");
+    assert_eq!(payload["workspaceId"], "ws1");
+    // Verify NEVER a local absolute path, cwd, or repoRoot in the response payload.
     assert!(
-        !serialized_payload.contains(repo_root.to_str().unwrap()),
-        "Event payload must never expose repo root or local absolute paths"
+        !body.contains(repo_root.to_str().unwrap()),
+        "Selection payload must never expose repo root or local absolute paths"
     );
+    // No desktop selection event: the phone never moves the desktop's focus.
+    assert!(
+        event_received.lock().is_none(),
+        "remote selection must not emit a desktop focus event (todo 11, IS-4)"
+    );
+    // The device's own selection recorded the workspace focus.
+    let own = state
+        .device_selection(&device_ctrl.id)
+        .expect("device selection recorded");
+    assert_eq!(own.workspace_id.as_deref(), Some("ws1"));
 
     // Create a worktree to test worktree selection
     let mgr = registry.manager("ws1").unwrap();
@@ -921,8 +970,8 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
         })
         .expect("create worktree");
 
-    // Select valid worktree
-    let (status, _) = http_request(
+    // Select valid worktree: recorded as the device's own focus, no desktop event.
+    let (status, body) = http_request(
         addr,
         "POST",
         "/api/v1/workspace/select",
@@ -931,18 +980,24 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
     )
     .await;
     assert_eq!(status, 200);
-    let received_wt = event_received.lock().take().expect("wt event emitted");
-    assert_eq!(received_wt.1["workspaceId"], "ws1");
-    assert_eq!(received_wt.1["worktreeSlug"], "feat");
-    assert_eq!(received_wt.1["worktree"]["wsId"], "ws1");
-    assert_eq!(received_wt.1["worktree"]["slug"], "feat");
+    let wt_payload: serde_json::Value = serde_json::from_str(&body).expect("parse wt payload");
+    assert_eq!(wt_payload["workspaceId"], "ws1");
+    assert_eq!(wt_payload["worktreeSlug"], "feat");
+    assert_eq!(wt_payload["worktree"]["wsId"], "ws1");
+    assert_eq!(wt_payload["worktree"]["slug"], "feat");
     assert!(
-        !received_wt
-            .1
-            .to_string()
-            .contains(wt_path.to_str().unwrap()),
-        "Worktree event payload must not leak local path"
+        !body.contains(wt_path.to_str().unwrap()),
+        "Worktree selection payload must not leak local path"
     );
+    assert!(
+        event_received.lock().is_none(),
+        "remote worktree selection must not emit a desktop focus event"
+    );
+    let own_wt = state
+        .device_selection(&device_ctrl.id)
+        .expect("device selection recorded");
+    assert_eq!(own_wt.workspace_id.as_deref(), Some("ws1"));
+    assert_eq!(own_wt.worktree_slug.as_deref(), Some("feat"));
 
     // Select invalid worktree slug -> 400 Bad Request
     let (status, _) = http_request(
@@ -1420,7 +1475,7 @@ impl GridSocketTestHarness {
             relay_url: None,
         };
         state.set_active_selection(RemoteActiveDesktopSelection {
-            workspace_id: None,
+            workspace_id: Some("ws".to_string()),
             worktree_slug: None,
             worktree_label: None,
             session_id: Some(session_id.clone()),
@@ -1430,10 +1485,12 @@ impl GridSocketTestHarness {
         let pairing_code = state
             .auth_manager
             .issue_mirror_test_grant(DevicePermission::Control);
-        let (token, _) = state
+        let (token, device) = state
             .auth_manager
             .exchange_pairing_code(&pairing_code, "GridSocketTest")
             .expect("pair grid socket client");
+        // Per-device grant (todo 9): the device may attach its harness session.
+        grant_device(&state, &device.id, "ws", None);
         let (handle, addr) = start_remote_server(Arc::clone(&state))
             .await
             .expect("start test server");
@@ -1620,7 +1677,7 @@ async fn test_grid_render_attach_sends_full_frame_with_session_dimensions() {
         relay_url: None,
     };
     state.set_active_selection(RemoteActiveDesktopSelection {
-        workspace_id: None,
+        workspace_id: Some("ws".to_string()),
         worktree_slug: None,
         worktree_label: None,
         session_id: Some(session_id.clone()),
@@ -1630,10 +1687,12 @@ async fn test_grid_render_attach_sends_full_frame_with_session_dimensions() {
     let pairing_code = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "GridMirrorTest")
         .expect("pair grid client");
+    // Per-device grant (todo 9): the device may attach its grid mirror session.
+    grant_device(&state, &device.id, "ws", None);
     let (handle, addr) = start_remote_server(Arc::clone(&state))
         .await
         .expect("start grid remote server");
@@ -1730,16 +1789,19 @@ async fn recovery_consistency_grid_socket_replay_gap_recovers_retained_snapshot_
         relay_url: None,
     };
     state.set_active_selection(RemoteActiveDesktopSelection {
+        workspace_id: Some("ws".to_string()),
         session_id: Some(session_id.clone()),
         ..Default::default()
     });
     let pairing_code = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "GridSocketTest")
         .expect("pair client");
+    // Per-device grant (todo 9): the device may attach the gap-replay session.
+    grant_device(&state, &device.id, "ws", None);
     let (handle, addr) = start_remote_server(state).await.expect("start server");
     let mut stream = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -1917,7 +1979,7 @@ async fn recovery_consistency_grid_socket_non_empty_gap_chunk_covered_by_snapsho
         relay_url: None,
     };
     state.set_active_selection(RemoteActiveDesktopSelection {
-        workspace_id: None,
+        workspace_id: Some("ws".to_string()),
         worktree_slug: None,
         worktree_label: None,
         session_id: Some(session_id.clone()),
@@ -1927,10 +1989,12 @@ async fn recovery_consistency_grid_socket_non_empty_gap_chunk_covered_by_snapsho
     let pairing_code = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "GridSocketTest")
         .expect("pair client");
+    // Per-device grant (todo 9): the device may attach the replay-gap session.
+    grant_device(&state, &device.id, "ws", None);
     let (handle, addr) = start_remote_server(Arc::clone(&state))
         .await
         .expect("start server");
@@ -2120,7 +2184,7 @@ async fn test_legacy_terminal_socket_emits_binary_snapshot_without_grid_text_fra
 }
 
 #[tokio::test]
-async fn test_connected_terminal_websocket_closed_when_active_selection_changes() {
+async fn test_connected_terminal_websocket_closed_when_own_device_selection_changes() {
     use tokio::io::AsyncReadExt;
 
     let dir = tempfile::TempDir::new().expect("tempdir");
@@ -2195,12 +2259,17 @@ async fn test_connected_terminal_websocket_closed_when_active_selection_changes(
     let code_ctrl = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token_ctrl, _) = state
+    let (token_ctrl, device_ctrl) = state
         .auth_manager
         .exchange_pairing_code(&code_ctrl, "ControlDevice")
         .expect("pair ctrl");
 
-    // 1. Declare active selection as session s1
+    // Per-device grant (todo 9): the device may attach both sessions of ws1.
+    grant_device(&state, &device_ctrl.id, "ws1", Some(&[s1.as_str(), s2.as_str()]));
+
+    // 1. Declare the desktop selection as session s1 and give the device its own
+    // matching selection (todo 11): the phone focuses s1 independently of the
+    // desktop.
     state.set_active_selection(RemoteActiveDesktopSelection {
         workspace_id: Some("ws1".into()),
         worktree_slug: None,
@@ -2208,17 +2277,31 @@ async fn test_connected_terminal_websocket_closed_when_active_selection_changes(
         session_id: Some(s1.clone()),
         ..Default::default()
     });
+    state.set_device_selection(
+        &device_ctrl.id,
+        &RemoteActiveDesktopSelection {
+            workspace_id: Some("ws1".into()),
+            worktree_slug: None,
+            worktree_label: Some("main".into()),
+            session_id: Some(s1.clone()),
+            ..Default::default()
+        },
+    );
 
     // 2. Connect WebSocket to active session s1 -> succeeds
     let mut ws1_stream =
         open_ws_stream(addr, &format!("/api/v1/terminal/{s1}"), Some(&token_ctrl)).await;
 
-    // 3. Connect WebSocket to background session s2 -> fails with 403
+    // 3. Connect WebSocket to s2 while the desktop declares s1: the session is
+    // not the granted-and-declared active selection, so the admission gate
+    // refuses it with a typed 403 (todo 9/10).
     let s2_status =
         ws_handshake_status(addr, &format!("/api/v1/terminal/{s2}"), Some(&token_ctrl)).await;
     assert_eq!(s2_status, 403);
 
-    // 4. Change active selection from s1 to s2
+    // 4. The desktop moves focus from s1 to s2. Under the retired single-lock
+    // model this closed the phone's socket; under per-device grants the phone
+    // KEEPS its session: the desktop's focus is invariant from the device's.
     state.set_active_selection(RemoteActiveDesktopSelection {
         workspace_id: Some("ws1".into()),
         worktree_slug: None,
@@ -2227,8 +2310,44 @@ async fn test_connected_terminal_websocket_closed_when_active_selection_changes(
         ..Default::default()
     });
 
-    // 5. Existing WebSocket connection on session s1 MUST be closed after focus changes.
-    // PTY bytes legitimately emitted before the switch may already be buffered in TCP.
+    // Bounded negative assertion: the socket must NOT close within the window.
+    // Buffered PTY output is fine; a close/reset is not.
+    let mut read_buf = [0u8; 1024];
+    let desktop_move = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+        loop {
+            match ws1_stream.read(&mut read_buf).await {
+                Ok(0) => break "closed",
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    break "closed";
+                }
+                Err(error) => panic!("unexpected read error: {error}"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        desktop_move.is_err(),
+        "desktop focus change must not close the phone's socket (got {desktop_move:?})"
+    );
+
+    // 5. The phone's OWN selection moves to s2: only now does the socket bound
+    // to s1 close (todo 11). This is the new invariant the watcher enforces.
+    state.set_device_selection(
+        &device_ctrl.id,
+        &RemoteActiveDesktopSelection {
+            workspace_id: Some("ws1".into()),
+            worktree_slug: None,
+            worktree_label: Some("main".into()),
+            session_id: Some(s2.clone()),
+            ..Default::default()
+        },
+    );
     let mut read_buf = [0u8; 1024];
     let close_result = tokio::time::timeout(std::time::Duration::from_millis(500), async {
         loop {
@@ -2252,7 +2371,7 @@ async fn test_connected_terminal_websocket_closed_when_active_selection_changes(
     .await;
     assert!(
         close_result.is_ok(),
-        "WebSocket on s1 timed out waiting for server to revoke/close connection after focus switched to s2"
+        "WebSocket on s1 timed out waiting for the server to close it after the device's own selection moved to s2"
     );
 
     handle.stop();
@@ -2366,6 +2485,21 @@ async fn test_daemon_owned_remote_chain_end_to_end() {
     assert_eq!(pair_status, 200);
     let pair_parsed: serde_json::Value = serde_json::from_str(&pair_body).expect("parse pair resp");
     let token = pair_parsed["token"].as_str().expect("token").to_string();
+    let pair_device_id = pair_parsed["device"]["id"]
+        .as_str()
+        .expect("device id")
+        .to_string();
+    // Per-device grant (todo 9): the control device may attach the focused session.
+    server.remote_state().device_grants.grant(
+        ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+            device_id: pair_device_id.clone(),
+            allowed_workspaces: vec![ws_id.to_string()],
+            allowed_sessions: None,
+            seeded: true,
+            epoch: 0,
+        },
+    )
+    .expect("grant control device workspace");
 
     // 7. Verify authenticated HTTP health & state exposes exactly that focused session
     let (health_status, health_body) =
@@ -2471,19 +2605,6 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
         .expect("workspace manager");
     let worktree_slug = "mobile-control";
 
-    let (selection_tx, selection_rx) = tokio::sync::oneshot::channel();
-    let selection_tx = Arc::new(parking_lot::Mutex::new(Some(selection_tx)));
-    server.remote_state().set_desktop_event_sink(Arc::new({
-        let selection_tx = Arc::clone(&selection_tx);
-        move |event, payload| {
-            if event == REMOTE_SELECTION_REQUEST_EVENT {
-                if let Some(sender) = selection_tx.lock().take() {
-                    let _ = sender.send(payload);
-                }
-            }
-        }
-    }));
-
     daemon_client
         .remote_configure(RemoteGatewayConfig {
             mode: RemoteNetworkMode::LocalNetwork,
@@ -2547,11 +2668,24 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
     )
     .await;
     assert_eq!(pair_status, 200);
-    let token = serde_json::from_str::<serde_json::Value>(&pair_body).expect("pair response JSON")
-        ["token"]
+    let pair_response: serde_json::Value =
+        serde_json::from_str(&pair_body).expect("pair response JSON");
+    let token = pair_response["token"].as_str().expect("pair token").to_string();
+    let mirror_device_id = pair_response["device"]["id"]
         .as_str()
-        .expect("pair token")
+        .expect("mirror device id")
         .to_string();
+    // Per-device grant (todo 9): the mirror device may attach the worktree session.
+    server.remote_state().device_grants.grant(
+        ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+            device_id: mirror_device_id.clone(),
+            allowed_workspaces: vec![workspace_id.to_string()],
+            allowed_sessions: None,
+            seeded: true,
+            epoch: 0,
+        },
+    )
+    .expect("grant mirror device workspace");
 
     let create_body = format!(
         r#"{{"workspaceId":"{workspace_id}","worktree":{{"wsId":"{workspace_id}","slug":"{worktree_slug}"}},"baseRef":null}}"#
@@ -2620,7 +2754,7 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
 
     let select_body =
         format!(r#"{{"workspaceId":"{workspace_id}","worktreeSlug":"{worktree_slug}"}}"#);
-    let (select_status, _) = http_request(
+    let (select_status, select_body_resp) = http_request(
         bound_addr,
         "POST",
         "/api/v1/workspace/select",
@@ -2629,18 +2763,25 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
     )
     .await;
     assert_eq!(select_status, 200);
-    let selection_event = tokio::time::timeout(std::time::Duration::from_secs(2), selection_rx)
-        .await
-        .expect("timed out waiting for desktop selection request")
-        .expect("desktop selection sender remains available");
+    // Per-device selection (todo 11, IS-4): the phone's selection is recorded as
+    // ITS OWN focus and never emitted as a desktop focus event. The desktop's
+    // own selection is unchanged by the phone.
+    let selection_event: serde_json::Value =
+        serde_json::from_str(&select_body_resp).expect("parse select response");
     assert_eq!(selection_event["workspaceId"], workspace_id);
     assert_eq!(selection_event["worktreeSlug"], worktree_slug);
     assert!(
         !selection_event
             .to_string()
             .contains(dir.path().to_str().expect("temp root utf-8")),
-        "desktop event must not expose local paths"
+        "selection response must not expose local paths"
     );
+    let own_selection = server
+        .remote_state()
+        .device_selection(&mirror_device_id)
+        .expect("phone selection recorded as its own focus");
+    assert_eq!(own_selection.workspace_id.as_deref(), Some(workspace_id));
+    assert_eq!(own_selection.worktree_slug.as_deref(), Some(worktree_slug));
 
     daemon_client
         .remote_set_active_selection(Some(RemoteActiveDesktopSelection {
@@ -3009,7 +3150,7 @@ async fn test_remote_select_workspace_with_tab_selector_and_primary_worktree() {
     let code_ctrl = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token_ctrl, _) = state
+    let (token_ctrl, device_ctrl) = state
         .auth_manager
         .exchange_pairing_code(&code_ctrl, "ControlDevice")
         .expect("pair ctrl");
@@ -3100,13 +3241,19 @@ async fn test_remote_select_workspace_with_tab_selector_and_primary_worktree() {
     assert_eq!(select_resp["worktreeSlug"], "feature-tab");
     assert_eq!(select_resp["tabId"], "tab-term-selected");
 
-    let (event_name, event_payload) = event_received.lock().take().expect("desktop event emitted");
-    assert_eq!(event_name, "remote_selection_requested");
-    assert_eq!(event_payload["workspaceId"], workspace_id);
-    assert_eq!(event_payload["worktreeSlug"], "feature-tab");
-    assert_eq!(event_payload["tabId"], "tab-term-selected");
+    // Per-device selection (todo 11, IS-4): the selection is recorded as the
+    // requesting device's own focus; no desktop focus event is emitted.
+    assert!(
+        event_received.lock().is_none(),
+        "remote selection must not emit a desktop focus event"
+    );
+    let own = state
+        .device_selection(&device_ctrl.id)
+        .expect("device selection recorded");
+    assert_eq!(own.workspace_id.as_deref(), Some(workspace_id));
+    assert_eq!(own.tab_id.as_deref(), Some("tab-term-selected"));
 
-    // Creation shares selection validation and reaches the real desktop event sink.
+    // Creation shares selection validation and records per-device focus.
     for (token, slug, tab_id, expected) in [
         (Some(token_view.as_str()), "feature-tab", None, 403),
         (None, "feature-tab", None, 401),
@@ -3137,19 +3284,19 @@ async fn test_remote_select_workspace_with_tab_selector_and_primary_worktree() {
         .await;
         assert_eq!(status, expected, "{body}");
         if expected == 200 {
-            let (event, payload) = event_received
-                .lock()
-                .take()
-                .expect("creation event emitted before HTTP response");
-            assert_eq!(event, REMOTE_SELECTION_REQUEST_EVENT);
+            // The response carries the selection payload; no desktop focus event
+            // is emitted, and no local path leaks.
+            let payload: serde_json::Value = serde_json::from_str(&body).expect("select json");
             assert_eq!(payload["createTerminal"], true);
             assert_eq!(payload["workspaceId"], workspace_id);
             assert_eq!(payload["worktreeSlug"], slug);
             assert!(payload.get("tabId").is_none());
             assert!(!body.contains(&repo_root.to_string_lossy().to_string()));
-        } else {
-            assert!(event_received.lock().is_none());
         }
+        assert!(
+            event_received.lock().is_none(),
+            "remote selection must not emit a desktop focus event"
+        );
     }
 
     // 3. Primary worktree selection (without worktreeSlug) with tab selector
@@ -3190,13 +3337,16 @@ async fn test_remote_select_workspace_with_tab_selector_and_primary_worktree() {
             || select_primary_resp["worktreeSlug"].is_null()
     );
 
-    let (primary_name, primary_payload) = event_received
-        .lock()
-        .take()
-        .expect("primary desktop event emitted");
-    assert_eq!(primary_name, "remote_selection_requested");
-    assert_eq!(primary_payload["workspaceId"], workspace_id);
-    assert_eq!(primary_payload["tabId"], "tab-primary-2");
+    // Per-device selection, not a desktop focus event.
+    assert!(
+        event_received.lock().is_none(),
+        "remote selection must not emit a desktop focus event"
+    );
+    let own_primary = state
+        .device_selection(&device_ctrl.id)
+        .expect("device selection recorded");
+    assert_eq!(own_primary.workspace_id.as_deref(), Some(workspace_id));
+    assert_eq!(own_primary.tab_id.as_deref(), Some("tab-primary-2"));
 
     // 4. GET /api/v1/workspace/state contains safe active terminal tab descriptors
     state.set_active_selection(RemoteActiveDesktopSelection {
@@ -3776,6 +3926,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
                             let exit = serde_json::to_string(&DaemonStreamMessage::Exit {
                                 session_id: std::borrow::Cow::Borrowed(&legacy_session_for_exit),
                                 exit_code: Some(0),
+                                exit_reason: None,
                                 incarnation: None,
                             })
                             .unwrap()
@@ -3834,10 +3985,12 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
     let pairing_code = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "LegacyPeerTestDevice")
         .expect("pair device");
+    // Per-device grant (todo 9): the device may attach the legacy-peer session.
+    grant_device(&state, &device.id, "mock-ws", None);
 
     let (server_handle, addr) =
         start_remote_server_with_resolver(Arc::clone(&state), Arc::new(LoopbackOverlayResolver))

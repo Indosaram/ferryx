@@ -2516,6 +2516,7 @@ async fn attach_decodes_json_without_the_acknowledgement_and_binary_with_it() {
     let exit = DaemonStreamMessage::Exit {
         session_id: "s1".into(),
         exit_code: Some(3),
+        exit_reason: None,
         incarnation: None,
     };
 

@@ -69,71 +69,79 @@ ApplyEvent(e) ==
                  [] e.event = "blur" -> Put(winFocused, e.window, FALSE)
                  [] OTHER -> winFocused
            coalesce == bellCooldown /\ bellShown
+           \* Nothing a dead session reports later changes its item.
+           ev == IF sessKind = "sessionDied"
+                    /\ e.event \in {"agentCompleted", "agentNeedsYou", "resumeWorking", "sessionExited"}
+                 THEN "ignored" ELSE e.event
            nextSessStatus ==
-               CASE e.event = "observe" ->
+               CASE ev = "observe" ->
                        IF winIsFocused /\ e.observed /\ sessStatus \in {"pending", "active"}
                        THEN "acked" ELSE sessStatus
-                 [] e.event = "bell" ->
+                 [] ev = "bell" ->
                        IF e.bellEnabled /\ ~e.observed /\ sessStatus = "idle"
                        THEN "active" ELSE sessStatus
-                 [] e.event = "agentCompleted" ->
+                 [] ev = "agentCompleted" ->
                        IF e.observed THEN "acked"
                        ELSE IF coalesce THEN "active"
                        ELSE "pending"
-                 [] e.event = "agentNeedsYou" ->
+                 [] ev = "agentNeedsYou" ->
                        IF e.observed THEN "acked" ELSE "active"
-                 [] e.event = "settleTick" ->
+                 [] ev = "settleTick" ->
                        IF sessStatus = "pending"
                        THEN (IF e.observed THEN "acked" ELSE "active")
                        ELSE sessStatus
-                 [] e.event = "snooze" ->
+                 [] ev = "snooze" ->
                        IF sessStatus \in {"pending", "active"} THEN "snoozed" ELSE sessStatus
-                 [] e.event = "snoozeTick" ->
+                 [] ev = "snoozeTick" ->
                        IF sessStatus = "snoozed"
                        THEN (IF e.observed THEN "acked" ELSE "active")
                        ELSE sessStatus
-                 [] e.event = "ack" -> "acked"
-                 [] e.event = "resumeWorking" -> "idle"
+                 [] ev = "ack" -> "acked"
+                 [] ev = "resumeWorking" -> "idle"
+                 [] ev = "sessionExited" -> IF e.observed THEN "acked" ELSE "active"
                  [] OTHER -> sessStatus
            nextSessKind ==
-               CASE e.event = "bell" ->
+               CASE ev = "bell" ->
                        IF e.bellEnabled /\ ~e.observed /\ sessStatus = "idle"
                        THEN "bell" ELSE sessKind
-                 [] e.event = "agentCompleted" -> "completed"
-                 [] e.event = "agentNeedsYou" -> "needsYou"
-                 [] e.event = "resumeWorking" -> "none"
+                 [] ev = "agentCompleted" -> "completed"
+                 [] ev = "agentNeedsYou" -> "needsYou"
+                 [] ev = "resumeWorking" -> "none"
+                 [] ev = "sessionExited" -> "sessionDied"
                  [] OTHER -> sessKind
            nextSessBanner ==
-               CASE e.event = "observe" ->
+               CASE ev = "observe" ->
                        IF winIsFocused /\ e.observed /\ sessStatus \in {"pending", "active"}
                        THEN FALSE ELSE sessBanner
-                 [] e.event = "bell" ->
+                 [] ev = "bell" ->
                        IF e.bellEnabled /\ ~e.observed /\ sessStatus = "idle"
                        THEN TRUE ELSE sessBanner
-                 [] e.event = "agentCompleted" ->
+                 [] ev = "agentCompleted" ->
                        IF e.observed THEN FALSE ELSE coalesce
-                 [] e.event = "agentNeedsYou" -> ~e.observed
-                 [] e.event = "settleTick" ->
+                 [] ev = "agentNeedsYou" -> ~e.observed
+                 [] ev = "settleTick" ->
                        IF sessStatus = "pending" THEN ~e.observed ELSE sessBanner
-                 [] e.event = "snooze" -> FALSE
-                 [] e.event = "snoozeTick" ->
+                 [] ev = "snooze" -> FALSE
+                 [] ev = "snoozeTick" ->
                        IF sessStatus = "snoozed"
                        THEN (~e.observed /\ (sessKind # "bell" \/ e.bellEnabled))
                        ELSE sessBanner
-                 [] e.event = "ack" -> FALSE
-                 [] e.event = "resumeWorking" -> FALSE
+                 [] ev = "ack" -> FALSE
+                 [] ev = "resumeWorking" -> FALSE
+                 [] ev = "sessionExited" -> ~e.observed
                  [] OTHER -> sessBanner
            nextBellShown ==
-               CASE e.event = "bell" ->
+               CASE ev = "bell" ->
                        IF e.bellEnabled /\ ~e.observed /\ sessStatus = "idle"
                        THEN TRUE ELSE bellShown
-                 [] e.event = "observe" ->
+                 [] ev = "observe" ->
                        IF winIsFocused /\ e.observed /\ sessStatus \in {"pending", "active"}
                        THEN FALSE ELSE bellShown
-                 [] e.event \in {"agentCompleted", "agentNeedsYou", "snooze", "ack", "resumeWorking"} -> FALSE
+                 [] ev \in {"agentCompleted", "agentNeedsYou", "snooze", "ack", "resumeWorking",
+                              "sessionExited"} -> FALSE
                  [] OTHER -> bellShown
            nextBellCooldown ==
-               CASE e.event = "bell" ->
+               CASE ev = "bell" ->
                        IF e.bellEnabled /\ ~e.observed /\ sessStatus = "idle"
                        THEN TRUE ELSE bellCooldown
                  [] OTHER -> bellCooldown
@@ -146,9 +154,9 @@ ApplyEvent(e) ==
                  [] e.event = "approvalResolve" -> FALSE
                  [] OTHER -> approvalActive
            nextEpAlerts ==
-               CASE e.event = "agentCompleted" -> IF ~e.observed /\ coalesce THEN e.emittedBanners ELSE 0
-                 [] e.event = "agentNeedsYou" -> e.emittedBanners
-                 [] e.event = "settleTick" ->
+               CASE ev = "agentCompleted" -> IF ~e.observed /\ coalesce THEN e.emittedBanners ELSE 0
+                 [] ev = "agentNeedsYou" -> e.emittedBanners
+                 [] ev = "settleTick" ->
                        IF sessStatus \in {"pending", "active"}
                        THEN curEpAlerts + e.emittedBanners
                        ELSE curEpAlerts
@@ -157,10 +165,12 @@ ApplyEvent(e) ==
                ExpectedBadge(nextSessStatus, nextSessKind, nextMail, nextApproval, e.bellEnabled, e.includeMail)
            dupHit ==
                \/ nextEpAlerts > 1
-               \/ (e.event \in {"agentCompleted", "agentNeedsYou", "settleTick"} /\ e.emittedBanners > 1)
+               \/ (e.event \in {"agentCompleted", "agentNeedsYou", "settleTick", "sessionExited"}
+                   /\ e.emittedBanners > 1)
+               \/ (ev = "ignored" /\ e.emittedBanners > 0)
            bellHit ==
                \/ (e.event = "bell" /\ ~e.bellEnabled /\ (e.emittedBanners > 0 \/ e.emittedSound \/ e.sessionBannerShown))
-               \/ (e.event = "agentNeedsYou" /\ ~e.bellEnabled /\ ~e.observed /\ e.emittedBanners = 0)
+               \/ (ev = "agentNeedsYou" /\ ~e.bellEnabled /\ ~e.observed /\ e.emittedBanners = 0)
                \/ (e.event = "settleTick" /\ sessStatus = "pending" /\ ~e.bellEnabled /\ ~e.observed
                    /\ (e.emittedBanners = 0 \/ ~e.emittedSound))
            unfocusedHit ==
@@ -176,7 +186,7 @@ ApplyEvent(e) ==
            \* Leaves out what the unfocused and stale flags already report.
            sessionHit ==
                /\ e.event \in {"observe", "bell", "agentCompleted", "agentNeedsYou", "settleTick",
-                              "snooze", "snoozeTick", "ack", "resumeWorking"}
+                              "snooze", "snoozeTick", "ack", "resumeWorking", "sessionExited"}
                /\ ~unfocusedHit /\ ~staleHit
                /\ \/ e.sessionStatus # (IF nextSessStatus = "idle" THEN "none" ELSE nextSessStatus)
                   \/ e.sessionBannerShown # nextSessBanner

@@ -1142,6 +1142,19 @@ pub enum DaemonRequest {
     ResetAgentState {
         session_id: String,
     },
+    /// Input fencing (todo 12): who types into `session_id` now, for the
+    /// "another device is viewing" indicator. Answered `InputOwnershipOk`.
+    #[serde(rename_all = "camelCase")]
+    InputOwnershipStatus {
+        session_id: String,
+    },
+    /// Input fencing (todo 12): the caller takes the input right for
+    /// `session_id` from its current holder. Answered `InputOwnershipOk`
+    /// naming the new holder.
+    #[serde(rename_all = "camelCase")]
+    InputOwnershipTakeover {
+        session_id: String,
+    },
     /// The user saw the session (a desktop pane gained focus, a phone opened it): drop its
     /// OSC 7501 `done`/`error` outcome. A daemon older than this request answers it as malformed.
     #[serde(rename_all = "camelCase")]
@@ -2617,6 +2630,15 @@ pub enum DaemonResponse {
     },
     ResetAgentStateOk,
     AcknowledgeAgentOutcomeOk,
+    /// Input fencing (todo 12): the current holder of `session_id`'s input
+    /// right, or `None` when it is free. Answers `InputOwnershipStatus` and
+    /// `InputOwnershipTakeover`.
+    #[serde(rename_all = "camelCase")]
+    InputOwnershipOk {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<serde_json::Value>,
+    },
     #[serde(rename_all = "camelCase")]
     AgentControlOk {
         result: serde_json::Value,
@@ -3094,6 +3116,13 @@ pub enum DaemonStreamMessage<'a> {
     Exit {
         session_id: Cow<'a, str>,
         exit_code: Option<i32>,
+        /// Why the process ended. Absent from older daemons and for a session whose owner did not say.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_lenient_option"
+        )]
+        exit_reason: Option<ExitReason>,
         /// Incarnation of the PTY whose stream ended. The frontend only accepts an exit for the
         /// incarnation it is bound to, so an exit without it cannot settle the pane.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4872,6 +4901,7 @@ mod tests {
             DaemonStreamMessage::Exit {
                 session_id: Cow::Borrowed("s1"),
                 exit_code: Some(3),
+                exit_reason: Some(ExitReason::Signalled { signal: 9 }),
                 incarnation: Some(Cow::Borrowed("inc-1")),
             },
         ];
@@ -4902,6 +4932,33 @@ mod tests {
                 "cut at {cut}"
             );
             assert_eq!(frames.len(), cut);
+        }
+    }
+
+    #[test]
+    fn an_exit_frame_survives_a_missing_or_unknown_reason() {
+        for (reason, expected) in [
+            ("", None),
+            (
+                r#","exitReason":{"kind":"signalled","signal":15}"#,
+                Some(ExitReason::Signalled { signal: 15 }),
+            ),
+            (
+                r#","exitReason":{"kind":"evictedByNewerDaemon","by":"x"}"#,
+                Some(ExitReason::Unknown),
+            ),
+            (r#","exitReason":"text""#, None),
+        ] {
+            let frame = format!(r#"{{"type":"exit","sessionId":"s","exitCode":7{reason}}}"#);
+            let DaemonStreamMessage::Exit {
+                exit_code,
+                exit_reason,
+                ..
+            } = decode_daemon_stream_frame(&frame).expect("the exit still arrives")
+            else {
+                panic!("expected an exit: {frame}");
+            };
+            assert_eq!((exit_code, exit_reason), (Some(7), expected), "{frame}");
         }
     }
 
@@ -4943,6 +5000,7 @@ mod tests {
         let exit = DaemonStreamMessage::Exit {
             session_id: Cow::Borrowed("s"),
             exit_code: None,
+            exit_reason: None,
             incarnation: None,
         };
         encode_daemon_stream_message(&exit, true, &mut wire).unwrap();
@@ -4965,6 +5023,7 @@ mod tests {
             DaemonStreamMessage::Exit {
                 session_id: Cow::Borrowed("s"),
                 exit_code: Some(0),
+                exit_reason: Some(ExitReason::NormalExit),
                 incarnation: None,
             },
         ];

@@ -2,6 +2,32 @@
 
 use super::*;
 
+/// How an admission-gate refusal reaches the socket-upgrade caller (todo 10).
+///
+/// The body is the stable, machine-readable refusal `code` (SCREAMING_SNAKE);
+/// the client action is appended after a `|` as `action=<approve|reselect>` so
+/// a client never has to reverse-engineer it from the bare 403:
+///
+/// - `SESSION_NOT_GRANTED_TO_DEVICE|action=approve` — the device was never
+///   granted (or does not hold this session); the owner approves a grant.
+/// - `SESSION_OUT_OF_DEVICE_SCOPE|action=reselect` — the device holds a grant
+///   but the session it asks for lies outside that scope; it re-selects inside
+///   its grant instead of asking for approval.
+///
+/// Both cases previously returned the same undifferentiated 403 body
+/// ("Forbidden: session is not the active desktop session"), so a client could
+/// not tell whether to approve or re-select.
+pub fn grant_refusal_response(
+    refusal: crate::remote::device_grants::GrantRefusal,
+) -> (StatusCode, String) {
+    let code = refusal.code();
+    let action = refusal.action().as_str();
+    (
+        StatusCode::FORBIDDEN,
+        format!("{code}|action={action}"),
+    )
+}
+
 pub async fn ws_terminal_handler(
     ws: WebSocketUpgrade,
     AxumPath(requested_session_id): AxumPath<String>,
@@ -113,25 +139,32 @@ pub async fn ws_terminal_handler(
     };
 
     let active_selection = state.active_selection.read().clone();
+    // Admission gate (todo 9): the device's selection must be a subset of its
+    // grant. A refusal here means the device is asking for a pane outside what
+    // it was granted, independent of the desktop mirror filter below. The
+    // refusal is typed (todo 10): the client reads the code, not the message.
+    if let Err(refusal) = state.admit_device_selection(&device.id, active_selection.as_ref()) {
+        return Err(grant_refusal_response(refusal));
+    }
     let declared_active_id = active_selection
         .as_ref()
         .and_then(|active| active.session_id.as_deref());
     let is_declared_active = declared_active_id == Some(session_id.as_str());
     // Validity is not exposure: a connected SSH session may still be private.
     // Preserve admission of a declared session while its backend is starting.
+    // The session is outside what the device may attach (it is not the granted
+    // active selection), so the client RE-SELECTS rather than asks for approval.
     if !is_session_valid && !is_declared_active {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Forbidden: session is not the active desktop session".into(),
+        return Err(grant_refusal_response(
+            crate::remote::device_grants::GrantRefusal::SessionNotGranted,
         ));
     }
     // Listing does not grant input; attach also checks selection for local panes.
     if !mirror_lists_session(&state, &session_id, declared_active_id)
         || declared_active_id.is_some_and(|id| id != session_id.as_str())
     {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Forbidden: session is not the active desktop session".into(),
+        return Err(grant_refusal_response(
+            crate::remote::device_grants::GrantRefusal::SessionNotGranted,
         ));
     }
 
@@ -370,6 +403,10 @@ pub async fn handle_terminal_socket(
     let recv_recovery_state = Arc::clone(&recovery_state);
     let input_marks = Arc::clone(&state.agent_events);
     let read_state = Arc::clone(&state);
+    // Input fencing (todo 12): this socket types as its paired device. One clone drives the
+    // recv loop's writes; the other releases the right when this socket closes.
+    let input_device = crate::remote::input_fence::InputDevice::PairedDevice(device.id.clone());
+    let release_device = input_device.clone();
 
     let mut recv_task = std::pin::pin!(async move {
         while let Some(Ok(msg)) = receiver.next().await {
@@ -384,6 +421,14 @@ pub async fn handle_terminal_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
+                        use crate::remote::input_fence::{classify_input, input_fence, InputFenceVerdict};
+                        let admitted = matches!(
+                            input_fence()
+                                .lock()
+                                .admit_and_note(&session_id_clone, &input_device, classify_input(&bytes)),
+                            InputFenceVerdict::Admitted { .. }
+                        );
+                        if admitted {
                         note_remote_input(&read_state, &bytes);
                         agent_control_service::note_raw_write(
                             &input_marks,
@@ -400,6 +445,7 @@ pub async fn handle_terminal_socket(
                             &session_id_clone,
                             reference_input::SystemReferenceClock.now_ms(),
                         );
+                        }
                     }
                 }
                 Message::Text(text) => {
@@ -424,6 +470,7 @@ pub async fn handle_terminal_socket(
                                     &session_id_clone,
                                     &ctrl,
                                     &recv_recovery_state,
+                                    &input_device,
                                 )
                                 .await
                                 {
@@ -443,6 +490,16 @@ pub async fn handle_terminal_socket(
                             if can_control
                                 && matches!(&ctrl, ClientControlMessage::Signal { signal } if signal == "interrupt")
                             {
+                                // An interrupt is typing: the fence refuses a non-holder's
+                                // Ctrl-C so it never reaches the program (todo 12).
+                                use crate::remote::input_fence::{input_fence, InputFenceVerdict, InputKind};
+                                let admitted = matches!(
+                                    input_fence()
+                                        .lock()
+                                        .admit_and_note(&session_id_clone, &input_device, InputKind::Typing),
+                                    InputFenceVerdict::Admitted { .. }
+                                );
+                                if admitted {
                                 let generation = recv_recovery_state
                                     .read()
                                     .as_ref()
@@ -452,9 +509,22 @@ pub async fn handle_terminal_socket(
                                         .write_generation(&session_id_clone, generation, b"\x03")
                                         .await;
                                 }
+                                }
                             }
                             if ok && matches!(ctrl, ClientControlMessage::RemoteResize { .. }) {
                                 resized.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            if matches!(ctrl, ClientControlMessage::InputTakeover) {
+                                if can_control {
+                                    let answer = crate::remote::server::input_writes::input_takeover_message(
+                                        &input_device,
+                                        &session_id_clone,
+                                    );
+                                    if input_answer_tx.send(answer).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                continue;
                             }
                             if !matches!(
                                 ctrl,
@@ -470,7 +540,7 @@ pub async fn handle_terminal_socket(
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
                             if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
+                                local_remote_write(&read_state, &session_id_clone, &ctrl, &input_device).await
                             {
                                 if input_answer_tx.send(answer).await.is_err() {
                                     break;
@@ -522,12 +592,34 @@ pub async fn handle_terminal_socket(
                             }
                             ClientControlMessage::Signal { signal } => {
                                 if can_control && signal == "interrupt" {
-                                    let _ = session_backend
-                                        .signal(&session_id_clone, TerminalSignal::Interrupt)
-                                        .await;
+                                    // An interrupt is typing: the fence refuses a non-holder's
+                                    // Ctrl-C so it never reaches the program (todo 12).
+                                    use crate::remote::input_fence::{input_fence, InputFenceVerdict, InputKind};
+                                    let admitted = matches!(
+                                        input_fence()
+                                            .lock()
+                                            .admit_and_note(&session_id_clone, &input_device, InputKind::Typing),
+                                        InputFenceVerdict::Admitted { .. }
+                                    );
+                                    if admitted {
+                                        let _ = session_backend
+                                            .signal(&session_id_clone, TerminalSignal::Interrupt)
+                                            .await;
+                                    }
                                 }
                             }
                             ClientControlMessage::Ping => {}
+                            ClientControlMessage::InputTakeover => {
+                                if can_control {
+                                    let answer = crate::remote::server::input_writes::input_takeover_message(
+                                        &input_device,
+                                        &session_id_clone,
+                                    );
+                                    if input_answer_tx.send(answer).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                             // Raw-byte viewers hold their own history: these are grid-only.
                             ClientControlMessage::Scroll { .. }
                             | ClientControlMessage::Search { .. }
@@ -541,15 +633,16 @@ pub async fn handle_terminal_socket(
         }
     });
 
-    let has_active_selection = state.active_selection.read().is_some();
-    let active_session_rx = state.active_session_watch_rx();
+    // Per-device focus watcher (todo 11): this socket watches only its own device's
+    // selection, never the desktop's. A desktop focus change or a sibling device's
+    // move never closes it; it closes only when this device selects a different
+    // session. The watcher never parks on `pending()`, so a socket bound before the
+    // device has selected still closes on the first later selection (rust-remote.md
+    // leak class).
+    let device_selection_rx = state.device_selection_watch_rx(&device.id);
     let target_session_id = session_id.clone();
     let mut focus_watcher = std::pin::pin!(async move {
-        if !has_active_selection {
-            std::future::pending::<()>().await;
-            return;
-        }
-        watch_active_session_focus(active_session_rx, &target_session_id, || ()).await;
+        watch_device_session_focus(device_selection_rx, &target_session_id, || ()).await;
     });
 
     tokio::select! {
@@ -557,6 +650,11 @@ pub async fn handle_terminal_socket(
         _ = &mut send_task => {},
         _ = &mut recv_task => {},
     };
+    // Socket closed (disconnect, focus move, revocation): release this device's input right so
+    // a held session does not stay fenced after the phone is gone (todo 12).
+    crate::remote::input_fence::input_fence()
+        .lock()
+        .release(&session_id, &release_device);
 }
 
 /// The input incarnation of an SSH session at `generation`. The remote PTY's own incarnation is
@@ -621,5 +719,49 @@ pub async fn ssh_control(
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grant_refusal_response;
+    use crate::remote::device_grants::{
+        GrantRefusal, SESSION_NOT_GRANTED_TO_DEVICE, SESSION_OUT_OF_DEVICE_SCOPE,
+    };
+    use axum::http::StatusCode;
+
+    /// Todo 10: the two 403 cases the terminal socket can return are typed
+    /// DISTINCTLY on the wire, and each maps to the right client action —
+    /// approve when the device was never granted, re-select when the session
+    /// is outside the granted scope. Both used to be the same undifferentiated
+    /// 403 "Forbidden: session is not the active desktop session".
+    #[test]
+    fn grant_refusals_are_distinct_typed_codes_with_the_right_client_action() {
+        // Case 1: device never granted -> approve.
+        let (not_granted_status, not_granted_body) =
+            grant_refusal_response(GrantRefusal::NoGrant);
+        assert_eq!(not_granted_status, StatusCode::FORBIDDEN);
+        assert!(not_granted_body.starts_with(SESSION_NOT_GRANTED_TO_DEVICE));
+        assert!(not_granted_body.ends_with("action=approve"));
+
+        // Case 2: session outside the granted scope -> re-select.
+        let (out_of_scope_status, out_of_scope_body) =
+            grant_refusal_response(GrantRefusal::SessionNotGranted);
+        assert_eq!(out_of_scope_status, StatusCode::FORBIDDEN);
+        assert!(out_of_scope_body.starts_with(SESSION_OUT_OF_DEVICE_SCOPE));
+        assert!(out_of_scope_body.ends_with("action=reselect"));
+
+        // The two cases are distinct on `code`, so the client tells them apart.
+        assert_ne!(not_granted_body, out_of_scope_body);
+
+        // A workspace outside the grant is a re-select scope refusal too.
+        let (_, wrong_workspace_body) =
+            grant_refusal_response(GrantRefusal::WorkspaceNotGranted);
+        assert!(wrong_workspace_body.starts_with(SESSION_OUT_OF_DEVICE_SCOPE));
+        assert!(wrong_workspace_body.ends_with("action=reselect"));
+
+        // Neither refusal is the old undifferentiated string.
+        assert!(!not_granted_body.contains("not the active desktop session"));
+        assert!(!out_of_scope_body.contains("not the active desktop session"));
     }
 }

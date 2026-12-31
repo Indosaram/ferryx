@@ -44,8 +44,12 @@ async fn resize_permissions(grid: bool) {
         service.clone(),
         crate::worktree::WorkspaceRegistry::new(),
     ));
-    let (view, _) = pair(&state, DevicePermission::View);
-    let (control, _) = pair(&state, DevicePermission::Control);
+    let (view, view_device) = pair(&state, DevicePermission::View);
+    let (control, control_device) = pair(&state, DevicePermission::Control);
+    // Per-device grants (todo 9): both devices may attach the resize session in
+    // workspace "ws" (set as the desktop selection below, after the PTY exists).
+    grant_workspace(&state, &view_device.id, "ws");
+    grant_workspace(&state, &control_device.id, "ws");
     let private_root = private.path().to_path_buf();
     let mut tasks = tokio::task::JoinSet::new();
     let mut server_owner = None;
@@ -78,6 +82,7 @@ async fn resize_permissions(grid: bool) {
                 }
             });
             state.set_active_selection(RemoteActiveDesktopSelection {
+                workspace_id: Some("ws".into()),
                 session_id: Some(id.clone()),
                 ..Default::default()
             });

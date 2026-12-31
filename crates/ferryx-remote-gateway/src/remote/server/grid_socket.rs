@@ -484,6 +484,10 @@ pub async fn handle_terminal_grid_socket(
     let recv_recovery_state = Arc::clone(&recovery_state);
     let input_marks = Arc::clone(&state.agent_events);
     let read_state = Arc::clone(&state);
+    // Input fencing (todo 12): this socket types as its paired device; one clone drives the
+    // writes, the other releases the right when this socket closes.
+    let input_device = crate::remote::input_fence::InputDevice::PairedDevice(device.id.clone());
+    let release_device = input_device.clone();
 
     let mut recv_task = std::pin::pin!(async move {
         while let Some(Ok(msg)) = receiver.next().await {
@@ -498,6 +502,14 @@ pub async fn handle_terminal_grid_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
+                        use crate::remote::input_fence::{classify_input, input_fence, InputFenceVerdict};
+                        let admitted = matches!(
+                            input_fence()
+                                .lock()
+                                .admit_and_note(&session_id_clone, &input_device, classify_input(&bytes)),
+                            InputFenceVerdict::Admitted { .. }
+                        );
+                        if admitted {
                         note_remote_input(&read_state, &bytes);
                         agent_control_service::note_raw_write(
                             &input_marks,
@@ -514,6 +526,7 @@ pub async fn handle_terminal_grid_socket(
                             &session_id_clone,
                             reference_input::SystemReferenceClock.now_ms(),
                         );
+                        }
                     }
                 }
                 Message::Text(text) => {
@@ -538,6 +551,7 @@ pub async fn handle_terminal_grid_socket(
                                     &session_id_clone,
                                     &ctrl,
                                     &recv_recovery_state,
+                                    &input_device,
                                 )
                                 .await
                                 {
@@ -557,6 +571,16 @@ pub async fn handle_terminal_grid_socket(
                             if can_control
                                 && matches!(&ctrl, ClientControlMessage::Signal { signal } if signal == "interrupt")
                             {
+                                // An interrupt is typing: the fence refuses a non-holder's
+                                // Ctrl-C so it never reaches the program (todo 12).
+                                use crate::remote::input_fence::{input_fence, InputFenceVerdict, InputKind};
+                                let admitted = matches!(
+                                    input_fence()
+                                        .lock()
+                                        .admit_and_note(&session_id_clone, &input_device, InputKind::Typing),
+                                    InputFenceVerdict::Admitted { .. }
+                                );
+                                if admitted {
                                 let generation = recv_recovery_state
                                     .read()
                                     .as_ref()
@@ -565,6 +589,7 @@ pub async fn handle_terminal_grid_socket(
                                     let _ = session_backend
                                         .write_generation(&session_id_clone, generation, b"\x03")
                                         .await;
+                                }
                                 }
                             }
                             if let ClientControlMessage::RemoteResize { cols, rows, .. } = ctrl {
@@ -584,6 +609,18 @@ pub async fn handle_terminal_grid_socket(
                                     }
                                 }
                             }
+                            if matches!(ctrl, ClientControlMessage::InputTakeover) {
+                                if can_control {
+                                    let answer = crate::remote::server::input_writes::input_takeover_message(
+                                        &input_device,
+                                        &session_id_clone,
+                                    );
+                                    if !send_bounded_grid_message(&recv_tx, answer).await {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
                             if !matches!(
                                 ctrl,
                                 ClientControlMessage::Scroll { .. }
@@ -598,7 +635,7 @@ pub async fn handle_terminal_grid_socket(
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
                             if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
+                                local_remote_write(&read_state, &session_id_clone, &ctrl, &input_device).await
                             {
                                 if !send_bounded_grid_message(&recv_tx, answer).await {
                                     break;
@@ -657,12 +694,34 @@ pub async fn handle_terminal_grid_socket(
                             }
                             ClientControlMessage::Signal { signal } => {
                                 if can_control && signal == "interrupt" {
-                                    let _ = session_backend
-                                        .signal(&session_id_clone, TerminalSignal::Interrupt)
-                                        .await;
+                                    // An interrupt is typing: the fence refuses a non-holder's
+                                    // Ctrl-C so it never reaches the program (todo 12).
+                                    use crate::remote::input_fence::{input_fence, InputFenceVerdict, InputKind};
+                                    let admitted = matches!(
+                                        input_fence()
+                                            .lock()
+                                            .admit_and_note(&session_id_clone, &input_device, InputKind::Typing),
+                                        InputFenceVerdict::Admitted { .. }
+                                    );
+                                    if admitted {
+                                        let _ = session_backend
+                                            .signal(&session_id_clone, TerminalSignal::Interrupt)
+                                            .await;
+                                    }
                                 }
                             }
                             ClientControlMessage::Ping => {}
+                            ClientControlMessage::InputTakeover => {
+                                if can_control {
+                                    let answer = crate::remote::server::input_writes::input_takeover_message(
+                                        &input_device,
+                                        &session_id_clone,
+                                    );
+                                    if !send_bounded_grid_message(&recv_tx, answer).await {
+                                        break;
+                                    }
+                                }
+                            }
                             ClientControlMessage::Search {
                                 id,
                                 query,
@@ -733,15 +792,16 @@ pub async fn handle_terminal_grid_socket(
         }
     });
 
-    let has_active_selection = state.active_selection.read().is_some();
-    let active_session_rx = state.active_session_watch_rx();
+    // Per-device focus watcher (todo 11): this socket watches only its own device's
+    // selection, never the desktop's. A desktop focus change or a sibling device's move
+    // therefore never closes it; it closes only when this device selects a different
+    // session. The watcher drives off `changed()` and never parks on `pending()`, so a
+    // socket bound before the device has selected still closes on the first later
+    // selection rather than leaking (the rust-remote.md leak class).
+    let device_selection_rx = state.device_selection_watch_rx(&device.id);
     let target_session_id = session_id.clone();
     let mut focus_watcher = std::pin::pin!(async move {
-        if !has_active_selection {
-            std::future::pending::<()>().await;
-            return;
-        }
-        watch_active_session_focus(active_session_rx, &target_session_id, || ()).await;
+        watch_device_session_focus(device_selection_rx, &target_session_id, || ()).await;
     });
 
     drop(outbound_tx);
@@ -753,28 +813,41 @@ pub async fn handle_terminal_grid_socket(
         _ = &mut status_task => {},
         _ = &mut outcome_task => {},
     };
+    // Socket closed (disconnect, focus move, revocation): release this device's input right so
+    // a held session does not stay fenced after the phone is gone (todo 12).
+    crate::remote::input_fence::input_fence()
+        .lock()
+        .release(&session_id, &release_device);
 }
 
-pub async fn watch_active_session_focus<F>(
-    mut active_session_rx: tokio::sync::watch::Receiver<Option<String>>,
+/// Per-device focus watcher (todo 11). Closes the socket only when *this device's own*
+/// selection names a different session. A cleared selection (`None`, or a selection
+/// with no session id) is NOT "focus moved away": the upgrade gate admits a device
+/// before it has selected, so treating an empty selection as a mismatch would close the
+/// socket immediately after a successful upgrade. Exit only once the device's selection
+/// names a DIFFERENT session. Drives off `changed()` only — never parks — so a device
+/// with no selection yet still closes on its first selection instead of leaking.
+pub async fn watch_device_session_focus<F>(
+    mut device_selection_rx: tokio::sync::watch::Receiver<
+        Option<crate::remote::device_selection::DeviceSelection>,
+    >,
     target_session_id: &str,
     mut on_close: F,
 ) where
     F: FnMut(),
 {
-    // A selection with no focused session id is NOT "focus moved away". The upgrade
-    // gate admits that case, so treating it as a mismatch here closed the socket
-    // immediately after a successful HTTP upgrade -- the client saw a connected
-    // terminal that never received a frame and reconnect-looped. Exit only once the
-    // watch value names a DIFFERENT session.
-    if matches!(active_session_rx.borrow().as_deref(), Some(current) if current != target_session_id)
-    {
+    let moved_away = |current: &Option<crate::remote::device_selection::DeviceSelection>| {
+        matches!(
+            current.as_ref().and_then(|sel| sel.session_id.as_deref()),
+            Some(current) if current != target_session_id
+        )
+    };
+    if moved_away(&device_selection_rx.borrow()) {
         on_close();
         return;
     }
-    while active_session_rx.changed().await.is_ok() {
-        let current = active_session_rx.borrow().clone();
-        if matches!(current.as_deref(), Some(current) if current != target_session_id) {
+    while device_selection_rx.changed().await.is_ok() {
+        if moved_away(&device_selection_rx.borrow()) {
             on_close();
             break;
         }

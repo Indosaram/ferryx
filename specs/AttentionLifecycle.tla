@@ -34,7 +34,7 @@ VARIABLES
     captureGuard,        \* [Devices -> BOOLEAN]: screen_captured \/ privacy_silence
     sessEp,              \* [Sessions -> 0..MaxEpisodes]
     sessStatus,          \* [Sessions -> {"idle", "pending", "active", "acked", "snoozed"}]
-    sessKind,            \* [Sessions -> {"none", "completed", "needsYou", "bell"}]
+    sessKind,            \* [Sessions -> {"none", "completed", "needsYou", "bell", "sessionDied"}]
     sessBanner,          \* [Sessions -> BOOLEAN]
     bellShown,           \* [Sessions -> BOOLEAN]
     bellCooldown,        \* [Sessions -> BOOLEAN]
@@ -68,7 +68,7 @@ TypeOK ==
     /\ captureGuard \in [Devices -> BOOLEAN]
     /\ sessEp \in [Sessions -> 0..MaxEpisodes]
     /\ sessStatus \in [Sessions -> {"idle", "pending", "active", "acked", "snoozed"}]
-    /\ sessKind \in [Sessions -> {"none", "completed", "needsYou", "bell"}]
+    /\ sessKind \in [Sessions -> {"none", "completed", "needsYou", "bell", "sessionDied"}]
     /\ sessBanner \in [Sessions -> BOOLEAN]
     /\ bellShown \in [Sessions -> BOOLEAN]
     /\ bellCooldown \in [Sessions -> BOOLEAN]
@@ -158,6 +158,7 @@ BellCooldownExpire(s) ==
                    bellSuppressedAgent, unfocusedAutoAck, pushedWhileGuarded>>
 
 AgentNeedsYou(s) ==
+    /\ sessKind[s] # "sessionDied"
     /\ sessStatus[s] \in {"idle", "pending", "active", "acked", "snoozed"}
     /\ sessEp[s] < MaxEpisodes
     /\ LET ep == sessEp[s] + 1
@@ -182,6 +183,7 @@ AgentNeedsYou(s) ==
                    unfocusedAutoAck, pushedWhileGuarded>>
 
 AgentCompleted(s) ==
+    /\ sessKind[s] # "sessionDied"
     /\ sessStatus[s] \in {"idle", "pending", "active", "acked", "snoozed"}
     /\ sessEp[s] < MaxEpisodes
     /\ LET ep == sessEp[s] + 1
@@ -248,7 +250,25 @@ SnoozeExpire(s) ==
                    sessEp, sessKind, bellShown, bellCooldown, mailActive, approvalActive,
                    epAlerts, mobileClaimed, bellSuppressedAgent, unfocusedAutoAck, pushedWhileGuarded>>
 
+\* The session's process ended without the user closing it. Whatever it had open is replaced, and
+\* its id never runs again: no later agent report, bell or repeated exit changes the item.
+SessionExited(s) ==
+    /\ sessKind[s] # "sessionDied"
+    /\ LET obs == IsObserved(s)
+           ss == [sessStatus EXCEPT ![s] = IF obs THEN "acked" ELSE "active"]
+           sk == [sessKind EXCEPT ![s] = "sessionDied"]
+       IN
+       /\ sessStatus' = ss
+       /\ sessKind' = sk
+       /\ sessBanner' = [sessBanner EXCEPT ![s] = ~obs]
+       /\ bellShown' = [bellShown EXCEPT ![s] = FALSE]
+       /\ dockBadge' = ExpectedBadge(ss, sk, mailActive, approvalActive, bellEnabled, includeMail)
+    /\ UNCHANGED <<winFocused, winSession, bellEnabled, includeMail, captureGuard,
+                   sessEp, bellCooldown, mailActive, approvalActive, epAlerts, mobileClaimed,
+                   bellSuppressedAgent, unfocusedAutoAck, pushedWhileGuarded>>
+
 SessionResumeWorking(s) ==
+    /\ sessKind[s] # "sessionDied"
     /\ sessStatus[s] \in {"pending", "active", "acked", "snoozed"}
     /\ LET ss == [sessStatus EXCEPT ![s] = "idle"]
            sk == [sessKind EXCEPT ![s] = "none"]
@@ -351,7 +371,7 @@ Next ==
     \/ \E s \in Sessions :
           TerminalBell(s) \/ BellCooldownExpire(s) \/ AgentNeedsYou(s)
           \/ AgentCompleted(s) \/ SettleComplete(s) \/ SnoozeSession(s) \/ SnoozeExpire(s)
-          \/ SessionResumeWorking(s) \/ AckSession(s)
+          \/ SessionResumeWorking(s) \/ SessionExited(s) \/ AckSession(s)
     \/ \E m \in MailItems : MailArrive(m) \/ MailAck(m)
     \/ \E b \in BrowserApprovals : ApprovalArrive(b) \/ ApprovalResolve(b)
     \/ ToggleIncludeMail

@@ -175,6 +175,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_PROFILE_CAPABILITY);
     capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::SHELL_ENV_CAPABILITY);
     #[cfg(feature = "hub")]
     capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY);
     capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);

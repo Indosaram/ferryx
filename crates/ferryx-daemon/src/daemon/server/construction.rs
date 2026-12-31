@@ -173,6 +173,7 @@ impl DaemonServer {
             crate::daemon::pane_continuity::store::PaneContinuityStore::load(&durable_dir),
         );
         handover_manager.guard_pane_writes(Arc::clone(&pane_continuity));
+        handover_manager.guard_scrollback(Arc::clone(terminal_service.output_hub()));
         let workspace_views = Arc::new(
             crate::daemon::pane_continuity::view::WorkspaceViewService::new(Arc::clone(
                 &pane_continuity,
@@ -315,6 +316,17 @@ impl DaemonServer {
                         }),
                     });
                 }
+                if let Some(finished) = alerts.finished_command {
+                    let _ = alert_tx.send(DaemonRemoteEvent {
+                        event: crate::daemon::protocol::DAEMON_EVENT_COMMAND_FINISHED.to_owned(),
+                        payload: serde_json::json!({
+                            "sessionId": session_id,
+                            "command": finished.command,
+                            "exitCode": finished.exit_code,
+                            "durationMs": finished.duration_ms,
+                        }),
+                    });
+                }
             }));
         crate::remote::ensure_gateway_bridges_installed();
         let remote_state = if isolate_for_unit_test || config_path.is_some() || auth_path.is_some()
@@ -364,6 +376,14 @@ impl DaemonServer {
         );
         session_service.install_agent_watch(Arc::clone(&remote_state.agent_observers));
         remote_state.start_panel_push_dispatch();
+        // One-time grant seed for pre-grant paired devices (todo 9). Async and
+        // idempotent: the persisted `seeded` marker makes it run once per device.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let seed_state = Arc::clone(&remote_state);
+            handle.spawn(async move {
+                seed_state.seed_pre_grant_devices().await;
+            });
+        }
         // Reports written through no generation's runtime (between generations) are pushed
         // for the daemon's whole life; each generation forwards its own. Built outside a Tokio
         // runtime (sync tests), nothing is started.

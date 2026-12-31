@@ -8,9 +8,9 @@ This directory holds TLA+ specifications and trace-validation harnesses verified
 | --- | --- | --- |
 | `DaemonHandover` | daemon rolling handover (`ferryx-core::handover`) | `crates/ferryx-core/tests/trace_export_handover.rs` |
 | `SessionReplayGap` | output ring eviction and `ReplayGap` (`ferryx-core::ring_buffer`) | `crates/ferryx-core/tests/trace_export_protocols.rs` |
-| `RemoteDesktopLock` | active desktop session lock | `crates/ferryx-core/tests/trace_export_protocols.rs` |
+| `RemoteDeviceGrant` | per-device-grant remote desktop admission (`ferryx-core::protocol_kernels::DeviceGrantKernel`, mirrored by `ferryx-remote-gateway::remote::device_grants::DeviceGrantStore::admit`) | `crates/ferryx-core/tests/trace_export_protocols.rs` |
 | `AgentState` | agent activity precedence: origins, state words, outcome, whitelist (`ferryx-core::protocol_kernels`, called by `src-tauri/src/daemon/agent_state.rs`) | ferryx-core kernel tests, plus the daemon hub and ingress paths in src-tauri |
-| `AttentionLifecycle` | unified single-actor notification & attention lifecycle: Bell/Agent coalescing, unfocused observation safety, settle/ack withdrawals, Dock/Tray badge scope, and mobile `CaptureGuard` push arbitration (`crates/ferryx-notify`) | `crates/ferryx-notify/src/kernel.rs` (`trace_export_attention_lifecycle`) |
+| `AttentionLifecycle` | unified single-actor notification & attention lifecycle: Bell/Agent coalescing, background session death (`SessionExited`), unfocused observation safety, settle/ack withdrawals, Dock/Tray badge scope, and mobile `CaptureGuard` push arbitration (`crates/ferryx-notify`) | `crates/ferryx-notify/src/kernel.rs` (`trace_export_attention_lifecycle`) |
 
 Not covered: whether the OS actually shows a banner (Focus modes are invisible to Ferryx), mail notification triggers, and Windows taskbar overlay drawing.
 
