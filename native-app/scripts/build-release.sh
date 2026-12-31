@@ -60,10 +60,10 @@ bun scripts/release/config-check.mjs "$native"
 require_file() {
   [ -s "$1" ] || { echo "build-release: missing $1" >&2; exit 1; }
 }
-# keep <built artifact> <name> <budget>
+# keep <built artifact> <name> [budget]
 keep() {
   cp -R "$1" "$out/$2"
-  bun scripts/release/inspect.mjs "$out/$2" --budget "$3"
+  bun scripts/release/inspect.mjs "$out/$2" ${3:+--budget "$3"}
 }
 
 case "$platform" in
@@ -100,21 +100,21 @@ case "$platform" in
         -archivePath "$archive" CODE_SIGNING_ALLOWED=NO archive
       app="$archive/Products/Applications/$scheme.app"
       dsyms="$archive/dSYMs"
-      budget=ios-app
     else
       xcodebuild "${xcode_arguments[@]}" -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' build
       dsyms=ios/build/Build/Products/Release-iphonesimulator
       app="$dsyms/$scheme.app"
-      budget=ios-simulator-app
     fi
     require_hermes "$app" <"$app/main.jsbundle"
     require_file "$SOURCEMAP_FILE"
     require_file "$dsyms/$scheme.app.dSYM/Contents/Info.plist"
     (cd "$dsyms" && tar -czf "$symbols/dsym.tar.gz" ./*.dSYM)
     if [ "$platform" = ios ]; then
-      keep "$archive" ferryx-unsigned.xcarchive "$budget"
+      # The budget is that of the app users download, not of the archive with its dSYMs.
+      bun scripts/release/inspect.mjs "$app" --budget ios-app
+      keep "$archive" ferryx-unsigned.xcarchive
     else
-      keep "$app" ferryx-simulator.app "$budget"
+      keep "$app" ferryx-simulator.app ios-simulator-app
     fi
     ;;
 esac
