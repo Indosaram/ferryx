@@ -13,7 +13,7 @@ use super::{client, gate, Alerts, AlertsError, NewMailbox, State};
 use crate::mail::commands::{MailAccess, MailCommandError};
 
 /// What the webview sends to the selected computer.
-#[derive(Debug, Clone, Serialize, uniffi::Record)]
+#[derive(Clone, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct HostWatchRequest {
     pub account_email: String,
@@ -21,6 +21,19 @@ pub struct HostWatchRequest {
     pub mailbox_handle: String,
     pub relay_url: String,
     pub capability: String,
+}
+
+impl std::fmt::Debug for HostWatchRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HostWatchRequest")
+            .field("account_email", &self.account_email)
+            .field("phone_account_id", &self.phone_account_id)
+            .field("mailbox_handle", &self.mailbox_handle)
+            .field("relay_url", &self.relay_url)
+            .field("capability", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
