@@ -23,7 +23,12 @@ export type TerminalRef = {
   applyFrame: (message: string) => Promise<number | null>;
   /** Clears the screen and drops text that is still being composed, before showing another session. */
   reset: () => Promise<void>;
-  /** Reports `data` through onInput, after everything typed before it. */
+  /**
+   * The one ordered way for JavaScript to write to the terminal: reports `data` through onInput, after
+   * everything typed before it, also a syllable or other text that is still being composed. Send all
+   * bytes of your own this way (key dock, a cleaned paste, quick replies) and write to the session
+   * only from onInput. Bytes written to the session directly can overtake what the view still holds.
+   */
   send: (data: string) => Promise<void>;
   /** Shows the keyboard. */
   focus: () => Promise<void>;
@@ -37,8 +42,9 @@ export type TerminalViewProps = ViewProps & {
   theme: TerminalTheme;
   onInput: (event: NativeSyntheticEvent<TerminalInput>) => void;
   /**
-   * The keyboard inserted text with line breaks in one piece, as its clipboard does. It has not been
-   * sent: clean it like any other paste first.
+   * The keyboard inserted text with line breaks in one piece, as its clipboard does, or the user pasted
+   * with a hardware keyboard. It has not been sent: clean it like any other paste, then pass it to
+   * `send`. What was typed before it has been reported through onInput already.
    */
   onPaste?: (event: NativeSyntheticEvent<{ text: string }>) => void;
   onGeometryChange?: (event: NativeSyntheticEvent<TerminalGeometry>) => void;

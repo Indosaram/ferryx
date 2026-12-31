@@ -20,8 +20,8 @@ internal class TerminalInputConnection(private val view: TerminalView) : BaseInp
   }
 
   override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
-    if ('\n' !in text) return super.commitText(text, newCursorPosition)
-    if (text.length == 1) view.press(ENTER) else view.insertPasted(text.toString())
+    if ('\n' !in text && '\r' !in text) return super.commitText(text, newCursorPosition)
+    view.commitLines(text.toString())
     return true
   }
 

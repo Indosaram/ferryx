@@ -48,7 +48,7 @@ final class TerminalViewInputTests: XCTestCase {
   func testComposeThenEnter() {
     composeHan()
     view.insertText("\n")
-    assertEvents(["input:한", "input:\r"])
+    assertEvents(["input:한\r"])
   }
 
   func testControlAndAltChords() {
@@ -72,7 +72,7 @@ final class TerminalViewInputTests: XCTestCase {
   func testAChordComesAfterTheHeldSyllable() {
     composeHan()
     XCTAssertTrue(key("c", .control))
-    assertEvents(["input:한", "input:\u{3}"])
+    assertEvents(["input:한\u{3}"])
   }
 
   func testControlVPastesAfterTheHeldSyllable() {
@@ -116,7 +116,7 @@ final class TerminalViewInputTests: XCTestCase {
     language = "ko-KR"
     mark("한")
     view.insertText("한\n")
-    assertEvents(["input:한", "input:\r"], "korean")
+    assertEvents(["input:한\r"], "korean")
     language = "en-US"
     mark("ls")
     view.insertText("ls\n")

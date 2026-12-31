@@ -88,7 +88,7 @@ class TerminalViewInputTest {
   fun composeThenEnter() {
     composeHan()
     key(KeyEvent.KEYCODE_ENTER)
-    assertEvents("input:한", "input:\r")
+    assertEvents("input:한\r")
   }
 
   @Test
@@ -117,7 +117,7 @@ class TerminalViewInputTest {
   fun aChordComesAfterTheHeldSyllable() {
     composeHan()
     key(KeyEvent.KEYCODE_C, CTRL)
-    assertEvents("input:한", "input:\u0003")
+    assertEvents("input:한\u0003")
   }
 
   @Test
@@ -180,7 +180,7 @@ class TerminalViewInputTest {
     language = "ko_KR"
     keyboard.setComposingText("한", 1)
     keyboard.commitText("한\n", 1)
-    assertEvents("input:한", "input:\r", message = "korean")
+    assertEvents("input:한\r", message = "korean")
     language = "en_US"
     keyboard.setComposingText("ls", 1)
     keyboard.commitText("ls\n", 1)

@@ -37,8 +37,10 @@ public final class TerminalView: ExpoView, UITextInput {
   private let decoding = DispatchQueue(label: "com.ferryx.terminal.frames", qos: .userInteractive)
   /// Counts resets, so that a frame decoded before one is not shown after it.
   private var generation = 0
-  /// Frames that were applied but are not on screen yet.
-  private var undrawn: [Promise] = []
+  /// Frames that were applied but are not on screen yet, numbered in the order they came.
+  private var undrawn: [(number: Int, promise: Promise)] = []
+  private var frames = 0
+  private var inBackground = false
 
   /// What the keyboard edits. It holds recent text because keyboards look at what is before the cursor.
   private var field = NSMutableString()
@@ -73,6 +75,8 @@ public final class TerminalView: ExpoView, UITextInput {
     renderer.setTextSize(fontSize, scale: UIScreen.main.scale)
     addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
     NotificationCenter.default.addObserver(self, selector: #selector(inputModeChanged), name: UITextInputMode.currentInputModeDidChangeNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(enteredBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(enteringForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
   }
 
   // MARK: Screen
@@ -124,8 +128,41 @@ public final class TerminalView: ExpoView, UITextInput {
       setNeedsDisplay()
     }
     restartBlink()
-    if window == nil || isHidden { return promise.resolve(nil as Double?) }
-    undrawn.append(promise)
+    awaitDrawing(promise)
+  }
+
+  private var onScreen: Bool {
+    guard let window, !inBackground, window.windowScene?.activationState != .background else { return false }
+    return sequence(first: self as UIView, next: \.superview).allSatisfy { !$0.isHidden }
+  }
+
+  private func awaitDrawing(_ promise: Promise) {
+    guard onScreen else { return promise.resolve(nil as Double?) }
+    frames += 1
+    let number = frames
+    undrawn.append((number, promise))
+    // Core Animation draws as the run loop is about to sleep, in an observer of order 2000000. A frame
+    // that still waits after that is not going to be drawn: something hid the view in the meantime.
+    let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, false, 2_000_001) { [weak self] _, _ in
+      self?.abandon(upTo: number)
+    }
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+  }
+
+  private func abandon(upTo number: Int) {
+    let hidden = undrawn.filter { $0.number <= number }
+    undrawn.removeAll { $0.number <= number }
+    hidden.forEach { $0.promise.resolve(nil as Double?) }
+  }
+
+  @objc private func enteredBackground() {
+    inBackground = true
+    abandon(upTo: frames)
+  }
+
+  @objc private func enteringForeground() {
+    inBackground = false
+    setNeedsDisplay()
   }
 
   /// The row with its neighbours, whose tall letters may reach into it.
@@ -151,16 +188,13 @@ public final class TerminalView: ExpoView, UITextInput {
     // After this turn of the run loop the layer has been committed.
     DispatchQueue.main.async { [weak self] in
       let time = self?.now()
-      drawn.forEach { $0.resolve(time) }
+      drawn.forEach { $0.promise.resolve(time) }
     }
   }
 
   public override func didMoveToWindow() {
     super.didMoveToWindow()
-    if window == nil {
-      undrawn.forEach { $0.resolve(nil as Double?) }
-      undrawn = []
-    }
+    if window == nil { abandon(upTo: frames) }
     restartBlink()
   }
 
@@ -203,7 +237,19 @@ public final class TerminalView: ExpoView, UITextInput {
     _ = becomeFirstResponder()
   }
 
+  /// Marked text a keyboard has not yet turned into Japanese or Chinese. A Korean syllable is what the
+  /// user typed, and Latin text that was sent as it was typed is the program's already.
+  private var unconverted: NSRange? {
+    guard let marked, !sink.pending.isEmpty, !isKorean(field.substring(with: marked)) else { return nil }
+    return marked
+  }
+
   public override func resignFirstResponder() -> Bool {
+    // Unconverted text was never meant for the program, so losing focus drops it.
+    if let unconverted {
+      replace(unconverted, with: "")
+      marked = nil
+    }
     press("")
     return super.resignFirstResponder()
   }
@@ -242,7 +288,7 @@ public final class TerminalView: ExpoView, UITextInput {
   /// The Korean keyboard marks no text: it keeps replacing what it wrote last, which is therefore held back.
   private func openFrom() -> Int {
     let language = keyboardLanguage()
-    if let marked { return openWhileComposing(field as String, marked: marked.location, language: language) }
+    if let marked { return openWhileComposing(field as String, marked: marked.location, language: language, deviceLanguages: deviceLanguages()) }
     return language?.hasPrefix("ko") == true ? settledWithoutComposing(field as String) : field.length
   }
 
@@ -268,20 +314,41 @@ public final class TerminalView: ExpoView, UITextInput {
   public var hasText: Bool { true }
 
   public func insertText(_ text: String) {
-    if text == "\n" { return press(enter) }
-    if text.contains("\n") {
-      // Text in one piece, such as from the clipboard. What of it may be sent is not decided here.
-      press("")
-      onPaste(["text": text])
-      return
-    }
-    replace(marked ?? selection, with: text)
+    insert(text, over: marked ?? selection)
+  }
+
+  private func insert(_ text: String, over range: NSRange) {
+    if text.unicodeScalars.contains(where: { $0 == "\n" || $0 == "\r" }) { return commitLines(text, over: range) }
+    replace(range, with: text)
     marked = nil
     fieldEdited()
   }
 
+  /// Inserted text that has line breaks. One break is the Enter key, also after the text the keyboard
+  /// was composing. Anything else is pasted, and takes the place of what it was inserted over.
+  private func commitLines(_ text: String, over range: NSRange) {
+    var head = Substring(text).unicodeScalars
+    let last = head.popLast()
+    if last == "\n" && head.last == "\r" { head.removeLast() }
+    if last == "\n" || last == "\r" {
+      let composing = marked.map { field.substring(with: $0) } ?? ""
+      if head.isEmpty || head.elementsEqual(composing.unicodeScalars) { return press(enter) }
+    }
+    if range.length > 0 {
+      replace(range, with: "")
+      marked = nil
+      send(sink.update(field as String, open: field.length))
+    }
+    paste(text: text)
+  }
+
   public override func paste(_ sender: Any?) {
     guard let text = UIPasteboard.general.string else { return }
+    paste(text: text)
+  }
+
+  /// Text that came in one piece, such as from the clipboard. What of it may be sent is not decided here.
+  private func paste(text: String) {
     press("")
     onPaste(["text": text])
   }
@@ -309,9 +376,7 @@ public final class TerminalView: ExpoView, UITextInput {
 
   public func replace(_ range: UITextRange, withText text: String) {
     guard let range = (range as? Range)?.range, NSMaxRange(range) <= field.length else { return }
-    replace(range, with: text)
-    marked = nil
-    fieldEdited()
+    insert(text, over: range)
   }
 
   public var selectedTextRange: UITextRange? {
@@ -394,25 +459,66 @@ public final class TerminalView: ExpoView, UITextInput {
 
   // MARK: Hardware keys
 
-  private static let keys: [(input: String, shift: Bool, sends: String)] = [
-    ("\t", false, "\t"), ("\t", true, "\u{1B}[Z"), (UIKeyCommand.inputEscape, false, "\u{1B}"),
-    (UIKeyCommand.inputUpArrow, false, "\u{1B}[A"), (UIKeyCommand.inputDownArrow, false, "\u{1B}[B"),
-    (UIKeyCommand.inputRightArrow, false, "\u{1B}[C"), (UIKeyCommand.inputLeftArrow, false, "\u{1B}[D"),
-    (UIKeyCommand.inputHome, false, "\u{1B}[H"), (UIKeyCommand.inputEnd, false, "\u{1B}[F"),
-    (UIKeyCommand.inputDelete, false, "\u{1B}[3~"), (UIKeyCommand.inputPageUp, false, "\u{1B}[5~"),
-    (UIKeyCommand.inputPageDown, false, "\u{1B}[6~")
+  // The bytes are those of ui/src/remote/RemoteTerminal.tsx, and of TerminalKeys.kt.
+
+  private static let cursorKeys = [
+    UIKeyCommand.inputUpArrow: "A", UIKeyCommand.inputDownArrow: "B", UIKeyCommand.inputRightArrow: "C",
+    UIKeyCommand.inputLeftArrow: "D", UIKeyCommand.inputHome: "H", UIKeyCommand.inputEnd: "F"
+  ]
+  private static let fixedKeys = [
+    UIKeyCommand.inputEscape: "\u{1B}", UIKeyCommand.inputDelete: "\u{1B}[3~",
+    UIKeyCommand.inputPageUp: "\u{1B}[5~", UIKeyCommand.inputPageDown: "\u{1B}[6~"
+  ]
+  /// What Shift makes of the punctuation keys on a US keyboard, which UIKit does not tell.
+  private static let shifted: [String: String] = [
+    "`": "~", "-": "_", "=": "+", "[": "{", "]": "}", "\\": "|", ";": ":", "'": "\"", ",": "<", ".": ">", "/": "?"
   ]
 
+  private static let commands: [(input: String, flags: UIKeyModifierFlags)] = {
+    let plain: [UIKeyModifierFlags] = [[], .shift]
+    let control = plain.map { $0.union(.control) }
+    let alternate = plain.map { $0.union(.alternate) }
+    let modified = control + alternate + plain.map { $0.union([.control, .alternate]) }
+    let special = ["\t"] + Array(cursorKeys.keys) + Array(fixedKeys.keys)
+    // Without Ctrl or Alt, Enter and Backspace arrive as text.
+    let edits = ["\r", "\u{8}"]
+    let characters = "abcdefghijklmnopqrstuvwxyz0123456789 ".map(String.init) + Array(shifted.keys)
+    return special.flatMap { input in (plain + modified).map { (input, $0) } }
+      + edits.flatMap { input in modified.map { (input, $0) } }
+      // Ctrl+Shift+C is left to the system, for copying.
+      + characters.flatMap { input in (control + alternate).filter { input != "c" || $0 != [.control, .shift] }.map { (input, $0) } }
+  }()
+
   public override var keyCommands: [UIKeyCommand]? {
-    TerminalView.keys.map { key in
-      let command = UIKeyCommand(input: key.input, modifierFlags: key.shift ? .shift : [], action: #selector(hardwareKey(_:)))
+    // Arrows, Tab and Esc choose among the candidates of a keyboard that is still converting.
+    if unconverted != nil { return [] }
+    return TerminalView.commands.map { key in
+      let command = UIKeyCommand(input: key.input, modifierFlags: key.flags, action: #selector(hardwareKey(_:)))
       command.wantsPriorityOverSystemBehavior = true
       return command
     }
   }
 
   @objc private func hardwareKey(_ command: UIKeyCommand) {
+    guard let input = command.input else { return }
     let shift = command.modifierFlags.contains(.shift)
-    if let key = TerminalView.keys.first(where: { $0.input == command.input && $0.shift == shift }) { press(key.sends) }
+    let control = command.modifierFlags.contains(.control)
+    let alternate = command.modifierFlags.contains(.alternate)
+    if let final = TerminalView.cursorKeys[input] {
+      let modifier = 1 + (alternate ? 2 : 0) + (control ? 4 : 0)
+      return press(modifier == 1 ? "\u{1B}[\(final)" : "\u{1B}[1;\(modifier)\(final)")
+    }
+    if let sequence = TerminalView.fixedKeys[input] { return press(sequence) }
+    switch input {
+    case "\t": return press(shift ? "\u{1B}[Z" : "\t")
+    case "\r": return press(enter)
+    case "\u{8}": return press(backspace)
+    default: break
+    }
+    if control && alternate { return }
+    let character = shift ? TerminalView.shifted[input] ?? input : input
+    if alternate { return press("\u{1B}" + (shift ? character.uppercased() : character)) }
+    if input == "v" { return paste(nil) }
+    if let sequence = controlCharacter(character) { press(sequence) }
   }
 }

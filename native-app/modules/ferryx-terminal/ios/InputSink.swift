@@ -5,11 +5,27 @@ private let cheonjiinDots: Set<Unicode.Scalar> = ["\u{318D}", "\u{119E}", "\u{11
 
 private func isUnfinished(_ scalar: Unicode.Scalar) -> Bool { isHangulLetter(scalar) || cheonjiinDots.contains(scalar) }
 
+func isKorean(_ text: String) -> Bool { text.unicodeScalars.allSatisfy { isUnfinished($0) || isHangulSyllable($0) } }
+
+/// Languages whose keyboards turn Latin letters into others.
+private let converting = ["zh", "ja", "yue"]
+
+/// The control character Ctrl makes of `character`, or nil where there is none.
+func controlCharacter(_ character: String) -> String? {
+  let others: [String: UInt8] = [
+    " ": 0, "@": 0, "2": 0, "[": 27, "3": 27, "\\": 28, "4": 28, "]": 29, "5": 29, "^": 30, "6": 30, "_": 31, "7": 31, "?": 127, "8": 127
+  ]
+  let letter = character.lowercased().unicodeScalars.first.flatMap { ("a"..."z").contains($0) ? UInt8($0.value - 96) : nil }
+  return (letter ?? others[character]).map { String(UnicodeScalar($0)) }
+}
+
 /// Where the part a keyboard may still change starts, in UTF-16, given its marked text from `marked` on.
 /// Keyboards may keep whole Latin words marked, but a program has to get every key as it is typed; a
-/// correction reaches it as backspaces. Not so for keyboards that turn Latin letters into others.
-func openWhileComposing(_ text: String, marked: Int, language: String?) -> Int {
-  let converts = language.map { $0.hasPrefix("zh") || $0.hasPrefix("ja") } ?? false
+/// correction reaches it as backspaces. Not so for keyboards that turn Latin letters into others. A
+/// keyboard that names no language may be one of those if the user reads such a language.
+func openWhileComposing(_ text: String, marked: Int, language: String?, deviceLanguages: [String] = []) -> Int {
+  let languages = language.flatMap { $0.isEmpty ? nil : [$0] } ?? deviceLanguages
+  let converts = languages.contains { tag in converting.contains { tag.hasPrefix($0) } }
   let latin = text.utf16.dropFirst(marked).allSatisfy { (0x20...0x7E).contains($0) }
   return latin && !converts ? text.utf16.count : marked
 }

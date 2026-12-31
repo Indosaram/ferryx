@@ -1,6 +1,7 @@
 package com.ferryx.terminal
 
 import android.animation.ValueAnimator
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Rect
@@ -70,6 +71,9 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   /** What the keyboard edits. It holds recent text because keyboards look at what is before the cursor. */
   internal val field: Editable = SpannableStringBuilder().also { Selection.setSelection(it, 0) }
   private val sink = InputSink()
+
+  /** The accent of a dead key, waiting for the letter it belongs to; 0 if there is none. */
+  private var accent = 0
   private val keyboard = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
 
   private var cursorShown = true
@@ -214,9 +218,33 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   }
 
   /** Text that came in one piece, such as from the clipboard. What of it may be sent is not decided here. */
-  internal fun insertPasted(text: String) {
+  private fun paste(text: String) {
     press("")
     emitPaste(mapOf("text" to text))
+  }
+
+  /**
+   * Committed text that has line breaks. One break is the Enter key, also after the text the keyboard
+   * was composing. Anything else is pasted, and takes the place of what was composing.
+   */
+  internal fun commitLines(text: String) {
+    val start = BaseInputConnection.getComposingSpanStart(field)
+    val end = BaseInputConnection.getComposingSpanEnd(field)
+    val composing = if (start < 0) "" else field.substring(start, end)
+    val head = when {
+      text.endsWith("\r\n") -> text.dropLast(2)
+      text.endsWith('\n') || text.endsWith('\r') -> text.dropLast(1)
+      else -> null
+    }
+    if (head != null && (head.isEmpty() || head == composing)) return press(ENTER)
+    if (start >= 0) {
+      BaseInputConnection.removeComposingSpans(field)
+      field.delete(start, end)
+      send(sink.update(field.toString(), field.length))
+      clearField()
+      keyboard.restartInput(this)
+    }
+    paste(text)
   }
 
   /** The keyboard changed [field]. */
@@ -230,13 +258,14 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   private fun openFrom(composing: Int): Int {
     val language = keyboardLanguage()
     return when {
-      composing >= 0 -> openWhileComposing(field, composing, language)
+      composing >= 0 -> openWhileComposing(field, composing, language, deviceLanguages())
       language?.startsWith("ko") == true -> settledWithoutComposing(field)
       else -> field.length
     }
   }
 
   private fun clearField() {
+    accent = 0
     BaseInputConnection.removeComposingSpans(field)
     field.clear()
     Selection.setSelection(field, 0)
@@ -264,6 +293,10 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
     info.imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_ENTER_ACTION or
       EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+    // What is typed into a terminal includes secrets.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      info.imeOptions = info.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+    }
     info.initialSelStart = Selection.getSelectionStart(field)
     info.initialSelEnd = Selection.getSelectionEnd(field)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) info.setInitialSurroundingText(field)
@@ -272,22 +305,78 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   // On-screen keyboards send some keys this way too, not only hardware ones.
   override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+    if (event.isMetaPressed) return super.onKeyDown(keyCode, event)
+    val ctrl = event.isCtrlPressed
+    val alt = event.isAltPressed
     if (keyCode == KeyEvent.KEYCODE_DEL) {
-      deleteBackward()
+      when {
+        accent != 0 -> accent = 0
+        ctrl || alt -> press(BACKSPACE)
+        else -> deleteBackward()
+      }
       return true
     }
-    val sequence = keySequence(keyCode, event.isShiftPressed)
+    val sequence = keySequence(keyCode, event.isShiftPressed, ctrl, alt)
     if (sequence != null) {
       press(sequence)
       return true
     }
     val character = unicodeOf(event, event.metaState)
-    val typed = character != 0 && character and KeyCharacterMap.COMBINING_ACCENT == 0
-    if (!typed || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) return super.onKeyDown(keyCode, event)
-    BaseInputConnection.removeComposingSpans(field)
-    field.append(String(Character.toChars(character)))
-    fieldEdited()
+    // The right Alt key is AltGr where the layout has a character of its own for it.
+    val altGr = !ctrl && event.metaState and KeyEvent.META_ALT_RIGHT_ON != 0 && character != 0 &&
+      character != unicodeOf(event, event.metaState and KeyEvent.META_ALT_MASK.inv())
+    if ((ctrl || alt) && !altGr) return chord(keyCode, event) || super.onKeyDown(keyCode, event)
+    if (character == 0) return super.onKeyDown(keyCode, event)
+    type(character)
     return true
+  }
+
+  /** A key held with Ctrl or with Alt. False if the terminal has nothing to send for it. */
+  private fun chord(keyCode: Int, event: KeyEvent): Boolean {
+    val ctrl = event.isCtrlPressed
+    if (ctrl && event.isAltPressed) return false
+    val char = when (keyCode) {
+      // Letters and digits come from the key, so that they stay Latin on a Korean or Russian layout.
+      in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 'a' + (keyCode - KeyEvent.KEYCODE_A)
+      in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> '0' + (keyCode - KeyEvent.KEYCODE_0)
+      else -> unicodeOf(event, event.metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK).inv())
+        .takeIf { it in 0x20..0x7E }?.toChar() ?: return false
+    }
+    if (!ctrl) {
+      press(metaSequence(if (event.isShiftPressed) char.uppercaseChar() else char))
+      return true
+    }
+    // Ctrl+V pastes and Ctrl+Shift+C is left for copying, as in the web client.
+    if (char == 'v') {
+      val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+      clipboard.primaryClip?.getItemAt(0)?.coerceToText(context)?.let { paste(it.toString()) }
+      return true
+    }
+    if (char == 'c' && event.isShiftPressed) return false
+    press(controlCharacter(char) ?: return false)
+    return true
+  }
+
+  /** A character from a key, which a dead key before it may still change. */
+  private fun type(character: Int) {
+    val held = accent
+    val dead = character and KeyCharacterMap.COMBINING_ACCENT != 0
+    val code = character and KeyCharacterMap.COMBINING_ACCENT_MASK
+    val composed = if (held == 0) 0 else KeyCharacterMap.getDeadChar(held, code)
+    accent = 0
+    val text = when {
+      composed != 0 -> String(Character.toChars(composed))
+      dead -> {
+        accent = code
+        if (held == 0) return
+        String(Character.toChars(held))
+      }
+      held != 0 -> String(Character.toChars(held)) + String(Character.toChars(code))
+      else -> String(Character.toChars(code))
+    }
+    BaseInputConnection.removeComposingSpans(field)
+    field.append(text)
+    fieldEdited()
   }
 
   private fun deleteBackward() {
@@ -302,7 +391,22 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   override fun onFocusChanged(gained: Boolean, direction: Int, previous: Rect?) {
     super.onFocusChanged(gained, direction, previous)
-    if (!gained) press("")
+    if (!gained) {
+      dropUnconverted()
+      press("")
+    }
+  }
+
+  /**
+   * Text a keyboard has not yet turned into Japanese or Chinese was never meant for the program, so
+   * losing focus drops it. A Korean syllable is what the user typed, and is sent.
+   */
+  private fun dropUnconverted() {
+    val start = BaseInputConnection.getComposingSpanStart(field)
+    val end = BaseInputConnection.getComposingSpanEnd(field)
+    if (start < 0 || sink.pending.isEmpty() || isKorean(field.substring(start, end))) return
+    BaseInputConnection.removeComposingSpans(field)
+    field.delete(start, end)
   }
 
   override fun onTouchEvent(event: MotionEvent) = gestures.onTouchEvent(event)
