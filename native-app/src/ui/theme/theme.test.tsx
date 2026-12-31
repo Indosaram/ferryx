@@ -125,14 +125,14 @@ test.each(["ios", "android"] as const)("on %s the status bar follows the theme, 
   platform.restore();
 });
 
-test("Android's navigation bar takes the app's appearance when it differs from the system's", async () => {
+test("Android's navigation bar buttons contrast with the app's appearance when it differs from the system's", async () => {
   const platform = jest.replaceProperty(Platform, "OS", "android");
   const setStyle = jest.mocked(NavigationBar.setStyle);
   const { result } = await openTheme();
   await act(() => result.current.setMode("light"));
-  expect(setStyle).toHaveBeenLastCalledWith("light");
-  await act(() => void result.current.importTheme(nightfall));
   expect(setStyle).toHaveBeenLastCalledWith("dark");
+  await act(() => void result.current.importTheme(nightfall));
+  expect(setStyle).toHaveBeenLastCalledWith("light");
   platform.restore();
 });
 

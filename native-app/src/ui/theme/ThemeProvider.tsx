@@ -51,9 +51,11 @@ export function ThemeProvider({ storage, children }: { storage: ThemeStorage; ch
   // After the override above: changing Android's night mode puts both system bars back to the system's look.
   useEffect(() => {
     if (Platform.OS !== "android") return;
-    setStatusBarStyle(scheme === "dark" ? "light" : "dark");
-    // Names the bar, not its buttons: "dark" is a dark bar with light buttons.
-    NavigationBar.setStyle(scheme);
+    // Both name what is drawn on the bar: light icons and buttons on a dark theme.
+    const content = scheme === "dark" ? "light" : "dark";
+    setStatusBarStyle(content);
+    // The library's docs call this the bar's own color; on a phone it colors the buttons.
+    NavigationBar.setStyle(content);
   }, [scheme, override]);
   // Shows behind the app while it rotates and while the keyboard moves.
   useEffect(() => void setBackgroundColorAsync(colors.screen), [colors.screen]);
