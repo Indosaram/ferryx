@@ -3,7 +3,9 @@
 //! A store written before encryption (or by a Maho import) is plaintext; opening it with the
 //! key converts it in place, keeps every row, and leaves no plaintext copy beside it.
 
-use ferryx_mail_core::db::{init_database_pool, init_encrypted_database_pool};
+use ferryx_mail_core::db::migrations::LATEST_SCHEMA_VERSION;
+use ferryx_mail_core::db::{init_database, init_database_pool, init_encrypted_database_pool};
+use ferryx_mail_core::error::AppError;
 
 const KEY: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
@@ -115,4 +117,112 @@ fn an_empty_key_is_refused() {
     let path = temp_db_path("emptykey");
     assert!(init_encrypted_database_pool(&path, "").is_err());
     assert!(!path.exists());
+}
+
+/// Every file beside the store with its bytes, except the shared-memory index, which holds no data
+/// and which SQLite makes for any reader.
+fn contents(path: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .map(|entry| {
+            (
+                entry.file_name().into_string().unwrap(),
+                std::fs::read(entry.path()).unwrap(),
+            )
+        })
+        .filter(|(name, bytes)| {
+            !name.ends_with("-shm") && !(name.ends_with("-wal") && bytes.is_empty())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn refused(error: Option<AppError>) {
+    match error {
+        Some(AppError::SchemaTooNew { found, known }) => {
+            assert_eq!(
+                (found, known),
+                (LATEST_SCHEMA_VERSION + 1, LATEST_SCHEMA_VERSION)
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn raise_schema(conn: &rusqlite::Connection) {
+    conn.execute(
+        "INSERT INTO schema_version (version) VALUES (?1)",
+        [LATEST_SCHEMA_VERSION + 1],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_fresh_store_has_the_latest_schema_version() {
+    let path = temp_db_path("latest");
+    let pool = init_database_pool(&path).unwrap();
+    let version: i64 = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, LATEST_SCHEMA_VERSION);
+}
+
+#[test]
+fn an_encrypted_store_of_a_newer_build_is_refused_and_unchanged() {
+    let path = temp_db_path("newer-encrypted");
+    raise_schema(
+        &init_encrypted_database_pool(&path, KEY)
+            .unwrap()
+            .pool
+            .get()
+            .unwrap(),
+    );
+    let before = contents(&path);
+    for _ in 0..2 {
+        refused(init_encrypted_database_pool(&path, KEY).err());
+        assert!(contents(&path) == before, "the refused store changed");
+    }
+}
+
+#[test]
+fn a_plaintext_store_of_a_newer_build_is_refused_before_its_conversion() {
+    let path = temp_db_path("newer-plaintext");
+    raise_schema(&init_database_pool(&path).unwrap().get().unwrap());
+    let before = contents(&path);
+    refused(init_encrypted_database_pool(&path, KEY).err());
+    refused(init_database_pool(&path).err());
+    refused(init_database(&path).err());
+    assert!(contents(&path) == before, "the refused store changed");
+
+    // An interrupted conversion left only the backup: it is refused under that name too.
+    let backup = path.with_file_name("mail.db.plaintext-backup");
+    std::fs::rename(&path, &backup).unwrap();
+    let before = contents(&path);
+    refused(init_encrypted_database_pool(&path, KEY).err());
+    assert!(contents(&path) == before, "the refused backup changed");
+}
+
+#[test]
+fn a_newer_version_only_in_the_write_ahead_log_is_refused_and_unchanged() {
+    let source = temp_db_path("newer-wal-source");
+    let pool = init_encrypted_database_pool(&source, KEY).unwrap().pool;
+    raise_schema(&pool.get().unwrap());
+    // Copied while the first connection is open: a phone that died before a checkpoint.
+    let path = temp_db_path("newer-wal");
+    std::fs::copy(&source, &path).unwrap();
+    std::fs::copy(
+        source.with_file_name("mail.db-wal"),
+        path.with_file_name("mail.db-wal"),
+    )
+    .unwrap();
+    let before = contents(&path);
+    assert_eq!(before.len(), 2, "the test needs a log with content");
+    refused(init_encrypted_database_pool(&path, KEY).err());
+    assert!(contents(&path) == before, "the refused store changed");
 }

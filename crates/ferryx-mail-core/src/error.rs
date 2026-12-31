@@ -41,6 +41,10 @@ pub enum AppError {
 
     #[error("Internal error: {0}")]
     Internal(String),
+
+    /// A newer build wrote this mail store. It was left exactly as it is.
+    #[error("the mail store has schema {found}, this version of Ferryx knows up to {known}")]
+    SchemaTooNew { found: i64, known: i64 },
 }
 
 #[cfg(test)]

@@ -10,7 +10,23 @@ use calendar_date_migration::migrate_v55;
 #[path = "queue_identity_review_tests.rs"]
 mod queue_identity_review_tests;
 
+/// The newest schema this build knows: the last step of [`run_migrations`].
+pub const LATEST_SCHEMA_VERSION: i64 = 67;
+
+/// Refuses a schema newer than [`LATEST_SCHEMA_VERSION`]. Reads only.
+pub(super) fn check_schema_version(conn: &Connection) -> Result<(), AppError> {
+    let found = get_schema_version(conn);
+    if found > LATEST_SCHEMA_VERSION {
+        return Err(AppError::SchemaTooNew {
+            found,
+            known: LATEST_SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
 pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
+    check_schema_version(conn)?;
     let current_version = get_schema_version(conn);
     let mut ver = current_version;
 

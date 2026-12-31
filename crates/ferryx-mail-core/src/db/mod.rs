@@ -17,6 +17,7 @@ pub fn init_database(db_path: &Path) -> Result<Connection, AppError> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    refuse_newer_schema(db_path, None)?;
 
     let conn = Connection::open(db_path)?;
 
@@ -473,8 +474,41 @@ pub fn init_database_pool(db_path: &Path) -> Result<SqlitePool, AppError> {
         std::fs::create_dir_all(parent)?;
     }
 
+    refuse_newer_schema(db_path, None)?;
     let conn = open_setup_connection(db_path)?;
     finish_pool_setup(conn, db_path)
+}
+
+/// Refuses a store a newer build wrote, before anything that could change the file.
+///
+/// The check has its own read-only connection, which also leaves the write-ahead log alone when it
+/// closes. A store it cannot read is not refused here: opening it decides what is wrong with it.
+fn refuse_newer_schema(db_path: &Path, key: Option<&str>) -> Result<(), AppError> {
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let read = || -> rusqlite::Result<Connection> {
+        let conn = Connection::open_with_flags(
+            vfs_uri(db_path),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
+        conn.busy_timeout(POOL_BUSY_TIMEOUT)?;
+        if let Some(key) = key {
+            set_store_key(&conn, key)?;
+        }
+        probe_readable(&conn)?;
+        Ok(conn)
+    };
+    match read() {
+        Ok(conn) => migrations::check_schema_version(&conn),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Journal mode, connection pragmas and migrations on the one setup connection.
@@ -706,6 +740,9 @@ pub fn init_encrypted_database_pool(db_path: &Path, key: &str) -> Result<Encrypt
     }
     // A crash between the two renames of a conversion leaves only the backup.
     let backup = sibling(db_path, ".plaintext-backup");
+    let existing = if db_path.exists() { db_path } else { &backup };
+    refuse_newer_schema(existing, Some(key))?;
+    refuse_newer_schema(existing, None)?;
     if !db_path.exists() && backup.exists() {
         rename_database_files(&backup, db_path)?;
     }
