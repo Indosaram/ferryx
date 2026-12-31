@@ -78,9 +78,7 @@ pub extern "C" fn ferryx_car_send_turn(req_json: *const c_char) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         let result = (|| {
             let raw = c_str_to_string(req_json)?;
-            let req: CarTurnRequest = serde_json::from_str(&raw).map_err(|e| {
-                CarError::invalid_request(format!("invalid turn request JSON: {e}"))
-            })?;
+            let req: CarTurnRequest = super::parse_request("turn", &raw)?;
             let client = CarClient::new(CarStore::Ios);
             block_on(client.send_turn(req))
         })();
@@ -104,9 +102,7 @@ pub extern "C" fn ferryx_car_answer_decision(req_json: *const c_char) -> *mut c_
     catch_unwind(AssertUnwindSafe(|| {
         let result = (|| {
             let raw = c_str_to_string(req_json)?;
-            let req: CarAnswerDecisionRequest = serde_json::from_str(&raw).map_err(|e| {
-                CarError::invalid_request(format!("invalid answer decision JSON: {e}"))
-            })?;
+            let req: CarAnswerDecisionRequest = super::parse_request("answer decision", &raw)?;
             let client = CarClient::new(CarStore::Ios);
             block_on(client.answer_decision(
                 &req.session_ref,
@@ -136,9 +132,7 @@ pub extern "C" fn ferryx_car_live_start(
                 if raw.trim().is_empty() {
                     CarLiveStartRequest::default()
                 } else {
-                    serde_json::from_str(&raw).map_err(|e| {
-                        CarError::invalid_request(format!("invalid live start JSON: {e}"))
-                    })?
+                    super::parse_request("live start", &raw)?
                 }
             };
 

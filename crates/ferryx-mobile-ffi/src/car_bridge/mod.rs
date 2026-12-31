@@ -26,8 +26,14 @@ pub(crate) fn parse_request<T: serde::de::DeserializeOwned>(
     what: &str,
     raw: &str,
 ) -> Result<T, CarError> {
-    serde_json::from_str(raw)
-        .map_err(|e| CarError::invalid_request(format!("invalid {what} JSON: {e}")))
+    // Names a position only: serde quotes the value it rejects, and requests hold secrets.
+    serde_json::from_str(raw).map_err(|error| {
+        CarError::invalid_request(format!(
+            "invalid {what} JSON at line {} column {}",
+            error.line(),
+            error.column()
+        ))
+    })
 }
 
 #[cfg(test)]

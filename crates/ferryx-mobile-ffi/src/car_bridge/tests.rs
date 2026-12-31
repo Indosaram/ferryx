@@ -1284,9 +1284,10 @@ fn ffi_and_jni_wire_json_shapes_match_swift_and_kotlin_decoders() {
 fn a_rejected_request_is_named_by_position_and_never_quoted() {
     let raw = r#"{"sessionRef":"s","promptId":"p","optionIndex":"s3cr3t-token"}"#;
     for raw in [raw, r#""s3cr3t-token""#] {
-        let error = super::parse_request::<super::client::CarAnswerDecisionRequest>("answer", raw)
-            .err()
-            .expect("rejected");
+        let parsed = super::parse_request::<super::client::CarAnswerDecisionRequest>("answer", raw);
+        let Err(error) = parsed else {
+            panic!("accepted {raw}");
+        };
         assert!(!error.message.contains("s3cr3t"), "{}", error.message);
         assert!(error.message.contains("line 1 column"), "{}", error.message);
     }
