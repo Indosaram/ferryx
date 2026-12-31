@@ -11,6 +11,8 @@ platform=${1:?usage: build-core.sh <android|ios>}
 ubrn() { bun --bun ../../node_modules/uniffi-bindgen-react-native/bin/cli.cjs "$@"; }
 # The generator reads the interface from the library's symbols; the app build strips them later.
 export CARGO_PROFILE_RELEASE_STRIP=false
+# A phone target cannot link the build machine's OpenSSL, which scripts/build-remote.sh asks for.
+unset OPENSSL_NO_VENDOR
 
 case "$platform" in
   android)
