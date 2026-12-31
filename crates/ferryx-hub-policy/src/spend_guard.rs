@@ -1249,9 +1249,7 @@ pub async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, Str
           WHERE instr(l.queued_reason, ?1) = 1
             AND (g.run_state IN ('ready', 'verifying')
                  OR EXISTS (SELECT 1 FROM supervisor_deliveries d
-                             WHERE d.goal_id = g.goal_id AND d.state = 'reviewing'))
-            AND NOT EXISTS (SELECT 1 FROM lane_pauses p
-                             WHERE p.lane_key = l.key AND p.resumed_at IS NULL)",
+                             WHERE d.goal_id = g.goal_id AND d.state = 'reviewing'))",
     )
     .bind(RUN_HELD)
     .fetch_all(&mut *conn)

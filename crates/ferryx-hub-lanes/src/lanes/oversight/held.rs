@@ -7,18 +7,14 @@ use crate::agent_control::LOCAL_HOST_ID;
 use crate::error::Result;
 use crate::supervisor::panel_contract::SessionRef;
 use crate::supervisor::PAUSE_KEY_PREFIX;
-use crate::supervisor::RUN_HELD;
 use ferryx_hub_proto::supervisor::recovery::CARD_PREFIX;
 
 /// Whether `lane`'s run is held by something other than its agent: a run's clocks go on only
-/// while its agent could work or its verdict could be given. It reads what each gate leaves behind when
-/// it refuses, so a gate's own rule stays where it is:
+/// while its agent could work or its verdict could be given.
 ///
 /// - the owner's "stop" or pause of everything, his pause of the goal and a held lane;
-/// - a goal that is neither running nor graded: its instruction is not sent yet (a limit, a
-///   fence, a full or unreachable host, no free slot), or it waits for the owner, a part or an
-///   event;
-/// - a held review ([`RUN_HELD`]); parts that are not finished; the quota block of the lane.
+/// - a goal that waits: it has an open block, or it is neither running nor checked;
+/// - the quota block of the lane, unless the goal is running.
 ///
 /// The usage limit or outage of the agent itself is in its reading
 /// ([`super::LaneReading::waits_for_provider`]) and in the open incident of [`recovering`].
@@ -31,7 +27,7 @@ pub(super) async fn held_by_us(
     seen: Option<(&Row, AgentState)>,
 ) -> Result<bool> {
     if crate::control_state::is_paused(pool).await.unwrap_or(true)
-        || crate::supervisor::hold::lane_held(pool, lane).await?
+        || crate::lanes::pause::is_paused(pool, lane).await?
     {
         return Ok(true);
     }
@@ -57,22 +53,18 @@ pub(super) async fn held_by_us(
         AgentState::Idle | AgentState::Unknown => {}
     }
     let goal: Option<(String, bool)> = sqlx::query_as(
-        "SELECT g.run_state, instr(COALESCE(l.queued_reason, ''), ?) = 1
-                OR EXISTS(SELECT 1 FROM supervisor_goal_parts p
-                     JOIN supervisor_goals c ON c.goal_id = p.child_goal_id
-                    WHERE p.parent_goal_id = g.goal_id
-                      AND c.run_state NOT IN ('completed', 'cancelled'))
-           FROM supervisor_goals g JOIN lanes l ON l.key = g.lane_key
-          WHERE g.lane_key = ?",
+        "SELECT g.phase, EXISTS(SELECT 1 FROM work_blocks b
+                  WHERE b.goal_id = g.goal_id AND b.closed_at_ms IS NULL)
+           FROM supervisor_goals g WHERE g.lane_key = ?",
     )
-    .bind(RUN_HELD)
     .bind(lane)
     .fetch_optional(pool)
     .await?;
     match goal {
+        Some((_, true)) => Ok(true),
         // The quota block comes from the hub's own checks, not from the agent in the pane.
-        Some((run_state, _)) if run_state == "running" => Ok(false),
-        Some((run_state, held)) if run_state != "verifying" || held => Ok(true),
+        Some((phase, false)) if phase == "running" => Ok(false),
+        Some((phase, false)) if phase != "checking" => Ok(true),
         _ => Ok(crate::spend_guard::lane_quota_blocked(pool, lane).await),
     }
 }

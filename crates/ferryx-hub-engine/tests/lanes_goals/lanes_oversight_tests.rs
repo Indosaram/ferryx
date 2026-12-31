@@ -12,6 +12,8 @@ use ferryx_hub_engine::lanes::evidence::{
 use ferryx_hub_engine::lanes::oversight::*;
 use ferryx_hub_engine::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
 use ferryx_hub_engine::supervisor::panel_contract::HealthKind;
+use ferryx_hub_engine::supervisor::{create_project, ensure_identity};
+use ferryx_hub_work::{testkit, BlockKind, Phase};
 
 const T0: i64 = 1_800_000_000_000;
 
@@ -86,16 +88,14 @@ fn worker(pane: &str) -> Reporter {
     }
 }
 
-/// A supervisor goal in `run_state` whose lane is `ledger`.
+/// A supervisor goal in the state `run_state` names whose lane is `ledger`.
 async fn goal_of_ledger(pool: &SqlitePool, run_state: &str) {
-    let identity = ferryx_hub_engine::supervisor::ensure_identity(pool, "owner")
-        .await
-        .unwrap();
-    ferryx_hub_engine::supervisor::create_project(
+    let identity = ensure_identity(pool, "owner").await.unwrap();
+    create_project(
         pool,
         &identity.supervisor_id,
-        "repo",
-        "git:repo",
+        "ferryx",
+        "github.com/x/ferryx",
     )
     .await
     .unwrap();
@@ -105,16 +105,41 @@ async fn goal_of_ledger(pool: &SqlitePool, run_state: &str) {
         .unwrap();
     sqlx::query(
         "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
-                owner_principal, run_state, created_at, updated_at)
-         SELECT ?, i.supervisor_id, p.project_id, 'ledger', i.owner_principal, ?, 'now', 'now'
+                owner_principal, created_at, updated_at)
+         SELECT ?, i.supervisor_id, p.project_id, 'ledger', i.owner_principal, 'now', 'now'
            FROM supervisor_identity i
            JOIN supervisor_projects p ON p.supervisor_id = i.supervisor_id",
     )
     .bind(uuid::Uuid::new_v4().to_string())
-    .bind(run_state)
     .execute(pool)
     .await
     .unwrap();
+    put_ledger(pool, run_state).await;
+}
+
+/// Puts the goal of `ledger` where `run_state` shows it.
+async fn put_ledger(pool: &SqlitePool, run_state: &str) {
+    let (phase, block) = match run_state {
+        "ready" => (Phase::Queued, None),
+        "dispatching" => (Phase::Sending, None),
+        "running" => (Phase::Running, None),
+        "verifying" => (Phase::Checking, None),
+        "checker_unavailable" => (Phase::Checking, Some(BlockKind::CheckerUnavailable)),
+        "waiting_children" => (Phase::Checking, Some(BlockKind::ChildGoal)),
+        "waiting_event" => (Phase::Checking, Some(BlockKind::ExternalEvent)),
+        "awaiting_owner" => (Phase::Running, Some(BlockKind::OwnerDecision)),
+        "paused" => (Phase::Running, Some(BlockKind::OwnerPause)),
+        "degraded" => (Phase::Running, Some(BlockKind::HostUnreachable)),
+        "delivery_uncertain" => (Phase::Running, Some(BlockKind::UnknownSend)),
+        other => panic!("no such state: {other}"),
+    };
+    let goal: String =
+        sqlx::query_scalar("SELECT goal_id FROM supervisor_goals WHERE lane_key = 'ledger'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let blocks: Vec<_> = block.into_iter().map(|kind| (kind, None)).collect();
+    testkit::put(pool, &goal, phase, &blocks).await.unwrap();
 }
 
 struct Rig {
@@ -493,10 +518,7 @@ async fn the_wait_for_a_quota_is_not_spent_time() {
                     .unwrap()
             );
         } else {
-            sqlx::query("UPDATE supervisor_goals SET run_state = 'running'")
-                .execute(&rig.pool)
-                .await
-                .unwrap();
+            put_ledger(&rig.pool, "running").await;
         }
         rig.restart();
         // Five quiet minutes passed before the block: the first reminder is due after five more.
@@ -656,41 +678,9 @@ impl Held {
                     .await
                     .unwrap();
             }
-            Self::Review => {
-                let why = format!(
-                    "{}fenced",
-                    ferryx_hub_engine::supervisor::run_queue::RUN_HELD
-                );
-                ferryx_hub_engine::lanes::guard::set_queued_reason(&rig.pool, "ledger", Some(&why))
-                    .await
-                    .unwrap();
-            }
-            Self::Parts => {
-                insert_lane(&rig.pool, "part", "part", "lead", "/tmp", "")
-                    .await
-                    .unwrap();
-                run("INSERT INTO lane_goal(lane_key, updated_at) VALUES('part', 'now')")
-                    .await
-                    .unwrap();
-                run(
-                    "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
-                            owner_principal, run_state, created_at, updated_at)
-                     SELECT '00000000-0000-0000-0000-000000000001', supervisor_id, project_id,
-                            'part', owner_principal, 'running', 'now', 'now'
-                       FROM supervisor_goals",
-                )
-                .await
-                .unwrap();
-                run(
-                    "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key,
-                            position)
-                     SELECT '00000000-0000-0000-0000-000000000001', goal_id, 'a', 0
-                       FROM supervisor_goals WHERE lane_key = 'ledger'",
-                )
-                .await
-                .unwrap();
-            }
-            Self::Goal(state) => set_goal(rig, state).await,
+            Self::Review => put_ledger(&rig.pool, "checker_unavailable").await,
+            Self::Parts => put_ledger(&rig.pool, "waiting_children").await,
+            Self::Goal(state) => put_ledger(&rig.pool, state).await,
             Self::Question(source) => {
                 *rig.states.0.lock().unwrap() = LaneReading {
                     source,
@@ -730,7 +720,6 @@ impl Held {
     }
 
     async fn end(self, rig: &Rig) {
-        let run = |sql: &'static str| sqlx::query(sql).execute(&rig.pool);
         match self {
             Self::Stop | Self::Quota => {
                 assert!(
@@ -756,15 +745,8 @@ impl Held {
                     .await
                     .unwrap());
             }
-            Self::Review => {
-                ferryx_hub_engine::lanes::guard::set_queued_reason(&rig.pool, "ledger", None)
-                    .await
-                    .unwrap();
-            }
-            Self::Parts => {
-                run("DELETE FROM supervisor_goal_parts").await.unwrap();
-            }
-            Self::Goal(_) => set_goal(rig, "running").await,
+            Self::Review | Self::Parts => put_ledger(&rig.pool, "verifying").await,
+            Self::Goal(_) => put_ledger(&rig.pool, "running").await,
             // The reset alone lets the clocks go on.
             Self::AgentLimit(_, Some(_)) => {}
             Self::Question(_)
@@ -784,14 +766,6 @@ async fn goal_id(rig: &Rig) -> String {
         .fetch_one(&rig.pool)
         .await
         .unwrap()
-}
-
-async fn set_goal(rig: &Rig, run_state: &str) {
-    sqlx::query("UPDATE supervisor_goals SET run_state = ? WHERE lane_key = 'ledger'")
-        .bind(run_state)
-        .execute(&rig.pool)
-        .await
-        .unwrap();
 }
 
 /// Five hours under any hold count toward nothing, and the time after it still does.

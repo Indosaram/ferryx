@@ -1,7 +1,7 @@
 //! Persistence of lane oversight: the run row, its deadline, usage totals and status.
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::{deadline, Backend, Ceilings, LaneRef, Snapshot, Total, Totals, CEILING_HOLD};
+use super::{deadline, Backend, Ceilings, LaneRef, Snapshot, Total, Totals};
 use crate::error::Result;
 use crate::lane_state::stop_clocks_in;
 use crate::storage::WriteTx;
@@ -260,12 +260,13 @@ pub(super) async fn note_pass(pool: &SqlitePool, now_ms: i64) -> Result<bool> {
 /// run starts its time anew; the reminders it had stay sent.
 async fn release_ceiling_holds_in(conn: &mut SqliteConnection, now_ms: i64) -> Result<bool> {
     let lanes: Vec<String> = sqlx::query_scalar(
-        "SELECT p.lane_key FROM lane_pauses p
-           JOIN supervisor_goals g ON g.lane_key = p.lane_key
-          WHERE p.resumed_at IS NULL AND p.paused_by = ?
-            AND g.run_state IN ('verifying', 'ready')",
+        "SELECT g.lane_key FROM supervisor_goals g
+           JOIN work_blocks b ON b.goal_id = g.goal_id
+            AND b.kind = 'ceiling_pause' AND b.closed_at_ms IS NULL
+          WHERE g.phase IN ('checking', 'queued')
+            AND NOT EXISTS(SELECT 1 FROM work_blocks o WHERE o.goal_id = g.goal_id
+                    AND o.kind = 'owner_pause' AND o.closed_at_ms IS NULL)",
     )
-    .bind(CEILING_HOLD)
     .fetch_all(&mut *conn)
     .await?;
     for lane in &lanes {

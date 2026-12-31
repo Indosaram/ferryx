@@ -42,6 +42,8 @@ mod lanes_supervised_tests;
 mod lanes_threads_tests;
 #[path = "lanes_goals/lanes_view_tests.rs"]
 mod lanes_view_tests;
+#[path = "lanes_goals/lanes_work_state_tests.rs"]
+mod lanes_work_state_tests;
 #[path = "lanes_goals/lanes_worktree_tests.rs"]
 mod lanes_worktree_tests;
 #[path = "lanes_goals/lead_tests.rs"]

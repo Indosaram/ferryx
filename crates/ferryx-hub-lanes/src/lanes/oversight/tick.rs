@@ -167,7 +167,8 @@ impl Oversight {
             self.runtime.poke_dispatcher();
         }
         // A supervisor goal's lane is overseen through its execution binding's pane: the session
-        // the dispatcher started or the owner handed over.
+        // the dispatcher started or the owner handed over. The goal's phase says whether it runs;
+        // its lane's status only shows that.
         let rows: Vec<OverseenRow> = sqlx::query_as(
             "SELECT l.key, l.lead_session_key,
                     COALESCE(b.provider_session_id, l.omo_thread_id),
@@ -177,10 +178,11 @@ impl Oversight {
                FROM lanes l
                LEFT JOIN supervisor_goals g ON g.lane_key = l.key
                LEFT JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id AND b.kind = 'pty'
-              WHERE l.status IN ('working','not_done')
+              WHERE (g.goal_id IS NULL AND l.status IN ('working','not_done')
+                     OR g.phase IN ('running','checking') AND l.status <> 'closed')
                 -- A hub run is followed by the run queue; its thread is no pane.
                 AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r
-                     WHERE r.goal_id = g.goal_id
+                     WHERE r.goal_id = g.goal_id AND r.fap_thread IS NOT NULL
                        AND (r.state = 'running' OR r.fap_thread = b.provider_session_id))
               ORDER BY l.key",
         )
@@ -422,6 +424,13 @@ impl Oversight {
                     super::CEILING_HOLD,
                 )
                 .await;
+                // A handed-over session is the owner's own: nothing stops it.
+                let observed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = ? AND observed = 1)",
+                )
+                .bind(&lane.key)
+                .fetch_one(&self.pool)
+                .await?;
                 let body = match &held {
                     Ok(_) => format!("Lane {} stopped at its ceiling: {why}. The lane is held until the lead or owner continues it.", lane.key),
                     Err(error) => format!("Lane {} reached its ceiling ({why}) but is not held: {error}", lane.key),
@@ -434,7 +443,7 @@ impl Oversight {
                     &body,
                 )
                 .await?;
-                if held.is_ok() {
+                if held.is_ok() && !observed {
                     self.effects.interrupt(lane).await;
                 }
             }

@@ -43,7 +43,7 @@ pub async fn transition_unless_supervised(
     apply_transition(pool, key, to, reason, true).await
 }
 
-/// False only when `fence_supervisor` refused a lane the supervisor owns.
+/// One transaction. False only when `fence_supervisor` refused a lane the supervisor owns.
 async fn apply_transition(
     pool: &SqlitePool,
     key: &str,
@@ -51,15 +51,58 @@ async fn apply_transition(
     reason: Option<&str>,
     fence_supervisor: bool,
 ) -> Result<bool, LaneTransitionError> {
-    let allowed = to.allowed_from(reason);
-    if allowed.is_empty() {
-        return illegal(pool, key, to, reason).await.map(|()| false);
-    }
+    let mut tx = pool.begin_write().await.map_err(storage)?;
+    let moved = move_in(&mut tx, key, to, reason, fence_supervisor).await?;
+    tx.commit().await.map_err(storage)?;
+    Ok(moved)
+}
+
+fn storage(error: sqlx::Error) -> LaneTransitionError {
+    LaneTransitionError::Storage(error.to_string())
+}
+
+/// The UPDATE a lane move issues: the status the table allows, the claim-retry reset on a new
+/// claim, and the `EXISTS` clauses that keep it off a goal's lane (its status shows the goal's
+/// work and only `ferryx_hub_work` writes it) and, when fenced, off an adopted one.
+fn move_sql(allowed: &[LaneStatus], fence_supervisor: bool) -> String {
+    let placeholders = allowed.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let fence = if fence_supervisor {
+        " AND NOT EXISTS(SELECT 1 FROM supervisor_requests WHERE source_message_id = ? || lanes.key)"
+    } else {
+        ""
+    };
+    format!(
+        "UPDATE lanes SET claim_retries = CASE WHEN status = 'not_done' AND ? = 'done_claimed' THEN 0 ELSE claim_retries END, status = ?, updated_at = ? WHERE key = ? AND status IN ({placeholders}) AND NOT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = lanes.key){fence}"
+    )
+}
+
+async fn move_in(
+    conn: &mut SqliteConnection,
+    key: &str,
+    to: LaneStatus,
+    reason: Option<&str>,
+    fence_supervisor: bool,
+) -> Result<bool, LaneTransitionError> {
     let previous: Option<String> = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
         .bind(key)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
-        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
+        .map_err(storage)?;
+    let Some(previous) = previous else {
+        return Err(LaneTransitionError::LaneNotFound(key.to_owned()));
+    };
+    let from = previous
+        .parse::<LaneStatus>()
+        .map_err(|error: UnknownLaneStatus| LaneTransitionError::Storage(error.to_string()))?;
+    let refused = || LaneTransitionError::IllegalTransition {
+        from: Some(from),
+        to,
+        reason: reason.map(str::to_owned),
+    };
+    let allowed = to.allowed_from(reason);
+    if allowed.is_empty() {
+        return Err(refused());
+    }
     let sql = move_sql(allowed, fence_supervisor);
     let mut query = sqlx::query(&sql)
         .bind(to.as_str())
@@ -72,28 +115,37 @@ async fn apply_transition(
     if fence_supervisor {
         query = query.bind(crate::supervisor::ADOPT_MESSAGE_PREFIX);
     }
-    let updated = query
-        .execute(pool)
+    if query
+        .execute(&mut *conn)
         .await
-        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    if updated.rows_affected() == 0 {
-        if fence_supervisor
-            && crate::supervisor::supervisor_owns_lane(pool, key)
-                .await
-                .map_err(|error| LaneTransitionError::Storage(error.to_string()))?
-        {
-            return Ok(false);
+        .map_err(storage)?
+        .rows_affected()
+        != 1
+    {
+        if fence_supervisor {
+            let owned: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = ?)
+                     OR EXISTS(SELECT 1 FROM supervisor_requests WHERE source_message_id = ?)",
+            )
+            .bind(key)
+            .bind(format!("{}{key}", crate::supervisor::ADOPT_MESSAGE_PREFIX))
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(storage)?;
+            if owned {
+                return Ok(false);
+            }
         }
-        return illegal(pool, key, to, reason).await.map(|()| false);
+        return Err(refused());
     }
     if to == LaneStatus::Working {
         // A lane back at work has no decided close: an intent from the earlier cycle must never
         // short-circuit the next close's checks.
         sqlx::query("UPDATE lanes SET close_intent_json = NULL WHERE key = ?")
             .bind(key)
-            .execute(pool)
+            .execute(&mut *conn)
             .await
-            .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
+            .map_err(storage)?;
     }
     sqlx::query(
         "INSERT INTO lane_history(lane_key, at, from_status, to_status, reason) VALUES(?,?,?,?,?)",
@@ -103,25 +155,10 @@ async fn apply_transition(
     .bind(previous)
     .bind(to.as_str())
     .bind(reason)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
-    .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
+    .map_err(storage)?;
     Ok(true)
-}
-
-/// The UPDATE a lane move issues: the status the table allows, the claim-retry reset on a new
-/// claim, and (when fenced) the two `EXISTS` clauses that keep a supervisor-owned lane out.
-fn move_sql(allowed: &[LaneStatus], fence_supervisor: bool) -> String {
-    let placeholders = allowed.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let fence = if fence_supervisor {
-        " AND NOT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = lanes.key)
-          AND NOT EXISTS(SELECT 1 FROM supervisor_requests WHERE source_message_id = ? || lanes.key)"
-    } else {
-        ""
-    };
-    format!(
-        "UPDATE lanes SET claim_retries = CASE WHEN status = 'not_done' AND ? = 'done_claimed' THEN 0 ELSE claim_retries END, status = ?, updated_at = ? WHERE key = ? AND status IN ({placeholders}){fence}"
-    )
 }
 
 /// [`status_of`] inside the caller's transaction.
@@ -143,84 +180,23 @@ pub async fn status_of_in(
 }
 
 /// [`transition`] inside the caller's write transaction, so the lane move and its history entry
-/// commit with everything else the caller writes there. This is how a terminal supervisor goal
-/// settles its lane first (migration 0067 refuses the goal write otherwise): the lane's `status`
-/// is the lifecycle authority and the goal's terminal state is derived from it, never the other
-/// way around.
-///
-/// The move follows the same table and the same history row as [`transition`]; it is not fenced
-/// against the supervisor, because the supervisor is the only caller.
-/// [`LaneTransitionError::IllegalTransition`] when the table does not allow the move from the
-/// lane's current status, [`LaneTransitionError::LaneNotFound`] for a lane that does not exist.
+/// commit with everything else the caller writes there. It is for a lane without a goal: a goal's
+/// lane is refused, as [`transition`] refuses it.
+/// [`LaneTransitionError::IllegalTransition`] when the move is not allowed,
+/// [`LaneTransitionError::LaneNotFound`] for a lane that does not exist.
 pub async fn transition_in(
     conn: &mut SqliteConnection,
     key: &str,
     to: LaneStatus,
     reason: Option<&str>,
 ) -> Result<bool, LaneTransitionError> {
-    let previous: Option<String> = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
-        .bind(key)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    let Some(previous) = previous else {
-        return Err(LaneTransitionError::LaneNotFound(key.to_owned()));
-    };
-    let from = previous
-        .parse::<LaneStatus>()
-        .map_err(|error: UnknownLaneStatus| LaneTransitionError::Storage(error.to_string()))?;
-    let allowed = to.allowed_from(reason);
-    if !allowed.contains(&from) {
-        return Err(LaneTransitionError::IllegalTransition {
-            from: Some(from),
-            to,
-            reason: reason.map(str::to_owned),
-        });
-    }
-    let sql = move_sql(allowed, false);
-    let mut query = sqlx::query(&sql)
-        .bind(to.as_str())
-        .bind(to.as_str())
-        .bind(now_rfc3339())
-        .bind(key);
-    for status in allowed {
-        query = query.bind(status.as_str());
-    }
-    let updated = query
-        .execute(&mut *conn)
-        .await
-        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    if updated.rows_affected() != 1 {
-        return Err(LaneTransitionError::IllegalTransition {
-            from: Some(from),
-            to,
-            reason: reason.map(str::to_owned),
-        });
-    }
-    if to == LaneStatus::Working {
-        sqlx::query("UPDATE lanes SET close_intent_json = NULL WHERE key = ?")
-            .bind(key)
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    }
-    sqlx::query(
-        "INSERT INTO lane_history(lane_key, at, from_status, to_status, reason) VALUES(?,?,?,?,?)",
-    )
-    .bind(key)
-    .bind(now_rfc3339())
-    .bind(previous)
-    .bind(to.as_str())
-    .bind(reason)
-    .execute(&mut *conn)
-    .await
-    .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    Ok(true)
+    move_in(conn, key, to, reason, false).await
 }
 
-/// Moves `key` to `working` inside the caller's write transaction when the lane is `queued`,
+/// Moves a lane without a goal to `working` inside the caller's write transaction when it is `queued`,
 /// `blocked` or `not_done` (a run started on it); a lane already working, or one whose status a
-/// start does not move (a claim under review, an ended lane), is left as it is. Errors only on
+/// start does not move (a claim under review, an ended lane), and a goal's lane are left as they
+/// are. Errors only on
 /// storage failure or a missing lane.
 pub async fn project_working_in(
     conn: &mut SqliteConnection,
@@ -236,31 +212,14 @@ pub async fn project_working_in(
     ) && LaneStatus::Working
         .allowed_from(Some(reason))
         .contains(&current)
+        && crate::lanes::pause::goal_of(conn, key)
+            .await
+            .map_err(|error| LaneTransitionError::Storage(error.to_string()))?
+            .is_none()
     {
         transition_in(conn, key, LaneStatus::Working, Some(reason)).await?;
     }
     Ok(())
-}
-
-async fn illegal(
-    pool: &SqlitePool,
-    key: &str,
-    to: LaneStatus,
-    reason: Option<&str>,
-) -> Result<(), LaneTransitionError> {
-    let row: Option<(String,)> = sqlx::query_as("SELECT status FROM lanes WHERE key = ?")
-        .bind(key)
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    match row {
-        None => Err(LaneTransitionError::LaneNotFound(key.to_owned())),
-        Some((status,)) => Err(LaneTransitionError::IllegalTransition {
-            from: status.parse().ok(),
-            to,
-            reason: reason.map(str::to_owned),
-        }),
-    }
 }
 
 pub async fn insert_lane(

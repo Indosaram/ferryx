@@ -14,12 +14,15 @@ fn the_sql_ended_list_is_the_ended_predicate() {
         );
     }
 }
+use ferryx_hub_core::storage::WriteTx;
+use ferryx_hub_core::supervisor::delivery::Revocations;
 use ferryx_hub_engine::goals::contract::RequirementSpec;
 use ferryx_hub_engine::goals::types::GoalMode;
 use ferryx_hub_engine::supervisor::{
-    admit_request, bind_project_host, create_project, ensure_identity, AdmitRequest, ExecutionKind,
+    bind_project_host, create_project, ensure_identity, AdmitRequest, ExecutionKind,
     ExecutionTarget, DEFAULT_TURN_LIMIT,
 };
+use ferryx_hub_work::store::{self, Context, NewGoal};
 
 const OWNER: &str = "slack:T1:U-owner";
 const HOST: &str = "host-a";
@@ -42,37 +45,48 @@ async fn admitted_lane(pool: &SqlitePool) -> (String, String, String) {
     )
     .await
     .unwrap();
-    let receipt = admit_request(
-        pool,
-        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
-        &AdmitRequest {
-            supervisor_id: identity.supervisor_id.clone(),
-            owner_principal: OWNER.into(),
-            source_adapter: ferryx_hub_engine::chat::slack::PROVIDER,
-            source_message_id: "D1/1.1".into(),
-            body: "Create result.txt".into(),
-            project_id: project.project_id.clone(),
-            channel_binding_id: None,
-            target: ExecutionTarget {
-                kind: ExecutionKind::Pty,
-                host_id: HOST.into(),
-            },
-            title: "Write result.txt".into(),
-            cwd: "/home/owner/code/ferryx".into(),
-            instruction: "Create result.txt containing READY.".into(),
-            requirements: vec![RequirementSpec {
-                id: "r1".into(),
-                text: "result.txt contains READY".into(),
-                verifier: "verify.sh exits 0".into(),
-            }],
-            mode: GoalMode::Full,
-            turn_limit: DEFAULT_TURN_LIMIT,
-            operation_grant: Vec::new(),
+    let request = AdmitRequest {
+        supervisor_id: identity.supervisor_id.clone(),
+        owner_principal: OWNER.into(),
+        source_adapter: ferryx_hub_engine::chat::slack::PROVIDER,
+        source_message_id: "D1/1.1".into(),
+        body: "Create result.txt".into(),
+        project_id: project.project_id.clone(),
+        channel_binding_id: None,
+        target: ExecutionTarget {
+            kind: ExecutionKind::Pty,
+            host_id: HOST.into(),
         },
-    )
-    .await
-    .unwrap()
-    .receipt;
+        title: "Write result.txt".into(),
+        cwd: "/home/owner/code/ferryx".into(),
+        instruction: "Create result.txt containing READY.".into(),
+        requirements: vec![RequirementSpec {
+            id: "r1".into(),
+            text: "result.txt contains READY".into(),
+            verifier: "verify.sh exits 0".into(),
+        }],
+        mode: GoalMode::Full,
+        turn_limit: DEFAULT_TURN_LIMIT,
+        operation_grant: Vec::new(),
+    };
+    let new = NewGoal {
+        request: &request,
+        goal_id: uuid::Uuid::new_v4(),
+        source_message_id: &request.source_message_id,
+        done_signals: "[]",
+        session: None,
+        observed: false,
+        blocks: Vec::new(),
+    };
+    let revocations = Revocations::default();
+    let context = Context {
+        revocations: &revocations,
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    let mut tx = pool.begin_write().await.unwrap();
+    let (receipt, _) = store::admit_in(&mut tx, &context, &new).await.unwrap();
+    tx.commit().await.unwrap();
     (
         receipt.lane_key,
         receipt.goal_id,

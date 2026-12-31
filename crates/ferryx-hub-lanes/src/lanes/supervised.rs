@@ -7,6 +7,7 @@ use crate::error::Result;
 use crate::goals::contract::{self, Contract};
 use crate::goals::revision::{self, PendingRevision, RevisionChange};
 use crate::goals::types::{GoalMode, ProposalState, RequirementStatus, StopReason};
+use crate::lanes::pause::PAUSED_LANES;
 
 /// Statuses that are history, not supervision.
 const ENDED: &str = "('closed', 'failed', 'verified_done')";
@@ -134,7 +135,7 @@ type LaneRow = (
 pub async fn supervised_lanes(pool: &SqlitePool) -> Result<Vec<SupervisedLane>> {
     let rows: Vec<LaneRow> = sqlx::query_as(&format!(
         "SELECT lanes.key, lanes.title, lanes.status, lanes.omo_thread_id, lanes.cwd, external_sessions.goal,
-                EXISTS(SELECT 1 FROM lane_pauses WHERE lane_pauses.lane_key = lanes.key AND lane_pauses.resumed_at IS NULL),
+                lanes.key IN {PAUSED_LANES},
                 COALESCE(lanes.last_activity_at, lanes.updated_at),
                 (SELECT lane_history.reason FROM lane_history WHERE lane_history.lane_key = lanes.key
                  ORDER BY lane_history.id DESC LIMIT 1)
@@ -178,8 +179,8 @@ pub async fn watched_local_sessions(pool: &SqlitePool) -> Result<Vec<String>> {
 /// True when `session_id` is the pane of a live lane a person paused.
 pub async fn session_paused(pool: &SqlitePool, session_id: &str) -> Result<bool> {
     Ok(sqlx::query_scalar(&format!(
-        "SELECT EXISTS(SELECT 1 FROM lanes JOIN lane_pauses ON lane_pauses.lane_key = lanes.key
-         WHERE lanes.omo_thread_id = ? AND lane_pauses.resumed_at IS NULL
+        "SELECT EXISTS(SELECT 1 FROM lanes
+         WHERE lanes.omo_thread_id = ? AND lanes.key IN {PAUSED_LANES}
            AND lanes.status NOT IN {ENDED})"
     ))
     .bind(session_id)

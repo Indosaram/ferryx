@@ -13,13 +13,15 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use tokio::sync::Notify;
 
-use super::pause;
+use super::pause::{self, goal_command, goal_of, load_goal};
 use super::settle_close::{self, CloseRequest};
 use super::settle_stop::SessionStopper;
 use super::state::{self, LaneStatus};
-use crate::agent_control::{AgentControl, AgentOp};
+use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::error::{HubError, Result};
-use crate::storage::now_rfc3339;
+use crate::storage::{now_rfc3339, WriteTx};
+use crate::supervisor::delivery::Revocations;
+use ferryx_hub_work::{Attempt, Command, Phase, RunOutcome};
 
 /// Hard cap on the lead's recovery summary, in UTF-8 bytes.
 pub const RECOVERY_SUMMARY_MAX_BYTES: usize = 8192;
@@ -39,6 +41,9 @@ const TRANSCRIPT_LINE_CHARS: usize = 240;
 const TRUNCATION_MARKER: &str = "\n[summary truncated]\n";
 
 const NOT_OPEN: &str = "('closed','verified_done','failed')";
+
+/// The failure code of a pane run whose pane is gone.
+const RUN_LOST: &str = "PTY_RUN_LOST";
 
 /// Admission latch closed from the moment a hub generation opens its pool until startup
 /// reconciliation has finished. New work waits on it; a failed reconciliation keeps it closed
@@ -282,7 +287,9 @@ struct OpenLane {
 
 /// Reconciles every open lane once: recorded close intents finish, paused lanes stay parked,
 /// confirmed sessions are probed, and a lane whose session is gone (or was never kicked off)
-/// fails with one event to its lead and no retry. The worktree is never removed here.
+/// fails with one event to its lead and no retry. A goal's lane is open while its goal is, whatever
+/// its status says; its dead pane is reported to the goal, which decides what follows. The
+/// worktree is never removed here.
 pub async fn reconcile_open_lanes(
     pool: &SqlitePool,
     probe: &dyn LaneProbe,
@@ -290,7 +297,11 @@ pub async fn reconcile_open_lanes(
 ) -> Result<ReconcileReport> {
     let lanes: Vec<OpenLane> = sqlx::query_as(&format!(
         "SELECT key, title, cwd, status, host_id, omo_thread_id
-           FROM lanes WHERE status NOT IN {NOT_OPEN}
+           FROM lanes
+          WHERE CASE WHEN EXISTS(SELECT 1 FROM supervisor_goals g WHERE g.lane_key = lanes.key)
+                THEN status <> 'closed' AND EXISTS(SELECT 1 FROM supervisor_goals g
+                     WHERE g.lane_key = lanes.key AND g.phase NOT IN ('done','cancelled'))
+                ELSE status NOT IN {NOT_OPEN} END
           ORDER BY created_at, key"
     ))
     .fetch_all(pool)
@@ -322,6 +333,10 @@ async fn reconcile_one(
     probe: &dyn LaneProbe,
     stopper: Option<&dyn SessionStopper>,
 ) -> Result<Step> {
+    let goal = goal_of(&mut *pool.acquire().await?, &lane.key).await?;
+    if let Some(goal) = goal {
+        return reconcile_goal(pool, lane, &goal, probe).await;
+    }
     if settle_close::close_intent(pool, &lane.key).await?.is_some() {
         if lane.status == LaneStatus::Queued.as_str() {
             return fail_lane(
@@ -395,6 +410,84 @@ async fn reconcile_one(
     }
 }
 
+/// Only a running goal has a pane to lose. A handed-over session that is gone is
+/// `ObservedEnded`; a pane the hub typed into that is gone is a run nobody can observe any more.
+/// A hub run is followed by the run queue.
+async fn reconcile_goal(
+    pool: &SqlitePool,
+    lane: &OpenLane,
+    goal: &str,
+    probe: &dyn LaneProbe,
+) -> Result<Step> {
+    let mut conn = pool.acquire().await?;
+    let work = load_goal(&mut conn, goal).await?;
+    let waiting = if work.has_pause() {
+        Step::Parked
+    } else {
+        Step::Left
+    };
+    let (Phase::Running, Some(binding)) = (work.phase, work.binding.as_ref()) else {
+        return Ok(waiting);
+    };
+    let hub_run: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs
+          WHERE goal_id = ? AND fap_thread IS NOT NULL AND (state = 'running' OR fap_thread = ?))",
+    )
+    .bind(goal)
+    .bind(&binding.session)
+    .fetch_one(&mut *conn)
+    .await?;
+    if hub_run {
+        return Ok(Step::Left);
+    }
+    let command = if binding.observed {
+        Command::ObservedEnded {
+            request: binding.request,
+            generation: work.generation,
+            pane_gone: true,
+        }
+    } else {
+        // Without a live run the end of this attempt is recorded already.
+        let (Some(run), Some(dispatch)) = (work.run.as_ref(), work.attempt()) else {
+            return Ok(waiting);
+        };
+        Command::RunEnded {
+            attempt: Attempt {
+                request: dispatch.request,
+                generation: dispatch.generation,
+                run_id: run.run_id.clone(),
+            },
+            outcome: RunOutcome::Unknown {
+                code: RUN_LOST.to_owned(),
+            },
+            usage: None,
+        }
+    };
+    let host: String =
+        sqlx::query_scalar("SELECT host_id FROM supervisor_execution_bindings WHERE goal_id = ?")
+            .bind(goal)
+            .fetch_one(&mut *conn)
+            .await?;
+    drop(conn);
+    let host = Some(host.as_str()).filter(|host| *host != LOCAL_HOST_ID);
+    match probe.alive(host, &binding.session).await {
+        Ok(true) if work.has_pause() => Ok(Step::Parked),
+        Ok(true) => Ok(Step::Reattached),
+        Ok(false) => {
+            let mut tx = pool.begin_write().await?;
+            // A command on running work revokes no claim: there is no typing fence to reach.
+            goal_command(&mut tx, &Revocations::default(), goal, command).await?;
+            tx.commit().await?;
+            announce_lost(pool, lane, &binding.session).await?;
+            Ok(Step::Lost)
+        }
+        Err(error) => {
+            tracing::warn!(lane = %lane.key, %error, "a goal's session identity is unknown; the goal is left as it is");
+            Ok(Step::Left)
+        }
+    }
+}
+
 async fn fail_lane(
     pool: &SqlitePool,
     lane: &OpenLane,
@@ -414,6 +507,11 @@ async fn fail_lane(
 async fn lost_lane(pool: &SqlitePool, lane: &OpenLane, session: &str) -> Result<Step> {
     let reason = format!("reconcile: session {session} is gone");
     state::transition(pool, &lane.key, LaneStatus::Failed, Some(&reason)).await?;
+    announce_lost(pool, lane, session).await?;
+    Ok(Step::Lost)
+}
+
+async fn announce_lost(pool: &SqlitePool, lane: &OpenLane, session: &str) -> Result<()> {
     let tail = transcript_tail(pool, &lane.key)
         .await
         .unwrap_or_else(|error| {
@@ -429,10 +527,10 @@ async fn lost_lane(pool: &SqlitePool, lane: &OpenLane, session: &str) -> Result<
         &lane.key,
         LOST_KIND,
         &body,
-        Some(&format!("reconcile:lost:{}", lane.key)),
+        Some(&format!("reconcile:lost:{}:{session}", lane.key)),
     )
     .await?;
-    Ok(Step::Lost)
+    Ok(())
 }
 
 /// The last few transcript lines, one line each, truncated per line so the event body stays
