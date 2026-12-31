@@ -27,11 +27,13 @@ import {
   previewGitHubIssue,
   registerProject,
   setWorktreeSettings,
+  toIpcError,
   type GitHubIssuePreview,
   type ProjectRefs,
   type RegisteredProject,
   type WorktreeSettings,
 } from "../lib/tauri";
+import { toastError } from "../lib/toastError";
 import type { Worktree } from "../lib/types";
 import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
 import { ErrorNote } from "./ui/ErrorNote";
@@ -83,28 +85,75 @@ function issuePreviewError(cause: unknown): PlainError {
   return plainError(cause, "Couldn't read that GitHub issue.");
 }
 
-function worktreeCreateError(cause: unknown, isPaired: boolean): PlainError {
-  if (isPaired) return pairedActionPlainError(cause);
-  const code = readErrorCode(cause);
-  if (code === "WORKTREE_ALREADY_EXISTS") {
-    return {
-      text: "That worktree already exists.",
-      detail: errorDetail(cause),
-    };
+/** A failed creation: the field to change, or `null` when trying again may be enough. */
+type WorktreeCreateFailure = {
+  readonly field: "slug" | "baseRef" | "setupCommand" | null;
+  readonly error: PlainError;
+};
+
+function worktreeCreateFailure(cause: unknown, isPaired: boolean, baseRef: string | null): WorktreeCreateFailure {
+  const detail = errorDetail(cause);
+  const details = toIpcError(cause).details;
+  const refFailure = (): WorktreeCreateFailure => baseRef
+    ? {
+        field: "baseRef",
+        error: { text: "Couldn't create the worktree from that branch or ref. Check the name and try again.", detail },
+      }
+    : {
+        field: null,
+        error: { text: "Git found no commit to start the worktree from. Make a first commit, then try again.", detail },
+      };
+  switch (readErrorCode(cause)) {
+    // A paired machine answers with the second spelling.
+    case "WORKTREE_ALREADY_EXISTS":
+    case "WORKTREE_EXISTS":
+      return {
+        field: "slug",
+        error: {
+          text: typeof details?.branch === "string"
+            ? `The branch ${details.branch} already exists. Choose another name.`
+            : "That worktree already exists.",
+          detail,
+        },
+      };
+    case "INVALID_NAMESPACE":
+      // The backend refuses a ref that looks like an option with the same code as a bad name.
+      if (baseRef?.startsWith("-")) return refFailure();
+      if (isPaired) break;
+      return {
+        field: "slug",
+        error: { text: "That name can't be used for a branch. Use letters, numbers and dashes.", detail },
+      };
+    case "WORKTREE_SETUP_COMMAND_INVALID":
+      return {
+        field: "setupCommand",
+        error: { text: "That setup command isn't valid. Use a single line.", detail },
+      };
+    case "GIT_ERROR":
+      // Creation resolves the base with `git rev-parse` before it changes anything.
+      if (typeof details?.command === "string" && details.command.startsWith("git rev-parse ")) return refFailure();
+      return { field: null, error: { text: "Git couldn't create the worktree.", detail } };
+    case "BASE_REF_UNAVAILABLE":
+      // A paired machine reports every Git failure of a creation with this code.
+      return { field: null, error: { text: "Git couldn't create the worktree.", detail } };
   }
-  if (code === "WORKTREE_SETUP_COMMAND_INVALID") {
-    return {
-      text: "That setup command isn't valid. Use a single line.",
-      detail: errorDetail(cause),
-    };
-  }
-  if (code === "GIT_COMMAND_FAILED") {
-    return {
-      text: "Couldn't create the worktree from that branch or ref. Check the name and try again.",
-      detail: errorDetail(cause),
-    };
-  }
-  return plainError(cause, "Couldn't create the worktree.");
+  return {
+    field: null,
+    error: isPaired ? pairedActionPlainError(cause) : plainError(cause, "Couldn't create the worktree."),
+  };
+}
+
+/**
+ * The branch and folder a create request will make. The backend owns both names; without its
+ * settings (a remote machine, or settings that did not load) only the last segment is known.
+ */
+function worktreePreview(project: RegisteredProject, settings: WorktreeSettings | null, slug: string) {
+  const branchParts = settings ? [settings.branchPrefix, project.workspaceId, slug] : ["\u2026", slug];
+  const folderParts = settings ? [settings.worktreeDir, project.workspaceId, slug] : ["\u2026", slug];
+  const root = project.repoRoot.replace(/[\\/]+$/, "");
+  const windows = /^(?:[A-Za-z]:|\\\\)/.test(root);
+  const folder = [root, ...folderParts].join("/");
+  return { branch: branchParts.join("/"), folder: windows ? folder.replace(/\//g, "\\") : folder };
 }
 
 /// The text a user copies out of an issue preview and pastes into the new pane
@@ -926,6 +975,7 @@ type AddWorktreeDialogProps = {
 };
 
 const EMPTY_REFS: ProjectRefs = { branches: [], tags: [] };
+const worktreeFieldClass = `${fieldClass} aria-[invalid=true]:border-destructive`;
 const NO_AGENTS: ReadonlyArray<{ name: string }> = [];
 
 function agentLabel(name: string) {
@@ -953,7 +1003,11 @@ export function AddWorktreeDialog({
   const [slug, setSlug] = useState("");
   const [loadingBranches, setLoadingBranches] = useState(!isRemote && isGitBacked);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<PlainError | string | null>(null);
+  const [refsError, setRefsError] = useState<PlainError | null>(null);
+  const [failure, setFailure] = useState<WorktreeCreateFailure | null>(null);
+  const slugInputRef = useRef<HTMLInputElement>(null);
+  const baseRefInputRef = useRef<HTMLInputElement>(null);
+  const setupCommandInputRef = useRef<HTMLTextAreaElement>(null);
   const [issueRef, setIssueRef] = useState("");
   const [issue, setIssue] = useState<GitHubIssuePreview | null>(null);
   const [loadingIssue, setLoadingIssue] = useState(false);
@@ -990,7 +1044,7 @@ export function AddWorktreeDialog({
     }
     let alive = true;
     setLoadingBranches(true);
-    setError(null);
+    setRefsError(null);
     void listProjectRefs(project.workspaceId)
       .then((items) => {
         if (!alive) return;
@@ -1000,7 +1054,7 @@ export function AddWorktreeDialog({
       })
       .catch((cause) => {
         if (!alive) return;
-        setError(plainError(cause, "Couldn't load local branches and tags."));
+        setRefsError(plainError(cause, "Couldn't load local branches and tags."));
       })
       .finally(() => {
         if (alive) setLoadingBranches(false);
@@ -1029,6 +1083,13 @@ export function AddWorktreeDialog({
     };
   }, [project.workspaceId, isGitBacked, isRemote]);
 
+  // Runs after the commit that re-enables the fields, so the one to change can take focus.
+  useEffect(() => {
+    if (!failure?.field) return;
+    const inputs = { slug: slugInputRef, baseRef: baseRefInputRef, setupCommand: setupCommandInputRef };
+    inputs[failure.field].current?.focus();
+  }, [failure]);
+
   const loadIssue = async () => {
     const trimmed = issueRef.trim();
     if (!trimmed || loadingIssue) return;
@@ -1045,6 +1106,7 @@ export function AddWorktreeDialog({
       if (issueRequestId.current !== requestId) return;
       setIssue(preview);
       setSlug(preview.suggestedSlug);
+      setFailure(null);
     } catch (cause) {
       if (issueRequestId.current !== requestId) return;
       setIssue(null);
@@ -1067,26 +1129,30 @@ export function AddWorktreeDialog({
     if (!trimmedSlug || submitting || submitInFlight.current) return;
     submitInFlight.current = true;
     setSubmitting(true);
-    setError(null);
+    setRefsError(null);
+    setFailure(null);
+    // An empty ref bases the worktree on HEAD; the backend validates any typed ref.
+    const requestedRef = isRemote ? null : baseRef.trim() || null;
+    let created = false;
     try {
+      let worktree: Worktree;
       if (pairedActions) {
-        await onCreated(await pairedActions.create(trimmedSlug));
+        worktree = await pairedActions.create(trimmedSlug);
       } else if (isRemote) {
-        const created = await createRemoteWorktree({
+        const remote = await createRemoteWorktree({
           workspaceId: project.workspaceId,
           slug: trimmedSlug,
         });
-        const worktree: Worktree = {
+        worktree = {
           workspaceId: project.workspaceId,
-          path: created.path,
-          head: created.head ?? "",
-          branch: created.branch ? "refs/heads/" + created.branch : null,
-          bare: created.bare,
-          detached: created.detached,
+          path: remote.path,
+          head: remote.head ?? "",
+          branch: remote.branch ? "refs/heads/" + remote.branch : null,
+          bare: remote.bare,
+          detached: remote.detached,
           locked: null,
           prunable: null,
         };
-        await onCreated(worktree);
       } else {
         const nextSetupCommand = setupCommand.trim() || null;
         if (worktreeSettings && nextSetupCommand !== (worktreeSettings.setupCommand ?? null)) {
@@ -1097,23 +1163,35 @@ export function AddWorktreeDialog({
             setupCommand: nextSetupCommand,
           }));
         }
-        // An empty ref bases the worktree on HEAD; the backend validates any typed ref.
-        const worktree = await createWorktree({
+        worktree = await createWorktree({
           workspaceId: project.workspaceId,
           worktree: { wsId: project.workspaceId, slug: trimmedSlug },
-          baseRef: baseRef.trim() || null,
+          baseRef: requestedRef,
         });
-        if (offersAgents && agentId) await onCreated(worktree, { agentId });
-        else await onCreated(worktree);
       }
+      created = true;
+      if (offersAgents && agentId) await onCreated(worktree, { agentId });
+      else await onCreated(worktree);
       onClose();
     } catch (cause) {
-      setError(worktreeCreateError(cause, isPaired));
+      if (created) {
+        // The worktree exists now, so trying again here could only fail on its name.
+        toastError(cause, "The worktree was created, but it couldn't be opened.");
+        onClose();
+      } else {
+        setFailure(worktreeCreateFailure(cause, isPaired, requestedRef));
+      }
     } finally {
       submitInFlight.current = false;
       setSubmitting(false);
     }
   };
+
+  const requestedSlug = slug.trim();
+  const preview = requestedSlug ? worktreePreview(project, worktreeSettings, requestedSlug) : null;
+  const failureId = `worktree-create-error-${project.workspaceId}`;
+  const invalidField = (field: WorktreeCreateFailure["field"]) =>
+    failure?.field === field ? { "aria-invalid": true, "aria-describedby": failureId } : {};
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/45 p-6" role="presentation">
@@ -1144,29 +1222,50 @@ export function AddWorktreeDialog({
               <label className="block space-y-1 text-[11px] text-muted-foreground">
                 <span>Worktree slug</span>
                 <input
+                  ref={slugInputRef}
                   aria-label="Worktree slug"
-                  className={fieldClass}
+                  {...invalidField("slug")}
+                  className={worktreeFieldClass}
                   value={slug}
-                  onChange={(event) => setSlug(event.target.value)}
+                  onChange={(event) => {
+                    setSlug(event.target.value);
+                    setFailure(null);
+                  }}
                   placeholder="feature-ui"
                   autoFocus
                 />
               </label>
+              {preview ? (
+                <div role="group" aria-label="Worktree preview" className="space-y-1 text-[11px] text-muted-foreground">
+                  <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-0.5">
+                    <dt>Branch</dt>
+                    <dd data-testid="worktree-preview-branch" className="selectable break-all font-mono text-foreground">{preview.branch}</dd>
+                    <dt>Folder</dt>
+                    <dd data-testid="worktree-preview-folder" className="selectable break-all font-mono text-foreground">{preview.folder}</dd>
+                  </dl>
+                  {isRemote ? <p>{hostLabel ?? "That computer"} fills in the rest when it creates the worktree.</p> : null}
+                </div>
+              ) : null}
               {!isRemote ? (
                 <label className="block space-y-1 text-[11px] text-muted-foreground">
                   <span>Base ref</span>
                   <input
+                    ref={baseRefInputRef}
                     type="text"
                     role="combobox"
                     aria-label="Base ref"
+                    {...invalidField("baseRef")}
                     list={refListId}
-                    className={fieldClass}
+                    className={worktreeFieldClass}
                     value={baseRef}
                     disabled={loadingBranches || submitting}
                     placeholder="Branch, tag or commit (empty = HEAD)"
                     autoComplete="off"
                     spellCheck={false}
-                    onChange={(event) => setBaseRef(event.target.value)}
+                    onChange={(event) => {
+                      setBaseRef(event.target.value);
+                      setFailure(null);
+                    }}
                   />
                   <datalist id={refListId}>
                     {refs.branches.map((branch) => (
@@ -1205,15 +1304,20 @@ export function AddWorktreeDialog({
                 <label className="block space-y-1 text-[11px] text-muted-foreground">
                   <span>Setup command</span>
                   <textarea
+                    ref={setupCommandInputRef}
                     aria-label="Setup command"
+                    {...invalidField("setupCommand")}
                     rows={1}
-                    className={`${fieldClass} h-auto min-h-8 resize-none py-1.5 font-mono`}
+                    className={`${worktreeFieldClass} h-auto min-h-8 resize-none py-1.5 font-mono`}
                     value={setupCommand}
                     disabled={submitting}
                     placeholder="bun install"
                     autoComplete="off"
                     spellCheck={false}
-                    onChange={(event) => setSetupCommand(event.target.value)}
+                    onChange={(event) => {
+                      setSetupCommand(event.target.value);
+                      setFailure(null);
+                    }}
                   />
                   <span className="block text-[10px] text-muted-foreground/70">
                     Runs in a terminal in every new worktree of this repository, under /bin/sh on macOS and Linux and PowerShell on Windows
@@ -1302,7 +1406,20 @@ export function AddWorktreeDialog({
             </p>
           )}
           <p className="truncate text-[10px] text-muted-foreground/70">{project.repoRoot}</p>
-          {error ? <ErrorNote error={error} className="text-[11px]" /> : null}
+          {refsError ? <ErrorNote error={refsError} className="text-[11px]" /> : null}
+          {failure ? (
+            <div id={failureId} className="flex items-start justify-between gap-2">
+              <ErrorNote error={failure.error} className="text-[11px]" />
+              {failure.field === null ? (
+                <button
+                  type="submit"
+                  className="h-7 shrink-0 rounded-md border border-border px-2.5 text-[11px] text-foreground hover:bg-accent"
+                >
+                  Try again
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
         <div className="flex justify-end gap-2 border-t border-border px-3 py-2">
           <button type="button" disabled={submitting} className="h-7 rounded-md px-2.5 text-xs text-muted-foreground hover:bg-accent disabled:opacity-45" onClick={onClose}>

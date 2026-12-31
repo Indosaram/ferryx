@@ -7,6 +7,7 @@ import {
   findAlignedSplitRatio,
   findCollinearSeam,
   findDirectionalLeafId,
+  findPaneResize,
   resolveSeam,
   setCollinearRatioAtPath,
 } from "./paneGeometry";
@@ -51,6 +52,29 @@ describe("findDirectionalLeafId", () => {
     expect(findDirectionalLeafId(tree, "l", "up")).toBeNull();
     expect(findDirectionalLeafId(tree, "bb", "right")).toBeNull();
     expect(findDirectionalLeafId(tree, "missing", "right")).toBeNull();
+  });
+});
+
+describe("findPaneResize", () => {
+  const tree = split(
+    "horizontal",
+    leaf("l"),
+    split("vertical", leaf("tr"), split("horizontal", leaf("ba"), leaf("bb"))),
+  );
+
+  it("steps the nearest enclosing divider along the axis", () => {
+    expect(findPaneResize(tree, "l", "right")).toEqual({ path: "", ratio: 0.55 });
+    expect(findPaneResize(tree, "tr", "left")).toEqual({ path: "", ratio: 0.45 });
+    expect(findPaneResize(tree, "tr", "down")).toEqual({ path: "second", ratio: 0.55 });
+    expect(findPaneResize(tree, "bb", "up")).toEqual({ path: "second", ratio: 0.45 });
+    expect(findPaneResize(tree, "bb", "left")).toEqual({ path: "second.second", ratio: 0.45 });
+  });
+
+  it("stops at the ratio bounds and ignores an axis no split divides", () => {
+    expect(findPaneResize(split("horizontal", leaf("a"), leaf("b"), 0.88), "a", "right")).toEqual({ path: "", ratio: 0.9 });
+    expect(findPaneResize(tree, "l", "up")).toBeNull();
+    expect(findPaneResize(tree, "missing", "right")).toBeNull();
+    expect(findPaneResize(leaf("a"), "a", "right")).toBeNull();
   });
 });
 

@@ -211,6 +211,8 @@ function attentionRankFor(kind: AttentionKind): number {
       return 30;
     case "completed":
       return 20;
+    case "sessionDied":
+      return 15;
     case "bell":
       return 10;
     case "mail":
@@ -230,6 +232,8 @@ function attentionBadgeFor(kind: AttentionKind): PaletteBadge {
       return { label: "Failed", tone: "destructive", dot: "waiting" };
     case "completed":
       return { label: "Done", tone: "success", dot: "done" };
+    case "sessionDied":
+      return { label: "Ended", tone: "destructive", dot: "unread" };
     case "bell":
       return { label: "Bell", tone: "muted", dot: "unread" };
     case "mail":

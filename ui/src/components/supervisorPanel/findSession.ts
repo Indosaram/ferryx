@@ -9,18 +9,25 @@ export function localBackendSessionId(sessionRef: string): string | null {
   return sessionRef.slice(prefix.length) || null;
 }
 
-/** Finds the open pane whose daemon session is the `<hostId>:<backendSessionId>` ref. */
+/**
+ * Finds the open pane whose daemon session is the `<hostId>:<backendSessionId>` ref: the one that
+ * runs it, else the one it ended in.
+ */
 export function findSessionByBackendId(
   sessionRef: string,
   states: Iterable<readonly [string, WorkspaceState]>,
 ): { workspaceId: string; sessionId: string } | null {
   const backendId = backendSessionIdOf(sessionRef);
   if (!backendId) return null;
+  let ended: { workspaceId: string; sessionId: string } | null = null;
   for (const [workspaceId, state] of states) {
     for (const session of Object.values(state.sessions)) {
-      if (!session.backendSessionId) continue;
-      if (session.backendSessionId === backendId || owningBackendSessionId(session.id, session.backendSessionId) === backendId) return { workspaceId, sessionId: session.id };
+      const id = session.backendSessionId ?? session.lastBackendSessionId;
+      if (!id || (id !== backendId && owningBackendSessionId(session.id, id) !== backendId)) continue;
+      const place = { workspaceId, sessionId: session.id };
+      if (session.backendSessionId) return place;
+      ended ??= place;
     }
   }
-  return null;
+  return ended;
 }

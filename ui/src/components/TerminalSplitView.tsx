@@ -18,7 +18,7 @@ import {
 } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { getEventCoordinates } from "@dnd-kit/utilities";
-import { Columns2, Command, Copy, Globe, Mail, Maximize2, MessageSquare, Minimize2, Monitor, Radio, RotateCcw, Rows2, SquareTerminal, X } from "lucide-react";
+import { Bot, Columns2, Command, Copy, Globe, Mail, Maximize2, MessageSquare, Minimize2, Monitor, Radio, RotateCcw, Rows2, SquareTerminal, X } from "lucide-react";
 import { continuationOutcomeUnknown, continuationUnknownHeld } from "../lib/agentResume";
 import { getContinuationAffordance } from "../lib/agentResumeAffordance";
 import type { AgentContinueMode, SpawnTerminalRequest } from "../lib/tauri";
@@ -50,6 +50,8 @@ import { accountProviderOf, useAgentAccountProfiles, type AgentAccountProfile } 
 import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatBinding } from "../lib/sessionLifecycle";
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import { copyTextToClipboard } from "../lib/clipboard";
+import { agentLaunchMenuItems } from "../lib/agentLaunchMenu";
+import { splitAgentArgs } from "../lib/agentsSettings";
 import { agentDisplayNameForType } from "../lib/agentTitle";
 import type { ComposerHarnessChoices } from "../remote/chat/composer/composerTypes";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
@@ -304,7 +306,7 @@ type TerminalSplitViewProps = {
   ) => string | null | void;
   onRenameTab?: (tabId: string, label: string) => void;
   onToggleTabPin?: (tabId: string, pinned: boolean) => void;
-  onAddTab?: (shell?: string) => void;
+  onAddTab?: (shell?: string, profileId?: string | null) => void;
   onAddBrowserTab?: (url?: string, profileId?: string) => void;
   /** Multi-window: omit to hide the "Move to Window" tab menu entries. */
   onMoveTabToWindow?: (tabId: string, targetLabel: string | null) => void;
@@ -979,7 +981,7 @@ type TabGroupViewProps = {
   onCloseTabsToLeft?: (tabId: string) => void;
   onRenameTab?: (tabId: string, label: string) => void;
   onToggleTabPin?: (tabId: string, pinned: boolean) => void;
-  onAddTab: (shell?: string) => void;
+  onAddTab: (shell?: string, profileId?: string | null) => void;
   onMoveTabToWindow?: (tabId: string, targetLabel: string | null) => void;
   listOtherWindows?: () => Promise<string[]>;
   onAddBrowserTab?: (url?: string, profileId?: string) => void;
@@ -1275,9 +1277,11 @@ function TabGroupView({
           onSplitWithMail ? (tabId, direction) => splitTabWith(tabId, direction, onSplitWithMail) : undefined
         }
         onMoveTabToSplit={moveTabToSplitEdge}
-        onAdd={(shell) => {
+        onAdd={(shell, profileId) => {
           focusGroup();
-          if (shell !== undefined) {
+          if (profileId !== undefined) {
+            onAddTab(shell, profileId);
+          } else if (shell !== undefined) {
             onAddTab(shell);
           } else {
             onAddTab();
@@ -1393,6 +1397,7 @@ function TabGroupView({
                     onSetPaneView={onSetPaneView}
                     renderChatPane={renderChatPane}
                     agents={agents}
+                    defaultAgentId={defaultAgentId}
                     onSplitChat={onSplitChat}
                     onAskBrowserAgent={
                       onAskBrowserAgent
@@ -1422,8 +1427,8 @@ function firstTabGroupId(node: TabGroupLayoutNode | null): string | null {
   return current.groupId;
 }
 
-/** The agents a pane's chat can start beside itself, and how. */
-type PaneChatHarnessProps = Pick<TabGroupViewProps, "agents" | "onSplitChat">;
+/** The agents a pane can start beside itself, in a terminal or in chat. */
+type PaneAgentProps = Pick<TabGroupViewProps, "agents" | "defaultAgentId" | "onSplitChat">;
 
 type PaneRendererProps = {
   node: PaneNode;
@@ -1479,7 +1484,7 @@ type PaneRendererProps = {
   onDetachBrowserPane?: (browserId: string, tabId: string, leafId: string) => void;
   onOpenBrowserFullscreen?: (browserId: string) => void;
   onCloseBrowserSession?: (browserId: string) => void;
-} & PaneChatProps & PaneChatHarnessProps;
+} & PaneChatProps & PaneAgentProps;
 
 function shallowEqualProps<T extends object>(prev: T, next: T, ignored?: keyof T, ignored2?: keyof T): boolean {
   const prevKeys = Object.keys(prev) as Array<keyof T>;
@@ -1624,6 +1629,7 @@ function arePaneRendererPropsEqual(prev: PaneRendererProps, next: PaneRendererPr
     Boolean(prev.renderChatPane) !== Boolean(next.renderChatPane) ||
     Boolean(prev.onSetPaneView) !== Boolean(next.onSetPaneView) ||
     prev.agents !== next.agents ||
+    prev.defaultAgentId !== next.defaultAgentId ||
     Boolean(prev.onSplitChat) !== Boolean(next.onSplitChat) ||
     Boolean(prev.onReconnectAgentSession) !== Boolean(next.onReconnectAgentSession) ||
     Boolean(prev.onReconnectSshSession) !== Boolean(next.onReconnectSshSession) ||
@@ -1719,6 +1725,7 @@ const PaneRenderer = React.memo(function PaneBranch(props: PaneRendererProps) {
         onSetPaneView={props.onSetPaneView}
         renderChatPane={props.renderChatPane}
         agents={props.agents}
+        defaultAgentId={props.defaultAgentId}
         onSplitChat={props.onSplitChat}
         onAskBrowserAgent={props.onAskBrowserAgent}
       />
@@ -1823,7 +1830,7 @@ type PaneLeafViewProps = {
   onOpenBrowserFullscreen?: (browserId: string) => void;
   /** Context menu: the explicit destructive close (store tab + backend session). */
   onCloseBrowserSession?: (browserId: string) => void;
-} & PaneChatProps & PaneChatHarnessProps;
+} & PaneChatProps & PaneAgentProps;
 
 // Height of the pane drag toolbar (Tailwind h-5).
 const PANE_TOOLBAR_PX = 20;
@@ -1862,6 +1869,7 @@ function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps)
     Boolean(prev.onAskBrowserAgent) === Boolean(next.onAskBrowserAgent) &&
     Boolean(prev.onSetPaneView) === Boolean(next.onSetPaneView) &&
     prev.agents === next.agents &&
+    prev.defaultAgentId === next.defaultAgentId &&
     Boolean(prev.onSplitChat) === Boolean(next.onSplitChat) &&
     Boolean(prev.onReconnectAgentSession) === Boolean(next.onReconnectAgentSession) &&
     Boolean(prev.onReconnectSshSession) === Boolean(next.onReconnectSshSession) &&
@@ -1927,6 +1935,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   onSetPaneView,
   renderChatPane,
   agents,
+  defaultAgentId,
   onSplitChat,
   onAskBrowserAgent,
 }: PaneLeafViewProps) {
@@ -1992,6 +2001,35 @@ const PaneLeafView = React.memo(function PaneLeafView({
     onClosePane(tab.id, leafId);
   };
 
+  // Only a terminal pane has a folder and host for the new agent to inherit.
+  const agentMenu = React.useMemo(
+    () => (content.kind === "terminal"
+      ? agentLaunchMenuItems(agents?.filter((agent) => agent.command.trim()), defaultAgentId)
+      : []),
+    [agents, content.kind, defaultAgentId],
+  );
+  /** Starts the chosen agent in a split beside this pane, in the same worktree. */
+  const runAgentHere = (itemId: string) => {
+    const agent = agentMenu.find(({ item }) => item.id === itemId)?.agent;
+    if (!agent) return;
+    onSplitPane(tab.id, leafId, "horizontal", {
+      startup: { kind: "agentLaunch", command: agent.command.trim(), args: splitAgentArgs(agent.args) },
+    });
+  };
+  const openAgentMenu = (anchor: HTMLElement) => {
+    paneMenuAbortRef.current?.abort();
+    const controller = new AbortController();
+    paneMenuAbortRef.current = controller;
+    const rect = anchor.getBoundingClientRect();
+    void openContextMenu(
+      "cmd_native_tab_context_menu",
+      agentMenu.map(({ item }) => item),
+      { x: rect.left, y: rect.bottom + 4 },
+      runAgentHere,
+      { signal: controller.signal, ariaLabel: "Run agent here", testId: "pane-agent-menu" },
+    ).catch((err: unknown) => console.warn("Could not open pane agent menu", err));
+  };
+
   const openPaneContextMenu = (
     event: React.MouseEvent,
     browserOnly = false,
@@ -2037,6 +2075,13 @@ const PaneLeafView = React.memo(function PaneLeafView({
 
     if (!browserOnly) {
       if (paneBrowserId) items.push({ kind: "separator" });
+      if (agentMenu.length > 0) {
+        items.push(
+          { kind: "submenu", label: "Run Agent Here", items: agentMenu.map(({ item }) => item) },
+          { kind: "separator" },
+        );
+        for (const { item } of agentMenu) actions[item.id] = () => runAgentHere(item.id);
+      }
       if (content.kind === "terminal") {
         items.push({ kind: "item", id: "copy-debug-info", label: "Copy Debug Info", icon: "info" });
         actions["copy-debug-info"] = () => {
@@ -2328,6 +2373,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const paneContextCallbacksRef = React.useRef({
     onSplitPane,
     onTogglePaneExpanded,
+    runAgentHere,
     runRestart,
     closePaneOrDetachBrowser,
     session,
@@ -2335,6 +2381,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   paneContextCallbacksRef.current = {
     onSplitPane,
     onTogglePaneExpanded,
+    runAgentHere,
     runRestart,
     closePaneOrDetachBrowser,
     session,
@@ -2345,6 +2392,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
     () => ({
       onSplitRight: () => paneContextCallbacksRef.current.onSplitPane(tab.id, leafId, "horizontal"),
       onSplitDown: () => paneContextCallbacksRef.current.onSplitPane(tab.id, leafId, "vertical"),
+      runAgentItems: agentMenu.map(({ item }) => item),
+      onRunAgent: (itemId: string) => paneContextCallbacksRef.current.runAgentHere(itemId),
       broadcastActive: broadcastSelected,
       onToggleBroadcast: () => paneBroadcastStore.toggle(leafId),
       isExpanded,
@@ -2363,7 +2412,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
       canClosePane: !isOnlyLeaf,
       onClosePane: !isOnlyLeaf ? () => paneContextCallbacksRef.current.closePaneOrDetachBrowser() : undefined,
     }),
-    [broadcastSelected, hasRestartPane, hasToggleExpanded, isExpanded, isOnlyLeaf, leafId, restartBusy, tab.id],
+    [agentMenu, broadcastSelected, hasRestartPane, hasToggleExpanded, isExpanded, isOnlyLeaf, leafId, restartBusy, tab.id],
   );
 
   return (
@@ -2571,6 +2620,22 @@ const PaneLeafView = React.memo(function PaneLeafView({
           ) : null}
         </div>
         <div className="ml-auto flex items-center gap-0.5">
+          {agentMenu.length > 0 ? (
+            <IconButton
+              label="Run agent here"
+              data-testid="pane-run-agent"
+              aria-haspopup="menu"
+              size="sm"
+              className="size-5 rounded p-0 text-muted-foreground/70 hover:bg-accent/60 hover:text-foreground"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                openAgentMenu(event.currentTarget);
+              }}
+            >
+              <Bot className="size-3" />
+            </IconButton>
+          ) : null}
           {onTogglePaneExpanded && !isOnlyLeaf ? (
             <IconButton
               label={isExpanded ? "Restore split view" : "Maximize pane"}

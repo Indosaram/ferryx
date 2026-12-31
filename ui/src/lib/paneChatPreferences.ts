@@ -1,13 +1,19 @@
 import { referenceNativeKindFromRegistryId, referenceNativeKindIsNative } from "../remote/chat/referenceTypes";
-import { APPEARANCE_SETTINGS_STORAGE_KEY, getMigratedItem } from "./storageKeys";
+import {
+  APPEARANCE_SETTINGS_STORAGE_KEY,
+  getMigratedItem,
+  PANE_CHAT_ANNOUNCE_LEVEL_STORAGE_KEY,
+  PANE_CHAT_RENDER_MATH_STORAGE_KEY,
+  PANE_CHAT_TOOL_CALL_VISIBILITY_STORAGE_KEY,
+} from "./storageKeys";
 import { ANNOUNCE_LEVELS, isAnnounceLevel, type AnnounceLevel } from "../remote/chat/messages/announcer";
 
 export const PANE_CHAT_LAST_AGENT_STORAGE_KEY = "ferryx.paneChat.lastAgent";
-/** Tool calls in chat (t3code Settings -> Chat). Device-local, like the reference. */
-export const PANE_CHAT_TOOL_CALL_VISIBILITY_STORAGE_KEY = "ferryx.paneChat.toolCallVisibility";
-/** Screen reader announcements (t3code Settings -> Chat). Device-local, like the reference. */
-export const PANE_CHAT_ANNOUNCE_LEVEL_STORAGE_KEY = "ferryx.paneChat.announceLevel";
-export const PANE_CHAT_RENDER_MATH_STORAGE_KEY = "ferryx.paneChat.renderMath";
+export {
+  PANE_CHAT_ANNOUNCE_LEVEL_STORAGE_KEY,
+  PANE_CHAT_RENDER_MATH_STORAGE_KEY,
+  PANE_CHAT_TOOL_CALL_VISIBILITY_STORAGE_KEY,
+};
 
 /** Read the legacy value before appearance migration rewrites its source. */
 export function loadRenderMath(store: Storage | null = storage()): boolean {

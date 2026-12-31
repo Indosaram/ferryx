@@ -15,6 +15,10 @@ export function worktreeOrderOutboxStorageKey(groupId: string): string {
 /** Worktrees deleted here whose sessions are not all closed yet, per project. */
 export const DELETED_WORKTREES_STORAGE_KEY = "ferryx.worktrees.deleted";
 export const TERMINAL_SETTINGS_STORAGE_KEY = "ferryx.terminal.settings";
+/** Named terminal profiles and the one in use (`terminalProfiles.ts`); absent = no profiles. */
+export const TERMINAL_PROFILES_STORAGE_KEY = "ferryx.terminal.profiles";
+/** The editor a file path clicked in a terminal opens in: "system", "vscode", "cursor" or "zed". */
+export const FILE_LINK_EDITOR_STORAGE_KEY = "ferryx.terminal.fileLinkEditor";
 export const NOTIFICATION_SETTINGS_STORAGE_KEY = "ferryx.settings.notifications:v1";
 export const APPEARANCE_SETTINGS_STORAGE_KEY = "ferryx.settings.appearance";
 export const APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY = "ferryx.settings.appearance.legacyBackup";
@@ -80,6 +84,8 @@ export const RD_PLAYOUT_MODE_STORAGE_KEY = "ferryx.rd.playoutMode";
 export const RD_SCALE_MODE_STORAGE_KEY = "ferryx.rd.scaleMode";
 export const RD_AUDIO_MUTED_STORAGE_KEY = "ferryx.rd.audioMuted";
 export const RD_AUDIO_VOLUME_STORAGE_KEY = "ferryx.rd.audioVolume";
+export const RD_REMAP_CMD_TO_CTRL_STORAGE_KEY = "ferryx.rd.remapCmdToCtrl";
+export const RD_IME_MODE_STORAGE_KEY = "ferryx.rd.imeMode";
 /** The microphone input device chosen for remote desktop sessions; the switch is never saved. */
 export const RD_MIC_DEVICE_STORAGE_KEY = "ferryx.rd.micDevice";
 /** Dragged session-controls position as JSON `{ "x", "y" }` fractions of the pane; absent = top centre. */
@@ -88,6 +94,11 @@ export const RD_TOOLBAR_POSITION_STORAGE_KEY = "ferryx.rd.toolbarPosition";
 export const SUPERVISOR_MODEL_FAVORITES_STORAGE_KEY = "ferryx.supervisor.modelFavorites";
 /** The supervisor bot the panel and the chat show; absent = the one this machine hosts. */
 export const SUPERVISOR_BOT_STORAGE_KEY = "ferryx.supervisor.bot";
+/** Tool calls in chat (t3code Settings -> Chat). Device-local, like the reference. */
+export const PANE_CHAT_TOOL_CALL_VISIBILITY_STORAGE_KEY = "ferryx.paneChat.toolCallVisibility";
+/** Screen reader announcements (t3code Settings -> Chat). Device-local, like the reference. */
+export const PANE_CHAT_ANNOUNCE_LEVEL_STORAGE_KEY = "ferryx.paneChat.announceLevel";
+export const PANE_CHAT_RENDER_MATH_STORAGE_KEY = "ferryx.paneChat.renderMath";
 export const WORKTREE_DISK_UNUSED_DAYS_KEY = "ferryx.worktree-disk.unused-days";
 export const FILE_OPEN_TARGETS_STORAGE_KEY = "ferryx.fileOpen.targets";
 /** General > "Advanced features": shows the browser, DAG, supervisor and their settings. */
@@ -340,6 +351,8 @@ export const ONBOARDING_STORAGE_KEY = "ferryx.onboarding.v1";
 export const WHATS_NEW_SEEN_VERSION_STORAGE_KEY = "ferryx.whatsNew.seenVersion";
 export const WHATS_NEW_PENDING_STORAGE_KEY = "ferryx.whatsNew.pending";
 export const NOTIFICATION_PERMISSION_HINT_STORAGE_KEY = "ferryx.hints.notificationPermission";
+/** One pre-guidance toast per OS permission prompt: `ferryx.hints.permissionPreGuidance.<key>`. */
+export const PERMISSION_PRE_GUIDANCE_STORAGE_PREFIX = "ferryx.hints.permissionPreGuidance.";
 export const SETUP_PROGRESS_HINT_STORAGE_KEY = "ferryx.hints.setupProgress";
 export const FILE_PREVIEW_WORD_WRAP_STORAGE_KEY = "ferryx.filePreview.wordWrap";
 export const FILE_PREVIEW_MARKDOWN_FONT_SIZE_STORAGE_KEY = "ferryx.filePreview.markdownFontSize";

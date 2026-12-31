@@ -123,6 +123,8 @@ describe("NativeTerminalPane context menu", () => {
       onRestartPane: vi.fn(),
       onClosePane: vi.fn(),
       canClosePane: true,
+      runAgentItems: [{ kind: "item", id: "agent:claude", label: "Claude" }],
+      onRunAgent: vi.fn(),
     };
 
     const { container } = render(
@@ -163,6 +165,10 @@ describe("NativeTerminalPane context menu", () => {
     expect(items.find((i) => i.id === "toggle-expand")?.label).toBe("Maximize Pane");
     expect(items.find((i) => i.id === "close-pane")?.label).toBe("Close Pane");
 
+    expect(entries).toContainEqual({ kind: "submenu", label: "Run Agent Here", items: paneContextActions.runAgentItems });
+
+    onAction("agent:claude");
+    expect(paneContextActions.onRunAgent).toHaveBeenCalledExactlyOnceWith("agent:claude");
     onAction("split-right");
     expect(paneContextActions.onSplitRight).toHaveBeenCalledTimes(1);
     onAction("toggle-broadcast");

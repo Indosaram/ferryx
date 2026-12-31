@@ -1,17 +1,21 @@
 import { useEffect, useState } from "react";
-import { RotateCcw, TerminalSquare } from "lucide-react";
+import { AlertTriangle, RotateCcw, TerminalSquare } from "lucide-react";
 
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Switch } from "../ui/switch";
-import { SettingField, SettingsGroup, SettingsHeading } from "./primitives";
+import { SettingField, SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
+import { TerminalProfilesGroup } from "./TerminalProfilesGroup";
 import type { TerminalSectionProps } from "./types";
 import { isMacShortcutPlatform } from "../../lib/shortcuts";
 import { loadFileLinkEditor, parseFileLinkEditor, saveFileLinkEditor } from "../../lib/fileLinkSettings";
 import {
+  TERMINAL_OPACITY_MIN,
+  TERMINAL_PADDING_MAX,
   loadTerminalSettings,
   saveTerminalSettings,
+  type TerminalCursorStyle,
   type TerminalRightClickAction,
 } from "../../lib/terminalSettings";
 import * as tauriApi from "../../lib/tauri";
@@ -42,6 +46,14 @@ export function TerminalSection({
   shell = null,
   scrollback = 50_000,
   scrollbackCompression = true,
+  copyOnSelect = true,
+  scrollOnOutput = false,
+  cursorStyle = "block",
+  cursorBlink = false,
+  ligatures = false,
+  padding = 0,
+  backgroundOpacity = 1,
+  unsupportedGhosttyKeys = [],
   source,
   sourcePath,
   onFontFamily,
@@ -50,6 +62,13 @@ export function TerminalSection({
   onShell,
   onScrollback,
   onScrollbackCompression,
+  onCopyOnSelect,
+  onScrollOnOutput,
+  onCursorStyle,
+  onCursorBlink,
+  onLigatures,
+  onPadding,
+  onBackgroundOpacity,
   onUseImported,
 }: TerminalSectionProps) {
   const [familyDraft, setFamilyDraft] = useState(fontFamily);
@@ -59,6 +78,8 @@ export function TerminalSection({
   );
   const [sizeDraft, setSizeDraft] = useState(String(fontSize));
   const [scrollbackDraft, setScrollbackDraft] = useState(String(scrollback));
+  const [paddingDraft, setPaddingDraft] = useState(String(padding));
+  const [opacityDraft, setOpacityDraft] = useState(String(backgroundOpacity));
 
   const [hostPlatform, setHostPlatform] = useState<string | null>(null);
   // While the host platform is unknown no preset is offered: guessing either side
@@ -91,6 +112,14 @@ export function TerminalSection({
   useEffect(() => {
     setScrollbackDraft(String(scrollback));
   }, [scrollback]);
+
+  useEffect(() => {
+    setPaddingDraft(String(padding));
+  }, [padding]);
+
+  useEffect(() => {
+    setOpacityDraft(String(backgroundOpacity));
+  }, [backgroundOpacity]);
 
   useEffect(() => {
     const syncRightClickAction = () => {
@@ -179,6 +208,28 @@ export function TerminalSection({
     onScrollback?.(clamped);
   };
 
+  const commitPadding = () => {
+    const parsed = Number(paddingDraft);
+    if (paddingDraft.trim() === "" || !Number.isFinite(parsed)) {
+      setPaddingDraft(String(padding));
+      return;
+    }
+    const clamped = Math.min(TERMINAL_PADDING_MAX, Math.max(0, Math.round(parsed)));
+    setPaddingDraft(String(clamped));
+    onPadding?.(clamped);
+  };
+
+  const commitOpacity = () => {
+    const parsed = Number(opacityDraft);
+    if (opacityDraft.trim() === "" || !Number.isFinite(parsed)) {
+      setOpacityDraft(String(backgroundOpacity));
+      return;
+    }
+    const clamped = Math.min(1, Math.max(TERMINAL_OPACITY_MIN, parsed));
+    setOpacityDraft(String(clamped));
+    onBackgroundOpacity?.(clamped);
+  };
+
   const handleShellChange = (event: React.ChangeEvent<HTMLSelectElement>) => {
     const value = event.target.value;
     setSelectedShell(value);
@@ -234,7 +285,113 @@ export function TerminalSection({
               {sourcePath}
             </div>
           ) : null}
+          {unsupportedGhosttyKeys.length > 0 ? (
+            <div
+              role="alert"
+              className="mt-2 flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2"
+            >
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+              <div className="text-[13px] leading-[18px] text-muted-foreground">
+                <span className="font-medium text-foreground">
+                  Ferryx cannot honor {unsupportedGhosttyKeys.length === 1 ? "this Ghostty key" : "these Ghostty keys"}:{" "}
+                </span>
+                <span className="font-mono">{unsupportedGhosttyKeys.join(", ")}</span>.
+                The Ghostty defaults apply to them; every other imported key still takes effect.
+              </div>
+            </div>
+          ) : null}
         </div>
+      </SettingsGroup>
+
+      <TerminalProfilesGroup />
+
+      <SettingsGroup
+        title="Appearance"
+        description="Local overrides for how terminals look. Reset a value with Use imported to follow Ghostty again."
+      >
+        <SettingRow
+          label="Cursor style"
+          description="Shape of the terminal cursor."
+        >
+          <select
+            id="terminal-cursor-style"
+            aria-label="Cursor style"
+            value={cursorStyle}
+            onChange={(event) => onCursorStyle?.(event.target.value as TerminalCursorStyle)}
+            className="h-8 w-[200px] rounded-md border border-input bg-transparent px-3 py-1 text-[13px] shadow-sm ring-offset-background focus:outline-none focus:ring-1 focus:ring-ring"
+          >
+            <option value="block" className="bg-popover text-popover-foreground">Block</option>
+            <option value="bar" className="bg-popover text-popover-foreground">Bar</option>
+            <option value="underline" className="bg-popover text-popover-foreground">Underline</option>
+          </select>
+        </SettingRow>
+        <div className="flex items-center justify-between gap-4 border-b border-border/50 px-4 py-3 last:rounded-b-[9px] last:border-b-0">
+          <div>
+            <Label
+              htmlFor="terminal-cursor-blink"
+              className="text-[14px] font-medium leading-5 text-foreground cursor-pointer"
+            >
+              Blinking cursor
+            </Label>
+            <div className="mt-0.5 text-[13px] text-muted-foreground">
+              Blinks the cursor while the terminal is focused.
+            </div>
+          </div>
+          <Switch id="terminal-cursor-blink" checked={cursorBlink} onCheckedChange={onCursorBlink} />
+        </div>
+        <div className="flex items-center justify-between gap-4 border-b border-border/50 px-4 py-3 last:rounded-b-[9px] last:border-b-0">
+          <div>
+            <Label
+              htmlFor="terminal-ligatures"
+              className="text-[14px] font-medium leading-5 text-foreground cursor-pointer"
+            >
+              Ligatures
+            </Label>
+            <div className="mt-0.5 text-[13px] text-muted-foreground">
+              Joins operator runs such as {"=>"} into the font's ligature glyphs.
+            </div>
+          </div>
+          <Switch id="terminal-ligatures" checked={ligatures} onCheckedChange={onLigatures} />
+        </div>
+        <SettingField
+          label="Padding"
+          htmlFor="terminal-padding"
+          description={`Space on every side of the grid in logical pixels (0 – ${TERMINAL_PADDING_MAX}).`}
+        >
+          <Input
+            id="terminal-padding"
+            type="number"
+            min={0}
+            max={TERMINAL_PADDING_MAX}
+            value={paddingDraft}
+            onChange={(event) => setPaddingDraft(event.target.value)}
+            onBlur={commitPadding}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") commitPadding();
+            }}
+            className="h-8 text-[13px]"
+          />
+        </SettingField>
+        <SettingField
+          label="Background opacity"
+          htmlFor="terminal-background-opacity"
+          description={`Opacity of the terminal background (${TERMINAL_OPACITY_MIN} – 1). Below 1 the desktop shows through; supported on macOS.`}
+        >
+          <Input
+            id="terminal-background-opacity"
+            type="number"
+            min={TERMINAL_OPACITY_MIN}
+            max={1}
+            step={0.05}
+            value={opacityDraft}
+            onChange={(event) => setOpacityDraft(event.target.value)}
+            onBlur={commitOpacity}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") commitOpacity();
+            }}
+            className="h-8 text-[13px]"
+          />
+        </SettingField>
       </SettingsGroup>
 
       <SettingsGroup title="Terminal">
@@ -265,7 +422,7 @@ export function TerminalSection({
         <SettingField
           label="Font family"
           htmlFor="terminal-font-family"
-          description="Leave the local override reset to follow Ghostty."
+          description="Leave the local override reset to follow Ghostty. Font and shell belong to the profile in use."
         >
           <Input
             id="terminal-font-family"
@@ -332,6 +489,34 @@ export function TerminalSection({
             checked={scrollbackCompression}
             onCheckedChange={onScrollbackCompression}
           />
+        </div>
+        <div className="flex items-center justify-between gap-4 border-b border-border/50 px-4 py-3 last:rounded-b-[9px] last:border-b-0">
+          <div>
+            <Label
+              htmlFor="terminal-scroll-on-output"
+              className="text-[14px] font-medium leading-5 text-foreground cursor-pointer"
+            >
+              Scroll to bottom on output
+            </Label>
+            <div className="mt-0.5 text-[13px] text-muted-foreground">
+              New output returns a scrolled-up terminal to the bottom. When off, it keeps your place until you scroll down or type.
+            </div>
+          </div>
+          <Switch id="terminal-scroll-on-output" checked={scrollOnOutput} onCheckedChange={onScrollOnOutput} />
+        </div>
+        <div className="flex items-center justify-between gap-4 border-b border-border/50 px-4 py-3 last:rounded-b-[9px] last:border-b-0">
+          <div>
+            <Label
+              htmlFor="terminal-copy-on-select"
+              className="text-[14px] font-medium leading-5 text-foreground cursor-pointer"
+            >
+              Copy on select
+            </Label>
+            <div className="mt-0.5 text-[13px] text-muted-foreground">
+              Copies text to the clipboard as soon as you finish selecting it with the mouse.
+            </div>
+          </div>
+          <Switch id="terminal-copy-on-select" checked={copyOnSelect} onCheckedChange={onCopyOnSelect} />
         </div>
         <SettingField
           label="Default shell"

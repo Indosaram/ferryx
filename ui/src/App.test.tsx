@@ -65,11 +65,14 @@ afterAll(() => {
 });
 import type { LayoutState, PersistedWorkspaceSession, RegisteredProject, TabPaneLayout, Worktree } from "./lib/types";
 import type { TerminalActivity } from "./lib/activity";
+import { TERMINAL_PROMPT_JUMP_EVENT } from "./lib/terminalPromptJump";
 import { createLayoutState } from "./state/layout";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
 
 const { saveBrowserSettings } = await import("./lib/browserSettings");
+const { saveGeneralSettings } = await import("./lib/generalSettings");
 const { saveAgentSettings } = await import("./lib/agentsSettings");
+const { createTerminalProfile, deleteTerminalProfile, getActiveTerminalProfile, setActiveTerminalProfile } = await import("./lib/terminalProfiles");
 const {
   ACTIVE_PROJECT_STORAGE_KEY,
   PROJECTS_STORAGE_KEY,
@@ -192,6 +195,8 @@ const workspace = {
   focusPane: vi.fn(),
   setPaneRatio: vi.fn(),
   swapPanes: vi.fn(),
+  reorderTab: vi.fn(),
+  duplicateBrowserTab: vi.fn().mockResolvedValue("browser-tab-2"),
   ensureTabForWorktree: vi.fn().mockResolvedValue(undefined),
   ensureTabForNewWorktree: vi.fn().mockResolvedValue({ tabId: "tab-setup", createdBackendSessionId: "setup-backend", typeSetupCommand: false }),
   ensureSessionBackends: vi.fn().mockResolvedValue(undefined),
@@ -266,6 +271,7 @@ vi.mock("./lib/tauri", () => ({
   unwatchDagProject: vi.fn(async () => undefined),
   discoverDagWatchRoots: vi.fn(() => Promise.resolve([])),
   getTerminalPreferences: () => Promise.resolve({}),
+  applyTerminalOverrides: (overrides: unknown) => newTabWiring.applyTerminalOverrides(overrides),
   getAccountEnrollmentStatus: vi.fn(async () => ({ enrolled: false, accountOrigin: null, enrolledAt: null })),
   listRemoteDevices: vi.fn(async () => []),
   getRemoteStatus: vi.fn(async () => ({ enabled: false, mode: "off" as const, port: 43821, boundAddress: null, localIp: null, relayUrl: null })),
@@ -524,6 +530,10 @@ const reconnectWiring = vi.hoisted(() => ({
   callback: null as ((sessionId: string) => Promise<void>) | null,
   restartCallback: null as ((sessionId: string) => Promise<void> | void) | null,
 }));
+const newTabWiring = vi.hoisted(() => ({
+  onAddTab: null as ((shell?: string, profileId?: string | null) => void) | null,
+  applyTerminalOverrides: vi.fn(async (_overrides: unknown): Promise<void> => undefined),
+}));
 vi.mock("./components/TerminalSplitView", () => {
   return {
     TerminalSplitView: ({
@@ -537,7 +547,9 @@ vi.mock("./components/TerminalSplitView", () => {
       defaultAgentId,
       onReconnectAgentSession,
       onRestartPane,
+      onAddTab,
     }: {
+      onAddTab?: (shell?: string, profileId?: string | null) => void;
       searchLeafId?: string | null;
       agents?: Array<{ name: string; command: string; args: string }>;
       onLaunchAgent?: (agent: { name: string; command: string; args: string }) => void;
@@ -551,6 +563,7 @@ vi.mock("./components/TerminalSplitView", () => {
     }) => {
       reconnectWiring.callback = onReconnectAgentSession;
       reconnectWiring.restartCallback = onRestartPane ?? null;
+      newTabWiring.onAddTab = onAddTab ?? null;
       return (
         <div
           data-testid="terminal-split-view"
@@ -684,6 +697,8 @@ describe("App project workspace flow", () => {
     const storeActivity = workspaceActivityDouble(() => workspace.storeState as never);
     storeSpy = vi.spyOn(workspaceStoreModule, "useWorkspaceStore").mockImplementation((() => ({
       state: workspace.storeState,
+      reorderTab: workspace.reorderTab,
+      duplicateBrowserTab: workspace.duplicateBrowserTab,
       activity: storeActivity,
       recoveredFromHmr: false,
       agents: [],
@@ -1195,7 +1210,8 @@ describe("App project workspace flow", () => {
         expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
       });
 
-      it.each(["working", "waiting"] as const)("closes focused %s agent pane in a split without confirmation", async (state) => {
+      it.each(["working", "waiting"] as const)("closes focused %s agent pane in a split without confirmation when confirmCloseTab is disabled", async (state) => {
+        saveGeneralSettings({ confirmCloseTab: false });
         seedCloseLayout(false, false, true);
         workspace.storeState.activityBySessionId["sess-2"] = { state, title: "agent", isAgent: true };
         const close = await mountCloseAction(route);
@@ -1457,6 +1473,35 @@ describe("App project workspace flow", () => {
     );
   });
 
+  it("opens a new tab with the profile picked in the menu, after the native side has it", async () => {
+    const profile = createTerminalProfile({ name: "Work", shell: "fish", cwd: "packages/app", env: { NODE_ENV: "test" } });
+    setActiveTerminalProfile(null);
+    try {
+      await act(async () => { render(<App />); });
+      let applied = () => {};
+      newTabWiring.applyTerminalOverrides.mockImplementationOnce(() => new Promise<void>((resolve) => { applied = resolve; }));
+
+      act(() => newTabWiring.onAddTab?.(undefined, profile.id));
+      await waitFor(() => expect(newTabWiring.applyTerminalOverrides).toHaveBeenLastCalledWith(
+        expect.objectContaining({ shell: "fish", env: { NODE_ENV: "test" } }),
+      ));
+      expect(workspace.openTab).not.toHaveBeenCalled();
+
+      await act(async () => applied());
+      await waitFor(() => expect(workspace.openTab).toHaveBeenCalledWith(
+        expect.objectContaining({ path: "/repo/main" }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { cwd: "/repo/main/packages/app" },
+      ));
+      expect(getActiveTerminalProfile()?.id).toBe(profile.id);
+    } finally {
+      deleteTerminalProfile(profile.id);
+    }
+  });
+
   it("routes the native Cmd+W menu accelerator to close the active tab", async () => {
     await act(async () => { render(<App />); });
     expect(native.closeMenuHandler).toBeTypeOf("function");
@@ -1474,6 +1519,7 @@ describe("App project workspace flow", () => {
   });
 
   it.each(["working", "waiting"] as const)("closes a single-pane tab with a %s agent without confirmation when confirmCloseTab is disabled", async (state) => {
+    saveGeneralSettings({ confirmCloseTab: false });
     workspace.storeState.activityBySessionId["sess-1"] = { state, title: "agent", isAgent: true };
     await act(async () => { render(<App />); });
     await act(async () => {
@@ -1490,7 +1536,8 @@ describe("App project workspace flow", () => {
     expect(workspace.closeTab).not.toHaveBeenCalled();
   });
 
-  it.each(["working", "waiting"] as const)("closes a single pane in a split view with a %s agent without confirmation", async (state) => {
+  it.each(["working", "waiting"] as const)("closes a single pane in a split view with a %s agent without confirmation when confirmCloseTab is disabled", async (state) => {
+    saveGeneralSettings({ confirmCloseTab: false });
     workspace.storeState.layout.layoutsByTabId["tab-1"] = {
       root: {
         type: "split",
@@ -1511,7 +1558,7 @@ describe("App project workspace flow", () => {
   });
 
   it.each(["working", "waiting"] as const)("closes a single-pane tab via tab close without confirmation even for a %s agent when confirmCloseTab is disabled", async (state) => {
-    localStorage.setItem("ferryx.settings.general", JSON.stringify({ confirmCloseTab: false }));
+    saveGeneralSettings({ confirmCloseTab: false });
     workspace.storeState.activityBySessionId["sess-1"] = { state, title: "agent", isAgent: true };
     await act(async () => { render(<App />); });
     fireEvent.click(screen.getByRole("button", { name: "Close fixture tab" }));
@@ -2112,8 +2159,32 @@ describe("App project workspace flow", () => {
     });
   });
 
-  it("shows tab close confirmation when confirmCloseTab is enabled, cancelling on reject and closing on confirm", async () => {
-    localStorage.setItem("ferryx.settings.general", JSON.stringify({ confirmCloseTab: true }));
+  it.each(["Cmd+W", "native menu"] as const)("asks before %s ends a live session, with no setting stored", async (route) => {
+    Object.assign(workspace.storeState.sessions["sess-1"], { backendSessionId: "backend-1", lifecycle: "running" });
+    await act(async () => { render(<App />); });
+    const close = () => act(() => {
+      if (route === "native menu") native.closeMenuHandler?.();
+      else fireEvent.keyDown(window, { key: "w", metaKey: true });
+    });
+
+    close();
+    const dialog = screen.getByRole("dialog", { name: "Close tab" });
+    expect(dialog).toHaveTextContent("1 running session will be terminated.");
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    // Pressing the shortcut again only asks again.
+    close();
+    expect(workspace.closePane).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(workspace.closePane).not.toHaveBeenCalled();
+
+    close();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Close tab" }));
+    await waitFor(() => expect(workspace.closePane).toHaveBeenCalledExactlyOnceWith("tab-1", "leaf-1"));
+  });
+
+  it("shows tab close confirmation for a live session, cancelling on reject and closing on confirm", async () => {
+    Object.assign(workspace.storeState.sessions["sess-1"], { backendSessionId: "backend-1", lifecycle: "running" });
     await act(async () => { render(<App />); });
     fireEvent.click(screen.getByRole("button", { name: "Close fixture tab" }));
 
@@ -4103,6 +4174,71 @@ describe("App project workspace flow", () => {
 
     fireEvent.keyDown(window, { key: "f", metaKey: true });
     expect(screen.getByTestId("terminal-split-view")).toHaveAttribute("data-search-leaf-id", "leaf-1");
+  });
+
+  it("asks the focused pane for its previous and next prompt with Cmd+Up and Cmd+Down", async () => {
+    native.registerProject.mockResolvedValue({ workspaceId: "default", repoRoot: "." });
+    workspace.storeState.layout.layoutsByTabId["tab-1"] = {
+      root: { type: "split", direction: "horizontal", ratio: 0.5, first: { type: "leaf", leafId: "a" }, second: { type: "leaf", leafId: "b" } },
+      activeLeafId: "b", expandedLeafId: null, sessionIdsByLeafId: { a: "sess-1", b: "sess-2" },
+    };
+    const jumps: unknown[] = [];
+    const onJump = (event: Event) => { jumps.push((event as CustomEvent).detail); };
+    window.addEventListener(TERMINAL_PROMPT_JUMP_EVENT, onJump);
+    try {
+      render(<App />);
+      fireEvent.keyDown(window, { key: "ArrowUp", metaKey: true });
+      fireEvent.keyDown(window, { key: "ArrowDown", metaKey: true });
+      expect(jumps).toEqual([{ sessionId: "sess-2", delta: -1 }, { sessionId: "sess-2", delta: 1 }]);
+    } finally {
+      window.removeEventListener(TERMINAL_PROMPT_JUMP_EVENT, onJump);
+    }
+  });
+
+  it("resizes the focused pane, moves the tab and opens tabs in the pane's directory from the keyboard", async () => {
+    native.registerProject.mockResolvedValue({ workspaceId: "default", repoRoot: "." });
+    workspace.storeState.layout.layoutsByTabId["tab-1"] = {
+      root: { type: "split", direction: "horizontal", ratio: 0.5, first: { type: "leaf", leafId: "a" }, second: { type: "leaf", leafId: "b" } },
+      activeLeafId: "b", expandedLeafId: null, sessionIdsByLeafId: { a: "sess-1", b: "sess-2" },
+    };
+    Object.assign(workspace.storeState.layout.tabs[0], { customLabel: "api" });
+    Object.assign(workspace.storeState.sessions["sess-2"], { cwd: "/repo/main/api", backendSessionId: "backend-2" });
+    render(<App />);
+    workspace.setPaneRatio.mockClear();
+    workspace.reorderTab.mockClear();
+    workspace.openTab.mockClear();
+
+    fireEvent.keyDown(window, { key: "ArrowLeft", metaKey: true, ctrlKey: true });
+    // Nothing is stacked above or below, so there is no divider to move.
+    fireEvent.keyDown(window, { key: "ArrowUp", metaKey: true, ctrlKey: true });
+    expect(workspace.setPaneRatio.mock.calls).toEqual([["tab-1", "", 0.45]]);
+
+    // Already the first tab, so only the move right does something.
+    fireEvent.keyDown(window, { key: "{", code: "BracketLeft", metaKey: true, altKey: true, shiftKey: true });
+    fireEvent.keyDown(window, { key: "}", code: "BracketRight", metaKey: true, altKey: true, shiftKey: true });
+    expect(workspace.reorderTab.mock.calls).toEqual([["tab-1", 1]]);
+
+    const here = { cwd: "/repo/main/api", inheritFromSessionId: "backend-2" };
+    fireEvent.keyDown(window, { key: "c", code: "KeyC", metaKey: true, altKey: true });
+    await waitFor(() => expect(workspace.openTab).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: "/repo/main" }), undefined, undefined, undefined, undefined, here,
+    ));
+    fireEvent.keyDown(window, { key: "k", code: "KeyK", metaKey: true, shiftKey: true });
+    await waitFor(() => expect(workspace.openTab).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: "/repo/main" }), undefined, undefined, undefined, undefined, { ...here, customLabel: "api" },
+    ));
+  });
+
+  it("duplicates a browser tab as a browser tab from the keyboard", async () => {
+    native.registerProject.mockResolvedValue({ workspaceId: "default", repoRoot: "." });
+    workspace.storeState.layout.tabs[0] = { id: "tab-1", kind: "browser", label: "Docs", browserId: "browser-1", url: "https://docs.test/" } as never;
+    workspace.storeState.layout.layoutsByTabId = {} as never;
+    render(<App />);
+    workspace.duplicateBrowserTab.mockClear();
+    workspace.openTab.mockClear();
+    fireEvent.keyDown(window, { key: "k", code: "KeyK", metaKey: true, shiftKey: true });
+    expect(workspace.duplicateBrowserTab).toHaveBeenCalledWith("tab-1", undefined);
+    expect(workspace.openTab).not.toHaveBeenCalled();
   });
 
   it("moves pane focus next and previous with Cmd+] and Cmd+[", async () => {

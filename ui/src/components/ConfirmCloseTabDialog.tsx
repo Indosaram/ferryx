@@ -83,7 +83,8 @@ export function ConfirmCloseTabDialog({
           <p className="text-muted-foreground">Close {subject}? Its terminal or browser session will be released.</p>
           <TerminationNotice liveSessionCount={liveSessionCount} activeAgentCount={activeAgentCount} />
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={onCancel} className="rounded-md px-3 py-2 text-muted-foreground hover:bg-accent hover:text-foreground">
+            {/* Focused, so that text typed on after an accidental close shortcut cannot confirm it. */}
+            <button type="button" autoFocus onClick={onCancel} className="rounded-md px-3 py-2 text-muted-foreground hover:bg-accent hover:text-foreground">
               Cancel
             </button>
             <button type="button" onClick={onConfirm} className="rounded-md bg-destructive px-3 py-2 font-semibold text-destructive-foreground">

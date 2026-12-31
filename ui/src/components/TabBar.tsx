@@ -13,6 +13,7 @@ import {
   type AgentAccountProfile,
 } from "../lib/agentAccounts";
 import { resolveAgentLogo } from "../lib/agentIcon";
+import { agentLaunchMenuItems } from "../lib/agentLaunchMenu";
 import {
   newBrowserTabUrl,
   resolveSupportedBrowserProfileId,
@@ -30,6 +31,7 @@ import {
 import { isMacShortcutPlatform, shortcutAccelerator, shortcutLabel } from "../lib/shortcuts";
 import { useShortcutOverrides } from "../lib/shortcutOverrides";
 import * as tauriApi from "../lib/tauri";
+import { useTerminalProfiles } from "../lib/terminalProfiles";
 import { isTerminalTab, type FileTab, type WorkspaceTab } from "../lib/types";
 import type { TerminalTabDisplay } from "../state/tabDisplay";
 import { SortableTab, type TabConnectionState } from "./tab-dnd/SortableTab";
@@ -77,7 +79,8 @@ type TabBarProps = {
   onSplitWithMail?: (tabId: string, direction: "horizontal" | "vertical") => void;
   /** Whole-tab split, valid for terminal and browser tabs. */
   onMoveTabToSplit?: (tabId: string, edge: TabDropEdge) => void;
-  onAdd: (shell?: string) => void;
+  /** `profileId` switches the terminal profile first; `null` is Default, absent keeps the one in use. */
+  onAdd: (shell?: string, profileId?: string | null) => void;
   onAddBrowser?: (url?: string, profileId?: string) => void;
   /** Opens the picker of browser tabs on paired machines. */
   onAddRemoteBrowser?: () => void;
@@ -227,6 +230,7 @@ export function TabBar({
   const effectivePlatform = targetHostPlatform ?? hostPlatform;
   const isWindows = effectivePlatform === "windows";
   const { settings: browserSettings } = useBrowserSettings();
+  const { profiles: terminalProfiles, activeProfileId: activeTerminalProfileId } = useTerminalProfiles();
   const advancedFeatures = useAdvancedFeatures();
   // Hidden entry point only: the tab.newBrowser shortcut stays bound in App.
   const offerBrowser = Boolean(onAddBrowser) && advancedFeatures;
@@ -354,20 +358,28 @@ export function TabBar({
       "new-terminal": () => onAdd(),
       "agent-settings": () => onOpenSettings?.(),
     };
-    if (isWindows) {
-      items.push({
-        kind: "submenu",
-        label: "New Terminal Profile",
-        items: WINDOWS_SHELL_OPTIONS.map((option) => ({
+    const profileItems: NativeMenuEntry[] = [];
+    if (terminalProfiles.length > 0) {
+      for (const profile of [{ id: null, name: "Default" }, ...terminalProfiles]) {
+        const id = `new-terminal-profile:${profile.id ?? "default"}`;
+        profileItems.push({
           kind: "item",
-          id: option.id,
-          label: option.label,
+          id,
+          label: profile.id === activeTerminalProfileId ? `${profile.name} (In use)` : profile.name,
           icon: "terminal",
-        })),
-      });
+        });
+        actions[id] = () => onAdd(undefined, profile.id);
+      }
+    }
+    if (isWindows) {
+      if (profileItems.length > 0) profileItems.push({ kind: "separator" });
       for (const option of WINDOWS_SHELL_OPTIONS) {
+        profileItems.push({ kind: "item", id: option.id, label: option.label, icon: "terminal" });
         actions[option.id] = () => onAdd(option.shell);
       }
+    }
+    if (profileItems.length > 0) {
+      items.push({ kind: "submenu", label: "New Terminal Profile", items: profileItems });
     }
     const newChatAgents = onNewChat ? chatAgents() : [];
     const newChatShortcut = shortcutAccelerator("tab.newChat", isMac, shortcutOverrides);
@@ -458,16 +470,7 @@ export function TabBar({
       });
       actions["remote-browser"] = () => onAddRemoteBrowser();
     }
-    const launchable = (agents ?? []).filter(
-      (agent) => agent.enabled !== false && agent.available !== false,
-    );
-    const defaultIndex = launchable.findIndex(
-      (agent) => defaultAgentId && defaultAgentId !== "none" && agent.name === defaultAgentId,
-    );
-    if (defaultIndex > 0) {
-      const [selected] = launchable.splice(defaultIndex, 1);
-      launchable.unshift(selected);
-    }
+    const launchable = agentLaunchMenuItems(agents, defaultAgentId);
     if (launchable.length > 0 && onLaunchAgent) {
       items.push({ kind: "separator" });
       items.push({
@@ -476,23 +479,14 @@ export function TabBar({
         label: "Agents",
         enabled: false,
       });
-      for (const agent of launchable) {
-        const base = agent.name.charAt(0).toUpperCase() + agent.name.slice(1);
-        const isDefault = Boolean(
-          defaultAgentId && defaultAgentId !== "none" && agent.name === defaultAgentId,
-        );
-        items.push({
-          kind: "item",
-          id: `agent:${agent.name}`,
-          label: isDefault ? `${base} (Default)` : base,
-          icon: resolveAgentLogo(agent.name) ? `agent:${agent.name}` : "terminal",
-        });
-        actions[`agent:${agent.name}`] = () => onLaunchAgent(agent);
+      for (const { agent, item } of launchable) {
+        items.push(item);
+        actions[item.id] = () => onLaunchAgent(agent);
       }
       if (accountLaunchAvailable && effectiveAccountProfiles.length > 0) {
         const nowMs = Date.now();
         const accountItems: NativeMenuEntry[] = [];
-        for (const agent of launchable) {
+        for (const { agent } of launchable) {
           const provider = accountProviderOf(agent.name);
           if (!provider) continue;
           const matching = effectiveAccountProfiles.filter((profile) => profile.provider === provider);
@@ -528,7 +522,7 @@ export function TabBar({
       });
     }
     openMenu("cmd_native_new_tab_menu", items, position, actions, onError, "New tab actions");
-  }, [accountLaunchAvailable, advancedFeatures, agents, browserSettings, chatAgents, defaultAgentId, effectiveAccountProfiles, isMac, isWindows, offerBrowser, onAdd, onAddBrowser, onAddRemoteBrowser, onLaunchAgent, onNewChat, onOpenSettings, openMenu, shortcutOverrides]);
+  }, [accountLaunchAvailable, activeTerminalProfileId, advancedFeatures, agents, browserSettings, chatAgents, defaultAgentId, effectiveAccountProfiles, isMac, isWindows, offerBrowser, onAdd, onAddBrowser, onAddRemoteBrowser, onLaunchAgent, onNewChat, onOpenSettings, openMenu, shortcutOverrides, terminalProfiles]);
 
   const handleNewTabClick = () => {
     const rect = addButtonRef.current?.getBoundingClientRect();

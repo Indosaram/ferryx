@@ -43,6 +43,8 @@ pub mod default_browser;
 #[cfg(feature = "desktop")]
 pub mod design_feedback;
 #[cfg(feature = "desktop")]
+pub mod diagnostic_bundle;
+#[cfg(feature = "desktop")]
 pub mod diagnostics;
 #[cfg(feature = "desktop")]
 pub mod display_refresh;

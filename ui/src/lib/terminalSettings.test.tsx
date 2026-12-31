@@ -26,6 +26,7 @@ import {
   DEFAULT_TERMINAL_SETTINGS,
   TERMINAL_BACKGROUND_STORAGE_KEY,
   TERMINAL_SETTINGS_STORAGE_KEY,
+  applyActiveTerminalProfile,
   applyCachedTerminalBackground,
   fetchCachedNativePreferences,
   loadTerminalSettings,
@@ -35,6 +36,12 @@ import {
   syncTerminalBackground,
   useTerminalSettings,
 } from "./terminalSettings";
+import {
+  createTerminalProfile,
+  getActiveTerminalProfile,
+  setActiveTerminalProfile,
+  type TerminalProfile,
+} from "./terminalProfiles";
 
 const ghosttyPreferences = {
   fontFamily: "Noto Sans KR",
@@ -165,6 +172,12 @@ describe("terminal settings", () => {
       shell: null,
       scrollback: null,
       scrollbackCompression: null,
+      scrollOnOutput: false,
+      cursorStyle: null,
+      cursorBlink: null,
+      ligatures: null,
+      padding: null,
+      backgroundOpacity: null,
     });
 
     act(() => result.current.updateSettings({ fontSize: 17 }));
@@ -176,6 +189,12 @@ describe("terminal settings", () => {
         shell: null,
         scrollback: null,
         scrollbackCompression: null,
+        scrollOnOutput: false,
+        cursorStyle: null,
+        cursorBlink: null,
+        ligatures: null,
+        padding: null,
+        backgroundOpacity: null,
       }),
     );
 
@@ -188,6 +207,12 @@ describe("terminal settings", () => {
         shell: "pwsh",
         scrollback: null,
         scrollbackCompression: null,
+        scrollOnOutput: false,
+        cursorStyle: null,
+        cursorBlink: null,
+        ligatures: null,
+        padding: null,
+        backgroundOpacity: null,
       }),
     );
 
@@ -195,6 +220,90 @@ describe("terminal settings", () => {
     act(() => result.current.updateSettings({ fontSize: 17 }));
     await waitFor(() => expect(result.current.settings.fontSize).toBe(17));
     expect(native.applyTerminalOverrides).toHaveBeenCalledTimes(callsAfterChange);
+  });
+
+  it("pushes local appearance overrides to the native runtime that owns the renderer", async () => {
+    const { result } = renderHook(() => useTerminalSettings());
+    await waitFor(() => expect(native.applyTerminalOverrides).toHaveBeenCalled());
+
+    act(() =>
+      result.current.updateSettings({
+        cursorStyle: "bar",
+        cursorBlink: true,
+        ligatures: true,
+        padding: 12,
+        backgroundOpacity: 0.8,
+      }),
+    );
+
+    await waitFor(() =>
+      expect(native.applyTerminalOverrides).toHaveBeenLastCalledWith({
+        fontFamily: null,
+        fontSize: null,
+        macosOptionAsAlt: null,
+        shell: null,
+        scrollback: null,
+        scrollbackCompression: null,
+        scrollOnOutput: false,
+        cursorStyle: "bar",
+        cursorBlink: true,
+        ligatures: true,
+        padding: 12,
+        backgroundOpacity: 0.8,
+      }),
+    );
+    expect(result.current.settings).toMatchObject({
+      cursorStyle: "bar",
+      cursorBlink: true,
+      ligatures: true,
+      paddingX: 12,
+      paddingY: 12,
+      backgroundOpacity: 0.8,
+    });
+  });
+
+  it("resolves appearance overrides above Ghostty and Ghostty above the fallback", () => {
+    const imported = resolveTerminalSettings(DEFAULT_TERMINAL_SETTINGS, ghosttyPreferences);
+    expect(imported).toMatchObject({
+      cursorStyle: "block",
+      cursorBlink: false,
+      ligatures: false,
+      paddingX: 0,
+      paddingY: 0,
+      backgroundOpacity: 1,
+    });
+
+    const ghosttyImported = {
+      ...ghosttyPreferences,
+      cursorStyle: "underline",
+      cursorBlink: true,
+      ligatures: true,
+      windowPaddingX: 6,
+      windowPaddingY: 8,
+      backgroundOpacity: 0.9,
+    };
+    const fromGhostty = resolveTerminalSettings(DEFAULT_TERMINAL_SETTINGS, ghosttyImported);
+    expect(fromGhostty).toMatchObject({
+      cursorStyle: "underline",
+      cursorBlink: true,
+      ligatures: true,
+      paddingX: 6,
+      paddingY: 8,
+      backgroundOpacity: 0.9,
+    });
+
+    const local = resolveTerminalSettings(
+      { ...DEFAULT_TERMINAL_SETTINGS, cursorStyle: "bar", ligatures: false, padding: 20, backgroundOpacity: 0.5 },
+      ghosttyImported,
+    );
+    expect(local).toMatchObject({
+      cursorStyle: "bar",
+      cursorBlink: true,
+      ligatures: false,
+      paddingX: 20,
+      paddingY: 20,
+      backgroundOpacity: 0.5,
+    });
   });
 
   it("normalizes empty and whitespace shell strings to null", () => {
@@ -376,6 +485,20 @@ describe("terminal settings", () => {
     );
   });
 
+  it("copies on select and keeps a scrolled-up view by default, and saves both opt-outs", async () => {
+    expect(loadTerminalSettings()).toMatchObject({ copyOnSelect: true, scrollOnOutput: false });
+    const { result } = renderHook(() => useTerminalSettings());
+
+    act(() => result.current.updateSettings({ copyOnSelect: false, scrollOnOutput: true }));
+
+    expect(loadTerminalSettings()).toMatchObject({ copyOnSelect: false, scrollOnOutput: true });
+    await waitFor(() =>
+      expect(native.applyTerminalOverrides).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scrollOnOutput: true }),
+      ),
+    );
+  });
+
   it("reports a font-size-only override as a local override", () => {
     const resolved = resolveTerminalSettings(
       { ...DEFAULT_TERMINAL_SETTINGS, fontSize: 17 },
@@ -388,5 +511,40 @@ describe("terminal settings", () => {
       fontFamilySource: "ghostty",
       macosOptionAsAltSource: "ghostty",
     });
+  });
+
+  it("applies the profile in use and saves font and shell edits to it, not to the shared settings", async () => {
+    saveTerminalSettings({ ...DEFAULT_TERMINAL_SETTINGS, fontSize: 14, shell: "zsh" });
+    const { result } = renderHook(() => useTerminalSettings());
+
+    let profile!: TerminalProfile;
+    act(() => {
+      profile = createTerminalProfile({ name: "Work", fontSize: 18, shell: "fish", env: { NODE_ENV: "development" } });
+    });
+    expect(result.current.settings.fontSize).toBe(18);
+    await waitFor(() =>
+      expect(native.applyTerminalOverrides).toHaveBeenLastCalledWith(
+        expect.objectContaining({ fontSize: 18, shell: "fish", env: { NODE_ENV: "development" } }),
+      ),
+    );
+
+    act(() => result.current.updateSettings({ fontSize: 20, copyOnSelect: false }));
+    expect(getActiveTerminalProfile()?.fontSize).toBe(20);
+    expect(loadTerminalSettings()).toMatchObject({ fontSize: 14, shell: "zsh", copyOnSelect: false });
+
+    act(() => setActiveTerminalProfile(null));
+    expect(result.current.localSettings).toMatchObject({ fontSize: 14, shell: "zsh", copyOnSelect: false });
+    await waitFor(() => expect(native.applyTerminalOverrides.mock.lastCall?.[0]).not.toHaveProperty("env"));
+
+    act(() => setActiveTerminalProfile(profile.id));
+    expect(result.current.localSettings).toMatchObject({ fontSize: 20, shell: "fish", copyOnSelect: false });
+  });
+
+  it("reports a refused profile, and tries again the next time", async () => {
+    createTerminalProfile({ name: "Work", shell: "fish" });
+    native.applyTerminalOverrides.mockRejectedValueOnce({ code: "INVALID_ARGUMENT", message: "no" });
+    expect(await applyActiveTerminalProfile()).toBe(false);
+    expect(await applyActiveTerminalProfile()).toBe(true);
+    expect(native.applyTerminalOverrides).toHaveBeenCalledTimes(2);
   });
 });

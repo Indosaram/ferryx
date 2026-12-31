@@ -12,6 +12,7 @@ import {
 export type SessionRestorePolicy = "lazy" | "activeOnly" | "eager";
 
 export type GeneralSettings = {
+  /** Ask before closing a single tab or pane whose shell or agent still runs. */
   confirmCloseTab: boolean;
   sessionRestorePolicy: SessionRestorePolicy;
   featureTipsEnabled: boolean;
@@ -19,13 +20,19 @@ export type GeneralSettings = {
 };
 
 export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
-  confirmCloseTab: false,
+  confirmCloseTab: true,
   sessionRestorePolicy: "lazy",
   featureTipsEnabled: true,
   starNagEnabled: true,
 };
 
 export const GENERAL_SETTINGS_EVENT = "ferryx:general-settings";
+/**
+ * Schema marker written into the stored blob. Blobs without it predate the close confirmation being
+ * on by default: every save wrote `confirmCloseTab`, so a stored `false` there is the old implicit
+ * default, not a choice.
+ */
+const GENERAL_SETTINGS_VERSION = 2;
 
 function normalizeGeneralSettings(value: unknown): GeneralSettings {
   const source = typeof value === "object" && value !== null
@@ -65,7 +72,12 @@ function browserStorage(): Storage | null {
 export function loadGeneralSettings(storage: Storage | null = browserStorage()): GeneralSettings {
   try {
     const raw = getMigratedItem(GENERAL_SETTINGS_STORAGE_KEY, storage);
-    return raw ? normalizeGeneralSettings(JSON.parse(raw)) : { ...DEFAULT_GENERAL_SETTINGS };
+    if (!raw) return { ...DEFAULT_GENERAL_SETTINGS };
+    const stored = JSON.parse(raw) as { version?: unknown } | null;
+    const settings = normalizeGeneralSettings(stored);
+    return stored?.version === GENERAL_SETTINGS_VERSION
+      ? settings
+      : { ...settings, confirmCloseTab: DEFAULT_GENERAL_SETTINGS.confirmCloseTab };
   } catch {
     return { ...DEFAULT_GENERAL_SETTINGS };
   }
@@ -77,7 +89,7 @@ export function saveGeneralSettings(
 ): GeneralSettings {
   const next = normalizeGeneralSettings({ ...loadGeneralSettings(storage), ...patch });
   try {
-    storage?.setItem(GENERAL_SETTINGS_STORAGE_KEY, JSON.stringify(next));
+    storage?.setItem(GENERAL_SETTINGS_STORAGE_KEY, JSON.stringify({ ...next, version: GENERAL_SETTINGS_VERSION }));
   } catch (error) {
     console.warn("Failed to persist general settings", error);
   }

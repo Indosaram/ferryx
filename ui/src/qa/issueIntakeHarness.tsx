@@ -37,6 +37,7 @@ const scenario = new URLSearchParams(window.location.search).get("scenario") ?? 
       throw {
         code: "GIT_ERROR",
         message: "Git command failed (git rev-parse --verify --quiet does-not-exist^{commit}):  (exit code: Some(1))",
+        details: { command: "git rev-parse --verify --quiet does-not-exist^{commit}", stderr: "", exitCode: 1 },
       };
     }
     if (cmd === "cmd_github_issue_preview") {

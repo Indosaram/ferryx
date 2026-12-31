@@ -306,6 +306,18 @@ mod unix_fixture {
         let (host_token, host_device) = state
             .auth_manager
             .exchange_pairing_code("share-fixture-grant", "private-share-fixture-host")?;
+        // Per-device grant (todo 9): the fixture host may attach the workspace it
+        // focuses, replacing the retired single-desktop-selection lock.
+        state
+            .device_grants
+            .grant(ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+                device_id: host_device.id.clone(),
+                allowed_workspaces: vec!["default".to_string()],
+                allowed_sessions: None,
+                seeded: true,
+                epoch: 0,
+            })
+            .map_err(anyhow::Error::msg)?;
         state.set_active_selection(RemoteActiveDesktopSelection {
             workspace_id: Some("default".into()),
             session_id: Some(session.id.clone()),

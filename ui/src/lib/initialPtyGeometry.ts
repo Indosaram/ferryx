@@ -77,17 +77,32 @@ export function initialGeometryElement(target: InitialGeometryTarget): Element |
 export async function measureInitialPtyGrid(
   element: Element | null,
   fetchMetrics: (scaleFactor: number) => Promise<NativeCellMetrics | null> = fetchNativeCellMetrics,
+  padding: { readonly x: number; readonly y: number } = { x: 0, y: 0 },
 ): Promise<InitialPtyGrid | null> {
   if (!element) return null;
-  const rect = element.getBoundingClientRect();
+  const box = element.getBoundingClientRect();
+  const rect = {
+    x: box.x + padding.x,
+    y: box.y + padding.y,
+    width: box.width - 2 * padding.x,
+    height: box.height - 2 * padding.y,
+  };
   if (!(rect.width > 0 && rect.height > 0)) return null;
   const scaleFactor = currentScaleFactor();
   const cell = await fetchMetrics(scaleFactor);
   return cell ? computeInitialPtyGrid(rect, scaleFactor, cell) : null;
 }
 
+/** The padding a mounted pane's viewport takes; a new tab has no viewport to measure yet. */
+function terminalPadding(): { x: number; y: number } {
+  const style = getComputedStyle(document.documentElement);
+  const read = (name: string) => Number.parseFloat(style.getPropertyValue(name)) || 0;
+  return { x: read("--terminal-padding-x"), y: read("--terminal-padding-y") };
+}
+
 export function measureInitialGeometry(target: InitialGeometryTarget): Promise<InitialPtyGrid | null> {
-  return measureInitialPtyGrid(initialGeometryElement(target));
+  const element = initialGeometryElement(target);
+  return measureInitialPtyGrid(element, undefined, target.kind === "newTab" && element ? terminalPadding() : undefined);
 }
 
 /** Spread into a spawn request: measured fields only, nothing when geometry is unavailable. */

@@ -203,7 +203,9 @@ vi.mock("./state/workspaceRuntime", () => ({
 }));
 
 import { App } from "./App";
-import { PROJECTS_STORAGE_KEY, ACTIVE_PROJECT_STORAGE_KEY } from "./lib/storageKeys";
+import { loadRemoteTerminalFontSize } from "./lib/remoteTerminalFontSize";
+import { isMacShortcutPlatform } from "./lib/shortcuts";
+import { PROJECTS_STORAGE_KEY, ACTIVE_PROJECT_STORAGE_KEY, TERMINAL_SETTINGS_STORAGE_KEY } from "./lib/storageKeys";
 
 // Rendering the whole App under jsdom takes several seconds on a cold shared Linux runner: the
 // 5s default produced a spurious timeout while every other suite in the same job passed
@@ -358,12 +360,46 @@ describe("Blocker H3: local workspace shortcut suppression when remote host is a
       native.closeMenuHandler?.();
     });
 
-    // A single remaining pane closes directly without confirmation when confirmCloseTab is off.
-    expect(screen.queryByRole("dialog", { name: "Close tab" })).toBeNull();
+    // Its session is live, so closing the last pane asks first.
+    expect(workspace.closePane).not.toHaveBeenCalled();
+    const closeDialog = screen.getByRole("dialog", { name: "Close tab" });
+    act(() => {
+      within(closeDialog).getByRole("button", { name: "Close tab" }).click();
+    });
     await waitFor(() => {
       expect(workspace.closePane).toHaveBeenCalledExactlyOnceWith("tab-1", "leaf-1");
     });
     expect(workspace.closeTab).not.toHaveBeenCalled();
+  });
+
+  it("zooms the remote host's terminals and leaves the local text size alone", async () => {
+    render(<App />);
+    await waitFor(() => expect(native.closeMenuHandler).toBeTypeOf("function"));
+    act(() => {
+      remoteHostStore.upsertHost({
+        hostId: "remote-worker-zoom",
+        name: "Remote Worker Zoom",
+        address: "https://relay.ferryx.dev",
+        transport: "relay",
+        authStatus: "paired",
+        online: true,
+      });
+      remoteHostStore.setActiveHost("remote-worker-zoom");
+    });
+    await screen.findByTestId("mock-remote-host-connection");
+
+    const localSettings = localStorage.getItem(TERMINAL_SETTINGS_STORAGE_KEY);
+    const press = (key: string) => {
+      const mod = isMacShortcutPlatform() ? { metaKey: true } : { ctrlKey: true };
+      act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { key, ...mod, bubbles: true, cancelable: true })); });
+      return loadRemoteTerminalFontSize();
+    };
+    expect(loadRemoteTerminalFontSize()).toBeNull();
+    expect(press("=")).toBe(14);
+    expect(press("=")).toBe(15);
+    expect(press("-")).toBe(14);
+    expect(press("0")).toBeNull();
+    expect(localStorage.getItem(TERMINAL_SETTINGS_STORAGE_KEY)).toBe(localSettings);
   });
 
   it("suppresses createWorktree modal and creation when activeRemoteHost is active", async () => {

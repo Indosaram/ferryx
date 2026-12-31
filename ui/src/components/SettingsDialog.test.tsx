@@ -271,11 +271,11 @@ describe("SettingsDialog", () => {
     expect(screen.getByRole("button", { name: "General" })).toBeInTheDocument();
 
     const checkbox = screen.getByLabelText("Confirm before closing a tab");
-    expect(checkbox).not.toBeChecked();
+    expect(checkbox).toBeChecked();
 
     fireEvent.click(checkbox);
-    expect(checkbox).toBeChecked();
-    expect(localStorage.getItem("ferryx.settings.general")).toContain('"confirmCloseTab":true');
+    expect(checkbox).not.toBeChecked();
+    expect(localStorage.getItem("ferryx.settings.general")).toContain('"confirmCloseTab":false');
   });
 
   it("moves the Ferryx CLI launcher card into the General section", async () => {

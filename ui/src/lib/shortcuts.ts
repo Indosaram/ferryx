@@ -12,12 +12,16 @@ let shortcutRegistration = 0;
 
 export type ShortcutActionId =
   | "tab.newTerminal"
+  | "tab.newTerminalAtCwd"
   | "tab.newChat"
   | "tab.newBrowser"
+  | "tab.duplicate"
   | "tab.reopenClosed"
   | "tab.close"
   | "tab.next"
   | "tab.previous"
+  | "tab.moveLeft"
+  | "tab.moveRight"
   | "tab.select1"
   | "tab.select2"
   | "tab.select3"
@@ -61,8 +65,14 @@ export type ShortcutActionId =
   | "terminal.focusRight"
   | "terminal.focusUp"
   | "terminal.focusDown"
+  | "terminal.resizeLeft"
+  | "terminal.resizeRight"
+  | "terminal.resizeUp"
+  | "terminal.resizeDown"
   | "terminal.search"
   | "terminal.copyMode"
+  | "terminal.previousPrompt"
+  | "terminal.nextPrompt"
   | "terminal.restart"
   | "pane.toggleChatView"
   | "sidebar.left.toggle"
@@ -101,6 +111,8 @@ export type ShortcutDefinition = {
   aliases?: readonly ShortcutBinding[];
   source: "original" | "ferryx";
   menu?: { section: MenuSection; order: number; label?: string; role?: string };
+  /** False for a chord text fields use for caret movement: a menu accelerator would take it from them. */
+  menuAccelerator?: false;
   /** `keepsFocus`: running it from the palette leaves focus where it was. */
   palette?: { include: boolean; group?: string; keepsFocus?: boolean };
   webBinding?: ShortcutBinding;
@@ -123,6 +135,13 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     source: "original",
   },
   {
+    id: "tab.newTerminalAtCwd",
+    title: "New terminal tab in current directory",
+    group: "Tabs",
+    binding: { key: "c", mod: true, alt: true },
+    source: "ferryx",
+  },
+  {
     id: "tab.newChat",
     title: "New chat tab (last used agent)",
     group: "Tabs",
@@ -135,6 +154,13 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     group: "Tabs",
     binding: { key: "b", mod: true, shift: true },
     source: "original",
+  },
+  {
+    id: "tab.duplicate",
+    title: "Duplicate tab",
+    group: "Tabs",
+    binding: { key: "k", mod: true, shift: true },
+    source: "ferryx",
   },
   {
     id: "tab.reopenClosed",
@@ -291,6 +317,22 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
       { key: "Tab", control: true, shift: true },
     ],
     source: "original",
+  },
+  {
+    id: "tab.moveLeft",
+    title: "Move tab left",
+    group: "Tabs",
+    binding: { key: "[", mod: true, alt: true, shift: true },
+    aliases: [{ key: "PageUp", control: true, shift: true }],
+    source: "ferryx",
+  },
+  {
+    id: "tab.moveRight",
+    title: "Move tab right",
+    group: "Tabs",
+    binding: { key: "]", mod: true, alt: true, shift: true },
+    aliases: [{ key: "PageDown", control: true, shift: true }],
+    source: "ferryx",
   },
   {
     id: "tab.select1",
@@ -490,6 +532,34 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     source: "ferryx",
   },
   {
+    id: "terminal.resizeLeft",
+    title: "Resize terminal pane left",
+    group: "Terminal Panes",
+    binding: { key: "ArrowLeft", mod: true, control: true, nonMac: { mod: false, control: false, alt: true, shift: true } },
+    source: "ferryx",
+  },
+  {
+    id: "terminal.resizeRight",
+    title: "Resize terminal pane right",
+    group: "Terminal Panes",
+    binding: { key: "ArrowRight", mod: true, control: true, nonMac: { mod: false, control: false, alt: true, shift: true } },
+    source: "ferryx",
+  },
+  {
+    id: "terminal.resizeUp",
+    title: "Resize terminal pane up",
+    group: "Terminal Panes",
+    binding: { key: "ArrowUp", mod: true, control: true, nonMac: { mod: false, control: false, alt: true, shift: true } },
+    source: "ferryx",
+  },
+  {
+    id: "terminal.resizeDown",
+    title: "Resize terminal pane down",
+    group: "Terminal Panes",
+    binding: { key: "ArrowDown", mod: true, control: true, nonMac: { mod: false, control: false, alt: true, shift: true } },
+    source: "ferryx",
+  },
+  {
     id: "terminal.search",
     title: "Find in terminal",
     group: "Terminal Panes",
@@ -506,6 +576,22 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     // Mod+Shift+Space (Cmd on macOS, Ctrl elsewhere); the earlier Mod+Shift+X chord stays an alias.
     binding: { key: "Space", mod: true, shift: true },
     aliases: [{ key: "x", mod: true, shift: true }],
+    source: "ferryx",
+  },
+  {
+    id: "terminal.previousPrompt",
+    title: "Jump to previous prompt",
+    group: "Terminal Panes",
+    binding: { key: "ArrowUp", mod: true, nonMac: { shift: true } },
+    menuAccelerator: false,
+    source: "ferryx",
+  },
+  {
+    id: "terminal.nextPrompt",
+    title: "Jump to next prompt",
+    group: "Terminal Panes",
+    binding: { key: "ArrowDown", mod: true, nonMac: { shift: true } },
+    menuAccelerator: false,
     source: "ferryx",
   },
   {
@@ -676,8 +762,8 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
   // focused browser pane), so the hidden worktree layout's active tab must not disable them.
   const when: ShortcutEnableKey | undefined = shortcut.id === "window.new" ? "isDesktop"
     : shortcut.id.startsWith("browser.") ? "hasBrowserTarget"
-    : shortcut.id === "tab.close" ? "hasActiveTab"
-    : shortcut.id === "tab.next" || shortcut.id === "tab.previous" ? "hasMultipleTabs"
+    : shortcut.id === "tab.close" || shortcut.id === "tab.duplicate" ? "hasActiveTab"
+    : /^tab\.(?:next|previous|moveLeft|moveRight)$/.test(shortcut.id) ? "hasMultipleTabs"
     : shortcut.id === "terminal.splitRight" || shortcut.id === "terminal.splitDown" ? "canSplitActiveLeaf"
     : shortcut.id.startsWith("terminal.") || shortcut.id.startsWith("pane.") ? "hasActiveWorktree" : undefined;
   const defaultPaletteInclude = !/^(?:tab|workspace)\.select[1-9]$/.test(shortcut.id);
@@ -852,7 +938,7 @@ export function buildNativeMenuTable(resolved: readonly ShortcutDefinition[], co
       label: shortcut.menu?.label ?? shortcut.title,
       enabled: isShortcutEnabled(shortcut, context),
       role: shortcut.menu?.role,
-      shortcut: formatBindingAccelerator(shortcut.binding, isMac),
+      shortcut: shortcut.menuAccelerator === false ? undefined : formatBindingAccelerator(shortcut.binding, isMac),
     })) }));
 }
 
@@ -1326,10 +1412,12 @@ const NATIVE_BROWSER_MODE_ACTIONS: Readonly<Record<string, MahoBrowserShortcutAc
 };
 
 /**
- * Native actions Browser mode answers by doing nothing: they would split or add a terminal to
- * the worktree layout hidden behind Maho, which the user cannot see.
+ * Layout actions Browser mode answers by doing nothing: they would split, resize or rearrange
+ * the worktree layout hidden behind Maho, or add a tab to it, which the user cannot see.
  */
-const NATIVE_BROWSER_MODE_SWALLOWED = new Set(["split-right", "split-down", "tab-new-terminal"]);
+const NATIVE_BROWSER_MODE_SWALLOWED = new Set([
+  "split-right", "split-down", "pane-resize", "tab-new-terminal", "tab-duplicate", "tab-move",
+]);
 
 /** Sentinel from [`routeNativeBrowserModeShortcut`]: Browser mode owns the chord and drops it. */
 export const NATIVE_BROWSER_MODE_SWALLOW = "swallow";

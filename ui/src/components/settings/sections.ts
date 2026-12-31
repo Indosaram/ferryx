@@ -27,9 +27,9 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupMeta[] = [
   {
     heading: "Workspace",
     items: [
-      { id: "general", label: "General", group: "Workspace", iconClass: "bg-status-idle", sub: "Startup, tabs, updates", keywords: "general startup tab sidebar behavior update cli" },
+      { id: "general", label: "General", group: "Workspace", iconClass: "bg-status-idle", sub: "Startup, tabs, updates", keywords: "general startup tab sidebar behavior update cli diagnostics logs export import move settings bug report" },
       { id: "appearance", label: "Appearance", group: "Workspace", iconClass: "bg-accent", sub: "Theme and colors", keywords: "appearance theme color dark light t3code" },
-      { id: "terminal", label: "Terminal", group: "Workspace", iconClass: "bg-status-success", sub: "Font, shell, scrollback", keywords: "terminal font shell scrollback ghostty" },
+      { id: "terminal", label: "Terminal", group: "Workspace", iconClass: "bg-status-success", sub: "Font, shell, scrollback", keywords: "terminal font shell scrollback scroll copy select ghostty profile environment variables color start folder" },
       { id: "shortcuts", label: "Keyboard Shortcuts", group: "Workspace", iconClass: "bg-muted-foreground", sub: "Modifier chords", keywords: "keyboard shortcuts hotkey keybinding chord" },
       { id: "permissions", label: "Permissions", group: "Workspace", iconClass: "bg-status-idle", sub: "OS access", keywords: "permissions screen recording accessibility microphone" },
     ],
@@ -45,7 +45,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupMeta[] = [
   {
     heading: "Connections",
     items: [
-      { id: "remote", label: "Remote", group: "Connections", iconClass: "bg-status-working", sub: "Machines and sharing", keywords: "remote machine ssh pairing discovered tailscale tunnels cloud desktop" },
+      { id: "remote", label: "Remote", group: "Connections", iconClass: "bg-status-working", sub: "Machines and sharing", keywords: "remote machine ssh pairing pair phone device mobile gateway toggle relay access share this machine authorized discovered tailscale tunnels cloud desktop" },
       { id: "mcp", label: "MCP Server", group: "Connections", iconClass: "bg-status-success", sub: "Local agent bridge", keywords: "mcp server loopback token bearer claude codex cursor audit" },
       { id: "browser", label: "Browser", group: "Connections", iconClass: "bg-accent", sub: "Engine and extensions", keywords: "browser engine default extensions passwords sync site" },
       { id: "notifications", label: "Notifications", group: "Connections", iconClass: "bg-destructive", sub: "Sounds and alerts", keywords: "notifications sound volume bell alert" },

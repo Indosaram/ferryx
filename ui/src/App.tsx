@@ -342,7 +342,11 @@ import { staticTabLabel } from "./lib/tabTitle";
 import { adoptUnshownTerminal, askSshMachineAgain, WORKTREE_PANES_UNKNOWN } from "./lib/unusedSession";
 import type { TerminalActivity } from "./lib/activity";
 import { ensureTerminalEvents } from "./lib/terminalEvents";
-import { useTerminalSettings } from "./lib/terminalSettings";
+import { TERMINAL_PROMPT_JUMP_EVENT, type TerminalPromptJumpEventDetail } from "./lib/terminalPromptJump";
+import { getActiveTerminalProfile, profileStartFolder, setActiveTerminalProfile } from "./lib/terminalProfiles";
+import { clampTerminalFontSize, loadRemoteTerminalFontSize, saveRemoteTerminalFontSize } from "./lib/remoteTerminalFontSize";
+import { applyActiveTerminalProfile, useTerminalSettings } from "./lib/terminalSettings";
+import { isAbsoluteTerminalCwd } from "./lib/terminalCwd";
 import { resolveWorktreeOwnerId } from "./lib/worktreeOwnership";
 import { sharedClosedTabStack } from "./lib/closedTabStack";
 import { assessClose, reassessConfirmedClose, runningAgentSessionIds, type CloseTarget } from "./lib/closeGuard";
@@ -374,7 +378,7 @@ import { maybeShowWindowsStoreMigrationNotice } from "./lib/windowsStoreMigratio
 import { collectLeafIds, findLeaf, type PaneDirection, type PaneView } from "./state/paneTree";
 import { usePendingWorktree } from "./state/pendingWorktree";
 import { openCreatedWorktree, type WorktreeSetupIo } from "./lib/worktreeSetup";
-import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
+import { findDirectionalLeafId, findPaneResize, type PaneFocusDirection } from "./state/paneGeometry";
 import { clearDeletedSessions } from "./state/deletedWorktrees";
 import { moveClosedWindowPanes } from "./state/closedWindow";
 import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/browserSessionHydration";
@@ -400,7 +404,7 @@ import {
   type MailOpenTarget,
 } from "./mail/shellTransport";
 import { MailOtpBanner } from "./components/MailOtpBanner";
-import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, isSessionShown, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, laneHolderTooOld, pendingLaneLifecycleState, renderedLaneOwners, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
+import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, isSessionShown, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, laneHolderTooOld, pendingLaneLifecycleState, renderedLaneOwners, type LaneLifecycleAction, type OpenTabOptions, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { activityStateOfGroup, groupOf, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/supervisorPanel/sessionAttention";
 
 export { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_OPEN_STORAGE_KEY };
@@ -1622,6 +1626,14 @@ function routeActionToBrowserMode(action: string, mode: ActivityMode): boolean {
     }));
   }
   return true;
+}
+
+/** The focused tab group's tabs in strip order; every tab when no group has focus. */
+function focusedGroupTabs(layout: WorkspaceState["layout"]): WorkspaceTab[] {
+  const group = layout.focusedGroupId ? layout.tabGroups?.[layout.focusedGroupId] : undefined;
+  if (!group) return layout.tabs;
+  const tabById = new Map(layout.tabs.map((tab) => [tab.id, tab]));
+  return group.tabIds.map((tabId) => tabById.get(tabId)).filter((tab): tab is WorkspaceTab => Boolean(tab));
 }
 
 /** App-focused Cmd/Ctrl+D in Browser mode bookmarks the Maho tab on screen, the same as the
@@ -4522,8 +4534,10 @@ function WorkspaceApp({
     const layout = state.layout.layoutsByTabId?.[tab.id];
     const leafId = layout?.activeLeafId ?? (layout?.root ? collectLeafIds(layout.root)[0] : null);
     const sessionId = (leafId && layout?.sessionIdsByLeafId?.[leafId]) || tab.sessionId;
-    const backendSessionId = sessionId ? state.sessions[sessionId]?.backendSessionId : null;
-    if (!backendSessionId) return null;
+    const session = sessionId ? state.sessions[sessionId] : undefined;
+    // A session that ends in front of the user stays the observed one, so its death raises no alert.
+    const backendSessionId = session?.backendSessionId ?? session?.lastBackendSessionId;
+    if (!sessionId || !backendSessionId) return null;
     return `${hostIdForProject(activeProject)}:${owningBackendSessionId(sessionId, backendSessionId)}`;
   }, [activeProject, activeRemoteHost, activityMode, pairedOwnersVersion, state.layout, state.sessions]);
 
@@ -5418,7 +5432,10 @@ function WorkspaceApp({
     toast.warning(message);
   }, []);
 
-  const handleAddTerminalTab = useCallback((shell?: string, targetWorktree?: Worktree) => {
+  // `profileId` switches the terminal profile first (`null` is Default); without it the tab opens
+  // with the profile already in use.
+  // `startIn` opens it somewhere other than the worktree root or the profile's start folder.
+  const handleAddTerminalTab = useCallback((shell?: string, targetWorktree?: Worktree, profileId?: string | null, startIn?: OpenTabOptions) => {
     // Mail and Remote Desktop modes hide the worktree layout, so a terminal-tab shortcut must not
     // mutate it invisibly unless a caller explicitly targeted a worktree (e.g. Command Palette).
     if (!targetWorktree && (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop")) return;
@@ -5450,7 +5467,20 @@ function WorkspaceApp({
     const startedWorkspaceId = activeProjectRef.current.workspaceId;
     dropQueuedSelection();
     runTabOperation(async () => {
-      const tabId = await openTab(activeWt, undefined, undefined, shell);
+      if (profileId !== undefined) {
+        setActiveTerminalProfile(profileId);
+        // The native side gives a new terminal its shell and environment, so it needs the profile first.
+        if (!(await applyActiveTerminalProfile())) {
+          refuseTerminalOpen("profile-not-applied", "Terminal was not opened: its profile could not be applied. Try again.");
+          return null;
+        }
+      }
+      // Another computer's worktree has its own folders; a profile's start folder is for this one's.
+      const folder = isRemoteProject(activeProjectRef.current) ? null : getActiveTerminalProfile()?.cwd;
+      const options = startIn ?? (folder ? { cwd: profileStartFolder(activeWt.path, folder) } : undefined);
+      const tabId = options
+        ? await openTab(activeWt, undefined, undefined, shell, undefined, options)
+        : await openTab(activeWt, undefined, undefined, shell);
       // openTab discards the new terminal when the workspace changed while it was spawning;
       // closing the pending tab intentionally also returns null and needs no warning.
       if (tabId === null && activeProjectRef.current.workspaceId !== startedWorkspaceId) {
@@ -5459,6 +5489,10 @@ function WorkspaceApp({
       return tabId;
     });
   }, [dropQueuedSelection, openTab, recordContinuityIntent, refuseTerminalOpen, runTabOperation]);
+  const handleAddTabFromMenu = useCallback(
+    (shell?: string, profileId?: string | null) => handleAddTerminalTab(shell, undefined, profileId),
+    [handleAddTerminalTab],
+  );
 
   // Starts an agent in a new tab of the given worktree of the active project, which need not be
   // the active worktree (a freshly created one is not selected yet).
@@ -5790,7 +5824,7 @@ function WorkspaceApp({
         return isTerminalTab(tab) ? staticTabLabel(tab) : tab.label;
       };
       const assessment = assessClose(
-        { state: currentState, confirmAlways: generalSettings.confirmCloseTab, runningSessionIds, labelForTab },
+        { state: currentState, confirmSinglePane: generalSettings.confirmCloseTab, runningSessionIds, labelForTab },
         target,
       );
       if (assessment.decision === "refuse") return;
@@ -5905,7 +5939,7 @@ function WorkspaceApp({
       if (activity?.state === "working" || activity?.state === "waiting") runningSessionIds.add(sessionId);
     }
     const stillValid = reassessConfirmedClose(
-      { state: stateRef.current, confirmAlways: true, runningSessionIds, labelForTab: () => confirmed.label },
+      { state: stateRef.current, confirmSinglePane: true, runningSessionIds, labelForTab: () => confirmed.label },
       confirmed.target,
     );
     if (!stillValid) return;
@@ -5938,20 +5972,27 @@ function WorkspaceApp({
   const handleCycleTab = useCallback(
     (offset: number) => {
       if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
-      const currentState = stateRef.current;
-      const focusedGroup = currentState.layout.focusedGroupId
-        ? currentState.layout.tabGroups?.[currentState.layout.focusedGroupId]
-        : undefined;
-      const tabById = new Map(currentState.layout.tabs.map((tab) => [tab.id, tab]));
-      const tabs: WorkspaceTab[] = focusedGroup
-        ? focusedGroup.tabIds.map((tabId) => tabById.get(tabId)).filter((tab): tab is WorkspaceTab => Boolean(tab))
-        : currentState.layout.tabs;
+      const { layout } = stateRef.current;
+      const tabs = focusedGroupTabs(layout);
       if (tabs.length < 2) return;
-      const currentIndex = Math.max(0, tabs.findIndex((tab) => tab.id === currentState.layout.activeTabId));
+      const currentIndex = Math.max(0, tabs.findIndex((tab) => tab.id === layout.activeTabId));
       const nextIndex = (currentIndex + offset + tabs.length) % tabs.length;
       handleSelectTerminalTab(tabs[nextIndex].id);
     },
     [handleSelectTerminalTab],
+  );
+
+  /** Moves the active tab one place along its strip; at either end it stays. */
+  const handleMoveActiveTab = useCallback(
+    (offset: number) => {
+      if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
+      const { layout } = stateRef.current;
+      const tabs = focusedGroupTabs(layout);
+      const currentIndex = tabs.findIndex((tab) => tab.id === layout.activeTabId);
+      if (currentIndex < 0 || !tabs[currentIndex + offset]) return;
+      userMoves.reorderTab(tabs[currentIndex].id, currentIndex + offset);
+    },
+    [userMoves],
   );
 
   const handleSplitActive = useCallback(
@@ -6051,6 +6092,21 @@ function WorkspaceApp({
     [handleContinuityFocusPane],
   );
 
+  const handleResizeActivePane = useCallback(
+    (direction: PaneFocusDirection) => {
+      if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
+      const { layout } = stateRef.current;
+      const activeTab = layout.tabs.find((tab) => tab.id === layout.activeTabId) ?? layout.tabs[0];
+      const activeLayout = activeTab ? layout.layoutsByTabId?.[activeTab.id] : undefined;
+      // A maximized pane hides its siblings, so no divider is on screen to move.
+      if (!activeTab || !activeLayout || activeLayout.expandedLeafId) return;
+      const activeLeafId = activeLayout.activeLeafId ?? collectLeafIds(activeLayout.root)[0];
+      const resize = findPaneResize(activeLayout.root, activeLeafId, direction);
+      if (resize) setPaneRatio(activeTab.id, resize.path, resize.ratio);
+    },
+    [setPaneRatio],
+  );
+
   const handleOpenTerminalSearch = useCallback(() => {
     if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
     const currentState = stateRef.current;
@@ -6061,18 +6117,44 @@ function WorkspaceApp({
     setSearchLeafId(leafId);
   }, []);
 
-  // Desktop only: the mobile app has no native surface to select on.
-  const handleToggleTerminalCopyMode = useCallback(() => {
-    if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
+  const focusedTerminalSessionId = useCallback((): string | null => {
+    if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return null;
     const currentState = stateRef.current;
     const activeTab = currentState.layout.tabs.find((tab) => tab.id === currentState.layout.activeTabId) ?? currentState.layout.tabs[0];
-    if (!activeTab || !isTerminalTab(activeTab)) return;
+    if (!activeTab || !isTerminalTab(activeTab)) return null;
     const activeLayout = currentState.layout.layoutsByTabId?.[activeTab.id];
     const leafId = activeLayout?.activeLeafId ?? (activeLayout?.root ? collectLeafIds(activeLayout.root)[0] : null);
-    const sessionId = (leafId && activeLayout?.sessionIdsByLeafId?.[leafId]) || activeTab.sessionId;
+    return (leafId && activeLayout?.sessionIdsByLeafId?.[leafId]) || activeTab.sessionId || null;
+  }, []);
+
+  /** The focused terminal's directory: its live one, or the last known one once its shell has ended. */
+  const focusedDirectory = useCallback((): OpenTabOptions | undefined => {
+    const sessionId = focusedTerminalSessionId();
+    const session = sessionId ? stateRef.current.sessions[sessionId] : undefined;
+    if (!session) return undefined;
+    return {
+      cwd: isAbsoluteTerminalCwd(session.cwd) ? session.cwd : null,
+      inheritFromSessionId: publishableBackendSessionId(session.backendSessionId) ?? null,
+    };
+  }, [focusedTerminalSessionId]);
+
+  const handleAddTerminalTabAtCwd = useCallback(
+    () => handleAddTerminalTab(undefined, undefined, undefined, focusedDirectory()),
+    [focusedDirectory, handleAddTerminalTab],
+  );
+
+  // Desktop only: the mobile app has no native surface to select on or scroll.
+  const handleToggleTerminalCopyMode = useCallback(() => {
+    const sessionId = focusedTerminalSessionId();
     if (!sessionId) return;
     window.dispatchEvent(new CustomEvent<TerminalCopyModeEventDetail>(TERMINAL_COPY_MODE_EVENT, { detail: { sessionId } }));
-  }, []);
+  }, [focusedTerminalSessionId]);
+
+  const handleJumpToPrompt = useCallback((delta: number) => {
+    const sessionId = focusedTerminalSessionId();
+    if (!sessionId) return;
+    window.dispatchEvent(new CustomEvent<TerminalPromptJumpEventDetail>(TERMINAL_PROMPT_JUMP_EVENT, { detail: { sessionId, delta } }));
+  }, [focusedTerminalSessionId]);
 
   const resolveShortcutTargets = useCallback((): ShortcutTarget[] => {
     const current = stateRef.current;
@@ -6148,20 +6230,23 @@ function WorkspaceApp({
   const terminalSettingsRef = useRef(terminalSettings);
   terminalSettingsRef.current = terminalSettings;
 
-  const handleZoomIn = useCallback(() => {
-    if (activeRemoteHostRef.current) return;
-    const nextSize = Math.min(36, terminalSettingsRef.current.fontSize + 1);
-    updateTerminalSettings({ fontSize: nextSize });
+  // A remote host's terminals keep their own text size, so zooming there leaves the local one alone.
+  const stepTerminalFontSize = useCallback((delta: 1 | -1) => {
+    const { fontSize } = terminalSettingsRef.current;
+    if (activeRemoteHostRef.current) {
+      saveRemoteTerminalFontSize((loadRemoteTerminalFontSize() ?? fontSize) + delta);
+      return;
+    }
+    updateTerminalSettings({ fontSize: clampTerminalFontSize(fontSize + delta) });
   }, [updateTerminalSettings]);
-
-  const handleZoomOut = useCallback(() => {
-    if (activeRemoteHostRef.current) return;
-    const nextSize = Math.max(10, terminalSettingsRef.current.fontSize - 1);
-    updateTerminalSettings({ fontSize: nextSize });
-  }, [updateTerminalSettings]);
+  const handleZoomIn = useCallback(() => stepTerminalFontSize(1), [stepTerminalFontSize]);
+  const handleZoomOut = useCallback(() => stepTerminalFontSize(-1), [stepTerminalFontSize]);
 
   const handleZoomReset = useCallback(() => {
-    if (activeRemoteHostRef.current) return;
+    if (activeRemoteHostRef.current) {
+      saveRemoteTerminalFontSize(null);
+      return;
+    }
     updateTerminalSettings({ fontSize: null });
   }, [updateTerminalSettings]);
 
@@ -6869,6 +6954,20 @@ function WorkspaceApp({
     },
     [dropQueuedSelection, duplicateBrowserTab, reportRuntimeError],
   );
+  /** A terminal tab duplicates as a new shell in its focused pane's directory, under the same user-set name. */
+  const handleDuplicateActiveTab = useCallback(() => {
+    if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
+    const { layout } = stateRef.current;
+    const activeTab = layout.tabs.find((tab) => tab.id === layout.activeTabId);
+    if (!activeTab) return;
+    if (activeTab.kind === "browser") {
+      handleDuplicateBrowserTab(activeTab.id);
+    } else if (isTerminalTab(activeTab)) {
+      handleAddTerminalTab(undefined, undefined, undefined, { ...focusedDirectory(), customLabel: activeTab.customLabel });
+    } else {
+      toast.warning("Only terminal and browser tabs can be duplicated.");
+    }
+  }, [focusedDirectory, handleAddTerminalTab, handleDuplicateBrowserTab]);
   const handleNavigateBrowserTab = useCallback(
     (tabId: string, url: string, browserId?: string) => {
       void navigateBrowserTab(tabId, url, browserId).catch(reportRuntimeError);
@@ -8353,12 +8452,17 @@ function WorkspaceApp({
           "sidebar.left.toggle": toggleSidebar,
           "settings.toggle": handleToggleSettings,
           "notifications.toggle": handleRevealSupervisor,
+          "zoom.in": handleZoomIn,
+          "zoom.out": handleZoomOut,
+          "zoom.reset": handleZoomReset,
         };
       }
       return {
         // Browser mode answers these chords (or the user's rebinding) on the Maho tabs, the same
         // as the page-focused native path and the menu: new tab, close tab, command bar.
         "tab.newTerminal": inLayoutMode("tab-new-browser", handleAddTerminalTab),
+        "tab.newTerminalAtCwd": inLayoutMode("tab-new-terminal", handleAddTerminalTabAtCwd),
+        "tab.duplicate": inLayoutMode("tab-duplicate", handleDuplicateActiveTab),
         "tab.newChat": chatLaunchAvailable ? handleNewChatShortcut : undefined,
         "tab.newBrowser": () => {
           if (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
@@ -8392,6 +8496,8 @@ function WorkspaceApp({
         // the terminal-first Alt+PageUp/PageDown, or a user rebinding.
         "tab.next": inLayoutMode("tab-cycle-next", () => handleCycleTab(1)),
         "tab.previous": inLayoutMode("tab-cycle-previous", () => handleCycleTab(-1)),
+        "tab.moveLeft": inLayoutMode("tab-move", () => handleMoveActiveTab(-1)),
+        "tab.moveRight": inLayoutMode("tab-move", () => handleMoveActiveTab(1)),
         "tab.select1": inLayoutMode("tab-select-1", () => handleSelectTerminalTabByIndex(0)),
         "tab.select2": inLayoutMode("tab-select-2", () => handleSelectTerminalTabByIndex(1)),
         "tab.select3": inLayoutMode("tab-select-3", () => handleSelectTerminalTabByIndex(2)),
@@ -8420,8 +8526,14 @@ function WorkspaceApp({
         "terminal.focusRight": browserShortcutsActive ? undefined : () => handleDirectionalPaneFocus("right"),
         "terminal.focusUp": browserShortcutsActive ? undefined : () => handleDirectionalPaneFocus("up"),
         "terminal.focusDown": browserShortcutsActive ? undefined : () => handleDirectionalPaneFocus("down"),
+        "terminal.resizeLeft": inLayoutMode("pane-resize", () => handleResizeActivePane("left")),
+        "terminal.resizeRight": inLayoutMode("pane-resize", () => handleResizeActivePane("right")),
+        "terminal.resizeUp": inLayoutMode("pane-resize", () => handleResizeActivePane("up")),
+        "terminal.resizeDown": inLayoutMode("pane-resize", () => handleResizeActivePane("down")),
         "terminal.search": browserShortcutsActive ? undefined : handleOpenTerminalSearch,
         "terminal.copyMode": browserShortcutsActive ? undefined : handleToggleTerminalCopyMode,
+        "terminal.previousPrompt": browserShortcutsActive ? undefined : () => handleJumpToPrompt(-1),
+        "terminal.nextPrompt": browserShortcutsActive ? undefined : () => handleJumpToPrompt(1),
         "terminal.restart": browserShortcutsActive ? undefined : restartFocusedPane,
         "pane.toggleChatView": browserShortcutsActive ? undefined : handleToggleActivePaneChatView,
         "sidebar.left.toggle": toggleSidebar,
@@ -8448,20 +8560,25 @@ function WorkspaceApp({
       createBrowserTab,
       dropQueuedSelection,
       handleAddTerminalTab,
+      handleAddTerminalTabAtCwd,
+      handleDuplicateActiveTab,
       chatLaunchAvailable,
       handleNewChatShortcut,
       handleCloseActiveSurface,
       handleCyclePaneFocus,
       handleDirectionalPaneFocus,
+      handleResizeActivePane,
       browserShortcutsActive,
       shortcutBrowserId,
       handleCycleTab,
+      handleMoveActiveTab,
       handleOpenAddProject,
       handleOpenCommandPalette,
       handleNewWindow,
       isNativeRuntime,
       handleOpenTerminalSearch,
       handleToggleTerminalCopyMode,
+      handleJumpToPrompt,
       handleRestartPane,
       restartFocusedPane,
       handleToggleActivePaneChatView,
@@ -9362,7 +9479,7 @@ function WorkspaceApp({
           />
         ) : activeWorktree && state.layout.tabs.length === 0 ? (
           <EmptyWorkspaceView
-            onNewTerminal={handleAddTerminalTab}
+            onNewTerminal={() => handleAddTerminalTab()}
             onNewBrowserTab={handleAddBrowserTab}
             onOpenCommandPalette={handleOpenCommandPalette}
           />
@@ -9388,7 +9505,7 @@ function WorkspaceApp({
             onResetAgentState={handleResetTabAgentState}
             onMoveTabToWindow={isNativeRuntime ? handleMoveTabToWindow : undefined}
             listOtherWindows={isNativeRuntime ? handleListOtherWindows : undefined}
-            onAddTab={handleAddTerminalTab}
+            onAddTab={handleAddTabFromMenu}
             onAddBrowserTab={handleAddBrowserTab}
             onAddRemoteBrowserTab={isNativeRuntime ? handlePickRemoteBrowserTab : undefined}
             onOpenSettings={handleOpenSettings}

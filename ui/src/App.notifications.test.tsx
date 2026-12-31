@@ -761,6 +761,27 @@ describe("App notification & attention wiring", () => {
     });
   });
 
+  it("keeps reporting the session in front of the user as observed once its shell has ended", async () => {
+    native.isTauriRuntime.mockReturnValue(true);
+    const original = storeSpy.getMockImplementation();
+    storeSpy.mockImplementation((options: { workspaceId: string }) => {
+      const store = original(options);
+      const ended = {
+        ...store.state.sessions["sess-1"],
+        backendSessionId: null,
+        lastBackendSessionId: "backend-sess-1",
+        lifecycle: "exited",
+      };
+      return { ...store, state: { ...store.state, sessions: { ...store.state.sessions, "sess-1": ended } } };
+    });
+
+    await act(async () => { render(<App />); });
+
+    expect(native.observeAttention).toHaveBeenLastCalledWith(
+      expect.objectContaining({ activeSessionRef: "local:backend-sess-1" }),
+    );
+  });
+
   it("starts DAG subscriptions when the registered project list is remote-only", async () => {
     const dagBridge = await import("./lib/tauri");
     const pairedWorkspace = `daemon:${"a".repeat(64)}`;

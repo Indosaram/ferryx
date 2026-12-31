@@ -34,7 +34,8 @@ import {
   useThemeBackgroundStoreVersion,
 } from "../../lib/themeBackgroundStore";
 import { getSystemAccent, subscribeSystemAccent } from "../../lib/settingsRuntimeBridge";
-import { isTauriRuntime, saveSupervisorTranscriptFile } from "../../lib/tauri";
+import { downloadText } from "../../lib/downloadText";
+import { isTauriRuntime } from "../../lib/tauri";
 import { plainError, type PlainError } from "../../lib/userFacingError";
 import { ErrorNote } from "../ui/ErrorNote";
 import {
@@ -237,21 +238,6 @@ function FieldErrors({ errors }: { errors: ThemeValidationError[] }) {
       ))}
     </ul>
   ) : null;
-}
-
-async function downloadText(fileName: string, text: string, type: string) {
-  if (isTauriRuntime()) return saveSupervisorTranscriptFile(fileName, text);
-  const url = URL.createObjectURL(new Blob([text], { type }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = fileName;
-  document.body.appendChild(link);
-  try {
-    link.click();
-  } finally {
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
-  }
 }
 
 export function ThemeLibrary({

@@ -73,6 +73,7 @@ import type {
   NativeTerminalAgentStatePayload,
   NativeTerminalBellPayload,
   NativeTerminalScrollbarPayload,
+  ExitReason,
   NativeTerminalTitlePayload,
   NotificationBadgeResult,
   PreparedLocalSplit,
@@ -187,6 +188,15 @@ export type TerminalPreferences = {
   defaultShell?: string | null;
   scrollback?: number;
   scrollbackCompression?: boolean;
+  cursorBlink?: boolean;
+  ligatures?: boolean;
+  /** Logical pixels left and right of the grid. */
+  windowPaddingX?: number;
+  windowPaddingY?: number;
+  /** Opacity of the default background, 0 to 1. */
+  backgroundOpacity?: number;
+  /** Keys in the user's Ghostty config that Ferryx cannot honor. */
+  unsupportedGhosttyKeys?: string[];
 };
 
 type WorktreeStatusRequest = {
@@ -273,6 +283,7 @@ export type RecoveryAuthorityEvidence = {
   status: "running" | "affirmative_exit" | "owner_unavailable" | "unconfirmed" | string;
   exitCode?: number | null;
   exitReason?: string | null;
+  processExitReason?: ExitReason | null;
   incarnation?: string | null;
   daemonEpoch?: string | null;
   isPairedProxy?: boolean | null;
@@ -515,6 +526,15 @@ export type TerminalOverrides = {
   shell?: string | null;
   scrollback?: number | null;
   scrollbackCompression?: boolean | null;
+  scrollOnOutput?: boolean;
+  cursorStyle?: string | null;
+  cursorBlink?: boolean | null;
+  ligatures?: boolean | null;
+  backgroundOpacity?: number | null;
+  /** Logical pixels on every side of the grid. */
+  padding?: number | null;
+  /** Environment variables of the terminal profile in use, for new local shells. */
+  env?: Readonly<Record<string, string>>;
 };
 
 export type TerminalOverridesRequest = TerminalOverrides;
@@ -1569,7 +1589,9 @@ export type NativeTerminalScrollBehavior =
   | { type: "top" }
   | { type: "bottom" }
   | { type: "delta"; rows: number }
-  | { type: "row"; offset: number };
+  | { type: "row"; offset: number }
+  /** Jump this many shell prompts (OSC 133); negative is towards older ones. */
+  | { type: "prompt"; delta: number };
 
 export async function scrollNativeTerminal(
   sessionId: string,
@@ -2258,6 +2280,18 @@ export async function pickNotificationAudio(): Promise<import('./types').PickedA
 
 export async function getNotificationDiagnostics(): Promise<NotificationDiagnostics> {
   return invokeCommand<NotificationDiagnostics>('cmd_notification_diagnostics');
+}
+
+export type DiagnosticBundle = {
+  /** The redacted zip that was written. */
+  path: string;
+  /** Folder with the original, unredacted logs. */
+  logsDir: string;
+};
+
+/** Writes one redacted zip with logs, session state and settings into the Downloads folder. */
+export async function exportDiagnostics(): Promise<DiagnosticBundle> {
+  return invokeCommand<DiagnosticBundle>("cmd_diagnostics_export");
 }
 
 export async function saveSession(session: import('./types').PersistedWorkspaceSession): Promise<void> {

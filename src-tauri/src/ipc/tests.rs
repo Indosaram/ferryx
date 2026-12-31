@@ -1329,6 +1329,9 @@ async fn remote_terminal_spawn_admits_only_agent_resume_as_explicit_startup() {
         TerminalStartup::SetupCommand {
             command: "npm ci".into(),
         },
+        TerminalStartup::Shell {
+            env: [("EDITOR".to_string(), "vim".to_string())].into(),
+        },
         TerminalStartup::PairedDaemon {
             host_id: "host".into(),
             remote_workspace_id: "remote-ws".into(),
@@ -4497,6 +4500,10 @@ async fn hidden_native_pane_receives_its_exit_code_through_the_control_stream() 
         .expect("exit timeout")
         .expect("exit event");
     assert_eq!(exited.exit_code, Some(7));
+    assert_eq!(
+        exited.exit_reason,
+        Some(crate::terminal::ExitReason::NormalExit)
+    );
     assert_eq!(exited.incarnation, spawned.session.incarnation);
     assert!(
         frames.try_recv().is_err(),

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -253,6 +253,19 @@ impl TerminalThemeColors {
     }
 }
 
+/// Whether app windows can show what is behind them. Tauri creates transparent windows on macOS
+/// only, so everywhere else the terminal background stays opaque.
+pub const BACKGROUND_OPACITY_SUPPORTED: bool = cfg!(target_os = "macos");
+
+/// Whether the glyph rasterizer shapes a run of characters. The Windows one draws them one by one.
+pub const LIGATURES_SUPPORTED: bool = cfg!(not(target_os = "windows"));
+
+const DEFAULT_BACKGROUND_OPACITY: f32 = 1.0;
+
+fn default_background_opacity() -> f32 {
+    DEFAULT_BACKGROUND_OPACITY
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GhosttyTerminalConfig {
     pub font_family: Option<String>,
@@ -269,6 +282,15 @@ pub struct GhosttyTerminalConfig {
     pub theme_name: Option<String>,
     pub scrollback_limit: Option<usize>,
     pub scrollback_compression: Option<bool>,
+    pub cursor_blink: Option<bool>,
+    pub ligatures: Option<bool>,
+    pub window_padding_x: Option<u32>,
+    pub window_padding_y: Option<u32>,
+    pub background_opacity: Option<f32>,
+    /// Files named by `config-file`. Only the Ghostty CLI merges them.
+    pub config_files: Vec<String>,
+    /// Keys with a value Ferryx cannot honor, sorted.
+    pub unsupported_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -312,6 +334,25 @@ pub struct TerminalPreferences {
     /// Compress idle scrollback in memory (Ghostty `scrollback-compression`).
     #[serde(default = "default_scrollback_compression")]
     pub scrollback_compression: bool,
+    /// Return a scrolled-up viewport to the bottom on new output. Off keeps the reader's place.
+    #[serde(default)]
+    pub scroll_on_output: bool,
+    #[serde(default)]
+    pub cursor_blink: bool,
+    /// Join operator runs such as `=>` into the font's ligatures.
+    #[serde(default)]
+    pub ligatures: bool,
+    /// Space left and right of the grid in logical pixels. The UI insets the native surface by it.
+    #[serde(default)]
+    pub window_padding_x: u32,
+    #[serde(default)]
+    pub window_padding_y: u32,
+    /// Opacity of the default background, 0 to 1.
+    #[serde(default = "default_background_opacity")]
+    pub background_opacity: f32,
+    /// Keys set in the user's Ghostty config that Ferryx cannot honor; the settings warn about them.
+    #[serde(default)]
+    pub unsupported_ghostty_keys: Vec<String>,
 }
 
 impl TerminalPreferences {
@@ -328,6 +369,13 @@ impl TerminalPreferences {
             default_shell: None,
             scrollback: DEFAULT_SCROLLBACK_LINES,
             scrollback_compression: DEFAULT_SCROLLBACK_COMPRESSION,
+            scroll_on_output: false,
+            cursor_blink: false,
+            ligatures: false,
+            window_padding_x: 0,
+            window_padding_y: 0,
+            background_opacity: DEFAULT_BACKGROUND_OPACITY,
+            unsupported_ghostty_keys: Vec::new(),
         }
     }
 
@@ -415,6 +463,15 @@ impl TerminalPreferences {
             scrollback_compression: config
                 .scrollback_compression
                 .unwrap_or(DEFAULT_SCROLLBACK_COMPRESSION),
+            scroll_on_output: false,
+            cursor_blink: config.cursor_blink.unwrap_or(false),
+            ligatures: config.ligatures.unwrap_or(false),
+            window_padding_x: config.window_padding_x.unwrap_or(0),
+            window_padding_y: config.window_padding_y.unwrap_or(0),
+            background_opacity: config
+                .background_opacity
+                .unwrap_or(DEFAULT_BACKGROUND_OPACITY),
+            unsupported_ghostty_keys: config.unsupported_keys,
         }
     }
 }
@@ -440,6 +497,31 @@ fn normalize_color(color: &str) -> String {
     }
 }
 
+/// Splits one `font-feature` entry (`-calt`, `liga=0`, `"ss01" on`) into its tag and state.
+fn parse_font_feature(feature: &str) -> (&str, bool) {
+    let feature = feature.trim();
+    let (tag, enabled) = if let Some(tag) = feature.strip_prefix('-') {
+        (tag, false)
+    } else if let Some((tag, value)) = feature.split_once(['=', ' ']) {
+        (tag, !matches!(value.trim(), "0" | "off"))
+    } else {
+        (feature, true)
+    };
+    (
+        tag.trim_start_matches('+').trim_matches(['"', '\'']),
+        enabled,
+    )
+}
+
+/// Parses `window-padding-x`/`-y`: one value for both sides, or `first,second`. The flag is false
+/// when the sides differ, which the surface inset cannot express.
+fn parse_window_padding(value: &str) -> Option<(u32, bool)> {
+    let mut sides = value.split(',').map(|side| side.trim().parse::<u32>().ok());
+    let first = sides.next()??;
+    let second = sides.next().unwrap_or(Some(first))?;
+    Some((first, first == second))
+}
+
 pub fn parse_ghostty_config(input: &str) -> Result<GhosttyTerminalConfig, GhosttyConfigError> {
     let mut font_families: Vec<String> = Vec::new();
     let mut font_size: Option<f32> = None;
@@ -455,6 +537,13 @@ pub fn parse_ghostty_config(input: &str) -> Result<GhosttyTerminalConfig, Ghostt
     let mut theme_name: Option<String> = None;
     let mut scrollback_limit: Option<usize> = None;
     let mut scrollback_compression: Option<bool> = None;
+    let mut cursor_blink: Option<bool> = None;
+    let mut ligatures: Option<bool> = None;
+    let mut window_padding_x: Option<u32> = None;
+    let mut window_padding_y: Option<u32> = None;
+    let mut background_opacity: Option<f32> = None;
+    let mut config_files: Vec<String> = Vec::new();
+    let mut unsupported_keys: BTreeSet<String> = BTreeSet::new();
 
     for (index, raw_line) in input.lines().enumerate() {
         let line_number = index + 1;
@@ -512,7 +601,79 @@ pub fn parse_ghostty_config(input: &str) -> Result<GhosttyTerminalConfig, Ghostt
             "cursor-style" => {
                 let cleaned = unquote(value).trim();
                 if !cleaned.is_empty() {
+                    if matches!(cleaned, "block" | "bar" | "underline") {
+                        unsupported_keys.remove(key);
+                    } else {
+                        unsupported_keys.insert(key.to_string());
+                    }
                     cursor_style = Some(cleaned.to_string());
+                }
+            }
+            "cursor-style-blink" => {
+                cursor_blink = match unquote(value).trim() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+            }
+            "font-feature" => {
+                let cleaned = unquote(value).trim();
+                if cleaned.is_empty() {
+                    ligatures = None;
+                    unsupported_keys.remove(key);
+                    continue;
+                }
+                for feature in cleaned.split(',') {
+                    match parse_font_feature(feature) {
+                        ("calt" | "liga" | "clig", enabled) => {
+                            ligatures = Some(enabled);
+                            if enabled && !LIGATURES_SUPPORTED {
+                                unsupported_keys.insert(key.to_string());
+                            }
+                        }
+                        // Discretionary ligatures are never on.
+                        ("dlig", false) => {}
+                        _ => {
+                            unsupported_keys.insert(key.to_string());
+                        }
+                    }
+                }
+            }
+            "window-padding-x" | "window-padding-y" => {
+                let padding = parse_window_padding(unquote(value));
+                if padding.is_some_and(|(_, symmetric)| !symmetric) {
+                    unsupported_keys.insert(key.to_string());
+                } else {
+                    unsupported_keys.remove(key);
+                }
+                let target = if key == "window-padding-x" {
+                    &mut window_padding_x
+                } else {
+                    &mut window_padding_y
+                };
+                *target = padding.map(|(size, _)| size);
+            }
+            "background-opacity" => {
+                background_opacity = unquote(value)
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|opacity| opacity.is_finite())
+                    .map(|opacity| opacity.clamp(0.0, 1.0));
+                if !BACKGROUND_OPACITY_SUPPORTED
+                    && background_opacity.is_some_and(|opacity| opacity < 1.0)
+                {
+                    unsupported_keys.insert(key.to_string());
+                } else {
+                    unsupported_keys.remove(key);
+                }
+            }
+            "config-file" => {
+                let cleaned = unquote(value).trim();
+                if cleaned.is_empty() {
+                    config_files.clear();
+                } else {
+                    config_files.push(cleaned.to_string());
                 }
             }
             "cursor-color" => {
@@ -590,7 +751,13 @@ pub fn parse_ghostty_config(input: &str) -> Result<GhosttyTerminalConfig, Ghostt
                     }
                 }
             }
-            _ => {}
+            // An empty value restores Ghostty's default, so there is nothing to honor.
+            _ if unquote(value).trim().is_empty() => {
+                unsupported_keys.remove(key);
+            }
+            _ => {
+                unsupported_keys.insert(key.to_string());
+            }
         }
     }
 
@@ -619,6 +786,13 @@ pub fn parse_ghostty_config(input: &str) -> Result<GhosttyTerminalConfig, Ghostt
         theme_name,
         scrollback_limit,
         scrollback_compression,
+        cursor_blink,
+        ligatures,
+        window_padding_x,
+        window_padding_y,
+        background_opacity,
+        config_files,
+        unsupported_keys: unsupported_keys.into_iter().collect(),
     })
 }
 
@@ -881,9 +1055,41 @@ fn try_load_from_ghostty_cli(appearance: TerminalAppearance) -> Option<GhosttyTe
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
-    parse_ghostty_config(&text)
-        .ok()
-        .map(|config| resolve_theme(config, appearance))
+    parse_ghostty_config(&text).ok().map(|mut config| {
+        // The dump also lists what Ghostty itself adds, such as its default keybinds; warn only
+        // about keys the user wrote.
+        let roots = GhosttyEnvRoots::from_env();
+        config.unsupported_keys =
+            unsupported_keys_in_files(ghostty_config_candidates(), roots.home.as_deref());
+        resolve_theme(config, appearance)
+    })
+}
+
+/// Unsupported keys across `paths` and the files their `config-file` entries include, sorted.
+fn unsupported_keys_in_files(mut paths: Vec<PathBuf>, home: Option<&Path>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut keys = BTreeSet::new();
+    while let Some(path) = paths.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let Some(config) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|contents| parse_ghostty_config(&contents).ok())
+        else {
+            continue;
+        };
+        for include in &config.config_files {
+            // A leading `?` marks an include that may be missing.
+            let include = unquote(include.trim_start_matches('?'));
+            paths.push(match (include.strip_prefix("~/"), home) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => path.parent().unwrap_or(Path::new("")).join(include),
+            });
+        }
+        keys.extend(config.unsupported_keys);
+    }
+    keys.into_iter().collect()
 }
 
 pub fn load_terminal_preferences_from_path(path: &Path) -> TerminalPreferences {
@@ -897,11 +1103,18 @@ pub fn load_terminal_preferences_from_path_for(
 ) -> TerminalPreferences {
     match fs::read_to_string(path) {
         Ok(contents) => match parse_ghostty_config(&contents) {
-            Ok(config) => imported_for(
-                resolve_theme(config, appearance),
-                path.to_path_buf(),
-                appearance,
-            ),
+            Ok(mut config) => {
+                // Only the Ghostty CLI merges included files.
+                if !config.config_files.is_empty() {
+                    config.unsupported_keys.push("config-file".to_string());
+                    config.unsupported_keys.sort();
+                }
+                imported_for(
+                    resolve_theme(config, appearance),
+                    path.to_path_buf(),
+                    appearance,
+                )
+            }
             Err(_) => defaults_for(
                 TerminalPreferencesStatus::Malformed,
                 Some(path.to_path_buf()),
@@ -1033,6 +1246,16 @@ pub struct TerminalPreferenceOverrides {
     pub shell: Option<String>,
     pub scrollback: Option<usize>,
     pub scrollback_compression: Option<bool>,
+    pub scroll_on_output: Option<bool>,
+    pub cursor_style: Option<String>,
+    pub cursor_blink: Option<bool>,
+    pub ligatures: Option<bool>,
+    pub background_opacity: Option<f32>,
+    /// Space on every side of the grid in logical pixels, applied to both axes.
+    pub padding: Option<u32>,
+    /// Environment variables of the terminal profile in use, set on every new local shell. Read
+    /// with [`terminal_shell_env`]; never part of [`TerminalPreferences`], which reaches the UI.
+    pub env: BTreeMap<String, String>,
 }
 
 struct PreferenceCache {
@@ -1095,6 +1318,29 @@ pub fn apply_terminal_preference_overrides(
     }
     if let Some(compression) = overrides.scrollback_compression {
         effective.scrollback_compression = compression;
+    }
+    if let Some(scroll_on_output) = overrides.scroll_on_output {
+        effective.scroll_on_output = scroll_on_output;
+    }
+    if let Some(cursor_style) = overrides
+        .cursor_style
+        .as_deref()
+        .filter(|style| matches!(*style, "block" | "bar" | "underline"))
+    {
+        effective.cursor_style = cursor_style.to_string();
+    }
+    if let Some(cursor_blink) = overrides.cursor_blink {
+        effective.cursor_blink = cursor_blink;
+    }
+    if let Some(ligatures) = overrides.ligatures {
+        effective.ligatures = ligatures;
+    }
+    if let Some(opacity) = overrides.background_opacity.filter(|o| o.is_finite()) {
+        effective.background_opacity = opacity.clamp(0.0, 1.0);
+    }
+    if let Some(padding) = overrides.padding.filter(|padding| *padding <= 64) {
+        effective.window_padding_x = padding;
+        effective.window_padding_y = padding;
     }
     effective
 }
@@ -1193,6 +1439,14 @@ pub fn cached_imported_terminal_preferences() -> Arc<TerminalPreferences> {
         )
     });
     Arc::clone(&cache.imported)
+}
+
+/// The environment variables the terminal profile in use sets on a new local shell.
+pub fn terminal_shell_env() -> BTreeMap<String, String> {
+    cache_guard()
+        .as_ref()
+        .map(|cache| cache.overrides.env.clone())
+        .unwrap_or_default()
 }
 
 /// Re-reads the Ghostty configuration, preserving the active local overrides and appearance.
@@ -1456,6 +1710,20 @@ mod tests {
     }
 
     #[test]
+    fn the_profile_environment_survives_a_reload_and_ends_with_the_profile() {
+        let _lock = cache_test_lock();
+        let env: BTreeMap<String, String> = [("EDITOR".to_string(), "vim".to_string())].into();
+        set_terminal_preference_overrides(TerminalPreferenceOverrides {
+            env: env.clone(),
+            ..Default::default()
+        });
+        reload_terminal_preferences();
+        assert_eq!(terminal_shell_env(), env);
+        set_terminal_preference_overrides(TerminalPreferenceOverrides::default());
+        assert!(terminal_shell_env().is_empty());
+    }
+
+    #[test]
     fn test_empty_font_family_resets_list() {
         let config_str =
             "font-family = \"MesloLGS NF\"\nfont-family =\nfont-family = \"Fira Code\"";
@@ -1688,6 +1956,67 @@ scrollback-limit-lines = 25000
             &TerminalPreferenceOverrides::default(),
         );
         assert!(!followed.scrollback_compression);
+    }
+
+    #[test]
+    fn output_moves_a_scrolled_up_viewport_only_with_the_local_override() {
+        let imported = TerminalPreferences::imported(
+            parse_ghostty_config("font-size = 14\n").expect("parse config"),
+            PathBuf::from("/tmp/config"),
+        );
+        assert!(!imported.scroll_on_output);
+        let overridden = apply_terminal_preference_overrides(
+            &imported,
+            &TerminalPreferenceOverrides {
+                scroll_on_output: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(overridden.scroll_on_output);
+    }
+
+    #[test]
+    fn appearance_overrides_reach_effective_preferences_and_warning_survives() {
+        let config =
+            parse_ghostty_config("font-size = 14\ncursor-style = beam\nwindow-padding-x = 4,8\n")
+                .expect("parse config");
+        let imported = TerminalPreferences::imported(config, PathBuf::from("/tmp/config"));
+        assert_eq!(
+            imported.unsupported_ghostty_keys,
+            vec!["cursor-style", "window-padding-x"]
+        );
+
+        let overrides = TerminalPreferenceOverrides {
+            cursor_style: Some("bar".to_string()),
+            cursor_blink: Some(true),
+            ligatures: Some(true),
+            padding: Some(12),
+            background_opacity: Some(0.75),
+            ..Default::default()
+        };
+        let effective = apply_terminal_preference_overrides(&imported, &overrides);
+        assert_eq!(effective.cursor_style, "bar");
+        assert!(effective.cursor_blink);
+        assert!(effective.ligatures);
+        assert_eq!(effective.window_padding_x, 12);
+        assert_eq!(effective.window_padding_y, 12);
+        assert!((effective.background_opacity - 0.75).abs() < f32::EPSILON);
+        assert_eq!(
+            effective.unsupported_ghostty_keys,
+            vec!["cursor-style", "window-padding-x"],
+            "overrides must not hide the unhonored-key warning"
+        );
+
+        // Out-of-range padding is refused instead of shrinking the grid to nothing.
+        let refused = apply_terminal_preference_overrides(
+            &imported,
+            &TerminalPreferenceOverrides {
+                padding: Some(256),
+                ..Default::default()
+            },
+        );
+        assert_eq!(refused.window_padding_x, imported.window_padding_x);
+        assert_eq!(refused.window_padding_y, imported.window_padding_y);
     }
 
     #[test]

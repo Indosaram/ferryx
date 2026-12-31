@@ -28,12 +28,26 @@ describe("DaemonConnectionBanner update pending", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("names the running version per pane and offers restart now or later", () => {
+    render(<DaemonConnectionBanner error={pendingError(2)} onRetry={vi.fn()} />);
+    expect(screen.getByTestId("daemon-update-pending-text")).toHaveTextContent(
+      "These terminals are on 2026.1013.2. 2 terminals are still on it.",
+    );
+    expect(screen.getByTestId("daemon-restart-terminals")).toHaveTextContent("Restart now");
+    fireEvent.click(screen.getByTestId("daemon-restart-later"));
+    expect(screen.getByTestId("daemon-update-pending-deferred")).toHaveTextContent(
+      "keeps running on the previous version until its terminal closes",
+    );
+    expect(screen.queryByTestId("daemon-restart-confirm")).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it("known count: confirm names n and sends Shutdown once", async () => {
     invoke.mockResolvedValueOnce({ outcome: "accepted", live: 2 });
     const onRetry = vi.fn();
     render(<DaemonConnectionBanner error={pendingError(2)} onRetry={onRetry} />);
     expect(screen.getByTestId("daemon-update-pending-text")).toHaveTextContent(
-      "Update installed; 2 terminals still running on the previous version",
+      "These terminals are on 2026.1013.2. 2 terminals are still on it.",
     );
     fireEvent.click(screen.getByTestId("daemon-restart-terminals"));
     expect(invoke).not.toHaveBeenCalled();
@@ -53,7 +67,7 @@ describe("DaemonConnectionBanner update pending", () => {
     fireEvent.click(screen.getByTestId("daemon-restart-terminals"));
     fireEvent.click(screen.getByTestId("daemon-restart-confirm"));
     await waitFor(() =>
-      expect(screen.getByTestId("daemon-update-pending-text")).toHaveTextContent("3 terminals still running"),
+      expect(screen.getByTestId("daemon-update-pending-text")).toHaveTextContent("3 terminals are still on it"),
     );
     expect(onRetry).not.toHaveBeenCalled();
     expect(invoke.mock.calls.map((call) => call[0])).toEqual([

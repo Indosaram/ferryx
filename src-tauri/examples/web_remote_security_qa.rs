@@ -107,6 +107,24 @@ async fn main() -> Result<()> {
                         next.session_id = None;
                     }
                     state.set_active_selection(next);
+                    // Per-device grants (todo 9): the QA harness pairs devices that
+                    // then attach the focused terminal; under the grant model each
+                    // paired Mirror device needs the qa-workspace granted, replacing
+                    // the retired single-desktop-selection lock. Grant it to every
+                    // currently-paired Mirror device before the driver attaches.
+                    for device in state.auth_manager.list_devices() {
+                        if device.access_scope == DeviceAccessScope::Mirror {
+                            let _ = state.device_grants.grant(
+                                ferryx_remote_gateway::remote::device_grants::DeviceGrant {
+                                    device_id: device.id.clone(),
+                                    allowed_workspaces: vec!["qa-workspace".to_string()],
+                                    allowed_sessions: None,
+                                    seeded: true,
+                                    epoch: 0,
+                                },
+                            );
+                        }
+                    }
                     output(json!({ "event": "focusChanged" }))?;
                 }
                 Command::Shutdown => break,

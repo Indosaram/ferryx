@@ -55,6 +55,7 @@ import {
   _flushSettingsRuntimeBridgeForTest,
   installSettingsRuntimeBridge,
 } from "./settingsRuntimeBridge";
+import { createTerminalProfile, setActiveTerminalProfile } from "./terminalProfiles";
 import { TERMINAL_BACKGROUND_STORAGE_KEY } from "./terminalSettings";
 import { APPEARANCE_SETTINGS_STORAGE_KEY, APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY } from "./storageKeys";
 import { loadRenderMath, PANE_CHAT_RENDER_MATH_STORAGE_KEY } from "./paneChatPreferences";
@@ -274,6 +275,27 @@ describe("coordinated runtime acceptance", () => {
     expect(cachedPalette).toEqual(paletteB);
     expect(document.documentElement.style.getPropertyValue("--terminal")).toBe(paletteB.background);
     expect(localStorage.getItem(TERMINAL_BACKGROUND_STORAGE_KEY)).toBe(paletteB.background);
+  });
+
+  it("puts the colors of the terminal profile in use over the theme's, and takes them off again", async () => {
+    desktop();
+    const doc = theme("profile-base", "dark", "#111111");
+    const palette = resolveActiveTerminalPalette(saveAppearanceSettings({ customThemes: [doc], activeCustomThemeId: doc.id }))!;
+    installSettingsRuntimeBridge();
+    await flushTerminal();
+
+    act(() => {
+      createTerminalProfile({
+        name: "Work",
+        colors: { background: "rgb(16, 20, 24)", foreground: null, cursor: "#ff880080", selectionBackground: null },
+      });
+    });
+    await flushTerminal();
+    expect(terminalIpc.setTerminalThemePalette).toHaveBeenLastCalledWith({ ...palette, background: "#101418", cursor: "#ff8800" });
+
+    act(() => setActiveTerminalProfile(null));
+    await flushTerminal();
+    expect(terminalIpc.setTerminalThemePalette).toHaveBeenLastCalledWith(palette);
   });
 
   it("unchanged focus/visibility snapshots and unrelated published changes never reapply an active custom theme", async () => {

@@ -41,11 +41,15 @@ export function canRestartPreviousTerminals(pending: DaemonUpdatePending): boole
 }
 
 export function pendingUpdateMessage(pending: DaemonUpdatePending): string {
+  const running =
+    pending.runningVersion !== null
+      ? `These terminals are on ${pending.runningVersion}.`
+      : "These terminals are on the previous version.";
   if (pending.liveSessions === null) {
-    return "Update installed. The previous version cannot be managed from this version and keeps running until its terminals close.";
+    return `Update installed. ${running} The previous version cannot be managed from this version and keeps running until its terminals close.`;
   }
   const n = pending.liveSessions;
-  return `Update installed; ${n} ${n === 1 ? "terminal" : "terminals"} still running on the previous version`;
+  return `Update installed. ${running} ${n} ${n === 1 ? "terminal is" : "terminals are"} still on it.`;
 }
 
 export function restartConfirmMessage(n: number): string {

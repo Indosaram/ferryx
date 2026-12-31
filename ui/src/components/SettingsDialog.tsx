@@ -386,6 +386,14 @@ function SettingsDialogBody({ onClose, initialSection, initialAnchor, hasActiveW
               shell={localSettings.shell}
               scrollback={localSettings.scrollback}
               scrollbackCompression={settings.scrollbackCompression}
+              copyOnSelect={localSettings.copyOnSelect}
+              scrollOnOutput={localSettings.scrollOnOutput}
+              cursorStyle={settings.cursorStyle}
+              cursorBlink={settings.cursorBlink}
+              ligatures={settings.ligatures}
+              padding={settings.paddingX}
+              backgroundOpacity={settings.backgroundOpacity}
+              unsupportedGhosttyKeys={nativePreferences.unsupportedGhosttyKeys ?? []}
               source={terminalSource}
               sourcePath={nativePreferences.sourcePath}
               onFontFamily={(fontFamily) => updateSettings({ fontFamily })}
@@ -394,6 +402,13 @@ function SettingsDialogBody({ onClose, initialSection, initialAnchor, hasActiveW
               onShell={(shell) => updateSettings({ shell })}
               onScrollback={(scrollback) => updateSettings({ scrollback })}
               onScrollbackCompression={(scrollbackCompression) => updateSettings({ scrollbackCompression })}
+              onCopyOnSelect={(copyOnSelect) => updateSettings({ copyOnSelect })}
+              onScrollOnOutput={(scrollOnOutput) => updateSettings({ scrollOnOutput })}
+              onCursorStyle={(cursorStyle) => updateSettings({ cursorStyle })}
+              onCursorBlink={(cursorBlink) => updateSettings({ cursorBlink })}
+              onLigatures={(ligatures) => updateSettings({ ligatures })}
+              onPadding={(padding) => updateSettings({ padding })}
+              onBackgroundOpacity={(backgroundOpacity) => updateSettings({ backgroundOpacity })}
               onUseImported={() => {
                 updateSettings({
                   fontFamily: null,
@@ -402,6 +417,11 @@ function SettingsDialogBody({ onClose, initialSection, initialAnchor, hasActiveW
                   shell: null,
                   scrollback: DEFAULT_TERMINAL_SETTINGS.scrollback,
                   scrollbackCompression: null,
+                  cursorStyle: null,
+                  cursorBlink: null,
+                  ligatures: null,
+                  padding: null,
+                  backgroundOpacity: null,
                 });
                 void refreshNativePreferences();
               }}

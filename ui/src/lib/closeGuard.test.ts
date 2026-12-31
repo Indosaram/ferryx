@@ -70,14 +70,14 @@ const noRunning = new Set<string>();
 const labelForTab = (tabId: string) => `label:${tabId}`;
 const context = (state: WorkspaceState, overrides: Partial<Parameters<typeof assessClose>[0]> = {}) => ({
   state,
-  confirmAlways: false,
+  confirmSinglePane: false,
   runningSessionIds: noRunning,
   labelForTab,
   ...overrides,
 });
 
 describe("assessClose", () => {
-  it("closes a single-pane tab with a live shell without confirmation by default", () => {
+  it("closes a single-pane tab with a live shell without confirmation when confirmSinglePane is disabled", () => {
     const tab = terminalTab("tab-1", "term-1");
     const state = stateWith([tab], [session({ id: "term-1", lifecycle: "running" })], {
       layoutsByTabId: { "tab-1": leafLayout("term-1") },
@@ -123,20 +123,35 @@ describe("assessClose", () => {
     expect(assessClose(context(state), { kind: "tab", tabId: "tab-1" }).decision).toBe("close");
   });
 
-  it("prompts for every close when the user enabled always-confirm", () => {
+  it("asks before a single tab or pane with a live session closes, and only then", () => {
     const tab = terminalTab("tab-1", "term-1");
-    const state = stateWith([tab], [session({ id: "term-1", lifecycle: "exited" })], {
-      layoutsByTabId: { "tab-1": leafLayout("term-1") },
-    });
+    const close = (lifecycle: TerminalSession["lifecycle"], layout: TabPaneLayout, target: Parameters<typeof assessClose>[1]) => assessClose(
+      context(stateWith([tab], [session({ id: "term-1", lifecycle }), session({ id: "term-2", lifecycle })],
+        { layoutsByTabId: { "tab-1": layout } }), { confirmSinglePane: true }),
+      target,
+    );
+    const pane = (leafId: string) => ({ kind: "pane" as const, tabId: "tab-1", leafId });
 
-    const result = assessClose(context(state, { confirmAlways: true }), { kind: "tab", tabId: "tab-1" });
+    expect(close("running", leafLayout("term-1"), { kind: "tab", tabId: "tab-1" })).toMatchObject({ decision: "confirm", liveSessions: [{ id: "term-1" }] });
+    expect(close("running", leafLayout("term-1"), pane("leaf-1"))).toMatchObject({ decision: "confirm", liveSessions: [{ id: "term-1" }] });
+    // One pane of a split names only its own session: the sibling keeps running.
+    expect(close("running", splitLayout("term-1", "term-2"), pane("leaf-2"))).toMatchObject({ decision: "confirm", liveSessions: [{ id: "term-2" }] });
 
-    expect(result.decision).toBe("confirm");
-    if (result.decision !== "confirm") throw new Error("expected confirmation");
-    expect(result.liveSessions).toEqual([]);
+    expect(close("exited", leafLayout("term-1"), { kind: "tab", tabId: "tab-1" }).decision).toBe("close");
+    expect(close("exited", splitLayout("term-1", "term-2"), pane("leaf-2")).decision).toBe("close");
   });
 
-  it("closes a single-pane tab with a running agent without confirmation when confirmAlways is disabled", () => {
+  it("counts only the closing split pane's own agent", () => {
+    const state = stateWith([terminalTab("tab-1", "term-1")], [session({ id: "term-1" }), session({ id: "term-2" })],
+      { layoutsByTabId: { "tab-1": splitLayout("term-1", "term-2") } });
+    const close = (leafId: string) => assessClose(
+      context(state, { confirmSinglePane: true, runningSessionIds: new Set(["term-1"]) }), { kind: "pane", tabId: "tab-1", leafId });
+
+    expect(close("leaf-1")).toMatchObject({ decision: "confirm", runningAgentCount: 1 });
+    expect(close("leaf-2")).toMatchObject({ decision: "confirm", runningAgentCount: 0 });
+  });
+
+  it("closes a single-pane tab with a running agent without confirmation when confirmSinglePane is disabled", () => {
     const tab = terminalTab("tab-1", "term-1");
     const state = stateWith([tab], [session({ id: "term-1" })], {
       layoutsByTabId: { "tab-1": leafLayout("term-1") },
@@ -184,7 +199,7 @@ describe("assessClose", () => {
     });
 
     const result = assessClose(
-      context(state, { confirmAlways: true, runningSessionIds: new Set(["term-1"]) }),
+      context(state, { confirmSinglePane: true, runningSessionIds: new Set(["term-1"]) }),
       { kind: "tab", tabId: "tab-1" },
     );
 
@@ -222,11 +237,11 @@ describe("assessClose", () => {
       { layoutsByTabId: { "tab-1": splitLayout("term-1", "term-2") } },
     );
 
-    // Only a single-leaf tab's pane close was ever gated; a split pane always closed directly.
+    // With the question turned off, a single pane closes directly whatever its tab holds.
     expect(assessClose(context(state), { kind: "pane", tabId: "tab-1", leafId: "leaf-2" }).decision).toBe("close");
   });
 
-  it("does not gate a split leaf on its own session", () => {
+  it("does not gate a split leaf on its own session when confirmSinglePane is disabled", () => {
     const tab = terminalTab("tab-1", "term-1");
     const state = stateWith(
       [tab],
@@ -236,7 +251,7 @@ describe("assessClose", () => {
 
     const result = assessClose(context(state), { kind: "pane", tabId: "tab-1", leafId: "leaf-2" });
 
-    // A split pane close is unconditional: the sibling keeps running and nothing is prompted.
+    // With the question turned off, the sibling keeps running and nothing is prompted.
     expect(result.decision).toBe("close");
   });
 

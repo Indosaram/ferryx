@@ -4,6 +4,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getMigratedItem, TERMINAL_SETTINGS_STORAGE_KEY } from "./storageKeys";
 import {
+  getActiveTerminalProfile,
+  updateTerminalProfile,
+  useTerminalProfiles,
+  type TerminalProfile,
+  type TerminalProfilePatch,
+} from "./terminalProfiles";
+import {
   applyTerminalOverrides,
   getTerminalPreferences,
   type TerminalPreferences,
@@ -11,6 +18,8 @@ import {
 } from "./tauri";
 
 export type TerminalRightClickAction = "context-menu" | "paste" | "copy-or-paste";
+
+export type TerminalCursorStyle = "bar" | "block" | "underline";
 
 export type TerminalSettings = {
   fontFamily: string | null;
@@ -21,6 +30,18 @@ export type TerminalSettings = {
   scrollbackCompression: boolean | null;
   shell: string | null;
   rightClickAction: TerminalRightClickAction;
+  /** Copy a mouse selection to the clipboard as soon as the button is released. */
+  copyOnSelect: boolean;
+  /** Return to the bottom on new output while scrolled up; off keeps the reader's place. */
+  scrollOnOutput: boolean;
+  /** Local appearance overrides; `null` follows Ghostty. */
+  cursorStyle: TerminalCursorStyle | null;
+  cursorBlink: boolean | null;
+  ligatures: boolean | null;
+  /** Logical pixels on every side of the grid. */
+  padding: number | null;
+  /** Opacity of the default background, 0 to 1. */
+  backgroundOpacity: number | null;
 };
 
 export type TerminalSettingSource = "local" | "ghostty" | "fallback";
@@ -31,7 +52,12 @@ export type EffectiveTerminalSettings = {
   fontSize: number;
   scrollback: number;
   scrollbackCompression: boolean;
-  cursorStyle: "bar" | "block" | "underline";
+  cursorStyle: TerminalCursorStyle;
+  cursorBlink: boolean;
+  ligatures: boolean;
+  paddingX: number;
+  paddingY: number;
+  backgroundOpacity: number;
   theme: TerminalThemeColors;
   fontFamilySource: TerminalSettingSource;
   macosOptionAsAltSource: TerminalSettingSource;
@@ -50,6 +76,13 @@ export const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
   scrollbackCompression: null,
   shell: null,
   rightClickAction: "context-menu",
+  copyOnSelect: true,
+  scrollOnOutput: false,
+  cursorStyle: null,
+  cursorBlink: null,
+  ligatures: null,
+  padding: null,
+  backgroundOpacity: null,
 };
 
 const TERMINAL_SETTINGS_EVENT = "orca:terminal-settings";
@@ -64,6 +97,9 @@ const FONT_SIZE_MIN = 10;
 const FONT_SIZE_MAX = 36;
 const SCROLLBACK_MIN = 1_000;
 const SCROLLBACK_MAX = 100_000;
+export const TERMINAL_PADDING_MAX = 64;
+/** Lowest opacity the settings offer; text over a bare desktop is unreadable below it. */
+export const TERMINAL_OPACITY_MIN = 0.2;
 
 export const DEFAULT_TERMINAL_THEME: TerminalThemeColors = {
   background: "#282c34",
@@ -149,6 +185,13 @@ export function syncTerminalBackground(background: string) {
   }
 }
 
+/** `NativeTerminalPane` insets its viewport by these, and the native surface fills that viewport. */
+export function syncTerminalPadding(x: number, y: number) {
+  if (typeof document === "undefined") return;
+  document.documentElement.style.setProperty("--terminal-padding-x", `${x}px`);
+  document.documentElement.style.setProperty("--terminal-padding-y", `${y}px`);
+}
+
 export function applyCachedTerminalBackground() {
   try {
     const background = browserStorage()?.getItem(TERMINAL_BACKGROUND_STORAGE_KEY) ?? null;
@@ -178,10 +221,7 @@ export function resolveTerminalSettings(
   const hasLocalOptionOverride = typeof local.macosOptionAsAlt === "boolean";
   const hasLocalFontSizeOverride = typeof local.fontSize === "number" && Number.isFinite(local.fontSize);
 
-  const cursorStyle: "bar" | "block" | "underline" =
-    nativePreferences.cursorStyle === "bar" || nativePreferences.cursorStyle === "underline"
-      ? nativePreferences.cursorStyle
-      : "block";
+  const cursorStyle = local.cursorStyle ?? normalizeCursorStyle(nativePreferences.cursorStyle) ?? "block";
 
   const effectiveFontSize = hasLocalFontSizeOverride
     ? local.fontSize!
@@ -196,6 +236,11 @@ export function resolveTerminalSettings(
       ? local.scrollbackCompression
       : nativePreferences.scrollbackCompression ?? true,
     cursorStyle,
+    cursorBlink: local.cursorBlink ?? nativePreferences.cursorBlink ?? false,
+    ligatures: local.ligatures ?? nativePreferences.ligatures ?? false,
+    paddingX: local.padding ?? nativePreferences.windowPaddingX ?? 0,
+    paddingY: local.padding ?? nativePreferences.windowPaddingY ?? 0,
+    backgroundOpacity: local.backgroundOpacity ?? nativePreferences.backgroundOpacity ?? 1,
     theme: nativePreferences.theme ?? DEFAULT_TERMINAL_THEME,
     fontFamilySource: localFontFamily ? "local" : ghosttyImported ? "ghostty" : "fallback",
     macosOptionAsAltSource: hasLocalOptionOverride ? "local" : ghosttyImported ? "ghostty" : "fallback",
@@ -205,7 +250,7 @@ export function resolveTerminalSettings(
 
 let globalPreferencesPromise: Promise<TerminalPreferences> | null = null;
 let lastResolvedPreferences: TerminalPreferences | null = null;
-let pushedOverrides: string | null = null;
+let pushedOverrides: { serialized: string; applied: Promise<boolean> } | null = null;
 
 export function resetTerminalPreferencesCache() {
   globalPreferencesPromise = null;
@@ -213,7 +258,27 @@ export function resetTerminalPreferencesCache() {
   pushedOverrides = null;
 }
 
-async function syncNativeOverrides(settings: TerminalSettings): Promise<void> {
+/** The settings terminals use: the shared ones with what the profile in use sets on top. */
+export function withTerminalProfile(shared: TerminalSettings, profile: TerminalProfile | null): TerminalSettings {
+  if (!profile) return shared;
+  return normalizeTerminalSettings({
+    ...shared,
+    fontFamily: profile.fontFamily ?? shared.fontFamily,
+    fontSize: profile.fontSize ?? shared.fontSize,
+    shell: profile.shell ?? shared.shell,
+  });
+}
+
+/**
+ * Hands the profile in use to the native side, which gives its font, shell and environment to
+ * every terminal it opens. Resolves `false` when the native side refused it.
+ */
+export function applyActiveTerminalProfile(): Promise<boolean> {
+  const profile = getActiveTerminalProfile();
+  return syncNativeOverrides(withTerminalProfile(loadTerminalSettings(), profile), profile);
+}
+
+function syncNativeOverrides(settings: TerminalSettings, profile: TerminalProfile | null): Promise<boolean> {
   const payload = {
     fontFamily: settings.fontFamily,
     fontSize: settings.fontSize,
@@ -222,15 +287,28 @@ async function syncNativeOverrides(settings: TerminalSettings): Promise<void> {
     // The default is "unset": let the native side keep Ghostty's own scrollback-limit.
     scrollback: settings.scrollback === DEFAULT_TERMINAL_SETTINGS.scrollback ? null : settings.scrollback,
     scrollbackCompression: settings.scrollbackCompression,
+    scrollOnOutput: settings.scrollOnOutput,
+    cursorStyle: settings.cursorStyle,
+    cursorBlink: settings.cursorBlink,
+    ligatures: settings.ligatures,
+    padding: settings.padding,
+    backgroundOpacity: settings.backgroundOpacity,
+    ...(profile && Object.keys(profile.env).length > 0 ? { env: profile.env } : {}),
   };
   const serialized = JSON.stringify(payload);
-  if (pushedOverrides === serialized) return;
-  pushedOverrides = serialized;
-  try {
-    await applyTerminalOverrides(payload);
-  } catch {
-    pushedOverrides = null;
-  }
+  if (pushedOverrides?.serialized === serialized) return pushedOverrides.applied;
+  const push = { serialized, applied: Promise.resolve(true) };
+  pushedOverrides = push;
+  push.applied = (async () => {
+    try {
+      await applyTerminalOverrides(payload);
+      return true;
+    } catch {
+      if (pushedOverrides === push) pushedOverrides = null;
+      return false;
+    }
+  })();
+  return push.applied;
 }
 
 export async function fetchCachedNativePreferences(force = false): Promise<TerminalPreferences> {
@@ -257,7 +335,12 @@ export async function fetchCachedNativePreferences(force = false): Promise<Termi
 export function useTerminalSettings(remote?: RemotePreferenceTarget) {
   const baseUrl = remote?.baseUrl;
   const token = remote?.token;
-  const [localSettings, setLocalSettings] = useState<TerminalSettings>(() => loadTerminalSettings());
+  const [sharedSettings, setSharedSettings] = useState<TerminalSettings>(() => loadTerminalSettings());
+  const { activeProfile } = useTerminalProfiles();
+  const localSettings = useMemo(
+    () => withTerminalProfile(sharedSettings, activeProfile),
+    [sharedSettings, activeProfile],
+  );
   const [resolution, setNativePreferences] = useState(() => ({
     baseUrl, token, preferences: remote ? null : lastResolvedPreferences,
   }));
@@ -284,10 +367,10 @@ export function useTerminalSettings(remote?: RemotePreferenceTarget) {
   useEffect(() => {
     const handleSettings = (event: Event) => {
       const detail = (event as CustomEvent<TerminalSettings>).detail;
-      if (detail) setLocalSettings(normalizeTerminalSettings(detail));
+      if (detail) setSharedSettings(normalizeTerminalSettings(detail));
     };
     const handleStorage = (event: StorageEvent) => {
-      if (event.key === TERMINAL_SETTINGS_STORAGE_KEY) setLocalSettings(loadTerminalSettings());
+      if (event.key === TERMINAL_SETTINGS_STORAGE_KEY) setSharedSettings(loadTerminalSettings());
     };
     window.addEventListener(TERMINAL_SETTINGS_EVENT, handleSettings);
     window.addEventListener("storage", handleStorage);
@@ -297,8 +380,23 @@ export function useTerminalSettings(remote?: RemotePreferenceTarget) {
     };
   }, []);
 
+  // Font and shell belong to the profile in use; everything else is shared by all of them.
   const updateSettings = useCallback((patch: Partial<TerminalSettings>) => {
-    setLocalSettings((current) => saveTerminalSettings({ ...current, ...patch }));
+    const profile = getActiveTerminalProfile();
+    if (!profile) {
+      setSharedSettings((current) => saveTerminalSettings({ ...current, ...patch }));
+      return;
+    }
+    const { fontFamily, fontSize, shell, ...shared } = patch;
+    const own: TerminalProfilePatch = {
+      ...(fontFamily !== undefined ? { fontFamily } : {}),
+      ...(fontSize !== undefined ? { fontSize } : {}),
+      ...(shell !== undefined ? { shell } : {}),
+    };
+    if (Object.keys(own).length > 0) updateTerminalProfile(profile.id, own);
+    if (Object.keys(shared).length > 0) {
+      setSharedSettings((current) => saveTerminalSettings({ ...current, ...shared }));
+    }
   }, []);
 
   const settings = useMemo(
@@ -307,12 +405,16 @@ export function useTerminalSettings(remote?: RemotePreferenceTarget) {
   );
 
   useEffect(() => {
-    void syncNativeOverrides(localSettings);
-  }, [localSettings]);
+    void syncNativeOverrides(localSettings, activeProfile);
+  }, [localSettings, activeProfile]);
 
   useEffect(() => {
     if (resolvedPreferences) syncTerminalBackground(settings.theme.background);
   }, [resolvedPreferences, settings.theme.background]);
+
+  useEffect(() => {
+    if (resolvedPreferences) syncTerminalPadding(settings.paddingX, settings.paddingY);
+  }, [resolvedPreferences, settings.paddingX, settings.paddingY]);
 
   return { settings, localSettings, nativePreferences, updateSettings, refreshNativePreferences };
 }
@@ -322,6 +424,10 @@ function normalizeRightClickAction(value: unknown): TerminalRightClickAction {
     return value;
   }
   return DEFAULT_TERMINAL_SETTINGS.rightClickAction;
+}
+
+function normalizeCursorStyle(value: unknown): TerminalCursorStyle | null {
+  return value === "bar" || value === "block" || value === "underline" ? value : null;
 }
 
 function normalizeTerminalSettings(settings: Partial<TerminalSettings>): TerminalSettings {
@@ -335,6 +441,21 @@ function normalizeTerminalSettings(settings: Partial<TerminalSettings>): Termina
     scrollbackCompression: typeof settings.scrollbackCompression === "boolean" ? settings.scrollbackCompression : null,
     shell: normalizeOptionalString(settings.shell),
     rightClickAction: normalizeRightClickAction(settings.rightClickAction),
+    copyOnSelect: typeof settings.copyOnSelect === "boolean"
+      ? settings.copyOnSelect
+      : DEFAULT_TERMINAL_SETTINGS.copyOnSelect,
+    scrollOnOutput: typeof settings.scrollOnOutput === "boolean"
+      ? settings.scrollOnOutput
+      : DEFAULT_TERMINAL_SETTINGS.scrollOnOutput,
+    cursorStyle: normalizeCursorStyle(settings.cursorStyle),
+    cursorBlink: typeof settings.cursorBlink === "boolean" ? settings.cursorBlink : null,
+    ligatures: typeof settings.ligatures === "boolean" ? settings.ligatures : null,
+    padding: typeof settings.padding === "number" && Number.isFinite(settings.padding)
+      ? clampInteger(settings.padding, 0, 0, TERMINAL_PADDING_MAX)
+      : null,
+    backgroundOpacity: typeof settings.backgroundOpacity === "number" && Number.isFinite(settings.backgroundOpacity)
+      ? Math.min(1, Math.max(TERMINAL_OPACITY_MIN, settings.backgroundOpacity))
+      : null,
   };
 }
 

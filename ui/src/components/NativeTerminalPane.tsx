@@ -46,6 +46,7 @@ import {
   openContextMenu,
   wasContextMenuKeyJustHandled,
   type NativeMenuEntry,
+  type NativeMenuItemSpec,
 } from "../lib/contextMenu";
 import { loadTerminalSettings } from "../lib/terminalSettings";
 import { fileManagerActionLabel } from "./WorktreeList";
@@ -72,15 +73,18 @@ import {
   onNativeTerminalScrollbar,
   setNativeTerminalScrollbarOverlay,
   setNativeTerminalAttentionFrame,
+  type NativeTerminalScrollBehavior,
 } from "../lib/tauri";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
 import { findListedProject } from "../lib/effectiveProjects";
 import { isUnadoptedPane } from "../lib/pairedPaneRebind";
 import { isOpenElsewhere, recoveryReasonCopy } from "../lib/recoveryReasonCopy";
+import { exitReasonCopy } from "../lib/exitReasonCopy";
 import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { currentWindowLabel } from "../lib/windowIdentity";
 import { decodeBase64 } from "../lib/terminalOutput";
 import { terminalEventBus } from "../lib/terminalEvents";
+import { TERMINAL_PROMPT_JUMP_EVENT, type TerminalPromptJumpEventDetail } from "../lib/terminalPromptJump";
 import { useExternalInputOwner, useNativeTerminalVisibilityState, useTerminalToastInset } from "../lib/nativeTerminalVisibility";
 import { classifyNativeTerminalAttachError } from "../lib/nativeTerminalAttachPolicy";
 import { PasteOrder } from "../lib/pasteOrder";
@@ -112,7 +116,7 @@ export {
   recordTerminalInputDrop,
   resetTerminalInputDropCountsForTest,
 };
-import type { NativeTerminalScrollbarPayload, TerminalSession } from "../lib/types";
+import type { ExitReason, NativeTerminalScrollbarPayload, TerminalSession } from "../lib/types";
 import {
   terminalLinkOpenHint,
   isMacPlatform,
@@ -165,6 +169,9 @@ export interface TerminalBounds {
 export interface TerminalPaneContextActions {
   readonly onSplitRight?: () => void;
   readonly onSplitDown?: () => void;
+  /** Agents this pane can start beside itself; a chosen row's id goes to `onRunAgent`. */
+  readonly runAgentItems?: readonly ({ kind: "item" } & NativeMenuItemSpec)[];
+  readonly onRunAgent?: (itemId: string) => void;
   readonly broadcastActive?: boolean;
   readonly onToggleBroadcast?: () => void;
   readonly isExpanded?: boolean;
@@ -203,6 +210,12 @@ export interface NativeTerminalPaneProps {
 
 /** Why the daemon stream of the attached session ended (`NativeTerminalStreamEndCause` in surface_host.rs). */
 type NativeTerminalStreamEndCause = "exited" | "daemonDisconnected";
+
+type NativeTerminalStreamEnd = {
+  cause: NativeTerminalStreamEndCause;
+  exitCode?: number | null;
+  exitReason?: ExitReason | null;
+};
 
 function toastPlainOrSpecificError(
   error: unknown,
@@ -252,6 +265,13 @@ interface NativeTerminalReceipt {
   /** Grid size; present on bounds receipts (NativeTerminalBoundsReceipt.cols/rows). */
   readonly cols?: number;
   readonly rows?: number;
+}
+
+interface NativeTerminalMouseReceipt {
+  readonly mouseTrackingEnabled?: boolean;
+  /** This event released the left button on a selection. */
+  readonly selectionFinished?: boolean;
+  readonly receipt?: NativeTerminalReceipt;
 }
 
 interface ImeAnchor {
@@ -839,7 +859,7 @@ export function NativeTerminalPane({
   const [imeAnchor, setImeAnchor] = useState<ImeAnchor | null>(null);
   const [error, setError] = useState<PlainError | string | null>(null);
   // The last stream end of the attached session, shown until an attach succeeds again.
-  const [streamEndCause, setStreamEndCause] = useState<NativeTerminalStreamEndCause | null>(null);
+  const [streamEnd, setStreamEnd] = useState<NativeTerminalStreamEnd | null>(null);
   const overflowReportedRef = useRef(false);
   const lastOverflowReportAtRef = useRef(0);
   const lastGateLogAtRef = useRef(0);
@@ -2741,7 +2761,7 @@ export function NativeTerminalPane({
 
     void terminalInputQueue
       .enqueue(targetSessionId, generation, 64, (requestId) =>
-        invoke<{ readonly mouseTrackingEnabled?: boolean; readonly receipt?: NativeTerminalReceipt }>(
+        invoke<NativeTerminalMouseReceipt>(
           "cmd_native_terminal_mouse",
           {
             sessionId: targetSessionId,
@@ -2755,17 +2775,45 @@ export function NativeTerminalPane({
         undefined,
         { pointer: true },
       )
-      .then((receipt: { readonly mouseTrackingEnabled?: boolean; readonly receipt?: NativeTerminalReceipt } | undefined) => {
+      .then((receipt: NativeTerminalMouseReceipt | undefined) => {
         if (receipt && typeof receipt.mouseTrackingEnabled === "boolean" && targetSessionId) setSessionMouseTracking(targetSessionId, receipt.mouseTrackingEnabled);
         if (action !== "Motion") {
           updateImeAnchor(receipt?.receipt);
+        }
+        if (receipt?.selectionFinished && loadTerminalSettings().copyOnSelect) {
+          copySelectionOrInterrupt();
         }
       })
       .catch((error: unknown) => {
         if (error instanceof NativeTerminalStaleGenerationError) return;
         reportNativeTerminalIpcFailure("cmd_native_terminal_mouse", error);
       });
-  }, [remoteConnectionState, remoteGeneration, targetSessionId, visible]);
+  }, [copySelectionOrInterrupt, remoteConnectionState, remoteGeneration, targetSessionId, visible]);
+
+  const scrollViewportTo = useCallback((behavior: NativeTerminalScrollBehavior) => {
+    if (!targetSessionId || !isTauri()) return;
+    const generation = isRemoteWorkspaceId(session?.workspaceId) ? session?.remoteGeneration ?? null : null;
+    void invoke("cmd_native_terminal_scroll", {
+      sessionId: targetSessionId,
+      behavior,
+      ...(generation != null ? { generation } : {}),
+    })
+      .then(refreshScrollbar)
+      .catch((error: unknown) => {
+        reportNativeTerminalIpcFailure("cmd_native_terminal_scroll", error);
+        refreshScrollbar();
+      });
+  }, [refreshScrollbar, session?.remoteGeneration, session?.workspaceId, targetSessionId]);
+
+  useEffect(() => {
+    if (!visible || !paneIdentity) return;
+    const onJump = (event: Event) => {
+      const detail = (event as CustomEvent<TerminalPromptJumpEventDetail>).detail;
+      if (detail?.sessionId === paneIdentity) scrollViewportTo({ type: "prompt", delta: detail.delta });
+    };
+    window.addEventListener(TERMINAL_PROMPT_JUMP_EVENT, onJump);
+    return () => window.removeEventListener(TERMINAL_PROMPT_JUMP_EVENT, onJump);
+  }, [paneIdentity, scrollViewportTo, visible]);
 
   const scrollToTrackPosition = useCallback((clientY: number, grabOffsetPx: number) => {
     const track = scrollbarTrackRef.current;
@@ -2788,19 +2836,8 @@ export function NativeTerminalPane({
     const next = { ...metrics, offset };
     scrollbarRef.current = next;
     setScrollbar(next);
-
-    const generation = isRemoteWorkspaceId(session?.workspaceId) ? session?.remoteGeneration ?? null : null;
-    void invoke("cmd_native_terminal_scroll", {
-      sessionId: targetSessionId,
-      behavior: { type: "row", offset },
-      ...(generation != null ? { generation } : {}),
-    })
-      .then(refreshScrollbar)
-      .catch((error: unknown) => {
-        reportNativeTerminalIpcFailure("cmd_native_terminal_scroll", error);
-        refreshScrollbar();
-      });
-  }, [refreshScrollbar, targetSessionId]);
+    scrollViewportTo({ type: "row", offset });
+  }, [scrollViewportTo, targetSessionId]);
 
   // Scrollbar drags fire a pointermove per input event; coalesce them to one scroll IPC per
   // animation frame carrying only the latest position.
@@ -4152,7 +4189,7 @@ export function NativeTerminalPane({
           settleAttachPending(targetSessionId, true);
           forceReattachOnWake = false;
           pendingConnectedWake = false;
-          setStreamEndCause(null);
+          setStreamEnd(null);
           cancelRetry();
           if (capturedAttachTuple) {
             void appendNativeRecoveryEvent({
@@ -4421,11 +4458,11 @@ export function NativeTerminalPane({
     let streamRegistration: Promise<void> | null = null;
     ensureStreamListenerRef.current = () => {
       if (streamRegistration) return streamRegistration;
-      streamRegistration = listen<{ sessionId: string; cause: NativeTerminalStreamEndCause }>("native_terminal_stream_ended", (event) => {
+      streamRegistration = listen<NativeTerminalStreamEnd & { sessionId: string }>("native_terminal_stream_ended", (event) => {
       if (!isSubscribed || event.payload.sessionId !== targetSessionId) return;
       // Shown before the reattach below runs: a killed daemon and an exited shell both end the
       // stream, and only the cause tells the user which one happened.
-      setStreamEndCause(event.payload.cause);
+      setStreamEnd(event.payload);
       streamRecoveryRequested = true;
       if (streamRecoveryPending) return;
       const streamOwner = attachmentOwnerRef.current;
@@ -4896,6 +4933,12 @@ export function NativeTerminalPane({
       };
 
       items.push({ kind: "separator" });
+      const runAgentItems = paneContextActions?.runAgentItems ?? [];
+      const onRunAgent = paneContextActions?.onRunAgent;
+      if (runAgentItems.length > 0 && onRunAgent) {
+        items.push({ kind: "submenu", label: "Run Agent Here", items: [...runAgentItems] });
+        for (const { id } of runAgentItems) actions[id] = () => onRunAgent(id);
+      }
       if (paneContextActions?.onSplitRight) {
         items.push({
           kind: "item",
@@ -5291,7 +5334,7 @@ export function NativeTerminalPane({
         ref={viewportRef}
         data-testid="native-terminal-viewport"
         data-frontend-session-id={sessionId}
-        className="absolute inset-0"
+        className="absolute inset-x-[var(--terminal-padding-x,0px)] inset-y-[var(--terminal-padding-y,0px)]"
         style={{ margin: toastInset }}
       >
         <textarea
@@ -5625,23 +5668,23 @@ export function NativeTerminalPane({
         ) : null}
       </div>
       {copyMode.active ? <TerminalCopyModeBadge /> : null}
-      {streamEndCause ? (
+      {streamEnd ? (
         <div
           role="status"
           data-testid="native-terminal-stream-ended"
-          data-cause={streamEndCause}
+          data-cause={streamEnd.cause}
           className={cn(
             "pointer-events-none absolute bottom-3 left-3 z-50 rounded-md border border-border bg-popover px-2 py-1 text-[11px] text-muted-foreground shadow-sm",
-            streamEndCause === "daemonDisconnected" && "flex items-center gap-1.5",
+            streamEnd.cause === "daemonDisconnected" && "flex items-center gap-1.5",
           )}
         >
-          {streamEndCause === "daemonDisconnected" ? (
+          {streamEnd.cause === "daemonDisconnected" ? (
             <>
               <Loader2 aria-hidden className="size-3 shrink-0 animate-spin motion-reduce:animate-none" />
               <span>{reconnectingText()}</span>
             </>
           ) : (
-            "Terminal process exited"
+            exitReasonCopy("Terminal process", streamEnd.exitReason, streamEnd.exitCode)
           )}
         </div>
       ) : null}

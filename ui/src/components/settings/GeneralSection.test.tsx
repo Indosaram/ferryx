@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { GeneralSection, SoftwareUpdateCard } from "./GeneralSection";
+import { DiagnosticsCard, GeneralSection, SoftwareUpdateCard } from "./GeneralSection";
 
 const updater = vi.hoisted(() => ({
   applyStagedUpdate: vi.fn(),
@@ -40,9 +40,13 @@ const native = vi.hoisted(() => ({
   installCliLauncher: vi.fn(),
   getDaemonSupervisor: vi.fn(),
   setDaemonSupervisor: vi.fn(),
+  exportDiagnostics: vi.fn(),
+  revealPath: vi.fn(),
 }));
 
 vi.mock("../../lib/tauri", () => ({
+  exportDiagnostics: native.exportDiagnostics,
+  revealPath: native.revealPath,
   getCliLauncherStatus: native.getCliLauncherStatus,
   installCliLauncher: native.installCliLauncher,
   getDaemonSupervisor: native.getDaemonSupervisor,
@@ -125,6 +129,47 @@ describe("SoftwareUpdateCard externally managed installs", () => {
 
     await screen.findByText(/Updates are managed by the Microsoft Store\.|Updates are managed by your system package manager\.|Updates for this install are managed outside the app\./);
     expect(screen.queryByRole("switch", { name: "Download updates in background" })).toBeNull();
+  });
+});
+
+describe("DiagnosticsCard", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("exports one bundle per click and shows where it and the logs are", async () => {
+    const bundle = {
+      path: "/Users/test/Downloads/ferryx-diagnostics-20261231T120000Z.zip",
+      logsDir: "/Users/test/.ferryx/logs",
+    };
+    native.exportDiagnostics.mockResolvedValue(bundle);
+    native.revealPath.mockResolvedValue(undefined);
+
+    render(<DiagnosticsCard />);
+    fireEvent.click(screen.getByRole("button", { name: "Export diagnostics" }));
+
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent(bundle.path);
+    expect(status).toHaveTextContent(bundle.logsDir);
+    expect(native.exportDiagnostics).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Show in folder" }));
+    await waitFor(() => expect(native.revealPath).toHaveBeenCalledWith(bundle.path));
+  });
+
+  it("reports a failed export and lets the user try again", async () => {
+    native.exportDiagnostics.mockRejectedValue({ code: "IO_ERROR", message: "disk full" });
+
+    render(<DiagnosticsCard />);
+    fireEvent.click(screen.getByRole("button", { name: "Export diagnostics" }));
+
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("button", { name: "Export diagnostics" })).toBeEnabled();
   });
 });
 

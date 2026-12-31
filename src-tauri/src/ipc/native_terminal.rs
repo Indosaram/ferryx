@@ -3,9 +3,9 @@ use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::daemon::client::ServerLifecycle;
 use crate::daemon::DaemonClient;
-use crate::ipc::IpcError;
+use crate::ipc::{IpcError, IpcErrorCode};
 use crate::native_terminal::surface_host::NativeTerminalSurfaceHostState;
-use crate::native_terminal::{MouseEvent, NativeTerminalInput};
+use crate::native_terminal::{MouseEvent, NativeTerminalError, NativeTerminalInput};
 
 #[allow(unused_imports)]
 pub(crate) use ferryx_native_terminal_host::ipc_native_terminal::{
@@ -403,9 +403,15 @@ pub async fn cmd_native_terminal_search<R: Runtime>(
     session_id: String,
     query: String,
     case_sensitive: bool,
+    regex: bool,
 ) -> Result<NativeTerminalSearchResult, IpcError> {
-    search_attached_native_terminal(state.inner(), &session_id, &query, case_sensitive)
-        .map_err(|err| IpcError::internal(err.to_string()))
+    search_attached_native_terminal(state.inner(), &session_id, &query, case_sensitive, regex)
+        .map_err(|err| match err {
+            NativeTerminalError::InvalidSearchPattern(_) => {
+                IpcError::new(IpcErrorCode::InvalidArgument, err.to_string())
+            }
+            err => IpcError::internal(err.to_string()),
+        })
 }
 
 #[tauri::command]
