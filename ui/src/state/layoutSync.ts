@@ -1421,7 +1421,8 @@ export type LayoutSyncLoopOptions = {
   readLocal: () => SharedTab[] | null;
   /**
    * Shows `doc` here; a promise holds polls and puts until it is shown. May answer with what this
-   * window reads back for it; otherwise `readLocal` is asked.
+   * window reads back for it; otherwise `readLocal` is asked, and `null` there means that nothing
+   * was shown.
    */
   applyRemote: (doc: SharedLayout) => unknown;
   /** The document accepted this window's publish. */
@@ -1434,11 +1435,14 @@ export type LayoutSyncLoopOptions = {
   start?: SharedTab[];
   /** What the saved session says the last shared document held (see `PublishedContent`). */
   published?: PublishedContent;
-  /** Told every document this loop records. */
+  /** Told every document this loop records until its stop: the next loop may have told a newer one since. */
   onDocument?: (doc: SharedLayout) => void;
 };
 
 type SentLayout = { revision: number; tabs: string; mine: SharedTab[] };
+
+/** Something the loop comes back to. A single pass sets no timer: there it only marks what is left. */
+type Wait = { timer?: ReturnType<typeof setTimeout> };
 
 /** What tells the unsent edits of a layout from the document, kept while nothing syncs it. */
 export type LayoutSyncMemory = {
@@ -1455,6 +1459,12 @@ export type LayoutSyncMemory = {
 export type LayoutSyncLoop = {
   /** Long-polls for remote documents and publishes the host's layout when it owns revision 0. */
   start: () => Promise<void>;
+  /**
+   * Instead of `start`, for a layout nobody looks at: reads the document once, sends what is
+   * unsent, asks the owner once about doubted panes, and leaves no timer behind. "unsettled" when
+   * another pass can do more; `memory` then holds what is left. A call during a pass joins it.
+   */
+  syncOnce: () => Promise<"settled" | "unsettled">;
   stop: () => void;
   /** A local layout change: publish it once the debounce elapses. */
   localChanged: () => void;
@@ -1463,8 +1473,17 @@ export type LayoutSyncLoop = {
   /** Publishes now; resolves once this publish settled. */
   flush: () => Promise<void>;
   revision: () => number;
-  /** For the next loop of this document, which then takes up the edits this one did not send. */
+  /**
+   * For the next loop of this document, which then takes up the edits this one did not send. A
+   * document counts only once it is shown; until then this is the state before it. A put the owner
+   * accepted counts at once.
+   */
   memory: () => LayoutSyncMemory;
+  /**
+   * Resolves once no put is in flight. A stopped loop still takes the answer into its memory, so a
+   * hand-over waits for this, but not without a bound, before it reads `memory`.
+   */
+  settled: () => Promise<void>;
 };
 
 /** Which session each leaf of a document names. */
@@ -1547,8 +1566,12 @@ const MAX_UNANSWERED_PUTS = 8;
 
 /** Consecutive conflicts an edit is re-sent over before it waits for the next local change. */
 const MAX_REBASES = 4;
-/** The longest wait before an owner that could not answer is asked again. */
-const MAX_UNDECIDED_RETRY_MS = 30_000;
+/** The longest wait before something that keeps failing is tried again. */
+const MAX_RETRY_MS = 30_000;
+/** The wait after `tries` earlier ones in a row. */
+const backOff = (tries: number) => Math.min(POLL_RETRY_MS * 2 ** tries, MAX_RETRY_MS);
+/** Failures of a put that the same put may not meet again. Any other refusal is about the edit itself. */
+const PASSING_FAILURES: ReadonlySet<unknown> = new Set(["INTERNAL_ERROR", "OPERATION_OUTCOME_UNKNOWN", "IO_ERROR"]);
 /** How long a first document waits for a complete list before it is written from this window's named panes. */
 const INCOMPLETE_LIST_WAIT_MS = 15_000;
 
@@ -2114,16 +2137,27 @@ export function createLayoutSyncLoop({
   // A read document still being merged and shown.
   let adopting: Promise<unknown> | null = null;
   let publishing: Promise<void> | null = null;
+  // The last put, until its answer is in the memory.
+  let putting: Promise<unknown> = Promise.resolve();
   let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  // Polling lives on timers and a pass sets none, so a loop does only one of them.
+  let mode: "loop" | "pass" | null = null;
+  let passing: Promise<"settled" | "unsettled"> | null = null;
+  // The next publish: a debounced edit or a retry.
+  let publishWait: Wait | null = null;
   // A local change that still has to be published.
   let pending = false;
   let rebases = 0;
   // Attempts in a row before the owner said whether it takes a first document.
   let undecided = 0;
-  // Questions about panes wait on a timer of their own, which no local edit shortens. While it runs,
+  // Applies that failed in a row, and when the next one may be tried, whichever path comes to it.
+  let failedApplies = 0;
+  let applyAt = 0;
+  // Puts in a row that failed for a passing reason.
+  let failedPuts = 0;
+  // Questions about panes have a wait of their own, which no local edit shortens. While it lasts,
   // only a session that was not asked about yet is asked about.
-  let questionTimer: ReturnType<typeof setTimeout> | null = null;
+  let questionWait: Wait | null = null;
   let questionRounds = 0;
   let askedAbout: ReadonlySet<string> = new Set();
   const lost = new Set<string>();
@@ -2138,9 +2172,16 @@ export function createLayoutSyncLoop({
   let placementDue = false;
   // When an incomplete list first held back the first document.
   let incompleteSince: number | null = null;
-  // Puts not answered since the last recorded document: the owner may have saved any of them.
+  // Puts not answered since the last recorded document: the owner may have saved any of them. One that
+  // is still the owner's document is known by its content. A document another device wrote since is
+  // merged as if none had arrived. A tab first sent with such a put then stays when that document lacks
+  // it, so none is lost, but a closed one can come back; and what was changed in such a tab since the
+  // send, as its name, gives way to that document. Another tab of the put in there is no safe proof
+  // that it arrived: an owner that lost documents can have it too.
   let unanswered: SentLayout[] = [];
   let lastMine: SharedTab[] = resume?.mine ?? [];
+  // `resume` was not compared yet with the layout as it is now (see `takeUp`).
+  let isResuming = resume !== undefined;
   const savedUnanswered = (doc: SharedLayout) =>
     unanswered.find((sent) => sent.revision === doc.revision && sent.tabs === canonicalJson(doc.tabs));
   // A pending back-off after an empty poll. Its timer is separate from the publish debounce so a
@@ -2148,21 +2189,32 @@ export function createLayoutSyncLoop({
   let paused: (() => void) | null = null;
 
   // A host that is down would otherwise report the same failure every second.
-  // The session list fails on its own: a document that still arrives does not end that run.
-  const failing = new Set<"document" | "sessions">();
-  function fail(error: unknown, source: "document" | "sessions" = "document") {
+  // The session list and an apply fail on their own: a document that still arrives ends neither run.
+  const failing = new Set<"document" | "sessions" | "apply">();
+  function fail(error: unknown, source: "document" | "sessions" | "apply" = "document") {
     if (failing.has(source)) return;
     failing.add(source);
     onError?.(error);
   }
-  function healthy(source: "document" | "sessions" = "document") {
+  function healthy(source: "document" | "sessions" | "apply" = "document") {
     failing.delete(source);
   }
 
-  function clearTimer() {
-    if (timer === null) return;
-    clearTimeout(timer);
-    timer = null;
+  function later(run: () => void, delayMs: number): Wait {
+    return mode === "pass" ? {} : { timer: setTimeout(run, delayMs) };
+  }
+
+  function clearPublishWait() {
+    clearTimeout(publishWait?.timer);
+    publishWait = null;
+  }
+
+  function clearWaits() {
+    clearPublishWait();
+    stopAsking();
+    if (placementTimer !== null) clearTimeout(placementTimer);
+    placementTimer = null;
+    applyAt = 0;
   }
 
   function remembered(tabs: SharedTab[]) {
@@ -2171,7 +2223,7 @@ export function createLayoutSyncLoop({
 
   function record(doc: SharedLayout) {
     known = doc;
-    onDocument?.(doc);
+    if (!stopped) onDocument?.(doc);
     remembered(doc.tabs);
     unanswered = [];
     if (doc.revision > 0) incompleteSince = null;
@@ -2189,6 +2241,7 @@ export function createLayoutSyncLoop({
     try {
       const tabs = readLocal();
       if (tabs) {
+        if (isResuming) takeUp(tabs);
         lastMine = tabs;
         remembered(tabs);
       }
@@ -2199,17 +2252,22 @@ export function createLayoutSyncLoop({
     }
   }
 
-  const resumed = resume ? localDocument() : null;
-  if (resume && resumed) {
-    known = resume.known;
-    seen = resume.seen && withoutLost(resume.seen, resume.mine, resumed);
-    unanswered = resume.unanswered.map((sent) => ({ ...sent, mine: withoutLost(sent.mine, resume.mine, resumed) }));
-    doubted = resume.doubted;
+  /** Drops from what the last loop left whatever the layout lost since without an edit. */
+  function takeUp(now: SharedTab[]) {
+    isResuming = false;
+    seen = seen && withoutLost(seen, lastMine, now);
+    unanswered = unanswered.map((sent) => ({ ...sent, mine: withoutLost(sent.mine, lastMine, now) }));
+  }
+
+  if (resume) {
+    ({ known, seen, unanswered, doubted } = resume);
     pending = true;
-  } else if (!resume) {
+    localDocument();
+  } else {
     seen = startedWith ?? localDocument();
   }
-  // The document may have changed in any way since, so the first read asks for whatever it is.
+  // The document may have changed in any way since, so the first read asks for whatever it is, as
+  // does the one after a document that could not be judged.
   let unread = true;
 
   type Rebased = {
@@ -2265,7 +2323,7 @@ export function createLayoutSyncLoop({
     const presumed = mergeLayouts({
       ...since, isStart, mine: before, offered, theirs, isLocalId, confirm: presume, isOver: presumeOver,
     });
-    const due = questionTimer === null;
+    const due = questionWait === null;
     const asked = new Set([...questioned].filter((session) => due || !askedAbout.has(session)));
     if (!ownerSessions || (later && contenders.size === 0) || (asked.size === 0 && !seed && !place)) return { merged: presumed, mine: before, owner: null, confirm: presume };
     askedAbout = new Set([...(due ? [] : askedAbout), ...asked]);
@@ -2339,29 +2397,46 @@ export function createLayoutSyncLoop({
   }
 
   /**
-   * Shows what `merged` made of the recorded `doc` (always, for a document from elsewhere). Answers
-   * whether it holds edits that `doc` does not.
+   * Shows what `merged` made of `doc` (always, for a document from elsewhere) and only then records
+   * it, in one step with what is judged against it: a loop that ends in between must not leave a
+   * document whose closed tabs its layout still has. "ahead" when `merged` holds edits that `doc`
+   * does not; "unshown" leaves everything as it was, and the document has to be judged again.
    */
   async function show(
     doc: SharedLayout, merged: MergedLayout, mine: SharedTab[], { check = false } = {},
-  ): Promise<boolean> {
-    doubt(merged, check);
+  ): Promise<"shown" | "ahead" | "unshown"> {
     let shown = mine;
     if (check || !same(merged.view, mine)) {
+      if (Date.now() < applyAt) return "unshown";
+      let answer: unknown;
       try {
-        const answer: unknown = await applyRemote({ ...doc, tabs: merged.view });
-        shown = Array.isArray(answer) ? answer as SharedTab[] : localDocument() ?? merged.view;
+        answer = await applyRemote({ ...doc, tabs: merged.view });
       } catch (error) {
         // A rejection here would end the poll loop and this window would never sync again.
-        onError?.(error);
-        shown = localDocument() ?? mine;
+        fail(error, "apply");
+        return notShown();
       }
+      healthy("apply");
+      // Read in any case: the answer can leave out edits made meanwhile.
+      const now = localDocument();
+      if (Array.isArray(answer)) shown = answer as SharedTab[];
+      else if (now) shown = now;
+      else return notShown();
+      if (!now) lastMine = shown;
+      failedApplies = 0;
     }
-    lastMine = shown;
+    if (doc !== known) record(doc);
+    doubt(merged, check);
     seen = editBaseline(doc.tabs, merged.tabs, shown);
     if (isQuestioned(merged)) askLater();
     else stopAsking();
-    return !same(merged.tabs, doc.tabs);
+    return same(merged.tabs, doc.tabs) ? "shown" : "ahead";
+  }
+
+  /** An apply that failed or wrote nothing: the next one waits longer each time, until a local edit. */
+  function notShown(): "unshown" {
+    applyAt = Date.now() + backOff(failedApplies++);
+    return "unshown";
   }
 
   /** Remembers which panes of `merged` are not proven. One judged without an id is judged again once it has one. */
@@ -2379,10 +2454,28 @@ export function createLayoutSyncLoop({
   /** Every entry is for the current base, of which the owner saves at most one. */
   function remember(sent: SentLayout): void {
     if (unanswered.some((other) => other.revision === sent.revision && other.tabs === sent.tabs)) return;
-    unanswered.push(sent);
+    // A copy, as a memory handed out or resumed from holds the old list.
+    unanswered = [...unanswered, sent];
     // Any may be it, so the bound keeps the first sends (made as the owner went away) and the
     // latest (made as it came back).
     if (unanswered.length > MAX_UNANSWERED_PUTS) unanswered.splice(MAX_UNANSWERED_PUTS / 2, 1);
+  }
+
+  /**
+   * One put. Its answer goes into the memory at once, also after a stop: from then on, a tab of
+   * `tabs` that a later document lacks was closed elsewhere, and what differs from `mine` is an edit
+   * made since. The owner's own version of the document counts once it is shown, like any other.
+   */
+  async function send(baseRevision: number, tabs: SharedTab[], mine: SharedTab[]) {
+    const { layout, conflict } = await transport.put(baseRevision, tabs);
+    const sent = conflict ? savedUnanswered(layout) : undefined;
+    if (sent) recordOwn(layout, sent);
+    if (!conflict) {
+      record({ ...layout, tabs });
+      seen = mine;
+      unread = true;
+    }
+    return { layout, conflict, isOwn: sent !== undefined };
   }
 
   async function publishNow(): Promise<void> {
@@ -2413,16 +2506,14 @@ export function createLayoutSyncLoop({
     const rebased = await rebase(baseTabs, baseTabs, { check: first, seed: first, place });
     if (stopped) return;
     if (place && !rebased?.owner?.complete) placeLater(PLACEMENT_RETRY_MS);
-    if (!rebased) return;
+    if (!rebased) {
+      retryPublish();
+      return;
+    }
     const { merged, mine } = rebased;
     const { tabs } = merged;
     if (first && rebased.owner?.complete) {
       incompleteSince = null;
-      if (tabs.length === 0) {
-        if (isQuestioned(merged)) askLater();
-        else stopAsking();
-        return;
-      }
     } else if (first) {
       // An owner may never get to a complete list. Then the panes shown here that its list names are
       // published; the others stay in this window and are asked about again.
@@ -2433,10 +2524,17 @@ export function createLayoutSyncLoop({
         return;
       }
     }
+    const baseRevision = base?.revision ?? 0;
+    // An empty first document is the owner's to write, and only for a layout on screen.
+    if (tabs.length === 0 && (first || (mode === "pass" && baseRevision === 0))) {
+      if (isQuestioned(merged)) askLater();
+      else stopAsking();
+      return;
+    }
     // The daemon already holds exactly this document. Revision 0 is always published once: it
     // is the document a paired client waits for before it can show anything at all.
-    if (base && base.revision > 0 && same(tabs, baseTabs)) {
-      await show(base, merged, mine);
+    if (base && baseRevision > 0 && same(tabs, baseTabs)) {
+      if ((await show(base, merged, mine)) === "unshown") retryPublish();
       return;
     }
     if (!fitsOwnerLimits(tabs)) {
@@ -2447,26 +2545,29 @@ export function createLayoutSyncLoop({
     // Another window can write this very document first. Taking it for this window's own must not
     // turn a pane the owner misses into a new one.
     doubt(merged, first);
-    const baseRevision = base?.revision ?? 0;
     remember({ revision: baseRevision + 1, tabs: canonicalJson(tabs), mine });
-    let result: { layout: SharedLayout; conflict: boolean };
+    const sending = send(baseRevision, tabs, mine);
+    putting = sending;
+    let answer: Awaited<typeof sending>;
     try {
-      result = await transport.put(baseRevision, tabs);
+      answer = await sending;
     } catch (error) {
       fail(error);
       if (place) placeLater(PLACEMENT_RETRY_MS);
       // An unreachable document owner keeps the edit pending: it takes it once it answers again,
       // or answers with a conflict if the document moved meanwhile.
-      if (!stopped && isOwnerUnreached(error)) retryPublish();
+      if (mode === "pass" || isOwnerUnreached(error)) retryPublish();
+      else if (PASSING_FAILURES.has((error as { code?: unknown } | null)?.code)) retryPublish(backOff(failedPuts++));
+      // A refused edit waits for the next one, but not the question about a pane.
+      else if (isQuestioned(merged)) askLater();
       throw error;
     }
     if (stopped) return;
-    const { layout } = result;
-    if (result.conflict) {
+    failedPuts = 0;
+    const { layout } = answer;
+    if (answer.conflict) {
       // The document in the way is an earlier put of this window: send the newer edit on top.
-      const sent = savedUnanswered(layout);
-      if (sent) {
-        recordOwn(layout, sent);
+      if (answer.isOwn) {
         if (place) placeLater(PLACEMENT_RETRY_MS);
         return;
       }
@@ -2474,12 +2575,12 @@ export function createLayoutSyncLoop({
       const onto = await rebase(layout.tabs, baseTabs, { check: true, seed: first, place, fromStart: baseRevision === 0 ? layout.revision : undefined });
       if (stopped) return;
       if (place && !onto?.owner?.complete) placeLater(PLACEMENT_RETRY_MS);
-      if (!onto) {
+      const outcome = onto ? await show(layout, onto.merged, onto.mine, { check: true }) : "unshown";
+      if (stopped || outcome === "shown") return;
+      if (outcome === "unshown") {
         retryPublish();
         return;
       }
-      record(layout);
-      if (!(await show(layout, onto.merged, onto.mine, { check: true }))) return;
       rebases += 1;
       if (rebases <= MAX_REBASES) pending = true;
       else retryPublish();
@@ -2487,23 +2588,28 @@ export function createLayoutSyncLoop({
     }
     rebases = 0;
     healthy();
-    record(layout);
     onPublished?.(layout);
     // The owner may answer with other leaves than were sent (a started, replaced or closed session),
     // and later polls equal this document and are dropped, so the answer is judged like any other.
     const now = localDocument();
     if (now === null) {
-      seen = editBaseline(layout.tabs, layout.tabs, mine);
+      retryPublish();
       return;
     }
     const answered = mergeLayouts({
       base: tabs, seen: mine, mine: now, theirs: layout.tabs, isLocalId, confirm: rebased.confirm,
     });
-    if (await show(layout, answered, now)) pending = true;
+    const outcome = await show(layout, answered, now);
+    if (outcome === "unshown") {
+      retryPublish();
+      return;
+    }
+    unread = false;
+    if (outcome === "ahead") pending = true;
   }
 
   function flush(): Promise<void> {
-    clearTimer();
+    clearPublishWait();
     // An edit made while a put is in flight stays pending and is sent once that put settles.
     if (publishing) return publishing;
     if (!pending) return Promise.resolve();
@@ -2511,32 +2617,39 @@ export function createLayoutSyncLoop({
     publishing = publishNow().finally(() => {
       publishing = null;
       // A running timer (debounce or retry) sends it itself.
-      if (pending && timer === null && !stopped) return flush();
+      if (pending && publishWait === null && !stopped) return flush();
     });
     return publishing;
   }
 
   function schedulePublish(delayMs: number) {
     pending = true;
-    clearTimer();
-    timer = setTimeout(() => {
-      timer = null;
+    clearPublishWait();
+    // A pass sends it before it ends.
+    if (mode !== "pass") publishLater(delayMs);
+  }
+
+  function publishLater(delayMs: number) {
+    pending = true;
+    publishWait = later(() => {
+      publishWait = null;
       void flush().catch(() => {});
     }, delayMs);
   }
 
-  function retryPublish() {
+  function retryPublish(delayMs = POLL_RETRY_MS) {
     // A newer local change already has its own timer.
-    if (timer === null) schedulePublish(POLL_RETRY_MS);
+    if (publishWait === null && !stopped) publishLater(Math.max(delayMs, applyAt - Date.now()));
   }
 
   function retryConsent() {
-    if (timer === null) schedulePublish(Math.min(POLL_RETRY_MS * 2 ** undecided++, MAX_UNDECIDED_RETRY_MS));
+    if (publishWait === null) publishLater(backOff(undecided++));
   }
 
   /** Looks once for panes without a tab, after `delayMs` or when an earlier look is due. */
   function placeLater(delayMs: number) {
-    if (stopped || !placesTabless?.()) return;
+    // Panes without a tab are not what a pass is for, so it does not come back for them.
+    if (stopped || mode === "pass" || !placesTabless?.()) return;
     const at = Date.now() + delayMs;
     if (placementTimer !== null) {
       if (placementAt <= at) return;
@@ -2546,14 +2659,14 @@ export function createLayoutSyncLoop({
     placementTimer = setTimeout(() => {
       placementTimer = null;
       if (!placesTabless?.()) return;
-      if (!known) {
+      if (!known && !adopting) {
         placeLater(PLACEMENT_GRACE_MS);
         return;
       }
       placementDue = true;
       pending = true;
       // A running timer sends it itself.
-      if (timer === null) void flush().catch(() => {});
+      if (publishWait === null) void flush().catch(() => {});
     }, delayMs);
   }
 
@@ -2563,18 +2676,18 @@ export function createLayoutSyncLoop({
   }
 
   function askLater() {
-    if (questionTimer !== null || stopped) return;
-    questionTimer = setTimeout(() => {
-      questionTimer = null;
+    if (questionWait !== null || stopped) return;
+    questionWait = later(() => {
+      questionWait = null;
       pending = true;
       // A running timer sends it itself.
-      if (timer === null) void flush().catch(() => {});
-    }, Math.min(POLL_RETRY_MS * 2 ** questionRounds++, MAX_UNDECIDED_RETRY_MS));
+      if (publishWait === null) void flush().catch(() => {});
+    }, backOff(questionRounds++));
   }
 
   function stopAsking() {
-    if (questionTimer !== null) clearTimeout(questionTimer);
-    questionTimer = null;
+    clearTimeout(questionWait?.timer);
+    questionWait = null;
     questionRounds = 0;
     askedAbout = new Set();
   }
@@ -2584,50 +2697,55 @@ export function createLayoutSyncLoop({
     localDocument();
     rebases = 0;
     undecided = 0;
+    failedApplies = 0;
+    applyAt = 0;
+    failedPuts = 0;
     schedulePublish(debounceMs);
   }
 
-  /** Judges a document read while the loop held `held` and asked past `after`; answers whether it was news. */
-  async function adopt(doc: SharedLayout, after: number | null, held: SharedLayout | null): Promise<boolean> {
+  /**
+   * Judges a document read while the loop held `held` and asked past `after`. One that could not be
+   * judged or shown is "unjudged" and has to be read again.
+   */
+  async function adopt(doc: SharedLayout, after: number | null, held: SharedLayout | null): Promise<"news" | "same" | "unjudged"> {
     // This window's own write whose answer was lost; an edit made since goes on top of it.
     const sent = savedUnanswered(doc);
     if (sent) {
       recordOwn(doc, sent);
-      return true;
+      return "news";
     }
     // The daemon renames a leaf without a new revision once a forwarded session starts; nothing
     // else at the same revision is news.
-    if (known && doc.revision === known.revision && leafSessions(doc.tabs) === leafSessions(known.tabs)) return false;
+    if (known && doc.revision === known.revision && leafSessions(doc.tabs) === leafSessions(known.tabs)) return "same";
     // A put answered while this read was out: the read is no older than what was asked for but
     // older than what is held now, not a restarted owner. One that did restart answers the next
     // read, which asks past what it holds.
     // A read that asked for whatever there is, is late once another document was recorded since.
     const isLate = after === null ? known !== held : doc.revision >= after;
-    if (known && isLate && doc.revision < known.revision) return true;
+    if (known && isLate && doc.revision < known.revision) return "news";
     if (doc.revision === 0) {
       // An owner without a document gets this window's: everything here is an addition to it. What
       // changed here since the start still counts against a first document from another window.
       if (known) seen = [];
       record(doc);
       if (!isPaired || ownerSessions) pending = true;
-      return true;
+      return "news";
     }
     // A lower revision comes from an owner that lost documents. What it lacks was not closed.
     const base = known && doc.revision < known.revision ? [] : known?.tabs ?? null;
     const seed = isPaired && known?.revision === 0 && ownerSessions !== undefined && canSeed?.() === true;
     const rebased = await rebase(doc.tabs, base, { check: true, seed, later: !isPaired, fromStart: (known?.revision ?? 0) === 0 ? doc.revision : undefined });
-    if (stopped || !rebased) return false;
-    record(doc);
-    const ahead = await show(doc, rebased.merged, rebased.mine, { check: true });
-    if (stopped) return true;
+    if (stopped || !rebased) return "unjudged";
+    const outcome = await show(doc, rebased.merged, rebased.mine, { check: true });
+    if (stopped || outcome === "unshown") return "unjudged";
     // Shown without waiting for the owner's list: ask for it now.
     if (!isPaired && rebased.merged.unconfirmed.size > 0) schedulePublish(0);
-    else if (ahead) schedulePublish(debounceMs);
-    return true;
+    else if (outcome === "ahead") schedulePublish(debounceMs);
+    return "news";
   }
 
   /** One long poll: resolves once a document arrived, the poll ended, or the loop stopped. */
-  async function pollOnce(): Promise<boolean> {
+  async function pollOnce(): Promise<"news" | "same" | "unjudged"> {
     const held = known;
     const after = unread ? null : held?.revision ?? null;
     let doc: SharedLayout | null;
@@ -2636,14 +2754,13 @@ export function createLayoutSyncLoop({
     } catch (error) {
       if (!stopped) fail(error);
       missedPanes = true;
-      return false;
+      return "unjudged";
     }
     if (missedPanes) {
       missedPanes = false;
       panesChanged();
     }
-    if (stopped || !doc) return false;
-    unread = false;
+    if (stopped || !doc) return "unjudged";
     // What the owner supports is known now, which a paired client learns with its first answer.
     if (!hasRead) {
       hasRead = true;
@@ -2655,16 +2772,18 @@ export function createLayoutSyncLoop({
     // judge it only once that answer is recorded. A put still unanswered after the wait leaves the
     // document unjudged: the loop pauses and reads it again, until the transport ends the request.
     while (publishing) {
-      if (!(await settledWithin(publishing, ANSWER_WAIT_MS))) return false;
+      if (!(await settledWithin(publishing, ANSWER_WAIT_MS))) return "unjudged";
     }
-    if (stopped) return false;
+    if (stopped) return "unjudged";
     const adoption = adopt(doc, after, held).finally(() => {
       adopting = null;
     });
     adopting = adoption.catch(() => {});
-    const news = await adoption;
-    if (pending && timer === null && !stopped) await flush().catch(() => {});
-    return news && !stopped;
+    const outcome = await adoption;
+    unread = outcome === "unjudged";
+    if (unread) return outcome;
+    if (pending && publishWait === null && !stopped) await flush().catch(() => {});
+    return outcome;
   }
 
   function pause(): Promise<void> {
@@ -2679,21 +2798,59 @@ export function createLayoutSyncLoop({
     });
   }
 
+  function runAs(next: "loop" | "pass") {
+    if (mode !== null && mode !== next) throw new Error("A layout sync loop runs either start or syncOnce");
+    mode = next;
+  }
+
   async function start(): Promise<void> {
+    runAs("loop");
     while (!stopped) {
       // A poll that brought nothing either failed or timed out host-side; either way a
       // bounded pause keeps a broken transport from spinning.
-      if (!(await pollOnce()) && !stopped) await pause();
+      let isWaiting = (await pollOnce()) !== "news";
+      while (isWaiting && !stopped) {
+        await pause();
+        // While an apply waits for its next try, so does the read that brings its document.
+        isWaiting = Date.now() < applyAt;
+      }
     }
+  }
+
+  async function pass(): Promise<"settled" | "unsettled"> {
+    runAs("pass");
+    // What was left to a wait is done now.
+    pending ||= questionWait !== null;
+    clearWaits();
+    rebases = 0;
+    unread = true;
+    const outcome = await pollOnce();
+    return stopped || outcome === "unjudged" || pending || questionWait !== null ? "unsettled" : "settled";
+  }
+
+  function syncOnce(): Promise<"settled" | "unsettled"> {
+    passing ??= pass().finally(() => {
+      passing = null;
+    });
+    return passing;
+  }
+
+  async function settled(): Promise<void> {
+    let last: typeof putting;
+    do {
+      last = putting;
+      // A put without an answer is in `unanswered`.
+      await last.catch(() => {});
+    } while (last !== putting);
   }
 
   return {
     start,
+    syncOnce,
+    settled,
     stop() {
       stopped = true;
-      clearTimer();
-      stopAsking();
-      if (placementTimer !== null) clearTimeout(placementTimer);
+      clearWaits();
       paused?.();
     },
     localChanged,

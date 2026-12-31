@@ -28,6 +28,7 @@ import {
   publishedFor,
   publishPersistedLayouts,
   recallPublished,
+  settledWithin,
   withPublished,
   sharedFileRelPath,
   toRevision,
@@ -35,6 +36,7 @@ import {
   unshownSharedTabs,
   wireWorktreeKey,
   withUnshownTabs,
+  type LayoutSyncLoop,
   type LayoutSyncLoopOptions,
   type LayoutSyncMemory,
   type OwnerSessionList,
@@ -1229,6 +1231,8 @@ function windowOn(
     onError: options.onError,
     start: options.start,
     published: options.published,
+    resume: options.resume,
+    onDocument: options.onDocument,
   });
   return { loop, shown, edit: (tabs: SharedTab[]) => { shown.tabs = tabs; loop.localChanged(); } };
 }
@@ -2781,6 +2785,763 @@ describe("a remote document still being applied", () => {
     await flushed;
     loop.stop();
     expect(put).toHaveBeenCalledTimes(1);
+  });
+});
+
+/** A browser tab: nothing but the document says whether it is still open. */
+const web = (id: string, label = id): SharedTab => ({
+  id, kind: "browser", label, pinned: false, paneTree: null, content: { paneKind: "browser", url: `https://${id}.test/` },
+});
+
+/** Nothing moves the clock here, so a pass that waits for a timer never ends, and none may be left. */
+async function pass(loop: LayoutSyncLoop) {
+  const answer = await loop.syncOnce();
+  expect(vi.getTimerCount()).toBe(0);
+  return answer;
+}
+
+const ways = ["a pass", "polling"];
+/** Lets `loop` settle in one of the two ways to run it. */
+async function settleBy(way: string, loop: LayoutSyncLoop) {
+  if (way === "a pass") {
+    expect(await pass(loop)).toBe("settled");
+  } else {
+    void loop.start();
+    await vi.advanceTimersByTimeAsync(5_000);
+  }
+  loop.stop();
+}
+
+describe("a single pass over a layout nobody looks at", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** What a loop leaves behind that was in step with revision 1 and then saw the layout edited. */
+  async function parked(tabs: SharedTab[], edited = tabs, isPaired = true) {
+    const owner = ownerMock({ ...emptyDoc(1), tabs });
+    const last = windowOn(owner, tabs, undefined, { isPaired });
+    expect(await pass(last.loop)).toBe("settled");
+    last.edit(edited);
+    last.loop.stop();
+    return { owner, memory: last.loop.memory() };
+  }
+  const unanswered = (code: string) => Object.assign(new Error(code), { code });
+
+  describe.each([["an own", false], ["a paired", true]])("of %s project", (_kind, isPaired) => {
+    it("takes in a newer document", async () => {
+      const mine = [paneTab("a"), web("w")];
+      const theirs = [paneTab("a"), paneTab("b")];
+      const { owner, memory } = await parked(mine, mine, isPaired);
+      await owner.transport().put(1, theirs);
+      const next = windowOn(owner, mine, undefined, { isPaired, resume: memory });
+
+      expect(await pass(next.loop)).toBe("settled");
+      expect(next.shown.tabs).toEqual(theirs);
+      expect(owner.stored()).toEqual({ ...emptyDoc(2), tabs: theirs });
+      expect(next.loop.memory()).toMatchObject({ known: owner.stored(), seen: theirs, unanswered: [], mine: theirs });
+    });
+
+    it.each([
+      ["a close", "the same document", [paneTab("a")], [], ["a"]],
+      ["a close", "a newer document", [paneTab("a")], [paneTab("b")], ["a", "b"]],
+      ["a new tab", "the same document", [paneTab("a"), web("w"), web("n")], [], ["a", "n", "w"]],
+      ["a new tab", "a newer document", [paneTab("a"), web("w"), web("n")], [paneTab("b")], ["a", "b", "n", "w"]],
+    ])("sends %s nobody sent into %s", async (_edit, _document, edited, added, result) => {
+      const tabs = [paneTab("a"), web("w")];
+      const { owner, memory } = await parked(tabs, edited, isPaired);
+      if (added.length > 0) await owner.transport().put(1, [...tabs, ...added]);
+      const next = windowOn(owner, edited, undefined, { isPaired, resume: memory });
+
+      expect(await pass(next.loop)).toBe("settled");
+      expect(idsOf(next.shown.tabs)).toEqual(result);
+      expect(owner.stored().tabs).toEqual(next.shown.tabs);
+    });
+
+    it("publishes saved terminals into a document without tabs, but none that ended", async () => {
+      const owner = ownerMock(emptyDoc(2));
+      const one = windowOn(owner, [paneTab("a"), paneTab("dead")], undefined, { isPaired });
+
+      expect(await pass(one.loop)).toBe("settled");
+      expect(owner.stored()).toEqual({ ...emptyDoc(3), tabs: [paneTab("a")] });
+      expect(one.shown.tabs).toEqual([paneTab("a")]);
+    });
+
+    it.each([["no tab", []], ["only a pane without a session", [paneTab("a", pane(""))]]])(
+      "writes no first document for a layout with %s", async (_what, tabs) => {
+        const owner = ownerMock();
+        owner.running.clear();
+        const put = vi.fn(owner.transport().put);
+        const one = windowOn(owner, tabs, undefined, { isPaired, transport: { ...owner.transport(), put } });
+
+        expect(await pass(one.loop)).toBe("settled");
+        expect(put).not.toHaveBeenCalled();
+        expect(one.shown.tabs).toEqual(tabs);
+      },
+    );
+
+    it("asks once about a pane the owner cannot judge, and the next pass settles it", async () => {
+      const owner = ownerMock({ ...emptyDoc(2), tabs: [paneTab("a")] });
+      let list: OwnerSessionList = { ...listed("a"), complete: false };
+      const ownerSessions = vi.fn(async () => list);
+      const one = windowOn(owner, [paneTab("a"), paneTab("b")], undefined, { isPaired, ownerSessions });
+
+      expect(await pass(one.loop)).toBe("unsettled");
+      expect(ownerSessions).toHaveBeenCalledTimes(1);
+      expect([...one.loop.memory().doubted]).toEqual(["tab-b\u0000leaf-b"]);
+      expect(idsOf(one.shown.tabs)).toEqual(["a", "b"]);
+      expect(owner.stored().revision).toBe(2);
+
+      list = listed("a", "b");
+      expect(await pass(one.loop)).toBe("settled");
+      expect(ids(owner.stored())).toEqual(["a", "b"]);
+    });
+  });
+
+  it.each(["the same loop", "the next loop"])("leaves an edit to %s while the owner is out of reach", async (which) => {
+    const { owner, memory } = await parked([paneTab("a"), web("w")], [paneTab("a")]);
+    const transport = owner.transport();
+    let isReachable = false;
+    const get = async (after: number | null) => {
+      if (!isReachable) throw unanswered("PAIRED_HOST_UNAVAILABLE");
+      return transport.get(after);
+    };
+    const open = (resume: LayoutSyncMemory) =>
+      windowOn(owner, [paneTab("a")], undefined, { resume, transport: { ...transport, get } });
+    const one = open(memory);
+    expect(await pass(one.loop)).toBe("unsettled");
+    expect(one.loop.memory()).toEqual(memory);
+
+    isReachable = true;
+    const next = which === "the same loop" ? one : open(one.loop.memory());
+    expect(await pass(next.loop)).toBe("settled");
+    expect(owner.stored()).toEqual({ ...emptyDoc(2), tabs: [paneTab("a")] });
+  });
+
+  it("is unsettled while the owner is out of reach, also with nothing unsent", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+    const get = async () => { throw unanswered("PAIRED_HOST_UNAVAILABLE"); };
+    const one = windowOn(owner, [paneTab("a")], undefined, { transport: { ...owner.transport(), get } });
+    expect(await pass(one.loop)).toBe("unsettled");
+  });
+
+  it.each([["the owner saved", true], ["never arrived", false]])("remembers a put without an answer that %s", async (_what, isSaved) => {
+    const { owner, memory } = await parked([paneTab("a"), web("w")], [paneTab("a")]);
+    const transport = owner.transport();
+    const put = vi.fn(async (base: number, tabs: SharedTab[]) => {
+      if (isSaved) await transport.put(base, tabs);
+      throw unanswered("TIMEOUT");
+    });
+    const one = windowOn(owner, [paneTab("a")], undefined, { resume: memory, transport: { ...transport, put } });
+    expect(await pass(one.loop)).toBe("unsettled");
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(one.loop.memory().unanswered).toEqual([expect.objectContaining({ revision: 2, mine: [paneTab("a")] })]);
+
+    const next = windowOn(owner, [paneTab("a")], undefined, { resume: one.loop.memory() });
+    expect(await pass(next.loop)).toBe("settled");
+    expect(owner.stored()).toEqual({ ...emptyDoc(2), tabs: [paneTab("a")] });
+  });
+
+  it.each([[4, "settled"], [5, "unsettled"]])("sends an edit over %i documents written in between and ends %s", async (writes, answer) => {
+    const { owner, memory } = await parked([web("w")], [web("mine")]);
+    const transport = owner.transport();
+    let left = writes;
+    const put = async (base: number, tabs: SharedTab[]) => {
+      if (left > 0) await transport.put(owner.stored().revision, [...owner.stored().tabs, web(`other-${left--}`)]);
+      return transport.put(base, tabs);
+    };
+    const one = windowOn(owner, [web("mine")], undefined, { resume: memory, transport: { ...transport, put } });
+    expect(await pass(one.loop)).toBe(answer);
+    if (answer === "unsettled") expect(await pass(one.loop)).toBe("settled");
+
+    expect(ids(owner.stored())).toEqual(["mine", ...Array.from({ length: writes }, (_, index) => `other-${index + 1}`)]);
+    expect(one.shown.tabs).toEqual(owner.stored().tabs);
+  });
+
+  it.each(["before the stop", "in the layout that is shown next", "in the layout that is parked"].flatMap((when) =>
+    ["with", "without"].flatMap((waits) => ways.map((way) => [when, waits, way]))))(
+    "closes a tab whose put was in flight at a stop when it is closed %s, %s waiting for the answer, by %s", async (when, waits, way) => {
+      const { owner, memory } = await parked([paneTab("a")], [paneTab("a"), web("n")]);
+      const transport = owner.transport();
+      const answer = deferred<void>();
+      const one = windowOn(owner, [paneTab("a"), web("n")], undefined, {
+        resume: memory,
+        transport: { ...transport, put: async (base, tabs) => { const saved = await transport.put(base, tabs); await answer.promise; return saved; } },
+      });
+      const running = one.loop.syncOnce();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ids(owner.stored())).toEqual(["a", "n"]);
+      if (when === "before the stop") one.edit([paneTab("a")]);
+      one.loop.stop();
+      const early = one.loop.memory();
+      expect(early).toMatchObject({ known: { revision: 1 }, unanswered: [{ revision: 2 }] });
+      answer.resolve();
+      expect(await running).toBe("unsettled");
+      const late = one.loop.memory();
+      expect(late).toMatchObject({ known: owner.stored(), seen: owner.stored().tabs, unanswered: [], mine: early.mine });
+      const left = waits === "with" ? late : early;
+
+      // An edit of a parked layout is made in what its loop last read, too.
+      const resume = when === "in the layout that is parked" ? { ...left, mine: [paneTab("a")] } : left;
+      const next = windowOn(owner, when === "in the layout that is shown next" ? one.shown.tabs : [paneTab("a")], undefined, { resume });
+      next.edit([paneTab("a")]);
+      await settleBy(way, next.loop);
+      expect(owner.stored()).toEqual({ ...emptyDoc(3), tabs: [paneTab("a")] });
+      expect(next.shown.tabs).toEqual([paneTab("a")]);
+    },
+  );
+
+  it("changes nothing with a document read after a stop", async () => {
+    const { owner, memory } = await parked([paneTab("a"), web("w")]);
+    const late = deferred<SharedLayout>();
+    const one = windowOn(owner, [paneTab("a"), web("w")], undefined, {
+      resume: memory, transport: { ...owner.transport(), get: () => late.promise },
+    });
+    const running = one.loop.syncOnce();
+    one.loop.stop();
+    late.resolve({ ...emptyDoc(2), tabs: [paneTab("a")] });
+    expect(await running).toBe("unsettled");
+    expect(one.loop.memory()).toEqual(memory);
+    expect(one.shown.tabs).toEqual([paneTab("a"), web("w")]);
+  });
+
+  it("keeps what is unsent while the layout cannot be read", async () => {
+    const { owner, memory } = await parked([paneTab("a"), web("w")], [paneTab("a")]);
+    let local: SharedTab[] | null = null;
+    const loop = createLayoutSyncLoop({
+      isPaired: false, resume: memory, transport: owner.transport(), readLocal: () => local, applyRemote: (doc) => { local = doc.tabs; },
+    });
+    expect(await pass(loop)).toBe("unsettled");
+    expect(loop.memory()).toEqual(memory);
+
+    local = [paneTab("a")];
+    expect(await pass(loop)).toBe("settled");
+    expect(owner.stored()).toEqual({ ...emptyDoc(2), tabs: [paneTab("a")] });
+  });
+
+  it("does at once what a timer was set for, and sets none for an edit after it", async () => {
+    const { owner, memory } = await parked([paneTab("a"), web("w")]);
+    const one = windowOn(owner, [paneTab("a"), web("w")], undefined, { resume: memory, placesTabless: () => true });
+    one.edit([paneTab("a")]);
+    one.loop.panesChanged();
+    expect(vi.getTimerCount()).toBe(2);
+    expect(await pass(one.loop)).toBe("settled");
+    expect(ids(owner.stored())).toEqual(["a"]);
+
+    one.edit([paneTab("a"), web("n")]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await pass(one.loop)).toBe("settled");
+    expect(ids(owner.stored())).toEqual(["a", "n"]);
+  });
+
+  it("is one way to run a loop, and polling the other", async () => {
+    const owner = ownerMock(emptyDoc(1));
+    const single = windowOn(owner);
+    expect(single.loop.syncOnce()).toBe(single.loop.syncOnce());
+    expect(await pass(single.loop)).toBe("settled");
+    await expect(single.loop.start()).rejects.toThrow("syncOnce");
+    const polling = windowOn(owner);
+    void polling.loop.start();
+    await expect(polling.loop.syncOnce()).rejects.toThrow("syncOnce");
+    polling.loop.stop();
+  });
+});
+
+describe("a loop that stops or fails in the middle of a document", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const settle = () => vi.advanceTimersByTimeAsync(5_000);
+  const before = [paneTab("a"), web("closed"), web("second"), web("third")];
+  /** Another device closed a tab, and the owner restarted the terminal's session. */
+  const after = [paneTab("a", { type: "leaf", leafId: "leaf-a", backendSessionId: "a2" }), web("second"), web("third")];
+
+  /** A loop over a layout of its own. An apply waits for `gate` and writes nothing once the layout is gone, as in the app. */
+  function layoutOn(owner: ReturnType<typeof ownerMock>, tabs: SharedTab[], isPaired: boolean, resume?: LayoutSyncMemory) {
+    const layout = { tabs, isCurrent: true, gate: null as Promise<void> | null, sessions: ["a2"] };
+    const onError = vi.fn();
+    const put = vi.fn(owner.transport().put);
+    const applyRemote = vi.fn(async (doc: SharedLayout) => {
+      await layout.gate;
+      if (layout.isCurrent) layout.tabs = doc.tabs;
+    });
+    const loop = createLayoutSyncLoop({
+      isPaired, resume, transport: { ...owner.transport(), put }, applyRemote, onError,
+      ownerSessions: async () => listed(...layout.sessions),
+      canSeed: () => true,
+      readLocal: () => (layout.isCurrent ? layout.tabs : null),
+    });
+    /** The owner's answer to a put names the session it started for the pane. */
+    const renames = () => put.mockImplementation((base, sent) =>
+      owner.transport().put(base, sent.map((tab) => (tab.id === "tab-a" ? after[0] : tab))));
+    const edit = (next: SharedTab[]) => { layout.tabs = next; loop.localChanged(); };
+    return { layout, loop, put, applyRemote, onError, renames, edit };
+  }
+
+  describe.each([["an own", false], ["a paired", true]])("of %s project", (_kind, isPaired) => {
+    it.each(["a stop", "a save"].flatMap((end) => ways.map((way) => [end, way])))(
+      "leaves %s a memory from before the document, so that %s brings no closed tab back", async (end, way) => {
+        for (const isEdited of [false, true]) {
+          const owner = ownerMock({ ...emptyDoc(1), tabs: before });
+          const one = layoutOn(owner, before, isPaired);
+          void one.loop.start();
+          await settle();
+          const gate = deferred<void>();
+          one.layout.gate = gate.promise;
+          one.applyRemote.mockClear();
+          // A pane the owner does not list yet: it is doubted once the document is shown.
+          const opened = isEdited ? [paneTab("fresh")] : [];
+          one.edit([...before, ...opened]);
+          await owner.transport().put(1, after);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(one.applyRemote).toHaveBeenCalledTimes(1);
+          const local = isEdited ? [paneTab("a"), web("closed"), web("third", "renamed"), ...opened] : before;
+          one.edit(local);
+
+          if (end === "a stop") {
+            one.loop.stop();
+            one.layout.isCurrent = false;
+          }
+          const memory = one.loop.memory();
+          expect({ ...memory, doubted: [...memory.doubted] })
+            .toMatchObject({ known: { revision: 1 }, seen: before, unanswered: [], doubted: [], mine: local });
+          one.loop.stop();
+          one.layout.isCurrent = false;
+          gate.resolve();
+          await settle();
+          expect(one.loop.memory()).toEqual(memory);
+          expect(one.put).not.toHaveBeenCalled();
+
+          const two = layoutOn(owner, local, isPaired, memory);
+          two.layout.sessions = ["a2", "fresh"];
+          await settleBy(way, two.loop);
+          expect(two.layout.tabs).toEqual(isEdited ? [after[0], web("third", "renamed"), ...opened] : after);
+          expect(owner.stored()).toEqual({ ...emptyDoc(isEdited ? 3 : 2), tabs: two.layout.tabs });
+          expect(two.put).toHaveBeenCalledTimes(isEdited ? 1 : 0);
+        }
+      },
+    );
+
+    const stops = ["before the answer to its put", "while the answer to its put is being shown"]
+      .flatMap((when) => ways.map((way) => [when, way]));
+    const added = [paneTab("a"), web("second")];
+    /** What a loop leaves that sent a new tab and stops around the owner's answer, with `last` as its layout. */
+    async function stoppedAround(when: string, last = added) {
+      const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+      const one = layoutOn(owner, [paneTab("a")], isPaired);
+      void one.loop.start();
+      await settle();
+      const answer = deferred<void>();
+      const shown = deferred<void>();
+      one.layout.gate = shown.promise;
+      one.applyRemote.mockClear();
+      one.renames();
+      const save = one.put.getMockImplementation();
+      one.put.mockImplementation(async (base, tabs) => {
+        const saved = await save!(base, tabs);
+        await answer.promise;
+        return saved;
+      });
+      one.edit(added);
+      await settle();
+      expect(owner.stored()).toEqual({ ...emptyDoc(2), tabs: [after[0], web("second")] });
+      const isShowing = when !== stops[0][0];
+      if (isShowing) {
+        answer.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      one.edit(last);
+      one.loop.stop();
+      one.layout.isCurrent = false;
+      answer.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      const memory = one.loop.memory();
+      expect(memory).toMatchObject({ known: { ...emptyDoc(2), tabs: added }, seen: added, unanswered: [], mine: last });
+
+      shown.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(one.loop.memory()).toEqual(memory);
+      expect(one.applyRemote).toHaveBeenCalledTimes(isShowing ? 1 : 0);
+      expect(one.put).toHaveBeenCalledTimes(1);
+      expect(one.layout.tabs).toEqual(last);
+      expect(vi.getTimerCount()).toBe(0);
+      return { owner, memory };
+    }
+
+    it.each(stops)("counts its put as saved after a stop %s, and %s sends nothing again", async (when, way) => {
+      const { owner, memory } = await stoppedAround(when);
+      const two = layoutOn(owner, memory.mine, isPaired, memory);
+      await settleBy(way, two.loop);
+      expect(two.layout.tabs).toEqual([after[0], web("second")]);
+      expect(two.put).not.toHaveBeenCalled();
+    });
+
+    it.each(stops)("leaves a tab closed that another device closed after a stop %s, by %s", async (when, way) => {
+      const { owner, memory } = await stoppedAround(when);
+      await owner.transport().put(2, [after[0]]);
+      const two = layoutOn(owner, memory.mine, isPaired, memory);
+      await settleBy(way, two.loop);
+      expect(two.layout.tabs).toEqual([after[0]]);
+      expect(owner.stored()).toEqual({ ...emptyDoc(3), tabs: [after[0]] });
+    });
+
+    it.each(stops)("sends a name given to a tab just before a stop %s, by %s", async (when, way) => {
+      const { owner, memory } = await stoppedAround(when, [paneTab("a"), web("second", "renamed")]);
+      const two = layoutOn(owner, memory.mine, isPaired, memory);
+      await settleBy(way, two.loop);
+      expect(two.layout.tabs).toEqual([after[0], web("second", "renamed")]);
+      expect(owner.stored()).toEqual({ ...emptyDoc(3), tabs: two.layout.tabs });
+    });
+
+    it.each(["a document from another device", "the answer to its own put"])(
+      "tries less and less often to show %s, until an edit or a success", async (which) => {
+        const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+        const one = layoutOn(owner, [paneTab("a")], isPaired);
+        void one.loop.start();
+        await settle();
+        let tries: number[] = [];
+        let isBroken = true;
+        one.applyRemote.mockImplementation(async (doc) => {
+          tries.push(Date.now());
+          if (isBroken) throw new Error("apply failed");
+          one.layout.tabs = doc.tabs;
+        });
+        /** When it was tried in the next `ms`, in seconds since the first time. */
+        const triesWithin = async (ms: number) => {
+          tries = [];
+          await vi.advanceTimersByTimeAsync(ms);
+          return tries.map((at) => (at - tries[0]) / 1_000);
+        };
+        one.renames();
+        if (which === "the answer to its own put") one.edit(added);
+        else await owner.transport().put(1, [after[0], web("second")]);
+        expect(await triesWithin(100_000)).toEqual([0, 1, 3, 7, 15, 31, 61, 91]);
+
+        one.edit([...one.layout.tabs, web("third")]);
+        expect(await triesWithin(10_000)).toEqual([0, 1, 3, 7]);
+        expect(one.onError).toHaveBeenCalledTimes(1);
+
+        isBroken = false;
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(idsOf(one.layout.tabs)).toEqual(["a2", "second", "third"]);
+        expect(owner.stored().tabs).toEqual(one.layout.tabs);
+
+        isBroken = true;
+        await owner.transport().put(owner.stored().revision, [after[0]]);
+        expect(await triesWithin(5_000)).toEqual([0, 1, 3]);
+        expect(one.onError).toHaveBeenCalledTimes(2);
+        one.loop.stop();
+      },
+    );
+
+    it("shows the owner's answer to its put although a read began while showing it hung and then failed", async () => {
+      const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+      const one = layoutOn(owner, [paneTab("a")], isPaired);
+      void one.loop.start();
+      await settle();
+      const hangs = deferred<void>();
+      one.renames();
+      one.applyRemote.mockImplementationOnce(async () => {
+        await hangs.promise;
+        throw new Error("apply failed");
+      });
+      one.edit(added);
+      await vi.advanceTimersByTimeAsync(20_000);
+      hangs.resolve();
+      await settle();
+      one.loop.stop();
+      expect(one.layout.tabs).toEqual([after[0], web("second")]);
+      expect(one.put).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(ways)("shows a document again whose apply failed, and %s brings no closed tab back", async (way) => {
+      const owner = ownerMock({ ...emptyDoc(1), tabs: before });
+      const first = layoutOn(owner, before, isPaired);
+      await settleBy(way, first.loop);
+      await owner.transport().put(1, after);
+      const one = layoutOn(owner, before, isPaired, first.loop.memory());
+      one.applyRemote.mockRejectedValueOnce(new Error("apply failed"));
+      if (way === "a pass") {
+        expect(await pass(one.loop)).toBe("unsettled");
+        expect(one.loop.memory()).toEqual(first.loop.memory());
+      }
+      await settleBy(way, one.loop);
+      expect(one.layout.tabs).toEqual(after);
+      expect(owner.stored()).toEqual({ ...emptyDoc(2), tabs: after });
+    });
+  });
+
+  it.each(ways)("counts an earlier put as saved that is in the way of the one in flight at a stop, by %s", async (way) => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [web("w")] });
+    const transport = owner.transport();
+    const answer = deferred<void>();
+    let reads = 0;
+    const put = vi.fn(async (base: number, tabs: SharedTab[]) => {
+      const saved = await transport.put(base, tabs);
+      if (put.mock.calls.length === 1) throw Object.assign(new Error("answer lost"), { code: "TIMEOUT" });
+      await answer.promise;
+      return saved;
+    });
+    const one = windowOn(owner, [web("w")], undefined, {
+      transport: { put, get: async (after) => (reads++ === 0 ? transport.get(after) : new Promise<never>(() => {})) },
+    });
+    void one.loop.start();
+    await settle();
+    one.edit([web("w"), web("n")]);
+    await vi.advanceTimersByTimeAsync(300);
+    one.edit([web("w"), web("n"), web("m")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(put).toHaveBeenCalledTimes(2);
+    one.loop.stop();
+    answer.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    const memory = one.loop.memory();
+    expect(memory).toMatchObject({ known: owner.stored(), seen: [web("w"), web("n")], unanswered: [], mine: one.shown.tabs });
+
+    await transport.put(2, [web("w")]);
+    const two = windowOn(owner, one.shown.tabs, undefined, { resume: memory });
+    await settleBy(way, two.loop);
+    expect(two.shown.tabs).toEqual([web("w"), web("m")]);
+    expect(owner.stored().tabs).toEqual(two.shown.tabs);
+  });
+
+  it.each(ways)("keeps what is unsent when another device's document is in the way of a put in flight at a stop, by %s", async (way) => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [web("w"), web("closed")] });
+    const one = layoutOn(owner, [web("w"), web("closed")], true);
+    void one.loop.start();
+    await settle();
+    const answer = deferred<void>();
+    one.put.mockImplementation(async (base, tabs) => {
+      await owner.transport().put(1, [web("w")]);
+      const refused = await owner.transport().put(base, tabs);
+      await answer.promise;
+      return refused;
+    });
+    one.edit([web("w"), web("closed"), web("n")]);
+    await settle();
+    one.loop.stop();
+    const before = one.loop.memory();
+    answer.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(one.loop.memory()).toEqual(before);
+    expect(one.layout.tabs).toEqual(before.mine);
+
+    const two = layoutOn(owner, before.mine, true, before);
+    await settleBy(way, two.loop);
+    expect(two.layout.tabs).toEqual([web("w"), web("n")]);
+    expect(owner.stored().tabs).toEqual(two.layout.tabs);
+  });
+
+  it("keeps a tab whose put was never answered, although another device closed it", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [web("w")] });
+    const one = layoutOn(owner, [web("w")], true);
+    void one.loop.start();
+    await settle();
+    one.put.mockImplementation(async (base, tabs) => {
+      await owner.transport().put(base, tabs);
+      return new Promise<never>(() => {});
+    });
+    one.edit([web("w"), web("n")]);
+    await settle();
+    one.loop.stop();
+    const isAnswered = settledWithin(one.loop.settled(), 20_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await isAnswered).toBe(false);
+
+    await owner.transport().put(2, [web("w")]);
+    const two = layoutOn(owner, one.layout.tabs, true, one.loop.memory());
+    await settleBy("a pass", two.loop);
+    expect(owner.stored().tabs).toEqual([web("w"), web("n")]);
+  });
+
+  it("notes no document after a stop, so a late answer brings back no tab that was closed elsewhere", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [web("w")] });
+    const transport = owner.transport();
+    const onDocument = (doc: SharedLayout) => notePublished("late-answer", "main", doc);
+    const answer = deferred<void>();
+    const one = windowOn(owner, [web("w")], undefined, {
+      onDocument,
+      transport: {
+        ...transport,
+        put: async (base, tabs) => {
+          const saved = await transport.put(base, tabs);
+          await answer.promise;
+          return saved;
+        },
+      },
+    });
+    void one.loop.start();
+    await settle();
+    one.edit([web("w"), web("n")]);
+    await settle();
+    one.loop.stop();
+
+    const two = windowOn(owner, one.shown.tabs, undefined, { onDocument, resume: one.loop.memory() });
+    void two.loop.start();
+    await settle();
+    await transport.put(2, [web("w"), web("n"), web("m")]);
+    await settle();
+    answer.resolve();
+    await one.loop.settled();
+    two.loop.stop();
+    const published = publishedFor("late-answer", "main");
+    expect(published).toEqual({ revision: 3, ids: ["w", "n", "m"] });
+
+    // The app starts again with only the saved layout and the note, after another device closed the tab.
+    await transport.put(3, [web("w"), web("n")]);
+    const three = windowOn(owner, two.shown.tabs, undefined, { published });
+    await settleBy("polling", three.loop);
+    expect(owner.stored().tabs).toEqual([web("w"), web("n")]);
+  });
+
+  it.each([["accepts", true], ["refuses", false]])("says when no put is in flight, also after a stop, and the owner %s it", async (_what, isAccepted) => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [web("w")] });
+    const one = layoutOn(owner, [web("w")], true);
+    await one.loop.settled();
+    void one.loop.start();
+    await settle();
+    const answer = deferred<void>();
+    one.put.mockImplementation(async (base, tabs) => {
+      await answer.promise;
+      if (!isAccepted) throw new Error("refused");
+      return owner.transport().put(base, tabs);
+    });
+    one.edit([web("w"), web("n")]);
+    await vi.advanceTimersByTimeAsync(300);
+    const onSettled = vi.fn();
+    const settled = one.loop.settled().then(onSettled);
+    one.loop.stop();
+    await settle();
+    expect(onSettled).not.toHaveBeenCalled();
+    answer.resolve();
+    await settled;
+    expect(one.loop.memory()).toMatchObject(isAccepted ? { known: owner.stored(), unanswered: [] } : { known: { revision: 1 }, unanswered: [{ revision: 2 }] });
+  });
+
+  it("goes on asking about a pane when showing the last answer about another one failed", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+    let local = [paneTab("a"), paneTab("b"), paneTab("closed")];
+    const answers: OwnerSessionList[] = [
+      { ...listed("a"), complete: false },
+      { ...listed("a"), complete: false, ended: new Set(["closed"]) },
+      { ...listed("a", "b"), complete: false, ended: new Set(["closed"]) },
+    ];
+    let asked = 0;
+    let failures = 0;
+    const loop = createLayoutSyncLoop({
+      isPaired: false, transport: owner.transport(), readLocal: () => local,
+      ownerSessions: async () => answers[Math.min(asked++, answers.length - 1)],
+      applyRemote: (doc) => {
+        if (doc.tabs.length === 2 && failures++ === 0) throw new Error("apply failed");
+        local = doc.tabs;
+      },
+    });
+    void loop.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    loop.stop();
+    expect(failures).toBeGreaterThan(0);
+    expect(ids(owner.stored())).toEqual(["a", "b"]);
+    expect(local).toEqual(owner.stored().tabs);
+  });
+
+  it("goes on asking about a pane after the owner refused an edit", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+    const put = vi.fn(owner.transport().put);
+    for (let time = 0; time < 3; time += 1) put.mockRejectedValueOnce(new Error("refused"));
+    let asked = 0;
+    const one = windowOn(owner, [paneTab("a"), paneTab("b"), web("n")], undefined, {
+      isPaired: false, transport: { ...owner.transport(), put },
+      ownerSessions: async () => (asked++ < 3 ? { ...listed("a"), complete: false } : listed("a", "b")),
+    });
+    void one.loop.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    one.loop.stop();
+    expect(ids(owner.stored())).toEqual(["a", "b", "n"]);
+    expect(put).toHaveBeenCalledTimes(4);
+  });
+
+  const refusal = (code?: string) => Object.assign(new Error("refused"), code ? { code } : {});
+
+  it.each(["INTERNAL_ERROR", "OPERATION_OUTCOME_UNKNOWN", "IO_ERROR"])(
+    "sends an edit less and less often that fails with %s, until another edit or a success", async (code) => {
+      const owner = ownerMock({ ...emptyDoc(1), tabs: [web("w")] });
+      const one = layoutOn(owner, [web("w")], false);
+      void one.loop.start();
+      await settle();
+      let tries: number[] = [];
+      let isBroken = true;
+      const save = one.put.getMockImplementation()!;
+      one.put.mockImplementation(async (base, tabs) => {
+        tries.push(Date.now());
+        if (isBroken) throw refusal(code);
+        return save(base, tabs);
+      });
+      /** When it was sent in the next `ms`, in seconds since the first time. */
+      const triesWithin = async (ms: number) => {
+        tries = [];
+        await vi.advanceTimersByTimeAsync(ms);
+        return tries.map((at) => (at - tries[0]) / 1_000);
+      };
+      one.edit([web("w"), web("n")]);
+      expect(await triesWithin(100_000)).toEqual([0, 1, 3, 7, 15, 31, 61, 91]);
+      one.edit([web("w"), web("n"), web("m")]);
+      expect(await triesWithin(10_000)).toEqual([0, 1, 3, 7]);
+      expect(one.onError).toHaveBeenCalledTimes(1);
+
+      // The layout changes while the one that succeeds is out, so the next put follows without a new edit.
+      one.put.mockImplementationOnce(async (base, tabs) => {
+        tries.push(Date.now());
+        one.layout.tabs = [web("w")];
+        return save(base, tabs);
+      });
+      expect(await triesWithin(22_000)).toEqual([0, 0, 1, 3, 7, 15]);
+      expect(owner.stored()).toEqual({ ...emptyDoc(2), tabs: [web("w"), web("n"), web("m")] });
+
+      isBroken = false;
+      expect(await triesWithin(30_000)).toEqual([0]);
+      expect(owner.stored()).toEqual({ ...emptyDoc(3), tabs: [web("w")] });
+      one.loop.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it.each(["PAYLOAD_TOO_LARGE", "UNAUTHORIZED", "INVALID_REQUEST", undefined])(
+    "sends an edit once that the owner refused with %s, and the next one with it", async (code) => {
+      const owner = ownerMock({ ...emptyDoc(1), tabs: [web("w")] });
+      const one = layoutOn(owner, [web("w")], false);
+      void one.loop.start();
+      await settle();
+      one.put.mockRejectedValueOnce(refusal(code));
+      one.edit([web("w"), web("n")]);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(one.put).toHaveBeenCalledTimes(1);
+      one.edit([web("w"), web("n"), web("m")]);
+      await settle();
+      one.loop.stop();
+      expect(one.put).toHaveBeenCalledTimes(2);
+      expect(owner.stored().tabs).toEqual([web("w"), web("n"), web("m")]);
+    },
+  );
+
+  it("counts an edit made while the document waited as read, also when the answer leaves it out", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: before });
+    let local = before;
+    const loop = createLayoutSyncLoop({
+      isPaired: false, transport: owner.transport(), readLocal: () => local,
+      // The app puts the edits made meanwhile on top and answers with the document alone.
+      applyRemote: (doc) => {
+        if (doc.revision === 2) local = [after[0], web("third")];
+        return doc.tabs;
+      },
+    });
+    expect(await pass(loop)).toBe("settled");
+    await owner.transport().put(1, after);
+    expect(await pass(loop)).toBe("settled");
+    loop.stop();
+    expect(loop.memory()).toMatchObject({ known: { revision: 2 }, seen: after, mine: local });
+
+    const next = layoutOn(owner, local, false, loop.memory());
+    await settleBy("a pass", next.loop);
+    expect(owner.stored()).toEqual({ ...emptyDoc(3), tabs: local });
   });
 });
 
