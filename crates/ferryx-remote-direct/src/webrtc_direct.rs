@@ -15,6 +15,7 @@
 //! rust-crypto provider's OS RNG and SCTP's from `rand`'s thread RNG; both are CSPRNGs.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -36,7 +37,7 @@ use str0m::net::{Protocol, Receive, Transmit};
 use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::PollSender;
 
@@ -89,6 +90,10 @@ const MAX_DATAGRAM: usize = 2048;
 const MAX_TIMER_SLEEP: Duration = Duration::from_secs(1);
 /// How long a closing peer may take to get queued bytes acknowledged before it shuts down.
 const CLOSE_DRAIN_BUDGET: Duration = Duration::from_secs(2);
+/// How long a session may go without reading once its peer is gone, before it is dropped with the
+/// bytes it left. Each read renews it; the gap between two reads is the time the gateway takes to
+/// accept one frame of at most 64 KiB.
+pub const CLOSED_READ_BUDGET: Duration = Duration::from_secs(120);
 const STUN_BINDING_ERROR_RESPONSE: u16 = 0x0111;
 /// Failure reason when no ICE socket can be bound, e.g. a denied OS firewall prompt (D1.11).
 pub const UDP_BLOCKED_REASON: &str = "udp_blocked";
@@ -652,7 +657,8 @@ async fn run_session(plan: SessionPlan) {
     let served = async {
         let attached = tokio::time::timeout(handshake_timeout, async {
             let stream = opened.await.map_err(|_| AttachError::StreamClosed)?;
-            establish_session(
+            let reads = Arc::clone(&stream.reads);
+            let transport = establish_session(
                 stream,
                 true,
                 Some(&attach.identity),
@@ -663,12 +669,13 @@ async fn run_session(plan: SessionPlan) {
                 // still be authorized (D1.12).
                 move |key: &[u8; 32]| *key == device_key && auth.authorizes_attach_key_bytes(key),
             )
-            .await
+            .await?;
+            Ok::<_, AttachError>((transport, reads))
         })
         .await;
-        let secure = match attached {
-            Ok(Ok(SessionTransport::Attached { secure, .. })) => secure,
-            Ok(Ok(SessionTransport::Plain(_))) => return,
+        let (secure, reads) = match attached {
+            Ok(Ok((SessionTransport::Attached { secure, .. }, reads))) => (secure, reads),
+            Ok(Ok((SessionTransport::Plain(_), _))) => return,
             Ok(Err(error)) => {
                 tracing::info!(session = %session_id, "webrtc direct: attach refused: {error}");
                 return;
@@ -679,13 +686,18 @@ async fn run_session(plan: SessionPlan) {
             }
         };
         tracing::info!(session = %session_id, "webrtc direct: attached");
-        if let Err(error) = serve_secure_gateway(secure, move || {
+        let session = serve_secure_gateway(secure, move || {
             let registry = Arc::clone(&registry);
             async move { connect_registered_gateway(gateway, device_key, &registry).await }
-        })
-        .await
-        {
-            tracing::debug!(session = %session_id, "webrtc direct: session ended: {error}");
+        });
+        match serve_while_reading(&mut driver, &reads, session).await {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                tracing::debug!(session = %session_id, "webrtc direct: session ended: {error}");
+            }
+            None => {
+                tracing::info!(session = %session_id, "webrtc direct: peer gone, session stuck");
+            }
         }
     };
     tokio::select! {
@@ -701,6 +713,26 @@ async fn run_session(plan: SessionPlan) {
     let _ = tokio::time::timeout(CLOSE_DRAIN_BUDGET + MAX_TIMER_SLEEP, driver.join_next()).await;
     drop(driver);
     drop(slot);
+}
+
+/// Runs `session` to its end, or to `None` once its peer is gone and it has not read for
+/// [`CLOSED_READ_BUDGET`]. The driver ends with the peer, and no byte arrives after it.
+async fn serve_while_reading<T>(
+    driver: &mut JoinSet<()>,
+    reads: &Notify,
+    session: impl Future<Output = T>,
+) -> Option<T> {
+    let stuck = async {
+        driver.join_next().await;
+        while tokio::time::timeout(CLOSED_READ_BUDGET, reads.notified())
+            .await
+            .is_ok()
+        {}
+    };
+    tokio::select! {
+        ended = session => Some(ended),
+        () = stuck => None,
+    }
 }
 
 struct Datagram {
@@ -735,6 +767,8 @@ struct Driver {
     opened: Option<oneshot::Sender<DataChannelByteStream>>,
     channel: Option<ChannelId>,
     inbound_tx: Option<mpsc::Sender<Bytes>>,
+    /// Takes `pending_in` when the driver ends.
+    rest_tx: Option<oneshot::Sender<VecDeque<Bytes>>>,
     outbound_rx: Option<mpsc::Receiver<Bytes>>,
     pending_in: VecDeque<Bytes>,
     /// The [`held_cost`] of everything in `pending_in`.
@@ -756,6 +790,7 @@ impl Driver {
             opened: Some(opened),
             channel: None,
             inbound_tx: None,
+            rest_tx: None,
             outbound_rx: None,
             pending_in: VecDeque::new(),
             pending_in_cost: 0,
@@ -780,20 +815,18 @@ impl Driver {
         let mut draining: Option<tokio::time::Instant> = None;
         loop {
             let Some(wake_at) = self.poll_rtc().await else {
-                return;
+                self.failed = true;
+                break;
             };
             self.deliver_inbound();
-            // What arrived before the close was acknowledged, so the session still gets it.
-            let closed = self.peer_closed || !self.rtc.is_alive();
-            if closed {
-                self.outbound_rx = None;
-                self.pending_out = None;
-            }
-            let wrote = self.flush_outbound();
-            if self.failed || (closed && self.pending_in.is_empty()) {
+            if self.peer_closed || !self.rtc.is_alive() {
                 break;
             }
-            if !closed && self.rtc.window.is_holding() && self.inbound_credit() > 0 {
+            let wrote = self.flush_outbound();
+            if self.failed {
+                break;
+            }
+            if self.rtc.window.is_holding() && self.inbound_credit() > 0 {
                 // Only an input makes str0m look at the held packets again.
                 self.handle_timeout();
                 continue;
@@ -852,6 +885,11 @@ impl Driver {
             // SCTP and DTLS shutdown go out before the sockets close.
             let _ = self.rtc.close();
             let _ = self.poll_rtc().await;
+        }
+        // What the session has not taken yet was acknowledged, so it goes along with the stream,
+        // and the sockets do not wait for the session.
+        if let Some(rest_tx) = self.rest_tx.take() {
+            let _ = rest_tx.send(std::mem::take(&mut self.pending_in));
         }
         drop(readers);
     }
@@ -938,9 +976,13 @@ impl Driver {
             }
         };
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
+        let (rest_tx, rest_rx) = oneshot::channel();
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_QUEUE);
         let stream = DataChannelByteStream {
             inbound: inbound_rx,
+            rest_rx: Some(rest_rx),
+            rest: VecDeque::new(),
+            reads: Arc::default(),
             read_buf: Bytes::new(),
             outbound: PollSender::new(outbound_tx),
         };
@@ -950,6 +992,7 @@ impl Driver {
         }
         self.channel = Some(id);
         self.inbound_tx = Some(inbound_tx);
+        self.rest_tx = Some(rest_tx);
         self.outbound_rx = Some(outbound_rx);
     }
 
@@ -1111,6 +1154,11 @@ async fn read_socket(
 /// bounded queues whose other ends belong to the driver.
 pub struct DataChannelByteStream {
     inbound: mpsc::Receiver<Bytes>,
+    /// What the driver still held when it ended; it follows everything in `inbound`.
+    rest_rx: Option<oneshot::Receiver<VecDeque<Bytes>>>,
+    rest: VecDeque<Bytes>,
+    /// Notified by every read that yields bytes.
+    reads: Arc<Notify>,
     read_buf: Bytes,
     outbound: PollSender<Bytes>,
 }
@@ -1123,13 +1171,20 @@ impl AsyncRead for DataChannelByteStream {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         while this.read_buf.is_empty() {
-            match ready!(this.inbound.poll_recv(cx)) {
-                Some(chunk) => this.read_buf = chunk,
-                None => return Poll::Ready(Ok(())),
+            if let Some(chunk) = this.rest.pop_front() {
+                this.read_buf = chunk;
+            } else if let Some(chunk) = ready!(this.inbound.poll_recv(cx)) {
+                this.read_buf = chunk;
+            } else if let Some(mut rest_rx) = this.rest_rx.take() {
+                // The driver sends this before it lets go of `inbound`.
+                this.rest = rest_rx.try_recv().unwrap_or_default();
+            } else {
+                return Poll::Ready(Ok(()));
             }
         }
         let len = this.read_buf.len().min(buf.remaining());
         buf.put_slice(&this.read_buf.split_to(len));
+        this.reads.notify_one();
         Poll::Ready(Ok(()))
     }
 }

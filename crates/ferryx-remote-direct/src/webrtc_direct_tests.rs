@@ -237,6 +237,13 @@ async fn peer_link() -> PeerLink {
     }
 }
 
+/// The driver lets go of its sockets without waiting for the session.
+async fn driver_ends(driver: &mut JoinSet<()>) {
+    tokio::time::timeout(LIMIT, driver.join_next())
+        .await
+        .expect("the driver ends with its peer");
+}
+
 async fn read_to_end(host: &mut DataChannelByteStream) -> Vec<u8> {
     let mut received = Vec::new();
     tokio::time::timeout(LIMIT, host.read_to_end(&mut received))
@@ -385,16 +392,69 @@ async fn acknowledged_bytes_survive_the_peers_close() {
     let PeerLink {
         mut peer,
         mut host,
-        host_driver: _host_driver,
+        mut host_driver,
         ..
     } = peer_link().await;
     let data = pattern(TOTAL);
     peer.queue(&data, DATA_CHANNEL_CHUNK);
     peer.drive(|peer| peer.acknowledged() == TOTAL).await;
     peer.close().await;
+    driver_ends(&mut host_driver).await;
 
     let received = read_to_end(&mut host).await;
     assert!(received == data, "received {} of {TOTAL}", received.len());
+}
+
+/// A link whose peer sent `data`, saw it acknowledged and closed, before the session read any.
+async fn closed_link(data: &[u8]) -> (DataChannelByteStream, JoinSet<()>) {
+    let PeerLink {
+        mut peer,
+        host,
+        mut host_driver,
+        ..
+    } = peer_link().await;
+    peer.queue(data, DATA_CHANNEL_CHUNK);
+    peer.drive(|peer| peer.acknowledged() == data.len()).await;
+    peer.close().await;
+    driver_ends(&mut host_driver).await;
+    (host, host_driver)
+}
+
+/// Everything left is in memory by now, so these two run on tokio's paused clock.
+#[tokio::test]
+async fn a_session_that_never_reads_is_dropped_after_the_peers_close() {
+    let (host, mut host_driver) = closed_link(&pattern(STREAM_QUEUE_BYTES * 2)).await;
+    tokio::time::pause();
+    let closed_at = tokio::time::Instant::now();
+    let session = std::future::pending::<()>();
+    let served = serve_while_reading(&mut host_driver, &host.reads, session);
+    let served = tokio::time::timeout(CLOSED_READ_BUDGET * 2, served).await;
+    assert_eq!(served, Ok(None));
+    assert_eq!(closed_at.elapsed().as_secs(), CLOSED_READ_BUDGET.as_secs());
+}
+
+#[tokio::test]
+async fn a_slow_session_reads_everything_after_the_peers_close() {
+    let data = pattern(STREAM_QUEUE_BYTES * 2);
+    let (mut host, mut host_driver) = closed_link(&data).await;
+    tokio::time::pause();
+    let closed_at = tokio::time::Instant::now();
+    let reads = Arc::clone(&host.reads);
+    // Smaller than a message: reading part of one is progress too.
+    let mut piece = [0; DATA_CHANNEL_CHUNK / 4];
+    let session = async {
+        let mut received = Vec::new();
+        loop {
+            tokio::time::sleep(CLOSED_READ_BUDGET * 3 / 4).await;
+            match host.read(&mut piece).await.expect("the stream is intact") {
+                0 => return received,
+                len => received.extend_from_slice(&piece[..len]),
+            }
+        }
+    };
+    let received = serve_while_reading(&mut host_driver, &reads, session).await;
+    assert!(received.expect("reading keeps the session") == data);
+    assert!(closed_at.elapsed() > CLOSED_READ_BUDGET * 10);
 }
 
 /// A peer that closes its connection while DATA waits in the receive window loses only what was
