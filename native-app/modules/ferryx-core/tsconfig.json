@@ -1,0 +1,8 @@
+{
+  // The adapter and the device checks compile packages/remote-core, which is written without
+  // noUncheckedIndexedAccess (ui builds it that way), so they are checked here and not with the app.
+  "extends": "../../tsconfig.json",
+  "compilerOptions": { "noUncheckedIndexedAccess": false, "resolveJsonModule": true },
+  "include": ["src/**/*.ts", "qa/**/*.tsx"],
+  "exclude": []
+}

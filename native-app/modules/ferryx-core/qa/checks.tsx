@@ -10,6 +10,7 @@ import {
   negotiateWebRtcCarrier,
   tunnelOfferSignal,
   type CreatePeerConnection,
+  type PeerConfiguration,
 } from "../../../../packages/remote-core/src/webrtcCarrier";
 import { core, type FerryxTunnel } from "../src";
 import { byteCarrier, nativeDirectProbe, tunnelByteStream, tunnelCryptoPort } from "../src/remoteCore";
@@ -155,7 +156,7 @@ async function run(line: (value: string) => void) {
     const webrtc = await negotiateWebRtcCarrier({
       iceServers: [],
       signal: tunnelOfferSignal(http, "qa"),
-      createPeerConnection: ((configuration) =>
+      createPeerConnection: ((configuration: PeerConfiguration) =>
         new RTCPeerConnection(configuration)) as unknown as CreatePeerConnection,
       random: crypto,
     });

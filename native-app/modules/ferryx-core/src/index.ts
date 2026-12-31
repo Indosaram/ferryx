@@ -17,8 +17,10 @@ const BRIDGE_CODES: Record<bindings.BridgeError_Tags, CoreErrorCode> = {
 };
 
 const native: NativeCore = {
-  openTunnel: (params, timeoutMs) => bindings.openTunnel(params, timeoutMs),
-  openTunnelOver: (params, carrier, timeoutMs) => bindings.openTunnelOver(params, carrier, timeoutMs),
+  // The bindings type a new object by its interface; it is the class, which also has uniffiDestroy.
+  openTunnel: async (params, timeoutMs) => (await bindings.openTunnel(params, timeoutMs)) as bindings.Tunnel,
+  openTunnelOver: async (params, carrier, timeoutMs) =>
+    (await bindings.openTunnelOver(params, carrier, timeoutMs)) as bindings.Tunnel,
   async probeDirectRoute({ timeoutMs, ...request }) {
     const proven = await bindings.probeDirectRoute({ ...request, timeoutMs: BigInt(timeoutMs) });
     return { rttMs: Number(proven.rttMs), machineAttachPublicKey: proven.machineAttachPublicKey };
