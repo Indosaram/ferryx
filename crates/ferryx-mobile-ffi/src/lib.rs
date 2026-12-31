@@ -88,6 +88,16 @@ mod debug_redaction_tests {
             ),
             format!(
                 "{:?}",
+                crate::mail::alerts::hosts::HostWatchRequest {
+                    account_email: "a@example.com".into(),
+                    phone_account_id: "account".into(),
+                    mailbox_handle: "handle".into(),
+                    relay_url: "https://relay".into(),
+                    capability: secret(),
+                }
+            ),
+            format!(
+                "{:?}",
                 CarCredentials::Direct {
                     base_url: "https://host".into(),
                     token: secret(),

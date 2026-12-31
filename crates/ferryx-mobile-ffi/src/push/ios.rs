@@ -2,6 +2,7 @@
 //! passes on, and the `BGAppRefreshTask` periodic run.
 
 use std::ffi::{c_char, CStr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
@@ -192,11 +193,16 @@ unsafe fn text(text: *const c_char) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Keeps a panic from unwinding into Swift; the panic hook has already reported it.
+fn guarded<T>(fallback: T, work: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or(fallback)
+}
+
 /// [`register_refresh_task`] for a Swift app delegate. iOS ends an app that calls it after it
 /// finished launching.
 #[no_mangle]
 pub extern "C" fn ferryx_push_register_refresh_task() {
-    register_refresh_task();
+    guarded((), register_refresh_task);
 }
 
 /// [`store_token`] for a Swift app delegate, with the token in hexadecimal. Returns at once.
@@ -206,10 +212,12 @@ pub extern "C" fn ferryx_push_register_refresh_task() {
 /// `token` is null or a NUL-terminated string that lives until this returns.
 #[no_mangle]
 pub unsafe extern "C" fn ferryx_push_store_token(token: *const c_char, sandbox: bool) {
-    // SAFETY: passed on to the caller.
-    if let Some(token) = unsafe { text(token) } {
-        crate::runtime::spawn_blocking(move || store_token(&token, sandbox));
-    }
+    guarded((), || {
+        // SAFETY: passed on to the caller.
+        if let Some(token) = unsafe { text(token) } {
+            crate::runtime::spawn_blocking(move || store_token(&token, sandbox));
+        }
+    });
 }
 
 /// [`handle_signal`] for a Swift app delegate, with `userInfo` as JSON. `false`: it is no relay
@@ -224,13 +232,15 @@ pub unsafe extern "C" fn ferryx_push_handle_signal(
     user_info: *const c_char,
     completion: &Block<dyn Fn(usize)>,
 ) -> bool {
-    // SAFETY: passed on to the caller.
-    let fields = unsafe { text(user_info) }
-        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
-        .and_then(|info| fields_from_apns(&info));
-    let Some(fields) = fields else {
-        return false;
-    };
-    handle_signal(fields, completion);
-    true
+    guarded(false, || {
+        // SAFETY: passed on to the caller.
+        let fields = unsafe { text(user_info) }
+            .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+            .and_then(|info| fields_from_apns(&info));
+        let Some(fields) = fields else {
+            return false;
+        };
+        handle_signal(fields, completion);
+        true
+    })
 }

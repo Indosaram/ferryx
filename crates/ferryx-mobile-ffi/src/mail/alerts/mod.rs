@@ -745,7 +745,7 @@ impl<'a> Alerts<'a> {
             .mailboxes
             .get(account_id)
             .cloned()
-            .unwrap_or_else(|| PhoneMailbox {
+            .unwrap_or(PhoneMailbox {
                 handle: None,
                 collapse_id,
                 fast,

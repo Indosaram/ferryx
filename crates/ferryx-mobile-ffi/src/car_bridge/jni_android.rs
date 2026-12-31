@@ -106,8 +106,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeSendTurn<
     let result = catch_unwind(AssertUnwindSafe(|| {
         let store = CarStore::android_from_jni(&mut env, &context)?;
         let raw = read_jstring(&mut env, &req_json)?;
-        let req: CarTurnRequest = serde_json::from_str(&raw)
-            .map_err(|e| CarError::invalid_request(format!("invalid turn request JSON: {e}")))?;
+        let req: CarTurnRequest = super::parse_request("turn", &raw)?;
         let client = CarClient::new(store);
         block_on(client.send_turn(req))
     }))
@@ -134,9 +133,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeListRecen
             if raw.trim().is_empty() {
                 CarRecentMessagesRequest::default()
             } else {
-                serde_json::from_str(&raw).map_err(|e| {
-                    CarError::invalid_request(format!("invalid recent messages JSON: {e}"))
-                })?
+                super::parse_request("recent messages", &raw)?
             }
         };
         let client = CarClient::new(store);
@@ -177,8 +174,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeAnswerDec
     let result = catch_unwind(AssertUnwindSafe(|| {
         let store = CarStore::android_from_jni(&mut env, &context)?;
         let raw = read_jstring(&mut env, &req_json)?;
-        let req: CarAnswerDecisionRequest = serde_json::from_str(&raw)
-            .map_err(|e| CarError::invalid_request(format!("invalid answer decision JSON: {e}")))?;
+        let req: CarAnswerDecisionRequest = super::parse_request("answer decision", &raw)?;
         let client = CarClient::new(store);
         block_on(client.answer_decision(
             &req.session_ref,
@@ -209,9 +205,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeLiveStart
             if raw.trim().is_empty() {
                 CarLiveStartRequest::default()
             } else {
-                serde_json::from_str(&raw).map_err(|e| {
-                    CarError::invalid_request(format!("invalid live start JSON: {e}"))
-                })?
+                super::parse_request("live start", &raw)?
             }
         };
 

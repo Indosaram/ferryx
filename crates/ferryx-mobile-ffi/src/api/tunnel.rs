@@ -62,8 +62,16 @@ pub async fn open_tunnel_over(
     carrier: Arc<dyn ByteCarrier>,
     timeout_ms: u32,
 ) -> Result<Arc<Tunnel>, BridgeError> {
-    run(async move { Tunnel::open_over(&attach_dir()?, &params, carrier, wait(timeout_ms)).await })
-        .await
+    run(async move {
+        match attach_dir() {
+            Ok(dir) => Tunnel::open_over(&dir, &params, carrier, wait(timeout_ms)).await,
+            Err(error) => {
+                Tunnel::discard(carrier);
+                Err(error)
+            }
+        }
+    })
+    .await
 }
 
 fn wait(timeout_ms: u32) -> Duration {
@@ -72,9 +80,11 @@ fn wait(timeout_ms: u32) -> Duration {
 
 #[uniffi::export]
 impl Tunnel {
-    /// The next plaintext bytes, or nothing once the machine has finished the stream.
+    /// The next plaintext bytes, or nothing once the stream is over. A read the caller abandons
+    /// loses nothing: the bytes go to the next one.
     pub async fn read(self: Arc<Self>) -> Result<Option<Vec<u8>>, BridgeError> {
-        run(async move { self.read_next().await }).await
+        // Not through `run`, which would go on reading after the caller gave up.
+        self.read_next().await
     }
 
     /// Sends `bytes` in order and resolves when the transport has taken them, so awaiting each

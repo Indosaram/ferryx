@@ -101,8 +101,9 @@ pub struct HttpResponse {
 
 /// Unified WebSocket stream over either direct TLS/TCP or a Noise IK encrypted pipe.
 pub enum CarWebSocket {
-    Direct(WebSocketStream<MaybeTlsStream<TcpStream>>),
-    Tunnel(WebSocketStream<DuplexStream>),
+    /// Boxed: the TLS connection state is far larger than the tunnel's pipe.
+    Direct(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
+    Tunnel(Box<WebSocketStream<DuplexStream>>),
 }
 
 /// Write half of a split [`CarWebSocket`].
@@ -121,11 +122,11 @@ impl CarWebSocket {
     pub fn split(self) -> (CarWsSink, CarWsStream) {
         match self {
             Self::Direct(ws) => {
-                let (sink, stream) = ws.split();
+                let (sink, stream) = (*ws).split();
                 (CarWsSink::Direct(sink), CarWsStream::Direct(stream))
             }
             Self::Tunnel(ws) => {
-                let (sink, stream) = ws.split();
+                let (sink, stream) = (*ws).split();
                 (CarWsSink::Tunnel(sink), CarWsStream::Tunnel(stream))
             }
         }
@@ -657,7 +658,7 @@ impl CarTransport {
                             CarError::new(CarErrorCode::Timeout, "WebSocket connect timed out.")
                         })?
                         .map_err(map_ws_connect_error)?;
-                Ok(CarWebSocket::Direct(socket))
+                Ok(CarWebSocket::Direct(Box::new(socket)))
             }
             CarCredentials::Account { .. } => self.connect_websocket_account(path_and_query).await,
         }
@@ -783,7 +784,7 @@ impl CarTransport {
                     CarError::new(CarErrorCode::Timeout, "Tunnel WebSocket upgrade timed out.")
                 })?
                 .map_err(map_ws_connect_error)?;
-        Ok(CarWebSocket::Tunnel(socket))
+        Ok(CarWebSocket::Tunnel(Box::new(socket)))
     }
 
     async fn ensure_account_device_token(

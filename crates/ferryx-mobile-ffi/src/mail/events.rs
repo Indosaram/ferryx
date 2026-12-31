@@ -8,6 +8,7 @@ use tokio::sync::broadcast::{error::RecvError, Receiver};
 
 /// Delivers one event; `false` drops the subscription.
 pub type Sink = Box<dyn Fn(&MailEvent) -> bool + Send>;
+type NewMailListener = Box<dyn Fn(&MailEvent) + Send>;
 
 #[derive(Default)]
 struct Inner {
@@ -16,7 +17,7 @@ struct Inner {
     /// The last reachability of each account: a screen opened while offline missed the event.
     connections: BTreeMap<String, bool>,
     /// Hears every new message natively, whichever page is loaded.
-    new_mail: Option<Box<dyn Fn(&MailEvent) + Send>>,
+    new_mail: Option<NewMailListener>,
 }
 
 #[derive(Default)]
