@@ -45,6 +45,9 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   /** One thread at a time, so frames are applied in the order they came. */
   private val decoding = Dispatchers.Default.limitedParallelism(1)
 
+  /** Counts resets, so that a frame decoded before one is not shown after it. */
+  private var generation = 0
+
   /** Frames that were applied but are not on screen yet. */
   private val undrawn = LinkedHashSet<CancellableContinuation<Double?>>()
   private var visible = false
@@ -94,7 +97,9 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
    * if the terminal is out of sight.
    */
   suspend fun applyFrame(text: String): Double? {
+    val asked = generation
     val frame = withContext(decoding) { decodeFrame(text) }
+    if (asked != generation) return null
     screen = Screen.after(screen, frame)
     restartBlink()
     invalidate()
@@ -103,6 +108,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   /** Forgets the screen, for a terminal that now shows another session. */
   fun reset() {
+    generation++
     screen = null
     clearField()
     invalidate()

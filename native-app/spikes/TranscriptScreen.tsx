@@ -2,6 +2,7 @@ import { LegendList } from "@legendapp/list/react-native";
 import { useCallback, useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
+import { launchArgument } from "./launch";
 import { rowsFrom, type Row } from "./transcript";
 
 const SEED = 10_000;
@@ -13,7 +14,7 @@ const PAGE = 50;
  */
 export function TranscriptScreen() {
   const [rows, setRows] = useState<Row[]>(() => rowsFrom(0, SEED));
-  const [streaming, setStreaming] = useState(false);
+  const [streaming, setStreaming] = useState(() => launchArgument("SpikeAuto") !== undefined);
 
   const prepend = useCallback(() => {
     setRows(current => {

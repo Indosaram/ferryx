@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
 import { TerminalView, type TerminalRef } from "../modules/ferryx-terminal";
+import { launchArgument } from "./launch";
 import { busyFrame, percentile } from "./loopback";
 import { THEME } from "./theme";
 
@@ -12,7 +13,7 @@ const SECONDS = 60;
 export function StreamScreen() {
   const terminal = useRef<TerminalRef>(null);
   const size = useRef({ cols: 48, rows: 40 });
-  const [running, setRunning] = useState(false);
+  const [running, setRunning] = useState(() => launchArgument("SpikeAuto") !== undefined);
   const [status, setStatus] = useState("idle");
 
   useEffect(() => {
