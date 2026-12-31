@@ -1155,16 +1155,29 @@ mod tests {
         addr
     }
 
+    /// Notes what the upgrade asked for. The error type is the trait's.
+    struct RecordUri(Arc<Mutex<Option<String>>>);
+
+    impl tokio_tungstenite::tungstenite::handshake::server::Callback for RecordUri {
+        fn on_request(
+            self,
+            request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+            response: tokio_tungstenite::tungstenite::handshake::server::Response,
+        ) -> Result<
+            tokio_tungstenite::tungstenite::handshake::server::Response,
+            tokio_tungstenite::tungstenite::handshake::server::ErrorResponse,
+        > {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(request.uri().to_string());
+            Ok(response)
+        }
+    }
+
     /// The machine's gateway inside the secure pipe: accepts only the preview upgrade for the dev
     /// server, then splices the websocket to it.
     async fn gateway(pipe: DuplexStream, dev: SocketAddr, seen: Arc<Mutex<Vec<String>>>) {
         let captured = Arc::new(Mutex::new(None::<String>));
-        let sink = Arc::clone(&captured);
-        let callback = move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
-                             response: tokio_tungstenite::tungstenite::handshake::server::Response| {
-            *sink.lock().unwrap_or_else(PoisonError::into_inner) = Some(request.uri().to_string());
-            Ok::<_, tokio_tungstenite::tungstenite::handshake::server::ErrorResponse>(response)
-        };
+        let callback = RecordUri(Arc::clone(&captured));
         let Ok(socket) = tokio_tungstenite::accept_hdr_async(pipe, callback).await else {
             return;
         };
