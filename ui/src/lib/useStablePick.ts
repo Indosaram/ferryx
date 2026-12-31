@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 /**
  * The shown position in a list that changes under the reader. The pick follows its item when
@@ -13,6 +13,8 @@ export function useStablePick(ids: readonly string[]): readonly [number, (index:
   useEffect(() => {
     setPick((previous) => (previous.id === id && previous.at === index ? previous : { id, at: index }));
   }, [id, index]);
-  const choose = useCallback((next: number) => setPick({ id: ids[next], at: next }), [ids]);
+  const idsRef = useRef(ids);
+  idsRef.current = ids;
+  const choose = useCallback((next: number) => setPick({ id: idsRef.current[next], at: next }), []);
   return [index, choose];
 }

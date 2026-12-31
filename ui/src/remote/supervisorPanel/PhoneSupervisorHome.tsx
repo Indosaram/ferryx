@@ -355,7 +355,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     setSubview("home");
     setDecisionIdx(focusedDecisionIdx);
     focusedRef.current?.done();
-  }, [focusedDecisionIdx]);
+  }, [focusedDecisionIdx, setDecisionIdx]);
   const revealWaitingRef = focused && focusedDecisionIdx < 0 ? focused.sessionRef : null;
 
   const sessionByRef = useMemo(() => new Map((snapshot?.sessions ?? []).map((session) => [session.sessionRef, session] as const)), [snapshot]);
