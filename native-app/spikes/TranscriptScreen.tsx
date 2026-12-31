@@ -1,5 +1,5 @@
 import { LegendList } from "@legendapp/list/react-native";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { FlatList, Pressable, StyleSheet, Text, View } from "react-native";
 
 import { launchArgument } from "./launch";
@@ -9,7 +9,7 @@ const SEED = 10_000;
 const PAGE = 50;
 
 /** One change each from "legend", to find what a memory or frame difference comes from. */
-const VARIANTS = ["legend", "norecycle", "noanchor", "flatlist", "plain", "const"] as const;
+const VARIANTS = ["legend", "arrayswap", "norecycle", "noanchor", "flatlist", "plain", "const"] as const;
 type Variant = (typeof VARIANTS)[number];
 const CONSTANT_TEXT = rowsFrom(0, 1)[0]!.text;
 
@@ -22,6 +22,7 @@ export function TranscriptScreen() {
   const [streaming, setStreaming] = useState(() => launchArgument("SpikeAuto") !== undefined);
 
   const [variant, setVariant] = useState<Variant>("legend");
+  const [live] = useState(createLiveText);
   const latest = useRef(rows);
   latest.current = rows;
 
@@ -36,7 +37,7 @@ export function TranscriptScreen() {
   }, []);
 
   const renderItem = ({ item }: { item: Row }) =>
-    variant === "plain" ? <View style={styles.plain} /> : <Text style={styles.row}>{variant === "const" ? CONSTANT_TEXT : item.text}</Text>;
+    variant === "plain" ? <View style={styles.plain} /> : <RowText live={live} id={item.id} text={variant === "const" ? CONSTANT_TEXT : item.text} />;
 
   const prepend = useCallback(() => {
     setRows(current => {
@@ -51,17 +52,21 @@ export function TranscriptScreen() {
     let ticks = 0;
     const timer = setInterval(() => {
       ticks++;
-      setRows(current => {
-        if (ticks % 40 === 0) return [...current, ...rowsFrom(Number(current.at(-1)!.id) + 1, 1)];
-        const last = current.at(-1)!;
-        const next = current.slice();
-        next[next.length - 1] = { id: last.id, text: `${last.text} token${ticks}` };
-        return next;
-      });
+      const last = latest.current.at(-1)!;
+      if (ticks % 40 === 0) {
+        // The finished text moves into the data once, together with the row that follows it.
+        const text = live.textOf(last.id, last.text);
+        setRows(current => [...current.slice(0, -1), { id: last.id, text }, ...rowsFrom(Number(last.id) + 1, 1)]);
+      } else if (variant === "arrayswap") {
+        setRows(current => [...current.slice(0, -1), { id: last.id, text: `${current.at(-1)!.text} token${ticks}` }]);
+      } else {
+        // Only the row that shows this text renders; the list keeps the same data.
+        live.set(last.id, `${live.textOf(last.id, last.text)} token${ticks}`);
+      }
       if (ticks % 60 === 0) prepend();
     }, 50);
     return () => clearInterval(timer);
-  }, [streaming, prepend]);
+  }, [streaming, variant, live, prepend]);
 
   return (
     <View style={styles.fill}>
@@ -107,6 +112,32 @@ export function TranscriptScreen() {
       )}
     </View>
   );
+}
+
+/** The text of the row that is being streamed, outside the list data. */
+function createLiveText() {
+  let id: string | undefined;
+  let value = "";
+  const listeners = new Set<() => void>();
+  return {
+    textOf: (row: string, text: string) => (row === id ? value : text),
+    set(row: string, text: string) {
+      id = row;
+      value = text;
+      listeners.forEach(listener => listener());
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+function RowText({ live, id, text }: { live: ReturnType<typeof createLiveText>; id: string; text: string }) {
+  const shown = useSyncExternalStore(live.subscribe, () => live.textOf(id, text));
+  return <Text style={styles.row}>{shown}</Text>;
 }
 
 type HermesGlobal = { HermesInternal?: { getInstrumentedStats?: () => Record<string, number> } };
