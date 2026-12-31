@@ -357,6 +357,51 @@ describe("createLayoutSyncLoop", () => {
     expect(JSON.stringify(puts[0].tabs)).toContain("b2");
   });
 
+  it("publishes saved tabs under their worktree, beside the tab of a session a phone opened first", async () => {
+    const ownerTab: SharedTab = {
+      id: "tab:owner-phone", kind: "terminal", label: "Terminal", pinned: false,
+      paneTree: { type: "leaf", leafId: "pane:owner-phone", backendSessionId: "phone" },
+    };
+    const saved = (workspaceId: string) => ({
+      ...serializeWorkspaceState(workspaceId, "/repo", {
+        workspaceId, worktrees: [], activeWorktreePath: "/repo", layout: splitLayout(),
+        sessions: { s1: session("s1", "b1"), s2: session("s2", "b2") },
+      }).workspaces[workspaceId],
+    });
+    const seed = async (doc: Partial<SharedLayout>, open: string | null = null) => {
+      const puts: Array<{ key?: string; baseRevision: number; tabs: SharedTab[] }> = [];
+      const { layout, ...rest } = saved("seeded");
+      await publishPersistedLayouts(
+        [{ ...rest, layout, worktreeLayouts: { "/wt/side": layout, "/wt/unlisted": layout } }],
+        (workspaceId, key) => ({
+          get: async () => ({ ...emptyDoc(0), workspaceId, ...(key ? doc : {}) }),
+          put: async (baseRevision, tabs) => {
+            puts.push({ key, baseRevision, tabs });
+            return { layout: { workspaceId, revision: baseRevision + 1, tabs }, conflict: false };
+          },
+        }),
+        open,
+        { worktreesOf: () => [
+          { path: "/repo", identity: null },
+          { path: "/wt/side", identity: { wsId: "seeded", slug: "side" } },
+        ] },
+      );
+      return puts;
+    };
+
+    const keys = (puts: Awaited<ReturnType<typeof seed>>) => puts.map(({ key }) => key).sort();
+    expect(keys(await seed({}))).toEqual(["main", "wt:side", undefined]);
+    // The worktree on screen has its own loop; the others of that project do not.
+    expect(keys(await seed({}, "seeded"))).toEqual(["wt:side"]);
+
+    const [beside] = await seed({ revision: 1, tabs: [ownerTab] }, "seeded");
+    expect(beside.baseRevision).toBe(1);
+    for (const id of ["phone", "b1", "b2"]) expect(JSON.stringify(beside.tabs)).toContain(`"${id}"`);
+
+    // Someone edited the document since: what it lacks may have been closed there.
+    expect(await seed({ revision: 2, tabs: [ownerTab] }, "seeded")).toEqual([]);
+  });
+
   it("skips redundant LayoutGet RPCs for confirmed workspaces and retries unreachable or re-added ones", async () => {
     const getCounts: Record<string, number> = {};
     const revisions: Record<string, number | null> = {

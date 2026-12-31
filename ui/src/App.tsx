@@ -2803,6 +2803,21 @@ function WorkspaceApp({
   // Inactive workspaces already confirmed to hold a daemon layout at revision > 0.
   const publishedLayoutWorkspaceIdsRef = useRef<Set<string>>(new Set());
   const publishedLayoutDaemonEpochRef = useRef<string | null>(null);
+  const listedWorktreesRef = useRef(rawInactiveProjectWorktrees);
+  listedWorktreesRef.current = rawInactiveProjectWorktrees;
+  const publishUnshownLayouts = useCallback((session: PersistedWorkspaceSession) => {
+    void publishPersistedLayouts(
+      Object.values(session.workspaces),
+      layoutSyncHostTransport,
+      activeProjectRef.current?.workspaceId ?? null,
+      {
+        confirmedPublished: publishedLayoutWorkspaceIdsRef.current,
+        worktreesOf: (workspaceId) => (stateRef.current.workspaceId === workspaceId
+          ? stateRef.current.worktrees
+          : listedWorktreesRef.current[workspaceId] ?? []),
+      },
+    ).catch((error) => console.error("Layout sync publish failed:", error));
+  }, [stateRef]);
   const persistSessionStrict = useCallback((workspaceId: string, repoRoot: string, currentState: WorkspaceState, current?: () => boolean) => {
     return enqueueStrictPersistence(saveChainRef, async () => {
         if (current && !current()) throw new Error("Recovery admission cancelled");
@@ -2841,15 +2856,14 @@ function WorkspaceApp({
             }
             publishedLayoutDaemonEpochRef.current = activeEpoch;
           }
-          void publishPersistedLayouts(
-            Object.values(session.workspaces),
-            layoutSyncHostTransport,
-            activeProjectRef.current?.workspaceId ?? null,
-            { confirmedPublished: publishedLayoutWorkspaceIdsRef.current },
-          ).catch((error) => console.error("Layout sync publish failed:", error));
+          publishUnshownLayouts(session);
         }
     });
-  }, [isNativeRuntime, isPrimary]);
+  }, [isNativeRuntime, isPrimary, publishUnshownLayouts]);
+  // A saved worktree is published under the name its listing gives it, and that can come after the save.
+  useEffect(() => {
+    if (isNativeRuntime && isPrimary && cachedLoadedSessionRef.current) publishUnshownLayouts(cachedLoadedSessionRef.current);
+  }, [isNativeRuntime, isPrimary, publishUnshownLayouts, rawInactiveProjectWorktrees, state.worktrees]);
   useEffect(() => {
     setLocalRecoveryPersistence((workspaceId, snapshot, current) => {
       const project = projectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);
