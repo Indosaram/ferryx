@@ -2083,6 +2083,7 @@ dependencies = [
  "ferryx-mail",
  "ferryx-mail-core",
  "ferryx-mail-seal",
+ "futures-executor",
  "futures-util",
  "hmac 0.12.1",
  "http",
