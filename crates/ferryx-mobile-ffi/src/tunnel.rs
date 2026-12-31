@@ -254,6 +254,13 @@ mod tests {
 
     use super::*;
     use crate::attach_bridge::{test_machine, DIRECT_ATTACH_SESSION_ID};
+    use crate::preview_proxy::{
+        validate_preview_target, PreviewConfig, PreviewError, PreviewRegistry, UpstreamDialer,
+        UpstreamFuture, ENTER_PATH,
+    };
+
+    /// The most threads foreign carrier calls may ever hold.
+    const CARRIER_THREADS_LIMIT: usize = 4;
 
     const WAIT: Duration = Duration::from_secs(10);
     /// Message 1 of the IK handshake with an empty payload: an ephemeral key, the sealed static
@@ -318,6 +325,7 @@ mod tests {
         incoming: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
         outgoing: mpsc::UnboundedSender<Vec<u8>>,
         closes: AtomicUsize,
+        closed: tokio::sync::Notify,
     }
 
     #[async_trait::async_trait]
@@ -339,6 +347,7 @@ mod tests {
 
         fn close(&self) {
             self.closes.fetch_add(1, Ordering::SeqCst);
+            self.closed.notify_one();
         }
     }
 
@@ -347,6 +356,20 @@ mod tests {
         machine: &AttachIdentity,
         session_id: &str,
     ) -> (Arc<ChannelCarrier>, tokio::task::JoinHandle<()>) {
+        carrier_serving(machine, session_id, |secure| {
+            echo(attach_bridge::secure_byte_stream(secure))
+        })
+    }
+
+    /// As [`carrier_to`], with what the machine does after the handshake.
+    fn carrier_serving<F>(
+        machine: &AttachIdentity,
+        session_id: &str,
+        serve: impl FnOnce(SecureStream<DuplexStream>) -> F + Send + 'static,
+    ) -> (Arc<ChannelCarrier>, tokio::task::JoinHandle<()>)
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
         let (to_phone, incoming) = mpsc::unbounded_channel();
         let (outgoing, mut from_phone) = mpsc::unbounded_channel::<Vec<u8>>();
         let responder = AttachResponder::new(machine, "m1", session_id, "1").expect("responder");
@@ -370,13 +393,14 @@ mod tests {
         });
         let serving = tokio::spawn(async move {
             if let Ok((secure, _)) = responder.accept(near, |_| true).await {
-                echo(attach_bridge::secure_byte_stream(secure)).await;
+                serve(secure).await;
             }
         });
         let carrier = Arc::new(ChannelCarrier {
             incoming: Mutex::new(incoming),
             outgoing,
             closes: AtomicUsize::new(0),
+            closed: tokio::sync::Notify::new(),
         });
         (carrier, serving)
     }
@@ -516,5 +540,231 @@ mod tests {
         }
         assert_eq!(connections.load(Ordering::SeqCst), 1);
         accepting.abort();
+    }
+
+    async fn open_channel(dir: &Path, key: &str, carrier: Arc<dyn ByteCarrier>) -> Arc<Tunnel> {
+        Tunnel::open_over(dir, &channel_params(key.into()), carrier, WAIT)
+            .await
+            .expect("open")
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_read_loses_no_byte() {
+        let machine = generate_attach_identity();
+        let (carrier, _serving) = carrier_to(&machine, "rtc-session");
+        let dir = tempfile::tempdir().expect("temp");
+        let tunnel = open_channel(dir.path(), &machine.public_key, carrier).await;
+        let mut abandoned = Box::pin(Arc::clone(&tunnel).read());
+        assert!(futures_util::poll!(abandoned.as_mut()).is_pending());
+        drop(abandoned);
+
+        let payload: Vec<u8> = (0..100_000u32).map(|index| index as u8).collect();
+        tunnel.write_all(&payload).await.expect("write");
+        let echoed = tokio::time::timeout(WAIT, async {
+            let mut bytes = Vec::new();
+            while bytes.len() < payload.len() {
+                let next = Arc::clone(&tunnel).read().await;
+                bytes.extend(next.expect("read").expect("open"));
+            }
+            bytes
+        })
+        .await
+        .expect("no byte went to the abandoned read");
+        assert_eq!(echoed, payload);
+    }
+
+    #[tokio::test]
+    async fn the_carrier_is_closed_when_the_stream_ends_or_fails() {
+        // A frame that does not decrypt.
+        let forged = [&20u32.to_be_bytes()[..], &[7u8; 20]].concat();
+        for (last_words, expected) in [
+            (Vec::new(), Ok(None)),
+            (forged, Err(BridgeError::HandshakeFailed)),
+        ] {
+            let machine = generate_attach_identity();
+            let (carrier, _serving) = carrier_serving(&machine, "rtc-session", |mut secure| async move {
+                let _ = secure.inner.write_all(&last_words).await;
+                if last_words.is_empty() {
+                    let _ = secure.inner.shutdown().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            });
+            let dir = tempfile::tempdir().expect("temp");
+            let tunnel = open_channel(
+                dir.path(),
+                &machine.public_key,
+                Arc::clone(&carrier) as Arc<dyn ByteCarrier>,
+            )
+            .await;
+            assert_eq!(tunnel.read_next().await, expected);
+            tokio::time::timeout(WAIT, carrier.closed.notified())
+                .await
+                .expect("the carrier is closed while the tunnel is still held");
+            assert_eq!(carrier.closes.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// Holds every thread that reaches it until opened.
+    #[derive(Default)]
+    struct Gate {
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+        /// The threads that were held.
+        held: std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, String>>,
+    }
+
+    impl Gate {
+        fn hold(&self) {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or_default().to_string();
+            self.held.lock().expect("held").insert(thread.id(), name);
+            let open = self.open.lock().expect("gate");
+            drop(self.opened.wait_while(open, |open| !*open).expect("gate"));
+        }
+
+        fn open(&self) {
+            *self.open.lock().expect("gate") = true;
+            self.opened.notify_all();
+        }
+
+        fn is_open(&self) -> bool {
+            *self.open.lock().expect("gate")
+        }
+    }
+
+    /// A carrier whose foreign calls block their thread, as a synchronous call into a JavaScript
+    /// thread that never answers would.
+    struct StuckCarrier {
+        inner: Arc<ChannelCarrier>,
+        gate: Arc<Gate>,
+        stuck: std::sync::atomic::AtomicBool,
+    }
+
+    impl StuckCarrier {
+        fn hold_if_stuck(&self) {
+            if self.stuck.load(Ordering::SeqCst) {
+                self.gate.hold();
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ByteCarrier for StuckCarrier {
+        async fn receive(&self) -> Result<Option<Vec<u8>>, CarrierError> {
+            self.hold_if_stuck();
+            self.inner.receive().await
+        }
+
+        async fn send(&self, bytes: Vec<u8>) -> Result<(), CarrierError> {
+            self.hold_if_stuck();
+            self.inner.send(bytes).await
+        }
+
+        fn close(&self) {
+            self.hold_if_stuck();
+            self.inner.close();
+        }
+    }
+
+    struct NoUpstream;
+
+    impl UpstreamDialer for NoUpstream {
+        fn dial(&self) -> UpstreamFuture {
+            Box::pin(async { Err(PreviewError::TargetNotLoopback) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_carrier_that_blocks_forever_holds_nothing_else_up() {
+        let gate = Arc::new(Gate::default());
+        // Ends the test instead of hanging it when something waits on a stuck carrier.
+        let (finished, watched) = std::sync::mpsc::channel::<()>();
+        let guard = Arc::clone(&gate);
+        let watchdog = std::thread::spawn(move || {
+            let _ = watched.recv_timeout(WAIT);
+            guard.open();
+        });
+        let machine = generate_attach_identity();
+        let dir = tempfile::tempdir().expect("temp");
+        let stuck = |stuck: bool| {
+            let (inner, _serving) = carrier_to(&machine, "rtc-session");
+            Arc::new(StuckCarrier {
+                inner,
+                gate: Arc::clone(&gate),
+                stuck: stuck.into(),
+            })
+        };
+
+        // Dropping a tunnel returns although closing its carrier never does.
+        let carrier = stuck(false);
+        let tunnel = open_channel(
+            dir.path(),
+            &machine.public_key,
+            Arc::clone(&carrier) as Arc<dyn ByteCarrier>,
+        )
+        .await;
+        carrier.stuck.store(true, Ordering::SeqCst);
+        drop(tunnel);
+        assert!(!gate.is_open(), "drop waited for the carrier");
+
+        // Another carrier tunnel still works.
+        let (other, _serving) = carrier_to(&machine, "rtc-session");
+        let other = open_channel(dir.path(), &machine.public_key, other).await;
+        other.write_all(b"still here").await.expect("write");
+        assert_eq!(read_exactly(&other, 10).await, b"still here");
+
+        // A hundred stuck tunnels each end at their handshake timeout.
+        for _ in 0..100 {
+            let refused = Tunnel::open_over(
+                dir.path(),
+                &channel_params(machine.public_key.clone()),
+                stuck(true),
+                Duration::from_millis(20),
+            )
+            .await;
+            assert_eq!(refused.err(), Some(BridgeError::Timeout));
+        }
+        assert!(!gate.is_open(), "something waited for a stuck carrier");
+        let held: Vec<String> = gate.held.lock().expect("held").values().cloned().collect();
+        assert!(!held.is_empty() && held.len() <= CARRIER_THREADS_LIMIT, "{held:?}");
+        assert!(held.iter().all(|name| name != "ferryx-core"), "{held:?}");
+
+        // The shared runtime still runs timers, direct tunnels and loopback proxies.
+        let addr = test_machine::spawn(machine.clone(), "m1", "1", echo).await;
+        let params = direct(addr, machine.public_key.clone());
+        let pins = dir.path().to_path_buf();
+        let shared = runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let direct = Tunnel::open(&pins, &params, WAIT).await.expect("direct");
+            direct.write_all(b"direct").await.expect("write");
+            assert_eq!(read_exactly(&direct, 6).await, b"direct");
+
+            let registry = Arc::new(PreviewRegistry::default());
+            let target = validate_preview_target("127.0.0.1", 5173).expect("target");
+            let dialer = Arc::new(NoUpstream);
+            let started = registry
+                .start("site".into(), target, dialer, None, PreviewConfig::default())
+                .await
+                .expect("proxy");
+            let port = started.port;
+            let mut browser = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect");
+            let request = format!("GET {ENTER_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+            browser.write_all(request.as_bytes()).await.expect("write");
+            let mut status = [0u8; 12];
+            browser.read_exact(&mut status).await.expect("answer");
+            assert_eq!(&status, b"HTTP/1.1 200");
+            assert!(registry.stop("site").await);
+        });
+        tokio::time::timeout(WAIT, shared)
+            .await
+            .expect("the shared runtime is not held up")
+            .expect("shared work");
+        assert!(!gate.is_open(), "something waited for a stuck carrier");
+
+        finished.send(()).expect("watchdog");
+        watchdog.join().expect("watchdog");
     }
 }

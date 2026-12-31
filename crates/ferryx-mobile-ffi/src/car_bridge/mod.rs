@@ -17,6 +17,19 @@ pub mod jni_android;
 pub mod live_session;
 pub mod transport;
 
+/// A request a native caller passed as JSON.
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios", test)),
+    allow(dead_code)
+)]
+pub(crate) fn parse_request<T: serde::de::DeserializeOwned>(
+    what: &str,
+    raw: &str,
+) -> Result<T, CarError> {
+    serde_json::from_str(raw)
+        .map_err(|e| CarError::invalid_request(format!("invalid {what} JSON: {e}")))
+}
+
 #[cfg(test)]
 mod tests;
 
