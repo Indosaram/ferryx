@@ -106,7 +106,7 @@ export const PURE_RUST_CRATES = new Set([
   "browser-engine-protocol", "ferryx-account", "ferryx-agent-control-proto", "ferryx-agent-detect",
   "ferryx-attach-core", "ferryx-browser", "ferryx-browser-import", "ferryx-calendar", "ferryx-core",
   "ferryx-daemon-protocol", "ferryx-foundation", "ferryx-hub", "ferryx-hub-agent",
-  "ferryx-hub-chat", "ferryx-hub-lanes", "ferryx-hub-ops", "ferryx-hub-policy", "ferryx-hub-supervisor",
+  "ferryx-hub-chat", "ferryx-hub-lanes", "ferryx-hub-ops", "ferryx-hub-policy", "ferryx-hub-supervisor", "ferryx-hub-work",
   "ferryx-hub-checkpoint", "ferryx-hub-core", "ferryx-hub-engine", "ferryx-hub-http",
   "ferryx-hub-proto", "ferryx-hub-sync", "ferryx-hub-voice", "ferryx-mail", "ferryx-mail-core",
   "ferryx-mail-proto", "ferryx-notify", "ferryx-paired-host", "ferryx-power",

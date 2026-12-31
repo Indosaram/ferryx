@@ -1,0 +1,21 @@
+[package]
+name = "ferryx-hub-work"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Pure work-state transition model and single-transaction store for Ferryx hub"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+hub-slack = []
+hub-discord = []
+hub-voice = []
+hub-telegram = []
+hub-mcp-client = []
+test-env-isolation = []
+test-support = []
+
+[dependencies]
+thiserror = "2"

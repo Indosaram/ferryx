@@ -4704,6 +4704,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-hub-work"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ferryx-mail"
 version = "0.1.0"
 dependencies = [

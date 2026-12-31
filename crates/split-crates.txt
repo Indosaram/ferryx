@@ -16,6 +16,7 @@ crates/ferryx-native-terminal/Cargo.toml
 crates/ferryx-notify/Cargo.toml
 crates/ferryx-hub-proto/Cargo.toml
 crates/ferryx-hub-core/Cargo.toml
+crates/ferryx-hub-work/Cargo.toml
 crates/ferryx-hub-voice/Cargo.toml
 crates/ferryx-hub-sync/Cargo.toml
 crates/ferryx-hub-policy/Cargo.toml

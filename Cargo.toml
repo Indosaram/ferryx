@@ -36,6 +36,7 @@ members = [
     "crates/ferryx-hub-agent",
     "crates/ferryx-hub-checkpoint",
     "crates/ferryx-hub-core",
+    "crates/ferryx-hub-work",
     "crates/ferryx-hub-policy",
     "crates/ferryx-hub-lanes",
     "crates/ferryx-hub-supervisor",
