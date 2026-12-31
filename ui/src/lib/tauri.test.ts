@@ -57,6 +57,7 @@ import {
   cancelWorktreeDiskScan,
   getWorktreeDiskScanResult,
   onWorktreeDiskScanProgress,
+  onWorkspaceLayoutChanged,
   previewWorktreeDelete,
   registerProject,
   signalTerminal,
@@ -1262,5 +1263,89 @@ describe("replacementSessionId", () => {
     expect(replacementSessionId(notFound())).toBeNull();
     expect(replacementSessionId(notFound({ replacementSessionId: "" }))).toBeNull();
     expect(replacementSessionId(notFound({ replacementSessionId: 7 }))).toBeNull();
+  });
+});
+
+describe("onWorkspaceLayoutChanged", () => {
+  const listeners = new Map<string, (event: { payload: unknown }) => void>();
+  const unlisten = vi.fn();
+
+  beforeEach(() => {
+    listeners.clear();
+    unlisten.mockReset();
+    core.isTauri.mockReturnValue(true);
+    events.listen.mockReset();
+    events.listen.mockImplementation(async (name: string, listener: (event: { payload: unknown }) => void) => {
+      listeners.set(name, listener);
+      return unlisten;
+    });
+  });
+
+  async function subscribe() {
+    const handler = vi.fn();
+    const dispose = await onWorkspaceLayoutChanged(handler);
+    return {
+      handler,
+      dispose,
+      own: (payload: unknown) => listeners.get("workspace_layout_changed")!({ payload }),
+      paired: (payload: unknown) => listeners.get("paired_workspace_layout_changed")!({ payload }),
+    };
+  }
+
+  it("reports a document of this machine and of a paired host", async () => {
+    const { handler, own, paired, dispose } = await subscribe();
+    own({ workspaceId: "ws", worktreeKey: "wt:a", revision: "7" });
+    paired({ hostId: "host-1", workspaceId: "ws", worktreeKey: null, revision: "0" });
+    expect(handler.mock.calls).toEqual([
+      [{ hostId: null, workspaceId: "ws", worktreeKey: "wt:a", revision: 7 }],
+      [{ hostId: "host-1", workspaceId: "ws", worktreeKey: null, revision: 0 }],
+    ]);
+    dispose();
+    expect(unlisten).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports that every document may have changed", async () => {
+    const { handler, own, paired } = await subscribe();
+    own({ workspaceId: null });
+    paired({ hostId: "host-1", workspaceId: null });
+    expect(handler.mock.calls).toEqual([
+      [{ hostId: null, workspaceId: null, worktreeKey: null, revision: null }],
+      [{ hostId: "host-1", workspaceId: null, worktreeKey: null, revision: null }],
+    ]);
+  });
+
+  it("ignores malformed payloads", async () => {
+    const { handler, own, paired } = await subscribe();
+    for (const payload of [
+      null,
+      "ws",
+      {},
+      { worktreeKey: null, revision: "7" },
+      { workspaceId: 7, worktreeKey: null, revision: "7" },
+      { workspaceId: "ws", revision: "7" },
+      { workspaceId: "ws", worktreeKey: 7, revision: "7" },
+      { workspaceId: "ws", worktreeKey: null },
+      { workspaceId: "ws", worktreeKey: null, revision: "seven" },
+      { workspaceId: "ws", worktreeKey: null, revision: "-1" },
+    ]) {
+      own(payload);
+      paired(payload && typeof payload === "object" ? { hostId: "host-1", ...payload } : payload);
+    }
+    paired({ workspaceId: "ws", worktreeKey: null, revision: "7" });
+    paired({ workspaceId: null });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("drops the first listener when the second cannot be added", async () => {
+    events.listen.mockReset();
+    events.listen.mockResolvedValueOnce(unlisten).mockRejectedValueOnce(new Error("denied"));
+    await expect(onWorkspaceLayoutChanged(vi.fn())).rejects.toThrow("denied");
+    expect(unlisten).toHaveBeenCalledOnce();
+  });
+
+  it("listens to nothing outside the desktop app", async () => {
+    core.isTauri.mockReturnValue(false);
+    (await onWorkspaceLayoutChanged(vi.fn()))();
+    expect(events.listen).not.toHaveBeenCalled();
   });
 });

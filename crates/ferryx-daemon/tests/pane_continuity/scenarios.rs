@@ -1,9 +1,10 @@
-//! Scenarios A-K of the pane continuity plan.
+//! Scenarios A-L of the pane continuity plan.
 
 use crate::harness::{
     bounded, pane_records, step, Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE,
 };
-use ferryx_daemon::daemon::protocol::{DaemonResponse, DaemonStreamMessage};
+use ferryx_daemon::daemon::protocol::{DaemonRemoteEvent, DaemonResponse, DaemonStreamMessage};
+use ferryx_paired_host_runtime::fleet_watcher::PAIRED_WORKSPACE_LAYOUT_CHANGED_EVENT;
 use rand::{rngs::StdRng, Rng as _, SeedableRng as _};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -958,6 +959,68 @@ async fn scenario_f_network_cut_keeps_the_process() {
     assert_eq!((after, leaves(&again)), (revision, leaves(&seen)));
     assert_eq!(process(&pair, &pane).pid, pid);
     assert_eq!(pair.stubs.starts(&pair.conversation(1)), 1);
+}
+
+type Events = tokio::sync::mpsc::Receiver<DaemonRemoteEvent>;
+
+/// The next event about a paired host's layouts that the viewer's daemon sends its windows.
+async fn paired_layout_event(events: &mut Events, what: &str) -> Value {
+    bounded(what, async {
+        loop {
+            let event = events.recv().await.expect("the event stream is open");
+            if event.event == PAIRED_WORKSPACE_LAYOUT_CHANGED_EVENT {
+                return event.payload;
+            }
+        }
+    })
+    .await
+}
+
+/// Waits for the "read again" of a new connection, then puts on the owner until the viewer hears
+/// of that very put. Only another "read again" excuses one it does not hear of.
+async fn hears_puts_again(pair: &Pair, events: &mut Events, label: &str) {
+    let read_again = json!({"hostId": pair.host_id(), "workspaceId": null});
+    let mut event = paired_layout_event(events, "the read again of a connection").await;
+    assert_eq!(event, read_again, "a connection starts with a read again");
+    for put in 0.. {
+        let mut file = content_tab(
+            "f",
+            "file",
+            json!({"paneKind": "file", "fileRelPath": "README.md"}),
+        );
+        file["label"] = json!(format!("{label} {put}"));
+        let revision = publish_from_owner(pair, json!([file])).await;
+        let change = json!({"hostId": pair.host_id(), "workspaceId": WORKSPACE,
+            "worktreeKey": null, "revision": revision.to_string()});
+        event = paired_layout_event(events, "the owner's put at the viewer").await;
+        if event == change {
+            return;
+        }
+        assert_eq!(event, read_again, "expected {change}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_l_an_owner_layout_put_reaches_the_viewers_windows_and_a_cut_is_made_up_for() {
+    let pair = Pair::start().await;
+    // Subscribed while no connection can stand, so that the next one is heard from its start.
+    pair.cut_route().await;
+    let client = pair.viewer.client();
+    let subscribed = bounded("the event stream", client.subscribe_remote_events()).await;
+    let mut events = subscribed.expect("subscribe as a window does");
+    pair.route.cut.send_replace(false);
+    hears_puts_again(&pair, &mut events, "connected").await;
+
+    pair.cut_route().await;
+    let browser = content_tab(
+        "b",
+        "browser",
+        json!({"paneKind": "browser", "url": "https://example.com/"}),
+    );
+    publish_from_owner(&pair, json!([browser])).await;
+    pair.route.cut.send_replace(false);
+    // The put during the cut is not named, only covered by the read again that comes first.
+    hears_puts_again(&pair, &mut events, "healed").await;
 }
 
 type Messages = tokio::sync::mpsc::Receiver<DaemonStreamMessage<'static>>;

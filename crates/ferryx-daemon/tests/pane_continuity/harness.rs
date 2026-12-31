@@ -830,6 +830,17 @@ impl Pair {
         }
     }
 
+    /// The id the second machine knows the owner by.
+    pub fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    /// Cuts the network and waits until every socket through it has ended.
+    pub async fn cut_route(&self) {
+        self.route.cut.send_replace(true);
+        bounded("every forwarded socket to end", self.route.cut.closed()).await;
+    }
+
     fn publish_route(&self) {
         *self.route.port.lock().unwrap() = self.owner.ready()["port"].as_u64().unwrap() as u16;
     }

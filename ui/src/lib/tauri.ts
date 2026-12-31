@@ -12,7 +12,7 @@ import { switchDebug } from "./switchDebug";
 import { shortcutContext, traceShortcutAction } from "./shortcutDiagnostics";
 import { getDurableNativeBinding } from "./nativeTerminalLifecycle";
 import { currentWindowLabel } from "./windowIdentity";
-import { decodeSharedLayout, type SharedLayout, type SharedTab } from "../state/layoutSync";
+import { decodeSharedLayout, toRevision, type SharedLayout, type SharedTab } from "../state/layoutSync";
 import { decodeWorkspaceView, type PaneMarkRead, type WorkspaceView } from "./workspaceView";
 import {
   EMPTY_ATTENTION_SNAPSHOT,
@@ -1009,6 +1009,53 @@ export async function onLocalPanesChanged(handler: () => void): Promise<Unlisten
 export async function onPairedHostPanesChanged(handler: (hostId: string) => void): Promise<UnlistenFn> {
   if (!isTauri()) return () => undefined;
   return listen<{ hostId: string }>("paired_host_panes_changed", (event) => handler(event.payload.hostId));
+}
+
+/**
+ * A changed layout document. A null `workspaceId` means that any document of that machine may have
+ * changed; with a null `hostId` too, those of paired hosts as well, since the stream that carries
+ * both may have lost events.
+ */
+export interface WorkspaceLayoutChange {
+  /** The paired host that owns the document; null for this machine's daemon. */
+  hostId: string | null;
+  /** The owner's id of the workspace. */
+  workspaceId: string | null;
+  worktreeKey: string | null;
+  /** 0 once the document is gone. */
+  revision: number | null;
+}
+
+function layoutChangeOf(payload: unknown, isPaired: boolean): WorkspaceLayoutChange | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const { hostId, workspaceId, worktreeKey, revision: rawRevision } = payload as Record<string, unknown>;
+  if (isPaired && typeof hostId !== "string") return null;
+  const host = isPaired ? (hostId as string) : null;
+  if (workspaceId === null) return { hostId: host, workspaceId: null, worktreeKey: null, revision: null };
+  const revision = toRevision(rawRevision);
+  if (typeof workspaceId !== "string" || revision === null) return null;
+  if (worktreeKey !== null && typeof worktreeKey !== "string") return null;
+  return { hostId: host, workspaceId, worktreeKey, revision };
+}
+
+/** A layout document of this machine or of a paired host changed, or may have. */
+export async function onWorkspaceLayoutChanged(handler: (change: WorkspaceLayoutChange) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  const relay = (isPaired: boolean) => (event: { payload: unknown }) => {
+    const change = layoutChangeOf(event.payload, isPaired);
+    if (change) handler(change);
+  };
+  const stopOwn = await listen<unknown>("workspace_layout_changed", relay(false));
+  try {
+    const stopPaired = await listen<unknown>("paired_workspace_layout_changed", relay(true));
+    return () => {
+      stopOwn();
+      stopPaired();
+    };
+  } catch (error) {
+    stopOwn();
+    throw error;
+  }
 }
 
 /** `panel.*` owner frames forwarded by the desktop shell as `supervisor_panel_event`. */

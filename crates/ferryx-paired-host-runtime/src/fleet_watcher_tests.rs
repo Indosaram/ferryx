@@ -23,6 +23,7 @@ struct Fake {
     sessions: parking_lot::Mutex<Vec<Value>>,
     reads: parking_lot::Mutex<HashMap<String, Value>>,
     list_gate: parking_lot::Mutex<Option<Arc<Semaphore>>>,
+    list_refusal: parking_lot::Mutex<Option<String>>,
     read_gate: parking_lot::Mutex<Option<Arc<Semaphore>>>,
     plans: parking_lot::Mutex<VecDeque<Plan>>,
     refuse_all: parking_lot::Mutex<Option<AttachError>>,
@@ -43,6 +44,7 @@ impl Fake {
             sessions: parking_lot::Mutex::new(sessions),
             reads: parking_lot::Mutex::new(HashMap::new()),
             list_gate: parking_lot::Mutex::new(None),
+            list_refusal: parking_lot::Mutex::new(None),
             read_gate: parking_lot::Mutex::new(None),
             plans: parking_lot::Mutex::new(VecDeque::new()),
             refuse_all: parking_lot::Mutex::new(None),
@@ -120,6 +122,9 @@ impl FleetTransport for Fake {
         self.list_calls.send_modify(|calls| *calls += 1);
         let gate = self.list_gate.lock().clone();
         pass(gate).await?;
+        if let Some(code) = self.list_refusal.lock().clone() {
+            return Err(code);
+        }
         let sessions = self.sessions.lock().clone();
         Ok(json!({ "sessions": sessions }))
     }
@@ -487,6 +492,154 @@ async fn a_pane_that_started_or_ended_is_announced_as_a_pane_change() {
             .expect("announced within 2 s");
         assert_eq!(change.as_deref(), Some(HOST), "{kind}");
     }
+}
+
+type Layouts = mpsc::UnboundedReceiver<(String, Option<PairedLayoutChange>)>;
+
+fn layouts(watcher: &PairedFleetWatcher) -> Layouts {
+    let (announce, announced) = mpsc::unbounded_channel();
+    watcher.set_layout_sink(Arc::new(move |host_id, change| {
+        let _ = announce.send((host_id.to_owned(), change));
+    }));
+    announced
+}
+
+/// The next announcement: a document, or `None` for "read every document again".
+async fn announced(layouts: &mut Layouts) -> Option<PairedLayoutChange> {
+    let (host_id, change) = tokio::time::timeout(WAIT, layouts.recv())
+        .await
+        .expect("a layout announcement within the wait")
+        .expect("the watcher keeps its sink");
+    assert_eq!(host_id, HOST);
+    change
+}
+
+fn layout_frame(payload: Value) -> Value {
+    json!({"sequence": "9", "revision": "9", "type": "workspaceLayoutChanged",
+        "workspaceId": "w-1", "sessionId": null, "payload": payload})
+}
+
+fn layout(worktree_key: Option<&str>, revision: u64) -> Option<PairedLayoutChange> {
+    Some(PairedLayoutChange {
+        workspace_id: "w-1".into(),
+        worktree_key: worktree_key.map(str::to_owned),
+        revision,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_layout_the_host_wrote_is_relayed_with_its_host_workspace_key_and_revision() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut layouts = layouts(&watcher);
+    let _changes = connect(&fake, &watcher, &["s1"]).await;
+    assert_eq!(announced(&mut layouts).await, None, "the connection");
+
+    fake.send(layout_frame(
+        json!({"worktreeKey": "wt:feature", "revision": "7"}),
+    ));
+    assert_eq!(announced(&mut layouts).await, layout(Some("wt:feature"), 7));
+    fake.send(layout_frame(json!({"worktreeKey": null, "revision": "0"})));
+    assert_eq!(announced(&mut layouts).await, layout(None, 0));
+    assert_eq!(fake.lists(), 1, "a layout costs no list");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_malformed_layout_change_is_ignored_and_the_socket_stays_open() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut layouts = layouts(&watcher);
+    let _changes = connect(&fake, &watcher, &["s1"]).await;
+    assert_eq!(announced(&mut layouts).await, None, "the connection");
+
+    for payload in [
+        json!({"revision": "7"}),
+        json!({"worktreeKey": 7, "revision": "7"}),
+        json!({"worktreeKey": null}),
+        json!({"worktreeKey": null, "revision": "seven"}),
+        json!({"worktreeKey": null, "revision": "-1"}),
+        json!({"worktreeKey": null, "revision": 7.5}),
+        json!(null),
+    ] {
+        fake.send(layout_frame(payload));
+    }
+    let mut nowhere = layout_frame(json!({"worktreeKey": null, "revision": "7"}));
+    nowhere["workspaceId"] = Value::Null;
+    fake.send(nowhere);
+    fake.send(json!({"type": "workspaceLayoutChanged"}));
+
+    // Frames are applied in order, so this one being next means that all of those said nothing.
+    fake.send(layout_frame(json!({"worktreeKey": null, "revision": "8"})));
+    assert_eq!(announced(&mut layouts).await, layout(None, 8));
+    assert_eq!(fake.attaches.borrow().len(), 1, "the socket stays open");
+}
+
+/// The host skips the events it queued before a boundary, so not only a new connection may have
+/// missed one.
+#[tokio::test(start_paused = true)]
+async fn every_boundary_and_every_reconnect_asks_for_all_layouts_again() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut layouts = layouts(&watcher);
+    let _changes = connect(&fake, &watcher, &["s1"]).await;
+    assert_eq!(announced(&mut layouts).await, None, "the connection");
+    fake.send(boundary(&["s1"]));
+    assert_eq!(announced(&mut layouts).await, None, "a later boundary");
+
+    fake.close_newest_socket();
+    fake.attached(2).await;
+    fake.send(boundary(&["s1"]));
+    assert_eq!(announced(&mut layouts).await, None, "the reconnect");
+    fake.send(layout_frame(json!({"worktreeKey": null, "revision": "3"})));
+    assert_eq!(announced(&mut layouts).await, layout(None, 3));
+}
+
+/// A host from before the event, on whose changes the desktop hears as late as it did before.
+#[tokio::test(start_paused = true)]
+async fn an_older_host_that_sends_no_layout_event_is_read_only_on_connection() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut layouts = layouts(&watcher);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+    assert_eq!(announced(&mut layouts).await, None, "the connection");
+
+    fake.send(
+        json!({"sequence": "9", "revision": "9", "type": "sessionStarted",
+        "workspaceId": "w-1", "sessionId": "s2", "payload": {"sessionId": "s2"}}),
+    );
+    fake.send(slim("local", "s1", "idle", None));
+    assert_eq!(upserted(&mut changes).await.state, "idle");
+    assert!(
+        layouts.try_recv().is_err(),
+        "nothing about layouts was said"
+    );
+    assert_eq!(fake.attaches.borrow().len(), 1, "the socket stays open");
+}
+
+/// Agent control is off on a new install, and layouts need only the pairing.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_refuses_agent_control_still_relays_its_layouts() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    *fake.list_refusal.lock() = Some("FORBIDDEN".into());
+    let watcher = start(&fake);
+    let mut layouts = layouts(&watcher);
+    let mut changes = watcher.subscribe();
+    fake.attached(1).await;
+    fake.send(boundary(&["s1"]));
+    assert_eq!(announced(&mut layouts).await, None, "the connection");
+    fake.listed(3).await;
+    fake.send(slim("local", "s1", "working", None));
+    fake.send(layout_frame(json!({"worktreeKey": null, "revision": "4"})));
+    assert_eq!(announced(&mut layouts).await, layout(None, 4));
+    assert!(fake.read_ids().is_empty(), "a read would be refused too");
+    assert!(watcher.snapshot().is_empty());
+
+    // Allowed later: the rows come on the same socket, and slim frames move them.
+    *fake.list_refusal.lock() = None;
+    assert_eq!(upserted(&mut changes).await.state, "working");
+    fake.send(slim("local", "s1", "idle", None));
+    assert_eq!(upserted(&mut changes).await.state, "idle");
+    assert_eq!(fake.attaches.borrow().len(), 1, "the socket stays open");
 }
 
 /// A local close on the host reaches the peer as an `unknown` reading and then as

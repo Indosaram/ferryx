@@ -483,6 +483,23 @@ impl DaemonServer {
                             payload: serde_json::json!({ "hostId": host_id }),
                         });
                     }));
+                    let desktop = self.remote_event_tx.clone();
+                    watcher.set_layout_sink(Arc::new(move |host_id, change| {
+                        let payload = match change {
+                            Some(change) => serde_json::json!({
+                                "hostId": host_id,
+                                "workspaceId": change.workspace_id,
+                                "worktreeKey": change.worktree_key,
+                                "revision": change.revision.to_string(),
+                            }),
+                            None => serde_json::json!({ "hostId": host_id, "workspaceId": null }),
+                        };
+                        let _ = desktop.send(DaemonRemoteEvent {
+                            event: crate::paired_host::fleet_watcher::PAIRED_WORKSPACE_LAYOUT_CHANGED_EVENT
+                                .to_owned(),
+                            payload,
+                        });
+                    }));
                     self.remote_state.set_paired_fleet(watcher);
                     self.session_service
                         .spawn_close_intent_sender(watcher.subscribe_contacts());

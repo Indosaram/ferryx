@@ -12,7 +12,9 @@
 //! - `panel.sessionRemoved` (the host removed the session, a local close included),
 //!   `sessionExited`, and a session that drops out between two complete inventory boundaries,
 //!   remove the row;
-//! - `panel.resync` reads the whole list again.
+//! - `panel.resync` reads the whole list again;
+//! - `workspaceLayoutChanged` is passed on to the desktop. It needs no agent control, so a host that
+//!   refuses the `list` keeps its socket and is asked for the list again later.
 //!
 //! Session refs on the host's socket name the host's own id (`local` unless it set
 //! `FERRYX_HOST_ID`); rows are rewritten to the inventory host id and label, and a frame naming
@@ -150,10 +152,24 @@ pub enum FleetChange {
     Removed(SessionRef),
 }
 
+/// One layout document a paired host wrote, under that host's own workspace id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedLayoutChange {
+    pub workspace_id: String,
+    pub worktree_key: Option<String>,
+    /// 0 once the document is gone.
+    pub revision: u64,
+}
+
 type Rows = BTreeMap<String, BTreeMap<String, FleetSession>>;
 
 /// Desktop event naming a paired host whose panes may have changed; payload `{ hostId }`.
 pub const PAIRED_HOST_PANES_CHANGED_EVENT: &str = "paired_host_panes_changed";
+
+/// Desktop event naming a layout document a paired host wrote; payload
+/// `{ hostId, workspaceId, worktreeKey, revision }`. A null `workspaceId` means that any document
+/// of the host may have changed.
+pub const PAIRED_WORKSPACE_LAYOUT_CHANGED_EVENT: &str = "paired_workspace_layout_changed";
 
 /// The watched rows of every paired host and the change feed over them.
 pub struct PairedFleetWatcher {
@@ -172,7 +188,11 @@ pub struct PairedFleetWatcher {
     remote_approval_sink: parking_lot::Mutex<Option<Arc<dyn Fn(&str, &str, Value) + Send + Sync>>>,
     /// Called with the host id whenever a paired host announces that its inventory changed.
     inventory_sink: parking_lot::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Called with the host id and the layout document it wrote, `None` for any of them.
+    layout_sink: parking_lot::Mutex<Option<LayoutSink>>,
 }
+
+type LayoutSink = Arc<dyn Fn(&str, Option<PairedLayoutChange>) + Send + Sync>;
 
 /// Starts a watcher over `service` for one daemon, which keeps it. It runs until `alive` turns
 /// false (the daemon is gone or handed over).
@@ -210,6 +230,7 @@ impl PairedFleetWatcher {
             backoff_jitter,
             remote_approval_sink: parking_lot::Mutex::new(None),
             inventory_sink: parking_lot::Mutex::new(None),
+            layout_sink: parking_lot::Mutex::new(None),
         })
     }
 
@@ -225,9 +246,21 @@ impl PairedFleetWatcher {
         *self.inventory_sink.lock() = Some(sink);
     }
 
+    /// Installs a sink notified of each layout document a paired host writes, and with `None` when
+    /// writes may have been missed: on every inventory boundary, so on every connection too.
+    pub fn set_layout_sink(&self, sink: LayoutSink) {
+        *self.layout_sink.lock() = Some(sink);
+    }
+
     fn dispatch_inventory_changed(&self, host_id: &str) {
         if let Some(sink) = self.inventory_sink.lock().clone() {
             sink(host_id);
+        }
+    }
+
+    fn dispatch_layout_changed(&self, host_id: &str, change: Option<PairedLayoutChange>) {
+        if let Some(sink) = self.layout_sink.lock().clone() {
+            sink(host_id, change);
         }
     }
 
@@ -678,6 +711,19 @@ fn boundary_sessions(frame: &Value) -> Option<HashSet<String>> {
         .collect()
 }
 
+/// The document a `workspaceLayoutChanged` frame names, `None` for a malformed frame.
+fn layout_change(frame: &Value) -> Option<PairedLayoutChange> {
+    let payload = frame.get("payload")?;
+    Some(PairedLayoutChange {
+        workspace_id: frame.get("workspaceId")?.as_str()?.to_owned(),
+        worktree_key: match payload.get("worktreeKey")? {
+            Value::Null => None,
+            key => Some(key.as_str()?.to_owned()),
+        },
+        revision: payload.get("revision")?.as_str()?.parse().ok()?,
+    })
+}
+
 /// Applies a slim `panel.session` frame to its row: state, timestamps, read flag, and a prompt
 /// that went away. A new prompt id is left to the read the caller issues.
 fn apply_slim(row: &mut FleetSession, frame: &Value) {
@@ -811,6 +857,14 @@ enum Next {
     Wait(Duration),
 }
 
+/// How reading a host's whole session list ended.
+enum Seed {
+    Done,
+    /// The host does not let this machine control its agents, or not yet.
+    Refused,
+    Failed,
+}
+
 /// One session read in flight: whether a frame for the session arrived while it ran (so its
 /// answer may be older than that frame) and whether the session went away meanwhile.
 struct InFlight {
@@ -830,6 +884,9 @@ struct HostTask {
     stale: bool,
     /// The open socket said nothing was heard for [`LIVENESS_LIMIT`].
     silent: bool,
+    /// When the list the host refused is asked for again. Until then the open socket carries only
+    /// what needs no agent control.
+    seed_at: Option<Instant>,
     reads: JoinSet<ReadDone>,
     inflight: HashMap<String, InFlight>,
 }
@@ -848,6 +905,7 @@ impl HostTask {
             lost_at: None,
             stale: false,
             silent: false,
+            seed_at: None,
             reads: JoinSet::new(),
             inflight: HashMap::new(),
         }
@@ -870,7 +928,7 @@ impl HostTask {
             }
             match polling_until {
                 Some(recheck) if Instant::now() < recheck => {
-                    if !self.seed().await {
+                    if !matches!(self.seed().await, Seed::Done) {
                         self.lost();
                     }
                     self.pause(FALLBACK_POLL_INTERVAL).await;
@@ -962,8 +1020,8 @@ impl HostTask {
         }
     }
 
-    /// Reads the host's whole list and makes it the host's rows. False when it failed.
-    async fn seed(&mut self) -> bool {
+    /// Reads the host's whole list and makes it the host's rows.
+    async fn seed(&mut self) -> Seed {
         let host = self.host();
         let transport = Arc::clone(&self.transport);
         let listed = self
@@ -976,23 +1034,47 @@ impl HostTask {
             Ok(Ok(value)) => value,
             Ok(Err(code)) => {
                 tracing::debug!(host_id = %host.host_id, %code, "paired host sessions were not listed");
-                return false;
+                return if code == "FORBIDDEN" {
+                    Seed::Refused
+                } else {
+                    Seed::Failed
+                };
             }
             Err(_) => {
                 tracing::debug!(host_id = %host.host_id, "paired host session list timed out");
-                return false;
+                return Seed::Failed;
             }
         };
         let Some(sessions) = value.get("sessions").and_then(Value::as_array) else {
             tracing::debug!(host_id = %host.host_id, "paired host session list has no sessions array");
-            return false;
+            return Seed::Failed;
         };
         self.watcher
             .replace_host(&host.host_id, rows_of(&host, sessions.clone()));
         self.watcher.reached(&host.host_id);
         self.lost_at = None;
         self.stale = false;
-        true
+        Seed::Done
+    }
+
+    /// Seeds the rows of an open socket. A refusal keeps the socket and is asked again later; false
+    /// when the seed failed and the socket is to be dropped.
+    async fn establish(&mut self, established: &mut bool) -> bool {
+        self.seed_at = None;
+        *established = false;
+        match self.seed().await {
+            Seed::Done => {
+                *established = true;
+                self.backoff = BACKOFF_MIN;
+                true
+            }
+            Seed::Refused => {
+                self.lost();
+                self.seed_at = Some(Instant::now() + self.next_backoff());
+                true
+            }
+            Seed::Failed => false,
+        }
     }
 
     /// One event socket, from opening it to its close.
@@ -1030,12 +1112,14 @@ impl HostTask {
         } = events;
         let own_host_id = own_host_id.as_deref();
         self.silent = false;
+        self.seed_at = None;
         // Seeded at the socket's first inventory boundary: from there on, every change reaches
         // this socket, and a close counts as a cut rather than a refusal.
         let mut established = false;
         let mut boundary: Option<HashSet<String>> = None;
         loop {
             let stale_at = self.stale_deadline();
+            let seed_at = self.seed_at;
             let reading = !self.reads.is_empty();
             tokio::select! {
                 frame = tokio::time::timeout(SOCKET_IDLE_LIMIT, frames.next()) => match frame {
@@ -1048,6 +1132,12 @@ impl HostTask {
                     Ok(None) | Err(_) => break,
                 },
                 Some(done) = self.reads.join_next(), if reading => self.finished_read(done),
+                () = sleep_until_some(seed_at) => {
+                    if !self.establish(&mut established).await {
+                        self.lost();
+                        return Next::Wait(self.next_backoff());
+                    }
+                }
                 () = sleep_until_some(stale_at) => self.go_stale(),
                 changed = self.host.changed() => {
                     if changed.is_err() || !self.host.borrow().online {
@@ -1057,7 +1147,7 @@ impl HostTask {
             }
         }
         self.lost();
-        if established {
+        if established || self.seed_at.is_some() {
             self.backoff = BACKOFF_MIN;
             Next::Wait(jitter())
         } else {
@@ -1098,14 +1188,13 @@ impl HostTask {
         };
         match frame.get("type").and_then(Value::as_str) {
             Some("inventoryInvalidated") if frame.get("reason").is_some() => {
-                if !*established {
-                    if !self.seed().await {
-                        return false;
-                    }
-                    *established = true;
-                    self.backoff = BACKOFF_MIN;
-                }
                 let host_id = self.host.borrow().host_id.clone();
+                // The host does not send the events it queued before a boundary. Reading the
+                // layouts needs no agent control, so it does not wait for the seed.
+                self.watcher.dispatch_layout_changed(&host_id, None);
+                if !*established && self.seed_at.is_none() && !self.establish(established).await {
+                    return false;
+                }
                 self.watcher.dispatch_inventory_changed(&host_id);
                 if let Some(current) = boundary_sessions(&frame) {
                     if let Some(previous) = boundary.replace(current.clone()) {
@@ -1116,7 +1205,14 @@ impl HostTask {
                 }
                 true
             }
-            Some("panel.resync") if *established => self.seed().await,
+            Some("panel.resync") if *established => self.establish(established).await,
+            Some("workspaceLayoutChanged") => {
+                if let Some(change) = layout_change(&frame) {
+                    let host_id = self.host.borrow().host_id.clone();
+                    self.watcher.dispatch_layout_changed(&host_id, Some(change));
+                }
+                true
+            }
             Some("sessionStarted") => {
                 // One opened by a phone or a tool needs a tab, which only a desktop gives it.
                 let host_id = self.host.borrow().host_id.clone();
@@ -1143,6 +1239,8 @@ impl HostTask {
                 }
                 true
             }
+            // A read would be refused like the list.
+            Some("panel.session") if self.seed_at.is_some() => true,
             Some("panel.session") => {
                 // Bound outside the macro: its expansion imports tracing's own `Value`.
                 let session_ref = frame
