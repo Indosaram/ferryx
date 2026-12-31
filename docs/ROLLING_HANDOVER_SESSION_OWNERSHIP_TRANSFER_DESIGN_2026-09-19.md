@@ -472,7 +472,7 @@ Use a process-control abstraction equivalent to:
 - `SpawnedChild(Box<dyn Child + Send + Sync>)`
 - `AdoptedUnixProcess { pid, process_group }`
 
-For adopted sessions preserve signal semantics and liveness observation; exact exit code may be unknown when successor cannot reap.
+For adopted sessions preserve signal semantics and liveness observation; the exit code comes from the kernel's exit report (`ExitStatusWatch`), and is unknown, never a success, on a host without one (Linux before 6.15).
 
 ### `PtyManager` adoption
 

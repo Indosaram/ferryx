@@ -96,7 +96,7 @@ the versionCode / build number, even when the version string is unchanged.
 
 ## Prerequisites
 
-Install Bun, Rust (>= 1.90), and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+Install Bun 1.4+, Rust (>= 1.93; `rust-toolchain.toml` pins the version rustup installs), and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 From the repository root run `bun install` and `bun install --cwd ui`. Mobile uses
 the root Tauri CLI (`@tauri-apps/cli`), run on Bun via `scripts/tauri.mjs`.
 

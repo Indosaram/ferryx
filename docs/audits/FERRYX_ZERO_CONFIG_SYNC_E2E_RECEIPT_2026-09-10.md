@@ -220,7 +220,8 @@ instead of a hand-written transcript.
 - Unissued bearer is refused a socket ticket; the issued device token is granted one.
 - A pairing code cannot be exchanged twice (replay rejected).
 - A valid ticket streams no terminal data while the session is not the active desktop
-  selection.
+  selection. (Receipt of the OLD single-mirror invariant, superseded 2026-12-30: under per-device
+  grants a ticket streams the session that device is granted and focused on, independent of the desktop's selection.)
 - After the desktop declares the selection, a fresh ticket attaches over the relay and
   a marker written into the shell comes back out through the relay-proxied socket.
 - The single-use ticket cannot authorize a second attachment.

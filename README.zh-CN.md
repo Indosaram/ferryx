@@ -77,24 +77,33 @@ Ferryx 将无头 Linux 服务器、VPS 和云实例配对为拥有项目的机�
 
 ```bash
 # 在远程机器上通过一行命令安装（Linux x64/arm64、macOS）。安装后会运行 `ferryx-cli up`：
-# 它会输出账户批准链接，并安装一个让守护进程持续运行的服务。
+# 它会输出账户批准码，并安装一个让守护进程持续运行的服务。
 # 只想安装二进制文件时，在 `bash` 后加上 `-s -- --no-up`。
 curl -fsSL https://relay.ferryx.dev/install.sh | bash
 ```
+
+批准机器：15 分钟内，在已登录 Ferryx 的电脑上打开 **Settings > Remote > Add machine > Approve a machine**，输入批准码。没有终端时（cloud-init、CI、`ssh host '...'`），安装程序会跳过 `ferryx-cli up`，并输出下面的命令。
 
 <details>
 <summary>手动远程配置（使用了 <code>--no-up</code> 或非交互式安装后）</summary>
 
 ```bash
-# 1. 在专用服务或单独的终端中启动无头 PTY 守护进程。
-ferryx-cli --daemon
+# 通过电子邮件链接批准：任何手机或电脑都可以，无需 Ferryx 应用。
+# 第一条命令会等待你打开链接；第二条命令安装服务并启动守护进程。
+ferryx-cli account login --email you@example.com
+ferryx-cli up
 
-# 2. 在第二个终端中，通过电子邮件 magic link 将机器关联到账户。
-#    --origin 默认为 https://relay.ferryx.dev；环境变量、已保存的 origin 和
-#    注册覆盖配置都会被保留。
-ferryx-cli account login --email you@example.com --origin https://your-account-service.example
-# 在电子邮件中打开授权链接；命令会等待批准。
+# 或者用这条命令输出的批准码，在 Ferryx 应用中批准。
+ferryx-cli up
+
+# 或者使用安装密钥，无需任何人批准。密钥可从
+# Settings > Remote > Add machine > Install command 显示的命令中复制。
+FERRYX_INSTALL_KEY=<key> ferryx-cli up --key-env
 ```
+
+使用自己的账户服务时，每条命令都可加上 `--origin https://your-account-service.example`；默认值为 `https://relay.ferryx.dev`。
+
+如果 `ferryx-cli up` 以退出码 6 结束，说明账户已达到机器数量上限，或其远程访问已被暂停。要腾出名额，请在已登录的电脑上打开 **Settings > Remote**，对不再使用的机器选择 **Remove from account**；也可以在已加入账户的电脑上运行 `ferryx-cli account machines` 和 `ferryx-cli account machines remove <id>`。然后再次运行 `ferryx-cli up`。方案见[价格页面](https://ferryx.dev/docs/pricing/)。
 
 </details>
 
@@ -199,22 +208,28 @@ Ferryx 原生 Ghostty 和 Rust 组件的实现清单。这不是与基于 Electr
 
 ### 前置条件
 
-- [Bun](https://bun.sh/) 1.4+
-- [Rust](https://www.rust-lang.org/) stable（至少 1.89）
-- [Zig](https://ziglang.org/download/) 0.17.0（构建固定版本的 Ghostty 时需要）
+- [Bun](https://bun.sh/) 1.4+，构建所用的唯一 JavaScript 运行时；不需要 Node.js
+- 通过 rustup 安装的 [Rust](https://www.rust-lang.org/tools/install)：`rust-toolchain.toml` 固定为 1.100.1，rustup 会在首次使用时安装（`src-tauri` 至少需要 1.93）
+- [Zig](https://ziglang.org/download/) 必须正好是 0.17.0，用于构建固定版本的 Ghostty。请从 Zig 下载页获取：`brew install zig` 和其他包管理器安装的是它们当前提供的版本，而构建会拒绝任何其他版本。请用 `zig version` 检查，或将 `ZIG` 设为 0.17.0 可执行文件的路径
 - [Tauri CLI v2](https://v2.tauri.app/start/prerequisites/)
-- Windows 上需要 LLVM（`libclang`，用于 FFmpeg 绑定；若未自动找到请设置 `LIBCLANG_PATH`）
+- 桌面应用内置的音频库需要：CMake、pkg-config、[Meson](https://mesonbuild.com/) 0.63+、Ninja，在 macOS 和 Linux 上还需要 Rust 组件 `llvm-tools`（在检出目录中运行 `rustup component add llvm-tools`，以便安装到固定的工具链）
+- Windows 上需要：Visual Studio C++ 构建工具，并在 x64 开发者命令提示符中使用；较短的 cargo 目标目录（`CARGO_TARGET_DIR=C:\t`）；`PATH` 中的 `cp`（Git for Windows 的 `usr\bin` 中自带）；以及 LLVM（`libclang`，用于 FFmpeg 绑定；若未自动找到请设置 `LIBCLANG_PATH`）
 
-无头 CLI 和中继无需任何桌面系统库即可构建：
-`cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin ferryx-cli`。
+无头 CLI 和中继无需 FFmpeg 或任何桌面系统库即可构建。CLI 仍需要 Zig 和 Ghostty 子模块，中继则不需要：
+
+```bash
+cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin ferryx-cli
+cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --bin ferryx-relay
+```
 
 <details>
 <summary>Linux 桌面系统库（Debian/Ubuntu）</summary>
 
-在 Linux 上编译桌面应用之前，请安装 [Tauri](https://v2.tauri.app/start/prerequisites/) 所需的 GTK 3、WebKitGTK 4.1 和其他系统库，以及内置远程桌面需要链接的头文件：
+在 Linux 上编译桌面应用之前，请安装 [Tauri](https://v2.tauri.app/start/prerequisites/) 所需的 GTK 3、WebKitGTK 4.1 和其他系统库，以及音频构建工具和内置远程桌面需要链接的头文件：
 
 ```bash
-sudo apt-get install clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev \
+sudo apt-get install cmake pkg-config meson ninja-build libasound2-dev \
+  clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev \
   libva-dev libdrm-dev libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
   libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev libxrandr-dev libxfixes-dev \
   libxtst-dev libxi-dev libevdev-dev libudev-dev
@@ -240,7 +255,7 @@ cd src-tauri && cargo tauri dev
 
 远程桌面是每个桌面构建的一部分，并链接 FFmpeg 9。无需自行安装 FFmpeg：`bun scripts/fetch-ffmpeg.mjs` 会从本仓库的预发行版下载适合本机的固定版本 LGPL FFmpeg 9 SDK（头文件与共享库，不含 GPL、nonfree 或 OpenH264 代码），校验其 sha256 与构建回执，然后放入已被 gitignore 的 `src-tauri/resources/ffmpeg/sdk/`。
 
-`.cargo/config.toml` 会将 `FFMPEG_DIR` 指向该目录，因此 `cargo build`、`cargo test` 和 `cargo tauri dev` 会直接链接它，开发二进制文件也会在运行时从此处加载。`cargo tauri dev` 和 `cargo tauri build` 会自动执行获取；在全新克隆中运行普通 `cargo` 命令前请先手动执行。目前提供 Linux x86_64、macOS（arm64 与 x86_64）和 Windows x64 的预构建 SDK。在其他目标上，或如需使用自定义的 FFmpeg 9 构建，请将 `FFMPEG_DIR` 指向其前缀目录（包含 `include/` 和 `lib/`）；`scripts/build-ffmpeg-lgpl.sh` 可从固定源码构建。
+`.cargo/config.toml` 会将 `FFMPEG_DIR` 指向该目录，因此 `cargo build`、`cargo test` 和 `cargo tauri dev` 会直接链接它，开发二进制文件也会在运行时从此处加载。`cargo tauri dev` 和 `cargo tauri build` 会自动执行获取；在全新克隆中运行普通 `cargo` 命令前请先手动执行。预构建 SDK 只提供三个目标：`x86_64-unknown-linux-gnu`、`universal-apple-darwin`（所有 Mac 共用）和 `x86_64-pc-windows-msvc`。在其他目标上（例如 Linux arm64），获取会失败，需要从源码构建 FFmpeg 9：运行 `scripts/build-ffmpeg-lgpl.sh <新前缀目录> <新构建目录>`（使用绝对路径），并将 `FFMPEG_DIR` 指向该前缀目录（包含 `include/` 和 `lib/`）。使用自己的 FFmpeg 9 构建时，也以同样方式设置 `FFMPEG_DIR`。
 
 </details>
 

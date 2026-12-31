@@ -92,24 +92,40 @@ and remote Git worktrees run directly on the machine.
 
 ```bash
 # One-line install on the remote machine (Linux x64/arm64, macOS). It then runs `ferryx-cli up`,
-# which prints an approval link for your account and installs a service that keeps the
+# which prints an approval code for your account and installs a service that keeps the
 # daemon running. Add `-s -- --no-up` after `bash` to install the binary only.
 curl -fsSL https://relay.ferryx.dev/install.sh | bash
 ```
+
+To approve the machine, use a computer signed in to Ferryx within 15 minutes: open **Settings >
+Remote > Add machine > Approve a machine** and enter the code. Without a terminal (cloud-init, CI,
+`ssh host '...'`) the installer skips `ferryx-cli up` and prints the commands below.
 
 <details>
 <summary>Manual remote setup (after <code>--no-up</code> or non-interactive install)</summary>
 
 ```bash
-# 1. Start the headless PTY daemon in a service or its own terminal.
-ferryx-cli --daemon
+# Approve from an email link: any phone or computer, no Ferryx app needed. The first command
+# waits while you open the link; the second installs the service and starts the daemon.
+ferryx-cli account login --email you@example.com
+ferryx-cli up
 
-# 2. In a second terminal, link the machine to your account by email magic link.
-#    --origin defaults to https://relay.ferryx.dev; environment, saved origin and
-#    enrollment overrides are preserved.
-ferryx-cli account login --email you@example.com --origin https://your-account-service.example
-# Open the link in the email; the command waits for approval.
+# Or approve in the Ferryx app with the code this prints.
+ferryx-cli up
+
+# Or use an install key, with nobody to approve. Copy the key from the command shown under
+# Settings > Remote > Add machine > Install command.
+FERRYX_INSTALL_KEY=<key> ferryx-cli up --key-env
 ```
+
+Every command takes `--origin https://your-account-service.example` for your own account service;
+the default is `https://relay.ferryx.dev`.
+
+If `ferryx-cli up` exits with code 6, the account is at its machine limit or its remote access is
+suspended. To free a slot, open **Settings > Remote** on a signed-in computer and choose **Remove
+from account** on a machine you no longer use, or run `ferryx-cli account machines` and
+`ferryx-cli account machines remove <id>` on a computer already in the account. Then run
+`ferryx-cli up` again. Plans are on the [pricing page](https://ferryx.dev/docs/pricing/).
 
 </details>
 
@@ -222,22 +238,29 @@ unmeasured performance claims:
 
 ### Prerequisites
 
-- [Bun](https://bun.sh/) 1.4+
-- [Rust](https://www.rust-lang.org/) stable (at least 1.89)
-- [Zig](https://ziglang.org/download/) 0.17.0 (required for the pinned Ghostty build)
+- [Bun](https://bun.sh/) 1.4+, the only JavaScript runtime the build uses; Node.js is not needed
+- [Rust](https://www.rust-lang.org/tools/install) through rustup: `rust-toolchain.toml` pins 1.100.1 and rustup installs it on first use (`src-tauri` needs at least 1.93)
+- [Zig](https://ziglang.org/download/) exactly 0.17.0, for the pinned Ghostty build. Use the Zig download page: `brew install zig` and other package managers install whichever version they carry now, and the build refuses any other version. Check `zig version`, or set `ZIG` to the path of a 0.17.0 binary
 - [Tauri CLI v2](https://v2.tauri.app/start/prerequisites/)
-- On Windows, LLVM (`libclang`, for the FFmpeg bindings; set `LIBCLANG_PATH` if it is not found)
+- For the desktop app's bundled audio libraries: CMake, pkg-config, [Meson](https://mesonbuild.com/) 0.63+, Ninja, and on macOS and Linux the `llvm-tools` Rust component (`rustup component add llvm-tools`, run inside the checkout so it goes to the pinned toolchain)
+- On Windows: the Visual Studio C++ build tools, used from an x64 developer prompt; a short cargo target directory (`CARGO_TARGET_DIR=C:\t`); `cp` on `PATH` (Git for Windows has it in `usr\bin`); and LLVM (`libclang`, for the FFmpeg bindings; set `LIBCLANG_PATH` if it is not found)
 
-The headless CLI and relay build without any desktop system libraries:
-`cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin ferryx-cli`.
+The headless CLI and the relay build without FFmpeg or any desktop system libraries. The CLI still
+needs Zig and the Ghostty submodule; the relay does not:
+
+```bash
+cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin ferryx-cli
+cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --bin ferryx-relay
+```
 
 <details>
 <summary>Linux desktop system libraries (Debian/Ubuntu)</summary>
 
-Before compiling the desktop app on Linux, install the GTK 3, WebKitGTK 4.1, and other system libraries required by [Tauri](https://v2.tauri.app/start/prerequisites/), plus the headers the built-in remote desktop links:
+Before compiling the desktop app on Linux, install the GTK 3, WebKitGTK 4.1, and other system libraries required by [Tauri](https://v2.tauri.app/start/prerequisites/), plus the audio build tools and the headers the built-in remote desktop links:
 
 ```bash
-sudo apt-get install clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev \
+sudo apt-get install cmake pkg-config meson ninja-build libasound2-dev \
+  clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev \
   libva-dev libdrm-dev libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
   libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev libxrandr-dev libxfixes-dev \
   libxtst-dev libxi-dev libevdev-dev libudev-dev
@@ -270,9 +293,11 @@ repository, checks its sha256 and build receipt, and places it in the gitignored
 `.cargo/config.toml` points `FFMPEG_DIR` there, so `cargo build`, `cargo test`, and
 `cargo tauri dev` link it, and dev binaries load it from there at run time. `cargo tauri dev`
 and `cargo tauri build` run the fetch automatically; run it yourself before a plain `cargo`
-command in a fresh clone. Prebuilt SDKs exist for Linux x86_64, macOS (arm64 and x86_64), and
-Windows x64. On other targets, or to use your own FFmpeg 9 build, set `FFMPEG_DIR` to its prefix
-(`include/` and `lib/`); `scripts/build-ffmpeg-lgpl.sh` builds one from the pinned source.
+command in a fresh clone. Prebuilt SDKs exist for three targets: `x86_64-unknown-linux-gnu`,
+`universal-apple-darwin` (used on every Mac), and `x86_64-pc-windows-msvc`. On any other target, such as
+Linux arm64, the fetch fails and you build FFmpeg 9 from source: run
+`scripts/build-ffmpeg-lgpl.sh <new prefix> <new build dir>` (absolute paths) and set `FFMPEG_DIR` to the prefix
+(`include/` and `lib/`). Set `FFMPEG_DIR` the same way to use your own FFmpeg 9 build.
 
 </details>
 
