@@ -123,7 +123,9 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
   const currentStep = steps[currentStepIndex];
   const isFirst = currentStepIndex === 0;
   const isLast = currentStepIndex === steps.length - 1;
-  const finishingWithoutAccount = currentStep === "account" && !accountLinked;
+  const doneCount = steps.filter(
+    (stepId) => doneSteps.includes(stepId) || completedInSession.has(stepId),
+  ).length;
   // Optional steps record themselves when their action succeeds (a paired phone, a created
   // worktree); leaving one before that is a skip and is not recorded as completed.
   const skippingOptional =
@@ -171,8 +173,9 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
   };
 
   const handleFinish = () => {
-    // Skipping sign-in must not record the account step as completed.
-    if (!finishingWithoutAccount && !skippingOptional) {
+    // Optional steps the user leaves early record nothing (a skip), so finishing
+    // only marks the step when its action already succeeded.
+    if (!skippingOptional) {
       recordCompleted(currentStep);
     }
     onFinish();
@@ -215,11 +218,11 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
   const getLedeText = (step: OnboardingStepId): string => {
     switch (step) {
       case "account":
-        return "Optional. Sign in with your email and this computer is linked to your account, so you can open its worktrees from your phone.";
+        return "Sign in with your email and this computer is linked to your account, so you can open its worktrees from your phone. Optional: every step after this one can be skipped.";
       case "intro":
-        return "A short tour and setup. Signing in comes last and is optional.";
+        return "A short setup. Sign in first, then the few steps that make this computer yours.";
       case "features":
-        return "The parts you'll use every day.";
+        return "The parts you'll use every day. You are done with setup; this is a tour.";
       case "agents":
         return "New agent tabs start with this one. You can switch per tab, or change it later in Settings > Agents.";
       case "cli":
@@ -395,11 +398,23 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
                 </span>
               </div>
 
+              <div
+                data-testid="onboarding-progress"
+                data-done={doneCount}
+                data-total={steps.length}
+                aria-hidden="true"
+                className="mt-2 h-1 w-full overflow-hidden rounded-full bg-border"
+              >
+                <div
+                  className="h-full rounded-full bg-foreground transition-[width] duration-300"
+                  style={{ width: `${(doneCount / steps.length) * 100}%` }}
+                />
+              </div>
               <h2
                 id="welcome-step-heading"
                 ref={headingRef}
                 tabIndex={-1}
-                className="mt-1 text-[17px] font-semibold tracking-tight text-foreground outline-none"
+                className="mt-1.5 text-[17px] font-semibold tracking-tight text-foreground outline-none"
               >
                 {STEP_HEADINGS[currentStep]}
               </h2>
@@ -458,11 +473,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
                   onClick={handleFinish}
                   className="min-w-24"
                 >
-                  {finishingWithoutAccount
-                    ? "Finish without signing in"
-                    : skippingOptional
-                      ? "Skip"
-                      : "Done"}
+                  {skippingOptional ? "Skip" : "Done"}
                 </Button>
               ) : (
                 <Button

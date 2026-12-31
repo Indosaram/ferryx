@@ -6,12 +6,12 @@ import {
 
 /** Ordered goals, judged by the wizard's predicates; "features" and "try" are informational and excluded. */
 export const SETUP_PROGRESS_STEPS: readonly OnboardingStepId[] = [
+  "account",
   "project",
   "agents",
   "cli",
   "supervisor",
   "phone",
-  "account",
 ];
 
 export type SetupProgressItem = {
@@ -22,12 +22,12 @@ export type SetupProgressItem = {
 };
 
 const COPY: Record<string, { title: string; hint: string }> = {
+  account: { title: "Sign in", hint: "Sign in to sync machines and reach this computer remotely." },
   project: { title: "First project", hint: "Add a project folder to open a terminal workspace." },
   agents: { title: "Agents", hint: "Pick the agent Ferryx should launch by default." },
   cli: { title: "Command line", hint: "Install the ferryx command to drive workspaces from a shell." },
   phone: { title: "Phone", hint: "Sign in on your phone to keep working away from this computer." },
   supervisor: { title: "Supervisor", hint: "Let the supervisor run agents on your work." },
-  account: { title: "Sign in", hint: "Sign in to sync machines and reach this computer remotely." },
 };
 
 /**

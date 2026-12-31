@@ -1,0 +1,79 @@
+name: Bug Report
+description: Something in Ferryx broke or behaves wrongly
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Fill in what you can; the error code and version are the two
+        fields that speed up a fix the most. **Never paste pairing codes, device tokens,
+        account tokens, or relay credentials** — they are secrets and cannot be revoked from a
+        public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Ferryx version
+      description: Shown in Settings → About, or run `ferryx-cli --version`.
+      placeholder: "e.g. 1.9.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Where the broken behavior shows.
+      multiple: true
+      options:
+        - macOS desktop
+        - Windows desktop
+        - Linux desktop
+        - Mobile app (remote)
+        - Headless daemon / ferryx-cli (Linux server)
+    validations:
+      required: true
+  - type: input
+    id: error_code
+    attributes:
+      label: Error code
+      description: >
+        Ferryx errors carry a typed code as SCREAMING_SNAKE_CASE in the
+        `{code, message, details}` envelope. Copy it verbatim; paste the full envelope if you
+        have it. Look the code up in docs/error-codes.md for its cause and the action to take.
+      placeholder: "e.g. SESSION_CAPACITY_EXHAUSTED"
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what happened instead.
+      placeholder: I opened a remote terminal from my phone and…
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps a maintainer can follow on their own machine.
+      placeholder: |
+        1. Pair a phone to the desktop
+        2. Open the workspace "api"
+        3. Tap the running session
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      description: >
+        Terminal output or the daemon log section around the failure (the daemon log lives in
+        the Ferryx data directory). Wrap in triple backticks. Redact paths and secrets.
+      render: shell
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues for this error code or symptom.
+          required: true
+        - label: This report contains no pairing codes, tokens, or other secrets.
+          required: true

@@ -447,6 +447,9 @@ export function RemoteAccessSection({
                   <span className="mt-1 block break-all font-mono" data-testid="pinned-account-key">
                     Pinned account key: {autoTrust.pinnedAccountKey ?? "None"}
                   </span>
+                  <span className="mt-1 block text-muted-foreground" data-testid="pinned-account-key-guidance">
+                    This key is this computer's identity for paired devices. It changes when the machine is reinstalled or its identity is reset. When it does, each paired device is asked to approve the new key once before reconnecting; make sure the key shown there matches this one, and if you did not expect a change, revoke the device below and pair it again.
+                  </span>
                 </>
               }
             >
@@ -501,7 +504,11 @@ export function RemoteAccessSection({
       >
         <SettingRow
           label="Allow remote access"
-          description="Serve live terminal sessions to paired devices. Authorized devices reconnect automatically while this stays on."
+          description={
+            status && !status.enabled
+              ? "Off. Turn this on to pair a phone or another device with this computer, then sign in on it with the same email as here. While off, this computer is reachable only from itself."
+              : "On. This computer serves live terminal sessions to paired devices, and authorized devices reconnect automatically while this stays on."
+          }
         >
           <Switch
             id="remote-access-enable"

@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 
 import { OPEN_ONBOARDING_EVENT, resetOnboarding } from "../../lib/onboarding";
+import { showPermissionPreGuidance } from "../../lib/permissionPreGuidance";
 import { SETUP_PROGRESS_HINT_STORAGE_KEY } from "../../lib/storageKeys";
 import {
   getSystemPermissionsStatus,
@@ -136,6 +137,7 @@ export function PermissionsSection() {
 
   const handleRequestAccessibility = useCallback(async () => {
     try {
+      showPermissionPreGuidance("accessibility", { repeat: status?.accessibility.status === "denied" });
       await requestAccessibilityPermission();
       void fetchStatus();
     } catch (err) {
@@ -144,10 +146,11 @@ export function PermissionsSection() {
         "Couldn't request Accessibility permission.",
       );
     }
-  }, [fetchStatus]);
+  }, [fetchStatus, status?.accessibility.status]);
 
   const handleRequestScreenRecording = useCallback(async () => {
     try {
+      showPermissionPreGuidance("screenRecording", { repeat: status?.screenRecording?.status === "denied" });
       await requestScreenRecordingPermission();
       void fetchStatus();
     } catch (err) {
@@ -156,11 +159,12 @@ export function PermissionsSection() {
         "Couldn't request Screen Recording permission.",
       );
     }
-  }, [fetchStatus]);
+  }, [fetchStatus, status?.screenRecording?.status]);
 
   const handleRequestNotifications = useCallback(async () => {
     setRequestError(null);
     try {
+      showPermissionPreGuidance("notifications", { repeat: status?.notifications.status === "denied" });
       const result = await requestNotificationPermission();
       if (result?.error) {
         setRequestError(
@@ -179,7 +183,7 @@ export function PermissionsSection() {
         ),
       );
     }
-  }, [fetchStatus]);
+  }, [fetchStatus, status?.notifications.status]);
 
   const handleRerunOnboarding = useCallback(() => {
     resetOnboarding();

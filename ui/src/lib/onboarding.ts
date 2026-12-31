@@ -23,19 +23,20 @@ export const ONBOARDING_VERSION = 1;
  * notify, Full Disk Access when a read hits a TCC-protected path); Settings >
  * Permissions remains the place to review all of them.
  *
- * The product comes first; pairing a phone and signing in close the flow and
- * can both be skipped.
+ * The product comes first; signing in and pairing a phone can both be skipped.
+ * Sign-in still comes second - right after the welcome - so a returning user can
+ * link this computer before anything else, and every step after it is optional.
  */
 export const ONBOARDING_STEP_ORDER: readonly OnboardingStepId[] = [
   "intro",
-  "features",
+  "account",
+  "project",
   "agents",
   "cli",
-  "project",
   "supervisor",
   "try",
   "phone",
-  "account",
+  "features",
 ];
 
 export const OPEN_ONBOARDING_EVENT = "ferryx:open-onboarding";
