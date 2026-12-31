@@ -5,7 +5,8 @@
 #   scripts/build-release.sh ios-simulator [xcodebuild arguments...]
 #
 # FERRYX_APP_VARIANT picks the app id (see app.config.ts). Android needs JAVA_HOME and ANDROID_HOME,
-# which scripts/provision-linux-build-host.sh installs; iOS needs Xcode and CocoaPods.
+# which scripts/provision-linux-build-host.sh installs; iOS needs Xcode and CocoaPods. Both need cargo
+# for modules/ferryx-core, and Android needs cargo-ndk.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 platform=${1:?usage: build-release.sh <android|ios-simulator> [arguments...]}
@@ -34,12 +35,14 @@ require_hermes() {
 
 case "$platform" in
   android)
+    bash modules/ferryx-core/scripts/build-core.sh android
     bun --bun expo prebuild --platform android --clean --no-install
     (cd android && ./gradlew --no-daemon :app:assembleRelease "$@")
     app=android/app/build/outputs/apk/release/app-release.apk
     unzip -p "$app" assets/index.android.bundle | require_hermes "$app"
     ;;
   ios-simulator)
+    bash modules/ferryx-core/scripts/build-core.sh ios
     bun --bun expo prebuild --platform ios --clean --no-install
     (cd ios && pod install)
     workspace=$(echo ios/*.xcworkspace)

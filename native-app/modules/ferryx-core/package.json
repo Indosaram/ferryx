@@ -6,7 +6,7 @@
   "license": "MIT",
   "author": "Ferryx",
   "homepage": "https://ferryx.dev",
-  "repository": "https://github.com/Indosaram/ferryx",
+  "repository": { "type": "git", "url": "https://github.com/Indosaram/ferryx" },
   "codegenConfig": {
     "name": "FerryxCoreSpec",
     "type": "modules",
