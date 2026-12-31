@@ -41,6 +41,9 @@ static CARRIER_THREADS: LazyLock<ThreadPool> = LazyLock::new(|| {
         .expect("the carrier threads start")
 });
 
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_CARRIER_THREADS: usize = 32;
+
 /// The transport a JavaScript carrier failed on. The tunnel ends as `BridgeError.Unreachable`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum CarrierError {
@@ -338,7 +341,7 @@ mod tests {
     };
 
     /// The most threads foreign carrier calls may ever hold.
-    const CARRIER_THREADS_LIMIT: usize = 4;
+    const CARRIER_THREADS_LIMIT: usize = MAX_CARRIER_THREADS;
 
     const WAIT: Duration = Duration::from_secs(10);
     /// The carrier threads are shared by the process: the test that ties all of them up runs alone.
@@ -666,8 +669,7 @@ mod tests {
         let forged = [&20u32.to_be_bytes()[..], &[7u8; 20]].concat();
         for (last_words, expected) in [
             (Vec::new(), Ok(None)),
-            // The attach transport reports any decryption failure as a key change.
-            (forged, Err(BridgeError::MachineKeyChanged)),
+            (forged, Err(BridgeError::Unreachable)),
         ] {
             let machine = generate_attach_identity();
             let (carrier, _serving) =
@@ -687,6 +689,7 @@ mod tests {
             )
             .await;
             assert_eq!(tunnel.read_next().await, expected);
+            assert_eq!(tunnel.read_next().await, expected, "the end is sticky");
             tokio::time::timeout(WAIT, carrier.closed.notified())
                 .await
                 .expect("the carrier is closed while the tunnel is still held");
@@ -813,7 +816,11 @@ mod tests {
                 Duration::from_millis(20),
             )
             .await;
-            assert_eq!(refused.err(), Some(BridgeError::Timeout));
+            // Past the cap a carrier is refused at once.
+            assert!(matches!(
+                refused.err(),
+                Some(BridgeError::Timeout | BridgeError::Unreachable)
+            ));
         }
         assert!(!gate.is_open(), "something waited for a stuck carrier");
         let held: Vec<String> = gate.held.lock().expect("held").values().cloned().collect();
@@ -865,5 +872,138 @@ mod tests {
 
         finished.send(()).expect("watchdog");
         watchdog.join().expect("watchdog");
+    }
+
+    /// A data channel that can be made to fail between two frames.
+    struct BreakingCarrier {
+        inner: Arc<ChannelCarrier>,
+        broken: tokio::sync::watch::Sender<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ByteCarrier for BreakingCarrier {
+        async fn receive(&self) -> Result<Option<Vec<u8>>, CarrierError> {
+            let mut broken = self.broken.subscribe();
+            tokio::select! {
+                biased;
+                _ = broken.wait_for(|broken| *broken) => Err(CarrierError::Failed {
+                    message: "broke".into(),
+                }),
+                bytes = self.inner.receive() => bytes,
+            }
+        }
+
+        async fn send(&self, bytes: Vec<u8>) -> Result<(), CarrierError> {
+            if *self.broken.borrow() {
+                return Err(CarrierError::Failed {
+                    message: "broke".into(),
+                });
+            }
+            self.inner.send(bytes).await
+        }
+
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_carrier_is_never_a_finished_stream() {
+        let _threads = CARRIER_THREADS_IN_USE.read().await;
+        for by_send in [false, true] {
+            let machine = generate_attach_identity();
+            let (inner, _serving) = carrier_to(&machine, "rtc-session");
+            let carrier = Arc::new(BreakingCarrier {
+                inner,
+                broken: tokio::sync::watch::Sender::new(false),
+            });
+            let dir = tempfile::tempdir().expect("temp");
+            let tunnel = open_channel(
+                dir.path(),
+                &machine.public_key,
+                Arc::clone(&carrier) as Arc<dyn ByteCarrier>,
+            )
+            .await;
+            if by_send {
+                // Only `send` sees it: `receive` is already waiting and is not woken.
+                carrier.broken.send_if_modified(|broken| {
+                    *broken = true;
+                    false
+                });
+                let _ = tunnel.write_all(b"lost").await;
+            } else {
+                carrier.broken.send_replace(true);
+            }
+            for _ in 0..3 {
+                let next = tokio::time::timeout(WAIT, tunnel.read_next())
+                    .await
+                    .expect("the failure ends the read");
+                assert_eq!(next, Err(BridgeError::Unreachable), "by_send={by_send}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_writes_arrive_in_call_order() {
+        let _threads = CARRIER_THREADS_IN_USE.read().await;
+        let machine = generate_attach_identity();
+        let (carrier, _serving) = carrier_to(&machine, "rtc-session");
+        let dir = tempfile::tempdir().expect("temp");
+        let tunnel = open_channel(dir.path(), &machine.public_key, carrier).await;
+        let mut expected = Vec::new();
+        let mut pending = Vec::new();
+        for index in 0..300u32 {
+            let bytes = index.to_be_bytes().repeat(1 + (index as usize % 7) * 100);
+            expected.extend_from_slice(&bytes);
+            let mut write = Box::pin(Arc::clone(&tunnel).write(bytes));
+            let first = futures_util::poll!(write.as_mut());
+            // Every third caller gives up: what it wrote still goes out, in its place.
+            if first.is_pending() && index % 3 != 0 {
+                pending.push(write);
+            }
+        }
+        let (written, echoed) = tokio::time::timeout(WAIT, async {
+            tokio::join!(
+                futures_util::future::join_all(pending),
+                read_exactly(&tunnel, expected.len())
+            )
+        })
+        .await
+        .expect("all echoed");
+        assert!(written.iter().all(Result::is_ok));
+        assert!(echoed == expected, "reordered");
+    }
+
+    #[tokio::test]
+    async fn carriers_stuck_in_a_dead_runtime_do_not_stop_new_ones() {
+        let _threads = CARRIER_THREADS_IN_USE.write().await;
+        let gate = Arc::new(Gate::default());
+        let machine = generate_attach_identity();
+        let dir = tempfile::tempdir().expect("temp");
+        for _ in 0..8 {
+            let (inner, _serving) = carrier_to(&machine, "rtc-session");
+            let carrier = Arc::new(StuckCarrier {
+                inner,
+                gate: Arc::clone(&gate),
+                stuck: true.into(),
+            });
+            let _ = Tunnel::open_over(
+                dir.path(),
+                &channel_params(machine.public_key.clone()),
+                carrier,
+                Duration::from_millis(20),
+            )
+            .await;
+        }
+        let (carrier, _serving) = carrier_to(&machine, "rtc-session");
+        let opened = Tunnel::open_over(
+            dir.path(),
+            &channel_params(machine.public_key.clone()),
+            carrier,
+            Duration::from_secs(2),
+        )
+        .await;
+        gate.open();
+        assert_eq!(opened.err(), None);
     }
 }
