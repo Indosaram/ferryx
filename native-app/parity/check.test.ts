@@ -7,7 +7,7 @@ import { checkParity, gitRepo, readParity, type Evidence, type ParityInput, type
 
 const HEAD = "a".repeat(40);
 const repo: Repo = {
-  lineAt: (_commit, path, line) => (path === "ui/src/App.tsx" && line === 7 ? "  if (desktop) return;" : null),
+  linesOf: (path) => (path === "ui/src/App.tsx" ? ["", "", "", "", "", "", "  if (desktop) return;"] : null),
   isCurrentCommit: (commit) => commit === HEAD,
 };
 
@@ -51,7 +51,7 @@ const dropped = (id: string, change: Partial<Row> = {}): Row =>
 
 /** Sources that match the given rows, unless a source reachability is given. */
 const input = (ledger: Row[], sourceReach: Record<string, string> = {}): ParityInput => ({
-  manifest: { inventoryCommit: HEAD, reviewedCommit: HEAD, gateCommit: HEAD, rows: { "rows.md": ledger.length } },
+  manifest: { inventoryCommit: HEAD, reviewedCommit: HEAD, rows: { "rows.md": ledger.length } },
   sources: {
     "rows.md": ledger
       .map((item) => `| ${item.id} | ${item.screen} | ${item.behavior} | ${sourceReach[item.id] ?? item.reachability} |`)
@@ -108,7 +108,12 @@ describe("planning mode", () => {
     [
       "a gate whose line says something else",
       [dropped("SH-1", { gate: { kind: "desktop-only", path: "ui/src/App.tsx", line: 7, text: "else", reason: "x" } })],
-      /SH-1: gate ui\/src\/App.tsx:7 does not hold the recorded text/,
+      /SH-1: gate ui\/src\/App.tsx:7 does not hold the recorded text, which is no longer in the file/,
+    ],
+    [
+      "a gate whose file is gone",
+      [dropped("SH-1", { gate: { kind: "desktop-only", path: "ui/src/Gone.tsx", line: 7, text: "x", reason: "x" } })],
+      /SH-1: gate file ui\/src\/Gone.tsx does not exist/,
     ],
     ["a missing parent", [row("SH-1", { parent: "SH-9" })], /SH-1: parent SH-9 is not in the ledger/],
   ])("rejects %s", (_name, ledger, message) => {
@@ -163,7 +168,7 @@ describe("release mode", () => {
   });
 });
 
-describe("evidence commit", () => {
+describe("git checkout", () => {
   let dir = "";
   const git = (...args: string[]) =>
     execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], {
@@ -184,7 +189,17 @@ describe("evidence commit", () => {
   });
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-  test("stays valid after ledger commits and expires with any other commit", () => {
+  test("a gate whose line moved in a later commit names the row and the new line", () => {
+    commit("ui/src/App.tsx", `${"\n".repeat(6)}  if (desktop) return;\n`);
+    expect(checkParity(input([dropped("SH-1")]), gitRepo(dir))).toEqual([]);
+
+    commit("ui/src/App.tsx", `${"\n".repeat(8)}  if (desktop) return;\n`);
+    expect(checkParity(input([dropped("SH-1")]), gitRepo(dir))).toEqual([
+      "SH-1: gate ui/src/App.tsx:7 does not hold the recorded text, which is now at line 9",
+    ]);
+  });
+
+  test("evidence stays valid after ledger commits and expires with any other commit", () => {
     const product = commit("native-app/app.ts", "1");
     commit("native-app/parity/ledger.jsonl", "{}");
     expect(gitRepo(dir).isCurrentCommit(product)).toBe(true);

@@ -2,7 +2,6 @@
   "inventoryCommit": "9fc1c6c8f049e5ca277319686a6cb087f302e0da",
   "reviewedCommit": "23e2dbced72430b97e24bddac32ad05e8a06a11a",
   "review": "Two commits since the inventory touch the old app. 6f9001e6a removes unused Korean copy from ui/src/remote: all 176 changed hunks keep the same English text, so it adds no behavior. 23e2dbced makes the phone list follow the worktree order of the computer: rows DR-01 to DR-05.",
-  "gateCommit": "6f9001e6a11983b664c25fa774191926725d7409",
   "rows": {
     "rows-shell.md": 233,
     "rows-tools.md": 391,

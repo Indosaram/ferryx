@@ -3,7 +3,7 @@
 //   bun native-app/parity/check.ts --release  also: every kept row has passing release evidence for this commit
 //   bun native-app/parity/check.ts --drift [ref]  commits to the old app since the last inventory review
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const REACHABILITY = ["reachable", "UNVERIFIED", "phone-hidden", "desktop-only", "unmounted", "build-only"];
@@ -50,13 +50,12 @@ export interface Row {
 export interface Manifest {
   inventoryCommit: string;
   reviewedCommit: string;
-  gateCommit: string;
   rows: Record<string, number>;
 }
 
 export interface Repo {
-  /** The line of a file at a commit, or null when it cannot be read. */
-  lineAt(commit: string, path: string, line: number): string | null;
+  /** The lines of a checked-out file, or null when it does not exist. */
+  linesOf(path: string): string[] | null;
   /** True when nothing outside native-app/parity changed between the commit and HEAD. */
   isCurrentCommit(commit: string): boolean;
 }
@@ -118,19 +117,13 @@ export function checkParity(input: ParityInput, repo: Repo, release = false): st
     }
   }
 
-  for (const row of input.ledger) problems.push(...checkRow(row, byId, sources.get(row.id), input.manifest, repo));
+  for (const row of input.ledger) problems.push(...checkRow(row, byId, sources.get(row.id), repo));
   problems.push(...checkTestIdReuse(input.ledger));
   if (release) for (const row of input.ledger) problems.push(...checkRelease(row, byId, repo));
   return problems;
 }
 
-function checkRow(
-  row: Row,
-  byId: Map<string, Row>,
-  source: SourceRow | undefined,
-  manifest: Manifest,
-  repo: Repo,
-): string[] {
+function checkRow(row: Row, byId: Map<string, Row>, source: SourceRow | undefined, repo: Repo): string[] {
   const problems: string[] = [];
   const fail = (message: string) => problems.push(`${row.id}: ${message}`);
 
@@ -146,7 +139,7 @@ function checkRow(
 
   if (row.disposition === "drop") {
     if (row.status !== "dropped") fail(`dropped row has status ${row.status}`);
-    problems.push(...checkGate(row, manifest, repo));
+    problems.push(...checkGate(row, repo));
   } else if (row.disposition === "port" || row.disposition === "fix") {
     if (row.todo === null || !Number.isInteger(row.todo) || row.todo < 1 || row.todo > LAST_TODO) {
       fail(`${row.disposition} row has no owning todo`);
@@ -172,20 +165,20 @@ function checkRow(
   return problems;
 }
 
-function checkGate(row: Row, manifest: Manifest, repo: Repo): string[] {
+function checkGate(row: Row, repo: Repo): string[] {
   const { gate } = row;
   if (!gate) return [`${row.id}: dropped without a gating path:line`];
   if (!DROP_KINDS.includes(gate.kind) || gate.kind !== row.reachability) {
     return [`${row.id}: only unmounted, desktop-only or phone-hidden rows can be dropped`];
   }
   if (!gate.reason) return [`${row.id}: dropped without a reason`];
-  const line = repo.lineAt(manifest.gateCommit, gate.path, gate.line);
-  if (line === null) {
-    return [`${row.id}: cannot read gate ${gate.path}:${gate.line} at ${manifest.gateCommit} (needs full git history)`];
-  }
-  return gate.text !== "" && line.trim() === gate.text
-    ? []
-    : [`${row.id}: gate ${gate.path}:${gate.line} does not hold the recorded text`];
+  if (!gate.text) return [`${row.id}: gate ${gate.path}:${gate.line} records no text`];
+  const lines = repo.linesOf(gate.path);
+  if (!lines) return [`${row.id}: gate file ${gate.path} does not exist`];
+  const found = lines.flatMap((line, index) => (line.trim() === gate.text ? [index + 1] : []));
+  if (found.includes(gate.line)) return [];
+  const now = found.length === 0 ? "is no longer in the file" : `is now at line ${found.join(", ")}`;
+  return [`${row.id}: gate ${gate.path}:${gate.line} does not hold the recorded text, which ${now}`];
 }
 
 /** A test may cover several rows only when they are merged under one parent. */
@@ -233,15 +226,14 @@ export function gitRepo(root: string): Repo {
   const files = new Map<string, string[] | null>();
   const commits = new Map<string, boolean>();
   return {
-    lineAt(commit, path, line) {
-      const key = `${commit}:${path}`;
-      let lines = files.get(key);
+    linesOf(path) {
+      let lines = files.get(path);
       if (lines === undefined) {
-        const text = tryGit(root, ["show", key]);
-        lines = text === null ? null : text.split("\n");
-        files.set(key, lines);
+        const file = join(root, path);
+        lines = existsSync(file) ? readFileSync(file, "utf8").split("\n") : null;
+        files.set(path, lines);
       }
-      return lines?.[line - 1] ?? null;
+      return lines;
     },
     isCurrentCommit(commit) {
       let current = commits.get(commit);
