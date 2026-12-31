@@ -10,6 +10,7 @@
         "@legendapp/list": "3.10.0",
         "@react-navigation/native": "7.5.5",
         "@react-navigation/native-stack": "7.22.0",
+        "@ubjs/core": "0.31.0-8",
         "expo": "58.1.5",
         "expo-crypto": "58.0.9",
         "expo-font": "58.0.12",
@@ -508,6 +509,8 @@
     "@types/yargs": ["@types/yargs@17.0.35", "", { "dependencies": { "@types/yargs-parser": "*" } }, "sha512-qUHkeCyQFxMXg79wQfTtfndEC+N9ZZg76HJftDJp+qH2tV7Gj4OJi7l+PiWwJ+pWtW8GwSmqsDj/oymhrTWXjg=="],
 
     "@types/yargs-parser": ["@types/yargs-parser@21.0.3", "", {}, "sha512-I4q9QU9MQv4oEOz4tAHJtNz1cwuLxn2F3xcc2iV5WdqLPpUnj30aUuxt1mAxYTG+oe8CZMV/+6rU4S4gRDzqtQ=="],
+
+    "@ubjs/core": ["@ubjs/core@0.31.0-8", "", {}, "sha512-jkCckXuDkjX8PUlNRAHg5JzvqzKKZVx9Qxk3s+tVbeuycqdtQYXVdXQse/yJxY4mQjGQzl30+t4jNeDbiDrQ5A=="],
 
     "@ungap/structured-clone": ["@ungap/structured-clone@1.4.1", "", {}, "sha512-Xbfi8Fb8nlnv2fxnjYiTB2lBaeXxMK6v7n+mQsSAZ6F1I8GA8Bv5j01/rjIPswXU2tRL34ZdWBqMYDpGxPpNcA=="],
 
