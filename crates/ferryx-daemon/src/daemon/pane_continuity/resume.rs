@@ -288,7 +288,12 @@ impl DaemonSessionService {
     /// Makes the windows of this machine read the session list again.
     pub(crate) fn local_pane_announcer(&self) -> impl Fn(&str) + Clone + Send + 'static {
         let remote_event_tx = self.remote_event_tx.clone();
+        let service = self.this.clone();
         move |session_id: &str| {
+            ferryx_foundation::task::spawn(Self::place_when_due(
+                service.clone(),
+                session_id.to_owned(),
+            ));
             let _ = remote_event_tx.send(crate::daemon::protocol::DaemonRemoteEvent {
                 event: "local_panes_changed".into(),
                 payload: serde_json::json!({ "sessionId": session_id }),

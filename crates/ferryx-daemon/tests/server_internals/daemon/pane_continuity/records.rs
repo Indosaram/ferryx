@@ -738,6 +738,60 @@ mod spawned {
         assert_eq!(recorder.get("older").unwrap().tab, None);
     }
 
+    /// The sessions the main checkout's document names, once it has `revision`.
+    async fn placed(daemon: &Daemon, revision: u64) -> Vec<String> {
+        let layout = tokio::time::timeout(
+            BOUND,
+            daemon
+                .service
+                .wait_layout_for("ws", Some("main"), revision - 1, BOUND),
+        )
+        .await
+        .expect("the pane is placed");
+        assert_eq!(layout.revision, revision);
+        let tabs = serde_json::to_value(&layout.tabs).unwrap();
+        tabs.as_array()
+            .unwrap()
+            .iter()
+            .map(|tab| {
+                let id = tab["paneTree"]["backendSessionId"].as_str().unwrap();
+                assert_eq!(tab["id"], format!("tab:owner-{id}"));
+                id.to_owned()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_pane_no_desktop_opened_gets_one_tab_while_no_window_shows_its_worktree() {
+        let daemon = daemon_running("exec sleep 60");
+        let mut opened = Vec::new();
+        for (revision, request) in [(1, "mcp-first"), (2, "mcp-second")] {
+            let spawned = daemon
+                .service
+                .handle_spawn(request, "ws", options(), None)
+                .await;
+            opened.push(spawned.unwrap());
+            assert_eq!(placed(&daemon, revision).await, opened, "{request}");
+        }
+
+        // Asked for again, also after a restart of the daemon, it stays the one tab.
+        let service = &daemon.service;
+        service.place_awaited_pane(&opened[0]).await;
+        assert_eq!(service.layout_for("ws", Some("main")).revision, 2);
+
+        // A tab a person closed does not come back.
+        let kept = service.layout_for("ws", Some("main")).tabs.split_off(1);
+        service
+            .put_layout_for("ws", Some("main"), 2, kept)
+            .await
+            .unwrap();
+        service.place_awaited_pane(&opened[0]).await;
+        assert_eq!(placed(&daemon, 3).await, opened[1..]);
+        for id in &opened {
+            service.handle_close(id).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn a_new_pane_is_announced_and_says_whether_a_desktop_is_about_to_show_it() {
         let daemon = daemon_running("exec sleep 60");
@@ -760,8 +814,11 @@ mod spawned {
                 .count();
             assert_eq!(heard, announced, "{request}");
             let row = daemon.service.pane_continuity_of(&id).unwrap();
-            assert_eq!(row.unclaimed, unclaimed, "{request}");
-            assert_eq!(row.awaits_tab_in.is_some(), announced == 1, "{request}");
+            // One that no desktop opened gets its tab from the daemon, maybe already.
+            if !unclaimed {
+                assert!(!row.unclaimed, "{request}");
+                assert_eq!(row.awaits_tab_in.is_some(), announced == 1, "{request}");
+            }
             daemon.service.handle_close(&id).await.unwrap();
         }
 

@@ -1424,6 +1424,10 @@ impl DaemonSessionService {
     /// Finishes what the plan could not do before clients were served: writes that failed, and
     /// panes whose directory was away until the boot scan had run.
     pub async fn settle_pending_restores(&self) {
+        // Panes an earlier daemon left without a tab get theirs now.
+        for session_id in self.pane_records.awaiting_tabs() {
+            ferryx_foundation::task::spawn(Self::place_when_due(self.this.clone(), session_id));
+        }
         let mut delay = FIRST_WRITE_RETRY;
         let mut changed = self.pane_records.subscribe();
         loop {
