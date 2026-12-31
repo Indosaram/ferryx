@@ -4,8 +4,8 @@
 //!   ferryx-core-test-peer keygen <file>    writes a new identity, prints its public key
 //!   ferryx-core-test-peer serve <identity file> <direct addr> <impostor addr> <ICE IP> <sample command>
 //!
-//! Inside a tunnel a stream starts either with `ECHO\n` (every later byte comes back) or with an
-//! HTTP request: `/api/v1/direct/webrtc/offer`, `/report` (the body is printed) or `/sample`
+//! Inside a tunnel a stream starts either with `ECHO\n` (every later byte comes back; `ECHO 30\n`
+//! stops reading for 30 s after 5 MiB) or with an HTTP request: `/api/v1/direct/webrtc/offer`, `/report` (the body is printed) or `/sample`
 //! (runs the sample command with the body as its argument and returns the output).
 
 use std::collections::HashSet;
@@ -13,14 +13,14 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ferryx_attach_core::{
     generate_attach_identity, parse_attach_identity, serialize_attach_identity, AttachIdentity,
     AttachResponder, WebSocketByteStream,
 };
 use ferryx_mobile_ffi::attach_bridge::secure_byte_stream;
-use ferryx_remote_direct::webrtc_direct::{random_ice_creds, start_driver, IceSocket};
+use ferryx_remote_direct::webrtc_direct::{random_ice_creds, start_driver, DirectRtc, IceSocket};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
 use str0m::{change::SdpOffer, Candidate, Rtc};
@@ -132,7 +132,7 @@ where
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S) {
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
-    while !pending.starts_with(b"ECHO\n") {
+    while !(pending.starts_with(b"ECHO") && pending.contains(&b'\n')) {
         if let Some((request, body)) = take_request(&mut pending) {
             let answer = answer(&peer, &request, body).await;
             let head = format!(
@@ -153,13 +153,25 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S
     }
     let mut hash = Sha256::new();
     let mut echoed = 0usize;
-    let mut first = pending.split_off(5);
+    let line = pending.iter().position(|byte| *byte == b'\n').unwrap_or_default();
+    let mut first = pending.split_off(line + 1);
+    let mut pause: Option<u64> = std::str::from_utf8(&pending[4..line])
+        .ok()
+        .and_then(|seconds| seconds.trim().parse().ok());
     loop {
         if !first.is_empty() {
             hash.update(&first);
             echoed += first.len();
             if stream.write_all(&first).await.is_err() {
                 break;
+            }
+        }
+        if echoed >= 5 * 1024 * 1024 {
+            if let Some(seconds) = pause.take() {
+                // The stall itself is what is under test.
+                peer.log(format_args!("PAUSE not reading for {seconds} s at {echoed} bytes"));
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                peer.log("PAUSE reading again");
             }
         }
         match stream.read(&mut chunk).await {
@@ -218,10 +230,10 @@ async fn offer(peer: &Arc<Peer>, body: &[u8]) -> Vec<u8> {
     let offer = SdpOffer::from_sdp_string(request["sdp"].as_str().expect("sdp")).expect("sdp");
     let socket = UdpSocket::bind((peer.ice_ip, 0)).await.expect("ICE socket");
     let local = socket.local_addr().expect("ICE address");
-    let mut rtc = Rtc::builder()
-        .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
-        .set_local_ice_credentials(random_ice_creds())
-        .build(Instant::now());
+    let mut rtc = DirectRtc::build(
+        Rtc::builder().set_local_ice_credentials(random_ice_creds()),
+        Instant::now(),
+    );
     rtc.add_local_candidate(Candidate::host(local, "udp").expect("candidate"));
     let answer = rtc.sdp_api().accept_offer(offer).expect("offer");
     let session = format!("fxw1|{}", uuid::Uuid::new_v4());

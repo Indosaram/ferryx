@@ -2,7 +2,7 @@
 // a tunnel, to the peer's log. Never part of an app build.
 import * as Crypto from "expo-crypto";
 import { useEffect, useState } from "react";
-import { Platform, ScrollView, Text } from "react-native";
+import { AppState, Platform, ScrollView, Text } from "react-native";
 import { RTCPeerConnection } from "react-native-webrtc";
 
 import { createTunnelTransport } from "../../../../packages/remote-core/src/tunnelTransport";
@@ -56,13 +56,30 @@ async function sha256(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-/** 10 MB up and the same 10 MB back, at once. */
-async function exchange(tunnel: FerryxTunnel): Promise<string> {
+/** 10 MB up and the same 10 MB back, at once. `atFirstMegabyte` runs once, mid-transfer. */
+async function exchange(
+  tunnel: FerryxTunnel,
+  { pauseSeconds, atFirstMegabyte }: { pauseSeconds?: number; atFirstMegabyte?: () => void } = {},
+): Promise<string> {
   const payload = new Uint8Array(10 * MB);
   for (let at = 0; at < payload.length; at += 1) payload[at] = (at * 31 + (at >>> 11)) & 0xff;
-  await tunnel.write(text("ECHO\n"));
+  await tunnel.write(text(pauseSeconds ? `ECHO ${pauseSeconds}\n` : "ECHO\n"));
   const started = performance.now();
-  const progress = { written: 0, read: 0 };
+  let midway = atFirstMegabyte;
+  let read = 0;
+  const progress = {
+    written: 0,
+    get read() {
+      return read;
+    },
+    set read(value: number) {
+      read = value;
+      if (value >= MB) {
+        midway?.();
+        midway = undefined;
+      }
+    },
+  };
   const writing = (async () => {
     for (let at = 0; at < payload.length; at += 256 * 1024) {
       await tunnel.write(payload.subarray(at, at + 256 * 1024));
@@ -172,12 +189,29 @@ async function run(line: (value: string) => void) {
     const params = { ...direct(), sessionId: webrtc.sessionId, directWsUrl: undefined };
     return { webrtc, params };
   };
-  await check("10 MB over a WebRTC data channel", async () => {
+  const overNewChannel = async (options?: Parameters<typeof exchange>[1]) => {
     const { webrtc, params } = await overDataChannel();
     const tunnel = await core.openTunnelOver(params, byteCarrier(webrtc.carrier), { timeoutMs: TIMEOUT });
-    const result = await exchange(tunnel);
+    const result = await exchange(tunnel, options);
     await tunnel.close();
-    return result;
+    return `${result}, carrier ${await webrtc.closed}`;
+  };
+  for (let run = 1; run <= 20; run += 1) {
+    await check(`10 MB over a WebRTC data channel, run ${run} of 20`, () => overNewChannel());
+  }
+  await check("10 MB over a data channel, the peer not reading for 30 s", () => overNewChannel({ pauseSeconds: 30 }));
+  await check("10 MB over a data channel, the app in the background for 20 s", async () => {
+    const states: string[] = [];
+    const watching = AppState.addEventListener("change", (state) => {
+      states.push(state);
+      void report(`APPSTATE ${state}`);
+    });
+    try {
+      const result = await overNewChannel({ atFirstMegabyte: () => void report("BACKGROUND NOW") });
+      return `${result}, app states until the end: ${states.join(",") || "none"}`;
+    } finally {
+      watching.remove();
+    }
   });
 
   await check("20 tunnels and a data channel opening while JavaScript is blocked 5 s", async () => {
