@@ -139,6 +139,35 @@ with a stderr warning rather than aborting `prepare`. Never put credentials, tok
 private keys, or credential-file paths in the config, plan, receipts, command arguments, or logs;
 the config parser rejects credential-like fields and values.
 
+### One-time Ferryx GPG release key
+
+The Linux AppImage and DEB are signed with a Ferryx GPG release key that lives only in the owner's
+local GnuPG keyring (`~/.gnupg`). The key is never committed, never written to the repository, and
+never uploaded to a build host: the AppImage/DEB are built on `omaki` unsigned, copied back to this
+coordinator, and signed here during `assemble`. Set this up once on the coordinator:
+
+```bash
+# Generate a dedicated Ferryx release signing key (ed25519, no expiry unless you want one).
+gpg --quick-generate-key "Ferryx Release <releases@ferryx.dev>" ed25519 sign never
+
+# Read the new key's full fingerprint; this is the value FERRYX_GPG_KEY_ID selects at release time.
+gpg --list-keys --with-colons "Ferryx Release" | awk -F: '$1=="fpr"{print $10; exit}'
+```
+
+At release time, export the key id (fingerprint, long key id, or uid) so `assemble` can find the
+key in the keyring. Never paste the secret key anywhere; gpg's agent/pinentry supplies any
+passphrase at sign time:
+
+```bash
+export FERRYX_GPG_KEY_ID=<the full fingerprint from above>
+```
+
+`assemble` then writes the detached signatures `Ferryx_amd64.AppImage.asc` and
+`Ferryx_amd64.deb.asc`, exports the public key to `ferryx-release-public.asc`, and records the
+fingerprint in `ferryx-release-fingerprint.txt`, all inside `$RUN/publish` so they are covered by
+`SHA256SUMS`. To rotate the key, generate a new one, point `FERRYX_GPG_KEY_ID` at it, and the next
+release publishes the new public key and fingerprint.
+
 ### Linux host over the Ferryx relay
 
 A Linux build host that has no SSH but is paired with this Mac's Ferryx daemon can be used by
@@ -287,15 +316,20 @@ env -u TAURI_SIGNING_PRIVATE_KEY \
 
 ## Per-release procedure
 
-The version goes to `main` before anything ships, including builds installed only on this Mac:
+The version goes to `main` before anything ships, including builds installed only on this Mac.
+A published release also needs its `CHANGELOG.md` entry in the tagged commit:
 
 ```bash
 bun scripts/sync-version.mjs --tag vYYYY.MMDD.N   # Cargo.toml, tauri.conf.json, Cargo.lock
+bun scripts/lib/release-changelog.mjs --write-changelog --release vYYYY.MMDD.N   # CHANGELOG.md
+bun scripts/release-workflow-policy.mjs --release vYYYY.MMDD.N   # exit 1 when the entry is missing
 git commit -am "chore(release): bump the app version to YYYY.MMDD.N" && git push origin HEAD:main
 ```
 
 `build-notarized-local.mjs` (with and without `--finalize-only`) and `release-local.mjs publish`
-refuse a version newer than the one on `origin/main`.
+refuse a version newer than the one on `origin/main`. `release-local.mjs prepare` refuses a commit
+whose `CHANGELOG.md` has no entry for the tag, and the pull-request policy check fails while a
+release tag in the branch's history has none.
 
 Run all coordinator commands from the configured Ferryx repository on `macbook`. Choose paths
 that are new and dedicated to this release:
@@ -475,8 +509,11 @@ destroy active terminal sessions or contaminate acceptance evidence.
 For a production release, use the public key from committed Tauri configuration (do not pass the
 test-only `--pubkey` override). `assemble` signs `SHA256SUMS` with the updater key, so export the
 same `TAURI_SIGNING_PRIVATE_KEY` (or `TAURI_SIGNING_PRIVATE_KEY_PATH`) and
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` used for updater signing. Install the SBOM generator once with
-`cargo install cargo-cyclonedx --locked`; `minisign`, `npm` and `bun` must be on `PATH`.
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` used for updater signing. `assemble` also GPG-signs the Linux
+AppImage and DEB with the Ferryx release key in the owner's local keyring, so export
+`FERRYX_GPG_KEY_ID` naming that key (see the one-time setup below) and keep `gpg` on `PATH`. Install
+the SBOM generator once with `cargo install cargo-cyclonedx --locked`; `minisign`, `npm` and `bun`
+must be on `PATH`.
 
 ```bash
 bun scripts/release-local.mjs assemble --run "$RUN"
@@ -501,6 +538,9 @@ and `publish` uploads them with every other file:
 | `provenance.json` | Tag, commit, `sourceDateEpoch`, Ghostty pin, the plan's toolchain constraints, and per host the recorded toolchain versions and the assets it built (name, kind, size, SHA-256) |
 | `SHA256SUMS` | SHA-256 of every other release asset, in `shasum -a 256 -c` format |
 | `SHA256SUMS.minisig` | minisign signature of `SHA256SUMS` by the updater key (`plugins.updater.pubkey` in `src-tauri/tauri.conf.json`) |
+| `Ferryx_amd64.AppImage.asc`, `Ferryx_amd64.deb.asc` | Detached ASCII-armored GPG signatures of the Linux AppImage and DEB, made on the coordinator with the Ferryx release key in the owner's local keyring (`FERRYX_GPG_KEY_ID`) |
+| `ferryx-release-public.asc` | Exported ASCII-armored Ferryx GPG release public key for verifying those signatures |
+| `ferryx-release-fingerprint.txt` | Full fingerprint of the GPG release key that signed the AppImage and DEB |
 | `ferryx.rb`, `ferryx-cli.rb` | Homebrew cask (`Ferryx_aarch64.dmg`) and linux x64 formula (`ferryx-cli-linux-amd64`), rendered by `scripts/release-packaging.mjs` from `SHA256SUMS.txt` with the tag's version and hashes |
 
 Both SBOMs are generated from a clean `git archive` of `plan.json.commitSha`, never from the working
@@ -509,9 +549,9 @@ checkout. Which host builds which asset:
 | Host | Assets |
 | --- | --- |
 | `macbook` | `Ferryx_aarch64.app.tar.gz` (+`.sig`), `Ferryx_aarch64.dmg`, `ferryx-cli-darwin-arm64` (Developer ID signed) |
-| `omaki` | `Ferryx_amd64.AppImage` (+`.sig`), `Ferryx_amd64.deb`, `ferryx-cli-linux-amd64`, `ferryx-cli-linux-arm64` |
+| `omaki` | `Ferryx_amd64.AppImage` (+updater `.sig`, +GPG `.asc`), `Ferryx_amd64.deb` (+GPG `.asc`), `ferryx-cli-linux-amd64`, `ferryx-cli-linux-arm64` |
 | `maho-win` | `Ferryx_x64.msix`, `ferryx-cli-windows-amd64.exe`, and `Ferryx_x64-setup.exe` (+`.sig`) when NSIS migration is selected |
-| `macbook` (coordinator) | `latest.json`, `SHA256SUMS.txt`, `ferryx.rb`, `ferryx-cli.rb`, the SBOMs, `provenance.json`, `SHA256SUMS`, `SHA256SUMS.minisig` |
+| `macbook` (coordinator) | `latest.json`, `SHA256SUMS.txt`, `ferryx.rb`, `ferryx-cli.rb`, the SBOMs, `provenance.json`, `SHA256SUMS`, `SHA256SUMS.minisig`, the Linux GPG signatures, `ferryx-release-public.asc`, `ferryx-release-fingerprint.txt` |
 
 Reproducible build inputs are the commit, the Ghostty pin and `sourceDateEpoch` from `plan.json`,
 the committed `src-tauri/Cargo.lock` and `ui/bun.lock`, and the toolchain versions each host
@@ -526,6 +566,16 @@ Anyone can verify a release independently:
 gh release download "$TAG" --repo Indosaram/ferryx --dir ferryx-release && cd ferryx-release
 minisign -Vm SHA256SUMS -P RWTLZ1zCtZ3JEO3XhjZZ6Uq3rQtEz2FbBcfxxl/+aFlNKJepqoQNj2Zm
 shasum -a 256 -c SHA256SUMS
+```
+
+The Linux AppImage and DEB additionally carry GPG signatures made with the Ferryx release key.
+Import the published public key and verify them (the fingerprint must match
+`ferryx-release-fingerprint.txt`):
+
+```bash
+gpg --import ferryx-release-public.asc
+gpg --verify Ferryx_amd64.AppImage.asc Ferryx_amd64.AppImage
+gpg --verify Ferryx_amd64.deb.asc Ferryx_amd64.deb
 ```
 
 `bun scripts/release-provenance.mjs pubkey` prints that `-P` value from the committed config, and

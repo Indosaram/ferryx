@@ -20,7 +20,8 @@ afterEach(() => {
 // ENOEXEC script fallback for anything carrying ELF magic (exit 126, "cannot execute binary
 // file"). So copy the host's own /bin/true when it is one, and fall back to the synthetic
 // header-plus-script that only the shells with the ENOEXEC fallback (macOS) can run.
-function fakeLinuxAmd64Binary() {
+function fakeLinuxAmd64Binary(exitCode = 0) {
+  if (exitCode !== 0 && process.platform === "linux") return exitingElf(exitCode);
   for (const candidate of ["/bin/true", "/usr/bin/true"]) {
     let bytes;
     try {
@@ -42,7 +43,32 @@ function fakeLinuxAmd64Binary() {
     0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x0a, 0x23, 0x23, 0x23, 0x23, 0x23, 0x23, 0x23, 0x23, 0x23,
     0x02, 0x00, 0x3e, 0x00,
   ]);
-  return Buffer.concat([header, Buffer.from("\nexit 0\n")]);
+  return Buffer.concat([header, Buffer.from(`\nexit ${exitCode}\n`)]);
+}
+
+// The smallest static x86_64 executable that calls exit(exitCode): one ELF header, one program
+// header and three instructions.
+function exitingElf(exitCode) {
+  const image = Buffer.alloc(132);
+  image.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  image.writeUInt16LE(2, 16); // e_type: executable
+  image.writeUInt16LE(0x3e, 18); // e_machine: x86_64
+  image.writeUInt32LE(1, 20); // e_version
+  image.writeBigUInt64LE(0x400078n, 24); // e_entry
+  image.writeBigUInt64LE(64n, 32); // e_phoff
+  image.writeUInt16LE(64, 52); // e_ehsize
+  image.writeUInt16LE(56, 54); // e_phentsize
+  image.writeUInt16LE(1, 56); // e_phnum
+  image.writeUInt32LE(1, 64); // p_type: load
+  image.writeUInt32LE(5, 68); // p_flags: read, execute
+  image.writeBigUInt64LE(0x400000n, 80); // p_vaddr
+  image.writeBigUInt64LE(0x400000n, 88); // p_paddr
+  image.writeBigUInt64LE(132n, 96); // p_filesz
+  image.writeBigUInt64LE(132n, 104); // p_memsz
+  image.writeBigUInt64LE(0x1000n, 112); // p_align
+  // mov edi, exitCode; mov eax, 60 (exit); syscall
+  image.set([0xbf, exitCode, 0, 0, 0, 0xb8, 60, 0, 0, 0, 0x0f, 0x05], 120);
+  return image;
 }
 
 function sha256(bytes) {
@@ -93,8 +119,8 @@ function sandbox({ arch, binary, sums, os = "Linux", artifact = ARTIFACT }) {
   return { root, bin, installDir };
 }
 
-async function runInstaller({ bin, installDir, version, args = [], extraEnv = {} }) {
-  const proc = Bun.spawn(["sh", INSTALL_SH, "--no-up", ...args], {
+async function runInstaller({ bin, installDir, version, up = false, args = [], extraEnv = {} }) {
+  const proc = Bun.spawn(["sh", INSTALL_SH, ...(up ? [] : ["--no-up"]), ...args], {
     env: {
       PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
       HOME: installDir,
@@ -179,6 +205,34 @@ test("Linux x86_64 with a mismatched checksum exits non-zero and installs nothin
   expect(result.code).not.toBe(0);
   expect(result.stderr).toContain("matched the SHA256SUMS");
   expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(false);
+});
+
+test("without a terminal or a key the install succeeds and prints every way to link the machine", async () => {
+  const binary = fakeLinuxAmd64Binary();
+  const box = sandbox({ arch: "x86_64", binary, sums: `${sha256(binary)}  ${ARTIFACT}\n` });
+  const result = await runInstaller({ ...box, up: true });
+  expect(result.code).toBe(0);
+  expect(result.stdout).not.toContain("--> Running: ferryx-cli up");
+  const cli = join(box.installDir, "ferryx-cli");
+  const origin = "--origin https://relay.ferryx.dev";
+  expect(result.stdout).toContain(`${cli} account login --email <your account email> ${origin}`);
+  expect(result.stdout).toContain(`${cli} up ${origin}`);
+  expect(result.stdout).toContain(`FERRYX_INSTALL_KEY=<key> ${cli} up --key-env ${origin}`);
+  expect(result.stdout).toContain("Settings > Remote > Add machine > Approve a machine");
+  expect(result.stdout).toContain("Settings > Remote > Add machine > Install command");
+});
+
+test("a plan limit keeps exit code 6 and says how to free a slot and rerun", async () => {
+  const binary = fakeLinuxAmd64Binary(6);
+  const box = sandbox({ arch: "x86_64", binary, sums: `${sha256(binary)}  ${ARTIFACT}\n` });
+  const result = await runInstaller({ ...box, up: true, args: ["--key", "fxk_test"] });
+  expect(result.code).toBe(6);
+  expect(result.stderr).toContain("ferryx-cli account machines remove <id>");
+  expect(result.stderr).toContain("https://ferryx.dev/docs/pricing/");
+  expect(result.stderr).toContain(
+    `FERRYX_INSTALL_KEY=<key> ${join(box.installDir, "ferryx-cli")} up --key-env --origin https://relay.ferryx.dev`,
+  );
+  expect(result.stdout + result.stderr).not.toContain("fxk_test");
 });
 
 test("a release without SHA256SUMS exits non-zero and installs nothing", async () => {

@@ -45,7 +45,7 @@ if ([string]::IsNullOrEmpty($FerryxInstallKey)) {
 if ($KeyStdin) {
     $FerryxInstallKey = [Console]::In.ReadLine()
     if ([string]::IsNullOrWhiteSpace($FerryxInstallKey)) {
-        [Console]::Error.WriteLine("Error: -KeyStdin found no install key on stdin.")
+        [Console]::Error.WriteLine("Error: -KeyStdin found no install key on stdin. Create a key in the Ferryx app (Settings > Remote > Add machine > Install command) and pipe it in as one line.")
         exit 2
     }
 }
@@ -333,7 +333,7 @@ try {
         }
     }
     if (-not $sumsFound) {
-        Write-FerryxError ("could not download SHA256SUMS from " + $releaseBaseUrl + "; refusing to install an unverified binary.")
+        Write-FerryxError ("could not download SHA256SUMS from " + $releaseBaseUrl + "; refusing to install an unverified binary. Check that this machine can reach " + $FerryxOrigin + " or https://github.com, then run this installer again.")
         exit 1
     }
     $expectedSha256 = $null
@@ -345,7 +345,7 @@ try {
         }
     }
     if ($null -eq $expectedSha256 -or $expectedSha256 -notmatch '^[0-9a-f]{64}$') {
-        Write-FerryxError ("SHA256SUMS from " + $releaseBaseUrl + " has no valid entry for " + $artifactName + ".")
+        Write-FerryxError ("SHA256SUMS from " + $releaseBaseUrl + " has no valid entry for " + $artifactName + ". Set FERRYX_VERSION to a version listed at https://github.com/Indosaram/ferryx/releases and retry.")
         exit 1
     }
 
@@ -399,7 +399,7 @@ try {
 
     if (-not $downloadSucceeded) {
         if ($checksumMismatch) {
-            Write-FerryxError ("no downloaded ferryx-cli matched the SHA256SUMS of the release (" + $artifactName + ").")
+            Write-FerryxError ("no downloaded ferryx-cli matched the SHA256SUMS of the release (" + $artifactName + "). Run this installer again. If it repeats, report it at https://github.com/Indosaram/ferryx/issues and do not install the file by hand.")
             exit 1
         }
         Write-FerryxError ("Failed to download ferryx-cli ({0}) from {1}, {2} or {3}. Set FERRYX_ORIGIN or FERRYX_VERSION and retry." -f $artifactName, $primaryUrl, $secondaryUrl, $githubUrl)
@@ -516,11 +516,27 @@ try {
         }
     }
 
+    $installKeyPath = "Settings > Remote > Add machine > Install command"
+    $nextEmail = "'<your account email>'"
+    if (-not [string]::IsNullOrEmpty($Email)) { $nextEmail = $Email }
     $nextStep = @(
         "",
-        "Next step: link this machine with your account and start its daemon:",
-        ("  & '" + $targetExe + "' up --origin " + $FerryxOrigin),
-        ("  (with an install key: set FERRYX_INSTALL_KEY, then & '" + $targetExe + "' up --key-env --origin " + $FerryxOrigin + ")"),
+        "Next step: link this machine to your Ferryx account and start its daemon. Use one of these:",
+        "",
+        "  1. Approve from an email link (any phone or computer, no Ferryx app needed):",
+        ("       & '" + $targetExe + "' account login --email " + $nextEmail + " --origin " + $FerryxOrigin),
+        ("       & '" + $targetExe + "' up --origin " + $FerryxOrigin),
+        "     The first command waits while you open the link in the email; the second starts the daemon.",
+        "",
+        "  2. Approve in the Ferryx app, on a computer signed in to the same account:",
+        ("       & '" + $targetExe + "' up --origin " + $FerryxOrigin),
+        "     It prints a code. Within 15 minutes, enter it in",
+        "     Settings > Remote > Add machine > Approve a machine.",
+        "",
+        "  3. Use an install key, with nobody to approve (scripts, unattended setup):",
+        ("       `$env:FERRYX_INSTALL_KEY = '<key>'; & '" + $targetExe + "' up --key-env --origin " + $FerryxOrigin),
+        "     Copy the key from the command shown in the Ferryx app under",
+        ("     " + $installKeyPath + "."),
         ""
     )
 
@@ -532,7 +548,7 @@ try {
     }
     if ([string]::IsNullOrEmpty($FerryxInstallKey) -and [string]::IsNullOrEmpty($Email) -and [Console]::IsInputRedirected) {
         # No key, no email hint and nobody at a terminal: an approval prompt would go unseen.
-        Write-Host "No install key was given and stdin is not a terminal; skipping 'ferryx-cli up'."
+        Write-Host "ferryx-cli is installed, but this machine is not linked to an account yet: no install key was given and stdin is not a terminal, so 'ferryx-cli up' was skipped."
         foreach ($line in $nextStep) { Write-Host $line }
         exit 0
     }
@@ -563,16 +579,41 @@ try {
     }
 
     if ($upStatus -ne 0) {
+        $upRerun = "& '" + $targetExe + "' up --origin " + $FerryxOrigin
+        if (-not [string]::IsNullOrEmpty($FerryxInstallKey)) {
+            $upRerun = "`$env:FERRYX_INSTALL_KEY = '<key>'; & '" + $targetExe + "' up --key-env --origin " + $FerryxOrigin
+        } elseif (-not [string]::IsNullOrEmpty($Email)) {
+            $upRerun += " --email " + $Email
+        }
         switch ($upStatus) {
-            2 { $upReason = "usage error" }
-            3 { $upReason = "the install key was already used, expired, or is invalid" }
-            4 { $upReason = "the account owner denied this machine" }
-            5 { $upReason = "the approval request expired" }
-            6 { $upReason = "the account's plan limit was reached" }
-            default { $upReason = "see the error above" }
+            2 {
+                $upReason = "usage error"
+                $upAction = "Check the options with: & '" + $targetExe + "' up --help"
+            }
+            3 {
+                $upReason = "the install key was already used, expired, or is invalid"
+                $upAction = "Create a new key in the Ferryx app: " + $installKeyPath + "."
+            }
+            4 {
+                $upReason = "the account owner denied this machine"
+                $upAction = "If that was a mistake, request a new code and have the owner approve it in the Ferryx app under Settings > Remote."
+            }
+            5 {
+                $upReason = "the approval request expired"
+                $upAction = "Request a new code and approve it within 15 minutes in the Ferryx app: Settings > Remote > Add machine > Approve a machine."
+            }
+            6 {
+                $upReason = "the account's plan limit was reached or its remote access is suspended"
+                $upAction = "At the machine limit, free a slot on a computer already in the account: open Settings > Remote in the Ferryx app and choose 'Remove from account' on a machine you no longer use, or run 'ferryx-cli account machines' and 'ferryx-cli account machines remove <id>'. For plans and suspended access, see https://ferryx.dev/docs/pricing/."
+            }
+            default {
+                $upReason = "see the error above"
+                $upAction = "Fix the error above first."
+            }
         }
         Write-FerryxError ("ferryx-cli up failed (exit " + $upStatus + "): " + $upReason + ".")
-        Write-FerryxError ("    ferryx-cli stays installed at " + $targetExe + "; rerun it with 'up --origin " + $FerryxOrigin + "' when ready.")
+        [Console]::Error.WriteLine("    " + $upAction)
+        [Console]::Error.WriteLine("    ferryx-cli stays installed. Then run: " + $upRerun)
         exit $upStatus
     }
 } finally {
