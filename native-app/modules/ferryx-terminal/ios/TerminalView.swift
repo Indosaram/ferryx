@@ -56,6 +56,13 @@ public final class TerminalView: ExpoView, UITextInput {
   /// Option with a letter or digit is Meta. Off, it types what the keyboard layout has there.
   var optionAsMeta = false
 
+  /// Calls `action` again and again while a key is held; returns what stops it. Tests put their own in place.
+  var repeating: (@escaping () -> Void) -> () -> Void = { action in
+    let timer = Timer(fire: Date(timeIntervalSinceNow: 0.5), interval: 0.05, repeats: true) { _ in action() }
+    RunLoop.main.add(timer, forMode: .common)
+    return { timer.invalidate() }
+  }
+
   private var cursorShown = true
   private var blink: Timer?
 

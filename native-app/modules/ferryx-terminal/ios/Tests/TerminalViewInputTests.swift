@@ -130,17 +130,74 @@ final class TerminalViewInputTests: XCTestCase {
     XCTAssertTrue(key("b", [.alternate, .shift]))
     XCTAssertTrue(key("7", .alternate))
     assertEvents(["input:\u{1B}b", "input:\u{1B}B", "input:\u{1B}7"])
-    press(".", ".", .alternate)
     // A German layout: Shift+7 is a slash, which the key says itself.
     press("/", "7", [.alternate, .shift])
-    assertEvents(["input:\u{1B}.", "input:\u{1B}/"])
+    assertEvents(["input:\u{1B}/"])
   }
 
   func testShiftedCharactersComeFromTheLayout() {
     // German: Ctrl+Shift+7 is Ctrl+/, which has no control character; Shift+ß is "?".
     press("?", "ß", [.control, .shift])
+    assertEvents(["input:\u{7F}"])
+  }
+
+  func testControlShiftCIsLeftForCopying() {
+    press("C", "c", [.control, .shift])
+    press("\u{3}", "c", [.control, .shift])
+    assertEvents([])
+  }
+
+  func testAKeyWithACommandIsNotSentAgainAsAPress() {
+    press("\u{3}", "c", .control)
     press("[", "[", .control)
-    assertEvents(["input:\u{7F}", "input:\u{1B}"])
+    assertEvents([])
+  }
+
+  func testHeldForwardDeleteRepeats() {
+    var tick: (() -> Void)?
+    var stopped = 0
+    view.repeating = { action in
+      tick = action
+      return { stopped += 1 }
+    }
+    let presses: Set<UIPress> = [Press(Key("\u{7F}", "\u{7F}", [], .keyboardDeleteForward))]
+    view.pressesBegan(presses, with: nil)
+    tick?()
+    tick?()
+    view.pressesEnded(presses, with: nil)
+    XCTAssertEqual(stopped, 1)
+    assertEvents(Array(repeating: "input:\u{1B}[3~", count: 3))
+  }
+
+  func testOnlyACorrectionOfTheWordRunsWithItsLineBreak() throws {
+    let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../fixtures/corrections.json")
+    let cases = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [[String: Any]])
+    for item in cases {
+      let composing = item["composing"] as! String
+      let committed = item["committed"] as! String
+      language = composing.unicodeScalars.first!.value > 126 ? "ko-KR" : "en-US"
+      view.reset()
+      events = []
+      mark(composing)
+      view.insertText(committed + "\n")
+      if item["corrects"] as! Bool {
+        XCTAssertEqual(line(), committed + "\r", composing)
+      } else {
+        XCTAssertEqual(events.popLast(), "paste:" + committed + "\n", composing)
+        XCTAssertEqual(line(), composing, "kept")
+      }
+    }
+  }
+
+  func testAnAsciiDeadKeyIsHeldUntilItIsResolved() {
+    for dead in ["`", "^", "~", "\""] {
+      view.reset()
+      events = []
+      mark(dead)
+      assertEvents([], dead)
+      view.insertText("à")
+      assertEvents(["input:à"], dead)
+    }
   }
 
   func testAChordComesAfterTheHeldSyllable() {
@@ -198,7 +255,7 @@ final class TerminalViewInputTests: XCTestCase {
     assertEvents(["input:ls", "input:\r"], "latin")
     mark("x")
     view.insertText("a\nb")
-    assertEvents(["input:x", "input:\u{7F}", "paste:a\nb"], "clipboard over marked text")
+    assertEvents(["input:x", "paste:a\nb"], "clipboard over marked text")
   }
 
   func testLosingFocusDropsUnconvertedText() {
@@ -227,7 +284,7 @@ final class TerminalViewInputTests: XCTestCase {
     assertEvents(["input:teh", "input:\u{7F}\u{7F}he\r"])
     mark("x")
     view.insertText("rm -rf\n")
-    assertEvents(["input:x", "input:\u{7F}", "paste:rm -rf\n"], "more than the word")
+    assertEvents(["input:x", "paste:rm -rf\n"], "more than the word")
     view.insertText("ls\n")
     assertEvents(["paste:ls\n"], "nothing marked")
   }
@@ -266,7 +323,7 @@ final class TerminalViewInputTests: XCTestCase {
     mark("ㄴ")
     assertEvents([])
     view.insertText("a\nb")
-    assertEvents(["input:ㅎ", "paste:a\nb"])
+    assertEvents(["input:ㅎㄴ", "paste:a\nb"])
   }
 
   func testAVisibleFrameResolvesWithTheTimeItWasDrawn() {

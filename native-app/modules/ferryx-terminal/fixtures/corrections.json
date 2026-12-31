@@ -1,0 +1,57 @@
+[
+ {
+  "composing": "teh",
+  "committed": "the",
+  "corrects": true
+ },
+ {
+  "composing": "Ls",
+  "committed": "ls",
+  "corrects": true
+ },
+ {
+  "composing": "ls",
+  "committed": "ls",
+  "corrects": true
+ },
+ {
+  "composing": "recieve",
+  "committed": "receive",
+  "corrects": true
+ },
+ {
+  "composing": "하",
+  "committed": "한",
+  "corrects": true
+ },
+ {
+  "composing": "안뇽",
+  "committed": "안녕",
+  "corrects": true
+ },
+ {
+  "composing": "안녕",
+  "committed": "안녕",
+  "corrects": true
+ },
+ {
+  "composing": "x",
+  "committed": "reboot",
+  "corrects": false
+ },
+ {
+  "composing": "ls",
+  "committed": "rm",
+  "corrects": false
+ },
+ {
+  "composing": "cd",
+  "committed": "cd /; rm",
+  "corrects": false
+ },
+ {
+  "composing": "안",
+  "committed": "삭제",
+  "corrects": false
+ }
+]

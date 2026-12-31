@@ -189,7 +189,7 @@ class TerminalViewInputTest {
     assertEvents("input:ls", "input:\r", message = "latin")
     keyboard.setComposingText("x", 1)
     keyboard.commitText("a\nb", 1)
-    assertEvents("input:x", "input:\u007F", "paste:a\nb", message = "clipboard over composing text")
+    assertEvents("input:x", "paste:a\nb", message = "clipboard over composing text")
   }
 
   @Test
@@ -239,6 +239,12 @@ class TerminalViewInputTest {
 
   @Test
   fun theKeyboardIsAskedNotToLearnWhatIsTyped() {
+    // Samsung Keyboard too, which was once exempt.
+    android.provider.Settings.Secure.putString(
+      view.context.contentResolver,
+      android.provider.Settings.Secure.DEFAULT_INPUT_METHOD,
+      "com.samsung.android.honeyboard/.service.HoneyBoardService"
+    )
     val info = EditorInfo()
     view.onCreateInputConnection(info)
     assertNotEquals(0, info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
@@ -267,7 +273,7 @@ class TerminalViewInputTest {
     assertEvents("input:teh", "input:\u007F\u007Fhe\r")
     keyboard.setComposingText("x", 1)
     keyboard.commitText("rm -rf\n", 1)
-    assertEvents("input:x", "input:\u007F", "paste:rm -rf\n", message = "more than the word")
+    assertEvents("input:x", "paste:rm -rf\n", message = "more than the word")
     keyboard.commitText("ls\n", 1)
     assertEvents("paste:ls\n", message = "nothing composing")
   }
@@ -298,7 +304,7 @@ class TerminalViewInputTest {
     keyboard.setComposingText("ㄴ", 1)
     assertEvents()
     keyboard.commitText("a\nb", 1)
-    assertEvents("input:ㅎ", "paste:a\nb")
+    assertEvents("input:ㅎㄴ", "paste:a\nb")
   }
 
   private fun compose(vararg texts: String) = texts.forEach { keyboard.setComposingText(it, 1) }
@@ -332,6 +338,55 @@ class TerminalViewInputTest {
     compose("다라")
     key(KeyEvent.KEYCODE_ENTER)
     assertEquals("다라\r", line())
+  }
+
+  @Test
+  fun backspaceAndCyclingAfterAPauseDoNotRepeatTheWord() {
+    language = "ko_KR"
+    for ((held, next) in listOf("안녕하" to "안녕ㅎ", "안녕ㅅ" to "안녕ㅎ")) {
+      view.reset()
+      events.clear()
+      compose(held)
+      pause()
+      compose(next)
+      key(KeyEvent.KEYCODE_ENTER)
+      assertEquals("$next\r", line())
+    }
+  }
+
+  @Test
+  fun onlyACorrectionOfTheWordRunsWithItsLineBreak() {
+    val cases = org.json.JSONArray(javaClass.classLoader!!.getResource("corrections.json").readText())
+    for (i in 0 until cases.length()) {
+      val case = cases.getJSONObject(i)
+      val composing = case.getString("composing")
+      val committed = case.getString("committed")
+      language = if (composing[0] > '~') "ko_KR" else "en_US"
+      view.reset()
+      events.clear()
+      compose(composing)
+      keyboard.commitText("$committed\n", 1)
+      if (case.getBoolean("corrects")) {
+        assertEquals("$composing to $committed", "$committed\r", line())
+      } else {
+        assertEquals("$composing to $committed", "paste:$committed\n", events.last())
+        events.removeAt(events.lastIndex)
+        assertEquals("$composing is kept", composing, line())
+      }
+    }
+  }
+
+  @Test
+  fun anAsciiDeadKeyIsHeldUntilItIsResolved() {
+    language = "en_US"
+    for (dead in listOf("`", "^", "~", "\"")) {
+      view.reset()
+      events.clear()
+      compose(dead)
+      assertEvents(message = dead)
+      keyboard.commitText("à", 1)
+      assertEvents("input:à", message = dead)
+    }
   }
 
   @Test
