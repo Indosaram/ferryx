@@ -6455,14 +6455,9 @@ export const RemoteHostConnection: React.FC<{
     void getSessionDaemonEpoch(sessionId);
   }, [getSessionDaemonEpoch]);
 
-  const handleMachineAgentStateFrame = useCallback((raw: string) => {
+  const noteMachineAgentState = useCallback((machineId: string, raw: unknown) => {
     const frame = parseMachineAgentStateFrame(raw);
-    if (!frame) return;
-    const machineId = activeTunnelMachineId;
-    if (!machineId || (frame.machineId && frame.machineId !== machineId)) return;
-    const knownEpoch =
-      inventoryRef.current?.entries.find((entry) => entry.sessionId === frame.sessionId)?.daemonEpoch ?? null;
-    if (frame.daemonEpoch && knownEpoch && frame.daemonEpoch !== knownEpoch) return;
+    if (!frame || (frame.machineId && frame.machineId !== machineId)) return;
     noteSessionActivity(machineId, {
       sessionId: frame.sessionId,
       state: frame.state,
@@ -6474,8 +6469,28 @@ export const RemoteHostConnection: React.FC<{
       outcome: frame.outcome ?? null,
       kind: frame.kind ?? null,
     });
-  }, [activeTunnelMachineId, noteSessionActivity]);
+  }, [noteSessionActivity]);
+  const handleMachineAgentStateFrame = useCallback((raw: string) => {
+    if (!activeTunnelMachineId) return;
+    const frame = parseMachineAgentStateFrame(raw);
+    const knownEpoch =
+      inventoryRef.current?.entries.find((entry) => entry.sessionId === frame?.sessionId)?.daemonEpoch ?? null;
+    if (frame?.daemonEpoch && knownEpoch && frame.daemonEpoch !== knownEpoch) return;
+    noteMachineAgentState(activeTunnelMachineId, raw);
+  }, [activeTunnelMachineId, noteMachineAgentState]);
   handleMachineAgentStateFrameRef.current = handleMachineAgentStateFrame;
+  // The home lists the sessions of every machine, also of those no open worktree connects to:
+  // their states arrive on the machine's own events socket.
+  const otherMachineIds = accountDiscovery.machines
+    .map((machine) => machine.machineId)
+    .filter((machineId) => machineId !== activeTunnelMachineId)
+    .join("\n");
+  useEffect(() => {
+    if (!otherMachineIds) return;
+    const stops = otherMachineIds.split("\n").map((machineId) =>
+      supervisorBus.subscribe(machineId, (frame) => noteMachineAgentState(machineId, frame)));
+    return () => stops.forEach((stop) => stop());
+  }, [otherMachineIds, noteMachineAgentState, supervisorBus]);
 
   useEffect(() => {
     if (activeTunnelMachineId && effectiveSessionId) acknowledgeOutcome(activeTunnelMachineId, effectiveSessionId);

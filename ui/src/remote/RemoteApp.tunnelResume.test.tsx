@@ -62,7 +62,7 @@ function makeTunnel(): FakeTunnel {
       return Promise.resolve(body({ revision: 1, worktrees: [{ workspaceId: WS, identity: null, path: "/srv/repo", head: "abc1234", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null, managed: false }] }));
     }
     if (path === "/api/v1/sessions") {
-      return Promise.resolve(body({ revision: "1", completeness: "complete", sessions: [{ workspaceId: WS, worktree: null, target: { machineId: MACHINE, sessionId: "machine-sess-1", daemonEpoch: "1" }, running: true, title: "main" }] }));
+      return Promise.resolve(body({ revision: "1", completeness: "complete", sessions: [{ workspaceId: WS, worktree: null, target: { machineId: MACHINE, sessionId: "machine-sess-1", daemonEpoch: "1" }, running: true, title: "main", agentType: "maho" }] }));
     }
     return Promise.resolve({ status: 404, headers: {}, body: new Uint8Array(0) });
   });
@@ -166,6 +166,27 @@ describe("RemoteApp account tunnel resume", () => {
     await waitFor(() => expect(eventOpens()).toBeGreaterThan(before));
   });
 
+  it("marks a working session on a home that opened no worktree", async () => {
+    const { tunnels } = await openLiveAccountHome();
+    const sockets = () => tunnels.flatMap((tunnel) => tunnel.openWebSocket.mock.calls.flatMap(([path], index) =>
+      path === "/api/v1/events" ? [tunnel.openWebSocket.mock.results[index]!.value as Promise<MockSocket>] : []));
+    await waitFor(() => expect(sockets().length).toBeGreaterThan(0));
+    const socket = await sockets().at(-1)!;
+    await waitFor(() => expect(socket.onmessage).not.toBeNull());
+    expect(screen.queryByText("Working")).toBeNull();
+
+    const say = (state: string) => act(async () => {
+      socket.onmessage!(new MessageEvent("message", {
+        data: JSON.stringify({ type: "panel.session", sessionId: "machine-sess-1", state }),
+      }));
+    });
+    await say("working");
+    expect((await screen.findAllByText("Working")).length).toBeGreaterThan(0);
+
+    await say("idle");
+    await waitFor(() => expect(screen.queryByText("Working")).toBeNull());
+  });
+
   it("a resume the relay refuses with a changed machine key names the cause and offers sign-in", async () => {
     // Given a worktree open on a live account tunnel
     const { tunnels, opened } = await openLiveAccountWorktree();
@@ -259,7 +280,7 @@ describe("RemoteApp account tunnel resume", () => {
 });
 
 /** Opens WS on a live account tunnel; `opened` controls every later tunnel acquisition. */
-async function openLiveAccountWorktree() {
+async function openLiveAccountHome() {
   const tunnels: FakeTunnel[] = [];
   storeAccountSessionToken("test-account-session-token-xyz", window.location.origin);
   vi.stubGlobal("fetch", vi.fn().mockImplementation((input: RequestInfo | URL) => {
@@ -287,6 +308,11 @@ async function openLiveAccountWorktree() {
   render(<RemoteApp />);
   const picker = await openWorkspacePicker();
   const row = await waitFor(() => requireSidebarRow(WS, null, picker));
+  return { tunnels, opened, row };
+}
+
+async function openLiveAccountWorktree() {
+  const { tunnels, opened, row } = await openLiveAccountHome();
   await act(async () => { fireEvent.click(row); });
   await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
   return { tunnels, opened };

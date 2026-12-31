@@ -356,6 +356,18 @@ export function useAccountWorktrees(
   const [error, setError] = useState<string | null>(null);
   const [machineStatuses, setMachineStatuses] = useState<Record<string, MachineDiscoveryStatus>>({});
   const [sessionInventories, setSessionInventories] = useState<Record<string, RemoteSessionInventory>>({});
+  /** The last activity heard per machine and session: a row that is listed only later starts from it. */
+  const heardActivityRef = useRef(new Map<string, Map<string, SessionActivityObservation>>());
+  const mergeInventory = useCallback((machineId: string, incoming: RemoteSessionInventory) => {
+    setSessionInventories((prev) => {
+      const before = prev[machineId] ?? null;
+      const merged = mergeSessionInventory(before, incoming);
+      const listed = new Set(before?.entries.map((entry) => entry.sessionId));
+      const heard = [...(heardActivityRef.current.get(machineId)?.values() ?? [])]
+        .filter((observation) => !listed.has(observation.sessionId));
+      return { ...prev, [machineId]: applySessionActivity(merged, heard) ?? merged };
+    });
+  }, []);
 
   const tunnelsRef = useRef<Map<string, StoredTunnelState>>(new Map());
   /** The last connection a caller took over per computer: while it is open, that computer is linked. */
@@ -397,11 +409,8 @@ export function useAccountWorktrees(
   const noteSessionsPayload = useCallback((machineId: string, raw: unknown) => {
     const parsed = parseSessionsPayload(machineId, raw);
     if (!parsed.ok) return;
-    setSessionInventories((prev) => ({
-      ...prev,
-      [machineId]: mergeSessionInventory(prev[machineId] ?? null, parsed.inventory),
-    }));
-  }, []);
+    mergeInventory(machineId, parsed.inventory);
+  }, [mergeInventory]);
 
   /**
    * Opens a tunnel to the machine and returns a device token for it: the cached token when
@@ -876,6 +885,7 @@ export function useAccountWorktrees(
       setMachines([]);
       setMachineStatuses({});
       setSessionInventories({});
+      heardActivityRef.current.clear();
       setLoading(false);
       setInitialized(false);
       setError(null);
@@ -1026,17 +1036,16 @@ export function useAccountWorktrees(
 
   const applyParsedInventoryEvent = useCallback((machineId: string, event: InventoryEvent) => {
     if (event.kind !== "inventory") return;
-    setSessionInventories((prev) => ({
-      ...prev,
-      [machineId]: mergeSessionInventory(prev[machineId] ?? null, event.inventory),
-    }));
-  }, []);
+    mergeInventory(machineId, event.inventory);
+  }, [mergeInventory]);
 
   const applyInventoryEvent = useCallback((machineId: string, raw: unknown) => {
     applyParsedInventoryEvent(machineId, parseInventoryEvent(machineId, raw));
   }, [applyParsedInventoryEvent]);
 
   const noteSessionActivity = useCallback((machineId: string, observation: SessionActivityObservation) => {
+    const heard = heardActivityRef.current.get(machineId) ?? new Map<string, SessionActivityObservation>();
+    heardActivityRef.current.set(machineId, heard.set(observation.sessionId, observation));
     setSessionInventories((prev) => {
       const current = prev[machineId];
       if (!current) return prev;

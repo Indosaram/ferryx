@@ -409,6 +409,30 @@ describe("useAccountWorktrees machine discovery and plan limits", () => {
     expect((forced as { code: string }).code).not.toBe("MACHINE_OFFLINE");
   });
 
+  it("starts a session listed after its state was heard from that state", () => {
+    const { result } = renderHook(() => useAccountWorktrees("https://relay.test", null, false));
+    const list = (...ids: string[]) => ({
+      revision: "1",
+      completeness: "complete",
+      sessions: ids.map((sessionId) => ({
+        workspaceId: "ws-1", worktree: null, running: true,
+        target: { machineId: "mach-1", sessionId, daemonEpoch: "1" },
+      })),
+    });
+    const states = () => result.current.sessionInventories["mach-1"]?.entries.map((entry) => entry.activityState);
+    const hear = (sessionId: string, state: "working" | "idle") =>
+      act(() => result.current.noteSessionActivity("mach-1", { sessionId, state, source: "agent_state" }));
+
+    hear("s1", "working");
+    act(() => result.current.noteSessionsPayload("mach-1", list("s1")));
+    expect(states()).toEqual(["working"]);
+
+    hear("s1", "idle");
+    hear("s2", "working");
+    act(() => result.current.noteSessionsPayload("mach-1", list("s1", "s2")));
+    expect(states()).toEqual([null, "working"]);
+  });
+
   it("returns UNAUTHORIZED when no account session exists", async () => {
     // Given discovery without a session token.
     const { result } = renderHook(() => useAccountWorktrees("https://relay.test", null, false));

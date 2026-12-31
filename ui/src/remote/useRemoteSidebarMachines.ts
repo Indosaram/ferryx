@@ -45,7 +45,8 @@ export type RemoteSidebarMachinesInput = (AccountInput | DirectInput) & {
 };
 
 export function useRemoteSidebarMachines(input: RemoteSidebarMachinesInput): RemoteSidebarMachine[] {
-  // Stable ids per transport object, so a replaced tunnel resubscribes and refetches.
+  // Stable ids per object: a replaced tunnel resubscribes and refetches, and an inventory whose
+  // session states changed is a new object under the same revision.
   const idsRef = useRef(new WeakMap<object, string>());
   const nextIdRef = useRef(0);
   const idOf = (key: object): string => {
@@ -105,7 +106,7 @@ export function useRemoteSidebarMachines(input: RemoteSidebarMachinesInput): Rem
   }
   // The model hook keys subscriptions by id and connection; live state follows the inventories.
   const key = machines
-    .map((m) => `${m.machineId}\u0000${m.platform}\u0000${m.label}\u0000${m.connectionId ?? ""}\u0000${m.inventory?.revision ?? ""}\u0000${m.inventory?.fetchedAt ?? ""}\u0000${m.unreachable ? 1 : 0}`)
+    .map((m) => `${m.machineId}\u0000${m.platform}\u0000${m.label}\u0000${m.connectionId ?? ""}\u0000${m.inventory ? idOf(m.inventory) : ""}\u0000${m.unreachable ? 1 : 0}`)
     .join("\u0001");
   const selectionKey = selection ? `${selection.workspaceId}\u0000${selection.worktreeSlug ?? ""}` : "";
   // key, selectionKey and the discovery statuses carry every input the list is built from.
