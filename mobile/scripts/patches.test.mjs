@@ -407,7 +407,7 @@ describe("phone mail store backup exclusion", () => {
   });
 
   test("ios marks the mail directory as excluded from iCloud backup", () => {
-    const source = readFileSync(path.join(mobileRoot, "src-tauri/src/mail/keystore/ios.rs"), "utf8");
+    const source = readFileSync(path.join(mobileRoot, "../crates/ferryx-mobile-ffi/src/mail/keystore/ios.rs"), "utf8");
     expect(source).toMatch(/setResourceValue_forKey_error\(Some\(&excluded\), NSURLIsExcludedFromBackupKey\)/);
   });
 });
@@ -803,7 +803,7 @@ describe("phone push hooks", () => {
     expect(linked).toContain("      - sdk: BackgroundTasks.framework\n");
     expect(patchBackgroundTasksFramework(linked)).toBe(linked);
     expect(() => patchBackgroundTasksFramework("targets: {}\n")).toThrow(/BackgroundTasks/);
-    const rust = readFileSync(path.join(mobileRoot, "src-tauri/src/push/mod.rs"), "utf8");
+    const rust = readFileSync(path.join(mobileRoot, "../crates/ferryx-mobile-ffi/src/push/mod.rs"), "utf8");
     expect(rust).toContain(`REFRESH_TASK_ID: &str = "${REFRESH_TASK_ID}"`);
   });
 
