@@ -582,14 +582,15 @@ mod tests {
             (forged, Err(BridgeError::HandshakeFailed)),
         ] {
             let machine = generate_attach_identity();
-            let (carrier, _serving) = carrier_serving(&machine, "rtc-session", |mut secure| async move {
-                let _ = secure.inner.write_all(&last_words).await;
-                if last_words.is_empty() {
-                    let _ = secure.inner.shutdown().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            });
+            let (carrier, _serving) =
+                carrier_serving(&machine, "rtc-session", |mut secure| async move {
+                    let _ = secure.inner.write_all(&last_words).await;
+                    if last_words.is_empty() {
+                        let _ = secure.inner.shutdown().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                });
             let dir = tempfile::tempdir().expect("temp");
             let tunnel = open_channel(
                 dir.path(),
@@ -727,7 +728,10 @@ mod tests {
         }
         assert!(!gate.is_open(), "something waited for a stuck carrier");
         let held: Vec<String> = gate.held.lock().expect("held").values().cloned().collect();
-        assert!(!held.is_empty() && held.len() <= CARRIER_THREADS_LIMIT, "{held:?}");
+        assert!(
+            !held.is_empty() && held.len() <= CARRIER_THREADS_LIMIT,
+            "{held:?}"
+        );
         assert!(held.iter().all(|name| name != "ferryx-core"), "{held:?}");
 
         // The shared runtime still runs timers, direct tunnels and loopback proxies.
@@ -744,7 +748,13 @@ mod tests {
             let target = validate_preview_target("127.0.0.1", 5173).expect("target");
             let dialer = Arc::new(NoUpstream);
             let started = registry
-                .start("site".into(), target, dialer, None, PreviewConfig::default())
+                .start(
+                    "site".into(),
+                    target,
+                    dialer,
+                    None,
+                    PreviewConfig::default(),
+                )
                 .await
                 .expect("proxy");
             let port = started.port;
