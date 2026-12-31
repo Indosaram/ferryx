@@ -1,6 +1,5 @@
 import { toast } from "sonner";
 
-import { tr } from "../mail/app/i18n/language";
 import { copyTextToClipboard } from "./clipboard";
 import { plainError } from "./userFacingError";
 
@@ -8,6 +7,6 @@ import { plainError } from "./userFacingError";
 export function toastError(error: unknown, lead: string): void {
   const { text, detail } = plainError(error, lead);
   toast.error(text, detail
-    ? { action: { label: tr("Copy details", "자세히 복사"), onClick: () => void copyTextToClipboard(detail) } }
+    ? { action: { label: "Copy details", onClick: () => void copyTextToClipboard(detail) } }
     : undefined);
 }

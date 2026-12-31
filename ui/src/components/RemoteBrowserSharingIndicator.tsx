@@ -9,7 +9,6 @@
 import React, { useState } from "react";
 import { browserRemoteReclaim, browserRemoteRevoke, isTauriRuntime } from "../lib/tauri";
 import { plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import {
   emitSharingState,
   parseSharingState,
@@ -146,9 +145,9 @@ export const RemoteBrowserSharingIndicator: React.FC<RemoteBrowserSharingIndicat
       };
       applySharingState(reclaimed);
       emitSharingState(reclaimed);
-      setFeedbackMessage(tr("Control reclaimed by desktop owner", "데스크톱 소유자가 제어권을 되찾았습니다."));
+      setFeedbackMessage("Control reclaimed by desktop owner");
     } catch (err) {
-      setFeedbackMessage(plainError(err, tr("Couldn't reclaim control.", "제어권을 되찾지 못했습니다.")));
+      setFeedbackMessage(plainError(err, "Couldn't reclaim control."));
     } finally {
       setReclaiming(false);
     }
@@ -171,9 +170,9 @@ export const RemoteBrowserSharingIndicator: React.FC<RemoteBrowserSharingIndicat
       };
       applySharingState(revoked);
       emitSharingState(revoked);
-      setFeedbackMessage(tr("Remote control revoked.", "원격 제어를 해제했습니다."));
+      setFeedbackMessage("Remote control revoked.");
     } catch (err) {
-      setFeedbackMessage(plainError(err, tr("Couldn't revoke remote control.", "원격 제어를 해제하지 못했습니다.")));
+      setFeedbackMessage(plainError(err, "Couldn't revoke remote control."));
     } finally {
       setReclaiming(false);
     }

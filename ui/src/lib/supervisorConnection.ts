@@ -88,10 +88,10 @@ export function supervisorActionNeeded(error: unknown): SupervisorActionNeeded |
 
 /** Plain one-sentence instruction for an action that waiting cannot fix. */
 export function supervisorActionText(action: SupervisorActionNeeded): string {
-  const target = action.hostLabel ?? tr("the supervisor's computer", "수퍼바이저 컴퓨터");
+  const target = action.hostLabel ?? "the supervisor's computer";
   return action.kind === "update"
-    ? tr(`Update Ferryx on ${target}.`, `${target}에서 Ferryx를 업데이트하세요.`)
-    : tr(`Pair ${target} again.`, `${target}을(를) 다시 페어링하세요.`);
+    ? `Update Ferryx on ${target}.`
+    : `Pair ${target} again.`;
 }
 
 /** The only words a person reads while the supervisor is out of touch. */

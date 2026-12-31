@@ -5,7 +5,6 @@ import { copyTextToClipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../lib/contextMenu";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -216,7 +215,7 @@ export function CronJobRow({
       </div>
 
       {job.error ? (
-        <ErrorNote error={plainError(job.error, tr("The last run failed.", "마지막 실행에 실패했습니다."))} />
+        <ErrorNote error={plainError(job.error, "The last run failed.")} />
       ) : null}
 
       {notice ? (

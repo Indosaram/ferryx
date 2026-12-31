@@ -44,7 +44,6 @@ import { remoteFileFetchErrorMessage } from "../lib/terminalLinkTarget";
 import { toastError } from "../lib/toastError";
 import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
 import { openPermissionsSystemSettings, revealPath } from "../lib/tauri";
-import { tr } from "../mail/app/i18n/language";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { hasSelectionAtPoint } from "../lib/contextMenuGuard";
@@ -73,7 +72,7 @@ function toastRemoteOrIpcError(error: unknown, lead: string): void {
     toast.error(
       specific,
       detail
-        ? { action: { label: tr("Copy details", "자세히 복사"), onClick: () => void copyTextToClipboard(detail) } }
+        ? { action: { label: "Copy details", onClick: () => void copyTextToClipboard(detail) } }
         : undefined,
     );
     return;
@@ -319,7 +318,7 @@ function FilePreviewPaneBody({
                   loadingEntry: false,
                   entryError: plainError(
                     err,
-                    tr("Couldn't preview this archive entry.", "이 압축 파일 항목을 미리 보지 못했습니다."),
+                    "Couldn't preview this archive entry.",
                   ),
                 }
               : prev,
@@ -447,7 +446,7 @@ function FilePreviewPaneBody({
             label: revealFileLabel(),
             onClick: () => {
               void revealPath(localPath).catch((err) => {
-                toastError(err, tr("Couldn't reveal the file.", "파일 위치를 열지 못했습니다."));
+                toastError(err, "Couldn't reveal the file.");
               });
             },
           }
@@ -466,7 +465,7 @@ function FilePreviewPaneBody({
         notifyDownloadSaved(result.localPath, result.remotePath, false);
       }
     } catch (error) {
-      toastRemoteOrIpcError(error, tr("Couldn't download the remote file.", "원격 파일을 다운로드하지 못했습니다."));
+      toastRemoteOrIpcError(error, "Couldn't download the remote file.");
     } finally {
       setIsDownloading(false);
     }
@@ -481,7 +480,7 @@ function FilePreviewPaneBody({
     try {
       chosenPath = await pickSaveAsPath(defaultName);
     } catch (error) {
-      toastError(error, tr("Couldn't open the save dialog.", "저장 대화상자를 열지 못했습니다."));
+      toastError(error, "Couldn't open the save dialog.");
       return;
     }
     if (!chosenPath) return;
@@ -492,7 +491,7 @@ function FilePreviewPaneBody({
         notifyDownloadSaved(result.localPath, result.remotePath, true);
       }
     } catch (error) {
-      toastRemoteOrIpcError(error, tr("Couldn't save the remote file.", "원격 파일을 저장하지 못했습니다."));
+      toastRemoteOrIpcError(error, "Couldn't save the remote file.");
     } finally {
       setIsDownloading(false);
     }
@@ -512,7 +511,7 @@ function FilePreviewPaneBody({
           setLoadedForPath(resolvedLocalPath);
         })
         .catch((error) => {
-          toastError(error, tr("Couldn't load apps for this file.", "이 파일을 열 수 있는 앱 목록을 불러오지 못했습니다."));
+          toastError(error, "Couldn't load apps for this file.");
           setAppsData({ apps: [], supportsChooser: false });
           setLoadedForPath(resolvedLocalPath);
         })
@@ -528,7 +527,7 @@ function FilePreviewPaneBody({
       try {
         await openWithApp(resolvedLocalPath, appId);
       } catch (error) {
-        toastError(error, tr("Couldn't open the file.", "파일을 열지 못했습니다."));
+        toastError(error, "Couldn't open the file.");
       }
     },
     [resolvedLocalPath],
@@ -542,7 +541,7 @@ function FilePreviewPaneBody({
     try {
       await controller.openExternal();
     } catch (error) {
-      toastRemoteOrIpcError(error, tr("Couldn't open the file.", "파일을 열지 못했습니다."));
+      toastRemoteOrIpcError(error, "Couldn't open the file.");
     } finally {
       openingExternalRef.current = false;
       setIsOpeningExternal(false);
@@ -556,7 +555,7 @@ function FilePreviewPaneBody({
     try {
       await printCurrentWebview(root);
     } catch (error) {
-      toastError(error, tr("Couldn't print the preview.", "미리보기를 인쇄하지 못했습니다."));
+      toastError(error, "Couldn't print the preview.");
     }
   }, []);
 
@@ -590,13 +589,13 @@ function FilePreviewPaneBody({
             void copyTextToClipboard(displayPath).then(
               (ok) => {
                 if (ok) toast.success("Path copied to clipboard");
-                else toast.error(tr("Couldn't copy the path to the clipboard.", "경로를 클립보드에 복사하지 못했습니다."));
+                else toast.error("Couldn't copy the path to the clipboard.");
               },
-              (error) => toastError(error, tr("Couldn't copy the path to the clipboard.", "경로를 클립보드에 복사하지 못했습니다.")),
+              (error) => toastError(error, "Couldn't copy the path to the clipboard."),
             );
           } else if (id === "reveal") {
             void revealPath(resolvedLocalPath).catch((error) => {
-              toastError(error, tr("Couldn't reveal the file.", "파일 위치를 열지 못했습니다."));
+              toastError(error, "Couldn't reveal the file.");
             });
           } else if (id === "download") {
             void handleDownloadRemote();
@@ -1053,10 +1052,7 @@ function FilePreviewPaneBody({
             {state.failure.details?.fullDiskAccessRequired === true ? (
               <div data-testid="file-preview-fda-explainer" className="flex max-w-prose flex-col items-center gap-2 rounded-md border border-border bg-muted/20 px-4 py-3">
                 <p className="text-[12px] text-foreground">
-                  {tr(
-                    "macOS blocked this read because the file is in a protected folder. Turn on Full Disk Access for Ferryx, then reload.",
-                    "파일이 보호된 폴더에 있어 macOS가 읽기를 차단했습니다. Ferryx의 전체 디스크 접근 권한을 켠 뒤 새로 고치세요.",
-                  )}
+                  macOS blocked this read because the file is in a protected folder. Turn on Full Disk Access for Ferryx, then reload.
                 </p>
                 <button
                   type="button"

@@ -17,7 +17,6 @@ import { BROWSER_ENGINE_CHANGED_EVENT } from "../lib/browserExtensions";
 import { plainBrowserError } from "../lib/browserErrorText";
 import { errorDetail, type PlainError } from "../lib/userFacingError";
 import type { BrowserTab } from "../lib/types";
-import { tr } from "../mail/app/i18n/language";
 import { ErrorNote } from "./ui/ErrorNote";
 
 /** Emitted by the backend while the Chromium engine downloads. */
@@ -66,39 +65,27 @@ function engineInstallError(err: unknown): PlainError {
   switch (failure.reason) {
     case "diskFull":
       return {
-        text: tr(
-          "The Chromium engine couldn't be installed because the disk is full.",
-          "디스크 공간이 부족해 Chromium 엔진을 설치하지 못했습니다.",
-        ),
+        text: "The Chromium engine couldn't be installed because the disk is full.",
         detail,
       };
     case "network":
       return {
-        text: tr(
-          "The Chromium engine couldn't be downloaded. Check your connection and try again.",
-          "Chromium 엔진을 내려받지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요.",
-        ),
+        text: "The Chromium engine couldn't be downloaded. Check your connection and try again.",
         detail,
       };
     case "versionMismatch":
       return {
-        text: tr(
-          "The Chromium engine couldn't be installed because the package version doesn't match.",
-          "패키지 버전이 맞지 않아 Chromium 엔진을 설치하지 못했습니다.",
-        ),
+        text: "The Chromium engine couldn't be installed because the package version doesn't match.",
         detail,
       };
     case "oversized":
       return {
-        text: tr(
-          "The Chromium engine package was larger than expected and couldn't be installed.",
-          "Chromium 엔진 패키지가 예상보다 커서 설치하지 못했습니다.",
-        ),
+        text: "The Chromium engine package was larger than expected and couldn't be installed.",
         detail,
       };
     default:
       return plainBrowserError(err, {
-        lead: tr("The Chromium engine couldn't be installed:", "Chromium 엔진을 설치하지 못했습니다."),
+        lead: "The Chromium engine couldn't be installed:",
         context: "Install Chromium engine",
       });
   }
@@ -221,9 +208,9 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
               window.dispatchEvent(new CustomEvent(BROWSER_ENGINE_CHANGED_EVENT));
               if (stale()) return;
               if (status.state !== "installed") {
-                fail(action, tr("The Chromium engine is not available on this system.", "이 시스템에서는 Chromium 엔진을 사용할 수 없습니다."));
+                fail(action, "The Chromium engine is not available on this system.");
               } else if (status.inactive) {
-                fail(action, tr("The Chromium engine is installed but cannot run in this session.", "Chromium 엔진이 설치되어 있지만 이 세션에서는 실행할 수 없습니다."));
+                fail(action, "The Chromium engine is installed but cannot run in this session.");
               } else {
                 openChromiumTab(action.url);
               }
@@ -244,7 +231,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
               if (result.outcome === "completed") hide();
               else if (result.outcome === "unavailable") {
                 fail(action, {
-                  text: tr("macOS sign-in isn't available right now.", "지금은 macOS 로그인을 사용할 수 없습니다."),
+                  text: "macOS sign-in isn't available right now.",
                   detail: result.reason?.trim() || null,
                 });
               }
@@ -253,7 +240,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
             (err: unknown) => {
               if (!stale()) {
                 fail(action, plainBrowserError(err, {
-                  lead: tr("macOS sign-in failed:", "macOS 로그인에 실패했습니다."),
+                  lead: "macOS sign-in failed:",
                   context: "Sign in with macOS",
                 }));
               }
@@ -269,7 +256,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
           (err: unknown) => {
             if (!stale()) {
               setError(plainBrowserError(err, {
-                lead: tr("Couldn't open your default browser:", "기본 브라우저를 열지 못했습니다."),
+                lead: "Couldn't open your default browser:",
                 context: "Open in default browser",
               }));
             }

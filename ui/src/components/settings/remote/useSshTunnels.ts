@@ -20,7 +20,6 @@ import {
 } from "../../../lib/sshTunnels";
 import { isSupervisorConnectionFailure } from "../../../lib/supervisorConnection";
 import { plainError, type PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import { TUNNEL_REFRESH_MS, viewKey, type TunnelRow } from "./tunnelPresentation";
 
 /**
@@ -131,7 +130,7 @@ export function useSshTunnels(options: UseSshTunnelsOptions = {}): UseSshTunnels
         ...prev,
         refreshing: false,
         reconnecting,
-        error: reconnecting ? null : plainError(error, tr("Couldn't read SSH tunnels.", "SSH 터널을 불러오지 못했습니다.")),
+        error: reconnecting ? null : plainError(error, "Couldn't read SSH tunnels."),
         capability: unsupported ? "absent" : prev.capability,
       }));
     } finally {

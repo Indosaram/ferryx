@@ -34,7 +34,6 @@ import {
 } from "../lib/tauri";
 import type { Worktree } from "../lib/types";
 import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { ErrorNote } from "./ui/ErrorNote";
 import { RemoteDirectoryPicker } from "./RemoteDirectoryPicker";
 import { PairedDaemonProjectForm } from "./PairedDaemonProjectForm";
@@ -61,13 +60,13 @@ function projectRegistrationError(cause: unknown, lead: string): PlainError {
   const code = readErrorCode(cause);
   if (code === "INVALID_REPO_ROOT") {
     return {
-      text: tr("That folder isn't a valid project directory.", "올바른 프로젝트 폴더가 아닙니다."),
+      text: "That folder isn't a valid project directory.",
       detail: errorDetail(cause),
     };
   }
   if (code === "INVALID_PATH" || code === "DIRECTORY_NOT_FOUND") {
     return {
-      text: tr("That folder wasn't found.", "그 폴더를 찾지 못했습니다."),
+      text: "That folder wasn't found.",
       detail: errorDetail(cause),
     };
   }
@@ -77,14 +76,11 @@ function projectRegistrationError(cause: unknown, lead: string): PlainError {
 function issuePreviewError(cause: unknown): PlainError {
   if (readErrorCode(cause) === "CLI_EXECUTABLE_NOT_FOUND") {
     return {
-      text: tr(
-        "GitHub CLI (gh) wasn't found. Install it and run `gh auth login`.",
-        "GitHub CLI(gh)를 찾지 못했습니다. 설치한 뒤 `gh auth login`을 실행하세요.",
-      ),
+      text: "GitHub CLI (gh) wasn't found. Install it and run `gh auth login`.",
       detail: errorDetail(cause),
     };
   }
-  return plainError(cause, tr("Couldn't read that GitHub issue.", "GitHub 이슈를 불러오지 못했습니다."));
+  return plainError(cause, "Couldn't read that GitHub issue.");
 }
 
 function worktreeCreateError(cause: unknown, isPaired: boolean): PlainError {
@@ -92,26 +88,23 @@ function worktreeCreateError(cause: unknown, isPaired: boolean): PlainError {
   const code = readErrorCode(cause);
   if (code === "WORKTREE_ALREADY_EXISTS") {
     return {
-      text: tr("That worktree already exists.", "그 워크트리가 이미 있습니다."),
+      text: "That worktree already exists.",
       detail: errorDetail(cause),
     };
   }
   if (code === "WORKTREE_SETUP_COMMAND_INVALID") {
     return {
-      text: tr("That setup command isn't valid. Use a single line.", "설정 명령이 올바르지 않습니다. 한 줄로 입력하세요."),
+      text: "That setup command isn't valid. Use a single line.",
       detail: errorDetail(cause),
     };
   }
   if (code === "GIT_COMMAND_FAILED") {
     return {
-      text: tr(
-        "Couldn't create the worktree from that branch or ref. Check the name and try again.",
-        "그 브랜치나 참조로 워크트리를 만들지 못했습니다. 이름을 확인하고 다시 시도하세요.",
-      ),
+      text: "Couldn't create the worktree from that branch or ref. Check the name and try again.",
       detail: errorDetail(cause),
     };
   }
-  return plainError(cause, tr("Couldn't create the worktree.", "워크트리를 만들지 못했습니다."));
+  return plainError(cause, "Couldn't create the worktree.");
 }
 
 /// The text a user copies out of an issue preview and pastes into the new pane
@@ -302,7 +295,7 @@ export function AddProjectDialog({
         .catch((cause) => {
           if (dismissedRef.current || !isMountedRef.current) return;
           console.error(cause);
-          setLocalError(plainError(cause, tr("Couldn't open the folder picker.", "폴더 선택기를 열지 못했습니다.")));
+          setLocalError(plainError(cause, "Couldn't open the folder picker."));
           setStep("local-manual");
         })
         .finally(() => {
@@ -330,7 +323,7 @@ export function AddProjectDialog({
       handleDismiss();
     } catch (cause) {
       if (dismissedRef.current || !isMountedRef.current) return;
-      setLocalError(projectRegistrationError(cause, tr("Couldn't add this project.", "이 프로젝트를 추가하지 못했습니다.")));
+      setLocalError(projectRegistrationError(cause, "Couldn't add this project."));
     } finally {
       if (!dismissedRef.current && isMountedRef.current) {
         setSubmitting(false);
@@ -352,7 +345,7 @@ export function AddProjectDialog({
       handleDismiss();
     } catch (cause) {
       if (dismissedRef.current || !isMountedRef.current) return;
-      setLocalError(projectRegistrationError(cause, tr("Couldn't add this project.", "이 프로젝트를 추가하지 못했습니다.")));
+      setLocalError(projectRegistrationError(cause, "Couldn't add this project."));
     } finally {
       if (!dismissedRef.current && isMountedRef.current) {
         setSubmitting(false);
@@ -376,7 +369,7 @@ export function AddProjectDialog({
       authoritativeHosts = await refreshHosts();
     } catch (cause) {
       if (dismissedRef.current || !isMountedRef.current) return;
-      setRemoteError(plainError(cause, tr("Couldn't refresh SSH machines.", "SSH 머신 목록을 새로 고치지 못했습니다.")));
+      setRemoteError(plainError(cause, "Couldn't refresh SSH machines."));
       setSubmitting(false);
       return;
     }
@@ -385,7 +378,7 @@ export function AddProjectDialog({
 
     const host = authoritativeHosts.find((h) => h.id === hostId);
     if (!host || host.disabled) {
-      setRemoteError(tr("The selected SSH machine is no longer available or has been disabled.", "선택한 SSH 머신을 더 이상 사용할 수 없거나 비활성화되었습니다."));
+      setRemoteError("The selected SSH machine is no longer available or has been disabled.");
       setSubmitting(false);
       return;
     }
@@ -398,7 +391,7 @@ export function AddProjectDialog({
     }
     if (JSON.stringify(host) !== hostKey) {
       setRemoteSelection(null);
-      setRemoteError(tr("The SSH machine changed. Open the folder again before adding it.", "SSH 머신 설정이 바뀌었습니다. 추가하기 전에 폴더를 다시 여세요."));
+      setRemoteError("The SSH machine changed. Open the folder again before adding it.");
       setSubmitting(false);
       return;
     }
@@ -418,7 +411,7 @@ export function AddProjectDialog({
       handleDismiss();
     } catch (cause) {
       if (dismissedRef.current || !isMountedRef.current) return;
-      setRemoteError(projectRegistrationError(cause, tr("Couldn't add this remote project.", "이 원격 프로젝트를 추가하지 못했습니다.")));
+      setRemoteError(projectRegistrationError(cause, "Couldn't add this remote project."));
     } finally {
       if (!dismissedRef.current && isMountedRef.current) {
         setSubmitting(false);
@@ -523,9 +516,9 @@ export function AddProjectDialog({
                 className="flex w-full items-start gap-3 rounded-md border border-border/80 bg-background p-3 text-left hover:bg-accent/40 focus-visible:border-ring">
                 <Radio className="mt-0.5 size-4 shrink-0 text-primary" />
                 <div>
-                  <div className="text-xs font-medium text-foreground">{tr("Paired Computer", "연결된 컴퓨터")}</div>
+                  <div className="text-xs font-medium text-foreground">Paired Computer</div>
                   <div className="mt-0.5 text-[11px] text-muted-foreground">
-                    {tr("Choose a folder on a paired computer without SSH.", "SSH 없이 연결된 컴퓨터의 폴더를 선택합니다.")}
+                    Choose a folder on a paired computer without SSH.
                   </div>
                 </div>
               </button>
@@ -701,7 +694,7 @@ export function AddProjectDialog({
                 </p>
                 {hostsLoadError ? (
                   <ErrorNote
-                    error={plainError(hostsLoadError, tr("Couldn't load SSH machines.", "SSH 머신 목록을 불러오지 못했습니다."))}
+                    error={plainError(hostsLoadError, "Couldn't load SSH machines.")}
                     className="text-[11px]"
                   />
                 ) : null}
@@ -1007,7 +1000,7 @@ export function AddWorktreeDialog({
       })
       .catch((cause) => {
         if (!alive) return;
-        setError(plainError(cause, tr("Couldn't load local branches and tags.", "로컬 브랜치와 태그를 불러오지 못했습니다.")));
+        setError(plainError(cause, "Couldn't load local branches and tags."));
       })
       .finally(() => {
         if (alive) setLoadingBranches(false);
@@ -1279,15 +1272,12 @@ export function AddWorktreeDialog({
                   ) : null}
                   {copyState === "copied" ? (
                     <p className="text-[10px] text-muted-foreground">
-                      {tr("Copied. Paste it into the new pane when you are ready.", "복사했습니다. 준비되면 새 창에 붙여 넣으세요.")}
+                      Copied. Paste it into the new pane when you are ready.
                     </p>
                   ) : null}
                   {copyState === "failed" ? (
                     <p role="alert" className="text-[11px] text-destructive">
-                      {tr(
-                        "Could not copy the issue context. Select the preview text and copy it manually.",
-                        "이슈 내용을 복사하지 못했습니다. 미리보기 텍스트를 선택해 직접 복사하세요.",
-                      )}
+                      Could not copy the issue context. Select the preview text and copy it manually.
                     </p>
                   ) : null}
                   {issue ? (

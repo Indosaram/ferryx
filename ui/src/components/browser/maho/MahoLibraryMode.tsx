@@ -44,7 +44,6 @@ import {
 
 import { browserErrorText, isRawBrowserErrorCode } from "../../../lib/browserErrorText";
 import { plainError, type PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import { ErrorNote } from "../../ui/ErrorNote";
 import { extractDownloadName, formatBytes } from "../../BrowserDownloadRow";
 import { downloadFailureLabel } from "../../../lib/browserSystem";
@@ -521,13 +520,13 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
     try {
       const exists = store.getState().archive.some((entry) => entry.tab.browserId === id);
       if (!exists) {
-        setError(tr("Couldn't delete the archived tab. That archived tab is no longer available.", "보관된 탭을 삭제하지 못했습니다. 해당 보관 탭은 더 이상 없습니다."));
+        setError("Couldn't delete the archived tab. That archived tab is no longer available.");
         return;
       }
       store.setState((state) => ({ ...state, archive: state.archive.filter((entry) => entry.tab.browserId !== id) }));
       setError(null);
     } catch (err: unknown) {
-      setError(plainError(err, tr("Couldn't delete the archived tab.", "보관된 탭을 삭제하지 못했습니다.")));
+      setError(plainError(err, "Couldn't delete the archived tab."));
     }
   };
   const terms = useMemo(() => searchTerms(query), [query]);
@@ -559,15 +558,15 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
       if (!result.ok) {
         setError(
           result.error === "unknown-archive-entry"
-            ? tr("Couldn't restore the archived tab. That archived tab is no longer available.", "보관된 탭을 복원하지 못했습니다. 해당 보관 탭은 더 이상 없습니다.")
-            : tr("Couldn't restore that archived tab.", "해당 보관 탭을 복원하지 못했습니다."),
+            ? "Couldn't restore the archived tab. That archived tab is no longer available."
+            : "Couldn't restore that archived tab.",
         );
         return;
       }
       setError(null);
       onOpenTab?.(result.value.browserId);
     } catch (err: unknown) {
-      setError(plainError(err, tr("Couldn't restore the archived tab.", "보관된 탭을 복원하지 못했습니다.")));
+      setError(plainError(err, "Couldn't restore the archived tab."));
     }
   };
 
@@ -1101,7 +1100,7 @@ function DownloadsPanel() {
       {loadErrorCode ? (
         <ErrorNote
           error={{
-            text: `${tr("Couldn't read the download list.", "다운로드 목록을 불러오지 못했습니다.")} ${browserErrorText(loadErrorCode)}`,
+            text: `Couldn't read the download list. ${browserErrorText(loadErrorCode)}`,
             detail: loadErrorCode,
           }}
           className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px]"
@@ -1221,7 +1220,7 @@ const BookmarkCreateForms = memo(function BookmarkCreateForms({
       })
       .catch((err: unknown) => {
         if (!mountedRef.current) return;
-        onError(plainError(err, tr("Couldn't add the bookmark.", "북마크를 추가하지 못했습니다.")));
+        onError(plainError(err, "Couldn't add the bookmark."));
       })
       .finally(() => {
         savingBookmarkRef.current = false;
@@ -1247,7 +1246,7 @@ const BookmarkCreateForms = memo(function BookmarkCreateForms({
       })
       .catch((err: unknown) => {
         if (!mountedRef.current) return;
-        onError(plainError(err, tr("Couldn't create the folder.", "폴더를 만들지 못했습니다.")));
+        onError(plainError(err, "Couldn't create the folder."));
       })
       .finally(() => {
         savingFolderRef.current = false;
@@ -1412,7 +1411,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
       })
       .catch((err: unknown) => {
         if (!mountedRef.current) return;
-        setError(plainError(err, tr("Couldn't save the bookmark.", "북마크를 저장하지 못했습니다.")));
+        setError(plainError(err, "Couldn't save the bookmark."));
       })
       .finally(() => {
         savingEditRef.current = false;
@@ -1507,7 +1506,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
           if (id === "open") onOpenUrl?.(mark.url);
           else if (id === "copy-url") void copyTextToClipboard(mark.url);
           else if (id === "edit") setEditing({ id: mark.id, title: mark.title, url: mark.url });
-          else if (id === "delete") run(() => deleteBookmark(mark.id), tr("Couldn't delete the bookmark.", "북마크를 삭제하지 못했습니다."));
+          else if (id === "delete") run(() => deleteBookmark(mark.id), "Couldn't delete the bookmark.");
         },
         { signal: controller.signal, ariaLabel: "Bookmark actions" },
       ).catch(() => undefined);
@@ -1557,7 +1556,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
               type="button"
               aria-label={`Delete ${mark.title}`}
               title={`Delete ${mark.title}`}
-              onClick={() => run(() => deleteBookmark(mark.id), tr("Couldn't delete the bookmark.", "북마크를 삭제하지 못했습니다."))}
+              onClick={() => run(() => deleteBookmark(mark.id), "Couldn't delete the bookmark.")}
               className="maho-library-row__action maho-library-row__action--danger"
             >
               <Trash2 aria-hidden="true" />
@@ -1585,7 +1584,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
       {loadError ? (
         <ErrorNote
           error={{
-            text: `${tr("Couldn't load bookmarks.", "북마크를 불러오지 못했습니다.")} ${browserErrorText(loadError)}`,
+            text: `Couldn't load bookmarks. ${browserErrorText(loadError)}`,
             detail: isRawBrowserErrorCode(loadError) ? loadError : null,
           }}
           className="px-4 py-1 text-[11px]"
@@ -1696,7 +1695,7 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
         .catch((err: unknown) => {
           if (seq !== requestSeqRef.current) return;
           setLoaded(true);
-          setError(plainError(err, tr("Couldn't load browsing history.", "방문 기록을 불러오지 못했습니다.")));
+          setError(plainError(err, "Couldn't load browsing history."));
         });
     };
     if (!didInitialHistoryLoadRef.current || query.trim().length === 0) {

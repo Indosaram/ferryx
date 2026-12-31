@@ -59,7 +59,6 @@ import { createFileTabMenuHandlers } from "../lib/fileTabPaths";
 import { getFilePreview } from "../lib/filePreviewTabRegistry";
 import { revealPath } from "../lib/tauri";
 import { plainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import {
   containsLeaf,
   isRedundantSplit as isRedundantPaneSplit,
@@ -2205,19 +2204,19 @@ const PaneLeafView = React.memo(function PaneLeafView({
         // of closing the pane or overlaying a top strip.
         const { text, detail } = plainError(
           error,
-          tr("Couldn't restart the terminal.", "터미널을 다시 시작하지 못했습니다."),
+          "Couldn't restart the terminal.",
         );
         toast.error(text, {
           id: toastId,
           duration: Infinity,
           action: {
-            label: tr("Retry", "다시 시도"),
+            label: "Retry",
             onClick: () => runRestartRef.current(),
           },
           ...(detail
             ? {
                 cancel: {
-                  label: tr("Copy details", "자세히 복사"),
+                  label: "Copy details",
                   onClick: () => void copyTextToClipboard(detail),
                 },
               }
@@ -2375,8 +2374,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
         leafRef.current = node;
       }}
       className={`relative flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden bg-terminal ${
-        droppable.isOver ? "ring-2 ring-primary/80 ring-inset" : ""
-      } ${isOnlyLeaf ? "" : `border ${isActive ? "border-primary/60" : "border-transparent"}`}`}
+        droppable.isOver ? "ring-2 ring-primary/80 ring-inset" : ""} ${isOnlyLeaf ? "" : `border ${isActive ? "border-primary/60" : "border-transparent"}`}`}
       data-testid="pane-leaf"
       data-pane-focused={!isOnlyLeaf && isActive ? "true" : undefined}
       data-shortcut-scope-active={isActive && !showsDropFeedback}
@@ -2469,8 +2467,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
             className={`absolute inset-x-0 top-0 z-30 flex h-5 items-center justify-between overflow-visible border-b border-border/30 bg-background/85 px-2 text-[11px] text-muted-foreground transition-opacity duration-150 select-none cursor-grab touch-none active:cursor-grabbing ${
               hasPermanentToolbar || isHoveredTop || isFocusedWithin
                 ? "pointer-events-auto opacity-100"
-                : "pointer-events-none opacity-0"
-            } ${draggable.isDragging ? "opacity-30" : ""}`}
+                : "pointer-events-none opacity-0"} ${draggable.isDragging ? "opacity-30" : ""}`}
             data-testid="pane-toolbar"
             data-dnd-type="pane"
             onPointerDown={(event) => {
@@ -3376,15 +3373,13 @@ function PaneResizeDivider({
       onPointerDown={handlePointerDown}
       onLostPointerCapture={handleLostPointerCapture}
       className={`no-drag relative z-20 shrink-0 touch-none ${
-        isHorizontal ? "w-px cursor-col-resize" : "h-px cursor-row-resize"
-      }`}
+        isHorizontal ? "w-px cursor-col-resize" : "h-px cursor-row-resize"}`}
       style={{ backgroundColor: "var(--terminal-divider)" }}
     >
       <span
         data-divider-hit-area="true"
         className={`absolute z-10 ${
-          isHorizontal ? "-inset-x-1 inset-y-0 cursor-col-resize" : "-inset-y-1 inset-x-0 cursor-row-resize"
-        }`}
+          isHorizontal ? "-inset-x-1 inset-y-0 cursor-col-resize" : "-inset-y-1 inset-x-0 cursor-row-resize"}`}
       />
     </div>
   );

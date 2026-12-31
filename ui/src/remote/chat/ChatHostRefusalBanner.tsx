@@ -75,7 +75,7 @@ export function ChatHostRefusalBanner({ refusal, onRetry, onRestart, onShowTermi
             dc.trayActionButton,
           )}
         >
-          {tr("Open machine settings", "컴퓨터 설정 열기")}
+          Open machine settings
         </button>
       ) : null}
       {retry ? (

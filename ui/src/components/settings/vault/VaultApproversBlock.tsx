@@ -12,7 +12,6 @@ import {
   type VaultApproverRequest,
 } from "../../../lib/vault";
 import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import { Button } from "../../ui/button";
 import { ErrorNote } from "../../ui/ErrorNote";
 import { SubsectionHeading } from "../primitives";
@@ -38,7 +37,7 @@ export function VaultApproversBlock() {
     const unlisten = onVaultApproverRequests(setRequests);
     refresh()
       .catch((failure: unknown) =>
-        setError(approverError(failure, tr("Couldn't load phones that can approve.", "승인할 수 있는 휴대폰 목록을 불러오지 못했습니다."))),
+        setError(approverError(failure, "Couldn't load phones that can approve.")),
       )
       .finally(() => setLoading(false));
     return () => void unlisten.then((stop) => stop());
@@ -66,7 +65,7 @@ export function VaultApproversBlock() {
             onClick={() =>
               act(
                 () => dismissVaultApprover(request.id),
-                tr("Couldn't dismiss that phone request.", "휴대폰 승인 요청을 닫지 못했습니다."),
+                "Couldn't dismiss that phone request.",
               )
             }
           >
@@ -79,7 +78,7 @@ export function VaultApproversBlock() {
             onClick={() =>
               act(
                 () => acceptVaultApprover(request.id),
-                tr("Couldn't accept that phone.", "휴대폰을 승인하지 못했습니다."),
+                "Couldn't accept that phone.",
               )
             }
             data-testid="vault-approver-accept"
@@ -98,7 +97,7 @@ export function VaultApproversBlock() {
             onClick={() =>
               act(
                 () => removeVaultApprover(approver.id),
-                tr("Couldn't remove that phone.", "휴대폰을 제거하지 못했습니다."),
+                "Couldn't remove that phone.",
               )
             }
             data-testid="vault-approver-remove"
@@ -123,17 +122,17 @@ function approverError(failure: unknown, lead: string): PlainError {
   switch (extractVaultError(failure).code) {
     case "APPROVER_NOT_FOUND":
       return {
-        text: tr("This phone is not accepted on the computer yet.", "이 휴대폰은 아직 컴퓨터에서 승인되지 않았습니다."),
+        text: "This phone is not accepted on the computer yet.",
         detail: errorDetail(failure),
       };
     case "BROKER_UNAVAILABLE":
       return {
-        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        text: "The vault service is not available right now.",
         detail: errorDetail(failure),
       };
     case "VAULT_UNAVAILABLE":
       return {
-        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        text: "The vault needs the desktop app.",
         detail: errorDetail(failure),
       };
     default:

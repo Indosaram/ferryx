@@ -441,7 +441,7 @@ import { reconnectingText } from "../lib/supervisorConnection";
 import { errorDetail, plainError, userFacingCode, userFacingError, type PlainError } from "../lib/userFacingError";
 import { CHAT_ALLOW_RESEND_LABEL } from "../lib/desktopChat";
 import { chatNoAgentText, chatNoReaderText, chatRefusedWithoutAgent } from "../lib/chatHostRefusal";
-import { localized, tr } from "../mail/app/i18n/language";
+import { tr } from "../mail/app/i18n/language";
 import { checkoutBadges, checkoutProjectLabel } from "./chat/checkoutBadges";
 import { uploadTerminalImage } from "./terminalImagePaste";
 import { tunnelSupervisorFetch } from "./home/machineSupervisorSources";
@@ -590,62 +590,38 @@ function parseDirectAgentStateEvent(raw: string) {
   }
 }
 
-const SELECTION_FAILURE_COPY: Record<SelectionFailureCode, string> = localized<Record<SelectionFailureCode, string>>({
-  en: {
-    LIST_FAILED: "Your computer didn't answer. Try again.",
-    SERVER: "Your computer had a problem answering. Try again in a moment.",
-    SESSION_GONE: "That terminal has closed. Pick another session or start a new one.",
-    EPOCH_CHANGED: "That terminal was restarted on your computer. Open it again to continue.",
-    EPOCH_UNKNOWN: "Couldn't attach to that terminal yet. Try again in a moment.",
-    SSH_NO_TERMINAL: "No terminal is running in this SSH project. Open one on your computer first.",
-    EXTERNAL_WORKTREE_UNSUPPORTED: "Update Ferryx on your computer to open external Git worktrees.",
-    INVENTORY_INCOMPLETE: "Your computer is still listing its terminals. Try again in a moment.",
-    CREATE_FAILED: "Couldn't start a new terminal on your computer. Try again.",
-    SELECT_FAILED: "Your computer didn't accept that choice. Try again.",
-    AGENT_NOT_INSTALLED: "That agent isn't installed on your computer.",
-    AGENT_LAUNCH_UNSUPPORTED: "Your computer doesn't support launching that agent with those options.",
-    AGENT_LAUNCH_CAPABILITY_MISSING: "Update Ferryx on your computer to start a chat",
-    OUTCOME_UNKNOWN: "Your computer didn't confirm whether the chat started. It will not be started again on its own.",
-  },
-  ko: {
-    LIST_FAILED: "컴퓨터가 응답하지 않았습니다. 다시 시도하세요.",
-    SERVER: "컴퓨터가 응답하는 중 문제가 생겼습니다. 잠시 후 다시 시도하세요.",
-    SESSION_GONE: "그 터미널은 닫혔습니다. 다른 세션을 고르거나 새로 시작하세요.",
-    EPOCH_CHANGED: "그 터미널은 컴퓨터에서 다시 시작되었습니다. 계속하려면 다시 여세요.",
-    EPOCH_UNKNOWN: "아직 그 터미널에 연결하지 못했습니다. 잠시 후 다시 시도하세요.",
-    SSH_NO_TERMINAL: "이 SSH 프로젝트에서 실행 중인 터미널이 없습니다. 먼저 컴퓨터에서 터미널을 여세요.",
-    EXTERNAL_WORKTREE_UNSUPPORTED: "외부 Git 워크트리를 열려면 컴퓨터의 Ferryx를 업데이트하세요.",
-    INVENTORY_INCOMPLETE: "컴퓨터가 아직 터미널 목록을 불러오는 중입니다. 잠시 후 다시 시도하세요.",
-    CREATE_FAILED: "컴퓨터에서 새 터미널을 시작하지 못했습니다. 다시 시도하세요.",
-    SELECT_FAILED: "컴퓨터가 그 선택을 수락하지 않았습니다. 다시 시도하세요.",
-    AGENT_NOT_INSTALLED: "그 에이전트는 컴퓨터에 설치되어 있지 않습니다.",
-    AGENT_LAUNCH_UNSUPPORTED: "컴퓨터가 해당 옵션으로 그 에이전트를 실행하는 기능을 지원하지 않습니다.",
-    AGENT_LAUNCH_CAPABILITY_MISSING: "채팅을 시작하려면 컴퓨터의 Ferryx를 업데이트하세요.",
-    OUTCOME_UNKNOWN: "컴퓨터가 채팅 시작 여부를 확인하지 못했습니다. 자동으로 다시 시작하지 않습니다.",
-  },
-});
+const SELECTION_FAILURE_COPY: Record<SelectionFailureCode, string> = {
+  LIST_FAILED: "Your computer didn't answer. Try again.",
+  SERVER: "Your computer had a problem answering. Try again in a moment.",
+  SESSION_GONE: "That terminal has closed. Pick another session or start a new one.",
+  EPOCH_CHANGED: "That terminal was restarted on your computer. Open it again to continue.",
+  EPOCH_UNKNOWN: "Couldn't attach to that terminal yet. Try again in a moment.",
+  SSH_NO_TERMINAL: "No terminal is running in this SSH project. Open one on your computer first.",
+  EXTERNAL_WORKTREE_UNSUPPORTED: "Update Ferryx on your computer to open external Git worktrees.",
+  INVENTORY_INCOMPLETE: "Your computer is still listing its terminals. Try again in a moment.",
+  CREATE_FAILED: "Couldn't start a new terminal on your computer. Try again.",
+  SELECT_FAILED: "Your computer didn't accept that choice. Try again.",
+  AGENT_NOT_INSTALLED: "That agent isn't installed on your computer.",
+  AGENT_LAUNCH_UNSUPPORTED: "Your computer doesn't support launching that agent with those options.",
+  AGENT_LAUNCH_CAPABILITY_MISSING: "Update Ferryx on your computer to start a chat",
+  OUTCOME_UNKNOWN: "Your computer didn't confirm whether the chat started. It will not be started again on its own.",
+};
 
 /** The refusal in plain words; an SSH project names the computer that reaches it, since that
  * computer - not the one that hosts the checkout - is the one that cannot start the terminal. */
 export function selectionErrorMessage(error: unknown, machineName?: string | null): string {
   const name = machineName?.trim();
   if (error instanceof SelectionFailure && error.code === "SSH_NO_TERMINAL" && name) {
-    return tr(
-      `${name} reaches this project over SSH and can't start a terminal there. Open the project under the computer that hosts it, or start a terminal there first.`,
-      `${name}은 SSH로 이 프로젝트에 접속하므로 거기서 터미널을 시작할 수 없습니다. 프로젝트가 있는 컴퓨터에서 열거나 거기서 터미널을 먼저 여세요.`,
-    );
+    return `${name} reaches this project over SSH and can't start a terminal there. Open the project under the computer that hosts it, or start a terminal there first.`;
   }
   if (error instanceof SelectionFailure && error.code === "AGENT_LAUNCH_CAPABILITY_MISSING") {
-    const target = name || tr("your computer", "컴퓨터");
-    return tr(
-      `Update Ferryx on ${target} to start a chat`,
-      `채팅을 시작하려면 ${target}의 Ferryx를 업데이트하세요.`,
-    );
+    const target = name || "your computer";
+    return `Update Ferryx on ${target} to start a chat`;
   }
   if (error instanceof SelectionFailure) {
     return SELECTION_FAILURE_COPY[error.code];
   }
-  return userFacingError(error, { lead: tr("Couldn't open this worktree.", "이 워크트리를 열지 못했습니다.") });
+  return userFacingError(error, { lead: "Couldn't open this worktree." });
 }
 
 /** One plain sentence per picker failure cause, naming the computer that failed; machine codes
@@ -656,15 +632,12 @@ function pickerFailureMessage(status: {
 }): string {
   const code = status.errorCode ?? null;
   if (code === "UNAUTHORIZED") {
-    return tr(
-      "You were signed out. Sign in again to see your worktrees.",
-      "로그아웃되었습니다. 워크트리를 보려면 다시 로그인하세요.",
-    );
+    return "You were signed out. Sign in again to see your worktrees.";
   }
   const machine = machineDisplayLabel(status.machine);
   return userFacingError(
     { code: code ?? undefined },
-    { lead: tr(`Couldn't load worktrees from ${machine}.`, `${machine}에서 워크트리를 불러오지 못했습니다.`) },
+    { lead: `Couldn't load worktrees from ${machine}.` },
   );
 }
 
@@ -794,39 +767,27 @@ function connectionStrip(input: {
     // Transient reconnect in flight, or a direct/paired link whose events socket is retrying.
     return input.directLinkDown ? reconnecting : reconnecting;
   }
-  const signIn: ReconnectAction = { kind: "sign-in", label: tr("Sign in again", "다시 로그인") };
+  const signIn: ReconnectAction = { kind: "sign-in", label: "Sign in again" };
   switch (failure.code) {
     case "UNAUTHORIZED":
       return {
-        text: tr(
-          `Your session expired. Sign in again to reconnect to ${input.machineName}.`,
-          `세션이 만료되었습니다. ${input.machineName}에 다시 연결하려면 다시 로그인하세요.`,
-        ),
+        text: `Your session expired. Sign in again to reconnect to ${input.machineName}.`,
         action: signIn,
       };
     case "MACHINE_KEY_CHANGED":
       return {
-        text: tr(
-          `${input.machineName}'s security key changed. Sign in again to pair this phone with it.`,
-          `${input.machineName}의 보안 키가 바뀌었습니다. 이 휴대폰을 다시 연결하려면 다시 로그인하세요.`,
-        ),
+        text: `${input.machineName}'s security key changed. Sign in again to pair this phone with it.`,
         action: signIn,
       };
     case "DIRECT_ROUTE_UNAVAILABLE":
       return {
-        text: tr(
-          `No direct route to ${input.machineName} answered. Ferryx stays off the relay until you choose it.`,
-          `${input.machineName}의 직접 연결이 응답하지 않습니다. 직접 선택하기 전까지는 릴레이를 사용하지 않습니다.`,
-        ),
-        action: { kind: "retry-direct", label: tr("Retry direct", "직접 연결 다시 시도") },
-        secondaryAction: { kind: "use-relay", label: tr("Use relay", "릴레이 사용") },
+        text: `No direct route to ${input.machineName} answered. Ferryx stays off the relay until you choose it.`,
+        action: { kind: "retry-direct", label: "Retry direct" },
+        secondaryAction: { kind: "use-relay", label: "Use relay" },
       };
     case "MISSING_MACHINE":
       return {
-        text: tr(
-          `${input.machineName} is no longer linked to this account.`,
-          `${input.machineName} 연결이 이 계정에서 해제되었습니다.`,
-        ),
+        text: `${input.machineName} is no longer linked to this account.`,
         action: signIn,
       };
     case "PLAN_LIMIT":
@@ -1105,18 +1066,11 @@ const CONNECTION_BADGE_LABEL: Record<CandidateEndpointType, string> = {
   lan: "on your local network",
   tailscale: "over Tailscale",
 };
-const CONNECTION_HEALTH_LABEL = localized({
-  en: {
-    connected: "Connected",
-    reconnecting: "Reconnecting...",
-    offline: "Offline",
-  },
-  ko: {
-    connected: "연결됨",
-    reconnecting: "다시 연결하는 중…",
-    offline: "오프라인",
-  },
-});
+const CONNECTION_HEALTH_LABEL = {
+  connected: "Connected",
+  reconnecting: "Reconnecting...",
+  offline: "Offline",
+};
 
 function directCandidate(type: "lan" | "tailscale", value: unknown): CandidateEndpoint | null {
   const url = normalizeDirectCandidateOrigin(value);
@@ -1705,7 +1659,7 @@ function chatAttachFailure(error: unknown): { readonly message: string; readonly
   const { code, details } = (error && typeof error === "object" ? error : {}) as { code?: unknown; details?: unknown };
   const limit = referenceFileLimitMessage(code, details);
   return {
-    message: limit ?? userFacingError(error, { lead: tr("Couldn't attach that file.", "파일을 첨부하지 못했습니다.") }),
+    message: limit ?? userFacingError(error, { lead: "Couldn't attach that file." }),
     fileOnly: limit !== null && (details as { limit?: unknown } | undefined)?.limit !== "fileCount",
   };
 }
@@ -1717,10 +1671,7 @@ function chatAttachErrorText(picked: number, skipped: readonly string[], message
   if (picked === 1) return reasons;
   const more = skipped.length - CHAT_ATTACH_NAMES_SHOWN;
   const names = skipped.slice(0, CHAT_ATTACH_NAMES_SHOWN).join(", ");
-  return tr(
-    `Not attached: ${names}${more > 0 ? ` and ${more} more` : ""}. ${reasons}`,
-    `첨부하지 못한 파일: ${names}${more > 0 ? ` 외 ${more}개` : ""}. ${reasons}`,
-  );
+  return `Not attached: ${names}${more > 0 ? ` and ${more} more` : ""}. ${reasons}`;
 }
 
 /** The reference-chat page size for the newest read and for an older page. */
@@ -3440,7 +3391,7 @@ export const RemoteHostConnection: React.FC<{
         );
       } catch (err) {
         setHandoffErrorMessage(
-          userFacingError(err, { lead: tr("Couldn't update the browser handoff.", "브라우저 전환을 업데이트하지 못했습니다.") }),
+          userFacingError(err, { lead: "Couldn't update the browser handoff." }),
         );
       } finally {
         setHandoffBusyBrowserId((current) => (current === browserId ? null : current));
@@ -5646,7 +5597,7 @@ export const RemoteHostConnection: React.FC<{
       return { ok: false, stale: false, message: setupHost.kind === "none" ? NO_HUB_HOST_MESSAGE : SEVERAL_HUB_HOSTS_MESSAGE };
     }
     const result = await phoneSupervisor.startHub(setupHost.machineId);
-    return result.kind === "ok" ? { ok: true } : { ok: false, stale: false, message: userFacingError(result, { lead: tr("Couldn't turn on the supervisor.", "수퍼바이저를 켜지 못했습니다.") }), code: result.code };
+    return result.kind === "ok" ? { ok: true } : { ok: false, stale: false, message: userFacingError(result, { lead: "Couldn't turn on the supervisor." }), code: result.code };
   };
   // The account supervisor lease. The wide remote shows the archived goals to adopt and the
   // connector warnings above the panel; the phone screen is only the chat, so there
@@ -5957,7 +5908,7 @@ export const RemoteHostConnection: React.FC<{
       : "connected";
   const connectionMachineName = activeTunnelConnection
     ? machineDisplayLabel(activeTunnelConnection.machine)
-    : tr("your computer", "컴퓨터");
+    : "your computer";
   /* Several failures can be known at once (a refused resume, a forced direct route that did not
      answer); the strip names the one with the highest precedence. A transient one waits out its
      grace so a blip never flashes; a stale or changed credential shows at once. */
@@ -6071,7 +6022,7 @@ export const RemoteHostConnection: React.FC<{
     setPaneRetry({ sessionId, pending: true, error: null });
     let error: PlainError | string | null = null;
     let settledId = sessionId;
-    const retryLead = tr("Couldn't retry that terminal.", "터미널을 다시 시작하지 못했습니다.");
+    const retryLead = "Couldn't retry that terminal.";
     try {
       const path = `/api/v1/sessions/${encodeURIComponent(sessionId)}/restore`;
       const init = { method: "POST", headers: { Authorization: `Bearer ${token}` } };
@@ -6383,7 +6334,7 @@ export const RemoteHostConnection: React.FC<{
     pollMs: CHAT_QUEUE_POLL_MS,
     onMigrationRefused: () => setChatWarnings((prev) => withChatWarning(
       prev,
-      tr("Couldn't move queued messages to that computer.", "대기 중인 메시지를 그 컴퓨터로 옮기지 못했습니다."),
+      "Couldn't move queued messages to that computer.",
     )),
   });
   // Every pane of this host with an on-device queue has it moved on connect, shown or not.
@@ -6402,7 +6353,7 @@ export const RemoteHostConnection: React.FC<{
     enabled: chatGateway?.capabilities.includes(SEND_QUEUE_CAPABILITY) === true,
     onRefused: () => setChatWarnings((prev) => withChatWarning(
       prev,
-      tr("Couldn't move queued messages to that computer.", "대기 중인 메시지를 그 컴퓨터로 옮기지 못했습니다."),
+      "Couldn't move queued messages to that computer.",
     )),
   });
   /** Says why nothing happened right above the message box, where the press was; the notes at the
@@ -6431,7 +6382,7 @@ export const RemoteHostConnection: React.FC<{
           ? CHAT_VIEW_ONLY_WARNING
           : userFacingError(
               { code: reply.code },
-              { lead: tr("Couldn't update the message queue.", "메시지 대기열을 업데이트하지 못했습니다.") },
+              { lead: "Couldn't update the message queue." },
             );
       chatQueueRefusalsRef.current.add(refusal);
       if (chatTargetRef.current && sameReferenceTarget(chatTargetRef.current, target)) showChatRefusal(refusal);
@@ -7789,7 +7740,7 @@ export const RemoteHostConnection: React.FC<{
       if (!outcome.ok) {
         console.warn("Prompt answer refused", outcome.code);
         setChatPromptError(
-          userFacingError({ code: outcome.code }, { lead: tr("Couldn't send your answer.", "답변을 보내지 못했습니다.") }),
+          userFacingError({ code: outcome.code }, { lead: "Couldn't send your answer." }),
         );
         throw new ReferencePromptRefused(outcome.code, outcome.message);
       }
@@ -8566,10 +8517,10 @@ export const RemoteHostConnection: React.FC<{
         setChatControlNotice({
           status: "rejected",
           message: result.code === "START_ONLY"
-            ? tr("This option applies only when the session starts.", "이 옵션은 세션을 시작할 때만 적용됩니다.")
+            ? "This option applies only when the session starts."
             : userFacingError(
                 { code: result.code },
-                { lead: tr("Couldn't apply that setting.", "설정을 적용하지 못했습니다.") },
+                { lead: "Couldn't apply that setting." },
               ),
         });
         return;
@@ -9028,7 +8979,7 @@ export const RemoteHostConnection: React.FC<{
     if (!workspaceId || newWorktreeBusy) return;
     const slug = worktreeSlugFrom(newWorktreeName);
     if (!slug) {
-      setNewWorktreeError(tr("Use letters, numbers or dashes.", "영문, 숫자, 하이픈(-)만 사용하세요."));
+      setNewWorktreeError("Use letters, numbers or dashes.");
       return;
     }
     setNewWorktreeError(null);
@@ -9048,7 +8999,7 @@ export const RemoteHostConnection: React.FC<{
       });
       if (!response) {
         setNewWorktreeError(
-          tr("Couldn't reach that computer. Check that Ferryx is running on it.", "그 컴퓨터에 연결하지 못했습니다. 그 컴퓨터에서 Ferryx가 실행 중인지 확인하세요."),
+          "Couldn't reach that computer. Check that Ferryx is running on it.",
         );
         return;
       }
@@ -9056,10 +9007,10 @@ export const RemoteHostConnection: React.FC<{
         console.warn("Worktree creation refused", response.status);
         setNewWorktreeError(
           response.status === 409
-            ? tr("A worktree with that name already exists.", "같은 이름의 워크트리가 이미 있습니다.")
+            ? "A worktree with that name already exists."
             : plainError(
                 { status: response.status, message: `HTTP ${response.status}` },
-                tr("Couldn't create the worktree.", "워크트리를 만들지 못했습니다."),
+                "Couldn't create the worktree.",
               ),
         );
         return;
@@ -9083,7 +9034,7 @@ export const RemoteHostConnection: React.FC<{
       }
     } catch (error) {
       console.warn("Worktree creation failed", error);
-      setNewWorktreeError(plainError(error, tr("Couldn't create the worktree.", "워크트리를 만들지 못했습니다.")));
+      setNewWorktreeError(plainError(error, "Couldn't create the worktree."));
     } finally {
       setNewWorktreeBusy(false);
     }
@@ -10229,8 +10180,7 @@ export const RemoteHostConnection: React.FC<{
           transport.type,
         transport: activeRouteKind ?? transport.type,
         ariaLabel: `${CONNECTION_HEALTH_LABEL[connectionHealth]} ${
-          activeRouteKind === "direct" ? "Direct" : CONNECTION_BADGE_LABEL[transport.type]
-        }`,
+          activeRouteKind === "direct" ? "Direct" : CONNECTION_BADGE_LABEL[transport.type]}`,
       };
   type UnusedChat = { sessionId: string; daemonEpoch: string; baseUrl: string; bearer: string; tunnel: typeof activeTunnelConnection };
   /** End a chat that was replaced before anyone wrote to it, so its agent does not stay running. */
@@ -10906,8 +10856,7 @@ export const RemoteHostConnection: React.FC<{
           >
             <span
               className={`size-1.5 shrink-0 rounded-full ${
-                connectionHealth === "connected" ? "bg-status-success" : connectionHealth === "offline" ? "bg-destructive" : "bg-status-warning"
-              }`}
+                connectionHealth === "connected" ? "bg-status-success" : connectionHealth === "offline" ? "bg-destructive" : "bg-status-warning"}`}
               aria-hidden="true"
             />
             <span>{CONNECTION_HEALTH_LABEL[connectionHealth]}</span>
@@ -10950,8 +10899,7 @@ export const RemoteHostConnection: React.FC<{
               className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
                 viewMode === "chat"
                   ? "bg-chat-surface-raised text-chat-foreground"
-                  : "text-chat-foreground-secondary hover:text-chat-foreground"
-              }`}
+                  : "text-chat-foreground-secondary hover:text-chat-foreground"}`}
             >
               Chat
             </button>
@@ -10963,8 +10911,7 @@ export const RemoteHostConnection: React.FC<{
               className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
                 viewMode === "terminal"
                   ? "bg-chat-surface-raised text-chat-foreground"
-                  : "text-chat-foreground-secondary hover:text-chat-foreground"
-              }`}
+                  : "text-chat-foreground-secondary hover:text-chat-foreground"}`}
             >
               Terminal
             </button>
@@ -10977,8 +10924,7 @@ export const RemoteHostConnection: React.FC<{
                 className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
                   viewMode === "browser"
                     ? "bg-chat-surface-raised text-chat-foreground"
-                    : "text-chat-foreground-secondary hover:text-chat-foreground"
-                }`}
+                    : "text-chat-foreground-secondary hover:text-chat-foreground"}`}
               >
                 Browser
               </button>
@@ -10994,8 +10940,7 @@ export const RemoteHostConnection: React.FC<{
                 className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center gap-1 rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 ${
                   viewMode === "mail"
                     ? "bg-chat-surface-raised text-chat-foreground"
-                    : "text-chat-foreground-secondary hover:text-chat-foreground"
-                }`}
+                    : "text-chat-foreground-secondary hover:text-chat-foreground"}`}
               >
                 <span>{mailLabels.tab}</span>
                 <MailUnreadBadge count={localMail.hasAccounts ? localMail.unread : mailUnreadCount} testId="remote-view-mode-mail-badge" />
@@ -11538,8 +11483,7 @@ export const RemoteHostConnection: React.FC<{
                               ? "Press Retry to bring it back."
                               : continuationAffordance?.availableModes.length
                                 ? "Press Continue in new pane to go on."
-                                : "Start a new chat to go on."
-                          }`
+                                : "Start a new chat to go on."}`
                       : chatComposerNotice ?? (connectionStripModel ? null : chatStaleWarning)
                 }
                 composerWarningAction={
@@ -11629,8 +11573,7 @@ export const RemoteHostConnection: React.FC<{
                       className={`flex h-11 shrink-0 items-center rounded-lg px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
                         selectedBrowserId === session.browserId
                           ? "bg-chat-surface-raised text-chat-foreground"
-                          : "text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground"
-                      }`}
+                          : "text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground"}`}
                     >
                       {session.title || "Browser"}
                     </button>

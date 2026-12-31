@@ -10,7 +10,6 @@ import {
 import { pauseBrowserDownload } from "../lib/browserSystem";
 import { logBrowserError, plainBrowserError } from "../lib/browserErrorText";
 import { errorDetail, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { AlertCircle, Download, X } from "lucide-react";
 import { BrowserDownloadRow } from "./BrowserDownloadRow";
 import { ErrorNote } from "./ui/ErrorNote";
@@ -89,7 +88,7 @@ export function useBrowserDownloads(refreshToken = 0) {
       if (seq === fetchSeqRef.current) {
         logBrowserError("downloads-list", error);
         setLoadErrorCode(extractBrowserErrorCode(error));
-        setLoadError(plainBrowserError(error, { lead: tr("Couldn't read the download list.", "다운로드 목록을 불러오지 못했습니다.") }));
+        setLoadError(plainBrowserError(error, { lead: "Couldn't read the download list." }));
       }
     }
   }, []);
@@ -125,7 +124,7 @@ export function useBrowserDownloads(refreshToken = 0) {
         if (!disposed) {
           logBrowserError("downloads-listener", error);
           setListenerErrorCode(extractBrowserErrorCode(error));
-          setListenerError(plainBrowserError(error, { lead: tr("Couldn't read the download list.", "다운로드 목록을 불러오지 못했습니다.") }));
+          setListenerError(plainBrowserError(error, { lead: "Couldn't read the download list." }));
         }
       });
 
@@ -225,7 +224,7 @@ export function useBrowserDownloadActions() {
         setMissingFileIds((prev) => new Set(prev).add(record.id));
         logBrowserError("open-download", error, { privateTab: true });
         setActionError(record.id, seq, {
-          text: tr("File missing on disk.", "디스크에 파일이 없습니다."),
+          text: "File missing on disk.",
           detail: errorDetail(error),
         });
       } else {
@@ -308,7 +307,7 @@ export function BrowserDownloadsShelf({ browserId, onClose, className = "", refr
             <ErrorNote error={loadError} className="min-w-0 flex-1 text-[11px]" />
             <button
               type="button"
-              aria-label={tr("Dismiss", "닫기")}
+              aria-label="Dismiss"
               onClick={clearLoadError}
               className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >

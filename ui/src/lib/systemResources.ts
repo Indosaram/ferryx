@@ -1,6 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 
-import { tr } from "../mail/app/i18n/language";
 import type { HostEndpoint } from "../state/remoteHostStore";
 import type { SshHost } from "./sshHosts";
 import { userFacingError } from "./userFacingError";
@@ -722,7 +721,7 @@ export function formatProcessKillError(error: unknown): string {
       return "Could not reach this host to terminate the process.";
     default:
       return userFacingError(error, {
-        lead: tr("Couldn't terminate the process.", "프로세스를 종료하지 못했습니다."),
+        lead: "Couldn't terminate the process.",
       });
   }
 }

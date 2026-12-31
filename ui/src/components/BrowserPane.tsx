@@ -72,7 +72,6 @@ import { BrowserChallengeBar } from "./BrowserChallengeBar";
 import { onBrowserFindResult } from "../lib/browserSystem";
 import { browserErrorText, isRawBrowserErrorCode, logBrowserError, plainBrowserError } from "../lib/browserErrorText";
 import type { PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { ErrorNote } from "./ui/ErrorNote";
 import { BrowserVaultBar } from "./BrowserVaultBar";
 import { recoverBrowserSession, useBrowserSessionFailure } from "../state/browserSessionFailures";
@@ -130,38 +129,38 @@ type BrowserStateChangedPayload = {
 };
 
 /** What the load-error panel says for each host code; an unknown code falls back to plain copy with the host message under Details. */
-const LOAD_ERROR_TEXT: Record<string, { title: { en: string; ko: string }; hint: { en: string; ko: string } }> = {
+const LOAD_ERROR_TEXT: Record<string, { title: string; hint: string }> = {
   dns: {
-    title: { en: "This site can't be found", ko: "이 사이트를 찾을 수 없습니다" },
-    hint: { en: "The server's address didn't resolve. Check the spelling or your DNS.", ko: "서버 주소를 찾지 못했습니다. 주소 철자나 DNS 설정을 확인해 주세요." },
+    title: "This site can't be found",
+    hint: "The server's address didn't resolve. Check the spelling or your DNS.",
   },
   "connection-refused": {
-    title: { en: "The site refused to connect", ko: "사이트에서 연결을 거부했습니다" },
-    hint: { en: "Nothing is listening at this address. Is the server running?", ko: "이 주소에서 응답하는 서버가 없습니다. 서버가 실행 중인지 확인해 주세요." },
+    title: "The site refused to connect",
+    hint: "Nothing is listening at this address. Is the server running?",
   },
   timeout: {
-    title: { en: "The site took too long to respond", ko: "사이트 응답 시간이 초과되었습니다" },
-    hint: { en: "The server accepted the request but never answered.", ko: "서버가 요청을 받았지만 응답하지 않았습니다." },
+    title: "The site took too long to respond",
+    hint: "The server accepted the request but never answered.",
   },
   offline: {
-    title: { en: "You're offline", ko: "오프라인 상태입니다" },
-    hint: { en: "Check your network connection and try again.", ko: "네트워크 연결을 확인한 뒤 다시 시도해 주세요." },
+    title: "You're offline",
+    hint: "Check your network connection and try again.",
   },
   tls: {
-    title: { en: "The secure connection failed", ko: "보안 연결에 실패했습니다" },
-    hint: { en: "The site's certificate is invalid or the TLS handshake failed.", ko: "사이트 인증서가 올바르지 않거나 보안 연결 설정에 실패했습니다." },
+    title: "The secure connection failed",
+    hint: "The site's certificate is invalid or the TLS handshake failed.",
   },
   ats: {
-    title: { en: "Insecure connection blocked", ko: "안전하지 않은 연결이 차단되었습니다" },
-    hint: { en: "macOS only allows this site over HTTPS.", ko: "macOS에서는 이 사이트에 HTTPS 연결만 허용합니다." },
+    title: "Insecure connection blocked",
+    hint: "macOS only allows this site over HTTPS.",
   },
   "not-found": {
-    title: { en: "The page doesn't exist", ko: "페이지가 존재하지 않습니다" },
-    hint: { en: "The file or address could not be found.", ko: "파일이나 주소를 찾을 수 없습니다." },
+    title: "The page doesn't exist",
+    hint: "The file or address could not be found.",
   },
   network: {
-    title: { en: "A network error stopped the page", ko: "네트워크 오류로 페이지를 불러오지 못했습니다" },
-    hint: { en: "The connection dropped before the page loaded.", ko: "페이지를 불러오기 전에 연결이 끊겼습니다." },
+    title: "A network error stopped the page",
+    hint: "The connection dropped before the page loaded.",
   },
 };
 
@@ -344,7 +343,7 @@ export function BrowserPane({
     const effectiveSeq = seq ?? ++paneActionSeqRef.current;
     if (effectiveSeq <= paneActionFloorRef.current || effectiveSeq < (paneLastSuccessSeqRef.current[action] ?? 0)) return;
     const plain = plainBrowserError(error, {
-      lead: tr(`${action} failed:`, `${action}에 실패했습니다.`),
+      lead: `${action} failed:`,
       context: action,
       privateTab: isPrivatePaneRef.current,
     });
@@ -974,7 +973,7 @@ export function BrowserPane({
       const effectiveSeq = seq ?? ++displaySeqRef.current;
       if (effectiveSeq < displayLastSuccessSeqRef.current) return;
       const plain = plainBrowserError(error, {
-        lead: tr("Couldn't show the page:", "페이지를 표시하지 못했습니다."),
+        lead: "Couldn't show the page:",
         context: `display:${operation}`,
         privateTab: isPrivatePaneRef.current,
       });
@@ -1344,7 +1343,7 @@ export function BrowserPane({
     setDownloadUrl(url);
     if (code === "BROWSER_DOWNLOAD_CANCELLED") {
       setDownloadPhase("offer");
-      setDownloadStatus(tr("Cancelled", "취소되었습니다"));
+      setDownloadStatus("Cancelled");
     } else {
       setDownloadPhase("failed");
       setDownloadStatus(plainBrowserError(error, { context: "download", privateTab: isPrivatePaneRef.current }));
@@ -1643,8 +1642,8 @@ export function BrowserPane({
             <CircleAlert className="size-3.5 shrink-0" />
             <span className="min-w-0 flex-1 truncate">
               {engineCrash.willRetry
-                ? tr("Chromium crashed. Restoring this tab…", "Chromium이 중단되었습니다. 이 탭을 복구하는 중입니다…")
-                : tr("Chromium crashed and this tab could not be restored.", "Chromium이 중단되어 이 탭을 복구하지 못했습니다.")}
+                ? "Chromium crashed. Restoring this tab…"
+                : "Chromium crashed and this tab could not be restored."}
             </span>
             {engineCrash.willRetry ? null : (
               <button
@@ -1892,15 +1891,12 @@ export function BrowserPane({
             <div className="w-full max-w-lg rounded-lg border border-border bg-card p-5 text-card-foreground shadow-lg">
               <div className="flex items-center gap-2 text-sm font-semibold">
                 <CircleAlert className="size-4 shrink-0 text-destructive" />
-                {(loadErrorCode && LOAD_ERROR_TEXT[loadErrorCode]
-                  ? tr(LOAD_ERROR_TEXT[loadErrorCode].title.en, LOAD_ERROR_TEXT[loadErrorCode].title.ko)
-                  : null)
-                  || tr("This page could not be loaded", "이 페이지를 불러올 수 없습니다")}
+                {(loadErrorCode && LOAD_ERROR_TEXT[loadErrorCode]?.title) || "This page could not be loaded"}
               </div>
               <div className="mt-2 truncate font-mono text-[11px] text-muted-foreground" title={failedUrl ?? liveTab.url}>{failedUrl ?? liveTab.url}</div>
               {loadErrorCode && LOAD_ERROR_TEXT[loadErrorCode] ? (
                 <div className="mt-2 break-words text-xs text-muted-foreground">
-                  {tr(LOAD_ERROR_TEXT[loadErrorCode].hint.en, LOAD_ERROR_TEXT[loadErrorCode].hint.ko)}
+                  {LOAD_ERROR_TEXT[loadErrorCode].hint}
                 </div>
               ) : null}
               {liveTab.loadError ? (
@@ -1908,7 +1904,7 @@ export function BrowserPane({
                   error={{
                     text: isRawBrowserErrorCode(liveTab.loadError)
                       ? browserErrorText(liveTab.loadError)
-                      : tr("The page couldn't finish loading.", "페이지를 불러오지 못했습니다."),
+                      : "The page couldn't finish loading.",
                     detail: liveTab.loadError,
                   }}
                   className="mt-2 text-xs"

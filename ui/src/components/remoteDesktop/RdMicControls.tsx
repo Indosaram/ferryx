@@ -14,51 +14,32 @@ import {
 import { getHostPlatform } from "../../lib/platform";
 import { RD_MIC_DEVICE_STORAGE_KEY } from "../../lib/storageKeys";
 import { openPermissionsSystemSettings } from "../../lib/tauri";
-import { localized, tr } from "../../mail/app/i18n/language";
 
-const REASON_TEXT: Record<RdMicReason, string> = localized<Record<RdMicReason, string>>({
-  en: {
-    peer_unsupported: "The remote computer cannot receive a microphone yet. It may be reconnecting or running an older Ferryx.",
-    not_granted: "The host has not allowed the microphone. Turn on Allow microphone in its remote desktop settings.",
-    not_installed: "Ferryx Microphone is not installed on the host. Install it from the host's remote desktop settings.",
-    needs_update: "Ferryx Microphone on the host is out of date. Update it from the host's remote desktop settings.",
-    host_unsupported: "The host cannot provide a virtual microphone, or its virtual microphone failed.",
-    permission_denied: "Ferryx may not use this computer's microphone. Allow it in your system privacy settings.",
-    device_error: "The microphone could not be opened. Check that it is connected, or choose another input.",
-    other_pane_active: "Another remote desktop pane is using the microphone. Turn it on here to take over.",
-  },
-  ko: {
-    peer_unsupported: "원격 컴퓨터가 아직 마이크를 받을 수 없습니다. 다시 연결 중이거나 이전 버전의 Ferryx를 실행 중일 수 있습니다.",
-    not_granted: "원격 컴퓨터에서 마이크를 허용하지 않았습니다. 원격 데스크톱 설정에서 마이크 허용을 켜세요.",
-    not_installed: "원격 컴퓨터에 Ferryx 마이크가 설치되어 있지 않습니다. 원격 컴퓨터의 원격 데스크톱 설정에서 설치하세요.",
-    needs_update: "원격 컴퓨터의 Ferryx 마이크가 오래된 버전입니다. 원격 컴퓨터의 원격 데스크톱 설정에서 업데이트하세요.",
-    host_unsupported: "원격 컴퓨터가 가상 마이크를 지원하지 않거나 가상 마이크에 오류가 발생했습니다.",
-    permission_denied: "Ferryx에 이 컴퓨터의 마이크 사용 권한이 없습니다. 시스템 개인정보 보호 설정에서 허용하세요.",
-    device_error: "마이크를 열지 못했습니다. 연결 상태를 확인하거나 다른 입력 장치를 선택하세요.",
-    other_pane_active: "다른 원격 데스크톱 창에서 마이크를 사용 중입니다. 여기에서 켜면 제어권을 가져옵니다.",
-  },
-});
+const REASON_TEXT: Record<RdMicReason, string> = {
+  peer_unsupported: "The remote computer cannot receive a microphone yet. It may be reconnecting or running an older Ferryx.",
+  not_granted: "The host has not allowed the microphone. Turn on Allow microphone in its remote desktop settings.",
+  not_installed: "Ferryx Microphone is not installed on the host. Install it from the host's remote desktop settings.",
+  needs_update: "Ferryx Microphone on the host is out of date. Update it from the host's remote desktop settings.",
+  host_unsupported: "The host cannot provide a virtual microphone, or its virtual microphone failed.",
+  permission_denied: "Ferryx may not use this computer's microphone. Allow it in your system privacy settings.",
+  device_error: "The microphone could not be opened. Check that it is connected, or choose another input.",
+  other_pane_active: "Another remote desktop pane is using the microphone. Turn it on here to take over.",
+};
 
 /** Windows keeps refusing a running program after the user allows it. */
 function windowsPermissionDeniedText(): string {
-  return tr(
-    "Ferryx may not use this computer's microphone. Allow it in your system privacy settings, then restart Ferryx.",
-    "Ferryx에 이 컴퓨터의 마이크 사용 권한이 없습니다. 시스템 개인정보 보호 설정에서 허용한 뒤 Ferryx를 다시 시작하세요.",
-  );
+  return "Ferryx may not use this computer's microphone. Allow it in your system privacy settings, then restart Ferryx.";
 }
 
 /** Reasons only the host can clear: the switch does nothing while one of them holds. */
 const BLOCKING: readonly RdMicReason[] = ["peer_unsupported", "not_granted", "not_installed", "needs_update", "host_unsupported"];
 
 function notReachingText(): string {
-  return tr(
-    "Microphone is on, but the host has not confirmed any audio yet",
-    "마이크가 켜져 있지만 원격 컴퓨터에서 아직 오디오를 확인하지 못했습니다.",
-  );
+  return "Microphone is on, but the host has not confirmed any audio yet";
 }
 
 function notReadyText(): string {
-  return tr("The microphone is not ready yet.", "마이크가 아직 준비되지 않았습니다.");
+  return "The microphone is not ready yet.";
 }
 /** Quietest input the level ring still shows. */
 const LEVEL_FLOOR_DB = -60;
@@ -84,21 +65,18 @@ function writeMicDevice(name: string): void {
 function reasonText(state: RdMicState, reason: RdMicReason): string {
   const text = reason === "permission_denied" && getHostPlatform() === "windows" ? windowsPermissionDeniedText() : REASON_TEXT[reason];
   return state.enabled
-    ? tr(
-        `Microphone is on but not working. ${text} Select the microphone button to turn it off.`,
-        `마이크가 켜져 있지만 작동하지 않습니다. ${text} 마이크 버튼을 눌러 끌 수 있습니다.`,
-      )
+    ? `Microphone is on but not working. ${text} Select the microphone button to turn it off.`
     : text;
 }
 
 function describe(state: RdMicState | null): string {
   if (!state) return notReadyText();
   if (state.reason) return reasonText(state, state.reason);
-  if (!state.enabled) return tr("Turn on microphone", "마이크 켜기");
+  if (!state.enabled) return "Turn on microphone";
   if (!state.reachingHost) return notReachingText();
   return state.latencyMs === null
-    ? tr("Microphone is live", "마이크 사용 중")
-    : tr(`Microphone is live, ${Math.round(state.latencyMs)} ms`, `마이크 사용 중, ${Math.round(state.latencyMs)} ms`);
+    ? "Microphone is live"
+    : `Microphone is live, ${Math.round(state.latencyMs)} ms`;
 }
 
 type RdMicButtonProps = {
@@ -136,7 +114,7 @@ export function RdMicButton({ rdSessionId, connected, className, onError, afterC
       data-testid="rd-mic-toggle"
       data-mic-live={live ? "true" : "false"}
       data-mic-look={look}
-      aria-label={tr("Microphone", "마이크")}
+      aria-label="Microphone"
       aria-pressed={enabled}
       aria-disabled={blocked}
       aria-describedby={descriptionId}
@@ -182,9 +160,9 @@ export function RdMicIndicator({ rdSessionId, connected, testId }: { rdSessionId
   const failing = state.reason !== null;
   const live = !failing && state.reachingHost;
   const text = failing
-    ? tr("Microphone is on but not working", "마이크가 켜져 있지만 작동하지 않습니다")
+    ? "Microphone is on but not working"
     : live
-      ? tr("Microphone is live", "마이크 사용 중")
+      ? "Microphone is live"
       : notReachingText();
   const Icon = failing ? TriangleAlert : Mic;
   return (
@@ -218,7 +196,7 @@ export function RdMicNotice({ rdSessionId, connected, onError }: { rdSessionId: 
           className="ml-1.5 font-medium text-foreground underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           onClick={openSettings}
         >
-          {tr("Open microphone settings", "마이크 설정 열기")}
+          Open microphone settings
         </button>
       ) : null}
     </p>
@@ -262,10 +240,10 @@ export function RdMicDeviceSelect({ rdSessionId, connected, open, className, onE
 
   return (
     <label className="flex min-w-0 flex-col gap-1 text-[11px] font-medium text-muted-foreground">
-      <span>{tr("Microphone input", "마이크 입력")}</span>
+      <span>Microphone input</span>
       <span className="relative">
         <select
-          aria-label={tr("Microphone input device", "마이크 입력 장치")}
+          aria-label="Microphone input device"
           value={selected}
           disabled={!connected || !ready}
           onFocus={loadDevices}
@@ -279,11 +257,11 @@ export function RdMicDeviceSelect({ rdSessionId, connected, open, className, onE
           }}
           className={className}
         >
-          <option value="">{tr("System default", "시스템 기본값")}</option>
-          {missing ? <option value={selected}>{tr(`${selected} (not connected)`, `${selected} (연결되지 않음)`)}</option> : null}
+          <option value="">System default</option>
+          {missing ? <option value={selected}>{`${selected} (not connected)`}</option> : null}
           {devices.map((device) => (
             <option key={device.name} value={device.name}>
-              {device.isDefault ? tr(`${device.name} (Default)`, `${device.name} (기본값)`) : device.name}
+              {device.isDefault ? `${device.name} (Default)` : device.name}
             </option>
           ))}
         </select>

@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { tr } from "../mail/app/i18n/language";
 
 /**
  * Pending daemon update (todo 9). The update is installed, but the running background service
@@ -43,23 +42,14 @@ export function canRestartPreviousTerminals(pending: DaemonUpdatePending): boole
 
 export function pendingUpdateMessage(pending: DaemonUpdatePending): string {
   if (pending.liveSessions === null) {
-    return tr(
-      "Update installed. The previous version cannot be managed from this version and keeps running until its terminals close.",
-      "업데이트가 설치되었습니다. 이전 버전은 이 버전에서 관리할 수 없으며, 실행 중인 터미널이 닫힐 때까지 계속 실행됩니다.",
-    );
+    return "Update installed. The previous version cannot be managed from this version and keeps running until its terminals close.";
   }
   const n = pending.liveSessions;
-  return tr(
-    `Update installed; ${n} ${n === 1 ? "terminal" : "terminals"} still running on the previous version`,
-    `업데이트가 설치되었습니다. 이전 버전에서 터미널 ${n}개가 계속 실행 중입니다.`,
-  );
+  return `Update installed; ${n} ${n === 1 ? "terminal" : "terminals"} still running on the previous version`;
 }
 
 export function restartConfirmMessage(n: number): string {
-  return tr(
-    `End ${n} running ${n === 1 ? "terminal" : "terminals"} on the previous version and restart them on this version?`,
-    `이전 버전에서 실행 중인 터미널 ${n}개를 종료하고 이 버전으로 다시 시작하시겠습니까?`,
-  );
+  return `End ${n} running ${n === 1 ? "terminal" : "terminals"} on the previous version and restart them on this version?`;
 }
 
 /**

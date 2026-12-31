@@ -2,7 +2,6 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { notePageFocused } from "./browserPageFocus";
 import { loadBrowserSettings, resolveSupportedBrowserProfileId, setChromiumEngineAvailable, type BrowserSettingsState } from "./browserSettings";
-import { tr } from "../mail/app/i18n/language";
 import { openClearingLayoutFailure } from "../state/browserSessionFailures";
 import type {
   BrowserActOutcome,
@@ -429,42 +428,21 @@ export function getBrowserCookieImportActionableMessage(
 ): string | null {
   switch (reason) {
     case "no-tab":
-      return tr(
-        "Open a browser tab using this profile before importing cookies.",
-        "쿠키를 가져오기 전에 이 프로필을 사용하는 브라우저 탭을 여세요.",
-      );
+      return "Open a browser tab using this profile before importing cookies.";
     case "keychain-denied":
-      return tr(
-        "Allow Keychain access in the macOS prompt to import cookies.",
-        "쿠키를 가져오려면 macOS 안내 창에서 키체인 접근을 허용하세요.",
-      );
+      return "Allow Keychain access in the macOS prompt to import cookies.";
     case "no-profile":
-      return tr(
-        "Browser profile directory or cookie database was not found.",
-        "브라우저 프로필 폴더 또는 쿠키 데이터베이스를 찾지 못했습니다.",
-      );
+      return "Browser profile directory or cookie database was not found.";
     case "no-cookies":
-      return tr(
-        "No importable cookies found in the selected profile.",
-        "선택한 프로필에서 가져올 수 있는 쿠키를 찾지 못했습니다.",
-      );
+      return "No importable cookies found in the selected profile.";
     case "app-bound-key-refused":
       // The browser's elevation service refuses its app-bound key to any caller but Chrome
       // itself, so its app-bound cookies cannot be read on this machine. The rest still import.
-      return tr(
-        "Chrome refused to release its app-bound cookies to Ferryx, so those were skipped; sign in again on the sites that need them.",
-        "Chrome이 앱 전용 쿠키를 Ferryx에 제공하지 않아 해당 쿠키는 건너뛰었습니다. 필요한 사이트에서는 다시 로그인하세요.",
-      );
+      return "Chrome refused to release its app-bound cookies to Ferryx, so those were skipped; sign in again on the sites that need them.";
     case "unsupported-platform":
-      return tr(
-        "Installed browser cookie import is not supported on this platform.",
-        "이 플랫폼에서는 설치된 브라우저의 쿠키 가져오기를 지원하지 않습니다.",
-      );
+      return "Installed browser cookie import is not supported on this platform.";
     case "cookie-import-failed":
-      return tr(
-        "Failed to import cookies from browser profile.",
-        "브라우저 프로필에서 쿠키를 가져오지 못했습니다.",
-      );
+      return "Failed to import cookies from browser profile.";
     default:
       return null;
   }
@@ -497,7 +475,7 @@ export function describeInstalledCookieImportBlock(
   if (!reason) return null;
   return (
     getBrowserCookieImportActionableMessage(reason) ??
-    tr("Some cookies could not be imported.", "일부 쿠키를 가져오지 못했습니다.")
+    "Some cookies could not be imported."
   );
 }
 
@@ -507,7 +485,7 @@ export function formatBrowserCookieImportError(err: unknown): string {
     const actionable = getBrowserCookieImportActionableMessage(reason);
     if (actionable) return actionable;
   }
-  return tr("Couldn't import cookies.", "쿠키를 가져오지 못했습니다.");
+  return "Couldn't import cookies.";
 }
 
 export function extractBrowserErrorCode(err: unknown): string {

@@ -14,7 +14,6 @@ import { ErrorNote } from "./ui/ErrorNote";
 import { filePreviewController, type FilePreviewController, type FilePreviewNotice, type FilePreviewState } from "../lib/filePreview";
 import { openPermissionsSystemSettings } from "../lib/tauri";
 import { failureHeadline } from "../lib/filePreviewFailureCopy";
-import { tr } from "../mail/app/i18n/language";
 import type {
   FilePreviewAudioProps,
   FilePreviewHtmlProps,
@@ -139,10 +138,7 @@ function formatBytes(byteLength: number): string {
 function noticeCopy(notice: FilePreviewNotice): string {
   switch (notice.kind) {
     case "child-document-unsupported":
-      return tr(
-        `Linked documents can't be previewed yet: “${notice.relativePath}” can't be opened from inside this preview. Open it externally instead.`,
-        `연결된 문서는 아직 미리 볼 수 없습니다. “${notice.relativePath}” 파일은 이 미리보기 안에서 열 수 없으니 외부에서 열어 주세요.`,
-      );
+      return `Linked documents can't be previewed yet: “${notice.relativePath}” can't be opened from inside this preview. Open it externally instead.`;
     default: {
       const unreachable: never = notice.kind;
       return unreachable;
@@ -307,10 +303,7 @@ export function FilePreviewDialog({
                 className="flex max-w-prose flex-col items-center gap-2 rounded-md border border-border bg-muted/20 px-4 py-3"
               >
                 <p className="text-[12px] text-foreground">
-                  {tr(
-                    "macOS blocked this read because the file is in a protected folder. Turn on Full Disk Access for Ferryx, then reload.",
-                    "파일이 보호된 폴더에 있어 macOS가 읽기를 차단했습니다. Ferryx의 전체 디스크 접근 권한을 켠 뒤 새로 고치세요.",
-                  )}
+                  macOS blocked this read because the file is in a protected folder. Turn on Full Disk Access for Ferryx, then reload.
                 </p>
                 <button
                   type="button"
@@ -435,8 +428,7 @@ export function FilePreviewDialog({
             <p className="truncate text-[10px] uppercase tracking-wide text-muted-foreground">
               {payload
                 ? `read-only · ${payload.kind}${payload.encoding ? ` · ${payload.encoding}` : ""} · ${formatBytes(payload.byteLength)}${
-                    payload.lineCount !== null ? ` · ${payload.lineCount} lines` : ""
-                  }`
+                    payload.lineCount !== null ? ` · ${payload.lineCount} lines` : ""}`
                 : "read-only preview"}
             </p>
           </div>

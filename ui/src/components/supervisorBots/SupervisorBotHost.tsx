@@ -6,7 +6,6 @@ import { Loader2 } from 'lucide-react';
 import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 
-import { tr } from '../../mail/app/i18n/language';
 import { createSupervisorChatClient, desktopChatTransport } from '../../lib/supervisorChat';
 import { useBotDraftCarry } from '../../lib/supervisorPaneChat';
 import { desktopBots, desktopBotSources } from '../../lib/supervisorDesktopBot';
@@ -28,7 +27,7 @@ import { SupervisorColumn, SupervisorIdentity, SupervisorPane } from '../supervi
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from '../supervisorPanel/SupervisorPanelHost';
 import { BotSwitcher } from './BotSwitcher';
 
-const hereLabel = () => tr('this computer', '이 컴퓨터');
+const hereLabel = () => 'this computer';
 /** How long the first bot list may take before a panel is drawn without it. */
 const LIST_PATIENCE_MS = 2_500;
 /** A list that could not be read is asked for again after this long, doubling up to the maximum. */
@@ -101,7 +100,7 @@ export function SupervisorBotHost({ directory = desktopBots(), sourcesFor = desk
         className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-sm text-muted-foreground"
       >
         <Loader2 aria-hidden className="size-6 shrink-0 animate-spin motion-reduce:animate-none" />
-        <span>{tr('Loading supervisor…', '수퍼바이저를 불러오는 중…')}</span>
+        <span>Loading supervisor…</span>
       </div>
     );
     return loading ? (
@@ -131,10 +130,10 @@ export function SupervisorBotHost({ directory = desktopBots(), sourcesFor = desk
       </p>
       <p className="max-w-sm text-xs text-muted-foreground">
         {bot.deleted
-          ? tr('Choose another bot.', '다른 봇을 선택하세요.')
+          ? 'Choose another bot.'
           : bot.hostedHere
-            ? tr('Turn it on to start it on this computer.', '이 컴퓨터에서 시작하려면 켜세요.')
-            : tr('It answers once a machine hosts it. Open the bot list to host it here.', '어느 컴퓨터에서든 호스팅하면 응답합니다. 여기에서 호스팅하려면 봇 목록을 여세요.')}
+            ? 'Turn it on to start it on this computer.'
+            : 'It answers once a machine hosts it. Open the bot list to host it here.'}
       </p>
     </div>
   );

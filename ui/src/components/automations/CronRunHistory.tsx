@@ -2,7 +2,6 @@ import { AlertCircle, CheckCircle2, Clock, Loader2, RotateCw } from "lucide-reac
 
 import { cn } from "../../lib/cn";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
 import type { CronRun } from "./cronClient";
@@ -124,7 +123,7 @@ export function CronRunHistory({
                   ) : null}
                 </div>
                 {run.error ? (
-                  <ErrorNote error={plainError(run.error, tr("This run failed.", "이 실행에 실패했습니다."))} />
+                  <ErrorNote error={plainError(run.error, "This run failed.")} />
                 ) : null}
               </li>
             );

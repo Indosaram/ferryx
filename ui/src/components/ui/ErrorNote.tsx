@@ -1,6 +1,5 @@
 import { cn } from "../../lib/cn";
 import type { PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 
 /** A failure as one plain sentence; the original error is there only for whoever opens "Details". */
 export function ErrorNote({ error, className, "data-testid": testId }: {
@@ -16,7 +15,7 @@ export function ErrorNote({ error, className, "data-testid": testId }: {
       <span>{text}</span>
       {detail ? (
         <details className="mt-1 text-[11px] text-muted-foreground">
-          <summary className="w-fit cursor-pointer select-none">{tr("Details", "자세히")}</summary>
+          <summary className="w-fit cursor-pointer select-none">Details</summary>
           <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">{detail}</p>
         </details>
       ) : null}

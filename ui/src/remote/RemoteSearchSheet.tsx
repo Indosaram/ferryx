@@ -12,7 +12,6 @@ import { ErrorNote } from "../components/ui/ErrorNote";
 import { Switch } from "../components/ui/switch";
 import { cn } from "../lib/cn";
 import { plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { MobileChatMessage } from "./chat/MobileChatMessage";
 import { MobileSheet } from "./chat/MobileSheet";
 import {
@@ -370,7 +369,7 @@ export function RemoteSearchSheet({
       if (!controller.signal.aborted) {
         setState({
           kind: "failed",
-          error: plainError(err, tr("Couldn't search right now.", "지금은 검색할 수 없습니다.")),
+          error: plainError(err, "Couldn't search right now."),
         });
       }
     }
@@ -445,7 +444,7 @@ export function RemoteSearchSheet({
           setDetailState({
             kind: "failed",
             code,
-            error: plainError(err, tr("Couldn't load that conversation.", "대화를 불러오지 못했습니다.")),
+            error: plainError(err, "Couldn't load that conversation."),
           });
         }
       }
@@ -469,7 +468,7 @@ export function RemoteSearchSheet({
         setDetailState({
           kind: "failed",
           code,
-          error: plainError(err, tr("Couldn't load that conversation.", "대화를 불러오지 못했습니다.")),
+          error: plainError(err, "Couldn't load that conversation."),
         });
       }
     }
@@ -497,7 +496,7 @@ export function RemoteSearchSheet({
         setDetailState({
           kind: "failed",
           code,
-          error: plainError(err, tr("Couldn't load more messages.", "메시지를 더 불러오지 못했습니다.")),
+          error: plainError(err, "Couldn't load more messages."),
         });
       }
     }

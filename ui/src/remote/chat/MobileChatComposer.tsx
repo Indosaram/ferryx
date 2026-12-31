@@ -3,7 +3,6 @@ import { Plus } from "lucide-react";
 import { ErrorNote } from "../../components/ui/ErrorNote";
 import { useSoftKeyboardOpen } from "../../components/MobileKeyDock";
 import { cn } from "../../lib/cn";
-import { tr } from "../../mail/app/i18n/language";
 import type { ChatAttachment } from "./MobileChatComponents";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
@@ -475,10 +474,7 @@ export const MobileChatComposer = React.forwardRef<
             aria-live="polite"
             className="mb-1.5 rounded-lg border border-chat-border bg-chat-surface-raised px-3 py-1.5 text-xs text-chat-danger"
           >
-            {tr(
-              "Attachments can't be sent while offline. Your message and files are kept.",
-              "오프라인 상태에서는 첨부 파일을 보낼 수 없습니다. 작성한 메시지와 파일은 그대로 유지됩니다.",
-            )}
+            Attachments can't be sent while offline. Your message and files are kept.
           </div>
         )}
 

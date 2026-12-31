@@ -15,7 +15,6 @@ import { resolveSshHostPlatform, useSshHosts } from "../lib/sshHosts";
 import { useTailscaleTargetsByHost } from "../lib/tailscaleDiscovery";
 import { revealPath } from "../lib/tauri";
 import { toastError } from "../lib/toastError";
-import { tr } from "../mail/app/i18n/language";
 import { sessionPreview, type SessionPreviewSource } from "../lib/sessionPreview";
 import { useSupervisor } from "../lib/supervisor";
 import { worktreeIdentity, type ActiveAgent, type DirtyState, type HostConnectivity, type Worktree } from "../lib/types";
@@ -306,7 +305,7 @@ export const WorktreeRow = memo(function WorktreeRow({
 
   const handleReveal = () => {
     revealPath(worktree.path).catch((err: unknown) => {
-      toastError(err, tr("Couldn't open this folder.", "이 폴더를 열지 못했습니다."));
+      toastError(err, "Couldn't open this folder.");
     });
   };
 

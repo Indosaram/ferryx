@@ -30,7 +30,6 @@ import { copyPreviewImageToClipboard, formatPreviewBytes, rasterizeElementToPngB
 import { FILE_PREVIEW_ZOOM } from "../lib/filePreviewTypes";
 import type { FilePreviewImageProps } from "../lib/filePreviewTypes";
 import { toastError } from "../lib/toastError";
-import { tr } from "../mail/app/i18n/language";
 
 /**
  * Bounded read-only image viewport.
@@ -193,10 +192,7 @@ export function FilePreviewImage({
     reportedRef.current = requestKey;
     failureRef.current({
       reason: "UnsupportedFormat",
-      message: tr(
-        "This file cannot be displayed as an image in the preview.",
-        "이 파일은 미리보기에서 이미지로 표시할 수 없습니다.",
-      ),
+      message: "This file cannot be displayed as an image in the preview.",
       details: {
         reason: "UnsupportedFormat",
         displayName: payload.displayName,
@@ -215,10 +211,7 @@ export function FilePreviewImage({
     setStatus("error");
     failureRef.current({
       reason: null,
-      message: tr(
-        "The image could not be displayed. It may be corrupt, or the preview may no longer be valid.",
-        "이미지를 표시하지 못했습니다. 파일이 손상되었거나 미리보기가 만료되었을 수 있습니다.",
-      ),
+      message: "The image could not be displayed. It may be corrupt, or the preview may no longer be valid.",
       details: null,
     });
   }, []);
@@ -299,14 +292,14 @@ export function FilePreviewImage({
         pngBase64,
       });
       if (!ok) {
-        toast.error(tr("Could not copy image to clipboard.", "이미지를 클립보드에 복사하지 못했습니다."));
+        toast.error("Could not copy image to clipboard.");
         return;
       }
       setCopiedImage(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedImage(false), 1500);
     } catch (error) {
-      toastError(error, tr("Could not copy image to clipboard.", "이미지를 클립보드에 복사하지 못했습니다."));
+      toastError(error, "Could not copy image to clipboard.");
     }
   }, [payload.handle, payload.mediaType]);
 
@@ -572,13 +565,10 @@ export function FilePreviewImage({
         className="flex h-full w-full flex-col items-center justify-center gap-3 bg-background p-6 text-center"
       >
         <p className="text-sm font-medium text-foreground">
-          {tr("This image format cannot be previewed", "이 이미지 형식은 미리 볼 수 없습니다")}
+          This image format cannot be previewed
         </p>
         <p className="max-w-sm text-xs text-muted-foreground">
-          {tr(
-            `${payload.displayName} (${formatPreviewBytes(payload.byteLength)}) is not one of the supported PNG, JPEG, GIF or WebP images. Open it externally to view it.`,
-            `${payload.displayName} (${formatPreviewBytes(payload.byteLength)}) 파일은 지원하는 PNG, JPEG, GIF, WebP 이미지 형식이 아닙니다. 외부 앱으로 열어 확인하세요.`,
-          )}
+          {`${payload.displayName} (${formatPreviewBytes(payload.byteLength)}) is not one of the supported PNG, JPEG, GIF or WebP images. Open it externally to view it.`}
         </p>
         <div className="flex items-center gap-2">
           <ActionButton label="Open externally" icon={<ExternalLink className="size-3.5" />} onClick={onExternalOpen} />

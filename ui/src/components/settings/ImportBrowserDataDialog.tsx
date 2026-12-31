@@ -15,7 +15,6 @@ import {
   type PasswordFileFormat,
 } from "../../lib/browserImport";
 import { errorDetail, plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
-import { localized, tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -34,22 +33,13 @@ const PASSWORD_FILE_SOURCE = "password-file";
 const selectClass =
   "h-8 w-full rounded-md border border-border bg-background px-2 text-[13px] text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60";
 
-const RUN_ERROR_TEXT: Record<string, string> = localized<Record<string, string>>({
-  en: {
-    "unknown-source": "That browser is no longer available. Refresh the list and pick it again.",
-    "invalid-profile": "Choose a Ferryx profile to import into.",
-    "private-profile": "Private browsing keeps nothing. Choose another profile.",
-    busy: "Another import is running.",
-    "no-data-dir": "Ferryx could not find its data folder.",
-  },
-  ko: {
-    "unknown-source": "해당 브라우저를 더 이상 찾을 수 없습니다. 목록을 새로 고친 뒤 다시 선택하세요.",
-    "invalid-profile": "가져올 대상 Ferryx 프로필을 선택하세요.",
-    "private-profile": "시크릿 브라우징에는 데이터를 저장할 수 없습니다. 다른 프로필을 선택하세요.",
-    busy: "다른 가져오기 작업이 실행 중입니다.",
-    "no-data-dir": "Ferryx 데이터 폴더를 찾지 못했습니다.",
-  },
-});
+const RUN_ERROR_TEXT: Record<string, string> = {
+  "unknown-source": "That browser is no longer available. Refresh the list and pick it again.",
+  "invalid-profile": "Choose a Ferryx profile to import into.",
+  "private-profile": "Private browsing keeps nothing. Choose another profile.",
+  busy: "Another import is running.",
+  "no-data-dir": "Ferryx could not find its data folder.",
+};
 
 const KNOWN_TYPE_ERROR_CODES = new Set([
   "not-found",
@@ -114,7 +104,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
         if (!live) return;
         setSources([]);
         setSourceId(PASSWORD_FILE_SOURCE);
-        setLoadError(importError(error, tr("Couldn't find installed browsers.", "설치된 브라우저를 찾지 못했습니다.")));
+        setLoadError(importError(error, "Couldn't find installed browsers."));
       },
     );
     return () => {
@@ -178,7 +168,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
         setResults(report.results);
       }
     } catch (error) {
-      setRunError(importError(error, tr("Couldn't import browser data.", "브라우저 데이터를 가져오지 못했습니다.")));
+      setRunError(importError(error, "Couldn't import browser data."));
     } finally {
       setRunning(false);
     }

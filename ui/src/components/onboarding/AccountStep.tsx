@@ -3,7 +3,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { adoptAccountSession } from "../../lib/accountPairing";
 import { getAccountEnrollmentStatus, type AccountEnrollmentStatus } from "../../lib/tauri";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { getConfiguredAccountOrigin, getStoredAccountSessionToken } from "../../remote/accountSession";
 import { AccountSignIn } from "../settings/AccountSignIn";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -58,7 +57,7 @@ export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.E
       if (!mountedRef.current) return;
       setPhase({
         kind: "error",
-        error: plainError(error, tr("Could not link this computer to your account.", "이 컴퓨터를 계정에 연결하지 못했습니다.")),
+        error: plainError(error, "Could not link this computer to your account."),
       });
     }
   }, [accountOrigin]);
@@ -100,18 +99,18 @@ export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.E
 
   const status =
     phase.kind === "linked"
-      ? <WizardStatus tone="success" label={tr("Linked", "연결됨")} />
+      ? <WizardStatus tone="success" label="Linked" />
       : phase.kind === "error"
-        ? <WizardStatus tone="warning" label={tr("Link failed", "연결 실패")} />
-        : <WizardStatus tone="neutral" label={phase.kind === "linking" ? tr("Linking…", "연결하는 중…") : tr("Checking…", "확인하는 중…")} />;
+        ? <WizardStatus tone="warning" label="Link failed" />
+        : <WizardStatus tone="neutral" label={phase.kind === "linking" ? "Linking…" : "Checking…"} />;
 
   return (
     <div data-testid="onboarding-account" data-phase={phase.kind} className="space-y-3">
       <WizardRowList>
         <WizardRow
           testId="onboarding-account-this-computer"
-          title={tr("This computer", "이 컴퓨터")}
-          description={tr("Linked computers show up in the worktree picker on your phone.", "연결된 컴퓨터는 휴대폰의 워크트리 선택 화면에 표시됩니다.")}
+          title="This computer"
+          description="Linked computers show up in the worktree picker on your phone."
           status={status}
         />
       </WizardRowList>
@@ -123,7 +122,7 @@ export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.E
             className="shrink-0 underline hover:text-foreground"
             onClick={() => void link()}
           >
-            {tr("Retry", "다시 시도")}
+            Retry
           </button>
         </div>
       ) : null}

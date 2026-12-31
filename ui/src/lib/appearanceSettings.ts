@@ -4,7 +4,6 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { applyAppearanceContrast } from "./appearanceContrast";
 import { isDesktopShell } from "./clientRuntime";
 import { deriveAccentRingHex, parseHexRgb, pickAccessibleForeground, type ThemeMode } from "./contrastAudit";
-import { tr } from "../mail/app/i18n/language";
 import { isSettingsRuntimeBridgeInstalled } from "./settingsRuntimeBridge";
 import { userFacingError } from "./userFacingError";
 import { APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY, APPEARANCE_SETTINGS_STORAGE_KEY } from "./storageKeys";
@@ -264,7 +263,7 @@ export function loadAppearanceSettingsState(storage: Storage | null = browserSto
         errors: [{
           path: "$",
           message: userFacingError(error, {
-            lead: tr("Couldn't read saved appearance settings.", "저장된 화면 설정을 읽지 못했습니다."),
+            lead: "Couldn't read saved appearance settings.",
           }),
         }],
       }],

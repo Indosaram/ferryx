@@ -11,17 +11,16 @@ import { useModalDialog } from "./useModalDialog";
 import { pairedMachineStatus } from "../lib/machineStatus";
 import { getPairedHostReachability, subscribePairedHostReachability } from "../lib/pairedHostReachability";
 import { plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { ErrorNote } from "./ui/ErrorNote";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 
 function unavailable(host: HostEndpoint | undefined, nativeReady: boolean): string | null {
-  if (!nativeReady) return tr("Remote computers aren't available yet. Update Ferryx on this computer and try again.", "원격 컴퓨터에 아직 연결할 수 없습니다. 이 컴퓨터의 Ferryx를 업데이트한 뒤 다시 시도하세요.");
-  if (!host) return tr("Add a computer in Settings > Remote, then choose it here.", "설정 > 원격에서 컴퓨터를 추가한 뒤 여기에서 선택하세요.");
+  if (!nativeReady) return "Remote computers aren't available yet. Update Ferryx on this computer and try again.";
+  if (!host) return "Add a computer in Settings > Remote, then choose it here.";
   // Signing in pairs every machine of the account, so an unpaired row is mid-pairing, not a
   // state the user has to register. Never point at a manual connect step that no longer exists.
-  if (host.authStatus !== "paired" || host.grantScope !== "machine") return tr("This computer is still pairing with your Ferryx account. It becomes available on its own.", "이 컴퓨터가 Ferryx 계정에 연결되는 중입니다. 잠시 후 자동으로 사용할 수 있습니다.");
-  if (!host.generation || !host.machineId) return tr("Update Ferryx on this computer and that computer, then pair it again.", "이 컴퓨터와 그 컴퓨터의 Ferryx를 업데이트한 뒤 다시 연결하세요.");
+  if (host.authStatus !== "paired" || host.grantScope !== "machine") return "This computer is still pairing with your Ferryx account. It becomes available on its own.";
+  if (!host.generation || !host.machineId) return "Update Ferryx on this computer and that computer, then pair it again.";
   const status = pairedMachineStatus({ host, nativeReady, accountEnrolled: false,
     reachability: getPairedHostReachability(host.hostId) });
   return status.primaryEnabled ? null : status.reason;
@@ -57,19 +56,19 @@ export function PairedDaemonProjectForm({ onBack, onClose, onRegistered, initial
   const hostId = initialTarget?.hostId ?? selectedHostId;
   const host = state.hosts[hostId];
   const issue = initialTarget && host?.generation !== initialTarget.generation
-    ? tr("This computer's sign-in changed. Go to Settings > Remote and check it again.", "이 컴퓨터의 연결 정보가 바뀌었습니다. 설정 > 원격에서 다시 확인하세요.")
+    ? "This computer's sign-in changed. Go to Settings > Remote and check it again."
     : unavailable(host, nativeReady);
   const key = JSON.stringify([hostId, host?.generation, issue]);
   // Remounting discards selected paths, cached listings, negotiated capabilities and pending UI adoption.
   return <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/45 p-6" role="presentation">
-    <div ref={setDialogNode} role="dialog" aria-modal="true" aria-label={tr("Add Project from Computer", "연결된 컴퓨터 프로젝트 추가")} className="w-full max-w-[480px] space-y-3 rounded-lg border border-border bg-popover p-3 shadow-elevation-4">
-      <h2 className="text-[13px] font-medium">{tr("Add Project from Computer", "컴퓨터에서 프로젝트 추가")}</h2>
-      <p className="text-xs text-muted-foreground">{tr("Browse folders on that computer without SSH. Add or manage computers in Settings > Remote.", "SSH 없이 그 컴퓨터의 폴더를 탐색합니다. 설정 > 원격에서 컴퓨터를 추가하거나 관리하세요.")}</p>
+    <div ref={setDialogNode} role="dialog" aria-modal="true" aria-label="Add Project from Computer" className="w-full max-w-[480px] space-y-3 rounded-lg border border-border bg-popover p-3 shadow-elevation-4">
+      <h2 className="text-[13px] font-medium">Add Project from Computer</h2>
+      <p className="text-xs text-muted-foreground">{"Browse folders on that computer without SSH. Add or manage computers in Settings > Remote."}</p>
       <PairedFolder key={key} host={host} issue={issue} onClose={onClose} onBack={onBack} onRegistered={onRegistered} onBusyChange={setRegistering}
-        hostSelector={(busy) => <label className="block text-xs">{tr("Paired machine", "연결된 컴퓨터")}
+        hostSelector={(busy) => <label className="block text-xs">Paired machine
           <Select value={hostId} disabled={busy || !!initialTarget} onValueChange={setHostId}>
-            <SelectTrigger aria-label={tr("Paired machine", "연결된 컴퓨터")} className="mt-1 h-8 text-xs">
-              <SelectValue placeholder={tr("Select a paired computer", "연결된 컴퓨터 선택")}>{host?.displayName ?? host?.name}</SelectValue>
+            <SelectTrigger aria-label="Paired machine" className="mt-1 h-8 text-xs">
+              <SelectValue placeholder="Select a paired computer">{host?.displayName ?? host?.name}</SelectValue>
             </SelectTrigger>
             <SelectContent container={dialogContainer}>
               {hosts.map(row => <SelectItem key={row.hostId} value={row.hostId}
@@ -104,12 +103,12 @@ function PairedFolder({ host, issue, hostSelector, onClose, onBack, onRegistered
     if (adapter) void adapter.capabilities().then(result => {
       if (!alive.current) return;
       if (!result.capabilities.includes("directoryBrowseV1") || !result.capabilities.includes("machineWorkspaceV1")) {
-        setError(tr("Update Ferryx on that computer to browse folders and add projects.", "폴더를 탐색하고 프로젝트를 추가하려면 그 컴퓨터의 Ferryx를 업데이트하세요."));
+        setError("Update Ferryx on that computer to browse folders and add projects.");
       } else {
         setDiscovery(result.capabilities.includes("repoDiscoveryV1"));
         setReady(true);
       }
-    }).catch(cause => { if (alive.current) setError(plainError(cause, tr("Couldn't reach that computer.", "그 컴퓨터에 연결하지 못했습니다."))); });
+    }).catch(cause => { if (alive.current) setError(plainError(cause, "Couldn't reach that computer.")); });
     return () => { alive.current = false; };
   }, [adapter]);
   const source = useMemo<DirectorySource | undefined>(() => adapter ? {
@@ -132,7 +131,7 @@ function PairedFolder({ host, issue, hostSelector, onClose, onBack, onRegistered
       onRegistered(project);
       onClose();
     } catch (cause) {
-      if (alive.current) setError(plainError(cause, tr("Couldn't add the project.", "프로젝트를 추가하지 못했습니다.")));
+      if (alive.current) setError(plainError(cause, "Couldn't add the project."));
     } finally { submitting.current = false; if (alive.current) setBusy(false); }
   };
   const visibleError = issue ?? error;
@@ -146,19 +145,19 @@ function PairedFolder({ host, issue, hostSelector, onClose, onBack, onRegistered
       onRegistered(project);
       onClose();
     } catch (cause) {
-      if (alive.current) setError(plainError(cause, tr("Couldn't add the project.", "프로젝트를 추가하지 못했습니다.")));
+      if (alive.current) setError(plainError(cause, "Couldn't add the project."));
     } finally { submitting.current = false; if (alive.current) setBusy(false); }
   }}>
     {hostSelector(busy)}
     {visibleError ? <ErrorNote error={visibleError} className="text-xs" /> : null}
-    {!issue && !ready && !error ? <p role="status" className="text-xs">{tr("Checking that computer…", "컴퓨터를 확인하는 중…")}</p> : null}
+    {!issue && !ready && !error ? <p role="status" className="text-xs">Checking that computer…</p> : null}
     {ready && discovery && discover ? <DiscoveredRepositoriesList discover={discover} disabled={busy} onOpen={openDiscovered} /> : null}
     {ready && source ? <RemoteDirectoryPicker source={source} disabled={busy} onSelect={select} /> : null}
     <div className="flex justify-end gap-2 border-t border-border pt-2">
-      <button type="button" disabled={busy} onClick={onBack} className="rounded border px-3 py-1 text-xs">{tr("Back", "뒤로")}</button>
-      <button type="button" disabled={busy} onClick={onClose} className="rounded border px-3 py-1 text-xs disabled:opacity-50">{tr("Cancel", "취소")}</button>
+      <button type="button" disabled={busy} onClick={onBack} className="rounded border px-3 py-1 text-xs">Back</button>
+      <button type="button" disabled={busy} onClick={onClose} className="rounded border px-3 py-1 text-xs disabled:opacity-50">Cancel</button>
       <button type="submit" data-testid="add-project-confirm-paired" disabled={busy || !ready || !path || !!issue}
-        className="rounded bg-primary px-3 py-1 text-xs text-primary-foreground disabled:opacity-50">{busy ? tr("Adding…", "추가하는 중…") : tr("Add Project", "프로젝트 추가")}</button>
+        className="rounded bg-primary px-3 py-1 text-xs text-primary-foreground disabled:opacity-50">{busy ? "Adding…" : "Add Project"}</button>
     </div>
   </form>;
 }
@@ -171,24 +170,24 @@ function DiscoveredRepositoriesList({ discover, disabled, onOpen }: {
   useEffect(() => {
     let current = true;
     void discover().then(value => { if (current) setResult(value); })
-      .catch(cause => { if (current) setFailed(plainError(cause, tr("Couldn't scan for repositories.", "저장소를 찾지 못했습니다."))); });
+      .catch(cause => { if (current) setFailed(plainError(cause, "Couldn't scan for repositories.")); });
     return () => { current = false; };
   }, [discover]);
-  return <section aria-label={tr("Discovered repositories", "발견된 저장소")} className="space-y-1">
-    <h3 className="text-xs font-medium">{tr("Discovered repositories", "발견된 저장소")}</h3>
+  return <section aria-label="Discovered repositories" className="space-y-1">
+    <h3 className="text-xs font-medium">Discovered repositories</h3>
     {failed ? <ErrorNote error={failed} className="text-xs text-muted-foreground" />
-      : !result ? <p role="status" className="text-xs text-muted-foreground">{tr("Scanning for repositories…", "저장소를 찾는 중…")}</p>
-      : result.repos.length === 0 ? <p className="text-xs text-muted-foreground">{tr(`No repositories found under ${result.path}.`, `${result.path}에서 저장소를 찾지 못했습니다.`)}</p>
+      : !result ? <p role="status" className="text-xs text-muted-foreground">Scanning for repositories…</p>
+      : result.repos.length === 0 ? <p className="text-xs text-muted-foreground">{`No repositories found under ${result.path}.`}</p>
       : <ul className="max-h-40 space-y-1 overflow-y-auto">
         {result.repos.map(repo => <li key={repo.repoRoot} data-testid="discovered-repo" className="flex items-center gap-2 rounded border border-border px-2 py-1 text-xs">
           <span className="min-w-0 flex-1 truncate" title={repo.repoRoot}>{repo.repoRoot}</span>
           {repo.branch ? <span className="shrink-0 text-muted-foreground">{repo.branch}</span> : null}
-          {repo.isLinkedWorktree ? <span className="shrink-0 rounded border border-border px-1 text-[10px]">{tr("worktree", "워크트리")}</span> : null}
+          {repo.isLinkedWorktree ? <span className="shrink-0 rounded border border-border px-1 text-[10px]">worktree</span> : null}
           <button type="button" disabled={disabled} onClick={() => onOpen(repo)} className="shrink-0 rounded border px-2 py-0.5 disabled:opacity-50">
-            {repo.registeredWorkspaceId ? tr("Open", "열기") : tr("Add & open", "추가하고 열기")}
+            {repo.registeredWorkspaceId ? "Open" : "Add & open"}
           </button>
         </li>)}
       </ul>}
-    {result?.truncated ? <p className="text-xs text-muted-foreground">{tr("Showing partial results; browse below for other folders.", "일부 결과만 표시됩니다. 다른 폴더는 아래에서 찾아보세요.")}</p> : null}
+    {result?.truncated ? <p className="text-xs text-muted-foreground">Showing partial results; browse below for other folders.</p> : null}
   </section>;
 }

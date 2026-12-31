@@ -7,7 +7,6 @@ import { browserErrorText, isRawBrowserErrorCode, logBrowserError } from "../../
 import { extractBrowserErrorCode, focusAppWebview } from "../../lib/browserTauri";
 import { readBrowserArticle, readerLinkUrl, readerViewFromRead, type BrowserReaderView as ReaderView } from "../../lib/browserReader";
 import { errorDetail, userFacingError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { ErrorNote } from "../ui/ErrorNote";
 
 type ReaderState =
@@ -46,7 +45,7 @@ export function BrowserReaderView({ browserId, pageUrl, privateTab = false, onCl
           const code = extractBrowserErrorCode(error);
           const text = isRawBrowserErrorCode(code)
             ? browserErrorText(code)
-            : userFacingError(error, { lead: tr("Couldn't read this page.", "이 페이지를 읽지 못했습니다.") });
+            : userFacingError(error, { lead: "Couldn't read this page." });
           setState({ phase: "failed", code, error: { text, detail: errorDetail(error) } });
         }
       });
@@ -110,14 +109,14 @@ export function BrowserReaderView({ browserId, pageUrl, privateTab = false, onCl
         </div>
       ) : state.phase === "failed" ? (
         <ReaderNotice
-          title={tr("Reader view could not read this page", "읽기 모드에서 이 페이지를 읽지 못했습니다")}
+          title="Reader view could not read this page"
           detail={state.error}
           code={state.code}
         >
           <button type="button" onClick={() => setAttempt((current) => current + 1)} className={SECONDARY_BUTTON}>
-            <RefreshCw className="size-3.5" /> {tr("Try again", "다시 시도")}
+            <RefreshCw className="size-3.5" /> Try again
           </button>
-          <button type="button" onClick={onClose} className={SECONDARY_BUTTON}>{tr("Back to page", "페이지로 돌아가기")}</button>
+          <button type="button" onClick={onClose} className={SECONDARY_BUTTON}>Back to page</button>
         </ReaderNotice>
       ) : state.view.kind === "article" ? (
         <ReaderArticle view={state.view} pageUrl={pageUrl} onOpenLink={onOpenLink} />

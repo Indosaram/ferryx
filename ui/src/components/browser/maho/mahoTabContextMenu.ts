@@ -1,6 +1,5 @@
 import { toast } from "sonner";
 import { toastError } from "../../../lib/toastError";
-import { tr } from "../../../mail/app/i18n/language";
 import { requestBrowserAgentAction, type BrowserAgentAttachment } from "../../../lib/browserAgentAttach";
 import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 import { copyTextToClipboard } from "../../../lib/clipboard";
@@ -189,7 +188,7 @@ export function openMahoTabContextMenu(options: OpenMahoTabContextMenuOptions): 
       } else if (id === "favorite") {
         addTabToFavorites(store, tab.browserId);
       } else if (id === "unload") {
-        void suspendMahoTab(store, tab.browserId).catch((error: unknown) => toastError(error, tr("Couldn't unload the tab.", "탭을 언로드하지 못했습니다.")));
+        void suspendMahoTab(store, tab.browserId).catch((error: unknown) => toastError(error, "Couldn't unload the tab."));
       } else if (id === "view-live-on-machine" && liveViewOffer && onViewLive) {
         onViewLive(tab.browserId, liveViewOffer);
       } else if (id.startsWith(SEND_LOGIN_PREFIX) && onSendLogin) {
@@ -205,10 +204,10 @@ export function openMahoTabContextMenu(options: OpenMahoTabContextMenuOptions): 
       } else if (id === "copy-url" && hasUrl) {
         void copyTextToClipboard(tab.url).then(
           (ok) => {
-            if (ok) toast.success(tr("Copied URL", "URL을 복사했습니다."));
-            else toast.error(tr("Couldn't copy the URL.", "URL을 복사하지 못했습니다."));
+            if (ok) toast.success("Copied URL");
+            else toast.error("Couldn't copy the URL.");
           },
-          (error: unknown) => toastError(error, tr("Couldn't copy the URL.", "URL을 복사하지 못했습니다.")),
+          (error: unknown) => toastError(error, "Couldn't copy the URL."),
         );
       } else if (id === "agent-attach") {
         requestBrowserAgentAction({ browserId: tab.browserId, action: "attach" });

@@ -47,7 +47,6 @@ import { saveAdvancedFeatures, useAdvancedFeatures } from "../../lib/advancedFea
 import { applyStarNagEnabled } from "../../lib/starNag";
 import type { CliLauncherStatus } from "../../lib/types";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 
 import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 import { Badge } from "../ui/badge";
@@ -79,7 +78,7 @@ function updateStatusMessage(status: UpdateStatus): string {
     case "downloaded":
       return `Version ${status.version} is ready to install.`;
     case "error":
-      return tr("Couldn't complete the update.", "업데이트를 완료하지 못했습니다.");
+      return "Couldn't complete the update.";
     case "idle":
       return "Ferryx is up to date.";
   }
@@ -223,7 +222,7 @@ export function SoftwareUpdateCard() {
       >
         {status.state === "error" ? (
           <ErrorNote
-            error={plainError(status.error, tr("Couldn't complete the update.", "업데이트를 완료하지 못했습니다."))}
+            error={plainError(status.error, "Couldn't complete the update.")}
             className="text-[13px] leading-5"
           />
         ) : (
@@ -238,8 +237,7 @@ export function SoftwareUpdateCard() {
           value={percent}
           aria-label="Update download progress"
           className={`mt-2 h-1.5 w-full bg-accent ${
-            isReadyToRestart ? "[&>div]:bg-status-success" : "[&>div]:bg-foreground"
-          }`}
+            isReadyToRestart ? "[&>div]:bg-status-success" : "[&>div]:bg-foreground"}`}
         />
       ) : null}
       <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -277,8 +275,7 @@ export function SoftwareUpdateCard() {
             className={`no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium transition-colors ${
               isActionable
                 ? "bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm"
-                : "border border-border text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
-            }`}
+                : "border border-border text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"}`}
           >
             <RotateCcw className="size-3" />
             {isAvailable && status.lastFailure ? "Retry Install and Relaunch" : "Install and Relaunch"}
@@ -316,7 +313,7 @@ export function CliLauncherCard() {
       setError(
         plainError(
           err,
-          tr("Couldn't check the Ferryx CLI status.", "Ferryx CLI 상태를 확인하지 못했습니다."),
+          "Couldn't check the Ferryx CLI status.",
         ),
       );
     } finally {
@@ -337,7 +334,7 @@ export function CliLauncherCard() {
       setError(
         plainError(
           err,
-          tr("Couldn't install the Ferryx CLI.", "Ferryx CLI를 설치하지 못했습니다."),
+          "Couldn't install the Ferryx CLI.",
         ),
       );
     } finally {
@@ -460,10 +457,7 @@ export function GeneralSection() {
       setSupervisorError(
         plainError(
           err,
-          tr(
-            "Couldn't update the background service setting.",
-            "백그라운드 서비스 설정을 변경하지 못했습니다.",
-          ),
+          "Couldn't update the background service setting.",
         ),
       );
     } finally {

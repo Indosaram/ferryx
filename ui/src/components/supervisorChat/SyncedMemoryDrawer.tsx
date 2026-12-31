@@ -93,7 +93,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
       setSync(result.value.sync ?? null);
       setAnsweredOn(result.value.answeredOn);
     } else if (!isSupervisorConnectionFailure(result.error)) {
-      setLoad({ kind: "error", error: plainError(result.error, tr("Couldn't load memories.", "메모리를 불러오지 못했습니다.")) });
+      setLoad({ kind: "error", error: plainError(result.error, "Couldn't load memories.") });
     }
   }, [client, filterScope, projectBinding, search, threadId]);
 
@@ -172,7 +172,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
     }
     // A refusal keeps the draft and shows a plain error with details behind "Details".
     if (isSupervisorConnectionFailure(result.error)) setLost(true);
-    else setRememberError(plainError(result.error, tr("Couldn't save that memory.", "메모리를 저장하지 못했습니다.")));
+    else setRememberError(plainError(result.error, "Couldn't save that memory."));
   };
 
   const onForget = async (memoryId: string) => {
@@ -186,7 +186,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
       return;
     }
     if (isSupervisorConnectionFailure(result.error)) setLost(true);
-    else setForgetError(plainError(result.error, tr("Couldn't forget that memory.", "메모리를 삭제하지 못했습니다.")));
+    else setForgetError(plainError(result.error, "Couldn't forget that memory."));
   };
 
   if (!open) return null;
@@ -393,8 +393,8 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
         open={open}
         onOpenChange={onOpenChange}
         title={tr("Synced memory", "동기화된 메모리")}
-        ariaLabel={tr("Synced memory", "동기화된 메모리")}
-        closeAriaLabel={tr("Close synced memory", "동기화된 메모리 닫기")}
+        ariaLabel="Synced memory"
+        closeAriaLabel="Close synced memory"
         testId="synced-memory-sheet"
         fullHeight
       >

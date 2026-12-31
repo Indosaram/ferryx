@@ -11,7 +11,6 @@ import {
 } from "../../lib/agentHistory";
 import type { PromptAction } from "../../lib/attentionTypes";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { ErrorNote } from "../ui/ErrorNote";
 import {
   PromptActionControls,
@@ -203,7 +202,7 @@ export function AttentionAskPanel({
       setAsked(query);
     } catch (caught) {
       setResult(null);
-      setError(plainError(caught, tr("Couldn't search past conversations.", "이전 대화를 검색하지 못했습니다.")));
+      setError(plainError(caught, "Couldn't search past conversations."));
     } finally {
       setBusy(false);
     }

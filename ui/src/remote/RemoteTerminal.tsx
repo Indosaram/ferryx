@@ -67,7 +67,6 @@ import {
 import { withSymbolFontFallback } from "./terminalFonts";
 import { remoteSocketTarget, SocketTicketError } from "./remoteClient";
 import { userFacingError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { TerminalImagePasteError } from "./terminalImagePaste";
 import { clipboardTextToPaste } from "../lib/clipboardPaste";
 import { parseMachineAgentStateFrame } from "./remoteSessionInventory";
@@ -707,28 +706,19 @@ function blockedReasonCopy(reason: string): string | undefined {
     case "unauthorized":
       return userFacingError({ code: "UNAUTHORIZED" });
     case "permission_denied":
-      return tr("Your computer refused access to this terminal.", "컴퓨터가 이 터미널 접근을 거부했습니다.");
+      return "Your computer refused access to this terminal.";
     case "DIRECT_ROUTE_UNAVAILABLE":
-      return tr(
-        "No direct route to this computer is known. Switch the connection to Auto or Relay to continue.",
-        "이 컴퓨터로 가는 직접 경로가 없습니다. 계속하려면 연결 방식을 자동 또는 중계로 바꾸세요.",
-      );
+      return "No direct route to this computer is known. Switch the connection to Auto or Relay to continue.";
     case "STALE_EPOCH":
       return userFacingError({ code: "STALE_EPOCH" });
     case "STALE_GENERATION":
-      return tr(
-        "This terminal's connection changed or is still recovering. Retry to reconnect. Unsent input was discarded.",
-        "터미널 연결이 바뀌었거나 복구 중입니다. 다시 시도해 연결하세요. 전송되지 않은 입력은 취소되었습니다.",
-      );
+      return "This terminal's connection changed or is still recovering. Retry to reconnect. Unsent input was discarded.";
     case "SESSION_EXPIRED":
       return userFacingError({ code: "SESSION_EXPIRED" });
     case "SESSION_OWNERSHIP_CHANGED":
       return userFacingError({ code: "SESSION_OWNERSHIP_CHANGED" });
     case "ADMISSION_CONFLICT":
-      return tr(
-        "This terminal refused the connection. Retry to request fresh access.",
-        "터미널이 연결을 거부했습니다. 다시 시도해 새로 연결하세요.",
-      );
+      return "This terminal refused the connection. Retry to request fresh access.";
     default:
       return undefined;
   }
@@ -848,18 +838,15 @@ export function terminalOutcomeCopy(
     }
     const base =
       (outcome.blockedReason ? blockedReasonCopy(outcome.blockedReason) : undefined) ??
-      tr("This terminal is blocked on your computer.", "컴퓨터에서 이 터미널이 차단되었습니다.");
+      "This terminal is blocked on your computer.";
     return base;
   }
   if (outcome.state === "affirmative_exit") {
     return outcome.exitCode == null
-      ? tr("This terminal has exited.", "이 터미널이 종료되었습니다.")
-      : tr(
-          `This terminal has exited (code ${outcome.exitCode}).`,
-          `이 터미널이 종료되었습니다 (종료 코드 ${outcome.exitCode}).`,
-        );
+      ? "This terminal has exited."
+      : `This terminal has exited (code ${outcome.exitCode}).`;
   }
-  return tr("The terminal is reconnecting.", "터미널을 다시 연결하는 중입니다.");
+  return "The terminal is reconnecting.";
 }
 
 /** The host cuts each searched row's text here (`MAX_SEARCH_ROW_CHARS`). */
@@ -1594,12 +1581,12 @@ export function RemoteTerminal({
     if (token.type === "url") {
       void openHttpUrl(token.target).then((opened) => {
         if (!opened) {
-          setLinkOpenError(tr("Could not open link.", "링크를 열지 못했습니다."));
+          setLinkOpenError("Could not open link.");
         } else {
           setLinkOpenError(null);
         }
       }).catch(() => {
-        setLinkOpenError(tr("Could not open link.", "링크를 열지 못했습니다."));
+        setLinkOpenError("Could not open link.");
       });
       return true;
     }
@@ -3621,7 +3608,7 @@ export function RemoteTerminal({
 
   /** An image goes to the host first; its path is pasted only while this pane is still shown. */
   const pasteImage = async (image: Blob, upload: (image: Blob) => Promise<string>) => {
-    setImagePasteStatus(tr("Sending the image to your computer...", "이미지를 컴퓨터로 보내는 중..."));
+    setImagePasteStatus("Sending the image to your computer...");
     try {
       const path = await upload(image);
       if (!mountedRef.current) return;
@@ -3632,7 +3619,7 @@ export function RemoteTerminal({
       setImagePasteStatus(
         error instanceof TerminalImagePasteError
           ? error.message
-          : userFacingError(error, { lead: tr("Couldn't paste that image.", "이미지를 붙여넣지 못했습니다.") }),
+          : userFacingError(error, { lead: "Couldn't paste that image." }),
       );
     }
   };
@@ -4297,10 +4284,7 @@ export function RemoteTerminal({
               <span>
                 {terminalOutcome && (terminalOutcome.state === "blocked" || terminalOutcome.state === "affirmative_exit")
                   ? terminalOutcomeCopy(terminalOutcome, canTakeOver)
-                  : tr(
-                      "Connection status is unclear. Retry to reconnect to this terminal.",
-                      "연결 상태를 확인할 수 없습니다. 다시 시도해 이 터미널에 연결하세요.",
-                    )}
+                  : "Connection status is unclear. Retry to reconnect to this terminal."}
               </span>
               {/* A shell that exited is finished: re-attaching it can only be refused, so the card offers
                   the way out (back to chat, where a new terminal starts) instead of Retry. */}

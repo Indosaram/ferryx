@@ -123,9 +123,9 @@ export function VoiceConversationButton({
   const unavailable = useLiveNow
     ? null
     : !status
-      ? tr("Checking whether this device can record…", "이 기기에서 녹음할 수 있는지 확인하는 중…")
+      ? "Checking whether this device can record…"
       : !status.available
-        ? tr("Voice isn't configured on that computer.", "그 컴퓨터에 음성이 설정되어 있지 않습니다.")
+        ? "Voice isn't configured on that computer."
         : null;
   const blocked = disabled || unavailable !== null;
 
@@ -201,7 +201,7 @@ export function VoiceConversationButton({
               setError(
                 liveVoicePlainError(
                   { code: event.code, message: event.message },
-                  tr("Live voice ran into a problem.", "실시간 음성 중 문제가 생겼습니다."),
+                  "Live voice ran into a problem.",
                 ),
               );
             }
@@ -226,7 +226,7 @@ export function VoiceConversationButton({
           setError(
             liveVoicePlainError(
               { code, message },
-              tr("Live voice ran into a problem.", "실시간 음성 중 문제가 생겼습니다."),
+              "Live voice ran into a problem.",
             ),
           );
         },
@@ -265,7 +265,7 @@ export function VoiceConversationButton({
         setPhase("reconnecting");
         return;
       }
-      setError(liveVoicePlainError(caught, tr("Couldn't start live voice.", "실시간 음성을 시작하지 못했습니다.")));
+      setError(liveVoicePlainError(caught, "Couldn't start live voice."));
       setPhase("idle");
     }
   }, [blocked, enterReconnecting, onLiveEvent, onTurn, resolvedLivePort, stopLive, threadId]);
@@ -303,7 +303,7 @@ export function VoiceConversationButton({
       const isNothingRecorded =
         code === "NOTHING_RECORDED" || (caught instanceof Error && caught.message === "nothing-recorded");
       if (mounted.current && !(isNothingRecorded && !loopActive.current)) {
-        setError(liveVoicePlainError(caught, tr("Couldn't complete the voice turn.", "음성으로 답하지 못했습니다.")));
+        setError(liveVoicePlainError(caught, "Couldn't complete the voice turn."));
       }
     } finally {
       loopActive.current = false;
@@ -328,7 +328,7 @@ export function VoiceConversationButton({
   useEffect(() => onActiveChange?.(inUse), [inUse, onActiveChange]);
   const label =
     phase === "reconnecting"
-      ? tr("Stop reconnecting", "다시 연결 중지")
+      ? "Stop reconnecting"
       : phase === "live"
         ? tr("Stop live voice", "실시간 음성 중지")
         : phase === "recording"
@@ -343,7 +343,7 @@ export function VoiceConversationButton({
   const title =
     unavailable ??
     (phase === "reconnecting"
-      ? tr("Stop reconnecting", "다시 연결 중지")
+      ? "Stop reconnecting"
       : phase === "live"
         ? tr("Stop live voice conversation", "실시간 음성 대화 중지")
         : phase === "recording"
@@ -391,7 +391,7 @@ export function VoiceConversationButton({
           {liveCaption
             ? liveCaption
             : liveProvider
-              ? tr(`${liveVoiceProviderLabel(liveProvider)} listening…`, `${liveVoiceProviderLabel(liveProvider)} 듣는 중…`)
+              ? `${liveVoiceProviderLabel(liveProvider)} listening…`
               : tr("Live listening…", "실시간으로 듣는 중…")}
         </span>
       ) : null}

@@ -1,7 +1,6 @@
 import { ChevronDown, Plus, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { supportedBrowserProfiles, useBrowserSettings } from "../../../lib/browserSettings";
-import { tr } from "../../../mail/app/i18n/language";
 import { SPACE_IDENTITY_ICONS, type BrowserStore } from "../../../state/browserStore";
 import { ErrorNote } from "../../ui/ErrorNote";
 import { DEFAULT_SPACE_PRESET_ID, SPACE_PRESETS } from "./mahoSpacePalette";
@@ -19,7 +18,7 @@ export function MahoCreateSpace({ store, onDone }: { store: BrowserStore; onDone
     <form className="maho-create-space-pane" role="dialog" aria-label="Create Space" data-maho-nonmodal="" onSubmit={(event) => {
       event.preventDefault();
       const result = store.createSpace({ name, color, icon, profileId });
-      if (!result.ok) { setError(tr("Couldn't create the Space. Enter a name and try again.", "스페이스를 만들지 못했습니다. 이름을 입력하고 다시 시도하세요.")); return; }
+      if (!result.ok) { setError("Couldn't create the Space. Enter a name and try again."); return; }
       store.setActiveSpace(result.value.id);
       onDone();
     }}>

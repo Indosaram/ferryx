@@ -5,7 +5,6 @@ import { copyTextToClipboard } from "../lib/clipboard";
 import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { revealPath, type RegisteredProject } from "../lib/tauri";
 import { toastError } from "../lib/toastError";
-import { tr } from "../mail/app/i18n/language";
 import { buildProjectRowActions } from "./sidebar/projectRowActions";
 import { fileManagerActionLabel } from "./WorktreeList";
 
@@ -59,7 +58,7 @@ export function openProjectMenu(
       else if (id === "past-conversations") actions.onOpenHistory?.();
       else if (id === "reveal" && !remote) {
         revealPath(project.repoRoot).catch((err: unknown) => {
-          toastError(err, tr("Couldn't open that folder.", "폴더를 열지 못했습니다."));
+          toastError(err, "Couldn't open that folder.");
         });
       } else if (id === "copy-path") {
         void copyTextToClipboard(project.repoRoot).then((ok) => {

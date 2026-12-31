@@ -11,7 +11,6 @@ import {
   type VaultAuditEntry,
   type VaultAuditVerification,
 } from "../../../lib/vault";
-import { tr } from "../../../mail/app/i18n/language";
 
 type VerifyState =
   | { status: "idle" }
@@ -33,7 +32,7 @@ export function VaultAuditSection() {
       },
       (failure: unknown) => {
         if (!cancelled) {
-          setError(auditError(failure, tr("Couldn't load the audit log.", "감사 기록을 불러오지 못했습니다.")));
+          setError(auditError(failure, "Couldn't load the audit log."));
         }
       },
     );
@@ -106,18 +105,15 @@ export function VaultAuditSection() {
           <p className="font-medium">{state.text}</p>
           {state.seq !== undefined ? (
             <p data-testid="vault-audit-seq" className="mt-0.5">
-              {tr(`Broke at event ${state.seq}.`, `${state.seq}번 이벤트에서 체인이 끊겼습니다.`)}
+              {`Broke at event ${state.seq}.`}
             </p>
           ) : null}
           <p className="mt-0.5">
-            {tr(
-              "Treat the audit log as untrusted and rotate affected secrets.",
-              "감사 기록을 신뢰할 수 없으므로 관련 비밀 값을 교체하세요.",
-            )}
+            Treat the audit log as untrusted and rotate affected secrets.
           </p>
           {state.detail ? (
             <details className="mt-1 text-[12px] opacity-90">
-              <summary className="w-fit cursor-pointer select-none">{tr("Details", "자세히")}</summary>
+              <summary className="w-fit cursor-pointer select-none">Details</summary>
               <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">
                 {state.detail}
               </p>
@@ -148,23 +144,14 @@ export function VaultAuditSection() {
 function verifyFailureText(code: string, failure: unknown): string {
   switch (code) {
     case "AUDIT_TAMPER":
-      return tr(
-        "The audit chain could not be verified because a record does not match.",
-        "기록이 일치하지 않아 감사 체인을 확인하지 못했습니다.",
-      );
+      return "The audit chain could not be verified because a record does not match.";
     case "BROKER_UNAVAILABLE":
-      return tr(
-        "The audit chain could not be verified because the vault service is not available right now.",
-        "지금은 보관함 서비스를 사용할 수 없어 감사 체인을 확인하지 못했습니다.",
-      );
+      return "The audit chain could not be verified because the vault service is not available right now.";
     case "VAULT_UNAVAILABLE":
-      return tr(
-        "The audit chain could not be verified because the vault needs the desktop app.",
-        "보관함에는 데스크톱 앱이 필요해 감사 체인을 확인하지 못했습니다.",
-      );
+      return "The audit chain could not be verified because the vault needs the desktop app.";
     default:
       return userFacingError(failure, {
-        lead: tr("The audit chain could not be verified.", "감사 체인을 확인하지 못했습니다."),
+        lead: "The audit chain could not be verified.",
       });
   }
 }
@@ -173,12 +160,12 @@ function auditError(failure: unknown, lead: string): PlainError {
   switch (extractVaultError(failure).code) {
     case "BROKER_UNAVAILABLE":
       return {
-        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        text: "The vault service is not available right now.",
         detail: errorDetail(failure),
       };
     case "VAULT_UNAVAILABLE":
       return {
-        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        text: "The vault needs the desktop app.",
         detail: errorDetail(failure),
       };
     default:

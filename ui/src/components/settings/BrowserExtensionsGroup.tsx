@@ -24,7 +24,6 @@ import {
 } from "../../lib/browserSettings";
 import { isStructuredIpcError } from "../../lib/tauri";
 import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { ErrorNote } from "../ui/ErrorNote";
 import { IconButton } from "../ui/IconButton";
 import { Select, SelectContent, SelectItem, SelectValue } from "../ui/select";
@@ -34,17 +33,17 @@ import { FieldSelectTrigger, MicroButton, SettingRow, SettingsGroup } from "./pr
 type ExtensionChange = { kind: "enabled"; enabled: boolean } | { kind: "pinned"; pinned: boolean } | { kind: "remove" };
 
 function failureMessage(failure: unknown): PlainError {
-  return plainError(failure, tr("Couldn't load extensions.", "확장 프로그램을 불러오지 못했습니다."));
+  return plainError(failure, "Couldn't load extensions.");
 }
 
 function changeLead(kind: ExtensionChange["kind"]): string {
   switch (kind) {
     case "enabled":
-      return tr("Couldn't update that extension.", "확장 프로그램 상태를 변경하지 못했습니다.");
+      return "Couldn't update that extension.";
     case "pinned":
-      return tr("Couldn't update toolbar pinning for that extension.", "확장 프로그램 고정 상태를 변경하지 못했습니다.");
+      return "Couldn't update toolbar pinning for that extension.";
     case "remove":
-      return tr("Couldn't remove that extension.", "확장 프로그램을 제거하지 못했습니다.");
+      return "Couldn't remove that extension.";
   }
 }
 
@@ -54,14 +53,14 @@ function changeFailure(failure: unknown, kind: ExtensionChange["kind"]): { error
     : null;
   if (reason === "cancelled") {
     return {
-      error: { text: tr("Removal was cancelled.", "제거가 취소되었습니다."), detail: errorDetail(failure) },
+      error: { text: "Removal was cancelled.", detail: errorDetail(failure) },
       reason,
     };
   }
   if (reason === "engineNotInstalled") {
     return {
       error: {
-        text: tr("Install the Chromium engine first to manage extensions.", "확장 프로그램을 관리하려면 먼저 Chromium 엔진을 설치하세요."),
+        text: "Install the Chromium engine first to manage extensions.",
         detail: errorDetail(failure),
       },
       reason,
@@ -299,7 +298,7 @@ export function BrowserExtensionsGroup() {
       setOpenError(null);
       void openBrowserExtensionPage(page, activeProfileId).catch((failure: unknown) => {
         setOpenError(
-          plainError(failure, tr("Couldn't open the extension page.", "확장 프로그램 페이지를 열지 못했습니다.")),
+          plainError(failure, "Couldn't open the extension page."),
         );
       });
     },

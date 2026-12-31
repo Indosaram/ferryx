@@ -23,7 +23,6 @@ import {
 import { cn } from "../../lib/cn";
 import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
 import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
@@ -48,10 +47,7 @@ type Pending = { readonly botId: string; readonly action: BotAction; readonly co
 function botTroubleError(trouble: { readonly code: string; readonly message: string }, lead: string): PlainError {
   if (trouble.code === "HANDOVER_PENDING") {
     return {
-      text: tr(
-        "This bot is still moving from the other computer. Keep Ferryx running until it finishes.",
-        "이 봇이 다른 컴퓨터에서 넘어오는 중입니다. 완료될 때까지 Ferryx를 계속 실행해 두세요.",
-      ),
+      text: "This bot is still moving from the other computer. Keep Ferryx running until it finishes.",
       detail: errorDetail(trouble),
     };
   }
@@ -84,22 +80,16 @@ function plain(view: BotsView): boolean {
 
 export function hostConsequence(view: BotsView, bot: SupervisorBot, here: string): string {
   const current = view.bots.find((other) => other.id === view.hostedBot && other.id !== bot.id);
-  const parts = [tr(`${bot.name} will be hosted on ${here}.`, `${bot.name} 봇을 ${here}에서 호스팅합니다.`)];
+  const parts = [`${bot.name} will be hosted on ${here}.`];
   if (current) {
     parts.push(
-      tr(
-        `${current.name} stops being hosted there and does not run there until it is hosted again.`,
-        `${current.name} 봇은 이곳에서 호스팅이 중단되며 다시 호스팅할 때까지 실행되지 않습니다.`,
-      ),
+      `${current.name} stops being hosted there and does not run there until it is hosted again.`,
     );
   }
   if (bot.holder && bot.holder.machineId !== view.machineId) {
     const runningOn = bot.holder.label || bot.holder.machineId;
     parts.push(
-      tr(
-        `${runningOn} runs it now and keeps it until it gives it up.`,
-        `지금은 ${runningOn}에서 실행 중이며 넘겨줄 때까지 유지됩니다.`,
-      ),
+      `${runningOn} runs it now and keeps it until it gives it up.`,
     );
   }
   return parts.join(" ");
@@ -178,13 +168,10 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
         aria-haspopup="dialog"
         aria-label={
           compact
-            ? tr("Supervisor bots", "수퍼바이저 봇")
-            : tr(
-                `Supervisor bot: ${shown.name}${away ? `, runs on ${away}` : ""}. Choose a bot`,
-                `수퍼바이저 봇: ${shown.name}${away ? `, ${away}에서 실행 중` : ""}. 봇 선택`,
-              )
+            ? "Supervisor bots"
+            : `Supervisor bot: ${shown.name}${away ? `, runs on ${away}` : ""}. Choose a bot`
         }
-        title={compact ? tr("Supervisor bots", "수퍼바이저 봇") : away ? `${shown.name} · ${away}` : shown.name}
+        title={compact ? "Supervisor bots" : away ? `${shown.name} · ${away}` : shown.name}
         onClick={() => {
           setBotDialog({ report: null });
           setPending(null);
@@ -208,10 +195,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
       </button>
       {view.deletedBot ? (
         <p role="status" data-testid="bot-list-notice" className="w-full text-xs text-status-warning">
-          {tr(
-            `“${view.deletedBot}” no longer exists. Showing ${shown.name}.`,
-            `“${view.deletedBot}” 봇이 더 이상 없습니다. ${shown.name} 봇을 표시합니다.`,
-          )}
+          {`“${view.deletedBot}” no longer exists. Showing ${shown.name}.`}
         </p>
       ) : unread ? (
         <SupervisorReconnecting />
@@ -219,9 +203,9 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="flex max-h-[85dvh] w-[calc(100vw-2rem)] max-w-md flex-col gap-3 overflow-hidden">
           <div className="flex flex-col gap-1 pr-6">
-            <DialogTitle>{tr("Supervisor bots", "수퍼바이저 봇")}</DialogTitle>
+            <DialogTitle>Supervisor bots</DialogTitle>
             <DialogDescription>
-              {tr("Choosing a bot shows it here. It does not move it.", "봇을 선택하면 여기에 표시되며 이동하지는 않습니다.")}
+              Choosing a bot shows it here. It does not move it.
             </DialogDescription>
           </div>
           {unread ? <SupervisorReconnecting /> : null}
@@ -236,14 +220,14 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                 ) : report.failed ? (
                   <div key={note.code} data-code={note.code}>
                     <ErrorNote
-                      error={plainError(note, tr("Couldn't complete that bot action.", "봇 작업을 완료하지 못했습니다."))}
+                      error={plainError(note, "Couldn't complete that bot action.")}
                       className="text-status-warning-on"
                     />
                   </div>
                 ) : (
                   <div key={note.code} data-code={note.code}>
                     <ErrorNote
-                      error={botTroubleError(note, tr("The bot action finished with a note.", "봇 작업에 안내 사항이 있습니다."))}
+                      error={botTroubleError(note, "The bot action finished with a note.")}
                       className="text-status-warning-on"
                     />
                   </div>
@@ -251,7 +235,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
               )}
             </div>
           ) : null}
-          <ul aria-label={tr("Supervisor bots", "수퍼바이저 봇")} className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1 scrollbar-sleek">
+          <ul aria-label="Supervisor bots" className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1 scrollbar-sleek">
             {view.bots.map((bot) => {
               const selected = bot.id === shown.id;
               const counts = work.get(bot.id);
@@ -278,46 +262,43 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                     </span>
                     {counts ? (
                       <span className="flex shrink-0 flex-wrap justify-end gap-1 pt-0.5">
-                        <CountPill count={counts.running} word={tr("running", "실행 중")} testId="bot-running-count" tone="working" />
-                        <CountPill count={counts.waiting} word={tr("waiting", "대기 중")} testId="bot-waiting-count" tone="warning" />
+                        <CountPill count={counts.running} word="running" testId="bot-running-count" tone="working" />
+                        <CountPill count={counts.waiting} word="waiting" testId="bot-waiting-count" tone="warning" />
                       </span>
                     ) : null}
                   </button>
                   {bot.warning && !isSupervisorConnectionFailure(bot.warning) ? (
                     <div data-testid="bot-warning" data-code={bot.warning.code} className="px-8 pt-1">
                       <ErrorNote
-                        error={botTroubleError(bot.warning, tr("This bot needs attention.", "이 봇을 확인하세요."))}
+                        error={botTroubleError(bot.warning, "This bot needs attention.")}
                         className="text-xs text-status-warning"
                       />
                     </div>
                   ) : null}
                   {bot.deleted && !bot.hostedHere ? null : confirming ? (
-                    <div role="group" aria-label={tr(`Confirm for ${bot.name}`, `${bot.name} 확인`)} className="flex flex-col gap-2 px-2 pt-1.5 text-xs">
+                    <div role="group" aria-label={`Confirm for ${bot.name}`} className="flex flex-col gap-2 px-2 pt-1.5 text-xs">
                       <p data-testid="bot-consequence" className="text-foreground">{confirming.consequence}</p>
                       <div className="flex flex-wrap gap-2">
                         <Button type="button" size="sm" disabled={busy} onClick={() => void run(confirming.action)} className={cn("text-xs", touch ? "h-11" : "h-7")}>
-                          {busy ? tr("Working…", "처리 중…") : tr("Continue", "계속")}
+                          {busy ? "Working…" : "Continue"}
                         </Button>
-                        {actionButton(tr("Cancel", "취소"), tr(`Cancel for ${bot.name}`, `${bot.name} 취소`), () => setPending(null))}
+                        {actionButton("Cancel", `Cancel for ${bot.name}`, () => setPending(null))}
                       </div>
                     </div>
                   ) : (
                     <div className="flex flex-wrap items-center gap-2 pl-8 pr-2 pt-1">
                       {bot.hostedHere
-                        ? actionButton(tr("Stop hosting", "호스팅 중지"), tr(`Stop hosting ${bot.name}`, `${bot.name} 호스팅 중지`), () => {
+                        ? actionButton("Stop hosting", `Stop hosting ${bot.name}`, () => {
                             setMoving(null);
                             setPending({
                               botId: bot.id,
                               action: { action: "unhost", supervisorId: bot.id },
-                              consequence: tr(
-                                `No bot will be hosted on ${here}. ${bot.name} does not run there until it is hosted again.`,
-                                `${here}에서 어떤 봇도 호스팅하지 않습니다. ${bot.name} 봇은 다시 호스팅할 때까지 여기에서 실행되지 않습니다.`,
-                              ),
+                              consequence: `No bot will be hosted on ${here}. ${bot.name} does not run there until it is hosted again.`,
                             });
                           })
                         : actionButton(
-                            touch ? tr(`Host on ${here}`, `${here}에서 호스팅`) : tr("Host here", "여기서 호스팅"),
-                            tr(`Host ${bot.name} on ${here}`, `${here}에서 ${bot.name} 호스팅`),
+                            touch ? `Host on ${here}` : "Host here",
+                            `Host ${bot.name} on ${here}`,
                             () => {
                               setMoving(null);
                               setPending({ botId: bot.id, action: { action: "host", supervisorId: bot.id }, consequence: hostConsequence(view, bot, here) });
@@ -326,10 +307,10 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                       {!registry && targets.length > 0 ? (
                         moving === bot.id ? (
                           <label className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted-foreground">
-                            {tr("Move to", "이동 대상")}
+                            Move to
                             <select
                               autoFocus
-                              aria-label={tr(`Move ${bot.name} to`, `${bot.name} 이동 대상`)}
+                              aria-label={`Move ${bot.name} to`}
                               defaultValue=""
                               onChange={(event) => {
                                 const to = targets.find((machine) => machine.id === event.target.value);
@@ -337,16 +318,13 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                                 setPending({
                                   botId: bot.id,
                                   action: { action: "move", supervisorId: bot.id, to: to.id },
-                                  consequence: tr(
-                                    `${bot.name} moves to ${to.label}. If ${to.label} hosts another bot, it stops hosting that one.`,
-                                    `${bot.name} 봇을 ${to.label}(으)로 옮깁니다. ${to.label}에서 다른 봇을 호스팅 중이면 해당 봇의 호스팅이 중단됩니다.`,
-                                  ),
+                                  consequence: `${bot.name} moves to ${to.label}. If ${to.label} hosts another bot, it stops hosting that one.`,
                                 });
                               }}
                               className={cn("min-w-0 flex-1 rounded-md border border-border bg-popover px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", touch ? "h-11" : "h-7")}
                             >
                               <option value="" disabled>
-                                {tr("Choose a machine", "컴퓨터 선택")}
+                                Choose a machine
                               </option>
                               {targets.map((machine) => (
                                 <option key={machine.id} value={machine.id}>
@@ -356,7 +334,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                             </select>
                           </label>
                         ) : (
-                          actionButton(tr("Move…", "이동…"), tr(`Move ${bot.name}`, `${bot.name} 이동`), () => setMoving(bot.id))
+                          actionButton("Move…", `Move ${bot.name}`, () => setMoving(bot.id))
                         )
                       ) : null}
                     </div>
@@ -376,12 +354,12 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
               <Input
                 value={name}
                 onChange={(event) => setName(event.target.value)}
-                aria-label={tr("Name of the new bot", "새 봇 이름")}
-                placeholder={tr("New bot name", "새 봇 이름")}
+                aria-label="Name of the new bot"
+                placeholder="New bot name"
                 className={cn("min-w-0 flex-1 text-xs", touch ? "h-11" : "h-8")}
               />
               <Button type="submit" size="sm" variant="secondary" disabled={busy} className={cn("text-xs", touch ? "h-11" : "h-8")}>
-                {tr("Create", "만들기")}
+                Create
               </Button>
             </form>
           )}

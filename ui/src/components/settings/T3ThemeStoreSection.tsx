@@ -13,7 +13,6 @@ import type { ThemeDocumentV1 } from "../../lib/themeDocument";
 import { clearThemeDraftPreview, setThemeDraftPreview } from "../../lib/appearanceSettings";
 import { resolveDocumentRoles } from "../../lib/themePalettes";
 import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { ThemePreviewCircles } from "./ThemePreviewCircles";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -24,26 +23,17 @@ function describeStoreLoadError(err: T3StoreError): PlainError {
   switch (err.code) {
     case "network":
       return {
-        text: tr(
-          "Could not reach the t3code theme store. Check your connection and try again.",
-          "t3code 테마 스토어에 연결하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
-        ),
+        text: "Could not reach the t3code theme store. Check your connection and try again.",
         detail,
       };
     case "http":
       return {
-        text: tr(
-          "Couldn't load the t3code theme store right now. Try again in a moment.",
-          "지금은 t3code 테마 스토어를 불러오지 못했습니다. 잠시 후 다시 시도하세요.",
-        ),
+        text: "Couldn't load the t3code theme store right now. Try again in a moment.",
         detail,
       };
     case "empty":
       return {
-        text: tr(
-          "No themes could be loaded from the t3code theme store.",
-          "t3code 테마 스토어에서 불러올 수 있는 테마가 없습니다.",
-        ),
+        text: "No themes could be loaded from the t3code theme store.",
         detail,
       };
   }
@@ -92,7 +82,7 @@ export function T3ThemeStoreSection({
         setMessage(`Loaded ${result.themes.length} themes; ${result.skipped} could not be imported.`);
       }
     } catch (err) {
-      setError(plainError(err, tr("Couldn't load the t3code theme store.", "t3code 테마 스토어를 불러오지 못했습니다.")));
+      setError(plainError(err, "Couldn't load the t3code theme store."));
     } finally {
       setLoading(false);
     }
@@ -102,7 +92,7 @@ export function T3ThemeStoreSection({
     setError(null);
     const confirmed = onInstallThemes([theme.doc]);
     if (confirmed === false) {
-      setError(tr(`Could not install ${theme.name}.`, `${theme.name} 테마를 설치하지 못했습니다.`));
+      setError(`Could not install ${theme.name}.`);
       return;
     }
     setMessage(`Installed ${theme.name}.`);
@@ -112,10 +102,7 @@ export function T3ThemeStoreSection({
         setInstallingId((current) => (current === theme.id ? null : current));
         if (!bgResult.ok) {
           setError({
-            text: tr(
-              `Installed ${theme.name}, but its wallpaper couldn't be saved.`,
-              `${theme.name} 테마를 설치했지만 배경 이미지를 저장하지 못했습니다.`,
-            ),
+            text: `Installed ${theme.name}, but its wallpaper couldn't be saved.`,
             detail: errorDetail(bgResult),
           });
         }

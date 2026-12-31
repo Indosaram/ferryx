@@ -7,7 +7,6 @@ import type { OnboardingStepId } from "../../lib/onboarding";
 import type { SetupProject } from "../../lib/supervisorSetupModel";
 import type { RegisteredProject } from "../../lib/tauri";
 import type { CliLauncherStatus, Worktree } from "../../lib/types";
-import { localized, tr } from "../../mail/app/i18n/language";
 import type { WorktreeAgentLaunch } from "../ProjectDialogs";
 import { Button } from "../ui/button";
 import { IconButton } from "../ui/IconButton";
@@ -46,55 +45,29 @@ export type WelcomeWizardProps = {
   onCliInstalled?: (status: CliLauncherStatus) => void;
 };
 
-const STEP_TITLES: Record<OnboardingStepId, string> = localized({
-  en: {
-    account: "Sign in",
-    intro: "Welcome",
-    features: "Features",
-    agents: "Agents",
-    cli: "Command line",
-    project: "First project",
-    supervisor: "Supervisor",
-    try: "First worktree",
-    phone: "Phone",
-  },
-  ko: {
-    account: "로그인",
-    intro: "시작",
-    features: "기능",
-    agents: "에이전트",
-    cli: "명령줄",
-    project: "첫 프로젝트",
-    supervisor: "수퍼바이저",
-    try: "첫 워크트리",
-    phone: "휴대폰",
-  },
-});
+const STEP_TITLES: Record<OnboardingStepId, string> = {
+  account: "Sign in",
+  intro: "Welcome",
+  features: "Features",
+  agents: "Agents",
+  cli: "Command line",
+  project: "First project",
+  supervisor: "Supervisor",
+  try: "First worktree",
+  phone: "Phone",
+};
 
-const STEP_HEADINGS: Record<OnboardingStepId, string> = localized({
-  en: {
-    account: "Sign in to Ferryx",
-    intro: "Set up Ferryx",
-    features: "What Ferryx does",
-    agents: "Choose your default agent",
-    cli: "Install the command-line tool",
-    project: "Open your first project",
-    supervisor: "Let the supervisor run your work",
-    try: "Try your first worktree",
-    phone: "Connect your phone",
-  },
-  ko: {
-    account: "Ferryx에 로그인",
-    intro: "Ferryx 설정",
-    features: "Ferryx의 주요 기능",
-    agents: "기본 에이전트 선택",
-    cli: "명령줄 도구 설치",
-    project: "첫 프로젝트 열기",
-    supervisor: "수퍼바이저가 작업을 처리하도록 설정",
-    try: "첫 워크트리 사용해 보기",
-    phone: "휴대폰 연결",
-  },
-});
+const STEP_HEADINGS: Record<OnboardingStepId, string> = {
+  account: "Sign in to Ferryx",
+  intro: "Set up Ferryx",
+  features: "What Ferryx does",
+  agents: "Choose your default agent",
+  cli: "Install the command-line tool",
+  project: "Open your first project",
+  supervisor: "Let the supervisor run your work",
+  try: "Try your first worktree",
+  phone: "Connect your phone",
+};
 
 function clampStepIndex(index: number, total: number): number {
   if (total <= 0) return 0;
@@ -242,47 +215,23 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
   const getLedeText = (step: OnboardingStepId): string => {
     switch (step) {
       case "account":
-        return tr(
-          "Optional. Sign in with your email and this computer is linked to your account, so you can open its worktrees from your phone.",
-          "선택 사항입니다. 이메일로 로그인하면 이 컴퓨터가 계정에 연결되어 휴대폰에서 워크트리를 열 수 있습니다.",
-        );
+        return "Optional. Sign in with your email and this computer is linked to your account, so you can open its worktrees from your phone.";
       case "intro":
-        return tr(
-          "A short tour and setup. Signing in comes last and is optional.",
-          "간단한 안내와 초기 설정입니다. 로그인은 마지막 단계이며 선택 사항입니다.",
-        );
+        return "A short tour and setup. Signing in comes last and is optional.";
       case "features":
-        return tr("The parts you'll use every day.", "매일 사용하게 될 핵심 기능입니다.");
+        return "The parts you'll use every day.";
       case "agents":
-        return tr(
-          "New agent tabs start with this one. You can switch per tab, or change it later in Settings > Agents.",
-          "새 에이전트 탭은 선택한 에이전트로 시작됩니다. 탭마다 바꾸거나 나중에 설정 > 에이전트에서 변경할 수 있습니다.",
-        );
+        return "New agent tabs start with this one. You can switch per tab, or change it later in Settings > Agents.";
       case "cli":
-        return tr(
-          "Optional. Use ferryx from any terminal. You can also install it later in Settings > General.",
-          "선택 사항입니다. 어느 터미널에서나 ferryx를 사용할 수 있습니다. 나중에 설정 > 일반에서도 설치할 수 있습니다.",
-        );
+        return "Optional. Use ferryx from any terminal. You can also install it later in Settings > General.";
       case "project":
-        return tr(
-          "Start with a folder on this computer. You can also connect SSH or paired machines from the dialog.",
-          "이 컴퓨터의 폴더로 시작하세요. 대화상자에서 SSH나 페어링된 컴퓨터도 연결할 수 있습니다.",
-        );
+        return "Start with a folder on this computer. You can also connect SSH or paired machines from the dialog.";
       case "supervisor":
-        return tr(
-          "Optional. Turn it on once and it picks up requests, runs them in your projects, and checks in when it needs you.",
-          "선택 사항입니다. 한 번 켜 두면 요청을 받아 프로젝트에서 실행하고 확인이 필요할 때 알려줍니다.",
-        );
+        return "Optional. Turn it on once and it picks up requests, runs them in your projects, and checks in when it needs you.";
       case "try":
-        return tr(
-          "Optional. A worktree is an isolated checkout of your project with its own branch and agent tab.",
-          "선택 사항입니다. 워크트리는 별도의 브랜치와 에이전트 탭을 가진 독립된 프로젝트 작업 공간입니다.",
-        );
+        return "Optional. A worktree is an isolated checkout of your project with its own branch and agent tab.";
       case "phone":
-        return tr(
-          "Optional. Pair your phone to follow and answer agents away from your desk.",
-          "선택 사항입니다. 휴대폰을 페어링하면 자리를 비운 동안에도 에이전트를 확인하고 응답할 수 있습니다.",
-        );
+        return "Optional. Pair your phone to follow and answer agents away from your desk.";
     }
   };
 
@@ -372,7 +321,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-label={tr("Welcome to Ferryx", "Ferryx 시작하기")}
+        aria-label="Welcome to Ferryx"
         className="flex w-full max-w-3xl max-h-[min(40rem,90vh)] overflow-hidden rounded-lg border border-border bg-card shadow-lg sm:grid sm:grid-cols-[13rem_1fr] sm:grid-rows-[minmax(0,1fr)]"
       >
         <div className="hidden sm:flex min-h-0 flex-col border-r border-border bg-background/40 p-4">
@@ -380,10 +329,10 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
             <span className="text-[13px] font-semibold text-foreground">
               Ferryx
             </span>
-            <span className="text-[11px] text-muted-foreground">{tr("Setup", "설정")}</span>
+            <span className="text-[11px] text-muted-foreground">Setup</span>
           </div>
 
-          <ol aria-label={tr("Setup steps", "설정 단계")} className="space-y-1">
+          <ol aria-label="Setup steps" className="space-y-1">
             {steps.map((stepId, index) => {
               const isCurrent = index === currentStepIndex;
               const isDone =
@@ -427,7 +376,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
           </ol>
 
           <p className="mt-auto pt-4 text-[11px] text-muted-foreground">
-            {tr("You can reopen this from Settings > Permissions.", "설정 > 권한에서 언제든 다시 열 수 있습니다.")}
+            {"You can reopen this from Settings > Permissions."}
           </p>
         </div>
 
@@ -442,7 +391,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
                   data-testid="onboarding-step-indicator"
                   className="text-[11px] font-medium text-muted-foreground"
                 >
-                  {tr(`Step ${currentStepIndex + 1} of ${steps.length}`, `${steps.length}단계 중 ${currentStepIndex + 1}단계`)}
+                  {`Step ${currentStepIndex + 1} of ${steps.length}`}
                 </span>
               </div>
 
@@ -460,7 +409,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
             </div>
 
             <IconButton
-              label={tr("Remind me later", "나중에 알림")}
+              label="Remind me later"
               data-testid="onboarding-remind-later"
               onClick={onRemindLater}
               size="sm"
@@ -485,7 +434,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
               onClick={onSkip}
               className="text-muted-foreground hover:text-foreground"
             >
-              {tr("Skip setup", "설정 건너뛰기")}
+              Skip setup
             </Button>
 
             <div className="flex items-center gap-2">
@@ -497,7 +446,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
                   disabled={tryBusy}
                   onClick={handleBack}
                 >
-                  {tr("Back", "이전")}
+                  Back
                 </Button>
               ) : null}
 
@@ -510,10 +459,10 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
                   className="min-w-24"
                 >
                   {finishingWithoutAccount
-                    ? tr("Finish without signing in", "로그인하지 않고 완료")
+                    ? "Finish without signing in"
                     : skippingOptional
-                      ? tr("Skip", "건너뛰기")
-                      : tr("Done", "완료")}
+                      ? "Skip"
+                      : "Done"}
                 </Button>
               ) : (
                 <Button
@@ -523,7 +472,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
                   onClick={handleNext}
                   className="min-w-24"
                 >
-                  {skippingOptional ? tr("Skip", "건너뛰기") : tr("Continue", "계속")}
+                  {skippingOptional ? "Skip" : "Continue"}
                 </Button>
               )}
             </div>

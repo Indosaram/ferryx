@@ -25,7 +25,6 @@ import {
 } from "./SshTunnelsEditor";
 import { describeTunnelFailure } from "./tunnelPresentation";
 import { errorDetail, plainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 
 /** The `IpcErrorCode` Todo 8 answers with when the daemon never advertised `sshTunnelV1`. */
 export const UNSUPPORTED_CAPABILITY_CODE = "UNSUPPORTED_CAPABILITY";
@@ -130,7 +129,7 @@ export function useHostTunnels({ capabilities, active, source }: {
       .catch((failure: unknown) => {
         if (!mountedRef.current || requestId !== requestRef.current) return;
         const bridge = toSshTunnelBridgeError(failure, "Failed to read SSH tunnels.");
-        const plain = plainError(bridge, tr("Couldn't read SSH tunnels.", "SSH 터널을 불러오지 못했습니다."));
+        const plain = plainError(bridge, "Couldn't read SSH tunnels.");
         setError({ code: bridge.code, reason: bridge.reason, message: plain.text, detail: plain.detail });
       })
       .finally(() => {
@@ -174,7 +173,7 @@ export function useHostTunnels({ capabilities, active, source }: {
         // A daemon that advertises but is failing still owns the section: show the typed error
         // rather than pretending the feature is missing.
         setProbed([SSH_TUNNEL_CAPABILITY]);
-        const plain = plainError(bridge, tr("Couldn't read SSH tunnels.", "SSH 터널을 불러오지 못했습니다."));
+        const plain = plainError(bridge, "Couldn't read SSH tunnels.");
         setError({ code: bridge.code, reason: bridge.reason, message: plain.text, detail: plain.detail });
       });
   }, [active, known, probed, sourced]);
@@ -218,12 +217,12 @@ export function useHostTunnels({ capabilities, active, source }: {
           // typed reason and offer the overwrite, never a generic message.
           if (bridge.reason === TUNNEL_STORE_CONFLICT_REASON || bridge.reason === TUNNEL_REVISION_REQUIRED_REASON) {
             const message = bridge.reason === TUNNEL_STORE_CONFLICT_REASON
-              ? tr("Tunnel definitions changed since you opened this view.", "이 화면을 연 이후 터널 설정이 변경되었습니다.")
-              : tr("Tunnel definitions need to be refreshed before saving.", "저장하기 전에 터널 설정을 새로고침해야 합니다.");
+              ? "Tunnel definitions changed since you opened this view."
+              : "Tunnel definitions need to be refreshed before saving.";
             setConflict({ reason: bridge.reason, message, expectedRevision });
             return;
           }
-          const plain = plainError(bridge, tr("Couldn't save SSH tunnels.", "SSH 터널을 저장하지 못했습니다."));
+          const plain = plainError(bridge, "Couldn't save SSH tunnels.");
           setError({ code: bridge.code, reason: bridge.reason, message: plain.text, detail: plain.detail });
         }
       });
@@ -259,7 +258,7 @@ export function useHostTunnels({ capabilities, active, source }: {
               detail: errorDetail(bridge),
             });
           } else {
-            const plain = plainError(bridge, tr("Couldn't start the SSH tunnel.", "SSH 터널을 시작하지 못했습니다."));
+            const plain = plainError(bridge, "Couldn't start the SSH tunnel.");
             setError({ code: bridge.code, reason: bridge.reason, message: plain.text, detail: plain.detail });
           }
         }
@@ -279,7 +278,7 @@ export function useHostTunnels({ capabilities, active, source }: {
         } catch (failure: unknown) {
           if (!mountedRef.current) return;
           const bridge = toSshTunnelBridgeError(failure, "Failed to stop the SSH tunnel.");
-          const plain = plainError(bridge, tr("Couldn't stop the SSH tunnel.", "SSH 터널을 중지하지 못했습니다."));
+          const plain = plainError(bridge, "Couldn't stop the SSH tunnel.");
           setError({ code: bridge.code, reason: bridge.reason, message: plain.text, detail: plain.detail });
         }
       });
@@ -298,7 +297,7 @@ export function useHostTunnels({ capabilities, active, source }: {
       } catch (failure: unknown) {
         if (!mountedRef.current) return;
         const bridge = toSshTunnelBridgeError(failure, "Failed to reset the SSH tunnel store.");
-        const plain = plainError(bridge, tr("Couldn't reset the SSH tunnel store.", "SSH 터널 저장소를 초기화하지 못했습니다."));
+        const plain = plainError(bridge, "Couldn't reset the SSH tunnel store.");
         setError({ code: bridge.code, reason: bridge.reason, message: plain.text, detail: plain.detail });
       }
     });

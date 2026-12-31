@@ -38,7 +38,6 @@ import {
 } from "../../lib/fileOpenTargets";
 import type { BrowserSessionSummary } from "../../lib/types";
 import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -80,11 +79,11 @@ function cookieImportError(error: unknown): PlainError {
   const code = extractBrowserErrorCode(error);
   if (code === "BROWSER_COOKIE_IMPORT_FAILED") {
     return {
-      text: tr("Cookies could not be imported.", "쿠키를 가져오지 못했습니다."),
+      text: "Cookies could not be imported.",
       detail: errorDetail(error),
     };
   }
-  return toBrowserPlainError(error, tr("Couldn't import cookies.", "쿠키를 가져오지 못했습니다."));
+  return toBrowserPlainError(error, "Couldn't import cookies.");
 }
 
 export function BrowserSection() {
@@ -135,7 +134,7 @@ export function BrowserSection() {
   useEffect(() => {
     void trackAction(
       "List browser tabs",
-      tr("Couldn't list browser tabs.", "브라우저 탭 목록을 불러오지 못했습니다."),
+      "Couldn't list browser tabs.",
       async () => {
         setActiveBrowsers(await listBrowsers());
       },
@@ -149,7 +148,7 @@ export function BrowserSection() {
       // must be visible instead of assumed.
       await trackAction(
         "Apply default zoom",
-        tr("Couldn't apply the default zoom.", "기본 확대/축소 비율을 적용하지 못했습니다."),
+        "Couldn't apply the default zoom.",
         async () => {
           const list = await listBrowsers();
           setActiveBrowsers(list);
@@ -170,7 +169,7 @@ export function BrowserSection() {
       setHomeError(
         error instanceof Error && error.message.trim()
           ? error.message.trim()
-          : tr("Enter a valid http(s) URL.", "올바른 http(s) URL을 입력하세요."),
+          : "Enter a valid http(s) URL.",
       );
     }
   };
@@ -205,7 +204,7 @@ export function BrowserSection() {
     });
     void trackAction(
       `Delete profile data (${profileId})`,
-      tr(`Couldn't delete profile data (${profileId}).`, `프로필 데이터(${profileId})를 삭제하지 못했습니다.`),
+      `Couldn't delete profile data (${profileId}).`,
       async () => {
       try {
         // Delete disk data FIRST so a failure never prematurely tombstones the profile in the
@@ -349,10 +348,7 @@ export function BrowserSection() {
                     setTabActionError(
                       toBrowserPlainError(
                         error,
-                        tr(
-                          "Settings were reset, but the default zoom could not be applied to every open tab.",
-                          "설정은 초기화되었지만 열려 있는 모든 탭에 기본 확대/축소 비율을 적용하지 못했습니다.",
-                        ),
+                        "Settings were reset, but the default zoom could not be applied to every open tab.",
                       ),
                     );
                   }
@@ -453,7 +449,7 @@ export function BrowserSection() {
                 if (!checked) {
                   void trackAction(
                     "Clear browsing history",
-                    tr("Couldn't clear browsing history.", "방문 기록을 삭제하지 못했습니다."),
+                    "Couldn't clear browsing history.",
                     clearAllBrowserHistory,
                   );
                 }
@@ -840,7 +836,7 @@ export function BrowserSection() {
                           ...prev,
                           [browser.browserId]: toBrowserPlainError(
                             error,
-                            tr("Couldn't focus that browser tab.", "브라우저 탭으로 전환하지 못했습니다."),
+                            "Couldn't focus that browser tab.",
                           ),
                         }));
                       });

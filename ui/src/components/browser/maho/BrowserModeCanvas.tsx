@@ -47,7 +47,6 @@ import {
 import type { HostEndpoint } from "../../../state/remoteHostStore";
 import { browserErrorText } from "../../../lib/browserErrorText";
 import { plainError, type PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import { ErrorNote } from "../../ui/ErrorNote";
 import { isPrivateBrowserProfileId, PRIVATE_BROWSER_PROFILE } from "../../../lib/browserSettings";
 import { useShortcutOverrides, useShortcutPreset } from "../../../lib/shortcutOverrides";
@@ -536,11 +535,11 @@ export function BrowserModeCanvas({
           }
           if (!canvasMountedRef.current) return;
           if (status.state !== "installed") {
-            setCefInstallError(tr("The Chromium (CEF) browser engine could not be installed.", "Chromium (CEF) 브라우저 엔진을 설치하지 못했습니다."));
+            setCefInstallError("The Chromium (CEF) browser engine could not be installed.");
             return;
           }
           if (status.inactive) {
-            setCefInstallError(tr("Chromium (CEF) is installed but unavailable in this session. Check Settings > Browser.", "Chromium (CEF)이 설치되어 있지만 이 세션에서 사용할 수 없습니다. 설정 > 브라우저를 확인하세요."));
+            setCefInstallError("Chromium (CEF) is installed but unavailable in this session. Check Settings > Browser.");
             return;
           }
           onRetrySession?.(browserId);
@@ -548,7 +547,7 @@ export function BrowserModeCanvas({
         .catch((error: unknown) => {
           if (!canvasMountedRef.current) return;
           setCefInstallError(
-            plainError(error, tr("Couldn't install the Chromium (CEF) browser engine.", "Chromium (CEF) 브라우저 엔진을 설치하지 못했습니다.")),
+            plainError(error, "Couldn't install the Chromium (CEF) browser engine."),
           );
         })
         .finally(() => {

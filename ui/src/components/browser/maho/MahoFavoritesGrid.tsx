@@ -26,7 +26,6 @@ import {
 } from "../../../state/browserStore";
 import { activateMahoTab, closeMahoTabFromRow, displayHost, displayUrl, mahoDragId, moveTabToToday, tabErrorText } from "./mahoBrowserTabActions";
 import { toastError } from "../../../lib/toastError";
-import { tr } from "../../../mail/app/i18n/language";
 import { openMahoTabContextMenu, type SyncedTabActions } from "./mahoTabContextMenu";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 
@@ -124,7 +123,7 @@ function FavoriteTile({
             onViewLiveOnMachine: handleViewLive,
           }
         : undefined,
-    }).catch((error: unknown) => toastError(error, tr("Couldn't open the tab menu.", "탭 메뉴를 열지 못했습니다.")));
+    }).catch((error: unknown) => toastError(error, "Couldn't open the tab menu."));
   };
   return (
     <div
@@ -234,7 +233,7 @@ export function MahoFavoritesGrid({
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "favorite" }) });
 
   const activate = (browserId: string) => {
-    void activateMahoTab(store, browserId, onActivateTab).catch((error: unknown) => toastError(error, tr("Couldn't restore the tab.", "탭을 복원하지 못했습니다.")));
+    void activateMahoTab(store, browserId, onActivateTab).catch((error: unknown) => toastError(error, "Couldn't restore the tab."));
   };
 
   return (

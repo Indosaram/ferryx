@@ -6,7 +6,6 @@ import {
   type DefaultBrowserStatus,
 } from "../../lib/browserTauri";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { ErrorNote } from "../ui/ErrorNote";
 import { MicroButton, SettingRow, SettingsGroup } from "./primitives";
 
@@ -31,7 +30,7 @@ export function DefaultBrowserGroup() {
 
   const refresh = useCallback(() => {
     return getDefaultBrowserStatus().then(setStatus, (failure: unknown) =>
-      setError(plainError(failure, tr("Couldn't check the default browser.", "기본 브라우저 상태를 확인하지 못했습니다."))),
+      setError(plainError(failure, "Couldn't check the default browser.")),
     );
   }, []);
 
@@ -43,7 +42,7 @@ export function DefaultBrowserGroup() {
       },
       (failure: unknown) => {
         if (!cancelled) {
-          setError(plainError(failure, tr("Couldn't check the default browser.", "기본 브라우저 상태를 확인하지 못했습니다.")));
+          setError(plainError(failure, "Couldn't check the default browser."));
         }
       },
     );
@@ -65,7 +64,7 @@ export function DefaultBrowserGroup() {
         }
         return refresh();
       }, (failure: unknown) =>
-        setError(plainError(failure, tr("Couldn't make Ferryx the default browser.", "Ferryx를 기본 브라우저로 설정하지 못했습니다."))),
+        setError(plainError(failure, "Couldn't make Ferryx the default browser.")),
       )
       .finally(() => setBusy(false));
   };

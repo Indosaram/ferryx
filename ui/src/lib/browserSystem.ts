@@ -3,7 +3,6 @@ import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { BROWSER_SETTINGS_EVENT, loadBrowserSettings, normalizeBrowserSettings, type BrowserSettingsState } from "./browserSettings";
-import { tr } from "../mail/app/i18n/language";
 
 export const BROWSER_FIND_RESULT_EVENT = "browser_find_result";
 export const BROWSER_PDF_SAVED_EVENT = "browser_pdf_saved";
@@ -87,14 +86,14 @@ export function onBrowserPdfSaved(listener: (payload: BrowserPdfSavedPayload) =>
 export function downloadFailureLabel(failure: string | null | undefined, _error?: string | null | undefined): string {
   switch (failure) {
     case "diskFull":
-      return tr("Disk full", "디스크 공간 부족");
+      return "Disk full";
     case "accessDenied":
-      return tr("Folder not writable", "폴더에 쓸 수 없음");
+      return "Folder not writable";
     case "network":
-      return tr("Network error", "네트워크 오류");
+      return "Network error";
     case "server":
-      return tr("Server refused", "서버에서 거부함");
+      return "Server refused";
     default:
-      return tr("Failed", "실패");
+      return "Failed";
   }
 }

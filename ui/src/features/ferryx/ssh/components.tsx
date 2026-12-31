@@ -1,6 +1,5 @@
 import type { RunTarget } from "../../../lib/scopedContracts";
 import { plainError, type PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import { useId, useState } from "react";
 import { validateHost, type HostConfig } from "./model";
 import { Button } from "../../../components/ui/button";
@@ -15,7 +14,7 @@ export function RunOn({ value = { kind: "local" }, hosts, immutable, onChange }:
     case "pairedDaemon":
       return <div className="space-y-1 text-sm">
         <Button disabled aria-label="Run on" data-testid="run-on" data-host-id={value.hostId} data-target-kind={value.kind}>
-          {tr(`Paired computer: ${value.hostId} (unavailable here)`, `연결된 컴퓨터: ${value.hostId} (여기서는 사용할 수 없음)`)}
+          {`Paired computer: ${value.hostId} (unavailable here)`}
         </Button>
       </div>;
     case "local": hostId = undefined; break;
@@ -57,7 +56,7 @@ export function HostSettings({ initial, save, test, remove }: HostSettingsProps)
       if (action === "test") {
         const result = await test(host);
         if (result.protocol !== 1 || result.hostId !== host.id) {
-          setError(tr("That computer's identity didn't match this host.", "그 컴퓨터의 신원이 이 호스트와 일치하지 않습니다."));
+          setError("That computer's identity didn't match this host.");
           return;
         }
         setStatus("Connected to the configured host.");
@@ -66,10 +65,10 @@ export function HostSettings({ initial, save, test, remove }: HostSettingsProps)
       else { await remove?.(host.id); setStatus("Host removed. Remote processes remain running."); }
     } catch (caught) {
       const lead = action === "test"
-        ? tr("Couldn't connect to this SSH host.", "이 SSH 호스트에 연결하지 못했습니다.")
+        ? "Couldn't connect to this SSH host."
         : action === "save"
-          ? tr("Couldn't save this SSH host.", "이 SSH 호스트를 저장하지 못했습니다.")
-          : tr("Couldn't remove this SSH host.", "이 SSH 호스트를 삭제하지 못했습니다.");
+          ? "Couldn't save this SSH host."
+          : "Couldn't remove this SSH host.";
       setError(plainError(caught, lead));
     }
     finally { setBusy(false); }
@@ -92,5 +91,5 @@ export function HostSettings({ initial, save, test, remove }: HostSettingsProps)
 
 export function RemoteReconnect({ reconnect }: { reconnect: () => Promise<void> }) {
   const [busy, setBusy] = useState(false); const [error, setError] = useState<PlainError | null>(null);
-  return <div><Button data-testid="remote-reconnect" disabled={busy} onClick={async () => { setBusy(true); setError(null); try { await reconnect(); } catch (e) { setError(plainError(e, tr("Couldn't reconnect to that computer.", "그 컴퓨터에 다시 연결하지 못했습니다."))); } finally { setBusy(false); } }}>{busy ? tr("Reconnecting…", "다시 연결하는 중…") : tr("Reconnect", "다시 연결")}</Button>{error && <ErrorNote error={error} />}</div>;
+  return <div><Button data-testid="remote-reconnect" disabled={busy} onClick={async () => { setBusy(true); setError(null); try { await reconnect(); } catch (e) { setError(plainError(e, "Couldn't reconnect to that computer.")); } finally { setBusy(false); } }}>{busy ? "Reconnecting…" : "Reconnect"}</Button>{error && <ErrorNote error={error} />}</div>;
 }

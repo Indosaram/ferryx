@@ -30,7 +30,6 @@ import type { BrowserErrorDetails } from "./browserProtocol";
 import type { RemoteDriverState } from "./useRemoteBrowserDriver";
 import { ErrorNote } from "../components/ui/ErrorNote";
 import { plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 
 export const FORBIDDEN_APP_CHROME_KEYS = new Set([
   "tabclose",
@@ -282,10 +281,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
       onRefusal?.(refusal);
       setEvalResult(null);
       setEvalError({
-        text: tr(
-          "This script is too large to run (limit 32 KiB).",
-          "스크립트가 너무 커서 실행할 수 없습니다 (최대 32 KiB).",
-        ),
+        text: "This script is too large to run (limit 32 KiB).",
         detail: `${scriptBytes} bytes (max 32768)`,
       });
       return;
@@ -317,7 +313,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
         setLocalRefusal(refusal);
         onRefusal?.(refusal);
       }
-      setEvalError(plainError(err, tr("Couldn't run the script.", "스크립트를 실행하지 못했습니다.")));
+      setEvalError(plainError(err, "Couldn't run the script."));
     } finally {
       setEvalLoading(false);
     }
@@ -325,17 +321,13 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
 
   const focus = BROWSER_FOCUS_RING;
   const iconBtn = `flex items-center justify-center rounded bg-chat-surface-raised hover:bg-chat-surface-hover text-chat-foreground disabled:opacity-40 disabled:cursor-not-allowed transition-colors ${focus} ${
-    phone ? "size-11" : "size-7"
-  }`;
+    phone ? "size-11" : "size-7"}`;
   const secondaryBtn = `rounded border border-chat-border bg-chat-surface-raised hover:bg-chat-surface-hover text-chat-foreground font-medium disabled:opacity-40 disabled:cursor-not-allowed transition-colors ${focus} ${
-    phone ? "min-h-11 px-4 text-sm" : "px-2 py-1 text-xs"
-  }`;
+    phone ? "min-h-11 px-4 text-sm" : "px-2 py-1 text-xs"}`;
   const primaryBtn = `rounded bg-chat-primary text-chat-primary-foreground hover:brightness-110 font-medium disabled:opacity-40 disabled:cursor-not-allowed transition-colors ${focus} ${
-    phone ? "min-h-11 px-4 text-sm" : "px-2 py-1 text-xs"
-  }`;
+    phone ? "min-h-11 px-4 text-sm" : "px-2 py-1 text-xs"}`;
   const inputCls = `rounded bg-chat-screen border border-chat-border text-chat-foreground disabled:opacity-50 disabled:cursor-not-allowed ${focus} ${
-    phone ? "min-h-11 px-3 text-base" : "px-1.5 py-1 text-xs"
-  }`;
+    phone ? "min-h-11 px-3 text-base" : "px-1.5 py-1 text-xs"}`;
 
   const navButtons = (
     <div className="flex items-center gap-1">
@@ -421,16 +413,14 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
       data-testid="remote-browser-driver-badge"
       role="status"
       className={`rounded px-2 py-0.5 text-xs font-medium bg-chat-surface-raised ${
-        phone ? "sr-only" : ""
-      } ${
+        phone ? "sr-only" : ""} ${
         driverState === "driving"
           ? "text-status-success"
           : driverState === "claiming"
           ? "text-status-warning"
           : driverState === "occupied" || driverState === "revoked"
           ? "text-chat-danger"
-          : "text-chat-foreground-secondary"
-      }`}
+          : "text-chat-foreground-secondary"}`}
     >
       {driverLabel}
     </span>
@@ -555,8 +545,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
           onClick={() => dispatchKeypress(key)}
           aria-label={Icon ? label : undefined}
           className={`flex items-center justify-center rounded border border-chat-border bg-chat-surface-raised hover:bg-chat-surface-hover text-chat-foreground-secondary text-xs font-mono disabled:opacity-40 disabled:cursor-not-allowed transition-colors ${focus} ${
-            phone ? "min-h-11 min-w-11 px-3" : "px-1.5 py-0.5"
-          }`}
+            phone ? "min-h-11 min-w-11 px-3" : "px-1.5 py-0.5"}`}
         >
           {Icon ? <Icon className="size-4" aria-hidden="true" /> : label}
         </button>
@@ -598,7 +587,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
           {describeRemoteInputRefusal(activeRefusal)}
         </span>
         <details className="text-chat-foreground-secondary">
-          <summary className={`cursor-pointer w-fit rounded ${focus}`}>{tr("Details", "자세히")}</summary>
+          <summary className={`cursor-pointer w-fit rounded ${focus}`}>Details</summary>
           <div className="mt-1 flex flex-col gap-0.5 font-mono break-words">
             <span data-testid="remote-browser-controls-refusal-code">{activeRefusal.code}</span>
             <span data-testid="remote-browser-controls-refusal-reason">{activeRefusal.reason}</span>
@@ -613,8 +602,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
           onClearRefusal?.();
         }}
         className={`shrink-0 flex items-center justify-center rounded text-chat-foreground-secondary hover:text-chat-foreground hover:bg-chat-surface-hover transition-colors ${focus} ${
-          phone ? "size-11" : "size-7"
-        }`}
+          phone ? "size-11" : "size-7"}`}
         aria-label="Dismiss notice"
       >
         <X className="size-4" aria-hidden="true" />

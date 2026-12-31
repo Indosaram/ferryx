@@ -77,10 +77,7 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
     if (parsed.ambiguous.length > 0) {
       const first = parsed.ambiguous[0];
       setError(
-        tr(
-          `${first.mention} fits ${first.candidates.length} sessions. Pick one from the list.`,
-          `${first.mention}과(와) 일치하는 세션이 ${first.candidates.length}개 있습니다. 목록에서 하나를 선택하세요.`,
-        ),
+        `${first.mention} fits ${first.candidates.length} sessions. Pick one from the list.`,
       );
       return;
     }
@@ -91,7 +88,7 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
       result = (await onSend(value, parsed.targets)) as ComposerSendResult | undefined;
     } catch (caught) {
       setSending(false);
-      setError(plainError(caught, tr("Couldn't send that message.", '메시지를 보내지 못했습니다.')));
+      setError(plainError(caught, "Couldn't send that message."));
       return;
     }
     setSending(false);

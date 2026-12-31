@@ -9,7 +9,6 @@ import {
   type SummaryOptInState,
 } from "../../lib/tauri";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
 import { SettingRow, SettingsGroup } from "./primitives";
@@ -87,8 +86,8 @@ export function SessionSummarySettings({
         setEnabledState(state.enabled);
       },
       next
-        ? tr("Couldn't turn on session summaries.", "세션 요약을 켜지 못했습니다.")
-        : tr("Couldn't turn off session summaries.", "세션 요약을 끄지 못했습니다."),
+        ? "Couldn't turn on session summaries."
+        : "Couldn't turn off session summaries.",
     );
 
   return (
@@ -130,7 +129,7 @@ export function SessionSummarySettings({
                   setDryRun(result);
                   setEnabledState(result.enabled);
                 },
-                tr("Couldn't run the dry-run estimate.", "사전 추정을 실행하지 못했습니다."),
+                "Couldn't run the dry-run estimate.",
               )
             }
           >

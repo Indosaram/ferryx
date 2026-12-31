@@ -17,7 +17,6 @@ import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 import { cn } from "../lib/cn";
 import type { FilePreviewPdfProps } from "../lib/filePreviewTypes";
-import { tr } from "../mail/app/i18n/language";
 
 const MIN_SCALE = 0.4;
 const MAX_SCALE = 4;
@@ -343,7 +342,7 @@ export function FilePreviewPdf({ payload, interactive = false }: ExtendedFilePre
   if (!url) {
     return (
       <p data-testid="file-preview-pdf-missing" className="px-4 py-6 text-sm text-muted-foreground">
-        {tr("This PDF has no preview stream.", "이 PDF를 미리 볼 수 없습니다.")}
+        This PDF has no preview stream.
       </p>
     );
   }
@@ -355,8 +354,8 @@ export function FilePreviewPdf({ payload, interactive = false }: ExtendedFilePre
           <div className="flex h-8 shrink-0 items-center justify-between border-b border-border bg-card px-2.5 text-[11px] text-muted-foreground">
             <span>
               {loadFailed
-                ? tr("Showing native PDF viewer (fallback)", "기본 PDF 뷰어로 표시 중")
-                : tr("Native PDF viewer", "기본 PDF 뷰어")}
+                ? "Showing native PDF viewer (fallback)"
+                : "Native PDF viewer"}
             </span>
             <button
               type="button"

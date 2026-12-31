@@ -24,14 +24,8 @@ function AdoptableGoals({ goals, adopt }: { goals: readonly ArchivedGoal[]; adop
     <div data-testid="supervisor-adoptable" className="flex flex-col gap-2">
       <p className={TEXT}>
         {goals.length === 1
-          ? tr(
-              "A goal from an earlier supervisor is still open. Adopt it you want me to carry on.",
-              "이전 수퍼바이저의 목표가 아직 열려 있습니다. 계속 진행하려면 넘겨받으세요.",
-            )
-          : tr(
-              `${goals.length} goals from an earlier supervisor are still open. Adopt the ones you want me to carry on.`,
-              `이전 수퍼바이저의 목표 ${goals.length}개가 아직 열려 있습니다. 계속 진행할 목표를 넘겨받으세요.`,
-            )}
+          ? "A goal from an earlier supervisor is still open. Adopt it you want me to carry on."
+          : `${goals.length} goals from an earlier supervisor are still open. Adopt the ones you want me to carry on.`}
       </p>
       <ul className="flex flex-col">
         {goals.map((goal) => (

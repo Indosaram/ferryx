@@ -13,7 +13,6 @@ import type { RemoteSidebarTarget } from "./RemoteSidebar";
 import { WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeRetirementReceipt, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 
 export type RemoteWorktreeSend = (
   machineId: string | null,
@@ -147,10 +146,7 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
   ): Promise<number | undefined> => {
     const { machineId, node } = target;
     const name = node.worktreeSlug ?? node.label;
-    const failureLead = tr(
-      `Couldn't save the lane change for ${name}.`,
-      `${name}의 레인 변경 사항을 저장하지 못했습니다.`,
-    );
+    const failureLead = `Couldn't save the lane change for ${name}.`;
     try {
       const response = await sendRef.current(machineId, `${WORKTREES_ROUTE}/lane`, {
         method: "POST",
@@ -176,10 +172,7 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
         const code = response ? errorCode(response) : undefined;
         console.warn("Lane write refused", response?.status, code);
         if (response?.status === 409) {
-          toast.error(tr(
-            `${name} changed elsewhere. Showing its current state.`,
-            `${name}이(가) 다른 곳에서 변경되었습니다. 현재 상태를 표시합니다.`,
-          ));
+          toast.error(`${name} changed elsewhere. Showing its current state.`);
         } else {
           toastError(
             response ? { status: response.status, ...(code ? { code } : {}) } : new TypeError("unreachable"),
@@ -258,10 +251,7 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
       console.warn("Agent state reset failed", failures);
       toastError(
         failures[0]?.reason,
-        tr(
-          `Couldn't reset agent state for ${failures.length} of ${sessionIds.length} sessions.`,
-          `${sessionIds.length}개 세션 중 ${failures.length}개의 에이전트 상태를 초기화하지 못했습니다.`,
-        ),
+        `Couldn't reset agent state for ${failures.length} of ${sessionIds.length} sessions.`,
       );
     });
   }, [onChanged]);
@@ -269,10 +259,7 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
   const restoreAction = useCallback((target: WorktreeDeleteTarget, receipt: WorktreeRetirementReceipt) => ({
     label: "Restore",
     onClick: () => {
-      const failureLead = tr(
-        `Couldn't restore ${target.label}.`,
-        `${target.label}을(를) 복원하지 못했습니다.`,
-      );
+      const failureLead = `Couldn't restore ${target.label}.`;
       void sendRef.current(target.machineId, `${WORKTREES_ROUTE}/restore`, {
         method: "POST",
         body: JSON.stringify({ workspaceId: target.workspaceId, receiptId: receipt.id }),
@@ -308,7 +295,7 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
     } else if (target.path) {
       void copyTextToClipboard(target.path).then((ok) => {
         if (ok) toast.success("Path copied to clipboard");
-        else toast.error(tr("Couldn't copy the path to the clipboard.", "경로를 클립보드에 복사하지 못했습니다."));
+        else toast.error("Couldn't copy the path to the clipboard.");
       });
     }
   }, [onAddWorktree]);
@@ -336,18 +323,18 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
       const rawError = response ? { status: response.status, ...(code ? { code } : {}) } : new TypeError("unreachable");
       const specific =
         code === "PROJECT_BUSY"
-          ? tr("This project has open terminals. Close them before removing it.", "이 프로젝트에 열려 있는 터미널이 있습니다. 제거하기 전에 먼저 닫으세요.")
+          ? "This project has open terminals. Close them before removing it."
           : code === "PROJECT_NOT_FOUND"
-            ? tr("This project is managed by the desktop app. Remove it there.", "이 프로젝트는 데스크톱 앱에서 관리됩니다. 데스크톱 앱에서 제거하세요.")
+            ? "This project is managed by the desktop app. Remove it there."
             : undefined;
       setRemoveError(
         specific
           ? { text: specific, detail: errorDetail(rawError) }
-          : plainError(rawError, tr("Couldn't remove the project.", "프로젝트를 제거하지 못했습니다.")),
+          : plainError(rawError, "Couldn't remove the project."),
       );
     } catch (reason) {
       console.warn("Project removal failed", reason);
-      setRemoveError(plainError(reason, tr("Couldn't remove the project.", "프로젝트를 제거하지 못했습니다.")));
+      setRemoveError(plainError(reason, "Couldn't remove the project."));
     } finally {
       setRemoveBusy(false);
     }

@@ -22,7 +22,6 @@ import {
   type OrgMember,
 } from "../../lib/billingApi";
 import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -116,10 +115,7 @@ function usagePercent(entitlement: BillingEntitlement): number {
 function billingPlainError(error: BillingApiError, lead: string): PlainError {
   if (error.code === "PLAN_COMING_SOON") {
     return {
-      text: tr(
-        "Paid plans are coming soon. Only the Free plan is available right now.",
-        "유료 요금제는 곧 출시됩니다. 지금은 무료 요금제만 사용할 수 있습니다.",
-      ),
+      text: "Paid plans are coming soon. Only the Free plan is available right now.",
       detail: errorDetail(error),
     };
   }
@@ -127,10 +123,7 @@ function billingPlainError(error: BillingApiError, lead: string): PlainError {
     const details = planLimitDetails(error.details);
     if (details) {
       return {
-        text: tr(
-          `The ${details.plan ?? "current"} plan allows ${details.limit ?? "?"} machines and ${details.used ?? "?"} are registered. Remove a machine to continue.`,
-          `${details.plan ?? "현재"} 요금제는 컴퓨터 ${details.limit ?? "?"}대까지 허용하며 현재 ${details.used ?? "?"}대가 등록되어 있습니다. 계속하려면 컴퓨터를 하나 제거하세요.`,
-        ),
+        text: `The ${details.plan ?? "current"} plan allows ${details.limit ?? "?"} machines and ${details.used ?? "?"} are registered. Remove a machine to continue.`,
         detail: errorDetail(error),
       };
     }
@@ -140,66 +133,48 @@ function billingPlainError(error: BillingApiError, lead: string): PlainError {
     if (details?.graceEndsAt) {
       const deadline = formatDeadline(details.graceEndsAt);
       return {
-        text: tr(
-          `Remote access is stopped; the grace period ended ${deadline}.`,
-          `원격 접속이 중지되었습니다. 유예 기간이 ${deadline}에 종료되었습니다.`,
-        ),
+        text: `Remote access is stopped; the grace period ended ${deadline}.`,
         detail: errorDetail(error),
       };
     }
     return {
-      text: tr("Remote access is stopped for this account.", "이 계정의 원격 접속이 중지되었습니다."),
+      text: "Remote access is stopped for this account.",
       detail: errorDetail(error),
     };
   }
   if (error.code === "ORG_ROLE_REQUIRED") {
     return {
-      text: tr("Only the team owner can do that.", "팀 소유자만 이 작업을 할 수 있습니다."),
+      text: "Only the team owner can do that.",
       detail: errorDetail(error),
     };
   }
   if (error.code === "BILLING_UNCONFIGURED") {
     return {
-      text: tr(
-        "This account server has no billing configured. Contact the operator.",
-        "이 계정 서버에는 결제가 설정되어 있지 않습니다. 관리자에게 문의하세요.",
-      ),
+      text: "This account server has no billing configured. Contact the operator.",
       detail: errorDetail(error),
     };
   }
   if (error.code === "ACCOUNT_SESSION_REQUIRED") {
     return {
-      text: tr(
-        "Sign in to your account to manage your plan.",
-        "요금제를 관리하려면 계정에 로그인하세요.",
-      ),
+      text: "Sign in to your account to manage your plan.",
       detail: errorDetail(error),
     };
   }
   if (error.code === "UNAUTHORIZED" || error.status === 401) {
     return {
-      text: tr(
-        "Your account session expired. Sign in again in Account settings, then retry.",
-        "계정 세션이 만료되었습니다. 계정 설정에서 다시 로그인한 뒤 시도하세요.",
-      ),
+      text: "Your account session expired. Sign in again in Account settings, then retry.",
       detail: errorDetail(error),
     };
   }
   if (error.code === "REQUEST_TIMEOUT") {
     return {
-      text: tr(
-        "The account server took too long to respond. Try again in a moment.",
-        "계정 서버 응답이 너무 오래 걸렸습니다. 잠시 후 다시 시도하세요.",
-      ),
+      text: "The account server took too long to respond. Try again in a moment.",
       detail: errorDetail(error),
     };
   }
   if (error.code === "NETWORK_FAILED") {
     return {
-      text: tr(
-        "Couldn't reach the account server. Check your connection and try again.",
-        "계정 서버에 연결하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
-      ),
+      text: "Couldn't reach the account server. Check your connection and try again.",
       detail: errorDetail(error),
     };
   }
@@ -345,10 +320,7 @@ export function PlanSection({
         const billingError = toBillingApiError(error);
         if (billingError.code === "REQUEST_ABORTED") return;
         setMembersError({
-          text: tr(
-            "Team members unavailable. Reopen this section to retry.",
-            "팀원 목록을 불러올 수 없습니다. 이 화면을 다시 열어 재시도하세요.",
-          ),
+          text: "Team members unavailable. Reopen this section to retry.",
           detail: errorDetail(billingError),
         });
       }
@@ -379,7 +351,7 @@ export function PlanSection({
       if (accountGenerationRef.current !== currentAccountGen) return;
       setActionError({
         error: toBillingApiError(error),
-        lead: tr("Couldn't start checkout.", "결제를 시작하지 못했습니다."),
+        lead: "Couldn't start checkout.",
       });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
@@ -404,7 +376,7 @@ export function PlanSection({
       if (accountGenerationRef.current !== currentAccountGen) return;
       setActionError({
         error: toBillingApiError(error),
-        lead: tr("Couldn't update your plan.", "요금제를 변경하지 못했습니다."),
+        lead: "Couldn't update your plan.",
       });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
@@ -419,7 +391,7 @@ export function PlanSection({
     } catch (error) {
       setActionError({
         error: toBillingApiError(error),
-        lead: tr("Couldn't open the billing page.", "결제 페이지를 열지 못했습니다."),
+        lead: "Couldn't open the billing page.",
       });
     }
   };
@@ -440,7 +412,7 @@ export function PlanSection({
       if (accountGenerationRef.current !== currentAccountGen) return;
       setActionError({
         error: toBillingApiError(error),
-        lead: tr("Couldn't send the invitation.", "초대를 보내지 못했습니다."),
+        lead: "Couldn't send the invitation.",
       });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
@@ -462,7 +434,7 @@ export function PlanSection({
       if (accountGenerationRef.current !== currentAccountGen) return;
       setActionError({
         error: toBillingApiError(error),
-        lead: tr("Couldn't remove the team member.", "팀원을 제거하지 못했습니다."),
+        lead: "Couldn't remove the team member.",
       });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
@@ -511,14 +483,13 @@ export function PlanSection({
         >
           <AlertTriangle
             className={`mt-0.5 size-3.5 shrink-0 ${
-              loadError.code === "UNAUTHORIZED" ? "text-destructive" : "text-status-warning"
-            }`}
+              loadError.code === "UNAUTHORIZED" ? "text-destructive" : "text-status-warning"}`}
           />
           <div className="min-w-0 flex-1 text-[13px] leading-normal text-muted-foreground">
             <ErrorNote
               error={billingPlainError(
                 loadError,
-                tr("Couldn't load your plan.", "요금제 정보를 불러오지 못했습니다."),
+                "Couldn't load your plan.",
               )}
               className="text-[13px] leading-normal text-muted-foreground"
             />
@@ -530,7 +501,7 @@ export function PlanSection({
               disabled={loading}
               onClick={() => void load()}
             >
-              {tr("Retry", "다시 시도")}
+              Retry
             </Button>
           </div>
         </div>

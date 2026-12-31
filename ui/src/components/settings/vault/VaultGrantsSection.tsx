@@ -18,7 +18,6 @@ import {
   type VaultPurpose,
   type VaultSecretSummary,
 } from "../../../lib/vault";
-import { tr } from "../../../mail/app/i18n/language";
 
 const DURATIONS = [
   { seconds: 3600, label: "1 hour" },
@@ -44,7 +43,7 @@ export function VaultGrantsSection() {
   const load = useCallback(
     () =>
       listVaultGrants().then(setGrants, (failure: unknown) =>
-        setError(grantError(failure, tr("Couldn't load active approvals.", "활성 승인 목록을 불러오지 못했습니다."))),
+        setError(grantError(failure, "Couldn't load active approvals.")),
       ),
     [],
   );
@@ -54,7 +53,7 @@ export function VaultGrantsSection() {
     // Only names the requester; without it the row still says "a paired machine".
     void listVaultMachines().then(setMachines, () => undefined);
     void listVaultSecrets().then(setItems, (failure: unknown) =>
-      setError(grantError(failure, tr("Couldn't load vault items.", "보관함 항목을 불러오지 못했습니다."))),
+      setError(grantError(failure, "Couldn't load vault items.")),
     );
   }, [load]);
 
@@ -67,7 +66,7 @@ export function VaultGrantsSection() {
     setError(null);
     void createVaultGrant({ itemId, principal: principal.trim(), limits: { ttlSecs, maxUses: uses } })
       .then(load, (failure: unknown) =>
-        setError(grantError(failure, tr("Couldn't save that approval.", "승인을 저장하지 못했습니다."))),
+        setError(grantError(failure, "Couldn't save that approval.")),
       )
       .finally(() => setBusy(false));
   };
@@ -75,7 +74,7 @@ export function VaultGrantsSection() {
   const revoke = (id: string) => {
     setError(null);
     void revokeVaultGrant(id).then(load, (failure: unknown) =>
-      setError(grantError(failure, tr("Couldn't revoke that approval.", "승인을 취소하지 못했습니다."))),
+      setError(grantError(failure, "Couldn't revoke that approval.")),
     );
   };
 
@@ -199,12 +198,12 @@ function grantError(failure: unknown, lead: string): PlainError {
   switch (extractVaultError(failure).code) {
     case "BROKER_UNAVAILABLE":
       return {
-        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        text: "The vault service is not available right now.",
         detail: errorDetail(failure),
       };
     case "VAULT_UNAVAILABLE":
       return {
-        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        text: "The vault needs the desktop app.",
         detail: errorDetail(failure),
       };
     default:

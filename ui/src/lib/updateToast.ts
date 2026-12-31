@@ -1,5 +1,4 @@
 import { toast } from "../components/ui/sonner";
-import { tr } from "../mail/app/i18n/language";
 import { copyTextToClipboard } from "./clipboard";
 import { DISMISSED_UPDATE_VERSION_STORAGE_KEY } from "./storageKeys";
 import { plainError } from "./userFacingError";
@@ -157,14 +156,14 @@ export function handleUpdateStatusChange(
       if (status.error) {
         const { text, detail } = plainError(
           status.error,
-          tr("Couldn't update Ferryx.", "Ferryx를 업데이트하지 못했습니다."),
+          "Couldn't update Ferryx.",
         );
         toast.error(text, {
           id: UPDATE_TOAST_ID,
           duration: Infinity,
           action: detail
             ? {
-                label: tr("Copy details", "자세히 복사"),
+                label: "Copy details",
                 onClick: () => void copyTextToClipboard(detail),
               }
             : undefined,

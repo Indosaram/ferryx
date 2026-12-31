@@ -18,7 +18,6 @@ import {
 } from "./remote/useRemoteAccessState";
 import { DEFAULT_RELAY_ORIGIN } from "../../lib/pairedHostInventory";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { PhoneRelayNotice, phoneRelay } from "../PhoneRelayNotice";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -32,10 +31,7 @@ const DEFAULT_RELAY_PLACEHOLDER = DEFAULT_RELAY_ORIGIN;
 const ACCESS_DESCRIPTION = "Let your phone or other signed-in devices reach terminals on this computer.";
 
 function agentControlWarning(): string {
-  return tr(
-    "Lets paired devices with control access type into your terminals",
-    "제어 권한이 있는 연결된 기기가 터미널에 입력할 수 있게 합니다",
-  );
+  return "Lets paired devices with control access type into your terminals";
 }
 
 const ROLE_OPTIONS = [
@@ -69,10 +65,7 @@ function AccessFactsCard({ status, statusError }: {
   return (
     <SettingsGroup
       title="Access"
-      description={tr(
-        "Current reachability and listener state reported by the local background service.",
-        "로컬 백그라운드 서비스가 보고하는 현재 연결 가능 상태 및 리스너 상태입니다.",
-      )}
+      description="Current reachability and listener state reported by the local background service."
     >
       {statusError || !status ? (
         <p className="px-4 py-3 text-[13px] text-muted-foreground">Access facts unavailable.</p>
@@ -128,7 +121,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
     try {
       setSettings(await setAgentControlSettings({ enabled, excludedDeviceIds }));
     } catch (error: unknown) {
-      setSaveError(plainError(error, tr("Couldn't update agent control.", "에이전트 제어를 업데이트하지 못했습니다.")));
+      setSaveError(plainError(error, "Couldn't update agent control."));
     } finally {
       setSaving(false);
     }
@@ -137,7 +130,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
   if (loadError) {
     return (
       <AlertText className="mt-6">
-        {tr("Agent control setting unavailable. Reopen this section to retry.", "에이전트 제어 설정을 불러올 수 없습니다. 이 화면을 다시 열어 시도하세요.")}
+        Agent control setting unavailable. Reopen this section to retry.
       </AlertText>
     );
   }
@@ -170,7 +163,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
             <div className="text-[13px] font-medium text-foreground">Excluded devices</div>
             {controlDevices.length === 0 ? (
               <p className="text-[12px] text-muted-foreground">
-                {tr("No paired devices with control access.", "제어 권한이 있는 연결된 기기가 없습니다.")}
+                No paired devices with control access.
               </p>
             ) : (
               <ul aria-label="Agent control devices" className="space-y-1.5">
@@ -258,8 +251,7 @@ function GatewayReadiness({ status }: { readonly status: RemoteGatewayStatus }) 
       className={`gap-1.5 rounded-full px-2 py-0.5 text-[12px] font-medium ${
         ready
           ? "border-status-success-border/40 bg-status-success-container text-status-success"
-          : "border-status-warning-border/40 bg-status-warning-container text-status-warning"
-      }`}
+          : "border-status-warning-border/40 bg-status-warning-container text-status-warning"}`}
     >
       <span aria-hidden="true" className={`size-1.5 rounded-full ${ready ? "bg-status-success" : "bg-status-warning"}`} />
       {label}
@@ -303,7 +295,7 @@ export function RemoteAccessSection({
     try {
       await setAutoTrustDisabled(!enabled);
     } catch (error: unknown) {
-      setActionError(plainError(error, tr("Couldn't update automatic trust.", "자동 신뢰 설정을 업데이트하지 못했습니다.")));
+      setActionError(plainError(error, "Couldn't update automatic trust."));
     }
   };
 
@@ -312,7 +304,7 @@ export function RemoteAccessSection({
     try {
       await toggleRemoteAccess(enabled, relayUrl);
     } catch (error: unknown) {
-      setActionError(plainError(error, tr("Couldn't update remote access.", "원격 접속 설정을 업데이트하지 못했습니다.")));
+      setActionError(plainError(error, "Couldn't update remote access."));
     }
   };
 
@@ -322,7 +314,7 @@ export function RemoteAccessSection({
       await applyRelayUrl(url);
       setRelayUrlDirty(false);
     } catch (error: unknown) {
-      setActionError(plainError(error, tr("Couldn't apply the relay URL.", "릴레이 주소를 적용하지 못했습니다.")));
+      setActionError(plainError(error, "Couldn't apply the relay URL."));
     }
   };
 
@@ -331,7 +323,7 @@ export function RemoteAccessSection({
     try {
       await switchToLocalNetwork();
     } catch (error: unknown) {
-      setActionError(plainError(error, tr("Couldn't switch to the local network.", "로컬 네트워크로 전환하지 못했습니다.")));
+      setActionError(plainError(error, "Couldn't switch to the local network."));
     }
   };
 
@@ -350,7 +342,7 @@ export function RemoteAccessSection({
     try {
       await setDevicePermission(dev.id, permission);
     } catch (error: unknown) {
-      setActionError(plainError(error, tr("Couldn't change the device role.", "기기 권한을 변경하지 못했습니다.")));
+      setActionError(plainError(error, "Couldn't change the device role."));
     } finally {
       setRoleBusyId(null);
     }
@@ -360,12 +352,12 @@ export function RemoteAccessSection({
     setActionError(null);
     try {
       if (!await revokeDevice(deviceId)) {
-        setActionError(tr("Couldn't revoke the device. Refresh and try again.", "기기의 접근을 해제하지 못했습니다. 새로고침한 뒤 다시 시도하세요."));
+        setActionError("Couldn't revoke the device. Refresh and try again.");
         return;
       }
       setConfirmRevokeId(null);
     } catch (error: unknown) {
-      setActionError(plainError(error, tr("Couldn't revoke the device.", "기기의 접근을 해제하지 못했습니다.")));
+      setActionError(plainError(error, "Couldn't revoke the device."));
     }
   };
 
@@ -373,7 +365,7 @@ export function RemoteAccessSection({
     <section aria-label="Gateway diagnostics" className="space-y-3">
       {statusError ? (
         <p role="alert" className="text-[13px] text-destructive">
-          {tr("Gateway status unavailable.", "게이트웨이 상태를 불러올 수 없습니다.")}{" "}
+          Gateway status unavailable.{" "}
           <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
         </p>
       ) : null}
@@ -489,7 +481,7 @@ export function RemoteAccessSection({
 
       {statusError ? (
         <p role="alert" className="mb-4 text-[13px] text-destructive">
-          {tr("Gateway status unavailable.", "게이트웨이 상태를 불러올 수 없습니다.")}{" "}
+          Gateway status unavailable.{" "}
           <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
         </p>
       ) : null}
@@ -570,7 +562,7 @@ export function RemoteAccessSection({
           ) : null}
           {devicesError ? (
             <p role="alert" className="text-[13px] text-destructive">
-              {tr("Authorized devices unavailable.", "인증된 기기 목록을 불러올 수 없습니다.")}{" "}
+              Authorized devices unavailable.{" "}
               <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
             </p>
           ) : null}

@@ -12,7 +12,6 @@ import { usePairedHostReachability } from "../../../lib/pairedHostReachability";
 import { pairedPathLabel, usePairedHostRoute } from "../../../lib/pairedHostRoute";
 import type { SshHost, SshTargetSummary } from "../../../lib/sshHosts";
 import { plainError, type PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import type { HostEndpoint } from "../../../state/remoteHostStore";
 import { Button } from "../../ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../ui/dropdown-menu";
@@ -147,8 +146,7 @@ export function MachineRow({
       data-machine-id={rowKey}
       data-selected={selected}
       className={`space-y-1.5 px-4 py-3 first:rounded-t-[9px] last:rounded-b-[9px] transition-colors ${
-        selected ? "bg-accent/35" : "hover:bg-accent/15"
-      }`}
+        selected ? "bg-accent/35" : "hover:bg-accent/15"}`}
     >
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 space-y-0.5">
@@ -331,8 +329,8 @@ export function PairedMachineRow(props: PairedMachineRowProps) {
         ...(props.onOpenRemoteDesktop
           ? [{ label: "Open remote desktop", onSelect: props.onOpenRemoteDesktop, disabled: busy || host.authStatus !== "paired" }]
           : []),
-        { label: tr("Check connection", "연결 확인"), onSelect: props.onCheck, disabled: busy || !host.generation || !nativeReady },
-        { label: tr("Forget computer…", "연결 해제…"), onSelect: props.onForget, disabled: busy || !host.generation, destructive: true },
+        { label: "Check connection", onSelect: props.onCheck, disabled: busy || !host.generation || !nativeReady },
+        { label: "Forget computer…", onSelect: props.onForget, disabled: busy || !host.generation, destructive: true },
         ...(props.onRemoveFromAccount
           ? [{ label: "Remove from account…", onSelect: props.onRemoveFromAccount, disabled: busy, destructive: true }]
           : []),
@@ -422,7 +420,7 @@ export function SshMachineRow(props: SshMachineRowProps) {
             <ErrorNote
               error={plainError(
                 target.diagnostic,
-                tr("Couldn't reach this SSH machine.", "이 SSH 컴퓨터에 연결하지 못했습니다."),
+                "Couldn't reach this SSH machine.",
               )}
               className="text-[12px] text-muted-foreground"
             />

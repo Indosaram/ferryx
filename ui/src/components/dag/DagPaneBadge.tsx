@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { createPortal } from "react-dom";
 import type { DagRunSnapshot } from "../../lib/dagTypes";
 import type { TerminalSession } from "../../lib/types";
-import { tr } from "../../mail/app/i18n/language";
 import { dagStore } from "../../state/dagStore";
 import { DagGraphView } from "./DagGraphView";
 
@@ -87,21 +86,12 @@ function describeDagWatchFailure(code: string): string {
   switch (code) {
     case "helper_missing":
     case "capability_missing":
-      return tr(
-        "Task graph updates aren't supported on that computer. Update Ferryx on that computer.",
-        "그 컴퓨터에서는 작업 그래프 업데이트를 지원하지 않습니다. 그 컴퓨터에서 Ferryx를 업데이트하세요.",
-      );
+      return "Task graph updates aren't supported on that computer. Update Ferryx on that computer.";
     case "authentication":
-      return tr(
-        "Couldn't authenticate to watch task graph updates on that computer.",
-        "그 컴퓨터의 작업 그래프 업데이트를 보기 위한 인증에 실패했습니다.",
-      );
+      return "Couldn't authenticate to watch task graph updates on that computer.";
     case "unavailable":
     default:
-      return tr(
-        "Task graph updates are unavailable right now.",
-        "지금은 작업 그래프 업데이트를 사용할 수 없습니다.",
-      );
+      return "Task graph updates are unavailable right now.";
   }
 }
 
@@ -288,8 +278,7 @@ export function DagPaneBadge({
                                 className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs transition-colors ${
                                   isSelected
                                     ? "bg-accent font-medium text-foreground shadow-sm"
-                                    : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-                                }`}
+                                    : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"}`}
                               >
                                 <span
                                   className="truncate max-w-[240px]"

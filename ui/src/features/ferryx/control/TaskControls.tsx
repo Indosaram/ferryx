@@ -2,7 +2,6 @@ import { useState } from "react";
 import { safeRandomUUID } from "../../../lib/uuid";
 import type { TargetRef, JsonValue } from "../../../lib/scopedContracts";
 import { plainError, type PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import { ControlClient } from "./client";
 import { Button } from "../../../components/ui/button";
 import { ErrorNote } from "../../../components/ui/ErrorNote";
@@ -19,12 +18,12 @@ export function TaskControls({client,target,hostId,workspaceId,canControl,onChan
     try {await client.mutate(operation,id,params,operation==="create"?undefined:target!);setRequest(null);if(operation==="prompt")setText("");onChanged();}
     catch(e){
       const lead = operation === "create"
-        ? tr("Couldn't create the task.", "작업을 만들지 못했습니다.")
+        ? "Couldn't create the task."
         : operation === "start"
-          ? tr("Couldn't start the agent.", "에이전트를 시작하지 못했습니다.")
+          ? "Couldn't start the agent."
           : operation === "stop"
-            ? tr("Couldn't stop the agent.", "에이전트를 중지하지 못했습니다.")
-            : tr("Couldn't send your message.", "메시지를 보내지 못했습니다.");
+            ? "Couldn't stop the agent."
+            : "Couldn't send your message.";
       setError(plainError(e, lead));
     }
     finally{setBusy(false);}

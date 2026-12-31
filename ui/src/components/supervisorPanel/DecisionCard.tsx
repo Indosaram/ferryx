@@ -151,7 +151,7 @@ function GuardBanner({ guard, touch }: { guard: DecisionGuard; touch?: boolean }
       )}
     >
       <span className="font-semibold">
-        {guard.kind === "blocked" ? tr("Blocked by a guard: ", "안전 가드에 의해 차단됨: ") : tr("Check first: ", "먼저 확인하세요: ")}
+        {guard.kind === "blocked" ? "Blocked by a guard: " : "Check first: "}
       </span>
       {guard.message}
     </p>

@@ -20,7 +20,6 @@ import {
 import type { PermissionItemStatus, SystemPermissionsStatus } from "../../lib/types";
 import { toastError } from "../../lib/toastError";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -92,7 +91,7 @@ export function PermissionsSection() {
         setRequestError(
           plainError(
             err,
-            tr("Couldn't load system permissions status.", "시스템 권한 상태를 불러오지 못했습니다."),
+            "Couldn't load system permissions status.",
           ),
         );
       }
@@ -128,10 +127,10 @@ export function PermissionsSection() {
     try {
       const res = await openPermissionsSystemSettings(target);
       if (!res.opened && res.reason) {
-        toastError(res.reason, tr("Couldn't open system settings.", "시스템 설정을 열지 못했습니다."));
+        toastError(res.reason, "Couldn't open system settings.");
       }
     } catch (err) {
-      toastError(err, tr("Couldn't open system settings.", "시스템 설정을 열지 못했습니다."));
+      toastError(err, "Couldn't open system settings.");
     }
   }, []);
 
@@ -142,7 +141,7 @@ export function PermissionsSection() {
     } catch (err) {
       toastError(
         err,
-        tr("Couldn't request Accessibility permission.", "손쉬운 사용 권한을 요청하지 못했습니다."),
+        "Couldn't request Accessibility permission.",
       );
     }
   }, [fetchStatus]);
@@ -154,7 +153,7 @@ export function PermissionsSection() {
     } catch (err) {
       toastError(
         err,
-        tr("Couldn't request Screen Recording permission.", "화면 기록 권한을 요청하지 못했습니다."),
+        "Couldn't request Screen Recording permission.",
       );
     }
   }, [fetchStatus]);
@@ -167,7 +166,7 @@ export function PermissionsSection() {
         setRequestError(
           plainError(
             result.error,
-            tr("Couldn't request notification permission.", "알림 권한을 요청하지 못했습니다."),
+            "Couldn't request notification permission.",
           ),
         );
       }
@@ -176,7 +175,7 @@ export function PermissionsSection() {
       setRequestError(
         plainError(
           err,
-          tr("Couldn't request notification permission.", "알림 권한을 요청하지 못했습니다."),
+          "Couldn't request notification permission.",
         ),
       );
     }

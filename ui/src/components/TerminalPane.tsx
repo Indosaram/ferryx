@@ -15,7 +15,6 @@ import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
 import { openMachineSettings } from "../lib/browserExtensions";
 import { formatOutageDuration, isAccessRefusal, isOpenElsewhere, paneHolder, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason, sshAccessRefusedCopy, TERMINAL_UNCONFIRMED } from "../lib/recoveryReasonCopy";
 import { errorDetail, plainError, userFacingError, type PlainError } from "../lib/userFacingError";
-import { appLanguage, intlLocale, tr } from "../mail/app/i18n/language";
 import { ErrorNote } from "./ui/ErrorNote";
 import { isMachineAwaited, subscribeMachineContact } from "../lib/machineContact";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
@@ -98,7 +97,7 @@ export const MACHINE_SILENT_NOTICE_MS = 10_000;
 export const PANE_RECONNECT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 20_000, 30_000] as const;
 
 function friendlyAgentName(agentType: string | null | undefined): string {
-  if (!agentType) return tr("Agent", "에이전트");
+  if (!agentType) return "Agent";
   const clean = agentType.trim().toLowerCase();
   const matched = agentDisplayNameForType(clean);
   if (matched) return matched;
@@ -109,45 +108,36 @@ function resolveAffordanceErrorDescription(affordance: ReturnType<typeof getAgen
   switch (affordance.status) {
     case "conflict":
       if (affordance.conflictingSessionId) {
-        return tr(
-          `This session is already active in another pane (${affordance.conflictingSessionId}).`,
-          `이 세션은 이미 다른 창(${affordance.conflictingSessionId})에서 실행 중입니다.`,
-        );
+        return `This session is already active in another pane (${affordance.conflictingSessionId}).`;
       }
-      return tr("This session is already active in another pane.", "이 세션은 이미 다른 창에서 실행 중입니다.");
+      return "This session is already active in another pane.";
     case "missing_reference":
-      return tr("Session reference unavailable.", "세션 정보를 찾을 수 없습니다.");
+      return "Session reference unavailable.";
     case "hub_only":
       return hubOnlyResumeText();
     case "unsupported": {
       const name = friendlyAgentName(affordance.agentType);
-      return tr(`${name} sessions cannot be reconnected.`, `${name} 세션은 다시 연결할 수 없습니다.`);
+      return `${name} sessions cannot be reconnected.`;
     }
     case "failed": {
       const code = affordance.error?.code;
       if (code === "AGENT_RESUME_INVALID") {
-        return tr("This session has an invalid reconnect reference.", "이 세션의 다시 연결 정보가 올바르지 않습니다.");
+        return "This session has an invalid reconnect reference.";
       }
       if (code === "AGENT_SESSION_CONFLICT") {
-        return tr("This session is already active in another pane.", "이 세션은 이미 다른 창에서 실행 중입니다.");
+        return "This session is already active in another pane.";
       }
       if (code === "AGENT_RESUME_UNSUPPORTED") {
         const name = friendlyAgentName(affordance.agentType);
-        return tr(`${name} sessions cannot be reconnected.`, `${name} 세션은 다시 연결할 수 없습니다.`);
+        return `${name} sessions cannot be reconnected.`;
       }
       if (code === "DAEMON_PROTOCOL_MISMATCH") {
-        return tr(
-          "Ferryx versions don't match while reconnecting. Update Ferryx on both sides.",
-          "다시 연결하는 중 Ferryx 버전이 일치하지 않습니다. 양쪽 Ferryx를 모두 업데이트하세요.",
-        );
+        return "Ferryx versions don't match while reconnecting. Update Ferryx on both sides.";
       }
       if (code === "DAEMON_UPDATE_PENDING") {
-        return tr(
-          "Update installed; this terminal reconnects after the previous version's terminals close.",
-          "업데이트가 설치되었습니다. 이전 버전의 터미널이 닫히면 이 터미널이 다시 연결됩니다.",
-        );
+        return "Update installed; this terminal reconnects after the previous version's terminals close.";
       }
-      return tr("Reconnect failed.", "다시 연결하지 못했습니다.");
+      return "Reconnect failed.";
     }
     default:
       return null;
@@ -174,14 +164,14 @@ function PaneRetryButton({ retry }: { retry: () => Promise<void> }) {
             .catch((failure: unknown) => {
               const { code, details } = toIpcError(failure);
               const fallback = userFacingError(failure, {
-                lead: tr("Couldn't restore this terminal.", "이 터미널을 복원하지 못했습니다."),
+                lead: "Couldn't restore this terminal.",
               });
               setError({ text: paneRetryRefusal(code, details, fallback), detail: errorDetail(failure) });
             })
             .finally(() => setPending(false));
         }}
       >
-        {tr("Retry", "다시 시도")}
+        Retry
       </Button>
     </>
   );
@@ -417,18 +407,18 @@ export function TerminalPane({
         : recoveryReasonCopy(rawDescription);
   const hasErrorDescription = Boolean((replacementError && !isConnectionLost) || plainDescription);
   const errorDescriptionCode = replacementError || isConnectionLost ? null : recoveryReasonCode(rawDescription);
-  const blockedReasonFallback = tr("Recovery is blocked.", "복구가 차단되었습니다.");
+  const blockedReasonFallback = "Recovery is blocked.";
   const blockedReason = (isSshSession && !isPairedProxySessionId(session.backendSessionId) && recoveryState?.reason === "auth_revoked"
     ? sshAccessRefusedCopy()
     : recoveryReasonCopy(recoveryState?.reason)) ?? blockedReasonFallback;
   const blockedReasonText = retryState === "failed"
-    ? tr("Retry didn't reconnect. ", "다시 시도했지만 연결되지 않았습니다. ") + blockedReason
+    ? "Retry didn't reconnect. " + blockedReason
     : blockedReason;
 
   // Asking again cannot restore access the other computer refused; its settings can.
   const machineSettingsButton = isRecoveryBlocked && isAccessRefusal(recoveryState?.reason) ? (
     <Button type="button" size="sm" variant="ghost" onClick={openMachineSettings} className="h-7 shrink-0 text-[11px]">
-      <span>{tr("Open machine settings", "컴퓨터 설정 열기")}</span>
+      <span>Open machine settings</span>
     </Button>
   ) : null;
 
@@ -599,7 +589,7 @@ export function TerminalPane({
       try {
         await onReconnect(session.id);
       } catch (error) {
-        setReplacementError(plainError(error, tr("Couldn't reconnect this session.", "이 세션에 다시 연결하지 못했습니다.")));
+        setReplacementError(plainError(error, "Couldn't reconnect this session."));
       } finally {
         setPendingLocal(false);
       }
@@ -612,7 +602,7 @@ export function TerminalPane({
       try {
         await onReconnect(session.id);
       } catch (error) {
-        setReplacementError(plainError(error, tr("Couldn't reconnect this session.", "이 세션에 다시 연결하지 못했습니다.")));
+        setReplacementError(plainError(error, "Couldn't reconnect this session."));
       } finally {
         setPendingLocal(false);
       }
@@ -624,7 +614,7 @@ export function TerminalPane({
     try {
       await onReconnect(session.id);
     } catch (error) {
-      setReplacementError(plainError(error, tr("Couldn't reconnect this session.", "이 세션에 다시 연결하지 못했습니다.")));
+      setReplacementError(plainError(error, "Couldn't reconnect this session."));
     } finally {
       setPendingLocal(false);
     }
@@ -665,7 +655,7 @@ export function TerminalPane({
     if (active && splitIntent && !splitIntent.ready && session.backendSessionId &&
         session.reconnectLifecycle === "idle" && !splitIntent.cancelRequested) {
       void retryLocalSplit(session.id).catch((error) =>
-        setReplacementError(plainError(error, tr("Couldn't start this shell.", "이 셸을 시작하지 못했습니다."))),
+        setReplacementError(plainError(error, "Couldn't start this shell.")),
       );
     }
   }, [active, session.id, session.backendSessionId, session.reconnectLifecycle, splitIntent]);
@@ -789,7 +779,7 @@ export function TerminalPane({
         })
         .catch((error) => {
           if (!mountedRef.current || activeAutoResumeKeyRef.current !== key) return;
-          setReplacementError(plainError(error, tr("Couldn't reconnect this session.", "이 세션에 다시 연결하지 못했습니다.")));
+          setReplacementError(plainError(error, "Couldn't reconnect this session."));
           scheduleTransientAutoResumeRetry(error);
         })
         .finally(() => {
@@ -953,8 +943,8 @@ export function TerminalPane({
       <div data-testid="ssh-terminal-spawning" role="status" className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
         <div className="flex flex-col items-center gap-2">
           <span className="inline-block size-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
-          <h2 className="font-medium text-foreground">{sshInstallTitle(sshInstallPhase) ?? tr("Connecting to remote terminal...", "원격 터미널에 연결하는 중...")}</h2>
-          <p>{tr("Establishing remote terminal session.", "원격 터미널 세션을 여는 중입니다.")}</p>
+          <h2 className="font-medium text-foreground">{sshInstallTitle(sshInstallPhase) ?? "Connecting to remote terminal..."}</h2>
+          <p>Establishing remote terminal session.</p>
         </div>
       </div>
     );
@@ -968,8 +958,8 @@ export function TerminalPane({
         <div data-testid="paired-terminal-spawning" role="status" className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
           <div className="flex flex-col items-center gap-2">
             <span className="inline-block size-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
-            <h2 className="font-medium text-foreground">{tr("Connecting to paired terminal...", "연결된 컴퓨터의 터미널에 연결하는 중...")}</h2>
-            <p>{tr("Connecting to that computer's background service.", "그 컴퓨터의 백그라운드 서비스에 연결하는 중입니다.")}</p>
+            <h2 className="font-medium text-foreground">Connecting to paired terminal...</h2>
+            <p>Connecting to that computer's background service.</p>
           </div>
         </div>
       );
@@ -980,7 +970,7 @@ export function TerminalPane({
           <div data-testid="paired-terminal-unavailable" role="status" className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
             <div className="flex items-center gap-2">
               <Loader2 className="size-4 animate-spin text-muted-foreground motion-reduce:animate-none" aria-hidden="true" />
-              <span>{tr("Reconnecting...", "다시 연결하는 중...")}</span>
+              <span>Reconnecting...</span>
             </div>
           </div>
         );
@@ -988,13 +978,13 @@ export function TerminalPane({
       return (
         <div data-testid="paired-terminal-unavailable" role="status" className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
           <div className="flex max-w-md flex-col items-center gap-2">
-            <h2 className="font-medium text-foreground">{tr("Remote session ended", "원격 세션이 종료되었습니다")}</h2>
-            <p>{tr("That computer reported that this session ended.", "그 컴퓨터에서 이 세션이 종료되었다고 알렸습니다.")}</p>
+            <h2 className="font-medium text-foreground">Remote session ended</h2>
+            <p>That computer reported that this session ended.</p>
             {continuityNotice && <p data-testid="pane-continuity-notice">{continuityNotice}</p>}
             <div className="mt-2 flex flex-wrap justify-center gap-2">
               <Button type="button" size="sm" variant="ghost" onClick={() => openSettingsSection("remote")} className="h-7 text-[11px]">
                 <Settings2 className="size-3.5" aria-hidden="true" />
-                <span>{tr("Machine settings", "컴퓨터 설정")}</span>
+                <span>Machine settings</span>
               </Button>
             </div>
           </div>
@@ -1094,11 +1084,11 @@ export function TerminalPane({
             <h2 className="shrink-0 whitespace-nowrap text-[12px] font-medium text-foreground">
               {splitPending
                 ? session.backendSessionId
-                  ? tr("Connecting to shell...", "셸에 연결하는 중...")
-                  : tr("Starting shell...", "셸을 시작하는 중...")
+                  ? "Connecting to shell..."
+                  : "Starting shell..."
                 : session.backendSessionId
-                  ? tr("Connection failed", "연결하지 못했습니다")
-                  : tr("Shell startup unconfirmed", "셸 시작을 확인하지 못했습니다")}
+                  ? "Connection failed"
+                  : "Shell startup unconfirmed"}
             </h2>
             {!splitPending ? (
               <>
@@ -1106,29 +1096,29 @@ export function TerminalPane({
                   error={
                     replacementError ??
                     (session.reconnectError
-                      ? plainError(session.reconnectError, tr("Couldn't start this shell.", "이 셸을 시작하지 못했습니다."))
-                      : tr("Startup was not confirmed.", "시작이 확인되지 않았습니다."))
+                      ? plainError(session.reconnectError, "Couldn't start this shell.")
+                      : "Startup was not confirmed.")
                   }
                 />
                 <div className="ml-auto flex gap-2">
                   <Button
                     onClick={() =>
                       void retryLocalSplit(session.id).catch((error) =>
-                        setReplacementError(plainError(error, tr("Couldn't start this shell.", "이 셸을 시작하지 못했습니다."))),
+                        setReplacementError(plainError(error, "Couldn't start this shell.")),
                       )
                     }
                   >
-                    {tr("Retry", "다시 시도")}
+                    Retry
                   </Button>
                   <Button
                     variant="outline"
                     onClick={() =>
                       void cancelLocalSplit(session.id).catch((error) =>
-                        setReplacementError(plainError(error, tr("Couldn't cancel starting this shell.", "셸 시작을 취소하지 못했습니다."))),
+                        setReplacementError(plainError(error, "Couldn't cancel starting this shell.")),
                       )
                     }
                   >
-                    {tr("Cancel", "취소")}
+                    Cancel
                   </Button>
                 </div>
               </>
@@ -1145,7 +1135,7 @@ export function TerminalPane({
           className="absolute inset-x-0 bottom-0 z-20 border-t border-border bg-card px-3 py-1.5 text-left"
         >
           <div className="flex min-w-0 items-center gap-x-2.5">
-            <h2 className="shrink-0 whitespace-nowrap text-[12px] font-medium text-foreground">{tr("Setup running", "설정 실행 중")}</h2>
+            <h2 className="shrink-0 whitespace-nowrap text-[12px] font-medium text-foreground">Setup running</h2>
             <code className="min-w-0 truncate text-[12px] text-muted-foreground">{session.setupCommand}</code>
             <Button
               size="sm"
@@ -1153,7 +1143,7 @@ export function TerminalPane({
               className="ml-auto h-7 shrink-0 text-[11px]"
               onClick={() => setSetupNoteDismissed(true)}
             >
-              {tr("Dismiss", "닫기")}
+              Dismiss
             </Button>
           </div>
         </div>
@@ -1182,13 +1172,13 @@ export function TerminalPane({
           className="absolute inset-x-0 bottom-0 z-20 cursor-pointer select-none border-t border-border bg-card px-3 py-1.5 text-left"
         >
           <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
-            <h2 className="shrink-0 whitespace-nowrap text-[12px] font-medium text-foreground">{tr("Suspended", "일시 중지됨")}</h2>
+            <h2 className="shrink-0 whitespace-nowrap text-[12px] font-medium text-foreground">Suspended</h2>
             <p className="text-[12px] text-muted-foreground">
-              {getDaemonSuspension(session.id)?.suspensionSource ?? tr("Stop source unconfirmed", "중단 원인이 확인되지 않았습니다")}
+              {getDaemonSuspension(session.id)?.suspensionSource ?? "Stop source unconfirmed"}
             </p>
             <div className="ml-auto">
               <Button size="sm" className="h-7 shrink-0 text-[11px]" onClick={(e) => { e.stopPropagation(); handleResume(); }}>
-                {tr("Resume", "재개")}
+                Resume
               </Button>
             </div>
           </div>
@@ -1244,55 +1234,55 @@ export function TerminalPane({
             <h2 id={titleId} className="min-w-[4rem] shrink-0 text-[12px] font-medium text-foreground">
               {isConnectionLost
                 ? isSshSession
-                  ? sshInstallTitle(sshInstallPhase) ?? tr("Reconnecting...", "다시 연결하는 중...")
+                  ? sshInstallTitle(sshInstallPhase) ?? "Reconnecting..."
                   : session.reconnectLifecycle === "spawning" || session.reconnectLifecycle === "binding"
-                    ? tr("Starting shell...", "셸을 시작하는 중...")
-                    : tr("Reconnecting...", "다시 연결하는 중...")
+                    ? "Starting shell..."
+                    : "Reconnecting..."
                 : isStartFailed
                 ? pendingLocal
-                  ? sshInstallTitle(sshInstallPhase) ?? (isSshSession ? tr("Starting remote session...", "원격 세션을 시작하는 중...") : tr("Starting session...", "세션을 시작하는 중..."))
-                  : recoveryState?.reason === TERMINAL_UNCONFIRMED ? tr("Terminal not open", "터미널이 열려 있지 않습니다")
-                  : isSshSession ? tr("Couldn't start remote session", "원격 세션을 시작하지 못했습니다") : tr("Couldn't start session", "세션을 시작하지 못했습니다")
+                  ? sshInstallTitle(sshInstallPhase) ?? (isSshSession ? "Starting remote session..." : "Starting session...")
+                  : recoveryState?.reason === TERMINAL_UNCONFIRMED ? "Terminal not open"
+                  : isSshSession ? "Couldn't start remote session" : "Couldn't start session"
                 : holder || openElsewhere
-                ? tr(`Open on ${holder ?? "another device"}`, `${holder ?? "다른 기기"}에서 열려 있습니다`)
+                ? `Open on ${holder ?? "another device"}`
                 : isSshSession
                 ? isRecoveryBlocked
-                  ? tr("Session recovery blocked", "세션 복구가 차단되었습니다")
+                  ? "Session recovery blocked"
                   : isRecoveryExited
-                    ? tr("Remote session exited", "원격 세션이 종료되었습니다")
+                    ? "Remote session exited"
                     : isSshRestoreFailed
-                      ? tr("Session can't be restored", "세션을 복원할 수 없습니다")
+                      ? "Session can't be restored"
                       : isSshExpired
-                        ? tr("Remote session ended", "원격 세션이 종료되었습니다")
-                        : tr("Session can't be restored", "세션을 복원할 수 없습니다")
+                        ? "Remote session ended"
+                        : "Session can't be restored"
                 : isRecoveryBlocked
-                  ? tr("Session recovery blocked", "세션 복구가 차단되었습니다")
+                  ? "Session recovery blocked"
                   : isStandbyShell
                   ? replacementError
-                    ? tr("Couldn't start shell", "셸을 시작하지 못했습니다")
+                    ? "Couldn't start shell"
                     : isPending
-                      ? tr("Starting shell...", "셸을 시작하는 중...")
-                      : tr("Shell not running", "셸이 실행되고 있지 않습니다")
+                      ? "Starting shell..."
+                      : "Shell not running"
                   : isPairedEnded
-                    ? tr("Remote session ended", "원격 세션이 종료되었습니다")
+                    ? "Remote session ended"
                   : isAgentSession
-                    ? tr("Connection lost", "연결이 끊겼습니다")
+                    ? "Connection lost"
                     : isPairedSession && !isRecoveryExited
-                      ? tr("Connection lost", "연결이 끊겼습니다")
+                      ? "Connection lost"
                     : session.exitCode != null && session.exitCode !== 0
-                    ? tr(`Shell exited (code ${session.exitCode})`, `셸이 종료되었습니다 (코드 ${session.exitCode})`)
-                    : tr("Shell exited", "셸이 종료되었습니다")}
+                    ? `Shell exited (code ${session.exitCode})`
+                    : "Shell exited"}
             </h2>
 
             {outageElapsed !== null && !isConnectionLost && !holder && !openElsewhere ? (
               <span data-testid="terminal-pane-outage-elapsed" className="min-w-0 text-[12px] tabular-nums text-muted-foreground">
-                {tr(`down ${outageElapsed}`, `${outageElapsed} 동안 중단됨`)}
+                {`down ${outageElapsed}`}
               </span>
             ) : null}
 
             {exitedAt !== null && !isRecoverableOutage && !isRecoveryBlocked ? (
               <time dateTime={new Date(exitedAt).toISOString()} className="min-w-0 truncate text-[12px] tabular-nums text-muted-foreground">
-                {new Date(exitedAt).toLocaleTimeString(intlLocale(appLanguage()), { hour: "2-digit", minute: "2-digit" })}
+                {new Date(exitedAt).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })}
               </time>
             ) : null}
 
@@ -1317,7 +1307,7 @@ export function TerminalPane({
                 onClick={() => void openShell(true)}
                 className="h-7 shrink-0 text-[11px]"
               >
-                <span>{tr("Start a new shell", "새 셸 시작")}</span>
+                <span>Start a new shell</span>
               </Button>
             ) : null}
 
@@ -1332,11 +1322,11 @@ export function TerminalPane({
                     size="sm"
                     variant="ghost"
                     disabled={pendingLocal}
-                    aria-label={confirmReplace ? tr("Confirm replacing running session", "실행 중인 세션 교체 확인") : tr("Open new shell", "새 셸 열기")}
+                    aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                     onClick={handleOpenNewShell}
                     className="h-7 shrink-0 text-[11px]"
                   >
-                    <span>{confirmReplace ? tr("Replace session", "세션 교체") : tr("Open new shell", "새 셸 열기")}</span>
+                    <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                   </Button>
                 ) : null}
               </div>
@@ -1352,7 +1342,7 @@ export function TerminalPane({
                   className="ml-auto h-7 shrink-0 text-[11px]"
                 >
                   {isPending ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
-                  <span>{!isAgentSession ? tr("Retry", "다시 시도") : isSshSession ? tr("Reconnect or open shell", "다시 연결 또는 셸 열기") : tr("Open new shell", "새 셸 열기")}</span>
+                  <span>{!isAgentSession ? "Retry" : isSshSession ? "Reconnect or open shell" : "Open new shell"}</span>
                 </Button>
               ) : null
             ) : isSshSession && !holder ? (
@@ -1370,14 +1360,14 @@ export function TerminalPane({
                           variant="secondary"
                           disabled={isPending || retryState === "checking"}
                           aria-busy={isPending || retryState === "checking"}
-                          aria-label={tr("Retry session recovery", "세션 복구 다시 시도")}
+                          aria-label="Retry session recovery"
                           onClick={handleReconnect}
                           className="h-7 shrink-0 text-[11px]"
                         >
                           {retryState === "checking"
                             ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                             : <RefreshCw className="size-3.5" aria-hidden="true" />}
-                          <span>{retryState === "checking" ? tr("Checking...", "확인하는 중...") : tr("Retry", "다시 시도")}</span>
+                          <span>{retryState === "checking" ? "Checking..." : "Retry"}</span>
                         </Button>
                       ) : null}
                       {machineSettingsButton}
@@ -1387,29 +1377,29 @@ export function TerminalPane({
                           size="sm"
                           variant={canRetryRecovery ? "ghost" : "secondary"}
                           disabled={isPending}
-                          aria-label={confirmReplace ? tr("Confirm replacing running session", "실행 중인 세션 교체 확인") : tr("Open new shell", "새 셸 열기")}
+                          aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                           onClick={handleOpenNewShell}
                           className="h-7 shrink-0 text-[11px]"
                         >
-                          <span>{confirmReplace ? tr("Replace session", "세션 교체") : tr("Open new shell", "새 셸 열기")}</span>
+                          <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                         </Button>
                       ) : null}
                     </div>
                   </>
                 ) : isRecoveryExited ? (
                   <>
-                    <p role="status" className="min-w-0 break-words text-[12px] text-muted-foreground">{tr("This session ended on that computer.", "그 컴퓨터에서 이 세션이 종료되었습니다.")}</p>
+                    <p role="status" className="min-w-0 break-words text-[12px] text-muted-foreground">This session ended on that computer.</p>
                     {onOpenNewShell && (canReplaceShellSession(session) || session.backendSessionId === null) ? (
                       <Button
                         type="button"
                         size="sm"
                         variant="secondary"
                         disabled={pendingLocal}
-                        aria-label={confirmReplace ? tr("Confirm replacing running session", "실행 중인 세션 교체 확인") : tr("Open new shell", "새 셸 열기")}
+                        aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"
                       >
-                        <span>{confirmReplace ? tr("Replace session", "세션 교체") : tr("Open new shell", "새 셸 열기")}</span>
+                        <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                       </Button>
                     ) : null}
                   </>
@@ -1417,7 +1407,7 @@ export function TerminalPane({
                   <>
                     {isSshRestoreFailed ? null : (
                       <p className="min-w-0 break-words text-[12px] text-muted-foreground">
-                        {tr("The process is no longer running on that computer.", "그 컴퓨터에서 프로세스가 더 이상 실행되고 있지 않습니다.")}
+                        The process is no longer running on that computer.
                       </p>
                     )}
                     {onOpenNewShell ? (
@@ -1426,18 +1416,18 @@ export function TerminalPane({
                         size="sm"
                         variant="secondary"
                         disabled={pendingLocal}
-                        aria-label={confirmReplace ? tr("Confirm replacing running session", "실행 중인 세션 교체 확인") : tr("Open new shell", "새 셸 열기")}
+                        aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"
                       >
-                        <span>{confirmReplace ? tr("Replace session", "세션 교체") : tr("Open new shell", "새 셸 열기")}</span>
+                        <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                       </Button>
                     ) : null}
                   </>
                 ) : isSshLegacyLost ? (
                   <>
                     <p className="min-w-0 break-words text-[12px] text-muted-foreground">
-                      {tr("It was started by an older Ferryx version that can't reattach to it.", "이전 Ferryx 버전에서 시작된 세션이라 다시 연결할 수 없습니다.")}
+                      It was started by an older Ferryx version that can't reattach to it.
                     </p>
                     {onOpenNewShell ? (
                       <Button
@@ -1445,11 +1435,11 @@ export function TerminalPane({
                         size="sm"
                         variant="secondary"
                         disabled={pendingLocal}
-                        aria-label={confirmReplace ? tr("Confirm replacing running session", "실행 중인 세션 교체 확인") : tr("Open new shell", "새 셸 열기")}
+                        aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"
                       >
-                        <span>{confirmReplace ? tr("Replace session", "세션 교체") : tr("Open new shell", "새 셸 열기")}</span>
+                        <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                       </Button>
                     ) : null}
                   </>
@@ -1467,7 +1457,7 @@ export function TerminalPane({
                   className="h-7 shrink-0 text-[11px]"
                 >
                   {retryState === "checking" ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
-                  <span>{tr("Use here", "여기에서 사용")}</span>
+                  <span>Use here</span>
                 </Button>
               </div>
             ) : isAgentSession ? (
@@ -1483,14 +1473,14 @@ export function TerminalPane({
                           variant="secondary"
                           disabled={isPending || retryState === "checking"}
                           aria-busy={isPending || retryState === "checking"}
-                          aria-label={tr("Retry session recovery", "세션 복구 다시 시도")}
+                          aria-label="Retry session recovery"
                           onClick={handleReconnect}
                           className="h-7 shrink-0 text-[11px]"
                         >
                           {retryState === "checking"
                             ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                             : <RefreshCw className="size-3.5" aria-hidden="true" />}
-                          <span>{retryState === "checking" ? tr("Checking...", "확인하는 중...") : tr("Retry", "다시 시도")}</span>
+                          <span>{retryState === "checking" ? "Checking..." : "Retry"}</span>
                         </Button>
                       ) : null}
                       {machineSettingsButton}
@@ -1500,11 +1490,11 @@ export function TerminalPane({
                           size="sm"
                           variant={canRetryRecovery ? "ghost" : "secondary"}
                           disabled={isPending}
-                          aria-label={confirmReplace ? tr("Confirm replacing running session", "실행 중인 세션 교체 확인") : tr("Open new shell", "새 셸 열기")}
+                          aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                           onClick={handleOpenNewShell}
                           className="h-7 shrink-0 text-[11px]"
                         >
-                          <span>{confirmReplace ? tr("Replace session", "세션 교체") : tr("Open new shell", "새 셸 열기")}</span>
+                          <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                         </Button>
                       ) : null}
                     </div>
@@ -1518,10 +1508,10 @@ export function TerminalPane({
                     aria-busy={isPending}
                     aria-label={
                       isPending
-                        ? tr(`Reconnecting ${agentName} session`, `${agentName} 세션에 다시 연결하는 중`)
+                        ? `Reconnecting ${agentName} session`
                         : canRetryRecovery || affordance.canRetry
-                          ? tr(`Retry ${agentName} session`, `${agentName} 세션 다시 시도`)
-                          : tr(`Reconnect ${agentName} session`, `${agentName} 세션 다시 연결`)
+                          ? `Retry ${agentName} session`
+                          : `Reconnect ${agentName} session`
                     }
                     onClick={handleReconnect}
                     className="h-7 shrink-0 text-[11px]"
@@ -1529,15 +1519,15 @@ export function TerminalPane({
                     {isPending ? (
                       <>
                         <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                        <span>{tr("Reconnecting...", "다시 연결하는 중...")}</span>
+                        <span>Reconnecting...</span>
                       </>
                     ) : canRetryRecovery || affordance.canRetry ? (
                       <>
                         <RefreshCw className="size-3.5" aria-hidden="true" />
-                        <span>{tr("Retry", "다시 시도")}</span>
+                        <span>Retry</span>
                       </>
                     ) : (
-                      <span>{tr("Reconnect", "다시 연결")}</span>
+                      <span>Reconnect</span>
                     )}
                   </Button>
                 ) : canReattach ? (
@@ -1548,20 +1538,20 @@ export function TerminalPane({
                     disabled={isPending}
                     aria-busy={isPending}
                     aria-label={isPending
-                      ? tr(`Reconnecting ${agentName} session`, `${agentName} 세션에 다시 연결하는 중`)
-                      : tr(`Reconnect ${agentName} session`, `${agentName} 세션 다시 연결`)}
+                      ? `Reconnecting ${agentName} session`
+                      : `Reconnect ${agentName} session`}
                     onClick={handleReconnect}
                     className="h-7 shrink-0 text-[11px]"
                   >
                     {isPending ? (
                       <>
                         <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                        <span>{tr("Reconnecting...", "다시 연결하는 중...")}</span>
+                        <span>Reconnecting...</span>
                       </>
                     ) : (
                       <>
                         <RefreshCw className="size-3.5" aria-hidden="true" />
-                        <span>{tr("Reconnect", "다시 연결")}</span>
+                        <span>Reconnect</span>
                       </>
                     )}
                   </Button>
@@ -1572,11 +1562,11 @@ export function TerminalPane({
                     variant="secondary"
                     disabled={true}
                     aria-busy={true}
-                    aria-label={tr(`Reconnecting ${agentName} session`, `${agentName} 세션에 다시 연결하는 중`)}
+                    aria-label={`Reconnecting ${agentName} session`}
                     className="h-7 shrink-0 text-[11px]"
                   >
                     <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                    <span>{tr("Reconnecting...", "다시 연결하는 중...")}</span>
+                    <span>Reconnecting...</span>
                   </Button>
                 ) : onOpenNewShell && canReplaceShellSession(session) ? (
                   <Button
@@ -1584,11 +1574,11 @@ export function TerminalPane({
                     size="sm"
                     variant="secondary"
                     disabled={isPending}
-                    aria-label={confirmReplace ? tr("Confirm replacing running session", "실행 중인 세션 교체 확인") : tr("Open new shell", "새 셸 열기")}
+                    aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                     onClick={handleOpenNewShell}
                     className="h-7 shrink-0 text-[11px]"
                   >
-                    <span>{confirmReplace ? tr("Replace session", "세션 교체") : tr("Open new shell", "새 셸 열기")}</span>
+                    <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                   </Button>
                 ) : null}
               </div>
@@ -1605,14 +1595,14 @@ export function TerminalPane({
                           variant="secondary"
                           disabled={isPending || retryState === "checking"}
                           aria-busy={isPending || retryState === "checking"}
-                          aria-label={tr("Retry session recovery", "세션 복구 다시 시도")}
+                          aria-label="Retry session recovery"
                           onClick={handleReconnect}
                           className="h-7 shrink-0 text-[11px]"
                         >
                           {retryState === "checking"
                             ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                             : <RefreshCw className="size-3.5" aria-hidden="true" />}
-                          <span>{retryState === "checking" ? tr("Checking...", "확인하는 중...") : tr("Retry", "다시 시도")}</span>
+                          <span>{retryState === "checking" ? "Checking..." : "Retry"}</span>
                         </Button>
                       ) : null}
                       {machineSettingsButton}
@@ -1622,11 +1612,11 @@ export function TerminalPane({
                           size="sm"
                           variant={canRetryRecovery ? "ghost" : "secondary"}
                           disabled={isPending}
-                          aria-label={confirmReplace ? tr("Confirm replacing running session", "실행 중인 세션 교체 확인") : tr("Open new shell", "새 셸 열기")}
+                          aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                           onClick={handleOpenNewShell}
                           className="h-7 shrink-0 text-[11px]"
                         >
-                          <span>{confirmReplace ? tr("Replace session", "세션 교체") : tr("Open new shell", "새 셸 열기")}</span>
+                          <span>{confirmReplace ? "Replace session" : "Open new shell"}</span>
                         </Button>
                       ) : null}
                     </div>
@@ -1634,7 +1624,7 @@ export function TerminalPane({
                 ) : isStandbyShell && isPending ? (
                   <div className="flex min-w-0 items-center gap-2 text-[12px] text-muted-foreground">
                     <Loader2 className="size-4 animate-spin text-muted-foreground motion-reduce:animate-none" aria-hidden="true" />
-                    <span>{tr("Starting a new shell in this directory...", "이 디렉터리에서 새 셸을 시작하는 중...")}</span>
+                    <span>Starting a new shell in this directory...</span>
                   </div>
                 ) : (
                   <>
@@ -1646,20 +1636,20 @@ export function TerminalPane({
                         disabled={isPending}
                         aria-busy={isPending}
                         aria-label={isPending
-                          ? tr("Reconnecting", "다시 연결하는 중")
-                          : canRetryRecovery ? tr("Retry session recovery", "세션 복구 다시 시도") : tr("Reconnect", "다시 연결")}
+                          ? "Reconnecting"
+                          : canRetryRecovery ? "Retry session recovery" : "Reconnect"}
                         onClick={handleReconnect}
                         className="h-7 shrink-0 text-[11px]"
                       >
                         {isPending ? (
                           <>
                             <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-                            <span>{tr("Reconnecting...", "다시 연결하는 중...")}</span>
+                            <span>Reconnecting...</span>
                           </>
                         ) : (
                           <>
                             <RefreshCw className="size-3.5" aria-hidden="true" />
-                            <span>{canRetryRecovery ? tr("Retry", "다시 시도") : tr("Reconnect", "다시 연결")}</span>
+                            <span>{canRetryRecovery ? "Retry" : "Reconnect"}</span>
                           </>
                         )}
                       </Button>
@@ -1670,14 +1660,14 @@ export function TerminalPane({
                       variant={canReattach || canRetryRecovery ? "ghost" : "secondary"}
                       disabled={isPending || !onOpenNewShell || !canReplaceShellSession(session)}
                       aria-label={isStandbyShell
-                        ? tr("Start shell", "셸 시작")
+                        ? "Start shell"
                         : confirmReplace
-                          ? tr("Confirm replacing running session", "실행 중인 세션 교체 확인")
-                          : tr("Open new shell", "새 셸 열기")}
+                          ? "Confirm replacing running session"
+                          : "Open new shell"}
                       onClick={handleOpenNewShell}
                       className="h-7 shrink-0 text-[11px]"
                     >
-                      <span>{isStandbyShell ? tr("Start shell", "셸 시작") : confirmReplace ? tr("Replace session", "세션 교체") : tr("Open new shell", "새 셸 열기")}</span>
+                      <span>{isStandbyShell ? "Start shell" : confirmReplace ? "Replace session" : "Open new shell"}</span>
                     </Button>
                   </>
                 )}
@@ -1685,10 +1675,7 @@ export function TerminalPane({
             )}
             {confirmReplace ? (
               <p role="alert" data-testid="terminal-pane-replace-confirm" className="basis-full text-[12px] text-status-warning">
-                {tr(
-                  "The current session may still be running. Press Replace session again to start a new shell here and close the old one.",
-                  "현재 세션이 아직 실행 중일 수 있습니다. 세션 교체를 한 번 더 누르면 이전 세션을 닫고 여기에서 새 셸을 시작합니다.",
-                )}
+                The current session may still be running. Press Replace session again to start a new shell here and close the old one.
               </p>
             ) : null}
             {restoreInBar ? null : enterHint}

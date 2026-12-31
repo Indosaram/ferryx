@@ -23,7 +23,6 @@ import {
 } from "../../lib/agentAccounts";
 import { cn } from "../../lib/cn";
 import { userFacingError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
@@ -53,15 +52,15 @@ const SELECT_CLASS =
 function quotaBadgeText(badge: ReturnType<typeof quotaBadge>): string {
   if (badge.kind === "probeBlocked") {
     if (badge.code === "INTERACTIVE_PROMPT_REQUIRED") {
-      return tr("Probe blocked · Sign-in needed", "조회 차단됨 · 로그인 필요");
+      return "Probe blocked · Sign-in needed";
     }
-    return tr("Probe blocked", "조회 차단됨");
+    return "Probe blocked";
   }
   if (badge.kind === "probeError") {
     if (badge.code === "PROBE_TIMEOUT" || badge.code === "TIMEOUT") {
-      return tr("Probe error · Timed out", "조회 오류 · 시간 초과");
+      return "Probe error · Timed out";
     }
-    return tr("Probe error", "조회 오류");
+    return "Probe error";
   }
   return badge.label;
 }
@@ -103,19 +102,19 @@ function agentAccountPlainError(error: unknown, lead: string): PlainError {
   const code = accountErrorCode(error);
   if (code === "ACCOUNT_NOT_FOUND") {
     return {
-      text: `${lead} ${tr("That account no longer exists.", "그 계정은 더 이상 없습니다.")}`,
+      text: `${lead} That account no longer exists.`,
       detail: code,
     };
   }
   if (code === "INVALID_ACCOUNT_ID") {
     return {
-      text: `${lead} ${tr("That account id isn't valid.", "계정 ID가 올바르지 않습니다.")}`,
+      text: `${lead} That account id isn't valid.`,
       detail: code,
     };
   }
   if (code === "DUPLICATE_ACCOUNT_ID" || code === "ALREADY_EXISTS") {
     return {
-      text: `${lead} ${tr("An account with that id already exists.", "같은 ID의 계정이 이미 있습니다.")}`,
+      text: `${lead} An account with that id already exists.`,
       detail: code,
     };
   }
@@ -153,7 +152,7 @@ export function AgentAccountsSection({
       setLoadError(
         agentAccountPlainError(
           error,
-          tr("Couldn't load agent accounts.", "에이전트 계정을 불러오지 못했습니다."),
+          "Couldn't load agent accounts.",
         ),
       );
     }
@@ -192,7 +191,7 @@ export function AgentAccountsSection({
   const setChain = (provider: AccountProvider, ids: readonly string[]) =>
     void run(
       `chain:${provider}`,
-      tr("Couldn't save the fallback chain.", "대체 순서를 저장하지 못했습니다."),
+      "Couldn't save the fallback chain.",
       () => api.setChain(provider, ids),
       (saved) =>
         setView((prev) => (prev ? { ...prev, fallbackChains: { ...prev.fallbackChains, [provider]: saved } } : prev)),
@@ -203,7 +202,7 @@ export function AgentAccountsSection({
     event.preventDefault();
     if (!draftIdValid) return;
     const label = draftLabel.trim();
-    void run("create", tr("Couldn't add the account.", "계정을 추가하지 못했습니다."), () =>
+    void run("create", "Couldn't add the account.", () =>
       api.upsert({
         id: draftId,
         provider: draftProvider,
@@ -279,7 +278,7 @@ export function AgentAccountsSection({
                             onCheckedChange={(checked) =>
                               void run(
                                 `toggle:${profile.id}`,
-                                tr("Couldn't update the account.", "계정 상태를 바꾸지 못했습니다."),
+                                "Couldn't update the account.",
                                 () => api.toggle(profile.id, checked),
                                 replaceProfile,
                               )
@@ -300,7 +299,7 @@ export function AgentAccountsSection({
                           onClick={() =>
                             void run(
                               `probe:${profile.id}`,
-                              tr("Couldn't refresh quota.", "할당량을 새로 고치지 못했습니다."),
+                              "Couldn't refresh quota.",
                               () => api.probeNow(profile.id),
                               (lastQuota) => replaceProfile({ ...profile, lastQuota }),
                             )
@@ -323,7 +322,7 @@ export function AgentAccountsSection({
                             onCheckedChange={(checked) =>
                               void run(
                                 `opt-in:${profile.id}`,
-                                tr("Couldn't save the probe setting.", "조회 설정을 저장하지 못했습니다."),
+                                "Couldn't save the probe setting.",
                                 () => api.upsert({ id: profile.id, provider: profile.provider, claudeUsageProbeOptIn: checked }),
                                 replaceProfile,
                               )
@@ -349,7 +348,7 @@ export function AgentAccountsSection({
                               onClick={() =>
                                 void run(
                                   `delete:${profile.id}`,
-                                  tr("Couldn't delete the account.", "계정을 삭제하지 못했습니다."),
+                                  "Couldn't delete the account.",
                                   () => api.remove(profile.id),
                                   () => {
                                     setConfirmDelete(null);
@@ -434,10 +433,7 @@ export function AgentAccountsSection({
           </Button>
           {draftId !== "" && !draftIdValid ? (
             <p role="status" className="w-full text-[13px] text-destructive">
-              {tr(
-                "Use 1-64 letters, digits, - or _, starting with a letter or digit.",
-                "문자 또는 숫자로 시작하는 1~64자의 영문자, 숫자, -, _만 사용할 수 있습니다.",
-              )}
+              Use 1-64 letters, digits, - or _, starting with a letter or digit.
             </p>
           ) : null}
         </form>

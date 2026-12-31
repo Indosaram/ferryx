@@ -56,7 +56,6 @@ import { ErrorNote } from "../components/ui/ErrorNote";
 import { MobileSheet } from "./chat/MobileSheet";
 import { useEdgeSwipeBack } from "./home/useEdgeSwipeBack";
 import { errorDetail, plainError, userFacingCode, type PlainError } from "../lib/userFacingError";
-import { localized, tr } from "../mail/app/i18n/language";
 
 export const WORKTREE_FILE_READ_ROUTE = "/api/v1/workspace/worktree-file-read";
 
@@ -129,50 +128,29 @@ type ViewState =
     }
   | { readonly kind: "error"; readonly code: string | null; readonly error: PlainError; readonly retryable: boolean };
 
-export const FILE_READ_ERROR_COPY: Readonly<Record<string, string>> = localized({
-  en: {
-    FILE_OUTSIDE_WORKTREE: "This file is outside the worktree, so it can't be opened from the phone.",
-    FILE_NOT_SHOWN_IN_SESSION: "This file is outside the worktree and wasn't shown in this session's chat or terminal output.",
-    FILE_NOT_FOUND: "This file doesn't exist in the worktree anymore.",
-    FILE_BINARY: "This is a binary file, so there is no text to show.",
-    FILE_TOO_LARGE: "This file is too large to show on the phone. Images open up to 32 MB, audio, video and PDF up to 8 MB, text up to 2 MB.",
-    FILE_CHANGED: "This file changed while it was being loaded.",
-    PAYLOAD_TOO_LARGE: "This file is too large to show on the phone.",
-    UNSUPPORTED_REMOTE_FILE: "This session runs on another machine, so its files can't be opened from the phone.",
-    SESSION_NOT_FOUND: "That session has closed, so its files can't be opened.",
-    WORKTREE_NOT_FOUND: "That worktree no longer exists.",
-    PERMISSION_DENIED: "Your computer doesn't allow reading this file.",
-    INVALID_REQUEST: "That link doesn't name a file that can be opened.",
-    E2E_CHANNEL_REQUIRED: "Opening files over a relay requires an encrypted connection. Sign in with your Ferryx account.",
-    REPAIR_REQUIRED: "Opening files over a relay requires an encrypted connection. Sign in with your Ferryx account.",
-  },
-  ko: {
-    FILE_OUTSIDE_WORKTREE: "이 파일은 워크트리 밖에 있어 휴대폰에서 열 수 없습니다.",
-    FILE_NOT_SHOWN_IN_SESSION: "이 파일은 워크트리 밖에 있으며 이 세션의 대화나 터미널 출력에 표시되지 않았습니다.",
-    FILE_NOT_FOUND: "이 파일은 워크트리에 더 이상 없습니다.",
-    FILE_BINARY: "바이너리 파일이라 표시할 텍스트가 없습니다.",
-    FILE_TOO_LARGE: "파일이 너무 커서 휴대폰에서 열 수 없습니다. 이미지는 최대 32 MB, 오디오·비디오·PDF는 최대 8 MB, 텍스트는 최대 2 MB까지 열 수 있습니다.",
-    FILE_CHANGED: "파일을 불러오는 도중에 내용이 바뀌었습니다.",
-    PAYLOAD_TOO_LARGE: "파일이 너무 커서 휴대폰에서 열 수 없습니다.",
-    UNSUPPORTED_REMOTE_FILE: "이 세션은 다른 컴퓨터에서 실행 중이라 휴대폰에서 파일을 열 수 없습니다.",
-    SESSION_NOT_FOUND: "그 세션이 닫혀 파일을 열 수 없습니다.",
-    WORKTREE_NOT_FOUND: "그 워크트리는 더 이상 없습니다.",
-    PERMISSION_DENIED: "컴퓨터에서 이 파일을 읽을 권한이 없습니다.",
-    INVALID_REQUEST: "열 수 있는 파일이 지정되지 않은 링크입니다.",
-    E2E_CHANNEL_REQUIRED: "중계 연결로 파일을 열려면 암호화된 연결이 필요합니다. Ferryx 계정으로 로그인하세요.",
-    REPAIR_REQUIRED: "중계 연결로 파일을 열려면 암호화된 연결이 필요합니다. Ferryx 계정으로 로그인하세요.",
-  },
-});
+export const FILE_READ_ERROR_COPY: Readonly<Record<string, string>> = {
+  FILE_OUTSIDE_WORKTREE: "This file is outside the worktree, so it can't be opened from the phone.",
+  FILE_NOT_SHOWN_IN_SESSION: "This file is outside the worktree and wasn't shown in this session's chat or terminal output.",
+  FILE_NOT_FOUND: "This file doesn't exist in the worktree anymore.",
+  FILE_BINARY: "This is a binary file, so there is no text to show.",
+  FILE_TOO_LARGE: "This file is too large to show on the phone. Images open up to 32 MB, audio, video and PDF up to 8 MB, text up to 2 MB.",
+  FILE_CHANGED: "This file changed while it was being loaded.",
+  PAYLOAD_TOO_LARGE: "This file is too large to show on the phone.",
+  UNSUPPORTED_REMOTE_FILE: "This session runs on another machine, so its files can't be opened from the phone.",
+  SESSION_NOT_FOUND: "That session has closed, so its files can't be opened.",
+  WORKTREE_NOT_FOUND: "That worktree no longer exists.",
+  PERMISSION_DENIED: "Your computer doesn't allow reading this file.",
+  INVALID_REQUEST: "That link doesn't name a file that can be opened.",
+  E2E_CHANNEL_REQUIRED: "Opening files over a relay requires an encrypted connection. Sign in with your Ferryx account.",
+  REPAIR_REQUIRED: "Opening files over a relay requires an encrypted connection. Sign in with your Ferryx account.",
+};
 
 function unreachableCopy(): string {
-  return tr("Couldn't reach that computer. Check that Ferryx is running on it.", "그 컴퓨터에 연결하지 못했습니다. Ferryx가 실행 중인지 확인하세요.");
+  return "Couldn't reach that computer. Check that Ferryx is running on it.";
 }
 
 function relayE2eForbiddenCopy(): string {
-  return tr(
-    "Opening files over a relay requires an encrypted connection, or that computer's Ferryx needs an update.",
-    "중계 연결로 파일을 열려면 암호화된 연결이 필요하거나, 그 컴퓨터의 Ferryx를 업데이트해야 합니다.",
-  );
+  return "Opening files over a relay requires an encrypted connection, or that computer's Ferryx needs an update.";
 }
 
 const RETRYABLE_ERROR_CODES = new Set([
@@ -549,17 +527,14 @@ function BinaryViewer({ file, generation, onReload }: { file: ViewerFile; genera
       if (file.mediaUrl.startsWith("http://127.0.0.1:")) {
         setFailure({
           file,
-          error: tr(
-            "External open isn't supported for encrypted relay streams.",
-            "암호화된 중계 스트림은 외부 앱으로 열 수 없습니다.",
-          ),
+          error: "External open isn't supported for encrypted relay streams.",
         });
         return;
       }
       openExternal(file.mediaUrl);
     },
     onFailure: (next: { message: string }) =>
-      setFailure({ file, error: plainError(next, tr("Couldn't show this file.", "이 파일을 표시하지 못했습니다.")) }),
+      setFailure({ file, error: plainError(next, "Couldn't show this file.") }),
   };
   return (
     <>
@@ -702,7 +677,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
           code,
           error: specific
             ? { text: specific, detail: errorDetail(rawError) }
-            : plainError(rawError, tr("Couldn't open the file.", "파일을 열지 못했습니다.")),
+            : plainError(rawError, "Couldn't open the file."),
           retryable: !bodylessRelay403 && isRetryableFailure(response.status, code),
         },
       });
@@ -827,7 +802,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
                   kind: "error",
                   code: null,
                   error: {
-                    text: tr("Couldn't load the media stream. Try again.", "미디어 스트림을 불러오지 못했습니다. 다시 시도하세요."),
+                    text: "Couldn't load the media stream. Try again.",
                     detail: null,
                   },
                   retryable: true,
@@ -861,10 +836,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
               kind: "error",
               code: null,
               error: {
-                text: tr(
-                  "Couldn't open the media stream on this connection. Try again.",
-                  "이 연결에서 미디어 스트림을 열지 못했습니다. 다시 시도하세요.",
-                ),
+                text: "Couldn't open the media stream on this connection. Try again.",
                 detail: null,
               },
               retryable: true,
@@ -919,7 +891,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
         view: {
           kind: "error",
           code: null,
-          error: plainError({ status: 200 }, tr("Couldn't open the file.", "파일을 열지 못했습니다.")),
+          error: plainError({ status: 200 }, "Couldn't open the file."),
           retryable: true,
         },
       });
@@ -951,7 +923,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
           code: reasonCode,
           error: specific
             ? { text: specific, detail: errorDetail(reason) }
-            : plainError(reason, tr("Couldn't open the file.", "파일을 열지 못했습니다.")),
+            : plainError(reason, "Couldn't open the file."),
           retryable,
         },
       });
@@ -1176,7 +1148,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
                 className="inline-flex min-h-11 items-center gap-1.5 rounded-md border border-chat-border bg-chat-surface px-3 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <RotateCw className="size-3.5" aria-hidden="true" />
-                {tr("Try again", "다시 시도")}
+                Try again
               </button>
             ) : null}
           </div>
@@ -1327,10 +1299,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
                       view: {
                         kind: "largeMedia",
                         stream,
-                        downloadError: tr(
-                          "This file is larger than 256 MB, which exceeds browser download memory over a relay. Use the Ferryx mobile app or a direct connection.",
-                          "이 파일은 256 MB보다 커서 브라우저의 중계 다운로드 메모리를 초과합니다. Ferryx 모바일 앱이나 직접 연결을 사용하세요.",
-                        ),
+                        downloadError: "This file is larger than 256 MB, which exceeds browser download memory over a relay. Use the Ferryx mobile app or a direct connection.",
                       },
                     });
                     return;
@@ -1385,7 +1354,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
                               view: {
                                 kind: "largeMedia",
                                 stream,
-                                downloadError: tr("Download interrupted. Try again.", "다운로드가 중단되었습니다. 다시 시도하세요."),
+                                downloadError: "Download interrupted. Try again.",
                               },
                             });
                           }
@@ -1425,7 +1394,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
                         view: {
                           kind: "largeMedia",
                           stream,
-                          downloadError: tr("Download interrupted. Try again.", "다운로드가 중단되었습니다. 다시 시도하세요."),
+                          downloadError: "Download interrupted. Try again.",
                         },
                       });
                       return;
@@ -1454,7 +1423,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
                       view: {
                         kind: "largeMedia",
                         stream,
-                        downloadError: plainError(reason, tr("Couldn't download the file.", "파일을 다운로드하지 못했습니다.")),
+                        downloadError: plainError(reason, "Couldn't download the file."),
                       },
                     });
                   });

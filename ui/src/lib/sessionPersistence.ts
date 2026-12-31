@@ -1,4 +1,3 @@
-import { tr } from "../mail/app/i18n/language";
 import { OWNER_ENDED_REASON } from "./paneContinuity";
 import { LAST_SESSION_ASKED, TERMINAL_UNCONFIRMED } from "./recoveryReasonCopy";
 import { hasValidProjectTarget } from "./projectIdentity";
@@ -1101,7 +1100,7 @@ export function deserializeWorkspaceState(
         reconnectLifecycle: "failed",
         reconnectError: {
           code: "SPAWN_ATTEMPT_TIMEOUT",
-          message: tr("Couldn't confirm that the shell started. Try again.", "셸이 시작되었는지 확인하지 못했습니다. 다시 시도하세요."),
+          message: "Couldn't confirm that the shell started. Try again.",
           details: { delivery: "ambiguous" },
         },
       });

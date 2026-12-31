@@ -173,7 +173,6 @@ import { isMachineUnreachable, projectConnectFailureCopy, recoveryReasonCopy, sp
 import { isSupervisorConnectionFailure, RECONNECT_RETRY_MS, reconnectingText } from "./lib/supervisorConnection";
 import { toastError } from "./lib/toastError";
 import { userFacingError } from "./lib/userFacingError";
-import { tr } from "./mail/app/i18n/language";
 import { machineLossCount, machineRefusalCount, machineSuccessCount, noteMachineAnswered, noteMachineAsked, noteMachineFailure, onMachineReturned, pairedMachineKey, sshMachineKey } from "./lib/machineContact";
 import { watchSshPaneContact } from "./state/sshPaneContact";
 import { usePairedHostReachability } from "./lib/pairedHostReachability";
@@ -639,12 +638,12 @@ export function reportLocalRegistrationFailure(project: RegisteredProject, error
   if (isDaemonReconnectingCode(toIpcError(error).code)) return;
   const name = project.repoRoot.split(/[\\/]/).filter(Boolean).pop() ?? project.workspaceId;
   const summary = userFacingError(error);
-  toast.error(tr(`Couldn't open project "${name}"`, `"${name}" 프로젝트를 열지 못했습니다`), {
+  toast.error(`Couldn't open project "${name}"`, {
     id: `local-registration:${project.workspaceId}`,
-    description: `${tr("New terminals in this project won't open until it connects.", "프로젝트가 연결될 때까지 새 터미널을 열 수 없습니다.")} ${summary}`,
+    description: `New terminals in this project won't open until it connects. ${summary}`,
     duration: Infinity,
     action: {
-      label: tr("Retry", "다시 시도"),
+      label: "Retry",
       onClick: () => {
         void ensureLocalProjectsRegistered([project]);
       },
@@ -2123,7 +2122,7 @@ function WorkspaceApp({
         await resetWorktreeAgentState(worktree.path);
         toast.success("Agent state reset");
       } catch (err) {
-        toastError(err, tr("Couldn't reset the agent state.", "에이전트 상태를 초기화하지 못했습니다."));
+        toastError(err, "Couldn't reset the agent state.");
       }
     },
     [resetWorktreeAgentState],
@@ -5154,7 +5153,7 @@ function WorkspaceApp({
             adopt(project.workspaceId);
           })
           .catch((error: unknown) =>
-            toastError(error, tr("Couldn't open this session's folder as a project.", "이 세션의 폴더를 프로젝트로 열지 못했습니다.")),
+            toastError(error, "Couldn't open this session's folder as a project."),
           );
         return;
       }
@@ -7816,7 +7815,7 @@ function WorkspaceApp({
         // back before the canvas is asked to show it.
         selectActivityMode("browser");
         void activateMahoTab(browserStore, resolved.browserId).catch((error: unknown) =>
-          toastError(error, tr("Couldn't restore the tab.", "탭을 복원하지 못했습니다.")),
+          toastError(error, "Couldn't restore the tab."),
         );
         return;
       }
@@ -8499,7 +8498,7 @@ function WorkspaceApp({
         if (!cancelled) {
           setGlobalHotkeyStatus(
             userFacingError(error, {
-              lead: tr("Couldn't register the global shortcut.", "전역 단축키를 등록하지 못했습니다."),
+              lead: "Couldn't register the global shortcut.",
             }),
           );
         }
@@ -8679,12 +8678,9 @@ function WorkspaceApp({
       toast.dismiss(toastId);
       return;
     }
-    toast.warning(tr("Terminals on paired computers are turned off.", "페어링된 컴퓨터의 터미널이 꺼져 있습니다."), {
+    toast.warning("Terminals on paired computers are turned off.", {
       id: toastId,
-      description: tr(
-        "Turn on paired projects in Settings to use them. Your saved tabs and panes are kept.",
-        "사용하려면 설정에서 페어링된 프로젝트를 켜세요. 저장된 탭과 창은 그대로 유지됩니다.",
-      ),
+      description: "Turn on paired projects in Settings to use them. Your saved tabs and panes are kept.",
       duration: Infinity,
     });
     return () => {
@@ -8994,7 +8990,7 @@ function WorkspaceApp({
           toast.success("The ferryx command is ready in your terminal.");
         })
         .catch((error: unknown) =>
-          toastError(error, tr("Couldn't install the ferryx command.", "ferryx 명령을 설치하지 못했습니다.")),
+          toastError(error, "Couldn't install the ferryx command."),
         );
       return;
     }
@@ -9278,9 +9274,9 @@ function WorkspaceApp({
             hostLabel={getCachedSshHosts()?.find((host) => host.id === sshHostId)?.label ?? activeProject.target.hostId}
             message={!activeSshTabOperation?.error && activeRegistrationReconnecting
               ? reconnectingText()
-              : registeredProjectId !== activeProject.workspaceId ? tr("Connecting via SSH...", "SSH로 연결하는 중...")
-              : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? tr("Restoring workspace...", "작업 공간을 복원하는 중...")
-              : tr("Opening terminal...", "터미널을 여는 중...")}
+              : registeredProjectId !== activeProject.workspaceId ? "Connecting via SSH..."
+              : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? "Restoring workspace..."
+              : "Opening terminal..."}
             error={activeSshTabOperation?.error ?? (activeRegistrationReconnecting ? undefined : activeRegistrationError)}
             slowNotice={!activeSshTabOperation?.error && activeRegistrationReconnecting ? undefined : slowConnectNotice}
             onRetry={() => {
@@ -9296,16 +9292,13 @@ function WorkspaceApp({
             message={!activeSshTabOperation?.error && activeRegistrationReconnecting
               ? reconnectingText()
               : registeredProjectId !== activeProject.workspaceId
-              ? tr(`Connecting to ${activeProjectHostLabel ?? activeProject.target.hostId}...`, `${activeProjectHostLabel ?? activeProject.target.hostId}에 연결하는 중...`)
-              : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? tr("Restoring workspace...", "작업 공간을 복원하는 중...")
-              : tr("Opening terminal...", "터미널을 여는 중...")}
+              ? `Connecting to ${activeProjectHostLabel ?? activeProject.target.hostId}...`
+              : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? "Restoring workspace..."
+              : "Opening terminal..."}
             error={activeSshTabOperation ? activeSshTabOperation.error : (activeRegistrationReconnecting ? undefined : activeRegistrationError)}
             slowNotice={!activeSshTabOperation?.error && activeRegistrationReconnecting ? undefined : slowConnectNotice}
-            errorTitle={tr(
-              `Couldn't connect to ${activeProjectHostLabel ?? activeProject.target.hostId}`,
-              `${activeProjectHostLabel ?? activeProject.target.hostId}에 연결하지 못했습니다`,
-            )}
-            settingsLabel={tr("Open Remote Settings", "원격 설정 열기")}
+            errorTitle={`Couldn't connect to ${activeProjectHostLabel ?? activeProject.target.hostId}`}
+            settingsLabel="Open Remote Settings"
             onRetry={() => {
               if (activeSshTabOperation?.error) activeSshTabOperation.retry();
               else triggerManualRegistrationRetry();

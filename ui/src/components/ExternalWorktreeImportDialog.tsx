@@ -4,7 +4,6 @@ import { useRef, useState } from "react";
 import { rememberPromptedExternalWorktrees, setExternalWorktreePromptMuted } from "../lib/externalWorktrees";
 import { registerProject, type ExternalWorktree, type RegisteredProject } from "../lib/tauri";
 import { plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { deriveWorkspaceId } from "./ProjectDialogs";
 import { ErrorNote } from "./ui/ErrorNote";
 import { useModalDialog } from "./useModalDialog";
@@ -82,7 +81,7 @@ export function ExternalWorktreeImportDialog({ workspaceId, worktrees, projects,
       } catch (cause) {
         failed[worktree.path] = plainError(
           cause,
-          tr("Couldn't import this worktree.", "이 워크트리를 가져오지 못했습니다."),
+          "Couldn't import this worktree.",
         );
       }
     }

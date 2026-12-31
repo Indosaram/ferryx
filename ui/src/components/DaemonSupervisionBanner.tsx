@@ -4,7 +4,6 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import { isDesktopShell } from "../lib/clientRuntime";
-import { tr } from "../mail/app/i18n/language";
 
 const DEFERRED_UPDATE_CHANGED_EVENT = "daemon-deferred-update-changed";
 
@@ -73,14 +72,11 @@ export function DaemonSupervisionBanner({ refreshKey }: DaemonSupervisionBannerP
         <AlertTriangle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
         <div className="min-w-0 flex-1">
           <span>
-            {tr(
-              "The background service stopped and didn't restart automatically. Quit and reopen Ferryx to start it again.",
-              "백그라운드 서비스가 멈춘 뒤 자동으로 다시 시작되지 않았습니다. Ferryx를 종료했다가 다시 열어 주세요.",
-            )}
+            The background service stopped and didn't restart automatically. Quit and reopen Ferryx to start it again.
           </span>
           <details className="mt-1 text-[11px] font-normal text-destructive-foreground/80">
             <summary className="w-fit cursor-pointer select-none">
-              {tr("Details", "자세히")}
+              Details
             </summary>
             <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">
               {banner}
@@ -99,10 +95,7 @@ export function DaemonSupervisionBanner({ refreshKey }: DaemonSupervisionBannerP
       >
         <Clock aria-hidden="true" className="size-3.5 shrink-0 text-status-warning" />
         <span>
-          {tr(
-            "An update is ready and will finish once your current work completes.",
-            "업데이트가 준비되었습니다. 현재 작업이 끝나면 자동으로 적용됩니다.",
-          )}
+          An update is ready and will finish once your current work completes.
         </span>
       </div>
     );

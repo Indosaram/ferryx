@@ -2,7 +2,6 @@
 // SetupStatus (one shape for `cmd_supervisor_setup_status`, the snapshot's `setup` field and
 // `GET /api/v1/supervisor/setup`), what it means for the person, and the next action to offer.
 // Pure: no Tauri or transport imports, so the phone bundle can use it.
-import { tr } from "../mail/app/i18n/language";
 import { SUPERVISOR_SETUP_BANNER_DISMISSED_STORAGE_KEY } from "./storageKeys";
 import { userFacingError } from "./userFacingError";
 
@@ -49,7 +48,7 @@ export type SetupStatus = {
 /** What to tell the person about a refused setup call. */
 export function setupErrorText(error: { code: string; message: string }): string {
   return userFacingError(error, {
-    lead: tr("Couldn't update supervisor setup.", "수퍼바이저 설정을 업데이트하지 못했습니다."),
+    lead: "Couldn't update supervisor setup.",
   });
 }
 
@@ -179,16 +178,10 @@ export function adoptSummary(result: Extract<AdoptAllResult, { kind: "ok" }>): s
   const handed = result.adopted.length;
   const head =
     handed === 0
-      ? tr("No jobs were handed over.", "넘긴 작업이 없습니다.")
-      : tr(
-          `Handed ${handed} job${handed === 1 ? "" : "s"} to the supervisor.`,
-          `작업 ${handed}개를 수퍼바이저에 넘겼습니다.`,
-        );
+      ? "No jobs were handed over."
+      : `Handed ${handed} job${handed === 1 ? "" : "s"} to the supervisor.`;
   if (result.refused.length === 0) return head;
-  return tr(
-    `${head} ${result.refused.length} could not be handed over.`,
-    `${head} ${result.refused.length}개는 넘기지 못했습니다.`,
-  );
+  return `${head} ${result.refused.length} could not be handed over.`;
 }
 
 /**
@@ -266,58 +259,58 @@ function plural(n: number, one: string, many = `${one}s`): string {
 }
 
 function coreRow(status: SetupStatus): SetupChecklistRow {
-  const base = { id: "core" as const, label: tr("Supervisor core", "수퍼바이저 코어") };
+  const base = { id: "core" as const, label: "Supervisor core" };
   const { harness, available, fallback } = status.core;
-  const answers = fallback ? tr(`; ${fallback} answers meanwhile`, `; 그동안 ${fallback}가 응답합니다`) : "";
+  const answers = fallback ? `; ${fallback} answers meanwhile` : "";
   if (status.nextAction === "unsupported_platform") {
     return {
       ...base,
       state: "blocked",
-      detail: tr("No supervisor core can run on this computer", "이 컴퓨터에서는 수퍼바이저 코어를 실행할 수 없습니다"),
+      detail: "No supervisor core can run on this computer",
     };
   }
-  if (status.nextAction === "wait_core") return { ...base, state: "active", detail: tr("Starting", "시작하는 중") };
+  if (status.nextAction === "wait_core") return { ...base, state: "active", detail: "Starting" };
   if (status.signInRequired) {
     return {
       ...base,
       state: "blocked",
-      detail: tr(`Sign in to ${harness ?? "the agent"}${answers}`, `${harness ?? "에이전트"}에 로그인하세요${answers}`),
+      detail: `Sign in to ${harness ?? "the agent"}${answers}`,
     };
   }
-  if (!available) return { ...base, state: "blocked", detail: tr(`Not available${answers}`, `사용할 수 없음${answers}`) };
-  if (!status.supervisorHealthy) return { ...base, state: "blocked", detail: tr("Failing", "오류 발생") };
-  return { ...base, state: "done", detail: harness ?? tr("Ready", "준비됨") };
+  if (!available) return { ...base, state: "blocked", detail: `Not available${answers}` };
+  if (!status.supervisorHealthy) return { ...base, state: "blocked", detail: "Failing" };
+  return { ...base, state: "done", detail: harness ?? "Ready" };
 }
 
 function modelRow(status: SetupStatus): SetupChecklistRow {
-  const base = { id: "model" as const, label: tr("Model", "모델") };
-  if (status.modelRequired) return { ...base, state: "blocked", detail: tr("Choose a model", "모델을 선택하세요") };
+  const base = { id: "model" as const, label: "Model" };
+  if (status.modelRequired) return { ...base, state: "blocked", detail: "Choose a model" };
   if (!status.core.available) {
-    return { ...base, state: "pending", detail: status.coreModel ?? tr("Waits for the core", "코어 대기 중") };
+    return { ...base, state: "pending", detail: status.coreModel ?? "Waits for the core" };
   }
-  return { ...base, state: "done", detail: status.coreModel ?? tr("The harness's default", "기본 모델") };
+  return { ...base, state: "done", detail: status.coreModel ?? "The harness's default" };
 }
 
 function cutoverRow(status: SetupStatus): SetupChecklistRow {
-  const base = { id: "cutover" as const, label: tr("Cut over to the supervisor", "수퍼바이저로 전환") };
+  const base = { id: "cutover" as const, label: "Cut over to the supervisor" };
   const { unifiedOpen, legacy, legacyHistory, origin } = status.intake;
-  if (unifiedOpen && legacy === "stopped") return { ...base, state: "done", detail: tr("Done", "완료") };
+  if (unifiedOpen && legacy === "stopped") return { ...base, state: "done", detail: "Done" };
   // A fresh install has no earlier job runner to stop: open intake is the whole cutover.
-  if (unifiedOpen && !legacyHistory) return { ...base, state: "done", detail: tr("Taking requests", "요청을 받는 중") };
+  if (unifiedOpen && !legacyHistory) return { ...base, state: "done", detail: "Taking requests" };
   if (origin === "rollback") {
     return {
       ...base,
       state: "pending",
-      detail: tr("Rolled back; it will not cut over on its own", "되돌려졌으며 자동으로 전환되지 않습니다"),
+      detail: "Rolled back; it will not cut over on its own",
     };
   }
   if (status.autoCutover && !unifiedOpen) {
-    return { ...base, state: "pending", detail: tr("waiting for the core", "코어 대기 중") };
+    return { ...base, state: "pending", detail: "waiting for the core" };
   }
   if (unifiedOpen) {
-    return { ...base, state: "pending", detail: tr("The earlier job runner is still on", "이전 작업 실행기가 아직 켜져 있습니다") };
+    return { ...base, state: "pending", detail: "The earlier job runner is still on" };
   }
-  return { ...base, state: "pending", detail: tr("Not yet", "아직 안 함") };
+  return { ...base, state: "pending", detail: "Not yet" };
 }
 
 /**
@@ -330,11 +323,11 @@ export function setupChecklist(status: SetupStatus): SetupChecklistRow[] {
     coreRow(status),
     modelRow(status),
     status.owner
-      ? { id: "owner", label: tr("Owner", "소유자"), state: "done", detail: status.owner.ownerPrincipal || status.owner.supervisorId }
-      : { id: "owner", label: tr("Owner", "소유자"), state: "pending", detail: tr("Not set yet", "아직 설정되지 않음") },
+      ? { id: "owner", label: "Owner", state: "done", detail: status.owner.ownerPrincipal || status.owner.supervisorId }
+      : { id: "owner", label: "Owner", state: "pending", detail: "Not set yet" },
     status.projects > 0
-      ? { id: "projects", label: tr("Projects", "프로젝트"), state: "done", detail: tr(plural(status.projects, "project"), `프로젝트 ${status.projects}개`) }
-      : { id: "projects", label: tr("Projects", "프로젝트"), state: "pending", detail: tr("None connected yet", "아직 연결된 프로젝트 없음") },
+      ? { id: "projects", label: "Projects", state: "done", detail: plural(status.projects, "project") }
+      : { id: "projects", label: "Projects", state: "pending", detail: "None connected yet" },
     cutoverRow(status),
   ];
   if (status.memoryImport.enabled) {
@@ -344,15 +337,15 @@ export function setupChecklist(status: SetupStatus): SetupChecklistRow[] {
       lastAt !== null
         ? {
             id: "memory",
-            label: tr("Learned from your sessions", "세션에서 학습됨"),
+            label: "Learned from your sessions",
             state: "done",
-            detail: tr(`${plural(sessions, "session")}, ${plural(turns, "note")}`, `세션 ${sessions}개, 메모 ${turns}개`),
+            detail: `${plural(sessions, "session")}, ${plural(turns, "note")}`,
           }
         : {
             id: "memory",
-            label: tr("Learned from your sessions", "세션에서 학습됨"),
+            label: "Learned from your sessions",
             state: importing ? "active" : "pending",
-            detail: importing ? tr("Reading what you typed", "입력한 내용을 읽는 중") : tr("Not yet", "아직 안 함"),
+            detail: importing ? "Reading what you typed" : "Not yet",
           },
     );
   }
@@ -360,25 +353,22 @@ export function setupChecklist(status: SetupStatus): SetupChecklistRow[] {
     status.adoptable > 0
       ? {
           id: "earlier_jobs",
-          label: tr("Earlier jobs", "이전 작업"),
+          label: "Earlier jobs",
           state: "pending",
-          detail: tr(`${status.adoptable} can be handed over`, `${status.adoptable}개 넘길 수 있음`),
+          detail: `${status.adoptable} can be handed over`,
         }
       : {
           id: "earlier_jobs",
-          label: tr("Earlier jobs", "이전 작업"),
+          label: "Earlier jobs",
           state: "done",
-          detail: tr("None waiting", "대기 중인 작업 없음"),
+          detail: "None waiting",
         },
   );
   return rows;
 }
 
 function faultDescription(status: SetupStatus): string {
-  const lead = tr(
-    "Nothing is decided automatically until it is fixed.",
-    "문제가 해결될 때까지 자동으로 결정되지 않습니다.",
-  );
+  const lead = "Nothing is decided automatically until it is fixed.";
   if (status.fault && (status.fault.code || status.fault.message)) {
     return userFacingError(status.fault, { lead });
   }
@@ -388,50 +378,41 @@ function faultDescription(status: SetupStatus): string {
 /** The one thing to tell (and offer) the person for this setup state. */
 export function actionFor(status: SetupStatus): SetupAction {
   const kind = status.nextAction;
-  const harness = status.core.harness ?? tr("the harness", "에이전트");
+  const harness = status.core.harness ?? "the harness";
   switch (kind) {
     case "unsupported_platform":
       return {
         kind,
-        label: tr("The supervisor can't run on this computer", "이 컴퓨터에서는 수퍼바이저를 실행할 수 없습니다"),
-        description: tr(
-          "No supervisor core runs here. Run it on a macOS or Linux computer.",
-          "이 컴퓨터에서는 수퍼바이저 코어를 실행할 수 없습니다. macOS 또는 Linux 컴퓨터에서 실행하세요.",
-        ),
+        label: "The supervisor can't run on this computer",
+        description: "No supervisor core runs here. Run it on a macOS or Linux computer.",
         primary: null,
       };
     case "sign_in":
       return {
         kind,
-        label: tr(`Sign in to ${harness}`, `${harness}에 로그인`),
-        description: tr(
-          `Sign in to ${harness} on this computer, then check again.`,
-          `이 컴퓨터에서 ${harness}에 로그인한 뒤 다시 확인하세요.`,
-        ),
+        label: `Sign in to ${harness}`,
+        description: `Sign in to ${harness} on this computer, then check again.`,
         primary: null,
       };
     case "fix_core":
       return {
         kind,
-        label: tr("The supervisor core can't run", "수퍼바이저 코어를 실행할 수 없습니다"),
+        label: "The supervisor core can't run",
         description: faultDescription(status),
         primary: null,
       };
     case "choose_model":
       return {
         kind,
-        label: tr(`Choose a model for ${harness}`, `${harness}의 모델 선택`),
-        description: tr(
-          "Open the supervisor's orchestration settings and choose a model for the core.",
-          "수퍼바이저의 오케스트레이션 설정을 열어 코어에 사용할 모델을 선택하세요.",
-        ),
+        label: `Choose a model for ${harness}`,
+        description: "Open the supervisor's orchestration settings and choose a model for the core.",
         primary: null,
       };
   }
   if (!status.supervisorHealthy) {
     return {
       kind,
-      label: tr("The supervisor is failing", "수퍼바이저에 오류가 발생했습니다"),
+      label: "The supervisor is failing",
       description: faultDescription(status),
       primary: null,
     };
@@ -439,11 +420,8 @@ export function actionFor(status: SetupStatus): SetupAction {
   if (isRolledBack(status)) {
     return {
       kind,
-      label: tr("Supervisor is rolled back", "수퍼바이저가 되돌려졌습니다"),
-      description: tr(
-        "Earlier jobs run the old way. Run `ferryx hub cutover` to hand new requests to the supervisor again.",
-        "이전 작업은 기존 방식으로 실행됩니다. 새 요청을 다시 수퍼바이저에 넘기려면 `ferryx hub cutover`를 실행하세요.",
-      ),
+      label: "Supervisor is rolled back",
+      description: "Earlier jobs run the old way. Run `ferryx hub cutover` to hand new requests to the supervisor again.",
       primary: null,
     };
   }
@@ -451,71 +429,50 @@ export function actionFor(status: SetupStatus): SetupAction {
     case "wait_core":
       return {
         kind,
-        label: tr("Starting the supervisor core", "수퍼바이저 코어를 시작하는 중"),
-        description: tr("This usually takes a few seconds.", "보통 몇 초 정도 걸립니다."),
+        label: "Starting the supervisor core",
+        description: "This usually takes a few seconds.",
         primary: null,
       };
     case "create_owner":
       return {
         kind,
-        label: tr("Finish supervisor setup", "수퍼바이저 설정 완료"),
-        description: tr(
-          "It needs to know who it works for before it accepts requests.",
-          "요청을 받기 전에 누구를 위해 일하는지 설정해야 합니다.",
-        ),
+        label: "Finish supervisor setup",
+        description: "It needs to know who it works for before it accepts requests.",
         primary: "run_setup",
       };
     case "map_projects":
       return {
         kind,
-        label: tr("Finish supervisor setup", "수퍼바이저 설정 완료"),
-        description: tr(
-          "Your projects are not connected to the supervisor yet.",
-          "프로젝트가 아직 수퍼바이저에 연결되지 않았습니다.",
-        ),
+        label: "Finish supervisor setup",
+        description: "Your projects are not connected to the supervisor yet.",
         primary: "run_setup",
       };
     case "cutover":
       return {
         kind,
-        label: tr("Finish supervisor setup", "수퍼바이저 설정 완료"),
-        description: tr(
-          "It is ready but has not taken over new requests yet.",
-          "준비는 되었지만 아직 새 요청을 넘겨받지 않았습니다.",
-        ),
+        label: "Finish supervisor setup",
+        description: "It is ready but has not taken over new requests yet.",
         primary: "run_setup",
       };
     case "import_memory":
       return {
         kind,
-        label: tr("Learning from your recent sessions", "최근 세션에서 학습하는 중"),
-        description: tr(
-          "It reads only what you typed, so it knows how you like to work.",
-          "사용자가 입력한 내용만 읽어 작업 방식을 파악합니다.",
-        ),
+        label: "Learning from your recent sessions",
+        description: "It reads only what you typed, so it knows how you like to work.",
         primary: null,
       };
     case "adopt":
       return {
         kind,
-        label: tr(
-          `${jobs(status.adoptable)} can be handed to the supervisor`,
-          `이전 작업 ${status.adoptable}개를 수퍼바이저에 넘길 수 있습니다`,
-        ),
-        description: tr(
-          "Hand them over and it tracks them with the rest of your work.",
-          "작업을 넘기면 다른 작업과 함께 추적합니다.",
-        ),
+        label: `${jobs(status.adoptable)} can be handed to the supervisor`,
+        description: "Hand them over and it tracks them with the rest of your work.",
         primary: "adopt",
       };
     case "none":
       return {
         kind,
-        label: tr("Supervisor is running on its own", "수퍼바이저가 자동으로 실행 중입니다"),
-        description: tr(
-          "It takes requests, runs your projects, and asks you when something needs a decision.",
-          "요청을 받아 프로젝트에서 실행하고 결정이 필요할 때 알려줍니다.",
-        ),
+        label: "Supervisor is running on its own",
+        description: "It takes requests, runs your projects, and asks you when something needs a decision.",
         primary: null,
       };
   }

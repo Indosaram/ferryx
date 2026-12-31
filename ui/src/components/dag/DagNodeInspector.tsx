@@ -17,7 +17,6 @@ import {
 import type { DagNodeSnapshot } from "../../lib/dagTypes";
 import { dagReadNodeArtifact } from "../../lib/tauri";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { tokenUsageChartHeight, tokenUsageRows } from "../charts/tokenUsage";
 import { ErrorNote } from "../ui/ErrorNote";
 import { formatRouteText, getNodeStateGlyph } from "./dagViewUtils";
@@ -110,7 +109,7 @@ export function DagNodeInspector({
       })
       .catch((err: unknown) => {
         if (active) {
-          setArtifactError(plainError(err, tr("Couldn't load this deliverable.", "이 결과물을 불러오지 못했습니다.")));
+          setArtifactError(plainError(err, "Couldn't load this deliverable."));
           setArtifactLoading(false);
         }
       });
@@ -238,8 +237,7 @@ export function DagNodeInspector({
           className={`flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
             activeTab === "artifact"
               ? "border-primary text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground"
-          }`}
+              : "border-transparent text-muted-foreground hover:text-foreground"}`}
         >
           <FileText className="size-3.5" />
           <span>Deliverable</span>
@@ -253,8 +251,7 @@ export function DagNodeInspector({
           className={`flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
             activeTab === "prompt"
               ? "border-primary text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground"
-          }`}
+              : "border-transparent text-muted-foreground hover:text-foreground"}`}
         >
           <Terminal className="size-3.5" />
           <span>Prompt</span>
@@ -268,8 +265,7 @@ export function DagNodeInspector({
           className={`flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
             activeTab === "stats"
               ? "border-primary text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground"
-          }`}
+              : "border-transparent text-muted-foreground hover:text-foreground"}`}
         >
           <Activity className="size-3.5" />
           <span>Stats</span>
@@ -284,8 +280,7 @@ export function DagNodeInspector({
             className={`flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
               activeTab === "error"
                 ? "border-rose-500 text-rose-500"
-                : "border-transparent text-rose-400/80 hover:text-rose-500"
-            }`}
+                : "border-transparent text-rose-400/80 hover:text-rose-500"}`}
           >
             <AlertCircle className="size-3.5" />
             <span>Error</span>
@@ -509,7 +504,7 @@ export function DagNodeInspector({
                   </div>
                 )}
                 <ErrorNote
-                  error={plainError(node.error, tr("This step failed.", "이 단계에 실패했습니다."))}
+                  error={plainError(node.error, "This step failed.")}
                 />
               </div>
             ) : (

@@ -25,7 +25,6 @@ import { cn } from "../lib/cn";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { toastError } from "../lib/toastError";
 import { userFacingError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import {
   type FilePreviewMarkdownCapability,
   type FilePreviewTextProps,
@@ -609,7 +608,7 @@ export function FilePreviewText({
       onFailure({
         reason: null,
         message: userFacingError(error, {
-          lead: tr(`Couldn't copy ${payload.displayName}.`, `${payload.displayName} 내용을 복사하지 못했습니다.`),
+          lead: `Couldn't copy ${payload.displayName}.`,
         }),
         details: null,
       });
@@ -623,9 +622,9 @@ export function FilePreviewText({
       void copyTextToClipboard(ref).then(
         (ok) => {
           if (ok) toast.success(`Copied ${ref}`);
-          else toast.error(tr("Failed to copy line reference", "줄 참조를 복사하지 못했습니다"));
+          else toast.error("Failed to copy line reference");
         },
-        (error) => toastError(error, tr("Couldn't copy the line reference.", "줄 참조를 복사하지 못했습니다.")),
+        (error) => toastError(error, "Couldn't copy the line reference."),
       );
     },
     [displayPath, payload.displayName, payload.resolvedPath],

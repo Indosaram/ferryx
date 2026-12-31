@@ -3,7 +3,6 @@ import { Camera, CircleAlert, MapPinOff, Mic, MonitorUp, ShieldQuestion, X } fro
 
 import { browserErrorText, describeBrowserError, plainBrowserError } from "../lib/browserErrorText";
 import type { PlainError } from "../lib/userFacingError";
-import { localized, tr } from "../mail/app/i18n/language";
 import {
   decideBrowserPermission,
   describeSitePermissionKinds,
@@ -21,16 +20,10 @@ import {
 import { ErrorNote } from "./ui/ErrorNote";
 
 /** Why Ferryx refused without asking, keyed by the host's refusal code. */
-const PERMISSION_REFUSED_TEXT: Record<BrowserPermissionRefusedCode, string> = localized({
-  en: {
-    GEOLOCATION_UNAVAILABLE:
-      "wanted your location. Ferryx can't share location on this system, so the site was told no.",
-  },
-  ko: {
-    GEOLOCATION_UNAVAILABLE:
-      "에서 위치 정보를 요청했습니다. 이 시스템에서는 Ferryx가 위치를 공유할 수 없어 요청이 거부되었습니다.",
-  },
-});
+const PERMISSION_REFUSED_TEXT: Record<BrowserPermissionRefusedCode, string> = {
+  GEOLOCATION_UNAVAILABLE:
+    "wanted your location. Ferryx can't share location on this system, so the site was told no.",
+};
 
 /**
  * The browser pane's site permission prompt: which site, what it wants, Allow or Block, and
@@ -63,7 +56,7 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
         if (!cancelled && seq === requestSeqRef.current) {
           setError(
             plainBrowserError(failure, {
-              lead: tr("Site permission prompts unavailable:", "사이트 권한 요청을 사용할 수 없습니다."),
+              lead: "Site permission prompts unavailable:",
               context: "Site permissions",
               privateTab: privateTabRef.current,
             }),
@@ -88,7 +81,7 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
         requestSeqRef.current += 1;
         setError(
           plainBrowserError(failure, {
-            lead: tr("Site permission prompts unavailable:", "사이트 권한 요청을 사용할 수 없습니다."),
+            lead: "Site permission prompts unavailable:",
             context: "Site permissions listener",
             privateTab: privateTabRef.current,
           }),
@@ -126,14 +119,11 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
       <span className="min-w-0 flex-1">
         <span className="font-mono">{refusal.origin}</span>{" "}
         {PERMISSION_REFUSED_TEXT[refusal.code] ??
-          tr(
-            `was refused ${refusal.kind}: ${browserErrorText(refusal.code)}`,
-            `의 ${refusal.kind} 요청이 거부되었습니다: ${browserErrorText(refusal.code)}`,
-          )}
+          `was refused ${refusal.kind}: ${browserErrorText(refusal.code)}`}
       </span>
       <button
         type="button"
-        aria-label={tr("Dismiss", "닫기")}
+        aria-label="Dismiss"
         onClick={() => setRefusal(null)}
         className="rounded p-1 hover:bg-accent"
       >
@@ -147,7 +137,7 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
         <ErrorNote error={error} className="min-w-0 flex-1" />
         <button
           type="button"
-          aria-label={tr("Dismiss", "닫기")}
+          aria-label="Dismiss"
           onClick={() => setError(null)}
           className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive"
         >
@@ -169,7 +159,7 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
         if (seq === requestSeqRef.current) {
           setError(
             plainBrowserError(failure, {
-              lead: tr("Site permission prompts unavailable:", "권한 결정을 저장하지 못했습니다."),
+              lead: "Site permission prompts unavailable:",
               context: "Site permission response",
               privateTab: privateTabRef.current,
             }),
@@ -282,7 +272,7 @@ export function BrowserMediaCaptureIndicator({ browserId, privateTab = false }: 
       <CircleAlert
         className="size-3.5 text-status-warning"
         data-testid="browser-media-capture-unknown"
-        aria-label={tr(`Camera and microphone use unknown: ${failure}`, `카메라와 마이크 사용 상태를 알 수 없습니다: ${failure}`)}
+        aria-label={`Camera and microphone use unknown: ${failure}`}
       />
     );
   }

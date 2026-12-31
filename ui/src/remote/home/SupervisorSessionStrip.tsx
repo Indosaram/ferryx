@@ -8,7 +8,6 @@ import { cn } from "../../lib/cn";
 import { isSupervisorConnectionFailure, reconnectingText } from "../../lib/supervisorConnection";
 import type { PaneSupervision } from "../../lib/supervisorModel";
 import { toastError } from "../../lib/toastError";
-import { tr } from "../../mail/app/i18n/language";
 import type { LanePauseResult } from "../remoteSupervisor";
 import { relativeTime } from "./phoneHomeModel";
 
@@ -79,8 +78,8 @@ export function SupervisorSessionStrip({ state, now, onSetPaused, onFocusInput, 
         toastError(
           result,
           paused
-            ? tr("Couldn't pause the supervisor.", "수퍼바이저를 일시 중지하지 못했습니다.")
-            : tr("Couldn't resume the supervisor.", "수퍼바이저를 다시 시작하지 못했습니다."),
+            ? "Couldn't pause the supervisor."
+            : "Couldn't resume the supervisor.",
         );
       }
       return false;
@@ -125,13 +124,13 @@ export function SupervisorSessionStrip({ state, now, onSetPaused, onFocusInput, 
             {/* Primary ink: the acting strip sits on the light accent, where secondary grey drops to 4:1. */}
             <span className="text-xs text-chat-foreground">
               {takeOverFailed
-                ? tr("Couldn't pause the supervisor. Try again.", "수퍼바이저를 일시 중지하지 못했습니다. 다시 시도하세요.")
+                ? "Couldn't pause the supervisor. Try again."
                 : `Supervisor typed ${relativeTime(state.atMs, now)}`}
             </span>
             <span className="min-w-0 truncate font-mono text-chat-foreground">{state.text ?? "Typed into this session"}</span>
           </span>
           <button type="button" data-testid="supervisor-take-over" disabled={busy} onClick={() => void takeOver()} className={BUTTON}>
-            {takeOverFailed ? tr("Try again", "다시 시도") : tr("Take over", "직접 제어")}
+            {takeOverFailed ? "Try again" : "Take over"}
           </button>
         </>
       ) : state.kind === "held" ? (

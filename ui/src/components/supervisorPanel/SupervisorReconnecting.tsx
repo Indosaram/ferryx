@@ -6,7 +6,6 @@ import { Loader2, Settings2 } from 'lucide-react';
 import { openMachineSettings } from '../../lib/browserExtensions';
 import { cn } from '../../lib/cn';
 import { reconnectingText, supervisorActionNeeded, supervisorActionText } from '../../lib/supervisorConnection';
-import { tr } from '../../mail/app/i18n/language';
 import { Button } from '../ui/button';
 
 export function SupervisorReconnecting({ fill, className, error, onOpenMachines }: {
@@ -43,7 +42,7 @@ export function SupervisorReconnecting({ fill, className, error, onOpenMachines 
             className="h-7 shrink-0 gap-1.5 text-xs"
           >
             <Settings2 aria-hidden className="size-3.5" />
-            <span>{tr('Open machine settings', '컴퓨터 설정 열기')}</span>
+            <span>Open machine settings</span>
           </Button>
         ) : null}
       </div>

@@ -13,7 +13,6 @@ import {
   type TunnelState,
   type TunnelView,
 } from "../../../lib/sshTunnels";
-import { localized } from "../../../mail/app/i18n/language";
 
 /** A snapshot older than this is rendered as `stale`, never as a confident `listening`. */
 export const TUNNEL_STALE_AFTER_MS = 15_000;
@@ -39,32 +38,18 @@ export const TUNNEL_STATE_BADGE_CLASSES: Record<TunnelState, string> = {
 export const TUNNEL_STALE_BADGE_CLASSES = "border-status-warning/50 text-status-warning";
 
 /** One short sentence per `TunnelFailureCode` (MH-4's ten codes). */
-export const TUNNEL_FAILURE_REASONS: Record<TunnelFailureCode, string> = localized({
-  en: {
-    port_in_use: "The local port is already in use.",
-    host_unreachable: "The SSH host could not be reached.",
-    auth_failed: "The host rejected the SSH sign-in details.",
-    host_key_rejected: "The host key changed or is not trusted.",
-    channel_failed: "The forwarding channel failed.",
-    unsupported_platform: "This platform cannot forward ports.",
-    unsupported_config: "The host's SSH configuration is not supported.",
-    daemon_unavailable: "The background service is not available.",
-    credential_unavailable: "The saved sign-in details could not be read.",
-    host_changed: "The machine's connection details changed.",
-  },
-  ko: {
-    port_in_use: "로컬 포트가 이미 사용 중입니다.",
-    host_unreachable: "SSH 호스트에 연결하지 못했습니다.",
-    auth_failed: "호스트가 SSH 로그인 정보를 거부했습니다.",
-    host_key_rejected: "호스트 키가 바뀌었거나 신뢰할 수 없습니다.",
-    channel_failed: "포트 포워딩 채널에 실패했습니다.",
-    unsupported_platform: "이 플랫폼에서는 포트 포워딩을 지원하지 않습니다.",
-    unsupported_config: "호스트의 SSH 설정이 지원되지 않습니다.",
-    daemon_unavailable: "백그라운드 서비스를 사용할 수 없습니다.",
-    credential_unavailable: "저장된 로그인 정보를 읽지 못했습니다.",
-    host_changed: "컴퓨터의 연결 정보가 바뀌었습니다.",
-  },
-});
+export const TUNNEL_FAILURE_REASONS: Record<TunnelFailureCode, string> = {
+  port_in_use: "The local port is already in use.",
+  host_unreachable: "The SSH host could not be reached.",
+  auth_failed: "The host rejected the SSH sign-in details.",
+  host_key_rejected: "The host key changed or is not trusted.",
+  channel_failed: "The forwarding channel failed.",
+  unsupported_platform: "This platform cannot forward ports.",
+  unsupported_config: "The host's SSH configuration is not supported.",
+  daemon_unavailable: "The background service is not available.",
+  credential_unavailable: "The saved sign-in details could not be read.",
+  host_changed: "The machine's connection details changed.",
+};
 
 /**
  * The 14-token `unsupported_config` vocabulary owned by Todo 1's `UNSUPPORTED_CONFIG_PIECES`.

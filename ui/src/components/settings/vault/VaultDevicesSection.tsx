@@ -24,7 +24,6 @@ import {
   type VaultSyncRoute,
   type VaultSyncStatus,
 } from "../../../lib/vault";
-import { tr } from "../../../mail/app/i18n/language";
 import { VaultHolderBlock } from "./VaultHolderBlock";
 
 /** How often the sync block re-reads host state while the section is open. */
@@ -56,7 +55,7 @@ export function VaultDevicesSection() {
         setLoaded(true);
       },
       (failure: unknown) =>
-        setError(deviceError(failure, tr("Couldn't load paired devices.", "연결된 기기 목록을 불러오지 못했습니다."))),
+        setError(deviceError(failure, "Couldn't load paired devices.")),
     );
   };
 
@@ -70,7 +69,7 @@ export function VaultDevicesSection() {
       },
       (failure: unknown) => {
         if (!cancelled) {
-          setError(deviceError(failure, tr("Couldn't load paired devices.", "연결된 기기 목록을 불러오지 못했습니다.")));
+          setError(deviceError(failure, "Couldn't load paired devices."));
         }
       },
     );
@@ -139,7 +138,7 @@ export function VaultDevicesSection() {
 
     void promise
       .catch((failure: unknown) =>
-        setError(deviceError(failure, tr("Couldn't remove that device.", "기기를 제거하지 못했습니다."))),
+        setError(deviceError(failure, "Couldn't remove that device.")),
       )
       .finally(() => setRemoving(false));
   };
@@ -288,7 +287,7 @@ function VaultSyncBlock({
           setError(null);
         } else {
           setReconnecting(false);
-          setError(deviceError(failure, tr("Couldn't read sync status.", "동기화 상태를 불러오지 못했습니다.")));
+          setError(deviceError(failure, "Couldn't read sync status."));
         }
       },
     );
@@ -309,7 +308,7 @@ function VaultSyncBlock({
     setError(null);
     void syncVaultNow()
       .then(read, (failure: unknown) =>
-        setError(deviceError(failure, tr("Couldn't sync right now.", "지금 동기화하지 못했습니다."))),
+        setError(deviceError(failure, "Couldn't sync right now.")),
       )
       .finally(() => setBusy(false));
   };
@@ -328,7 +327,7 @@ function VaultSyncBlock({
           setError(
             deviceError(
               failure,
-              tr("Couldn't update account mailbox sync.", "계정 동기화 설정을 변경하지 못했습니다."),
+              "Couldn't update account mailbox sync.",
             ),
           ),
       )
@@ -405,10 +404,10 @@ function VaultSyncBlock({
           <div className="min-w-0 flex-1">
             <p className="font-medium">
               {policySync.lastRefusal.plainMessage ||
-                tr("Refused an incoming policy update.", "들어온 정책 업데이트를 거부했습니다.")}
+                "Refused an incoming policy update."}
             </p>
             <details className="mt-1 text-[12px] opacity-90">
-              <summary className="w-fit cursor-pointer select-none">{tr("Details", "자세히")}</summary>
+              <summary className="w-fit cursor-pointer select-none">Details</summary>
               <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">
                 {`Signer: ${policySync.lastRefusal.signerDeviceId} (${policySync.lastRefusal.code})`}
               </p>
@@ -483,8 +482,7 @@ function VaultSyncBlock({
               <div
                 data-testid="vault-sync-host-state"
                 className={`max-w-full shrink-0 text-right sm:max-w-[55%] ${
-                  row.state.kind === "error" ? "text-destructive" : "text-muted-foreground"
-                }`}
+                  row.state.kind === "error" ? "text-destructive" : "text-muted-foreground"}`}
               >
                 {row.state.kind === "error" ? (
                   <ErrorNote error={row.state.error} className="text-right text-[13px]" />
@@ -593,7 +591,7 @@ function syncRowError(plain: string | null | undefined, code: string): PlainErro
   return {
     text: userFacingError(
       { code: trimmedCode },
-      { lead: tr("Couldn't sync with that computer.", "그 컴퓨터와 동기화하지 못했습니다.") },
+      { lead: "Couldn't sync with that computer." },
     ),
     detail: trimmedCode || null,
   };
@@ -630,29 +628,23 @@ function deviceError(failure: unknown, lead: string): PlainError {
     case "BROKER_BUSY":
     case "VAULT_LOCKED":
       return {
-        text: tr(
-          "The vault is busy with another operation. Try again in a moment.",
-          "보관함이 다른 작업을 처리하고 있습니다. 잠시 후 다시 시도하세요.",
-        ),
+        text: "The vault is busy with another operation. Try again in a moment.",
         detail: errorDetail(failure),
       };
     case "METHOD_NOT_AVAILABLE":
     case "DAEMON_UPGRADE_REQUIRED":
       return {
-        text: tr(
-          "This version of Ferryx doesn't support device sync yet. Update Ferryx and try again.",
-          "현재 Ferryx 버전에서는 기기 동기화를 지원하지 않습니다. Ferryx를 업데이트한 뒤 다시 시도하세요.",
-        ),
+        text: "This version of Ferryx doesn't support device sync yet. Update Ferryx and try again.",
         detail: errorDetail(failure),
       };
     case "BROKER_UNAVAILABLE":
       return {
-        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        text: "The vault service is not available right now.",
         detail: errorDetail(failure),
       };
     case "VAULT_UNAVAILABLE":
       return {
-        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        text: "The vault needs the desktop app.",
         detail: errorDetail(failure),
       };
     default:

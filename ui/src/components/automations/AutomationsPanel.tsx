@@ -3,7 +3,6 @@ import { useCallback, useEffect, useId, useMemo, useState, type FormEvent } from
 
 import { cn } from "../../lib/cn";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
@@ -77,7 +76,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
         const fetched = await client.listRuns(jobId ? { jobId, limit: 50 } : { limit: 50 });
         setRuns(fetched);
       } catch (error) {
-        setRunsError(plainError(error, tr("Couldn't load run history.", "실행 기록을 불러오지 못했습니다.")));
+        setRunsError(plainError(error, "Couldn't load run history."));
       } finally {
         setRunsLoading(false);
       }
@@ -98,7 +97,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
       setJobs(fetchedJobs);
       setRuns(fetchedRuns);
     } catch (error) {
-      setLoadError(plainError(error, tr("Couldn't load automations.", "자동화 목록을 불러오지 못했습니다.")));
+      setLoadError(plainError(error, "Couldn't load automations."));
     } finally {
       setLoading(false);
     }
@@ -163,7 +162,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
     } catch (error) {
       setPresetErrors((prev) => ({
         ...prev,
-        [preset.id]: plainError(error, tr("Couldn't install this preset.", "이 프리셋을 설치하지 못했습니다.")),
+        [preset.id]: plainError(error, "Couldn't install this preset."),
       }));
     } finally {
       setInstallingId((current) => (current === preset.id ? null : current));
@@ -178,11 +177,11 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
     const expression = scheduleInput.trim();
     const prompt = promptInput.trim();
     if (!expression) {
-      setCreateError(tr("Schedule expression is required.", "일정 표현식을 입력해 주세요."));
+      setCreateError("Schedule expression is required.");
       return;
     }
     if (!prompt) {
-      setCreateError(tr("Prompt is required.", "프롬프트를 입력해 주세요."));
+      setCreateError("Prompt is required.");
       return;
     }
 
@@ -204,7 +203,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
       setSessionKeyInput("");
       setCreateNotice(`Scheduled ${created.id}`);
     } catch (error) {
-      setCreateError(plainError(error, tr("Couldn't create this job.", "이 작업을 만들지 못했습니다.")));
+      setCreateError(plainError(error, "Couldn't create this job."));
     } finally {
       setCreating(false);
     }
@@ -237,7 +236,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
     } catch (error) {
       setJobErrors((prev) => ({
         ...prev,
-        [jobId]: plainError(error, tr("Couldn't pause this job.", "이 작업을 일시정지하지 못했습니다.")),
+        [jobId]: plainError(error, "Couldn't pause this job."),
       }));
     } finally {
       setJobBusy(jobId, null);
@@ -254,7 +253,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
     } catch (error) {
       setJobErrors((prev) => ({
         ...prev,
-        [jobId]: plainError(error, tr("Couldn't resume this job.", "이 작업을 다시 시작하지 못했습니다.")),
+        [jobId]: plainError(error, "Couldn't resume this job."),
       }));
     } finally {
       setJobBusy(jobId, null);
@@ -276,7 +275,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
     } catch (error) {
       setJobErrors((prev) => ({
         ...prev,
-        [jobId]: plainError(error, tr("Couldn't run this job.", "이 작업을 실행하지 못했습니다.")),
+        [jobId]: plainError(error, "Couldn't run this job."),
       }));
     } finally {
       setJobBusy(jobId, null);
@@ -296,7 +295,7 @@ export function AutomationsPanel({ client = defaultCronClient, className }: Auto
     } catch (error) {
       setJobErrors((prev) => ({
         ...prev,
-        [jobId]: plainError(error, tr("Couldn't delete this job.", "이 작업을 삭제하지 못했습니다.")),
+        [jobId]: plainError(error, "Couldn't delete this job."),
       }));
     } finally {
       setJobBusy(jobId, null);

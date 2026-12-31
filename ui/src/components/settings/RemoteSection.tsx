@@ -34,7 +34,6 @@ import { getAccountEnrollmentStatus, getAgentIntegration, toIpcError, type Accou
 import { groupMachines, type MachineGroup } from "../../lib/machineGroups";
 import { useRemoteDesktopSupported } from "../../lib/remoteDesktop";
 import { plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { AUTO_PAIR_KEY, readAutoPairEnabled } from "./AccountSection";
 import { AddMachineModal, getModalErrorMessage, type AddMachineMethod } from "./AddMachineModal";
@@ -65,31 +64,16 @@ type RemoteTab = "machines" | "access" | "cloud" | "details";
 function repairBlockedMessage(code: string): string {
   switch (code) {
     case "NOT_SIGNED_IN":
-      return tr(
-        "You aren't signed in yet. Sign in under Account, then try again.",
-        "아직 로그인되어 있지 않습니다. 계정에서 로그인한 뒤 다시 시도하세요.",
-      );
+      return "You aren't signed in yet. Sign in under Account, then try again.";
     case "UNAUTHORIZED":
     case "SESSION_EXPIRED":
-      return tr(
-        "Your account session has expired. Sign in again to pair this computer.",
-        "계정 세션이 만료되었습니다. 이 컴퓨터를 다시 연결하려면 로그인하세요.",
-      );
+      return "Your account session has expired. Sign in again to pair this computer.";
     case "SESSION_NOT_SAVED":
-      return tr(
-        "Couldn't save your sign-in on this computer. Try signing in again.",
-        "이 컴퓨터에 로그인 정보를 저장하지 못했습니다. 다시 로그인해 보세요.",
-      );
+      return "Couldn't save your sign-in on this computer. Try signing in again.";
     case "INVENTORY_UNAVAILABLE":
-      return tr(
-        "Couldn't check your computers right now. Try again in a moment.",
-        "지금은 컴퓨터 목록을 확인할 수 없습니다. 잠시 후 다시 시도하세요.",
-      );
+      return "Couldn't check your computers right now. Try again in a moment.";
     default:
-      return tr(
-        "Couldn't pair this computer again. Try again in a moment.",
-        "이 컴퓨터를 다시 연결하지 못했습니다. 잠시 후 다시 시도하세요.",
-      );
+      return "Couldn't pair this computer again. Try again in a moment.";
   }
 }
 
@@ -102,10 +86,7 @@ function describeReconcileReport(report: ReconcileReport | null, host: HostEndpo
     return {
       tone: "error",
       code: "PAIRED_HOST_UNAVAILABLE",
-      message: tr(
-        "Couldn't pair this computer again. Check your connection and try again.",
-        "이 컴퓨터를 다시 연결하지 못했습니다. 연결을 확인한 뒤 다시 시도하세요.",
-      ),
+      message: "Couldn't pair this computer again. Check your connection and try again.",
     };
   }
   if (report.blocked) {
@@ -127,29 +108,20 @@ function describeReconcileReport(report: ReconcileReport | null, host: HostEndpo
     return {
       tone: "success",
       code: "PAIRED",
-      message: tr(
-        "This computer is paired again and ready to use.",
-        "이 컴퓨터가 다시 연결되어 사용할 준비가 되었습니다.",
-      ),
+      message: "This computer is paired again and ready to use.",
     };
   }
   if (host.machineId && report.alreadyUsable.includes(host.machineId)) {
     return {
       tone: "success",
       code: "ALREADY_USABLE",
-      message: tr(
-        "This computer is already paired with your account, so nothing needed to change.",
-        "이 컴퓨터는 이미 계정에 연결되어 있어 변경할 내용이 없습니다.",
-      ),
+      message: "This computer is already paired with your account, so nothing needed to change.",
     };
   }
   return {
     tone: "neutral",
     code: "NO_CHANGE",
-    message: tr(
-      "Finished checking your account. No changes were needed for this computer.",
-      "계정 확인을 마쳤습니다. 이 컴퓨터에는 변경할 내용이 없습니다.",
-    ),
+    message: "Finished checking your account. No changes were needed for this computer.",
   };
 }
 
@@ -281,7 +253,7 @@ export function RemoteSection({
           return;
         }
         setActionError(
-          plainError(err, tr("Couldn't load your computers.", "컴퓨터 목록을 불러오지 못했습니다.")),
+          plainError(err, "Couldn't load your computers."),
         );
       });
     return () => {
@@ -312,7 +284,7 @@ export function RemoteSection({
         setAccountToken(null);
         return;
       }
-      const next = plainError(err, tr("Couldn't refresh your computers.", "컴퓨터 목록을 새로 고치지 못했습니다."));
+      const next = plainError(err, "Couldn't refresh your computers.");
       setActionError({ ...next, text: describe(next.text) });
     }
   };
@@ -531,7 +503,7 @@ export function RemoteSection({
       .catch((err: unknown) => {
         if (active) {
           setActionError(
-            plainError(err, tr("Couldn't load the agent integration setting.", "에이전트 연동 설정을 불러오지 못했습니다.")),
+            plainError(err, "Couldn't load the agent integration setting."),
           );
         }
       });
@@ -612,7 +584,7 @@ export function RemoteSection({
       setCloudRefreshSignal((n) => n + 1);
     } catch (failure) {
       setActionError(
-        plainError(failure, tr("Couldn't delete that cloud computer.", "클라우드 컴퓨터를 삭제하지 못했습니다.")),
+        plainError(failure, "Couldn't delete that cloud computer."),
       );
     } finally {
       setDeletingCloudName(null);
@@ -652,10 +624,7 @@ export function RemoteSection({
     const current = state.hosts[confirmForget.hostId];
     if (current?.generation !== confirmForget.generation) {
       setActionError(
-        tr(
-          "Your computer list changed while this was running. Refresh and try again.",
-          "요청하는 동안 컴퓨터 목록이 바뀌었습니다. 새로 고친 뒤 다시 시도하세요.",
-        ),
+        "Your computer list changed while this was running. Refresh and try again.",
       );
       setConfirmForget(null);
       return;
@@ -666,7 +635,7 @@ export function RemoteSection({
       if (await inventory.forget(confirmForget.hostId)) {
         setConfirmForget(null);
       } else {
-        setActionError(tr("Couldn't forget this computer. Try again.", "이 컴퓨터 연결을 해제하지 못했습니다. 다시 시도하세요."));
+        setActionError("Couldn't forget this computer. Try again.");
       }
     } finally {
       setBusy(false);
@@ -689,7 +658,7 @@ export function RemoteSection({
       await revokeMachine(origin, token, target.machineRecordId);
     } catch (err: unknown) {
       setActionError(
-        plainError(err, tr("Couldn't remove this computer from your account.", "계정에서 이 컴퓨터를 제거하지 못했습니다.")),
+        plainError(err, "Couldn't remove this computer from your account."),
         err instanceof AccountSessionError ? err.code : null,
       );
       setBusy(false);
@@ -795,13 +764,13 @@ export function RemoteSection({
     ? {
         tone: tailscaleState.status === "error" ? ("alert" as const) : ("status" as const),
         message: tailscaleState.refreshing
-          ? tr("Finding Tailscale computers…", "Tailscale 컴퓨터를 찾는 중…")
+          ? "Finding Tailscale computers…"
           : tailscaleState.status === "error"
           ? userFacingError(
               tailscaleState.discoveryError ?? tailscaleState.lastError,
-              { lead: tr("Couldn't check Tailscale computers.", "Tailscale 컴퓨터를 확인하지 못했습니다.") },
+              { lead: "Couldn't check Tailscale computers." },
             )
-          : tr("No Tailscale computers found.", "찾은 Tailscale 컴퓨터가 없습니다."),
+          : "No Tailscale computers found.",
       }
     : null;
   const retryTailscale = () => void syncTailscaleMachines().catch(() => undefined);
@@ -855,7 +824,7 @@ export function RemoteSection({
     );
   };
   const renderAliases = (label: string, hosts: readonly SshHost[]) => hosts.length === 0 ? undefined : (
-    <div role="list" aria-label={tr(`SSH logins for ${label}`, `${label}의 SSH 로그인`)} className="space-y-2 border-l border-border/70 pl-3">
+    <div role="list" aria-label={`SSH logins for ${label}`} className="space-y-2 border-l border-border/70 pl-3">
       {hosts.map((host) => renderSshRow(host))}
     </div>
   );
@@ -970,14 +939,11 @@ export function RemoteSection({
   const sessionExpired = !accountToken && expiredOrigin !== null && expiredOrigin === normalizedAccountOrigin;
 
   return (
-    <section aria-label={tr("Remote", "원격")}>
+    <section aria-label="Remote">
       <SettingsHeading
         icon={<Radio />}
-        title={tr("Remote", "원격")}
-        description={tr(
-          "Connect to other computers and control which devices can reach this one.",
-          "다른 컴퓨터에 연결하고 이 컴퓨터에 접근할 수 있는 기기를 관리합니다.",
-        )}
+        title="Remote"
+        description="Connect to other computers and control which devices can reach this one."
       />
 
       {!accountToken ? (
@@ -993,48 +959,39 @@ export function RemoteSection({
           <span className="min-w-0 flex-1">
             {sessionExpired ? (
               <>
-                {tr(
-                  "Your account session expired. Already-paired computers stay connected, but new ones won't appear until you sign in again under",
-                  "계정 세션이 만료되었습니다. 이미 연결된 컴퓨터는 유지되지만 새 컴퓨터를 보려면 다음에서 다시 로그인하세요:",
-                )}{" "}
-                <span className="font-medium">{tr("Account", "계정")}</span>.
+                Your account session expired. Already-paired computers stay connected, but new ones won't appear until you sign in again under{" "}
+                <span className="font-medium">Account</span>.
               </>
             ) : (
               <>
-                {tr(
-                  "Not signed in. SSH computers still work; sign in under",
-                  "로그인되어 있지 않습니다. SSH 컴퓨터는 계속 사용할 수 있으며, 다음에서 로그인하면",
-                )}{" "}
-                <span className="font-medium text-foreground">{tr("Account", "계정")}</span>{" "}
-                {tr(
-                  "to auto-pair computers and connect from your phone.",
-                  "컴퓨터를 자동으로 연결하고 휴대폰에서 접속할 수 있습니다.",
-                )}
+                Not signed in. SSH computers still work; sign in under{" "}
+                <span className="font-medium text-foreground">Account</span>{" "}
+                to auto-pair computers and connect from your phone.
               </>
             )}
           </span>
           {onOpenAccount ? (
             <MicroButton type="button" variant="outline" onClick={onOpenAccount}>
-              {tr("Sign in", "로그인")}
+              Sign in
             </MicroButton>
           ) : null}
         </div>
       ) : null}
 
       <SegmentedControl<RemoteTab>
-        label={tr("Remote sections", "원격 섹션")}
+        label="Remote sections"
         value={activeTab}
         onChange={setActiveTab}
         options={[
           {
             value: "machines",
-            label: tr("Machines", "컴퓨터"),
+            label: "Machines",
             count: accountToken && pendingRequests.length > 0 ? pendingRequests.length : undefined,
             countTestId: "remote-pending-count",
           },
-          { value: "access", label: tr("This machine", "이 컴퓨터") },
-          { value: "cloud", label: tr("Cloud", "클라우드") },
-          { value: "details", label: tr("Advanced", "고급") },
+          { value: "access", label: "This machine" },
+          { value: "cloud", label: "Cloud" },
+          { value: "details", label: "Advanced" },
         ]}
       />
 
@@ -1042,8 +999,8 @@ export function RemoteSection({
         {activeTab === "machines" ? (
           <div className="space-y-7">
             {accountToken && pendingRequests.length > 0 ? (
-              <section aria-label={tr("Machines waiting for approval", "승인 대기 중인 컴퓨터")} className="space-y-2">
-                <h2 className="px-1 text-[13px] font-semibold text-foreground">{tr("Waiting for approval", "승인 대기 중")}</h2>
+              <section aria-label="Machines waiting for approval" className="space-y-2">
+                <h2 className="px-1 text-[13px] font-semibold text-foreground">Waiting for approval</h2>
                 {pendingRequests.map((request) => (
                   <MachineApprovalCard
                     key={request.requestId}
@@ -1065,14 +1022,14 @@ export function RemoteSection({
                   data-testid="remote-machine-filter-pill"
                   className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 py-0.5 pl-2.5 pr-1 text-[12px] text-muted-foreground"
                 >
-                  {tr("Showing SSH machines", "SSH 컴퓨터만 표시 중")}
+                  Showing SSH machines
                   <button
                     type="button"
-                    aria-label={tr("Show all machines", "모든 컴퓨터 표시")}
+                    aria-label="Show all machines"
                     className="rounded-full px-1.5 py-0.5 font-medium text-foreground hover:bg-accent"
                     onClick={() => setMachineFilter("all")}
                   >
-                    {tr("Show all", "모두 표시")}
+                    Show all
                   </button>
                 </span>
               </div>

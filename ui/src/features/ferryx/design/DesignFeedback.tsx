@@ -1,7 +1,6 @@
 import { useEffect, useReducer, useRef, useState } from "react";
 import { safeRandomUUID } from "../../../lib/uuid";
 import { plainError, type PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import { Button } from "../../../components/ui/button";
 import { ErrorNote } from "../../../components/ui/ErrorNote";
 import { Input } from "../../../components/ui/input";
@@ -34,9 +33,9 @@ export function DesignFeedback({ session, identity, targets, maskPreview }: Desi
   useEffect(() => { maskPreview(preview); if (preview) noteInput.current?.focus(); return () => maskPreview(false); }, [preview, maskPreview]);
   useEffect(() => () => { void session.cancel().catch(e => console.error("Design cancellation failed", e)); }, [session, identity.browserId, identity.webviewLabel, identity.generation, identity.viewportRevision]);
   const run = async (lead: string, action: () => Promise<void>) => { setBusy(true); setError(null); try { await action(); } catch (e) { setError(plainError(e, lead)); } finally { setBusy(false); } };
-  const cancel = () => run(tr("Couldn't cancel design feedback.", "디자인 피드백을 취소하지 못했습니다."), async () => { await session.cancel(); setPreview(false); setArmed(false); toggle.current?.focus(); });
-  const begin = (mode: "element" | "rectangle") => run(tr("Couldn't start selection mode.", "선택 모드를 시작하지 못했습니다."), async () => { await session.begin(identity, mode); setArmed(true); setStatus(""); });
-  const displayError = error ?? (session.error ? plainError(session.error, tr("Couldn't capture the selection.", "선택 영역을 캡처하지 못했습니다.")) : null);
+  const cancel = () => run("Couldn't cancel design feedback.", async () => { await session.cancel(); setPreview(false); setArmed(false); toggle.current?.focus(); });
+  const begin = (mode: "element" | "rectangle") => run("Couldn't start selection mode.", async () => { await session.begin(identity, mode); setArmed(true); setStatus(""); });
+  const displayError = error ?? (session.error ? plainError(session.error, "Couldn't capture the selection.") : null);
   return <section aria-label="Design feedback" className="min-w-0 text-foreground" onKeyDown={e => { if (e.key === "Escape" && !busy) { e.stopPropagation(); void cancel(); } }}>
     <div className="flex flex-wrap items-center gap-2">
       <Button ref={toggle} size="sm" variant="outline" data-testid="design-mode-toggle" aria-pressed={armed} disabled={busy} onClick={() => void (armed ? cancel() : begin("element"))}>Design mode</Button>
@@ -59,12 +58,12 @@ export function DesignFeedback({ session, identity, targets, maskPreview }: Desi
       {session.draft && <p className="text-xs text-muted-foreground">Confirmed for {session.draft.target.hostId} / {session.draft.target.backendSessionId}. The note and attachment are locked.</p>}
       <div className="flex flex-wrap justify-end gap-2">
         <Button variant="ghost" size="sm" disabled={busy} onClick={() => void cancel()}>Cancel</Button>
-        {!session.draft && <Button size="sm" disabled={busy || !targets.some(t => JSON.stringify(t.target) === targetKey && t.supportsImages)} onClick={() => void run(tr("Couldn't prepare this feedback.", "피드백을 준비하지 못했습니다."), async () => {
+        {!session.draft && <Button size="sm" disabled={busy || !targets.some(t => JSON.stringify(t.target) === targetKey && t.supportsImages)} onClick={() => void run("Couldn't prepare this feedback.", async () => {
           const chosen = targets.find(t => JSON.stringify(t.target) === targetKey && t.supportsImages);
           if (!chosen) throw new Error("TARGET_EXPIRED");
           await session.confirm(chosen.target, note, safeRandomUUID());
         })}>{busy ? "Transferring image..." : "Confirm draft"}</Button>}
-        <Button data-testid="design-send" size="sm" disabled={busy || !session.draft || !!status} onClick={() => void run(tr("Couldn't send design feedback.", "디자인 피드백을 보내지 못했습니다."), async () => { const receipt = await session.send(); setStatus(receipt.stage); })}>{busy ? "Sending..." : "Send feedback"}</Button>
+        <Button data-testid="design-send" size="sm" disabled={busy || !session.draft || !!status} onClick={() => void run("Couldn't send design feedback.", async () => { const receipt = await session.send(); setStatus(receipt.stage); })}>{busy ? "Sending..." : "Send feedback"}</Button>
       </div>
     </div>}
     {displayError && <ErrorNote error={displayError} className="py-2" />}

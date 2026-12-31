@@ -11,7 +11,6 @@ import {
   type BrowserAgentOverview,
 } from "../../lib/browserAgent";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { ErrorNote } from "../ui/ErrorNote";
 import { Switch } from "../ui/switch";
 import { MicroButton, SettingRow, SettingsGroup } from "./primitives";
@@ -26,7 +25,7 @@ export function BrowserAgentAccessGroup() {
   const refresh = useCallback(
     () =>
       getBrowserAgentOverview().then(setOverview, (failure: unknown) =>
-        setError(plainError(failure, tr("Couldn't load agent access settings.", "에이전트 접근 설정을 불러오지 못했습니다."))),
+        setError(plainError(failure, "Couldn't load agent access settings.")),
       ),
     [],
   );
@@ -61,7 +60,7 @@ export function BrowserAgentAccessGroup() {
           onCheckedChange={(checked) =>
             run(
               () => setBrowserAgentSettings({ requirePairing: checked }),
-              tr("Couldn't update agent pairing setting.", "에이전트 페어링 설정을 변경하지 못했습니다."),
+              "Couldn't update agent pairing setting.",
             )
           }
         />
@@ -82,7 +81,7 @@ export function BrowserAgentAccessGroup() {
                 onClick={() =>
                   run(
                     () => revokeBrowserAgent(controller.id),
-                    tr("Couldn't remove that agent.", "해당 에이전트를 제거하지 못했습니다."),
+                    "Couldn't remove that agent.",
                   )
                 }
                 aria-label={`Remove ${controller.label}`}
@@ -103,8 +102,7 @@ export function BrowserAgentAccessGroup() {
                       data-testid="browser-agent-grant"
                       data-risk={risk}
                       className={`flex items-center justify-between gap-2 text-[13px] ${
-                        risk === "evalAll" ? "rounded border border-destructive bg-destructive/10 px-1.5 py-1" : ""
-                      }`}
+                        risk === "evalAll" ? "rounded border border-destructive bg-destructive/10 px-1.5 py-1" : ""}`}
                     >
                       <span className="min-w-0 break-words" title={grant.origin}>
                         {grant.breadth === "allSites" ? (
@@ -132,7 +130,7 @@ export function BrowserAgentAccessGroup() {
                         onClick={() =>
                           run(
                             () => revokeBrowserAgent(controller.id, grant.origin),
-                            tr("Couldn't revoke site access.", "사이트 접근 권한을 취소하지 못했습니다."),
+                            "Couldn't revoke site access.",
                           )
                         }
                         aria-label={`Revoke ${target} for ${controller.label}`}

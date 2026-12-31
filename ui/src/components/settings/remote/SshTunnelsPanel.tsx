@@ -10,7 +10,6 @@ import { ArrowRight, Plus, RefreshCw } from "lucide-react";
 import type { SshHost } from "../../../lib/sshHosts";
 import { hasSshTunnelCapability, type AdHocTunnelSpec } from "../../../lib/sshTunnels";
 import { plainError, type PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import { SupervisorReconnecting } from "../../supervisorPanel/SupervisorReconnecting";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
@@ -241,7 +240,7 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
     try {
       await action();
     } catch (error) {
-      setActionError(plainError(error, tr("Couldn't complete the tunnel action.", "터널 작업을 완료하지 못했습니다.")));
+      setActionError(plainError(error, "Couldn't complete the tunnel action."));
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -304,7 +303,7 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
         <div>
           <h2 className="text-[13px] font-semibold text-foreground">SSH tunnels</h2>
           <p className="mt-0.5 text-[12px] text-muted-foreground">
-            {tr("Active port forwards managed by the local background service.", "로컬 백그라운드 서비스가 관리하는 활성 포트 포워딩입니다.")}
+            Active port forwards managed by the local background service.
           </p>
         </div>
         <div className="flex items-center gap-1.5">

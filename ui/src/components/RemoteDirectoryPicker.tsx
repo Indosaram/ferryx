@@ -4,7 +4,6 @@ import { cn } from "../lib/cn";
 import { listRemoteDirectories, type RemoteDirectoryListing, type DirectorySource } from "../lib/remoteDirectories";
 import { toIpcError } from "../lib/tauri";
 import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { Button } from "./ui/button";
 import { ErrorNote } from "./ui/ErrorNote";
 import { Input } from "./ui/input";
@@ -89,26 +88,26 @@ function remoteDirectoryError(failure: { readonly code: string; readonly message
     case "NOT_FOUND":
     case "DIRECTORY_NOT_FOUND":
       return {
-        text: tr("That folder wasn't found on that computer.", "그 컴퓨터에서 해당 폴더를 찾지 못했습니다."),
+        text: "That folder wasn't found on that computer.",
         detail: errorDetail(failure),
       };
     case "PERMISSION_DENIED":
       return {
-        text: tr("Ferryx doesn't have permission to open that folder.", "그 폴더를 열 권한이 없습니다."),
+        text: "Ferryx doesn't have permission to open that folder.",
         detail: errorDetail(failure),
       };
     case "INVALID_PATH":
       return {
-        text: tr("That folder path isn't valid.", "올바르지 않은 폴더 경로입니다."),
+        text: "That folder path isn't valid.",
         detail: errorDetail(failure),
       };
     case "PATH_OUTSIDE_WORKSPACE":
       return {
-        text: tr("That folder is outside the allowed area.", "허용된 범위를 벗어난 폴더입니다."),
+        text: "That folder is outside the allowed area.",
         detail: errorDetail(failure),
       };
     default:
-      return plainError(failure, tr("Couldn't open that folder.", "그 폴더를 열지 못했습니다."));
+      return plainError(failure, "Couldn't open that folder.");
   }
 }
 
@@ -388,7 +387,7 @@ export function RemoteDirectoryPicker({ hostId, source, disabled, onSelect }: Re
             <div className="space-y-2 p-3">
               <ErrorNote error={error} />
               <Button type="button" size="sm" variant="outline"
-                onClick={refresh}>{tr("Retry", "다시 시도")}</Button>
+                onClick={refresh}>Retry</Button>
             </div>
           ) : entries.length === 0 ? (
             <p role="status" className="p-4 text-center text-xs text-muted-foreground">

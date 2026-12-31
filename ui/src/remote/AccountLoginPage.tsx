@@ -10,7 +10,6 @@ import {
 } from "./accountSession";
 import { ErrorNote } from "../components/ui/ErrorNote";
 import { errorDetail, userFacingError, type PlainError } from "../lib/userFacingError";
-import { localized, tr } from "../mail/app/i18n/language";
 
 interface AccountLoginPageProps {
   relayUrl: string;
@@ -23,35 +22,21 @@ const LOGIN_POLL_INTERVAL_MS = 2000;
 const LOGIN_POLL_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes (TTL 600s)
 const RESEND_AFTER_MS = 30 * 1000;
 const TRANSIENT_FAILURES_BEFORE_HINT = 3;
-const LINK_CODE_COPY: Record<string, string> = localized({
-  en: {
-    LOGIN_CODE_USED: "This sign-in link was already used. Send a new one.",
-    LOGIN_CODE_EXPIRED: "This sign-in link expired. Send a new one.",
-    LOGIN_CODE_EXPIRED_OR_UNKNOWN: "This sign-in link was already used or expired. Send a new one.",
-    LOGIN_HANDLE_INVALID: "This sign-in request is no longer valid. Send a new link.",
-  },
-  ko: {
-    LOGIN_CODE_USED: "이 로그인 링크는 이미 사용되었습니다. 새 링크를 보내세요.",
-    LOGIN_CODE_EXPIRED: "이 로그인 링크가 만료되었습니다. 새 링크를 보내세요.",
-    LOGIN_CODE_EXPIRED_OR_UNKNOWN: "이 로그인 링크는 이미 사용되었거나 만료되었습니다. 새 링크를 보내세요.",
-    LOGIN_HANDLE_INVALID: "이 로그인 요청은 더 이상 유효하지 않습니다. 새 링크를 보내세요.",
-  },
-});
+const LINK_CODE_COPY: Record<string, string> = {
+  LOGIN_CODE_USED: "This sign-in link was already used. Send a new one.",
+  LOGIN_CODE_EXPIRED: "This sign-in link expired. Send a new one.",
+  LOGIN_CODE_EXPIRED_OR_UNKNOWN: "This sign-in link was already used or expired. Send a new one.",
+  LOGIN_HANDLE_INVALID: "This sign-in request is no longer valid. Send a new link.",
+};
 
 function loginErrorText(err: unknown, options: { action?: string; lead?: string }): string {
   const code = err && typeof err === "object" && "code" in err ? (err as { code?: unknown }).code : undefined;
   if (typeof code === "string" && LINK_CODE_COPY[code]) return LINK_CODE_COPY[code];
   if (err instanceof TypeError) {
-    return tr(
-      "Couldn't reach Ferryx. Check your connection and try again.",
-      "Ferryx에 연결하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
-    );
+    return "Couldn't reach Ferryx. Check your connection and try again.";
   }
   if (code === "UNAUTHORIZED") {
-    return tr(
-      "This sign-in link was already used or expired. Send a new one.",
-      "이 로그인 링크는 이미 사용되었거나 만료되었습니다. 새 링크를 보내세요.",
-    );
+    return "This sign-in link was already used or expired. Send a new one.";
   }
   return userFacingError(err, options);
 }
@@ -155,7 +140,7 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
         if (isTerminalLoginPollError(err)) {
           stopPolling();
           setSentAt(null);
-          setError(loginPlainError(err, tr("Couldn't check your sign-in.", "로그인 상태를 확인하지 못했습니다.")));
+          setError(loginPlainError(err, "Couldn't check your sign-in."));
         } else {
           transientFailures += 1;
           if (transientFailures >= TRANSIENT_FAILURES_BEFORE_HINT) setPollTrouble(true);
@@ -183,7 +168,7 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
       startPolling(origin, res.loginHandle);
     } catch (err: unknown) {
       console.warn("Sign-in link request failed", err instanceof AccountSessionError ? err.code : err);
-      setError(loginPlainError(err, tr("Couldn't send the sign-in link.", "로그인 링크를 보내지 못했습니다.")));
+      setError(loginPlainError(err, "Couldn't send the sign-in link."));
     } finally {
       setLoading(false);
     }
@@ -278,7 +263,7 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
               ) : null}
               {pollTrouble ? (
                 <p role="status" data-testid="magic-link-poll-trouble" className="text-sm text-muted-foreground">
-                  {tr("Having trouble reaching Ferryx. Still trying...", "Ferryx에 연결하는 데 문제가 있습니다. 계속 시도하는 중...")}
+                  Having trouble reaching Ferryx. Still trying...
                 </p>
               ) : null}
 

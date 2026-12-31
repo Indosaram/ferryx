@@ -183,16 +183,16 @@ export function activeRuleCount(rules: readonly StandingRule[]): number {
 
 function scopedRuleLabel(rule: StandingRule): string {
   const scopeParts = [rule.scope.hostId, rule.scope.repo, rule.scope.agent].filter(Boolean);
-  const scopePrefix = scopeParts.length > 0 ? tr(`On ${scopeParts.join(" · ")}, `, `${scopeParts.join(" · ")}에서 `) : "";
+  const scopePrefix = scopeParts.length > 0 ? `On ${scopeParts.join(" · ")}, ` : "";
   switch (rule.kind) {
     case "upstreamRetry":
-      return `${scopePrefix}${tr("custom server error retry", "사용자 지정 서버 오류 재시도")}`;
+      return `${scopePrefix}custom server error retry`;
     case "stallRestart":
-      return `${scopePrefix}${tr("custom silent session restart", "사용자 지정 응답 없는 세션 다시 시작")}`;
+      return `${scopePrefix}custom silent session restart`;
     case "quotaResume":
-      return `${scopePrefix}${tr("custom usage limit resume", "사용자 지정 사용량 한도 재개")}`;
+      return `${scopePrefix}custom usage limit resume`;
     case "askBeforeIrreversible":
-      return `${scopePrefix}${tr("custom irreversible approval rule", "사용자 지정 되돌릴 수 없는 작업 승인 규칙")}`;
+      return `${scopePrefix}custom irreversible approval rule`;
   }
 }
 
@@ -363,13 +363,13 @@ export function SupervisorRulesList({
                 max={1440}
                 value={editing.text}
                 onChange={(event) => setEditing({ kind: spec.kind, text: event.target.value })}
-                aria-label={tr(`${spec.value.label} (minutes)`, `${spec.value.label} (분)`)}
+                aria-label={`${spec.value.label} (minutes)`}
                 className={cn(
                   "mx-1.5 w-16 rounded-md border border-input bg-background px-2 text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                   touch ? "min-h-11 text-base" : "h-7 text-xs",
                 )}
               />
-              {tr("min", "분")}
+              min
             </label>
             <span className="flex-1" />
             <button

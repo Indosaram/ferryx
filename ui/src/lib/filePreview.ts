@@ -20,7 +20,6 @@ import { failureHeadline, previewServiceFailureHeadline } from "./filePreviewFai
 import { resolveMarkdownDocumentPath } from "./markdownDocLink";
 import { remoteFileFetchErrorMessage } from "./terminalLinkTarget";
 import { errorDetail, userFacingError } from "./userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import {
   FILE_PREVIEW_COMMANDS,
   REMOTE_FILE_PREVIEW_COMMANDS,
@@ -184,10 +183,7 @@ function defaultInvoke<T>(command: string, args: Record<string, unknown>): Promi
     return Promise.reject(
       new FilePreviewCapabilityError({
         reason: null,
-        message: tr(
-          "File previews are only available in the desktop app.",
-          "파일 미리보기는 데스크톱 앱에서만 사용할 수 있습니다.",
-        ),
+        message: "File previews are only available in the desktop app.",
         details: null,
       }),
     );
@@ -199,10 +195,7 @@ async function defaultOpenExternalFile(request: FilePreviewExternalRequest): Pro
   if (!isTauri()) {
     throw new FilePreviewCapabilityError({
       reason: null,
-      message: tr(
-        "External opening is only available in the desktop app.",
-        "외부 앱으로 열기는 데스크톱 앱에서만 사용할 수 있습니다.",
-      ),
+      message: "External opening is only available in the desktop app.",
       details: null,
     });
   }
@@ -395,7 +388,7 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
             refreshing: false,
             refreshFailure: toFilePreviewFailure(
               error,
-              tr("The remote file could not be refreshed.", "원격 파일을 새로 고치지 못했습니다."),
+              "The remote file could not be refreshed.",
             ),
             refreshErrorDetail: errorDetail(error),
           });
@@ -409,7 +402,7 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
         request,
         failure: toFilePreviewFailure(
           error,
-          tr("The file could not be previewed.", "파일을 미리 볼 수 없습니다."),
+          "The file could not be previewed.",
         ),
         errorDetail: errorDetail(error),
       });

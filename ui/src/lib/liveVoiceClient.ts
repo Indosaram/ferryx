@@ -5,7 +5,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-import { tr } from "../mail/app/i18n/language";
 import type { TunnelWebSocket } from "../remote/attachTunnel";
 import { isSupervisorConnectionFailure, supervisorActionNeeded } from "./supervisorConnection";
 import { errorDetail, plainError, userFacingCode, type PlainError } from "./userFacingError";
@@ -228,70 +227,34 @@ export function isLiveVoiceReconnectableClose(reason: string | null | undefined)
 function liveVoiceCodeText(code: string): string | null {
   switch (code) {
     case "VOICE_MIC_REFUSED":
-      return tr(
-        "The microphone was refused. Allow it in system settings, or type below.",
-        "마이크 권한이 거부되었습니다. 시스템 설정에서 허용하거나 아래에 입력하세요.",
-      );
+      return "The microphone was refused. Allow it in system settings, or type below.";
     case "VOICE_MIC_UNSUPPORTED":
-      return tr(
-        "This device can't access a microphone here. Type below instead.",
-        "여기서는 마이크에 접근할 수 없습니다. 아래에 입력하세요.",
-      );
+      return "This device can't access a microphone here. Type below instead.";
     case "VOICE_AUDIO_UNSUPPORTED":
-      return tr(
-        "This device can't capture audio here. Type below instead.",
-        "여기서는 오디오를 녹음할 수 없습니다. 아래에 입력하세요.",
-      );
+      return "This device can't capture audio here. Type below instead.";
     case "VOICE_PLAYBACK_FAILED":
-      return tr("Couldn't play the spoken reply.", "음성 응답을 재생하지 못했습니다.");
+      return "Couldn't play the spoken reply.";
     case "VOICE_TRANSPORT_UNAVAILABLE":
-      return tr(
-        "Live voice isn't available here. Type below instead.",
-        "여기서는 실시간 음성을 사용할 수 없습니다. 아래에 입력하세요.",
-      );
+      return "Live voice isn't available here. Type below instead.";
     case "VOICE_PROVIDER_FAILED":
-      return tr(
-        "Couldn't reach the voice service. Try again in a moment.",
-        "음성 서비스에 연결하지 못했습니다. 잠시 후 다시 시도하세요.",
-      );
+      return "Couldn't reach the voice service. Try again in a moment.";
     case "GEMINI_LIVE_ERROR":
     case "UPSTREAM_RESPONSE_FAILED":
-      return tr(
-        "The voice service couldn't answer. Try again.",
-        "음성 서비스가 응답하지 못했습니다. 다시 시도하세요.",
-      );
+      return "The voice service couldn't answer. Try again.";
     case "FRAME_TOO_LARGE":
     case "TEXT_TOO_LARGE":
-      return tr(
-        "That message is too long for live voice. Shorten it and try again.",
-        "실시간 음성으로 보내기에는 메시지가 너무 깁니다. 줄여서 다시 시도하세요.",
-      );
+      return "That message is too long for live voice. Shorten it and try again.";
     case "INVALID_EVENT":
-      return tr(
-        "Couldn't send that to live voice. Try again.",
-        "실시간 음성으로 보내지 못했습니다. 다시 시도하세요.",
-      );
+      return "Couldn't send that to live voice. Try again.";
     case "invalid_api_key":
     case "authentication_error":
-      return tr(
-        "The voice service rejected the saved API key. Check your voice settings.",
-        "음성 서비스가 저장된 API 키를 거부했습니다. 음성 설정을 확인하세요.",
-      );
+      return "The voice service rejected the saved API key. Check your voice settings.";
     case "rate_limit_exceeded":
-      return tr(
-        "Too many voice requests. Wait a minute and try again.",
-        "음성 요청이 너무 많습니다. 잠시 기다린 뒤 다시 시도하세요.",
-      );
+      return "Too many voice requests. Wait a minute and try again.";
     case "insufficient_quota":
-      return tr(
-        "The voice provider's quota has been reached. Check your provider account.",
-        "음성 제공자의 사용 한도에 도달했습니다. 제공자 계정을 확인하세요.",
-      );
+      return "The voice provider's quota has been reached. Check your provider account.";
     case "session_expired":
-      return tr(
-        "The voice session expired. Start the call again.",
-        "음성 세션이 만료되었습니다. 통화를 다시 시작하세요.",
-      );
+      return "The voice session expired. Start the call again.";
     default:
       return null;
   }
@@ -314,18 +277,12 @@ export function liveVoicePlainError(error: unknown, lead: string): PlainError {
 export function liveVoiceClosePlainError(reason: string): PlainError {
   if (reason === "device_revoked") {
     return {
-      text: tr(
-        "This device's access was revoked. Pair it again.",
-        "이 기기의 접근 권한이 해제되었습니다. 다시 페어링하세요.",
-      ),
+      text: "This device's access was revoked. Pair it again.",
       detail: reason,
     };
   }
   return {
-    text: tr(
-      "The voice call ended unexpectedly. Try starting it again.",
-      "음성 통화가 예기치 않게 종료되었습니다. 다시 시작해 보세요.",
-    ),
+    text: "The voice call ended unexpectedly. Try starting it again.",
     detail: reason || null,
   };
 }

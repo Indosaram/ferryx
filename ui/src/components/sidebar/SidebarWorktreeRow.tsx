@@ -6,7 +6,6 @@ import { cn } from "../../lib/cn";
 import { handleContextMenuKeyDown, wasContextMenuKeyJustHandled } from "../../lib/contextMenu";
 import { openExternalUrl } from "../../lib/browserTauri";
 import { toastError } from "../../lib/toastError";
-import { tr } from "../../mail/app/i18n/language";
 import type { SidebarRowLive, SidebarWorktreeNode } from "./sidebarModel";
 import { RemoteMachineBadge, SidebarStateSlot } from "./SidebarStateSlot";
 import { sidebarActivityLabel, useSidebarHoverCardTrigger } from "./SidebarHoverCard";
@@ -224,7 +223,7 @@ export const SidebarWorktreeRow = memo(function SidebarWorktreeRow({
             event.preventDefault();
             void openExternalUrl(pullRequest.url).catch((error: unknown) => {
               console.error("Could not open pull request.", error);
-              toastError(error, tr("Couldn't open the pull request.", "풀 리퀘스트를 열지 못했습니다."));
+              toastError(error, "Couldn't open the pull request.");
             });
           }}
           className={cn(

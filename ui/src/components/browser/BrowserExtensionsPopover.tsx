@@ -27,7 +27,6 @@ import {
 } from "../../lib/browserExtensions";
 import { focusAppWebview } from "../../lib/browserTauri";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { ErrorNote } from "../ui/ErrorNote";
 
 export const BROWSER_EXTENSIONS_LOCAL_CHANGED_EVENT = "ferryx:browser-extensions-local-changed";
@@ -242,7 +241,7 @@ export function BrowserExtensionsPopover({
       setExtensions(listing.extensions);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
-      setError(plainError(err, tr("Couldn't load extensions.", "확장 프로그램을 불러오지 못했습니다.")));
+      setError(plainError(err, "Couldn't load extensions."));
     } finally {
       if (seq === requestSeqRef.current) {
         setLoading(false);
@@ -320,7 +319,7 @@ export function BrowserExtensionsPopover({
         if (seq === requestSeqRef.current) onCloseRef.current();
       })
       .catch((err: unknown) => {
-        if (seq === requestSeqRef.current) setError(plainError(err, tr("Couldn't open the extension.", "확장 프로그램을 열지 못했습니다.")));
+        if (seq === requestSeqRef.current) setError(plainError(err, "Couldn't open the extension."));
       });
   };
 
@@ -335,7 +334,7 @@ export function BrowserExtensionsPopover({
       dispatchLocalExtensionsChanged(profileId);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
-      setError(plainError(err, tr("Couldn't update extension pin.", "확장 프로그램 고정을 변경하지 못했습니다.")));
+      setError(plainError(err, "Couldn't update extension pin."));
     } finally {
       setBusyId((current) => (current === ext.id ? null : current));
     }
@@ -352,7 +351,7 @@ export function BrowserExtensionsPopover({
       dispatchLocalExtensionsChanged(profileId);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
-      setError(plainError(err, tr("Couldn't update the extension.", "확장 프로그램을 업데이트하지 못했습니다.")));
+      setError(plainError(err, "Couldn't update the extension."));
     } finally {
       setBusyId((current) => (current === ext.id ? null : current));
     }

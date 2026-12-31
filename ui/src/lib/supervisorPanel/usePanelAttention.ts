@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { toast } from "sonner";
 
-import { tr } from "../../mail/app/i18n/language";
 import { toastError } from "../toastError";
 import { attentionBySessionIdOf, type AttentionBySessionId, type SessionAttention } from "./sessionAttention";
 import { useSessionStatusSnapshot } from "../sessionStatusStore";
@@ -291,9 +290,9 @@ export function useSessionTriage(port: SessionTriagePort | null | undefined, ses
   const rollback = useCallback((requestId: string, code: string, message: string): boolean => {
     if (!settle(requestId, true)) return false;
     if (code === REQUEST_CONFLICT) {
-      toast.info(tr(TRIAGE_CONFLICT_NOTICE, "이 세션은 다른 기기에서 바뀌어 최신 상태를 유지했습니다."));
+      toast.info(TRIAGE_CONFLICT_NOTICE);
     } else {
-      toastError({ code, message }, tr("The session triage did not go through.", "세션 정리를 처리하지 못했습니다."));
+      toastError({ code, message }, "The session triage did not go through.");
     }
     return true;
   }, [settle]);
@@ -304,7 +303,7 @@ export function useSessionTriage(port: SessionTriagePort | null | undefined, ses
       return {
         ok: false,
         code: "UNAVAILABLE",
-        message: tr("This computer cannot take session triage.", "이 컴퓨터에서는 세션 정리를 처리할 수 없습니다."),
+        message: "This computer cannot take session triage.",
       };
     }
     try {
@@ -352,7 +351,7 @@ export function useSessionTriage(port: SessionTriagePort | null | undefined, ses
     settle(id, baseRevision === null);
     const handle = parseSessionTriageUndo(result.undo, session.sessionRef);
     const label = `${SESSION_TRIAGE_LABELS[action]}: ${session.title}`;
-    if (handle) toast(label, { action: { label: tr("Undo", "되돌리기"), onClick: () => void undo(handle) } });
+    if (handle) toast(label, { action: { label: "Undo", onClick: () => void undo(handle) } });
     else toast(label);
   }, [now, put, requestId, rollback, send, settle, undo]);
 
@@ -369,7 +368,7 @@ export function useSessionTriage(port: SessionTriagePort | null | undefined, ses
     const result = await send(inboxAnswerRequest(askId, answer, requestId(), optionIndex));
     if (!result.ok) {
       answeredRef.current.delete(askId);
-      toastError({ code: result.code, message: result.message }, tr("The answer did not go through.", "답변을 보내지 못했습니다."));
+      toastError({ code: result.code, message: result.message }, "The answer did not go through.");
     }
     return result.ok;
   }, [requestId, send]);
@@ -377,7 +376,7 @@ export function useSessionTriage(port: SessionTriagePort | null | undefined, ses
   const clearUnknownDraft = useCallback(async (sessionRef: SessionRef, draftRequestId: string) => {
     const result = await send(clearUnknownDraftRequest(sessionRef, draftRequestId, requestId()));
     if (!result.ok) {
-      toastError({ code: result.code, message: result.message }, tr("The held draft was not cleared.", "보류된 초안을 비우지 못했습니다."));
+      toastError({ code: result.code, message: result.message }, "The held draft was not cleared.");
     }
     return result.ok;
   }, [requestId, send]);

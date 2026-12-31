@@ -10,7 +10,6 @@ import {
 } from "../../remote/accountSession";
 import { DEFAULT_RELAY_ORIGIN } from "../../lib/pairedHostInventory";
 import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
@@ -72,10 +71,7 @@ function signInPlainError(err: unknown, lead: string): { code: string | null; er
     return {
       code,
       error: {
-        text: tr(
-          "That sign-in link has expired or is no longer valid. Request a new link and try again.",
-          "로그인 링크가 만료되었거나 더 이상 유효하지 않습니다. 새 링크를 요청해 다시 시도하세요.",
-        ),
+        text: "That sign-in link has expired or is no longer valid. Request a new link and try again.",
         detail: errorDetail(err),
       },
     };
@@ -84,10 +80,7 @@ function signInPlainError(err: unknown, lead: string): { code: string | null; er
     return {
       code,
       error: {
-        text: tr(
-          "That sign-in link has already been used. Request a new link to sign in.",
-          "이미 사용된 로그인 링크입니다. 로그인하려면 새 링크를 요청하세요.",
-        ),
+        text: "That sign-in link has already been used. Request a new link to sign in.",
         detail: errorDetail(err),
       },
     };
@@ -145,10 +138,7 @@ export function AccountSignIn({
         stopPolling();
         if (!isMountedRef.current) return;
         setError(
-          tr(
-            "The sign-in link has expired. Please request a new link.",
-            "로그인 링크가 만료되었습니다. 새 링크를 요청해 주세요.",
-          ),
+          "The sign-in link has expired. Please request a new link.",
         );
         setErrorCode("EXPIRED");
         setInfoMessage(null);
@@ -176,7 +166,7 @@ export function AccountSignIn({
           stopPolling();
           const { code: nextCode, error: nextError } = signInPlainError(
             err,
-            tr("Couldn't check sign-in status.", "로그인 상태를 확인하지 못했습니다."),
+            "Couldn't check sign-in status.",
           );
           setErrorCode(nextCode);
           setError(nextError);
@@ -223,7 +213,7 @@ export function AccountSignIn({
         .catch((err: unknown) => {
           const { code: nextCode, error: nextError } = signInPlainError(
             err,
-            tr("Couldn't sign in with that link.", "그 링크로 로그인하지 못했습니다."),
+            "Couldn't sign in with that link.",
           );
           setErrorCode(nextCode);
           setError(nextError);
@@ -254,7 +244,7 @@ export function AccountSignIn({
     } catch (err: unknown) {
       const { code: nextCode, error: nextError } = signInPlainError(
         err,
-        tr("Couldn't send the sign-in link.", "로그인 링크를 보내지 못했습니다."),
+        "Couldn't send the sign-in link.",
       );
       setErrorCode(nextCode);
       setError(nextError);
@@ -286,7 +276,7 @@ export function AccountSignIn({
     } catch (err: unknown) {
       const { code: nextCode, error: nextError } = signInPlainError(
         err,
-        tr("Couldn't sign in with that link.", "그 링크로 로그인하지 못했습니다."),
+        "Couldn't sign in with that link.",
       );
       setErrorCode(nextCode);
       setError(nextError);

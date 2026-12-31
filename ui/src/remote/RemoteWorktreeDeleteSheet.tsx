@@ -7,7 +7,6 @@ import { supervisorWorkBlocksDelete, WORKTREE_SUPERVISOR_WORK } from "../lib/rol
 import { inUseElsewhereCopy } from "../lib/recoveryReasonCopy";
 import { MobileSheet } from "./chat/MobileSheet";
 import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
-import { localized, tr } from "../mail/app/i18n/language";
 
 export const WORKTREES_ROUTE = "/api/v1/workspace/worktrees";
 /** An SSH project's checkouts are deleted permanently on the SSH host, never retired. */
@@ -49,54 +48,28 @@ type PreviewState =
   | { readonly kind: "unavailable" };
 
 /** Partial removals: the worktree is gone, so the phone treats them as a delete with a note. */
-const PARTIAL_NOTES: Record<string, string> = localized({
-  en: {
-    WORKTREE_REMOVED_BRANCH_RETAINED: "The worktree was deleted, but its branch was kept.",
-    WORKTREE_REMOVED_PRUNE_FAILED: "The worktree was deleted. Git will finish cleaning it up later.",
-  },
-  ko: {
-    WORKTREE_REMOVED_BRANCH_RETAINED: "워크트리는 삭제되었지만 브랜치는 유지되었습니다.",
-    WORKTREE_REMOVED_PRUNE_FAILED: "워크트리가 삭제되었습니다. 남은 정리는 Git이 나중에 마칩니다.",
-  },
-});
+const PARTIAL_NOTES: Record<string, string> = {
+  WORKTREE_REMOVED_BRANCH_RETAINED: "The worktree was deleted, but its branch was kept.",
+  WORKTREE_REMOVED_PRUNE_FAILED: "The worktree was deleted. Git will finish cleaning it up later.",
+};
 
-const REFUSAL_COPY: Record<string, string> = localized({
-  en: {
-    WORKTREE_BUSY: "A terminal is still open in this worktree. Close its terminals, then try again.",
-    WORKTREE_LOCKED: "This worktree is locked on your computer. Unlock it there, then try again.",
-    DIRTY_WORKTREE: "This worktree has uncommitted changes. Commit or discard them first.",
-    UNMERGED_BRANCH: "Its branch has commits that aren't merged. Keep the branch, or merge it first.",
-    WORKTREE_NOT_FOUND: "That worktree no longer exists.",
-    STALE_REVISION: "The worktree list changed on your computer. Try again.",
-  },
-  ko: {
-    WORKTREE_BUSY: "이 워크트리에 열려 있는 터미널이 있습니다. 터미널을 닫은 뒤 다시 시도하세요.",
-    WORKTREE_LOCKED: "이 워크트리가 컴퓨터에서 잠겨 있습니다. 잠금을 푼 뒤 다시 시도하세요.",
-    DIRTY_WORKTREE: "이 워크트리에 커밋하지 않은 변경 사항이 있습니다. 먼저 커밋하거나 취소하세요.",
-    UNMERGED_BRANCH: "브랜치에 병합되지 않은 커밋이 있습니다. 브랜치를 유지하거나 먼저 병합하세요.",
-    WORKTREE_NOT_FOUND: "그 워크트리는 더 이상 없습니다.",
-    STALE_REVISION: "컴퓨터에서 워크트리 목록이 바뀌었습니다. 다시 시도하세요.",
-  },
-});
+const REFUSAL_COPY: Record<string, string> = {
+  WORKTREE_BUSY: "A terminal is still open in this worktree. Close its terminals, then try again.",
+  WORKTREE_LOCKED: "This worktree is locked on your computer. Unlock it there, then try again.",
+  DIRTY_WORKTREE: "This worktree has uncommitted changes. Commit or discard them first.",
+  UNMERGED_BRANCH: "Its branch has commits that aren't merged. Keep the branch, or merge it first.",
+  WORKTREE_NOT_FOUND: "That worktree no longer exists.",
+  STALE_REVISION: "The worktree list changed on your computer. Try again.",
+};
 
-const SSH_REFUSAL_COPY: Record<string, string> = localized({
-  en: {
-    WORKTREE_BUSY: "A terminal of another computer or window still uses this worktree. Close it there, then try again.",
-    WORKTREE_LOCKED: "This worktree is locked on the SSH host. Unlock it there, then try again.",
-    WORKTREE_PANES_UNKNOWN: "Your computer can't tell where one of this project's terminals runs, so nothing was closed or deleted. Check that the SSH host is reachable, or close that terminal, then try again.",
-    WORKTREE_PANES_CHANGED: "The terminals in this worktree changed since you opened this sheet, so it wasn't deleted. Open it again to see them.",
-    WORKTREE_PANES_CLOSING: "The SSH host hasn't confirmed yet that this worktree's terminals are closed, so it wasn't deleted. Try again in a moment.",
-    WORKTREE_PANE_CLOSE_FAILED: "Some terminals in this worktree couldn't be closed, so it wasn't deleted. Check that the SSH host is reachable, then try again.",
-  },
-  ko: {
-    WORKTREE_BUSY: "다른 컴퓨터나 창의 터미널이 아직 이 워크트리를 사용 중입니다. 그곳에서 닫은 뒤 다시 시도하세요.",
-    WORKTREE_LOCKED: "이 워크트리가 SSH 호스트에서 잠겨 있습니다. 잠금을 푼 뒤 다시 시도하세요.",
-    WORKTREE_PANES_UNKNOWN: "이 프로젝트의 터미널 중 하나가 어디서 실행 중인지 확인할 수 없어 아무것도 닫거나 삭제하지 않았습니다. SSH 호스트 연결을 확인하거나 그 터미널을 닫은 뒤 다시 시도하세요.",
-    WORKTREE_PANES_CHANGED: "이 창을 연 뒤 워크트리의 터미널이 바뀌어 삭제하지 않았습니다. 다시 열어 확인하세요.",
-    WORKTREE_PANES_CLOSING: "SSH 호스트에서 이 워크트리의 터미널이 닫혔는지 아직 확인되지 않아 삭제하지 않았습니다. 잠시 후 다시 시도하세요.",
-    WORKTREE_PANE_CLOSE_FAILED: "이 워크트리의 일부 터미널을 닫지 못해 삭제하지 않았습니다. SSH 호스트 연결을 확인한 뒤 다시 시도하세요.",
-  },
-});
+const SSH_REFUSAL_COPY: Record<string, string> = {
+  WORKTREE_BUSY: "A terminal of another computer or window still uses this worktree. Close it there, then try again.",
+  WORKTREE_LOCKED: "This worktree is locked on the SSH host. Unlock it there, then try again.",
+  WORKTREE_PANES_UNKNOWN: "Your computer can't tell where one of this project's terminals runs, so nothing was closed or deleted. Check that the SSH host is reachable, or close that terminal, then try again.",
+  WORKTREE_PANES_CHANGED: "The terminals in this worktree changed since you opened this sheet, so it wasn't deleted. Open it again to see them.",
+  WORKTREE_PANES_CLOSING: "The SSH host hasn't confirmed yet that this worktree's terminals are closed, so it wasn't deleted. Try again in a moment.",
+  WORKTREE_PANE_CLOSE_FAILED: "Some terminals in this worktree couldn't be closed, so it wasn't deleted. Check that the SSH host is reachable, then try again.",
+};
 
 function errorCode(body: string): string | null {
   try {
@@ -210,7 +183,7 @@ export function RemoteWorktreeDeleteSheet({
           setError(
             specific
               ? { text: specific, detail: errorDetail(rawError) }
-              : plainError(rawError, tr("Couldn't check the worktree.", "워크트리를 확인하지 못했습니다.")),
+              : plainError(rawError, "Couldn't check the worktree."),
           );
         }
       })
@@ -265,7 +238,7 @@ export function RemoteWorktreeDeleteSheet({
         }),
       });
       if (!response) {
-        setError(tr("Couldn't reach that computer. Check that Ferryx is running on it.", "그 컴퓨터에 연결하지 못했습니다. Ferryx가 실행 중인지 확인하세요."));
+        setError("Couldn't reach that computer. Check that Ferryx is running on it.");
         return;
       }
       if (response.status >= 200 && response.status < 300) {
@@ -291,11 +264,11 @@ export function RemoteWorktreeDeleteSheet({
       setError(
         specific
           ? { text: specific, detail: errorDetail(rawError) }
-          : plainError(rawError, tr("Couldn't delete the worktree.", "워크트리를 삭제하지 못했습니다.")),
+          : plainError(rawError, "Couldn't delete the worktree."),
       );
     } catch (reason) {
       console.warn("Worktree delete failed", reason);
-      setError(plainError(reason, tr("Couldn't delete the worktree.", "워크트리를 삭제하지 못했습니다.")));
+      setError(plainError(reason, "Couldn't delete the worktree."));
     } finally {
       setBusy(false);
     }

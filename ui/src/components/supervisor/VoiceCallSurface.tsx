@@ -223,7 +223,7 @@ export function VoiceCallSurface({
             setError(
               liveVoicePlainError(
                 { code: event.code, message: event.message },
-                tr("The voice call ran into a problem.", "음성 통화 중 문제가 생겼습니다."),
+                "The voice call ran into a problem.",
               ),
             );
           }
@@ -259,10 +259,7 @@ export function VoiceCallSurface({
       setPhase(next.available ? "idle" : "unavailable");
       if (!next.available) {
         setError({
-          text: tr(
-            "Voice isn't available on this computer. Type below instead.",
-            "이 컴퓨터에서는 음성을 사용할 수 없습니다. 아래에 입력하세요.",
-          ),
+          text: "Voice isn't available on this computer. Type below instead.",
           detail: next.reason ?? null,
         });
       } else {
@@ -279,7 +276,7 @@ export function VoiceCallSurface({
       setError(
         liveVoicePlainError(
           cause,
-          tr("Couldn't check whether voice is available.", "음성 사용 가능 여부를 확인하지 못했습니다."),
+          "Couldn't check whether voice is available.",
         ),
       );
     }
@@ -314,7 +311,7 @@ export function VoiceCallSurface({
           setError(
             liveVoicePlainError(
               { code, message },
-              tr("The voice call ran into a problem.", "음성 통화 중 문제가 생겼습니다."),
+              "The voice call ran into a problem.",
             ),
           );
         },
@@ -344,7 +341,7 @@ export function VoiceCallSurface({
       }
       reconnectTargetRef.current = null;
       setLiveMode(false);
-      setError(liveVoicePlainError(cause, tr("Couldn't start the voice call.", "음성 통화를 시작하지 못했습니다.")));
+      setError(liveVoicePlainError(cause, "Couldn't start the voice call."));
       setPhase("error");
     }
   }, [enterReconnecting, handleLiveEvent, resolvedLivePort, threadId]);
@@ -464,7 +461,7 @@ export function VoiceCallSurface({
         setPhase("idle");
         return;
       }
-      setError(liveVoicePlainError(cause, tr("Couldn't complete the voice turn.", "음성 입력을 처리하지 못했습니다.")));
+      setError(liveVoicePlainError(cause, "Couldn't complete the voice turn."));
       setPhase("error");
     } finally {
       busy.current = false;
@@ -525,7 +522,7 @@ export function VoiceCallSurface({
           enterReconnecting("live");
           return;
         }
-        setError(liveVoicePlainError(cause, tr("Couldn't send your message.", "메시지를 보내지 못했습니다.")));
+        setError(liveVoicePlainError(cause, "Couldn't send your message."));
         return;
       }
       // Fall through to turn-by-turn supervisor text if the active channel does not support typed_text.
@@ -538,7 +535,7 @@ export function VoiceCallSurface({
         setPhase("listening");
       } catch (cause) {
         if (!alive.current) return;
-        setError(liveVoicePlainError(cause, tr("Couldn't get a reply.", "응답을 받지 못했습니다.")));
+        setError(liveVoicePlainError(cause, "Couldn't get a reply."));
       } finally {
         busy.current = false;
       }
@@ -555,7 +552,7 @@ export function VoiceCallSurface({
       setPhase(port && status?.available ? "idle" : "unavailable");
     } catch (cause) {
       if (!alive.current) return;
-      setError(liveVoicePlainError(cause, tr("Couldn't get a reply.", "응답을 받지 못했습니다.")));
+      setError(liveVoicePlainError(cause, "Couldn't get a reply."));
       setPhase("error");
     } finally {
       busy.current = false;
@@ -570,7 +567,7 @@ export function VoiceCallSurface({
       ? reconnectingText()
       : liveMode
         ? phase === "speaking"
-          ? tr("Interrupt", "끼어들기")
+          ? "Interrupt"
           : tr("Listening", "듣는 중")
         : phase === "speaking"
           ? tr("Stop speaking", "말하기 중지")
@@ -590,7 +587,7 @@ export function VoiceCallSurface({
             ? tr("Tap to interrupt.", "탭하면 끼어들 수 있습니다.")
             : phase === "unavailable"
               ? tr("Speech is not configured here. Type below instead.", "여기에는 음성이 설정되어 있지 않습니다. 아래에 입력하세요.")
-              : tr('Tap and speak a task, or say "status".', '탭해서 작업을 말하거나 "status"라고 말하세요.');
+              : 'Tap and speak a task, or say "status".';
 
   const hasStatusTray =
     lines.length > 0 || error !== null || toolStatus !== null || decisionNotices.length > 0 || phase === "reconnecting";
@@ -669,10 +666,7 @@ export function VoiceCallSurface({
               >
                 <CheckCircle2 className="size-3.5 shrink-0" aria-hidden />
                 <span>
-                  {tr(
-                    `Resolved approval for ${notice.sessionRef} (option #${notice.optionIndex + 1})`,
-                    `${notice.sessionRef}의 승인을 처리했습니다 (선택 #${notice.optionIndex + 1})`,
-                  )}
+                  {`Resolved approval for ${notice.sessionRef} (option #${notice.optionIndex + 1})`}
                 </span>
               </p>
             ))}

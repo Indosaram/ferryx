@@ -13,7 +13,6 @@ import {
   unlockBitwarden,
   type VaultProvider,
 } from "../../../lib/vault";
-import { tr } from "../../../mail/app/i18n/language";
 import { VAULT_PROVIDER_LABEL } from "./VaultItemFields";
 
 const PROGRAM = { onepassword: "op", bitwarden: "bw" } as const;
@@ -29,7 +28,7 @@ export function VaultProvidersSection() {
   const load = useCallback(
     () =>
       listVaultProviders().then(setProviders, (failure: unknown) =>
-        setError(providerError(failure, tr("Couldn't load password managers.", "비밀번호 관리자 목록을 불러오지 못했습니다."))),
+        setError(providerError(failure, "Couldn't load password managers.")),
       ),
     [],
   );
@@ -77,7 +76,7 @@ export function VaultProvidersSection() {
                   onClick={() =>
                     run(
                       () => disconnectVaultProvider(provider.kind),
-                      tr("Couldn't disconnect the password manager.", "비밀번호 관리자 연결을 해제하지 못했습니다."),
+                      "Couldn't disconnect the password manager.",
                     )
                   }
                 >
@@ -90,7 +89,7 @@ export function VaultProvidersSection() {
                   onClick={() =>
                     run(
                       () => connectVaultProvider(provider.kind),
-                      tr("Couldn't connect the password manager.", "비밀번호 관리자를 연결하지 못했습니다."),
+                      "Couldn't connect the password manager.",
                     )
                   }
                 >
@@ -104,7 +103,7 @@ export function VaultProvidersSection() {
                 variant="outline"
                 disabled={busy}
                 onClick={() =>
-                  run(lockBitwarden, tr("Couldn't lock Bitwarden.", "Bitwarden을 잠그지 못했습니다."))
+                  run(lockBitwarden, "Couldn't lock Bitwarden.")
                 }
               >
                 Lock
@@ -117,7 +116,7 @@ export function VaultProvidersSection() {
                   event.preventDefault();
                   run(
                     () => unlockBitwarden(password),
-                    tr("Couldn't unlock Bitwarden.", "Bitwarden 잠금을 해제하지 못했습니다."),
+                    "Couldn't unlock Bitwarden.",
                   );
                 }}
               >
@@ -147,22 +146,22 @@ function providerError(failure: unknown, lead: string): PlainError {
   switch (extractVaultError(failure).code) {
     case "PROVIDER_LOCKED":
       return {
-        text: tr("Unlock the password manager first.", "먼저 비밀번호 관리자의 잠금을 해제하세요."),
+        text: "Unlock the password manager first.",
         detail: errorDetail(failure),
       };
     case "NOT_CONNECTED":
       return {
-        text: tr("Connect the password manager first.", "먼저 비밀번호 관리자를 연결하세요."),
+        text: "Connect the password manager first.",
         detail: errorDetail(failure),
       };
     case "BROKER_UNAVAILABLE":
       return {
-        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        text: "The vault service is not available right now.",
         detail: errorDetail(failure),
       };
     case "VAULT_UNAVAILABLE":
       return {
-        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        text: "The vault needs the desktop app.",
         detail: errorDetail(failure),
       };
     default:

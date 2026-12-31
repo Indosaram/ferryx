@@ -182,7 +182,7 @@ function HarnessesAndMcpTab({
         list: [],
         error: result.error.userMessage
           ? { text: result.error.userMessage, detail: errorDetail(result.error) }
-          : plainError(result.error, tr("Couldn't load MCP servers.", "MCP 서버를 불러오지 못했습니다.")),
+          : plainError(result.error, "Couldn't load MCP servers."),
       });
     }
   }, [client]);
@@ -205,7 +205,7 @@ function HarnessesAndMcpTab({
             list: [],
             error: result.error.userMessage
               ? { text: result.error.userMessage, detail: errorDetail(result.error) }
-              : plainError(result.error, tr("Couldn't load the harnesses.", "하네스를 불러오지 못했습니다.")),
+              : plainError(result.error, "Couldn't load the harnesses."),
           },
     );
   }, [client]);
@@ -251,7 +251,7 @@ function HarnessesAndMcpTab({
       setMcpActionError(
         result.error.userMessage
           ? { text: result.error.userMessage, detail: errorDetail(result.error) }
-          : plainError(result.error, tr("Couldn't remove that MCP server.", "MCP 서버를 제거하지 못했습니다.")),
+          : plainError(result.error, "Couldn't remove that MCP server."),
       );
       return;
     }

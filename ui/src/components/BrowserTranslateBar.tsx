@@ -17,32 +17,16 @@ import {
   SUPPORTED_LANGUAGES,
   type LanguageCode,
 } from "../mail/app/hooks/useTranslation";
-import { tr } from "../mail/app/i18n/language";
 import { ErrorNote } from "./ui/ErrorNote";
 
 export const PAGE_TRANSLATION_POLL_MS = 400;
 
-const UNAVAILABLE: Record<PageTranslationUnavailableReason, { en: string; ko: string }> = {
-  engine: {
-    en: "On-device translation isn't available in this tab's engine.",
-    ko: "이 탭의 엔진에서는 온디바이스 번역을 사용할 수 없습니다.",
-  },
-  pair: {
-    en: "On-device translation doesn't support this language pair.",
-    ko: "온디바이스 번역에서 지원하지 않는 언어 쌍입니다.",
-  },
-  model: {
-    en: "This engine couldn't get the on-device model for this language pair.",
-    ko: "이 언어 쌍의 온디바이스 번역 모델을 불러오지 못했습니다.",
-  },
-  "unknown-source": {
-    en: "Couldn't detect this page's language.",
-    ko: "이 페이지의 언어를 감지하지 못했습니다.",
-  },
-  "same-language": {
-    en: "This page is already in that language.",
-    ko: "이 페이지는 이미 해당 언어로 되어 있습니다.",
-  },
+const UNAVAILABLE: Record<PageTranslationUnavailableReason, string> = {
+  engine: "On-device translation isn't available in this tab's engine.",
+  pair: "On-device translation doesn't support this language pair.",
+  model: "This engine couldn't get the on-device model for this language pair.",
+  "unknown-source": "Couldn't detect this page's language.",
+  "same-language": "This page is already in that language.",
 };
 
 function languageName(code: string | null): string {
@@ -62,8 +46,7 @@ function statusText(snapshot: PageTranslationSnapshot | null): string {
     case "idle":
       return `This page is in ${languageName(snapshot.sourceLang)}.`;
     case "unavailable": {
-      const copy = UNAVAILABLE[snapshot.reason];
-      return tr(copy.en, copy.ko);
+      return UNAVAILABLE[snapshot.reason];
     }
     case "downloading":
       return `Downloading the ${languageName(snapshot.sourceLang)} → ${languageName(snapshot.targetLang)} model…`;
@@ -73,8 +56,8 @@ function statusText(snapshot: PageTranslationSnapshot | null): string {
       return `Translated from ${languageName(snapshot.sourceLang)} to ${languageName(snapshot.targetLang)}.`;
     case "failed":
       return snapshot.restorable
-        ? tr("Translation stopped before the whole page was translated.", "페이지 전체를 번역하기 전에 번역이 중단되었습니다.")
-        : tr("Translation failed.", "번역에 실패했습니다.");
+        ? "Translation stopped before the whole page was translated."
+        : "Translation failed.";
   }
 }
 
@@ -145,7 +128,7 @@ export function BrowserTranslateBar({
             const opening = code === "BROWSER_NOT_FOUND" ? browserSessionOpening(browserId) : undefined;
             if (!opening) {
               setError(plainBrowserError(err, {
-                lead: tr("Translation failed:", "번역에 실패했습니다."),
+                lead: "Translation failed:",
                 context: "Translate page",
                 privateTab: privateTabRef.current,
               }));
@@ -158,7 +141,7 @@ export function BrowserTranslateBar({
               () => {
                 if (id === requestRef.current) {
                   setError(plainBrowserError(err, {
-                    lead: tr("Translation failed:", "번역에 실패했습니다."),
+                    lead: "Translation failed:",
                     context: "Translate page",
                     privateTab: privateTabRef.current,
                   }));

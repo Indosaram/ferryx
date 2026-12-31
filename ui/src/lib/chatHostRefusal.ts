@@ -8,7 +8,6 @@
  * the forward and was never sent it.
  */
 
-import { tr } from "../mail/app/i18n/language";
 import { reconnectingText } from "./supervisorConnection";
 
 export type ChatHostRefusalCause = "ownerTooOld" | "unreachable" | "repairRequired" | "expired" | "localDaemonTooOld";
@@ -42,21 +41,15 @@ export function chatHostRefusalOf(failure: unknown): ChatHostRefusal | null {
   const fields = details as Readonly<Record<string, unknown>>;
   if (!isCause(fields.cause)) return null;
   const hostId = text(fields.hostId);
-  return { cause: fields.cause, hostId, hostLabel: text(fields.hostLabel) ?? hostId ?? tr("that computer", "그 컴퓨터") };
+  return { cause: fields.cause, hostId, hostLabel: text(fields.hostLabel) ?? hostId ?? "that computer" };
 }
 
 export function chatNoReaderText(): string {
-  return tr(
-    "No agent is running in this terminal, so there is no chat to show. Open the terminal to see its output.",
-    "이 터미널에서 실행 중인 에이전트가 없어 표시할 채팅이 없습니다. 출력을 보려면 터미널을 여세요.",
-  );
+  return "No agent is running in this terminal, so there is no chat to show. Open the terminal to see its output.";
 }
 
 export function chatNoAgentText(): string {
-  return tr(
-    "No agent is running in this terminal, so that message wasn't sent. It is back in the message box.",
-    "이 터미널에서 실행 중인 에이전트가 없어 메시지를 보내지 못했습니다. 메시지는 입력창에 그대로 남아 있습니다.",
-  );
+  return "No agent is running in this terminal, so that message wasn't sent. It is back in the message box.";
 }
 
 /** The host refused a message because the pane is back at its shell. */
@@ -66,30 +59,18 @@ export function chatRefusedWithoutAgent(failure: { readonly details?: unknown })
 }
 
 export function chatHostRefusalText(refusal: ChatHostRefusal): string {
-  const host = refusal.hostLabel || tr("that computer", "그 컴퓨터");
+  const host = refusal.hostLabel || "that computer";
   switch (refusal.cause) {
     case "ownerTooOld":
-      return tr(
-        `Update Ferryx on ${host} to use chat there.`,
-        `${host}에서 채팅을 사용하려면 Ferryx를 업데이트하세요.`,
-      );
+      return `Update Ferryx on ${host} to use chat there.`;
     case "unreachable":
       return reconnectingText();
     case "repairRequired":
-      return tr(
-        `Pair ${host} again to use chat.`,
-        `채팅을 사용하려면 ${host} 기기를 다시 연결하세요.`,
-      );
+      return `Pair ${host} again to use chat.`;
     case "expired":
-      return tr(
-        `This pane's session on ${host} has ended.`,
-        `${host}의 이 창 세션이 종료되었습니다.`,
-      );
+      return `This pane's session on ${host} has ended.`;
     case "localDaemonTooOld":
-      return tr(
-        "Update Ferryx on this computer to use chat here: its background service is older than this app.",
-        "이 컴퓨터에서 채팅을 사용하려면 Ferryx를 업데이트하세요. 백그라운드 서비스가 이 앱보다 오래된 버전입니다.",
-      );
+      return "Update Ferryx on this computer to use chat here: its background service is older than this app.";
   }
 }
 

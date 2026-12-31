@@ -7,7 +7,6 @@ import { pairVsCodeThemes, parseAnyThemeImport } from "../../lib/vscodeThemeImpo
 import { getPublishedEnvironmentThemes } from "../../lib/appearanceSettings";
 import { isSupportedBackgroundFile, saveThemeBackground } from "../../lib/themeBackgroundStore";
 import { toastError } from "../../lib/toastError";
-import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -134,10 +133,7 @@ export function ThemeImportDialog({
         if (!result.ok) {
           toastError(
             result,
-            tr(
-              `Imported ${doc.name}, but its wallpaper couldn't be saved.`,
-              `${doc.name} 테마를 가져왔지만 배경 이미지를 저장하지 못했습니다.`,
-            ),
+            `Imported ${doc.name}, but its wallpaper couldn't be saved.`,
           );
         }
       });
@@ -173,8 +169,7 @@ export function ThemeImportDialog({
             if (event.dataTransfer.files?.length) void readFiles(event.dataTransfer.files);
           }}
           className={`flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed p-4 text-center transition-colors ${
-            dragActive ? "border-primary bg-accent/30" : "border-border bg-background/60"
-          }`}
+            dragActive ? "border-primary bg-accent/30" : "border-border bg-background/60"}`}
         >
           <Upload className="size-4 text-muted-foreground" aria-hidden="true" />
           <p className="text-[13px] text-muted-foreground">

@@ -11,7 +11,6 @@ import { useAssetLoader } from "./preview/documentAssets";
 import { findPreviewMatches, splitPreviewLines, type PreviewMatch } from "../lib/previewMarkdown";
 import { useLineWindow, LINE_WINDOW_ROW_ATTRIBUTE } from "../lib/useLineWindow";
 import { userFacingError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { HTML_RENDER_SANDBOX } from "../remote/chat/messages/htmlRenderFrame";
 
 const SOURCE_WINDOW_THRESHOLD = 2000;
@@ -55,7 +54,7 @@ export function FilePreviewHtml({ payload, sourceMode, onSourceModeChange, readA
         setInlined({
           source: html,
           html,
-          skipped: [userFacingError(error, { lead: tr("Couldn't load page assets.", "페이지 리소스를 불러오지 못했습니다.") })],
+          skipped: [userFacingError(error, { lead: "Couldn't load page assets." })],
         }),
     );
     return () => {

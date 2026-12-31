@@ -16,7 +16,6 @@ import {
 } from "../../lib/supervisorChat";
 import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
 import { plainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -150,17 +149,17 @@ function CustomCommand({ busy, onRegister }: { busy: boolean; onRegister: (name:
       }}
     >
       <label className="flex min-w-0 flex-1 flex-col gap-1 text-[11px] text-muted-foreground">
-        {tr("Name", "이름")}
+        Name
         <input
           type="text"
           value={name}
           onChange={(event) => setName(event.target.value)}
-          placeholder={tr("My agent", "내 에이전트")}
+          placeholder="My agent"
           className="h-7 rounded-md border border-border bg-background px-2 text-[12px] text-foreground"
         />
       </label>
       <label className="flex min-w-0 flex-[2] flex-col gap-1 text-[11px] text-muted-foreground">
-        {tr("Command", "명령")}
+        Command
         <input
           type="text"
           value={command}
@@ -171,7 +170,7 @@ function CustomCommand({ busy, onRegister }: { busy: boolean; onRegister: (name:
         />
       </label>
       <Button type="submit" size="sm" variant="outline" disabled={busy || !command.trim()} className="h-7">
-        {tr("Register command", "명령 등록")}
+        Register command
       </Button>
     </form>
   );
@@ -195,21 +194,18 @@ export function HarnessSetup({ setup }: HarnessSetupProps): JSX.Element {
     <div data-testid="onboarding-harness" data-discovery={discovery.kind} className="space-y-4">
       <section aria-labelledby="onboarding-harness-title">
         <div id="onboarding-harness-title" className="mb-1 text-[11px] font-medium text-muted-foreground">
-          {tr("Agent CLI the supervisor runs", "수퍼바이저가 실행할 에이전트 CLI")}
+          Agent CLI the supervisor runs
         </div>
         {discovery.kind === "loading" ? (
           <p className="flex items-center gap-2 text-[12px] text-muted-foreground">
             <Loader2 aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" />
-            {tr("Looking for agent CLIs...", "에이전트 CLI를 찾는 중…")}
+            Looking for agent CLIs...
           </p>
         ) : discovery.kind === "reconnecting" ? (
           <SupervisorReconnecting />
         ) : discovery.kind === "unavailable" ? (
           <p data-testid="onboarding-harness-unavailable" className="text-[12px] text-muted-foreground">
-            {tr(
-              "This version of the background service can't list agent CLIs yet.",
-              "이 버전의 백그라운드 서비스에서는 아직 에이전트 CLI 목록을 불러올 수 없습니다.",
-            )}
+            This version of the background service can't list agent CLIs yet.
           </p>
         ) : (
           <WizardRowList>
@@ -228,11 +224,11 @@ export function HarnessSetup({ setup }: HarnessSetupProps): JSX.Element {
                   description={<span className="font-mono text-[11px]">{candidate.resolvedPath ?? candidate.command}</span>}
                   status={
                     registered ? (
-                      <WizardStatus tone="success" label={tr("Registered", "등록됨")} />
+                      <WizardStatus tone="success" label="Registered" />
                     ) : candidate.available ? (
-                      <WizardStatus tone="success" label={tr("Installed", "설치됨")} />
+                      <WizardStatus tone="success" label="Installed" />
                     ) : (
-                      <WizardStatus tone="neutral" label={tr("Not found", "찾을 수 없음")} />
+                      <WizardStatus tone="neutral" label="Not found" />
                     )
                   }
                   action={
@@ -247,7 +243,7 @@ export function HarnessSetup({ setup }: HarnessSetupProps): JSX.Element {
                         className="h-7"
                       >
                         {registering === candidate.suggestedId ? <Loader2 aria-hidden="true" className="animate-spin" /> : null}
-                        {tr(`Use ${candidate.displayName}`, `${candidate.displayName} 사용`)}
+                        {`Use ${candidate.displayName}`}
                       </Button>
                     ) : null
                   }
@@ -259,10 +255,7 @@ export function HarnessSetup({ setup }: HarnessSetupProps): JSX.Element {
         {discovery.kind === "ok" && found.length === 0 ? (
           <div data-testid="onboarding-harness-none" className="mt-2 space-y-2">
             <p className="text-[12px] text-muted-foreground">
-              {tr(
-                "No agent CLI was found. Install one and come back, or register your own command.",
-                "에이전트 CLI를 찾지 못했습니다. 하나를 설치한 뒤 돌아오거나 직접 명령을 등록하세요.",
-              )}
+              No agent CLI was found. Install one and come back, or register your own command.
             </p>
             {hints.length > 0 ? (
               <ul className="space-y-1">
@@ -279,7 +272,7 @@ export function HarnessSetup({ setup }: HarnessSetupProps): JSX.Element {
         ) : null}
         {error ? (
           <ErrorNote
-            error={plainError(error, tr("Couldn't register that agent CLI.", "에이전트 CLI를 등록하지 못했습니다."))}
+            error={plainError(error, "Couldn't register that agent CLI.")}
             data-testid="onboarding-harness-error"
             className="mt-2"
           />
@@ -288,10 +281,10 @@ export function HarnessSetup({ setup }: HarnessSetupProps): JSX.Element {
 
       <section aria-labelledby="onboarding-keys-title" data-testid="onboarding-harness-keys">
         <div id="onboarding-keys-title" className="mb-1 text-[11px] font-medium text-muted-foreground">
-          {tr("API keys", "API 키")}
+          API keys
         </div>
         <p className="text-[12px] text-muted-foreground">
-          {tr(`${KEYS_STAY_LOCAL}.`, "API 키는 이 컴퓨터에만 남아 있으며 저장되거나 동기화되지 않습니다.")}
+          {`${KEYS_STAY_LOCAL}.`}
         </p>
         {withKeys.length > 0 ? (
           <ul className="mt-1 space-y-1">
@@ -304,9 +297,9 @@ export function HarnessSetup({ setup }: HarnessSetupProps): JSX.Element {
                 <span className="text-foreground">{candidate.displayName}</span>
                 <code className="font-mono text-[11px] text-muted-foreground">{candidate.byok?.envVar}</code>
                 {candidate.byok?.configured ? (
-                  <WizardStatus tone="success" label={tr("Configured", "설정됨")} />
+                  <WizardStatus tone="success" label="Configured" />
                 ) : (
-                  <WizardStatus tone="warning" label={tr("Set it in your shell", "셸에서 설정하세요")} />
+                  <WizardStatus tone="warning" label="Set it in your shell" />
                 )}
               </li>
             ))}

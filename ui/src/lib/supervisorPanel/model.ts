@@ -347,14 +347,17 @@ export function needsYouCount(view: Pick<PanelView, "decisions" | "waitingCount"
 
 export function formatStatusLine(decisionCount: number, waitingCount = 0, judging = 0): string {
   if (decisionCount > 0) {
-    return MODEL_COPY.decisionsForYou(decisionCount);
+    const noun = decisionCount === 1 ? "decision" : "decisions";
+    return `${decisionCount} ${noun} for you. The rest is running.`;
   }
   // A blocked session the hub has not escalated is still work the owner must do: never report
   // the all-clear while one is on screen, and say plainly when the hub is still deciding.
   if (waitingCount > 0) {
-    return MODEL_COPY.lanesWaiting(waitingCount, judging);
+    const noun = waitingCount === 1 ? "lane is" : "lanes are";
+    const tail = judging > 0 ? " The supervisor is still deciding." : "";
+    return `${waitingCount} ${noun} waiting for you.${tail}`;
   }
-  return MODEL_COPY.nothingNeedsYou;
+  return "Nothing needs you.";
 }
 
 const formatMinutes = elapsedLabel;
@@ -460,16 +463,6 @@ function stallThresholdMs(rules: StandingRule[]): number {
 
 const MODEL_COPY = localized({
   en: {
-    decisionsForYou: (count: number) =>
-      `${count} ${count === 1 ? "decision" : "decisions"} for you. The rest is running.`,
-    lanesWaiting: (count: number, judging: number) =>
-      `${count} ${count === 1 ? "lane is" : "lanes are"} waiting for you.${judging > 0 ? " The supervisor is still deciding." : ""}`,
-    nothingNeedsYou: "Nothing needs you.",
-    headerLine: (runningCount: number, handledToday: number) =>
-      `${runningCount} running · handled ${handledToday} ${handledToday === 1 ? "thing" : "things"} today`,
-    unsupervisedHosts: (hosts: readonly string[]) =>
-      `Not supervised: ${hosts.join(", ")}. Pair again with full access to include it.`,
-    statusUnknown: "status unknown",
     retryEvery: (every: string) => `retries upstream errors every ${every}`,
     retryBackoff: "retries upstream errors on a backoff",
     restartSilent: (after: string) => `restarts sessions silent for ${after}`,
@@ -487,15 +480,6 @@ const MODEL_COPY = localized({
     deciding: "supervisor deciding",
   },
   ko: {
-    decisionsForYou: (count: number) => `확인할 결정이 ${count}건 있습니다. 나머지는 실행 중입니다.`,
-    lanesWaiting: (count: number, judging: number) =>
-      `작업 ${count}건이 기다리고 있습니다.${judging > 0 ? " 수퍼바이저가 아직 판단 중입니다." : ""}`,
-    nothingNeedsYou: "지금 확인할 항목이 없습니다.",
-    headerLine: (runningCount: number, handledToday: number) =>
-      `${runningCount}개 실행 중 · 오늘 ${handledToday}건 처리`,
-    unsupervisedHosts: (hosts: readonly string[]) =>
-      `관리되지 않는 컴퓨터: ${hosts.join(", ")}. 포함하려면 전체 권한으로 다시 페어링하세요.`,
-    statusUnknown: "상태를 알 수 없음",
     retryEvery: (every: string) => `서버 오류를 ${every}마다 재시도`,
     retryBackoff: "서버 오류를 간격을 늘려 가며 재시도",
     restartSilent: (after: string) => `${after} 동안 응답 없는 세션을 다시 시작`,
@@ -562,20 +546,12 @@ function hasFailed(session: FleetSession, health: SessionHealth | undefined): bo
   );
 }
 
-const UNSUPERVISED_REASON: Record<NonNullable<FleetSession["unsupervised"]>, string> = localized({
-  en: {
-    hostUnreachable: "",
-    unknownAgent: "Not supervised: the supervisor does not support this agent",
-    noAgentEvents: "Not supervised: the agent has not reported its status",
-    promptNotReported: "Not supervised: the agent has not reported this prompt",
-  },
-  ko: {
-    hostUnreachable: "",
-    unknownAgent: "관리되지 않음: 수퍼바이저가 이 에이전트를 지원하지 않습니다",
-    noAgentEvents: "관리되지 않음: 에이전트가 아직 상태를 보고하지 않았습니다",
-    promptNotReported: "관리되지 않음: 에이전트가 이 프롬프트를 보고하지 않았습니다",
-  },
-});
+const UNSUPERVISED_REASON: Record<NonNullable<FleetSession["unsupervised"]>, string> = {
+  hostUnreachable: "",
+  unknownAgent: "Not supervised: the supervisor does not support this agent",
+  noAgentEvents: "Not supervised: the agent has not reported its status",
+  promptNotReported: "Not supervised: the agent has not reported this prompt",
+};
 
 /** Why the session stopped, and why the supervisor cannot help when it cannot. */
 function rowReason(session: FleetSession): string | null {
@@ -618,7 +594,7 @@ function sessionRow(
     stalled,
     age,
     reason: rowReason(session),
-    why: session.state === "unknown" ? MODEL_COPY.statusUnknown : (session.lastAssistantLine ?? ""),
+    why: session.state === "unknown" ? "status unknown" : (session.lastAssistantLine ?? ""),
     stale: session.stale,
     judging,
     waiting: (glyph === "needsYou" || glyph === "failed") && isDemandLive(session, nowMs),
@@ -820,14 +796,16 @@ export function buildPanelView(
 
   return {
     statusLine: formatStatusLine(decisions.length, waitingCount, judgingCount),
-    headerLine: MODEL_COPY.headerLine(runningCount, handledToday),
+    headerLine: `${runningCount} running · handled ${handledToday} ${
+      handledToday === 1 ? "thing" : "things"
+    } today`,
     runningCount,
     handledToday,
     waitingCount,
     paused: snapshot.paused,
     setupRequired: snapshot.setupRequired,
     unsupervisedHosts: snapshot.unsupervisedHosts?.length
-      ? MODEL_COPY.unsupervisedHosts(snapshot.unsupervisedHosts)
+      ? `Not supervised: ${snapshot.unsupervisedHosts.join(", ")}. Pair again with full access to include it.`
       : null,
     decisions,
     handling,
@@ -886,18 +864,11 @@ export function computeSnoozeUntilMs(preset: SnoozePreset, nowDate: Date): numbe
 export type SessionTriageAction = "done" | "snooze1h" | "snoozeUntil0900";
 
 /** Session triage, worded apart from the worktree-lane snooze so the two are never confused. */
-export const SESSION_TRIAGE_LABELS: Record<SessionTriageAction, string> = localized({
-  en: {
-    done: "Mark session done",
-    snooze1h: "Snooze session 1 h",
-    snoozeUntil0900: "Snooze until 09:00",
-  },
-  ko: {
-    done: "세션 완료로 표시",
-    snooze1h: "1시간 미루기",
-    snoozeUntil0900: "오전 9시까지 미루기",
-  },
-});
+export const SESSION_TRIAGE_LABELS: Record<SessionTriageAction, string> = {
+  done: "Mark session done",
+  snooze1h: "Snooze session 1 h",
+  snoozeUntil0900: "Snooze until 09:00",
+};
 
 export const AGENT_CONTROL_API = "/api/v1/agent-control";
 

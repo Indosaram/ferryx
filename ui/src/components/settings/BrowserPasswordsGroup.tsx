@@ -21,7 +21,6 @@ import {
 } from "../../lib/browserVault";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { MicroButton, SettingsGroup } from "./primitives";
@@ -75,7 +74,7 @@ export function BrowserPasswordsGroup() {
         },
         (failure: unknown) => {
           if (seq === listSeq.current) {
-            fail(failure, tr("Couldn't load saved passwords.", "저장된 비밀번호를 불러오지 못했습니다."));
+            fail(failure, "Couldn't load saved passwords.");
           }
         },
       );
@@ -137,7 +136,7 @@ export function BrowserPasswordsGroup() {
     setError(null);
     void revealVaultPassword(id).then(
       (password) => setRevealed((prev) => ({ ...prev, [id]: password })),
-      (failure: unknown) => fail(failure, tr("Couldn't show that password.", "비밀번호를 표시하지 못했습니다.")),
+      (failure: unknown) => fail(failure, "Couldn't show that password."),
     );
   };
 
@@ -146,10 +145,10 @@ export function BrowserPasswordsGroup() {
     void revealVaultPassword(id).then(
       async (password) => {
         if (!(await copyTextToClipboard(password))) {
-          setError(tr("Couldn't copy to the clipboard.", "클립보드에 복사하지 못했습니다."));
+          setError("Couldn't copy to the clipboard.");
         }
       },
-      (failure: unknown) => fail(failure, tr("Couldn't copy that password.", "비밀번호를 복사하지 못했습니다.")),
+      (failure: unknown) => fail(failure, "Couldn't copy that password."),
     );
   };
 
@@ -168,7 +167,7 @@ export function BrowserPasswordsGroup() {
         setRevealed(({ [id]: _stale, ...rest }) => rest);
         setEditingId(null);
       },
-      (failure: unknown) => fail(failure, tr("Couldn't save changes to that login.", "로그인 변경 사항을 저장하지 못했습니다.")),
+      (failure: unknown) => fail(failure, "Couldn't save changes to that login."),
     );
   };
 
@@ -181,7 +180,7 @@ export function BrowserPasswordsGroup() {
         setConfirmingDeleteId((prev) => (prev === id ? null : prev));
         if (editingId === id) setEditingId(null);
       },
-      (failure: unknown) => fail(failure, tr("Couldn't delete that saved login.", "저장된 로그인을 삭제하지 못했습니다.")),
+      (failure: unknown) => fail(failure, "Couldn't delete that saved login."),
     );
   };
 
@@ -192,21 +191,18 @@ export function BrowserPasswordsGroup() {
     setError(null);
     void generateVaultPassword({ length: clamped }).then(
       setGenerated,
-      (failure: unknown) => fail(failure, tr("Couldn't generate a password.", "비밀번호를 생성하지 못했습니다.")),
+      (failure: unknown) => fail(failure, "Couldn't generate a password."),
     );
   };
 
   const unavailableError = vaultError(
     { code: status.errorCode, message: status.error },
-    tr("Couldn't open saved passwords.", "저장된 비밀번호를 열지 못했습니다."),
+    "Couldn't open saved passwords.",
   );
 
   const unavailableNotice = noKeyring ? (
     <div role="status" data-testid="vault-unavailable" className="text-[13px] text-muted-foreground">
-      {tr(
-        VAULT_UNAVAILABLE_TEXT,
-        "저장된 비밀번호를 사용하려면 시스템 키링(키체인, 자격 증명 관리자 또는 Secret Service/KWallet)이 필요합니다. 이 세션에서는 사용할 수 없습니다.",
-      )}
+      {VAULT_UNAVAILABLE_TEXT}
     </div>
   ) : (
     <ErrorNote error={unavailableError} className="text-[13px]" data-testid="vault-unavailable" />
@@ -398,7 +394,7 @@ export function BrowserPasswordsGroup() {
                 variant="outline"
                 onClick={() => {
                   void copyTextToClipboard(generated.password).then((ok) => {
-                    if (!ok) setError(tr("Couldn't copy to the clipboard.", "클립보드에 복사하지 못했습니다."));
+                    if (!ok) setError("Couldn't copy to the clipboard.");
                   });
                 }}
                 className="gap-1"

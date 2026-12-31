@@ -80,7 +80,6 @@ import { ACCOUNT_SESSION_CHANGED_EVENT, getStoredAccountSessionToken } from "../
 import { isPrimaryWindow } from "../lib/windowIdentity";
 import { remoteHostStore } from "./remoteHostStore";
 import { toastError } from "../lib/toastError";
-import { tr } from "../mail/app/i18n/language";
 import type {
   AgentProviderSession,
   AgentBlockedKind,
@@ -2718,7 +2717,7 @@ function useWorkspaceStoreCore({
             reconnectLifecycle: "failed",
             reconnectError: {
               code: "SPAWN_ATTEMPT_TIMEOUT",
-              message: tr("Couldn't confirm that the shell started. Try again.", "셸이 시작되었는지 확인하지 못했습니다. 다시 시도하세요."),
+              message: "Couldn't confirm that the shell started. Try again.",
               details: { delivery: "ambiguous" },
             },
           },
@@ -3504,7 +3503,7 @@ function useWorkspaceStoreCore({
     const listening = onPairedCloseRefused((reason) => {
       toastError(
         reason,
-        tr("Couldn't close the session, so it's shown again.", "세션을 닫지 못해 다시 표시합니다."),
+        "Couldn't close the session, so it's shown again.",
       );
     });
     return () => {
@@ -3879,7 +3878,7 @@ function useWorkspaceStoreCore({
         .writePinTabs({ worktreeKey: key, workspaceId, path: row.path, pinnedTabs: foldTabPin(state.lanePinnedTabs?.[key] ?? [], tabId, pinned) })
         .catch((error: unknown) => {
           console.error("Lane pin write failed; the pin is not durable until the next successful write.", error);
-          toastError(error, tr("Couldn't save the tab pin.", "탭 고정을 저장하지 못했습니다."));
+          toastError(error, "Couldn't save the tab pin.");
         });
     },
     [dispatch],
@@ -4048,7 +4047,7 @@ function useWorkspaceStoreCore({
         laneReadErrorNotifiedRef.current = true;
         toastError(
           error,
-          tr("Couldn't load lane state. Keeping the local sidebar order.", "레인 상태를 불러오지 못해 로컬 사이드바 순서를 유지합니다."),
+          "Couldn't load lane state. Keeping the local sidebar order.",
         );
       }
     } finally {
@@ -4100,7 +4099,7 @@ function useWorkspaceStoreCore({
         console.error("Lane lifecycle write failed.", error);
         toastError(
           error,
-          tr("Couldn't save the lane change. Reloading saved state.", "레인 변경 사항을 저장하지 못해 저장된 상태를 다시 불러옵니다."),
+          "Couldn't save the lane change. Reloading saved state.",
         );
         // The server refused (a raced window) or is unreachable: drop the pending entry so the
         // row shows the server's truth again instead of a change that never landed.
@@ -6647,7 +6646,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
                 remoteGeneration: null,
                 remoteFailure: {
                   kind: "network",
-                  message: action.reason ?? tr("Couldn't connect to the terminal.", "터미널에 연결하지 못했습니다."),
+                  message: action.reason ?? "Couldn't connect to the terminal.",
                 },
                 reconnectLifecycle: action.outcome === "blocked" ? "failed" : (session.reconnectLifecycle ?? "idle"),
                 backendUnavailableReason: action.reason ?? null,
@@ -6704,7 +6703,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
                 remoteGeneration: null,
                 remoteFailure: {
                   kind: "network",
-                  message: action.reason ?? tr("Couldn't connect to the terminal.", "터미널에 연결하지 못했습니다."),
+                  message: action.reason ?? "Couldn't connect to the terminal.",
                 },
                 reconnectLifecycle: session.reconnectLifecycle ?? "idle",
                 backendUnavailableReason: action.reason ?? null,
@@ -8128,7 +8127,7 @@ async function refusedClose(close: Promise<void>, onLateRefusal: (error: unknown
 function showCloseError(error: unknown) {
   toastError(
     error,
-    tr("Couldn't close the session; it may still be running.", "세션을 닫지 못했습니다. 아직 실행 중일 수 있습니다."),
+    "Couldn't close the session; it may still be running.",
   );
 }
 

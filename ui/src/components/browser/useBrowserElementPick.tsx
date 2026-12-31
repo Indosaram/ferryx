@@ -14,7 +14,6 @@ import {
   type DesignFeedbackTarget,
 } from "../../lib/browserTauri";
 import type { PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { BrowserDesignFeedbackPopover } from "../BrowserDesignFeedbackPopover";
 
 /** A failed pick step names the action; `null` clears an earlier failure. */
@@ -172,7 +171,7 @@ export function useBrowserElementPick({ browserId, designFeedbackTargets, onFail
           .catch((error: unknown) => {
             setDesignError(
               plainBrowserError(error, {
-                lead: tr("Couldn't send design feedback.", "디자인 피드백을 보내지 못했습니다."),
+                lead: "Couldn't send design feedback.",
                 context: "Design feedback",
                 privateTab,
               }),

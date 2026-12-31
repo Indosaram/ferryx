@@ -23,7 +23,6 @@ import {
   SIDEBAR_RANGE_BY_MODE,
 } from "../../lib/sidebarPersistence";
 import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
-import { appLanguage, intlLocale, localized, tr } from "../../mail/app/i18n/language";
 import { remoteDesktopStore, useRemoteDesktopSession, type RemoteDesktopStatus } from "../../state/remoteDesktopStore";
 import { remoteHostStore, selectHostList, type HostEndpoint } from "../../state/remoteHostStore";
 import { Button } from "../ui/button";
@@ -34,58 +33,33 @@ import { RdMicIndicator } from "./RdMicControls";
 const RANGE = SIDEBAR_RANGE_BY_MODE.remoteDesktop;
 const KEYBOARD_STEP = 16;
 
-const SESSION_LABEL: Record<RemoteDesktopStatus, string> = localized<Record<RemoteDesktopStatus, string>>({
-  en: {
-    idle: "Not connected",
-    connecting: "Connecting",
-    connected: "Connected",
-    error: "Failed",
-  },
-  ko: {
-    idle: "연결되지 않음",
-    connecting: "연결 중",
-    connected: "연결됨",
-    error: "실패",
-  },
-});
+const SESSION_LABEL: Record<RemoteDesktopStatus, string> = {
+  idle: "Not connected",
+  connecting: "Connecting",
+  connected: "Connected",
+  error: "Failed",
+};
 
-const RD_CODE_COPY: Record<string, string> = localized<Record<string, string>>({
-  en: {
-    RD_UNSUPPORTED: "Remote desktop is not available in this build.",
-    RD_HOST_OFFLINE: "The machine is offline or unreachable.",
-    RD_HOST_DISABLED: "Remote desktop hosting is turned off on that machine.",
-    RD_AGENT_DISABLED: "Agent control of remote desktop is turned off on that machine.",
-    RD_INPUT_DISABLED: "Remote input is turned off on that machine.",
-    RD_CLIPBOARD_DISABLED: "Remote clipboard sharing is turned off on that machine.",
-    RD_DRIVER_BUSY: "Another agent currently holds control of that desktop.",
-    RD_HANDOFF_ACTIVE: "Agent control is paused while waiting for human handoff.",
-    RD_PERMISSION_REQUIRED: "The machine has not granted remote desktop access to this device.",
-    RD_REPAIR_REQUIRED: "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.",
-    RD_NOT_FOUND: "The remote desktop session no longer exists.",
-    RD_CONNECT_FAILED: "Could not connect to the remote desktop.",
-    RD_HOST_START_FAILED: "That machine's remote desktop host could not start.",
-  },
-  ko: {
-    RD_UNSUPPORTED: "이 버전에서는 원격 데스크톱을 사용할 수 없습니다.",
-    RD_HOST_OFFLINE: "그 컴퓨터가 오프라인이거나 연결할 수 없습니다.",
-    RD_HOST_DISABLED: "그 컴퓨터에서 원격 데스크톱 공유가 꺼져 있습니다.",
-    RD_AGENT_DISABLED: "그 컴퓨터에서 에이전트 원격 데스크톱 제어가 꺼져 있습니다.",
-    RD_INPUT_DISABLED: "그 컴퓨터에서 원격 입력이 꺼져 있습니다.",
-    RD_CLIPBOARD_DISABLED: "그 컴퓨터에서 원격 클립보드 공유가 꺼져 있습니다.",
-    RD_DRIVER_BUSY: "다른 에이전트가 그 데스크톱을 제어하고 있습니다.",
-    RD_HANDOFF_ACTIVE: "사용자 인계를 기다리는 동안 에이전트 제어가 일시 중지되었습니다.",
-    RD_PERMISSION_REQUIRED: "그 컴퓨터가 이 기기에 원격 데스크톱 접근을 허용하지 않았습니다.",
-    RD_REPAIR_REQUIRED: "이 컴퓨터는 Ferryx가 더 이상 지원하지 않는 방식으로 추가되었습니다. Ferryx 계정으로 다시 추가하세요.",
-    RD_NOT_FOUND: "원격 데스크톱 세션이 더 이상 존재하지 않습니다.",
-    RD_CONNECT_FAILED: "원격 데스크톱에 연결하지 못했습니다.",
-    RD_HOST_START_FAILED: "그 컴퓨터의 원격 데스크톱 호스트를 시작하지 못했습니다.",
-  },
-});
+const RD_CODE_COPY: Record<string, string> = {
+  RD_UNSUPPORTED: "Remote desktop is not available in this build.",
+  RD_HOST_OFFLINE: "The machine is offline or unreachable.",
+  RD_HOST_DISABLED: "Remote desktop hosting is turned off on that machine.",
+  RD_AGENT_DISABLED: "Agent control of remote desktop is turned off on that machine.",
+  RD_INPUT_DISABLED: "Remote input is turned off on that machine.",
+  RD_CLIPBOARD_DISABLED: "Remote clipboard sharing is turned off on that machine.",
+  RD_DRIVER_BUSY: "Another agent currently holds control of that desktop.",
+  RD_HANDOFF_ACTIVE: "Agent control is paused while waiting for human handoff.",
+  RD_PERMISSION_REQUIRED: "The machine has not granted remote desktop access to this device.",
+  RD_REPAIR_REQUIRED: "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.",
+  RD_NOT_FOUND: "The remote desktop session no longer exists.",
+  RD_CONNECT_FAILED: "Could not connect to the remote desktop.",
+  RD_HOST_START_FAILED: "That machine's remote desktop host could not start.",
+};
 
 function rdSessionPlainError(error: { code: string; message: string }): PlainError {
   const mapped = RD_CODE_COPY[error.code];
   if (mapped) return { text: mapped, detail: errorDetail(error) };
-  return plainError(error, tr("Couldn't connect to the remote desktop.", "원격 데스크톱에 연결하지 못했습니다."));
+  return plainError(error, "Couldn't connect to the remote desktop.");
 }
 
 /** Human-friendly transport label so raw enum keys like `sshTunnel` never appear in UI copy. */
@@ -96,7 +70,7 @@ export function formatTransportLabel(transport: string | null | undefined): stri
       return "Tailscale";
     case "relay":
     case "ws_relay":
-      return tr("Relay", "릴레이");
+      return "Relay";
     case "sshTunnel":
       return "SSH";
     case "direct":
@@ -104,26 +78,26 @@ export function formatTransportLabel(transport: string | null | undefined): stri
     case "ws_direct":
     case "quic_datagram":
     case "directUdp":
-      return tr("Direct", "직접 연결");
+      return "Direct";
     default:
-      return tr("Network", "네트워크");
+      return "Network";
   }
 }
 
 /** Concise relative timestamp for offline machine cards. */
 export function formatLastSeen(value: number | string | null | undefined): string {
-  if (value == null) return tr("Never connected", "연결 기록 없음");
+  if (value == null) return "Never connected";
   const ts = typeof value === "number" ? value : Date.parse(value);
-  if (!Number.isFinite(ts) || ts <= 0) return tr("Never connected", "연결 기록 없음");
+  if (!Number.isFinite(ts) || ts <= 0) return "Never connected";
   const diffMs = Math.max(0, Date.now() - ts);
   const mins = Math.floor(diffMs / 60_000);
-  if (mins < 1) return tr("Just now", "방금 전");
-  if (mins < 60) return tr(`${mins}m ago`, `${mins}분 전`);
+  if (mins < 1) return "Just now";
+  if (mins < 60) return `${mins}m ago`;
   const hours = Math.floor(mins / 60);
-  if (hours < 24) return tr(`${hours}h ago`, `${hours}시간 전`);
+  if (hours < 24) return `${hours}h ago`;
   const days = Math.floor(hours / 24);
-  if (days < 14) return tr(`${days}d ago`, `${days}일 전`);
-  return new Date(ts).toLocaleDateString(intlLocale(appLanguage()));
+  if (days < 14) return `${days}d ago`;
+  return new Date(ts).toLocaleDateString("en-US");
 }
 
 function statusDotClass(online: boolean, status: RemoteDesktopStatus): string {
@@ -149,25 +123,19 @@ export function remoteDesktopConnectBlock(
   if (host.authStatus === "revoked") {
     return {
       code: "RD_PERMISSION_REQUIRED",
-      reason: tr(
-        "Access to this machine was revoked. Pair it again from your Ferryx account.",
-        "이 컴퓨터의 접근 권한이 취소되었습니다. Ferryx 계정에서 다시 연결하세요.",
-      ),
+      reason: "Access to this machine was revoked. Pair it again from your Ferryx account.",
     };
   }
   if (host.authStatus !== "paired" || host.grantScope !== "machine") {
     return {
       code: "RD_PERMISSION_REQUIRED",
-      reason: tr(
-        "This machine has not granted remote desktop access to this device.",
-        "이 컴퓨터가 이 기기에 원격 데스크톱 접근을 허용하지 않았습니다.",
-      ),
+      reason: "This machine has not granted remote desktop access to this device.",
     };
   }
   if (!host.online) {
     return {
       code: "RD_HOST_OFFLINE",
-      reason: tr("The machine is offline or unreachable.", "그 컴퓨터가 오프라인이거나 연결할 수 없습니다."),
+      reason: "The machine is offline or unreachable.",
     };
   }
   return null;
@@ -340,7 +308,7 @@ export function RemoteDesktopActivitySidebar({
         data-tauri-drag-region
         className="flex h-titlebar shrink-0 items-center justify-between gap-2 border-b border-border px-3"
       >
-        <h2 className="truncate text-[13px] font-semibold tracking-[-0.01em] text-foreground">{tr("Remote Desktop", "원격 데스크톱")}</h2>
+        <h2 className="truncate text-[13px] font-semibold tracking-[-0.01em] text-foreground">Remote Desktop</h2>
         <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full border border-border/60 bg-background/60 px-1.5 text-[12px] font-medium tabular-nums text-muted-foreground md:text-[11px]">
           {hosts.length}
         </span>
@@ -358,11 +326,11 @@ export function RemoteDesktopActivitySidebar({
           )}
         >
           <LayoutGrid aria-hidden="true" className="size-3.5 shrink-0" />
-          <span className="truncate">{tr("Computers", "컴퓨터")}</span>
+          <span className="truncate">Computers</span>
           {liveCount > 0 ? (
             <span className="ml-auto inline-flex h-5 shrink-0 items-center gap-1 rounded-full border border-status-success-border/35 bg-status-success-container px-1.5 text-[12px] font-medium leading-none tabular-nums text-status-success-on md:text-[11px]">
               <span aria-hidden="true" className="size-1.5 rounded-full bg-status-success" />
-              {tr(`${liveCount} live`, `${liveCount}개 연결됨`)}
+              {`${liveCount} live`}
             </span>
           ) : null}
         </button>
@@ -378,23 +346,20 @@ export function RemoteDesktopActivitySidebar({
               <Monitor aria-hidden="true" className="size-4" />
             </span>
             <p className="text-[12px] leading-relaxed text-muted-foreground md:text-[11.5px]">
-              {tr(
-                "Pair a machine from Settings > Remote to control it here.",
-                "여기에서 제어하려면 설정 > 원격에서 컴퓨터를 연결하세요.",
-              )}
+              {"Pair a machine from Settings > Remote to control it here."}
             </p>
           </div>
         ) : (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between px-2 py-0.5">
               <p className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-foreground md:text-[11px]">
-                {tr("Machines", "컴퓨터")}
+                Machines
               </p>
               <span className="text-[12px] font-medium tabular-nums text-muted-foreground md:text-[11px]">
                 {onlineHosts.length}
               </span>
             </div>
-            <ul aria-label={tr("Paired machines", "연결된 컴퓨터")} className="space-y-1">
+            <ul aria-label="Paired machines" className="space-y-1">
               {onlineHosts.map((host) => (
                 <PairedMachineRow
                   key={host.hostId}
@@ -420,10 +385,10 @@ export function RemoteDesktopActivitySidebar({
                     aria-hidden="true"
                     className={cn("size-3.5 shrink-0 transition-transform duration-150 motion-reduce:transition-none", offlineOpen && "rotate-90")}
                   />
-                  <span className="truncate">{tr(`Offline (${offlineHosts.length})`, `오프라인 (${offlineHosts.length})`)}</span>
+                  <span className="truncate">{`Offline (${offlineHosts.length})`}</span>
                 </button>
                 {offlineOpen ? (
-                  <ul aria-label={tr("Offline machines", "오프라인 컴퓨터")} data-testid="rd-offline-section" className="mt-1 space-y-1">
+                  <ul aria-label="Offline machines" data-testid="rd-offline-section" className="mt-1 space-y-1">
                     {offlineHosts.map((host) => (
                       <PairedMachineRow
                         key={host.hostId}
@@ -456,11 +421,11 @@ export function RemoteDesktopActivitySidebar({
             className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none", sharingOpen && "rotate-90")}
           />
           <ScreenShare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="truncate">{tr("This Computer (Host)", "이 컴퓨터 (호스트)")}</span>
+          <span className="truncate">This Computer (Host)</span>
           {localHostState ? (
             <span
               data-testid="rd-host-sharing-indicator"
-              aria-label={localHostState.running ? tr("Hosting active", "공유 켜짐") : tr("Hosting off", "공유 꺼짐")}
+              aria-label={localHostState.running ? "Hosting active" : "Hosting off"}
               className={cn(
                 "ml-auto size-2 shrink-0 rounded-full",
                 localHostState.running ? "bg-status-success" : "bg-status-idle",
@@ -471,10 +436,7 @@ export function RemoteDesktopActivitySidebar({
         {sharingOpen ? (
           <div id="rd-host-sharing-panel" data-testid="rd-host-sharing-panel" className="mt-1.5 space-y-2.5 rounded-lg border border-border/70 bg-background/80 p-2.5 shadow-elevation-1">
             <p className="text-[12px] leading-relaxed text-muted-foreground md:text-[11.5px]">
-              {tr(
-                "Manage screen sharing, input access and connected viewers from Computers.",
-                "컴퓨터 탭에서 화면 공유, 입력 권한 및 연결된 기기를 관리하세요.",
-              )}
+              Manage screen sharing, input access and connected viewers from Computers.
             </p>
             <Button
               type="button"
@@ -483,7 +445,7 @@ export function RemoteDesktopActivitySidebar({
               className="h-8 w-full border-border/80 bg-panel text-[12px] font-medium text-foreground shadow-none hover:bg-surface-hover md:h-7 md:text-[11px]"
               onClick={() => onSelectHost(null)}
             >
-              {tr("View hosting controls", "공유 설정 보기")}
+              View hosting controls
             </Button>
           </div>
         ) : null}
@@ -491,7 +453,7 @@ export function RemoteDesktopActivitySidebar({
 
       <div
         role="separator"
-        aria-label={tr("Resize remote desktop machines", "원격 데스크톱 컴퓨터 목록 너비 조절")}
+        aria-label="Resize remote desktop machines"
         aria-orientation="vertical"
         aria-valuemin={RANGE.min}
         aria-valuemax={RANGE.max}
@@ -550,16 +512,16 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
         ? {
             kind: "item",
             id: "disconnect",
-            label: targetStatus === "connecting" ? tr("Cancel Connection", "연결 취소") : tr("Disconnect", "연결 끊기"),
+            label: targetStatus === "connecting" ? "Cancel Connection" : "Disconnect",
             destructive: true,
           }
-        : { kind: "item", id: "connect", label: tr("Connect", "연결"), enabled: !targetBlocked },
+        : { kind: "item", id: "connect", label: "Connect", enabled: !targetBlocked },
       ...(onOpenBesideTerminal
-        ? [{ kind: "item" as const, id: "open-beside", label: tr("Open Beside Terminal", "터미널 옆에 열기"), enabled: !targetBlocked }]
+        ? [{ kind: "item" as const, id: "open-beside", label: "Open Beside Terminal", enabled: !targetBlocked }]
         : []),
-      { kind: "item", id: "open-fullscreen", label: tr("Open Fullscreen", "전체 화면으로 열기"), enabled: targetLive || !targetBlocked },
+      { kind: "item", id: "open-fullscreen", label: "Open Fullscreen", enabled: targetLive || !targetBlocked },
       ...(target.address
-        ? [{ kind: "separator" as const }, { kind: "item" as const, id: "copy-address", label: tr("Copy Address", "주소 복사") }]
+        ? [{ kind: "separator" as const }, { kind: "item" as const, id: "copy-address", label: "Copy Address" }]
         : []),
     ];
     void openContextMenu(
@@ -578,7 +540,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
           void copyTextToClipboard(target.address);
         }
       },
-      { signal: controller.signal, ariaLabel: tr(`Machine actions for ${targetName}`, `${targetName} 컴퓨터 작업`) },
+      { signal: controller.signal, ariaLabel: `Machine actions for ${targetName}` },
     ).catch(() => undefined);
   };
 
@@ -615,7 +577,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
             onClick={() => (live ? onSelect(host.hostId) : onConnect(host))}
             disabled={!live && block !== null}
             aria-pressed={active}
-            aria-label={tr(`Show ${name}`, `${name} 보기`)}
+            aria-label={`Show ${name}`}
             data-testid={`rd-host-select-${id}`}
             className="flex min-w-0 flex-1 items-center gap-2 rounded py-0.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default"
           >
@@ -636,13 +598,13 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
               )}
               aria-label={
                 status === "connecting"
-                  ? tr(`Cancel connection to ${name}`, `${name} 연결 취소`)
-                  : tr(`Disconnect ${name}`, `${name} 연결 끊기`)
+                  ? `Cancel connection to ${name}`
+                  : `Disconnect ${name}`
               }
               data-testid={`rd-disconnect-${id}`}
               onClick={() => void remoteDesktopStore.disconnect(host.hostId)}
             >
-              {status === "connecting" ? tr("Cancel", "취소") : tr("End", "종료")}
+              {status === "connecting" ? "Cancel" : "End"}
             </Button>
           ) : (
             <Button
@@ -657,15 +619,15 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
               )}
               aria-label={
                 status === "error"
-                  ? tr(`Reconnect ${name}`, `${name} 다시 연결`)
-                  : tr(`Connect ${name}`, `${name} 연결`)
+                  ? `Reconnect ${name}`
+                  : `Connect ${name}`
               }
               data-testid={`rd-connect-${id}`}
               disabled={block !== null}
               aria-describedby={block ? reasonId : undefined}
               onClick={() => onConnect(host)}
             >
-              {status === "error" ? tr("Reconnect", "다시 연결") : tr("Connect", "연결")}
+              {status === "error" ? "Reconnect" : "Connect"}
             </Button>
           )}
         </div>
@@ -703,7 +665,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                 data-online={host.online ? "true" : "false"}
                 className={live ? "sr-only" : undefined}
               >
-                {host.online ? tr("Online", "온라인") : tr("Offline", "오프라인")}
+                {host.online ? "Online" : "Offline"}
               </span>
               <span
                 data-testid={`rd-host-grant-${id}`}
@@ -712,7 +674,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
               >
                 {granted
                   ? (transportLabel && !isSsh ? (live ? transportLabel : ` · ${transportLabel}`) : "")
-                  : (live ? tr("No access", "권한 없음") : ` · ${tr("No access", "권한 없음")}`)}
+                  : (live ? "No access" : ` · No access`)}
               </span>
               {host.online && host.latencyMs != null ? (
                 <span className="tabular-nums">
@@ -742,7 +704,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                   "hover:bg-surface-hover",
                   active ? "text-foreground/85 hover:text-foreground" : "text-muted-foreground hover:text-foreground",
                 )}
-                label={tr(`Open ${name} beside terminal`, `터미널 옆에 ${name} 열기`)}
+                label={`Open ${name} beside terminal`}
                 data-testid={`rd-open-beside-${id}`}
                 disabled={block !== null}
                 onClick={() => onOpenBesideTerminal(host.hostId)}
@@ -756,7 +718,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                 "hover:bg-surface-hover",
                 active ? "text-foreground/85 hover:text-foreground" : "text-muted-foreground hover:text-foreground",
               )}
-              label={tr(`Open ${name} in fullscreen`, `전체 화면으로 ${name} 열기`)}
+              label={`Open ${name} in fullscreen`}
               data-testid={`rd-open-fullscreen-${id}`}
               disabled={!live && block !== null}
               onClick={openFullscreen}
@@ -794,7 +756,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
         ) : null}
 
         {nestedAliases.length > 0 ? (
-          <ul aria-label={tr(`SSH logins for ${name}`, `${name}의 SSH 로그인`)} className="ml-2.5 mt-0.5 space-y-0.5 border-l border-border/70 pl-2.5">
+          <ul aria-label={`SSH logins for ${name}`} className="ml-2.5 mt-0.5 space-y-0.5 border-l border-border/70 pl-2.5">
             {nestedAliases.map((alias) => {
               const aliasId = safeId(alias.hostId);
               const aliasName = alias.displayName ?? alias.name;
@@ -830,11 +792,11 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                     size="sm"
                     variant="outline"
                     className="h-6 shrink-0 border-border/80 bg-background/70 px-2 text-[12px] font-medium text-foreground shadow-none hover:bg-surface-hover md:text-[11px]"
-                    aria-label={tr(`Connect ${aliasName}`, `${aliasName} 연결`)}
+                    aria-label={`Connect ${aliasName}`}
                     data-testid={`rd-connect-${aliasId}`}
                     onClick={() => onConnect(alias)}
                   >
-                    {tr("Connect", "연결")}
+                    Connect
                   </Button>
                 </li>
               );
@@ -894,7 +856,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
               onClick={() => (live ? onSelect(host.hostId) : onConnect(host))}
               disabled={!live && block !== null}
               aria-pressed={active}
-              aria-label={tr(`Show ${name}`, `${name} 보기`)}
+              aria-label={`Show ${name}`}
               data-testid={`rd-host-select-${id}`}
               className="inline-flex min-h-9 min-w-0 flex-1 items-center rounded text-left text-[14px] font-semibold leading-tight text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default md:min-h-6"
             >
@@ -938,7 +900,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
           ) : (
             <WifiOff aria-hidden="true" className="size-3 text-status-idle" />
           )}
-          {host.online ? tr("Online", "온라인") : tr("Offline", "오프라인")}
+          {host.online ? "Online" : "Offline"}
         </span>
 
         {transportLabel ? (
@@ -962,7 +924,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
               : "inline-flex h-5 items-center rounded-md border border-status-warning-border/35 bg-status-warning-container px-1.5 font-medium leading-none text-status-warning-on",
           )}
         >
-          {granted ? tr("Access granted", "접근 허용됨") : tr("No RD access", "원격 데스크톱 권한 없음")}
+          {granted ? "Access granted" : "No RD access"}
         </span>
       </div>
 
@@ -990,8 +952,8 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
       <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
         <span className="min-w-0 truncate text-[12px] text-muted-foreground md:text-[11px]">
           {host.online
-            ? (live ? tr("Session active", "세션 활성") : tr("Ready", "준비됨"))
-            : tr(`Last seen: ${formatLastSeen(host.lastSeenAt)}`, `마지막 접속: ${formatLastSeen(host.lastSeenAt)}`)}
+            ? (live ? "Session active" : "Ready")
+            : `Last seen: ${formatLastSeen(host.lastSeenAt)}`}
         </span>
         <div className="flex shrink-0 items-center gap-2">
           <div className="inline-flex items-center gap-1">
@@ -1002,7 +964,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                   "size-9 rounded-md border border-border/60 bg-background/60 text-muted-foreground hover:border-border hover:bg-surface-hover hover:text-foreground md:size-7",
                   block !== null && !live && "disabled:opacity-30",
                 )}
-                label={tr(`Open ${name} beside terminal`, `터미널 옆에 ${name} 열기`)}
+                label={`Open ${name} beside terminal`}
                 data-testid={`rd-open-beside-${id}`}
                 disabled={block !== null}
                 onClick={() => onOpenBesideTerminal(host.hostId)}
@@ -1016,7 +978,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                 "size-9 rounded-md border border-border/60 bg-background/60 text-muted-foreground hover:border-border hover:bg-surface-hover hover:text-foreground md:size-7",
                 block !== null && !live && "disabled:opacity-30",
               )}
-              label={tr(`Open ${name} in fullscreen`, `전체 화면으로 ${name} 열기`)}
+              label={`Open ${name} in fullscreen`}
               data-testid={`rd-open-fullscreen-${id}`}
               disabled={!live && block !== null}
               onClick={openFullscreen}
@@ -1034,7 +996,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                   className="h-9 px-3 text-[12px] font-medium md:h-7 md:px-2.5 md:text-[11px]"
                   onClick={() => onSelect(host.hostId)}
                 >
-                  {tr("Open", "열기")}
+                  Open
                 </Button>
                 <Button
                   type="button"
@@ -1043,13 +1005,13 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                   className="h-9 px-2.5 text-[12px] font-medium text-muted-foreground hover:bg-destructive/10 hover:text-destructive md:h-7 md:px-2 md:text-[11px]"
                   aria-label={
                     status === "connecting"
-                      ? tr(`Cancel connection to ${name}`, `${name} 연결 취소`)
-                      : tr(`Disconnect ${name}`, `${name} 연결 끊기`)
+                      ? `Cancel connection to ${name}`
+                      : `Disconnect ${name}`
                   }
                   data-testid={`rd-disconnect-${id}`}
                   onClick={() => void remoteDesktopStore.disconnect(host.hostId)}
                 >
-                  {status === "connecting" ? tr("Cancel", "취소") : tr("Disconnect", "연결 끊기")}
+                  {status === "connecting" ? "Cancel" : "Disconnect"}
                 </Button>
               </>
             ) : (
@@ -1060,12 +1022,12 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                     size="sm"
                     variant="outline"
                     className="h-9 gap-1.5 border-border bg-background/80 px-3 text-[12px] font-medium text-foreground shadow-none hover:bg-surface-hover [&_svg]:size-3.5 md:h-7 md:gap-1 md:px-2.5 md:text-[11px] md:[&_svg]:size-3"
-                    aria-label={tr(`Wake ${name}`, `${name} 깨우기`)}
+                    aria-label={`Wake ${name}`}
                     data-testid={`rd-wake-${id}`}
                     onClick={() => onWake(host)}
                   >
                     <Moon aria-hidden="true" className="size-3.5 md:size-3" />
-                    {tr("Wake", "깨우기")}
+                    Wake
                   </Button>
                 ) : null}
                 <Button
@@ -1082,15 +1044,15 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                   )}
                   aria-label={
                     status === "error"
-                      ? tr(`Reconnect ${name}`, `${name} 다시 연결`)
-                      : tr(`Connect ${name}`, `${name} 연결`)
+                      ? `Reconnect ${name}`
+                      : `Connect ${name}`
                   }
                   data-testid={`rd-connect-${id}`}
                   disabled={block !== null}
                   aria-describedby={block ? reasonId : undefined}
                   onClick={() => onConnect(host)}
                 >
-                  {status === "error" ? tr("Reconnect", "다시 연결") : tr("Connect", "연결")}
+                  {status === "error" ? "Reconnect" : "Connect"}
                 </Button>
               </>
             )}

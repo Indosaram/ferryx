@@ -11,7 +11,6 @@ import {
 import { ensureTerminalEvents } from "../lib/terminalEvents";
 import { switchDebug } from "../lib/switchDebug";
 import type { StructuredIpcError, Worktree, WorktreeChangedPayload } from "../lib/types";
-import { tr } from "../mail/app/i18n/language";
 import { canonicalWorktreeKey } from "./workspaceStore";
 
 export type WorkspaceRuntimeServices = {
@@ -174,10 +173,7 @@ export function useWorkspaceRuntime({
       ipcError.code === "AGENT_SESSION_CONFLICT"
         ? {
             ...ipcError,
-            message: tr(
-              "This conversation is already open in another terminal — switch to that tab or close it to resume here.",
-              "이 대화가 다른 터미널에서 이미 열려 있습니다. 여기서 이어가려면 그 탭으로 전환하거나 닫으세요.",
-            ),
+            message: "This conversation is already open in another terminal — switch to that tab or close it to resume here.",
           }
         : { ...ipcError };
     setRuntimeError(finalError);

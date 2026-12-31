@@ -12,7 +12,6 @@ import {
   type DaemonUpdatePending,
 } from "../lib/updaterDaemonPending";
 import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
-import { localized, tr } from "../mail/app/i18n/language";
 import { Button } from "./ui/button";
 import { ErrorNote } from "./ui/ErrorNote";
 
@@ -35,38 +34,21 @@ export const DAEMON_RECONNECTING_CODES: ReadonlySet<string> = new Set([
  * `DAEMON_RECONNECTING_CODES` render a compact reconnecting row;
  * `DAEMON_UPDATE_PENDING` carries its own actions below.
  */
-export const DAEMON_CONNECTION_COPY: Readonly<Record<string, string>> = localized({
-  en: {
-    HOST_UNAVAILABLE: "Ferryx can't reach its background service right now.",
-    DAEMON_BUSY: "The background service is busy right now.",
-    DAEMON_RETIRING: "The background service is restarting.",
-    DAEMON_DETACH_UNAVAILABLE:
-      "Start Ferryx from the Start menu or Explorer so its background service can keep your terminals open.",
-    DAEMON_ACCESS_DENIED:
-      "Ferryx doesn't have permission to use its background service—check that it belongs to your user account, then try again.",
-    DAEMON_PROTOCOL_MISMATCH:
-      "Quit and reopen Ferryx to finish updating the background service—your running terminals are kept.",
-    DAEMON_UPGRADE_REQUIRED:
-      "Restart the background service to apply this change—your running terminals are kept until then.",
-    DAEMON_UPDATE_PENDING:
-      "Update installed—the previous version keeps your terminals and stops once the last one closes.",
-  },
-  ko: {
-    HOST_UNAVAILABLE: "지금은 Ferryx 백그라운드 서비스에 연결할 수 없습니다.",
-    DAEMON_BUSY: "백그라운드 서비스가 지금은 응답하지 않습니다.",
-    DAEMON_RETIRING: "백그라운드 서비스가 다시 시작되는 중입니다.",
-    DAEMON_DETACH_UNAVAILABLE:
-      "터미널을 유지하려면 시작 메뉴나 탐색기에서 Ferryx를 연 뒤 다시 시도하세요.",
-    DAEMON_ACCESS_DENIED:
-      "현재 사용자 계정에 백그라운드 서비스 사용 권한이 없으니 권한을 확인한 뒤 다시 시도하세요.",
-    DAEMON_PROTOCOL_MISMATCH:
-      "실행 중인 터미널은 유지되니 Ferryx를 종료했다가 다시 열어 백그라운드 서비스 업데이트를 마치세요.",
-    DAEMON_UPGRADE_REQUIRED:
-      "이 변경 사항을 적용하려면 백그라운드 서비스를 다시 시작해야 하며, 그전까지 실행 중인 터미널은 유지됩니다.",
-    DAEMON_UPDATE_PENDING:
-      "업데이트가 설치되었으며 이전 버전은 마지막 터미널이 닫힐 때까지 터미널을 유지한 뒤 자동으로 종료됩니다.",
-  },
-});
+export const DAEMON_CONNECTION_COPY: Readonly<Record<string, string>> = {
+  HOST_UNAVAILABLE: "Ferryx can't reach its background service right now.",
+  DAEMON_BUSY: "The background service is busy right now.",
+  DAEMON_RETIRING: "The background service is restarting.",
+  DAEMON_DETACH_UNAVAILABLE:
+    "Start Ferryx from the Start menu or Explorer so its background service can keep your terminals open.",
+  DAEMON_ACCESS_DENIED:
+    "Ferryx doesn't have permission to use its background service—check that it belongs to your user account, then try again.",
+  DAEMON_PROTOCOL_MISMATCH:
+    "Quit and reopen Ferryx to finish updating the background service—your running terminals are kept.",
+  DAEMON_UPGRADE_REQUIRED:
+    "Restart the background service to apply this change—your running terminals are kept until then.",
+  DAEMON_UPDATE_PENDING:
+    "Update installed—the previous version keeps your terminals and stops once the last one closes.",
+};
 
 function UpdatePendingActions(props: {
   initial: DaemonUpdatePending;
@@ -89,17 +71,11 @@ function UpdatePendingActions(props: {
       } else if (outcome.outcome === "countChanged") {
         setPending(await rereadDaemonUpdatePending());
         setNotice(
-          tr(
-            "The number of running terminals changed. Nothing was closed; check the count and confirm again.",
-            "실행 중인 터미널 수가 바뀌어 아무것도 닫지 않았습니다. 개수를 확인한 뒤 다시 승인하세요.",
-          ),
+          "The number of running terminals changed. Nothing was closed; check the count and confirm again.",
         );
       } else if (outcome.outcome === "refused") {
         setNotice({
-          text: tr(
-            "The previous version couldn't restart right now, so nothing was closed.",
-            "이전 버전을 지금 다시 시작할 수 없어 아무것도 닫지 않았습니다.",
-          ),
+          text: "The previous version couldn't restart right now, so nothing was closed.",
           detail: outcome.code,
         });
       } else {
@@ -109,7 +85,7 @@ function UpdatePendingActions(props: {
       setNotice(
         plainError(
           error,
-          tr("Couldn't restart the previous terminals.", "이전 터미널을 다시 시작하지 못했습니다."),
+          "Couldn't restart the previous terminals.",
         ),
       );
     } finally {
@@ -130,18 +106,18 @@ function UpdatePendingActions(props: {
           </span>
           <Button type="button" size="sm" variant="destructive" className="h-7 text-[11px]"
             data-testid="daemon-restart-confirm" disabled={busy} onClick={() => void confirm()}>
-            {tr(`Restart ${pending.liveSessions}`, `${pending.liveSessions}개 다시 시작`)}
+            {`Restart ${pending.liveSessions}`}
           </Button>
           <Button type="button" size="sm" variant="secondary" className="h-7 text-[11px]"
             data-testid="daemon-restart-cancel" disabled={busy} onClick={() => setConfirming(false)}>
-            {tr("Cancel", "취소")}
+            Cancel
           </Button>
         </div>
       ) : (
         <div>
           <Button type="button" size="sm" variant="secondary" className="h-7 text-[11px]"
             data-testid="daemon-restart-terminals" disabled={!enabled} onClick={() => setConfirming(true)}>
-            {tr("Restart terminals now", "지금 터미널 다시 시작")}
+            Restart terminals now
           </Button>
         </div>
       )}
@@ -184,7 +160,7 @@ export function DaemonConnectionBanner(props: {
     : undefined;
   const plain: PlainError = copy
     ? { text: copy, detail: errorDetail(error) }
-    : plainError(error, tr("Couldn't open this project.", "이 프로젝트를 열지 못했습니다."));
+    : plainError(error, "Couldn't open this project.");
 
   return (
     <div
@@ -220,12 +196,12 @@ export function DaemonConnectionBanner(props: {
           data-testid="daemon-connection-retry"
           onClick={onRetry}
         >
-          {tr("Retry", "다시 시도")}
+          Retry
         </Button>
         {onDismiss ? (
           <button
             type="button"
-            aria-label={tr("Dismiss notification", "알림 닫기")}
+            aria-label="Dismiss notification"
             onClick={onDismiss}
             className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
           >

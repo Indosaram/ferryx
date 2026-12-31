@@ -88,7 +88,6 @@ import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 import { cn } from "../lib/cn";
 import { isSupervisorConnectionFailure } from "../lib/supervisorConnection";
 import { errorDetail, plainError, userFacingError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { SupervisorReconnecting } from "./supervisorPanel/SupervisorReconnecting";
 import { ErrorNote } from "./ui/ErrorNote";
 import { StatusDot } from "./ui/StatusDot";
@@ -188,7 +187,7 @@ function plainProcessKillError(cause: unknown): PlainError {
   if (typeof code === "string" && KNOWN_PROCESS_KILL_CODES.has(code)) {
     return { text: formatProcessKillError(cause), detail: errorDetail(cause) };
   }
-  return plainError(cause, tr("Couldn't stop that process.", "프로세스를 종료하지 못했습니다."));
+  return plainError(cause, "Couldn't stop that process.");
 }
 
 function formatCpu(percent: number | null | undefined): string {
@@ -495,21 +494,12 @@ function FleetToggleSummaryBanner({
         <div className="min-w-0 flex-1 space-y-1">
           <p className="font-medium">
             {summary.enabled
-              ? tr(
-                  `Enabling ${summary.accountId} failed on ${summary.failed.length} of ${summary.failed.length + summary.succeeded.length} hosts; only those hosts were reverted.`,
-                  `컴퓨터 ${summary.failed.length + summary.succeeded.length}대 중 ${summary.failed.length}대에서 ${summary.accountId}을(를) 켜지 못해 해당 컴퓨터만 되돌렸습니다.`,
-                )
-              : tr(
-                  `Disabling ${summary.accountId} failed on ${summary.failed.length} of ${summary.failed.length + summary.succeeded.length} hosts; only those hosts were reverted.`,
-                  `컴퓨터 ${summary.failed.length + summary.succeeded.length}대 중 ${summary.failed.length}대에서 ${summary.accountId}을(를) 끄지 못해 해당 컴퓨터만 되돌렸습니다.`,
-                )}
+              ? `Enabling ${summary.accountId} failed on ${summary.failed.length} of ${summary.failed.length + summary.succeeded.length} hosts; only those hosts were reverted.`
+              : `Disabling ${summary.accountId} failed on ${summary.failed.length} of ${summary.failed.length + summary.succeeded.length} hosts; only those hosts were reverted.`}
           </p>
           {summary.succeeded.length > 0 ? (
             <p data-testid="fleet-toggle-succeeded">
-              {tr(
-                `Updated: ${summary.succeeded.map(titleOf).join(", ")}`,
-                `업데이트됨: ${summary.succeeded.map(titleOf).join(", ")}`,
-              )}
+              {`Updated: ${summary.succeeded.map(titleOf).join(", ")}`}
             </p>
           ) : null}
           <ul className="space-y-0.5">
@@ -544,13 +534,13 @@ function CloudPoolSnapshot({ leases }: { leases: readonly CloudPoolLease[] }) {
         <h3 className="text-xs font-semibold text-foreground">Cloud host pool</h3>
         <span className="text-[11px] tabular-nums text-muted-foreground">
           {leases.length === 1
-            ? tr("1 active cloud host · read-only", "활성 클라우드 호스트 1개 · 읽기 전용")
-            : tr(`${leases.length} active cloud hosts · read-only`, `활성 클라우드 호스트 ${leases.length}개 · 읽기 전용`)}
+            ? "1 active cloud host · read-only"
+            : `${leases.length} active cloud hosts · read-only`}
         </span>
       </div>
       {leases.length === 0 ? (
         <p className="mt-1.5 text-[11px] text-muted-foreground">
-          {tr("No cloud host is in use right now.", "지금 사용 중인 클라우드 호스트가 없습니다.")}
+          No cloud host is in use right now.
         </p>
       ) : (
         <ul className="mt-1.5 flex flex-wrap gap-1.5">
@@ -975,14 +965,8 @@ const MachineSection = memo(function MachineSection({
           <ArrowUpCircle aria-hidden="true" className="size-3.5 shrink-0 text-status-warning" />
           <span>
             {origin === "local"
-              ? tr(
-                  "Restart or update the local Ferryx background service to inspect and terminate processes.",
-                  "프로세스를 확인하고 종료하려면 이 컴퓨터의 Ferryx 백그라운드 서비스를 다시 시작하거나 업데이트하세요.",
-                )
-              : tr(
-                  `Update Ferryx on ${title} to inspect and terminate processes.`,
-                  `프로세스를 확인하고 종료하려면 ${title}의 Ferryx를 업데이트하세요.`,
-                )}
+              ? "Restart or update the local Ferryx background service to inspect and terminate processes."
+              : `Update Ferryx on ${title} to inspect and terminate processes.`}
           </span>
         </p>
       );
@@ -992,10 +976,7 @@ const MachineSection = memo(function MachineSection({
         <p className="flex items-center gap-2 px-4 py-3 text-xs text-muted-foreground" data-testid="process-list-notice">
           <Shield aria-hidden="true" className="size-3.5 shrink-0 text-status-warning" />
           <span>
-            {tr(
-              `${title} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.`,
-              `${title}은(는) Ferryx가 더 이상 지원하지 않는 방식으로 추가되었습니다. Ferryx 계정으로 다시 추가하세요.`,
-            )}
+            {`${title} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.`}
           </span>
         </p>
       );
@@ -1005,10 +986,7 @@ const MachineSection = memo(function MachineSection({
         <p className="flex items-center gap-2 px-4 py-3 text-xs text-muted-foreground" data-testid="process-list-notice">
           <AlertCircle aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
           <span>
-            {tr(
-              `Process inspection is not supported on ${title}.`,
-              `${title}에서는 프로세스 확인을 지원하지 않습니다.`,
-            )}
+            {`Process inspection is not supported on ${title}.`}
           </span>
         </p>
       );
@@ -1017,7 +995,7 @@ const MachineSection = memo(function MachineSection({
       <p className="flex items-center gap-2 px-4 py-3 text-xs text-muted-foreground" data-testid="process-list-notice">
         <AlertCircle aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         <span>
-          {tr(`Couldn't load processes for ${title}.`, `${title}의 프로세스 목록을 불러오지 못했습니다.`)}
+          {`Couldn't load processes for ${title}.`}
         </span>
       </p>
     );
@@ -1941,7 +1919,7 @@ export function SystemResourcesDialog({
         setError(null);
       } else {
         setReconnecting(false);
-        setError(plainError(cause, tr("Couldn't read system resources.", "시스템 리소스를 불러오지 못했습니다.")));
+        setError(plainError(cause, "Couldn't read system resources."));
       }
     } finally {
       if (alive.current && reqId >= localReqIdRef.current) setLoading(false);
@@ -2344,7 +2322,7 @@ export function SystemResourcesDialog({
       void refresh();
     } catch (cause) {
       if (alive.current) {
-        setKillError(plainError(cause, tr("Couldn't close that session.", "세션을 종료하지 못했습니다.")));
+        setKillError(plainError(cause, "Couldn't close that session."));
       }
     } finally {
       killingRef.current = false;
@@ -2430,16 +2408,13 @@ export function SystemResourcesDialog({
       const result = paired[host.hostId];
       const label = hostLabel(host);
       const notice = !result
-        ? tr(`Reading ${label}…`, `${label} 정보를 읽는 중…`)
+        ? `Reading ${label}…`
         : result.status === "unreachable"
-          ? tr(`Couldn't reach ${label}; its resources are unknown.`, `${label}에 연결하지 못해 리소스를 확인할 수 없습니다.`)
+          ? `Couldn't reach ${label}; its resources are unknown.`
           : result.status === "update-required"
-            ? tr(`Update Ferryx on ${label} to see its resources.`, `리소스를 보려면 ${label}의 Ferryx를 업데이트하세요.`)
+            ? `Update Ferryx on ${label} to see its resources.`
             : result.status === "repair-required"
-              ? tr(
-                  `${label} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.`,
-                  `${label}은(는) Ferryx가 더 이상 지원하지 않는 방식으로 추가되었습니다. Ferryx 계정으로 다시 추가하세요.`,
-                )
+              ? `${label} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.`
               : null;
       const sample = result?.status === "sampled" ? result.snapshot : null;
       return {
@@ -2461,11 +2436,11 @@ export function SystemResourcesDialog({
     const result = sshResults[first.id];
     const label = first.label;
     const notice = !result
-      ? tr(`Reading ${label}…`, `${label} 정보를 읽는 중…`)
+      ? `Reading ${label}…`
       : result.status === "unreachable"
-        ? tr(`Couldn't sample ${label} over SSH; its resources are unknown.`, `SSH로 ${label}의 리소스를 읽지 못했습니다.`)
+        ? `Couldn't sample ${label} over SSH; its resources are unknown.`
         : result.status === "update-required"
-          ? tr(`Update Ferryx on ${label} to see its resources.`, `리소스를 보려면 ${label}의 Ferryx를 업데이트하세요.`)
+          ? `Update Ferryx on ${label} to see its resources.`
           : null;
     const sample = result?.status === "sampled" ? result.snapshot : null;
     return {

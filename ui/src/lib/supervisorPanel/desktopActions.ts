@@ -11,7 +11,6 @@ import {
   supervisorAnswer,
   undoSupervisorAction,
 } from "../tauri";
-import { tr } from "../../mail/app/i18n/language";
 import { setSupervisorLanePaused } from "../supervisor";
 import { supervisorErrorMessage } from "../ipcErrors";
 import { userFacingError } from "../userFacingError";
@@ -36,10 +35,7 @@ export function failure(error: unknown, fallback: string): PanelActionResult {
     return {
       ok: false,
       stale: false,
-      message: tr(
-        "This version of Ferryx doesn't support that yet. Update Ferryx and try again.",
-        "이 버전의 Ferryx에서는 아직 지원하지 않습니다. Ferryx를 업데이트한 뒤 다시 시도하세요.",
-      ),
+      message: "This version of Ferryx doesn't support that yet. Update Ferryx and try again.",
     };
   }
   if (isStructuredIpcError(error) && error.code === "REQUEST_CONFLICT") {
@@ -94,7 +90,7 @@ export function desktopPanelActions(input: {
             { sessionRef: decision.sessionRef, promptId: decision.promptId, screenRevision, ...answer },
             supervisorId,
           ),
-        tr("That answer didn't go through.", "답변을 보내지 못했습니다."),
+        "That answer didn't go through.",
       ),
     );
   };
@@ -103,9 +99,9 @@ export function desktopPanelActions(input: {
     answer: (decision, optionIndex) => sendAnswer(decision, { optionIndex }),
     reply: (decision, customText) => sendAnswer(decision, { customText }),
     setPaused: async (paused) =>
-      changed(await run(() => setSupervisorPanelPaused(paused, supervisorId), tr("Couldn't change the pause.", "일시정지 상태를 바꾸지 못했습니다."))),
+      changed(await run(() => setSupervisorPanelPaused(paused, supervisorId), "Couldn't change the pause.")),
     setLanePaused: async (laneKey, paused) =>
-      changed(await run(() => setLanePaused(laneKey, paused), tr("Couldn't change the pause.", "일시정지 상태를 바꾸지 못했습니다."))),
+      changed(await run(() => setLanePaused(laneKey, paused), "Couldn't change the pause.")),
     converse: async (text, mentions) =>
       changed(
         await run(
@@ -119,10 +115,10 @@ export function desktopPanelActions(input: {
                 throw error;
               },
             ),
-          tr("The supervisor didn't get that.", "수퍼바이저에게 전달하지 못했습니다."),
+          "The supervisor didn't get that.",
         ),
       ),
-    stop: async (sessionRef) => changed(await run(() => stopSupervisedSession(sessionRef, supervisorId), tr("Couldn't stop that session.", "세션을 중지하지 못했습니다."))),
+    stop: async (sessionRef) => changed(await run(() => stopSupervisedSession(sessionRef, supervisorId), "Couldn't stop that session.")),
     // A hand-off spawns in the worktree the caller matched; the prompt names the PR. The daemon
     // refuses an unknown agent or a lineage past its cap, and that refusal is shown as is.
     handOffPr: async (target) =>
@@ -135,10 +131,10 @@ export function desktopPanelActions(input: {
               prompt: target.prompt,
               requestId: globalThis.crypto.randomUUID(),
             }),
-          tr("That pull request didn't reach an agent.", "에이전트에게 PR을 넘기지 못했습니다."),
+          "That pull request didn't reach an agent.",
         ),
       ),
-    undo: async (actionId) => changed(await run(() => undoSupervisorAction(actionId, supervisorId), tr("Couldn't undo that.", "되돌리지 못했습니다."))),
+    undo: async (actionId) => changed(await run(() => undoSupervisorAction(actionId, supervisorId), "Couldn't undo that.")),
     // Agent control and the hub start share the daemon's owner gate: a connection it cannot
     // tell from a terminal pane is refused FORBIDDEN with the reason, and nothing is started.
     ...(turnOnBlocked ? { turnOnBlocked } : {}),
@@ -149,7 +145,7 @@ export function desktopPanelActions(input: {
             await run(async () => {
               await enableAgentControlOwner();
               await startSupervisor(supervisorId);
-            }, tr("Couldn't turn the supervisor on.", "수퍼바이저를 켜지 못했습니다.")),
+            }, "Couldn't turn the supervisor on."),
           ),
   };
 }

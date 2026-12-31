@@ -14,7 +14,6 @@ import {
   type VaultMcpAgent,
   type VaultMcpRegistration,
 } from "../../../lib/vault";
-import { tr } from "../../../mail/app/i18n/language";
 
 /** Explicit user-controlled MCP registration: nothing is written to agent configs until requested. */
 export function VaultMcpSection() {
@@ -34,7 +33,7 @@ export function VaultMcpSection() {
         setLoaded(true);
       },
       (failure: unknown) =>
-        setError(mcpError(failure, tr("Couldn't load agent registrations.", "에이전트 등록 상태를 불러오지 못했습니다."))),
+        setError(mcpError(failure, "Couldn't load agent registrations.")),
     );
   };
 
@@ -48,7 +47,7 @@ export function VaultMcpSection() {
       },
       (failure: unknown) => {
         if (!cancelled) {
-          setError(mcpError(failure, tr("Couldn't load agent registrations.", "에이전트 등록 상태를 불러오지 못했습니다.")));
+          setError(mcpError(failure, "Couldn't load agent registrations."));
         }
       },
     );
@@ -73,10 +72,7 @@ export function VaultMcpSection() {
         const left = enabled ? null : listed.find((item) => item.agent === agent)?.legacyConfigPath;
         if (left) {
           setError(
-            tr(
-              `Couldn't remove the old entry from ${left}. Check that the file can be written.`,
-              `${left}에서 이전 항목을 제거하지 못했습니다. 파일에 쓸 수 있는지 확인하세요.`,
-            ),
+            `Couldn't remove the old entry from ${left}. Check that the file can be written.`,
           );
         }
       })
@@ -84,7 +80,7 @@ export function VaultMcpSection() {
         setError(
           mcpError(
             failure,
-            tr("Couldn't update that agent's vault access.", "에이전트의 보관함 접근 설정을 변경하지 못했습니다."),
+            "Couldn't update that agent's vault access.",
           ),
         ),
       )
@@ -109,10 +105,7 @@ export function VaultMcpSection() {
         if (result.failed.length > 0) {
           const agents = result.failed.map((entry) => entry.agent).join(", ");
           setError({
-            text: tr(
-              `Couldn't register ferryx-vault for: ${agents}.`,
-              `다음 에이전트에 ferryx-vault를 등록하지 못했습니다: ${agents}.`,
-            ),
+            text: `Couldn't register ferryx-vault for: ${agents}.`,
             detail: result.failed.map((entry) => `${entry.agent}: ${entry.code}: ${entry.error}`).join("\n"),
           });
         }
@@ -121,7 +114,7 @@ export function VaultMcpSection() {
         setError(
           mcpError(
             failure,
-            tr("Couldn't install vault access for detected agents.", "감지된 에이전트에 보관함 접근을 설치하지 못했습니다."),
+            "Couldn't install vault access for detected agents.",
           ),
         ),
       )
@@ -227,29 +220,23 @@ function mcpError(failure: unknown, lead: string): PlainError {
   switch (extractVaultError(failure).code) {
     case "CONFIG_UNPARSABLE":
       return {
-        text: tr(
-          "Couldn't read that agent's configuration file. Check that it's valid JSON and try again.",
-          "에이전트 설정 파일을 읽지 못했습니다. 올바른 JSON 형식인지 확인하고 다시 시도하세요.",
-        ),
+        text: "Couldn't read that agent's configuration file. Check that it's valid JSON and try again.",
         detail: errorDetail(failure),
       };
     case "METHOD_NOT_AVAILABLE":
     case "DAEMON_UPGRADE_REQUIRED":
       return {
-        text: tr(
-          "This version of Ferryx doesn't support agent registration yet. Update Ferryx and try again.",
-          "현재 Ferryx 버전에서는 에이전트 등록을 지원하지 않습니다. Ferryx를 업데이트한 뒤 다시 시도하세요.",
-        ),
+        text: "This version of Ferryx doesn't support agent registration yet. Update Ferryx and try again.",
         detail: errorDetail(failure),
       };
     case "BROKER_UNAVAILABLE":
       return {
-        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        text: "The vault service is not available right now.",
         detail: errorDetail(failure),
       };
     case "VAULT_UNAVAILABLE":
       return {
-        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        text: "The vault needs the desktop app.",
         detail: errorDetail(failure),
       };
     default:

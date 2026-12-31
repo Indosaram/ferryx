@@ -19,7 +19,6 @@ import {
   type VaultNeed,
 } from "../lib/vault";
 import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import {
   draftFromForm,
   formFromNeed,
@@ -106,7 +105,7 @@ export function VaultApprovalCard({
         (failure: unknown) => {
           if (!cancelled) {
             setError(
-              approvalError(failure, tr("Couldn't load pending approvals.", "대기 중인 승인 요청을 불러오지 못했습니다.")),
+              approvalError(failure, "Couldn't load pending approvals."),
             );
           }
         },
@@ -220,8 +219,8 @@ export function VaultApprovalCard({
               approvalError(
                 failure,
                 approve
-                  ? tr("Couldn't approve that request.", "요청을 승인하지 못했습니다.")
-                  : tr("Couldn't reject that request.", "요청을 거절하지 못했습니다."),
+                  ? "Couldn't approve that request."
+                  : "Couldn't reject that request.",
               ),
             ),
         )
@@ -400,8 +399,8 @@ export function VaultApprovalCard({
           approvalError(
             failure,
             approve
-              ? tr("Couldn't approve that request.", "요청을 승인하지 못했습니다.")
-              : tr("Couldn't reject that request.", "요청을 거절하지 못했습니다."),
+              ? "Couldn't approve that request."
+              : "Couldn't reject that request.",
           ),
         ),
       )
@@ -583,7 +582,7 @@ function NeedForm({
       .fulfill(approvalId, existingId ? { itemId: existingId } : { item: draftFromForm(form) })
       .then(onDone, (failure: unknown) =>
         setError(
-          approvalError(failure, tr("Couldn't save that item to the vault.", "항목을 보관함에 저장하지 못했습니다.")),
+          approvalError(failure, "Couldn't save that item to the vault."),
         ),
       )
       .finally(() => {
@@ -694,35 +693,32 @@ function approvalError(failure: unknown, lead: string): PlainError {
     case "PRESENCE_DENIED":
     case "APPROVAL_PRESENCE_DENIED":
       return {
-        text: tr("Approval was cancelled.", "승인이 취소되었습니다."),
+        text: "Approval was cancelled.",
         detail: errorDetail(failure),
       };
     case "APPROVAL_NOT_FOUND":
       return {
-        text: tr("This request is no longer waiting.", "이 요청은 더 이상 대기 중이 아닙니다."),
+        text: "This request is no longer waiting.",
         detail: errorDetail(failure),
       };
     case "APPROVER_NOT_FOUND":
       return {
-        text: tr("This phone is not accepted on the computer yet.", "이 휴대폰은 아직 컴퓨터에서 승인되지 않았습니다."),
+        text: "This phone is not accepted on the computer yet.",
         detail: errorDetail(failure),
       };
     case "SECRET_NOT_FOUND":
       return {
-        text: tr(
-          "This phone's signing key is missing. Set up this phone again.",
-          "이 휴대폰의 서명 키가 없습니다. 이 휴대폰을 다시 설정하세요.",
-        ),
+        text: "This phone's signing key is missing. Set up this phone again.",
         detail: errorDetail(failure),
       };
     case "BROKER_UNAVAILABLE":
       return {
-        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        text: "The vault service is not available right now.",
         detail: errorDetail(failure),
       };
     case "VAULT_UNAVAILABLE":
       return {
-        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        text: "The vault needs the desktop app.",
         detail: errorDetail(failure),
       };
     default:

@@ -138,7 +138,7 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
     setListError(
       result.ok || isSupervisorConnectionFailure(result.error)
         ? null
-        : plainError(result.error, tr("Couldn't load earlier chats.", "이전 대화를 불러오지 못했습니다.")),
+        : plainError(result.error, "Couldn't load earlier chats."),
     );
   }, [client]);
   useEffect(() => {
@@ -176,7 +176,7 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
         const next = new Map(current);
         for (const [id, read] of reads) {
           if (!read.ok && !isSupervisorConnectionFailure(read.error)) {
-            next.set(id, plainError(read.error, tr("Couldn't load this chat.", "이 대화를 불러오지 못했습니다.")));
+            next.set(id, plainError(read.error, "Couldn't load this chat."));
           }
         }
         return next;
@@ -297,10 +297,10 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
       const error: PlainError =
         result.error.code === "PANE_AGENT_NOT_INSTALLED"
           ? {
-              text: tr("That agent isn't installed on this computer.", "이 컴퓨터에 해당 에이전트가 설치되어 있지 않습니다."),
+              text: "That agent isn't installed on this computer.",
               detail: errorDetail(result.error),
             }
-          : plainError(result.error, tr("Couldn't continue this chat in a pane.", "패널에서 이 대화를 이어서 열지 못했습니다."));
+          : plainError(result.error, "Couldn't continue this chat in a pane.");
       setContinuing({ threadId: id, state: "refused", error });
       return;
     }

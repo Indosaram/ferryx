@@ -1,21 +1,20 @@
 import { AlertCircle, CheckCircle2, ExternalLink, Folder, Pause, Play, RotateCw, X, XCircle } from "lucide-react";
 import type { DownloadRecord } from "../lib/browserTauri";
 import type { PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { ErrorNote } from "./ui/ErrorNote";
 
 function plainDownloadFailureLabel(failure: string | null | undefined): string {
   switch (failure) {
     case "diskFull":
-      return tr("Disk full", "디스크 공간 부족");
+      return "Disk full";
     case "accessDenied":
-      return tr("Folder not writable", "폴더에 쓸 수 없음");
+      return "Folder not writable";
     case "network":
-      return tr("Network error", "네트워크 오류");
+      return "Network error";
     case "server":
-      return tr("Server refused", "서버에서 거부함");
+      return "Server refused";
     default:
-      return tr("Failed", "실패");
+      return "Failed";
   }
 }
 
@@ -150,7 +149,7 @@ export function BrowserDownloadRow({
             {onClearError ? (
               <button
                 type="button"
-                aria-label={tr(`Dismiss error for ${name}`, `${name} 오류 닫기`)}
+                aria-label={`Dismiss error for ${name}`}
                 onClick={() => onClearError(item.id)}
                 className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >

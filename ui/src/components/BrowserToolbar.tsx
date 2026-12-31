@@ -35,7 +35,6 @@ import {
 } from "../lib/browserTauri";
 import { plainBrowserError } from "../lib/browserErrorText";
 import type { PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { ErrorNote } from "./ui/ErrorNote";
 import { UrlSecurityIcon } from "./browser/UrlSecurityIcon";
 import { BrowserHistoryMenu } from "./browser/BrowserHistoryMenu";
@@ -146,7 +145,7 @@ type ExtensionsStatus = "loading" | "error" | BrowserEngineStatus;
  * failed action can never read as a successful one. */
 function actionFailureError(action: string, error: unknown, privateTab = false): PlainError {
   return plainBrowserError(error, {
-    lead: tr(`${action} failed:`, `${action}에 실패했습니다.`),
+    lead: `${action} failed:`,
     context: action,
     privateTab,
   });
@@ -328,7 +327,7 @@ export function BrowserToolbar({
         if (disposed) return;
         setExtensionsError(
           plainBrowserError(error, {
-            lead: tr("Couldn't check the browser engine:", "브라우저 엔진을 확인하지 못했습니다."),
+            lead: "Couldn't check the browser engine:",
             context: "Browser engine check",
             privateTab: isPrivateTabRef.current,
           }),
@@ -857,8 +856,7 @@ export function BrowserToolbar({
         onFocusCapture={paneDragHandle?.onFocusCapture}
         onBlurCapture={paneDragHandle?.onBlurCapture}
         className={`relative flex h-9 items-center gap-1.5 px-2.5 ${
-          paneDragHandle ? "cursor-grab touch-none active:cursor-grabbing" : ""
-        } ${paneDragHandle?.isDragging ? "opacity-30" : ""}`}
+          paneDragHandle ? "cursor-grab touch-none active:cursor-grabbing" : ""} ${paneDragHandle?.isDragging ? "opacity-30" : ""}`}
       >
         <div className="flex shrink-0 items-center gap-0.5" onPointerDown={stopDragPropagation}>
           <ToolbarButton
@@ -891,8 +889,7 @@ export function BrowserToolbar({
           onSubmit={handleSubmit}
           onPointerDown={stopDragPropagation}
           className={`flex min-w-0 items-center gap-1.5 ${
-            addressFocused ? "flex-1" : "max-w-[66%] shrink"
-          }`}
+            addressFocused ? "flex-1" : "max-w-[66%] shrink"}`}
         >
           <UrlSecurityIcon url={tab.url} browserId={tab.browserId} className="size-3.5 shrink-0 text-muted-foreground" />
           <div className="group/addr relative flex min-w-0 flex-1 items-center">

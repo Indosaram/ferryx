@@ -23,7 +23,6 @@ import {
 import type { HostEndpoint } from "../../state/remoteHostStore";
 import { cn } from "../../lib/cn";
 import { userFacingError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Switch } from "../../components/ui/switch";
 import { HOME_HEADER_ICON, PhoneHomeHeader } from "./PhoneHomeHeader";
 
@@ -66,7 +65,7 @@ function Pill({ className, children, testId }: { className: string; children: Re
 
 function fleetFailureCopy(code: string): string {
   if (code === "INVALID_ACCOUNT_ID") {
-    return tr("That account ID isn't valid.", "계정 ID가 올바르지 않습니다.");
+    return "That account ID isn't valid.";
   }
   return userFacingError({ code });
 }
@@ -153,14 +152,8 @@ export function PhoneFleetView({
               <div className="min-w-0 flex-1 space-y-1">
                 <p className="font-medium">
                   {fleet.summary.enabled
-                    ? tr(
-                        `${fleet.summary.accountId} could not be enabled on ${fleet.summary.failed.length} ${fleet.summary.failed.length === 1 ? "host" : "hosts"}; only those were reverted.`,
-                        `${fleet.summary.failed.length}대 컴퓨터에서 ${fleet.summary.accountId} 계정을 켜지 못했습니다. 해당 컴퓨터만 원래대로 되돌렸습니다.`,
-                      )
-                    : tr(
-                        `${fleet.summary.accountId} could not be disabled on ${fleet.summary.failed.length} ${fleet.summary.failed.length === 1 ? "host" : "hosts"}; only those were reverted.`,
-                        `${fleet.summary.failed.length}대 컴퓨터에서 ${fleet.summary.accountId} 계정을 끄지 못했습니다. 해당 컴퓨터만 원래대로 되돌렸습니다.`,
-                      )}
+                    ? `${fleet.summary.accountId} could not be enabled on ${fleet.summary.failed.length} ${fleet.summary.failed.length === 1 ? "host" : "hosts"}; only those were reverted.`
+                    : `${fleet.summary.accountId} could not be disabled on ${fleet.summary.failed.length} ${fleet.summary.failed.length === 1 ? "host" : "hosts"}; only those were reverted.`}
                 </p>
                 <ul className="space-y-0.5">
                   {fleet.summary.failed.map((failure) => (

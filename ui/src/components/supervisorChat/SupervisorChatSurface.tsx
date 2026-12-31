@@ -32,7 +32,7 @@ import type { VoiceCallPort } from "../../lib/voiceCall";
 import { setSupervisorChatLink, useSupervisorChatLink } from "../../lib/supervisorChatLink";
 import { confirmStopSupervisor, type SupervisorSessionOutcome, type SupervisorSessionVerb } from "../../lib/supervisorSession";
 import { SUPERVISOR_SERVED_BY } from "../../remote/chat/composer/draftStorage";
-import { appLanguage, tr } from "../../mail/app/i18n/language";
+import { appLanguage } from "../../mail/app/i18n/language";
 import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import type { ComposerSettings } from "../../remote/chat/composer/ComposerSettingPills";
@@ -192,7 +192,7 @@ export function SupervisorChatSurface({
         setError(
           plainError(
             refused,
-            lead ?? tr("The supervisor couldn't do that.", "수퍼바이저가 그 작업을 처리하지 못했습니다."),
+            lead ?? "The supervisor couldn't do that.",
           ),
         );
       }
@@ -241,7 +241,7 @@ export function SupervisorChatSurface({
       setUnanswered(failed !== null && !refused);
       setError(
         refused
-          ? plainError(failed, tr("Couldn't open supervisor chat.", "수퍼바이저 대화를 열지 못했습니다."))
+          ? plainError(failed, "Couldn't open supervisor chat.")
           : null,
       );
     };
@@ -262,7 +262,7 @@ export function SupervisorChatSurface({
     void client.listHarnesses().then((result) => {
       if (!live) return;
       if (result.ok) setHarnesses(result.value.harnesses);
-      else refuse(result.error, tr("Couldn't load the available agents.", "사용 가능한 에이전트를 불러오지 못했습니다."));
+      else refuse(result.error, "Couldn't load the available agents.");
     });
     return () => {
       live = false;
@@ -395,7 +395,7 @@ export function SupervisorChatSurface({
 
   const openSession = async () => {
     const result = await client.supervisorOpenSession(`${labels.sessionName} ${sessions.filter((s) => s.kind === "owner").length + 1}`);
-    if (!result.ok) return refuse(result.error, tr("Couldn't open a new session.", "새 세션을 열지 못했습니다."));
+    if (!result.ok) return refuse(result.error, "Couldn't open a new session.");
     setSelected(result.value.session);
     onShowChat?.();
     setRefresh((value) => value + 1);
@@ -403,7 +403,7 @@ export function SupervisorChatSurface({
 
   const choose = async (next: { agent: string; model: string | null; effort: string | null }) => {
     const result = await client.supervisorChoose(selected, next);
-    if (!result.ok) return refuse(result.error, tr("Couldn't change the agent or model.", "에이전트나 모델을 변경하지 못했습니다."));
+    if (!result.ok) return refuse(result.error, "Couldn't change the agent or model.");
     setRefresh((value) => value + 1);
   };
 
@@ -521,8 +521,8 @@ export function SupervisorChatSurface({
       refuse(
         outcome.error,
         verb === "stop"
-          ? tr("Couldn't stop the supervisor.", "수퍼바이저를 중지하지 못했습니다.")
-          : tr("Couldn't start the supervisor.", "수퍼바이저를 시작하지 못했습니다."),
+          ? "Couldn't stop the supervisor."
+          : "Couldn't start the supervisor.",
       );
     }
     setRefresh((value) => value + 1);

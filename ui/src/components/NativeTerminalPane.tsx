@@ -11,7 +11,6 @@ import { cn } from "../lib/cn";
 import { reconnectingText } from "../lib/supervisorConnection";
 import { toastError } from "../lib/toastError";
 import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { matchesAttachTuple } from "../lib/localSplitContract";
 import { persistNativeBinding } from "../lib/localSplitLifecycle";
 import { appendNativeRecoveryEvent, nativeQaEnabled, nativeQaKnownOff, observeNativeOutput, recordNativeBindingPersisted, writeNativeRecoverySnapshot, registerNativeSnapshotPane, installNativeSnapshotObserver, type NativeRecoverySnapshot } from "../lib/nativeQaReceipts";
@@ -217,7 +216,7 @@ function toastPlainOrSpecificError(
   const toastOptions = {
     ...(options?.id !== undefined ? { id: options.id } : {}),
     ...(detail
-      ? { action: { label: tr("Copy details", "자세히 복사"), onClick: () => void copyTextToClipboard(detail) } }
+      ? { action: { label: "Copy details", onClick: () => void copyTextToClipboard(detail) } }
       : {}),
   };
   toast.error(text, Object.keys(toastOptions).length > 0 ? toastOptions : undefined);
@@ -1484,11 +1483,11 @@ export function NativeTerminalPane({
                   openLocal: (localToken) => openTerminalToken(localToken, tokenOptions),
                   invokeFn: invoke,
                 });
-                if (!opened) toast.error(tr("This file could not be opened in the current client.", "현재 클라이언트에서 이 파일을 열지 못했습니다."));
+                if (!opened) toast.error("This file could not be opened in the current client.");
               } catch (error) {
                 toastPlainOrSpecificError(
                   error,
-                  tr("Could not download the remote file.", "원격 파일을 다운로드하지 못했습니다."),
+                  "Could not download the remote file.",
                   { specific: remoteFileFetchErrorMessage(error) },
                 );
               }
@@ -1496,7 +1495,7 @@ export function NativeTerminalPane({
             }
 
             const opened = await openTerminalToken(token, tokenOptions);
-            if (!opened) toast.error(tr("This file could not be opened in the current client.", "현재 클라이언트에서 이 파일을 열지 못했습니다."));
+            if (!opened) toast.error("This file could not be opened in the current client.");
           };
 
           if (mode === "actions") {
@@ -1531,7 +1530,7 @@ export function NativeTerminalPane({
                       } catch (error) {
                         toastPlainOrSpecificError(
                           error,
-                          tr("Could not download the remote file.", "원격 파일을 다운로드하지 못했습니다."),
+                          "Could not download the remote file.",
                           { id: toastId, specific: remoteFileFetchErrorMessage(error) },
                         );
                       }
@@ -1554,7 +1553,7 @@ export function NativeTerminalPane({
           await openAction(shiftKey);
         }
       } catch (error) {
-        toastError(error, tr("Could not open terminal link.", "터미널 링크를 열지 못했습니다."));
+        toastError(error, "Could not open terminal link.");
       }
     },
     [session?.cwd, session?.id, session?.workspaceId, session?.worktreePath, targetSessionId, visible],
@@ -2206,7 +2205,7 @@ export function NativeTerminalPane({
       discardHeldInput(targetSessionId);
       if (!isEnterInput(input) && !isInterruptInput(input)) terminalInputQueue.markInputLost(targetSessionId);
       terminalInputQueue.isTailOfLostLine(targetSessionId, input);
-      setError(tr("Input not sent: reconnecting", "입력이 전송되지 않았습니다: 다시 연결하는 중"));
+      setError("Input not sent: reconnecting");
       switchDebug("terminal.surface.input.dropped.outage", {
         backendSessionId: targetSessionId,
         state: session?.remoteConnectionState,
@@ -2360,12 +2359,12 @@ export function NativeTerminalPane({
           }
           // A dropped keystroke that says nothing is the worst outcome here: the user believes
           // they typed it. Surface the drop so they know to retype rather than trusting the buffer.
-          setError(tr("Input dropped: the terminal is not keeping up. Retype the last characters.", "입력이 누락되었습니다. 터미널이 따라가지 못하고 있으니 마지막 문자를 다시 입력하세요."));
+          setError("Input dropped: the terminal is not keeping up. Retype the last characters.");
           return;
         }
         if (isStructuredIpcError(error) && error.details?.partial === true) {
           setError({
-            text: tr("Input was only partially delivered. Check the command line before continuing.", "입력이 일부만 전달되었습니다. 계속하기 전에 명령줄을 확인하세요."),
+            text: "Input was only partially delivered. Check the command line before continuing.",
             detail: errorDetail(error),
           });
           return;
@@ -2410,14 +2409,14 @@ export function NativeTerminalPane({
             error: String(recoveryError),
           });
           reportNativeTerminalIpcFailure("cmd_native_terminal_send_input", recoveryError);
-          setError(plainError(recoveryError, tr("Failed to send terminal input.", "터미널 입력을 보내지 못했습니다.")));
+          setError(plainError(recoveryError, "Failed to send terminal input."));
         } else {
           switchDebug("terminal.surface.input.failed", {
             backendSessionId: currentSessionId,
             error: String(error),
           });
           reportNativeTerminalIpcFailure("cmd_native_terminal_send_input", error);
-          setError(plainError(error, tr("Failed to send terminal input.", "터미널 입력을 보내지 못했습니다.")));
+          setError(plainError(error, "Failed to send terminal input."));
         }
       }
     };
@@ -2502,7 +2501,7 @@ export function NativeTerminalPane({
         recordTerminalInputDrop("outage");
         discardHeldInput(targetSessionId);
         terminalInputQueue.markInputLost(targetSessionId);
-        setError(tr("Input not sent: reconnecting", "입력이 전송되지 않았습니다: 다시 연결하는 중"));
+        setError("Input not sent: reconnecting");
         return;
       }
       if (isTailOfLostInput(targetSessionId, null)) return;
@@ -2523,8 +2522,8 @@ export function NativeTerminalPane({
           if (isStructuredIpcError(error) && error.details?.partial === true) {
             setError({
               text: error.details.bytesWrittenExact === false
-                ? tr("Paste delivery could not be confirmed; check the command line before running it.", "붙여넣기 전달을 확인하지 못했습니다. 실행하기 전에 명령줄을 확인하세요.")
-                : tr("Paste was only partially pasted into the terminal; check the command line before running it.", "터미널에 일부만 붙여넣어졌습니다. 실행하기 전에 명령줄을 확인하세요."),
+                ? "Paste delivery could not be confirmed; check the command line before running it."
+                : "Paste was only partially pasted into the terminal; check the command line before running it.",
               detail: errorDetail(error),
             });
             return;
@@ -2545,11 +2544,11 @@ export function NativeTerminalPane({
           if (error instanceof NativeTerminalQueueOverflowError) {
             recordTerminalInputDrop("overflow");
             giveUpOnOverflow(targetSessionId);
-            setError(tr("Paste dropped: the terminal input queue is full or the paste is too large.", "붙여넣기가 누락되었습니다. 입력 대기열이 가득 찼거나 붙여넣을 내용이 너무 큽니다."));
+            setError("Paste dropped: the terminal input queue is full or the paste is too large.");
             return;
           }
           reportNativeTerminalIpcFailure("cmd_native_terminal_paste", error);
-          setError(plainError(error, tr("Failed to paste into the terminal.", "터미널에 붙여넣지 못했습니다.")));
+          setError(plainError(error, "Failed to paste into the terminal."));
         });
     },
     [createInputRecovery, discardHeldInput, giveUpOnOverflow, isTailOfLostInput, paneIdentity, remoteConnectionState, remoteGeneration, targetSessionId, visible],
@@ -2623,7 +2622,7 @@ export function NativeTerminalPane({
           place.settle(null);
           toastError(
             error,
-            tr("Couldn't send the clipboard image to that computer.", "클립보드 이미지를 그 컴퓨터로 보내지 못했습니다."),
+            "Couldn't send the clipboard image to that computer.",
           );
         });
     } else {
@@ -2649,7 +2648,7 @@ export function NativeTerminalPane({
           place.settle(null);
           toastError(
             error,
-            tr("Couldn't paste the clipboard image.", "클립보드 이미지를 붙여넣지 못했습니다."),
+            "Couldn't paste the clipboard image.",
           );
         });
     }
@@ -3536,7 +3535,7 @@ export function NativeTerminalPane({
               }
               toastError(
                 error,
-                tr("Couldn't upload the dropped files.", "끌어다 놓은 파일을 업로드하지 못했습니다."),
+                "Couldn't upload the dropped files.",
               );
             });
         } else {
@@ -3761,7 +3760,7 @@ export function NativeTerminalPane({
                   reportBounds();
                 };
                 // Without a visible error the pane stays blank with nothing to click.
-                setError(tr("Terminal did not finish drawing. Click to retry.", "터미널 화면을 다 그리지 못했습니다. 클릭해 다시 시도하세요."));
+                setError("Terminal did not finish drawing. Click to retry.");
               }
               return;
             }
@@ -3898,7 +3897,7 @@ export function NativeTerminalPane({
           }
           reportNativeTerminalIpcFailure("cmd_native_terminal_set_bounds", error);
           if (isSubscribed) {
-            setError(plainError(error, tr("Failed to update native terminal bounds.", "터미널 화면 크기를 업데이트하지 못했습니다.")));
+            setError(plainError(error, "Failed to update native terminal bounds."));
             // A live surface that refuses geometry stays refusing it, so recovery
             // has to rebuild the attachment rather than resend the same measurement.
             // A retained surface has no PTY left to attach: recovery can only
@@ -4055,14 +4054,14 @@ export function NativeTerminalPane({
                 : "exited";
             setError(result.kind === "blocked"
               ? (result.reason === "identity_conflict"
-                ? tr("Native terminal identity conflict", "터미널 세션 식별자가 충돌했습니다.")
+                ? "Native terminal identity conflict"
                 : {
                   text:
                     recoveryReasonCopy(result.reason)
-                    ?? tr("Recovery stopped for an unexpected reason.", "예상치 못한 이유로 복구가 중단되었습니다."),
+                    ?? "Recovery stopped for an unexpected reason.",
                   detail: result.reason ? result.reason : null,
                 })
-              : tr("Terminal session ended. Click to reconnect.", "터미널 세션이 종료되었습니다. 클릭해 다시 연결하세요."));
+              : "Terminal session ended. Click to reconnect.");
             return false;
           }
           const refreshed = result.session;
@@ -4076,7 +4075,7 @@ export function NativeTerminalPane({
             refreshBlocked = true;
             refreshBlockedReason = "identity_conflict";
             settleAttachPending(targetSessionId, false);
-            setError(tr("Native terminal identity conflict", "터미널 세션 식별자가 충돌했습니다."));
+            setError("Native terminal identity conflict");
             return false;
           }
           sessionRef.current = { ...retained, daemonEpoch: refreshed.daemonEpoch ?? retained.daemonEpoch,
@@ -4305,7 +4304,7 @@ export function NativeTerminalPane({
           });
           reportNativeTerminalIpcFailure("cmd_native_terminal_attach", error);
           if (retryCount >= bannerRetryThreshold) {
-            setError(plainError(error, tr("Failed to attach native terminal.", "터미널 화면을 연결하지 못했습니다.")));
+            setError(plainError(error, "Failed to attach native terminal."));
           }
           if (!refreshBlocked) {
             cancelRetry();
@@ -4453,7 +4452,7 @@ export function NativeTerminalPane({
     }).catch((error: unknown) => {
       streamRegistration = null;
       if (isSubscribed) {
-        setError(plainError(error, tr("Terminal output recovery unavailable. Click to reconnect.", "터미널 출력을 복구할 수 없습니다. 클릭해 다시 연결하세요.")));
+        setError(plainError(error, "Terminal output recovery unavailable. Click to reconnect."));
       }
       throw error;
     });
@@ -4755,7 +4754,7 @@ export function NativeTerminalPane({
               openLocal: (localToken) => openTerminalToken(localToken, tokenOptions),
               invokeFn: invoke,
             });
-            if (!opened) toast.error(tr("This file could not be opened in the current client.", "현재 앱에서 이 파일을 열 수 없습니다."));
+            if (!opened) toast.error("This file could not be opened in the current client.");
           } else {
             await openTerminalToken(token!, tokenOptions);
           }
@@ -4771,22 +4770,22 @@ export function NativeTerminalPane({
             { kind: "separator" },
           );
           actions["link-open"] = () => {
-            void openToken(false).catch((error) => toastError(error, tr("Could not open link", "링크를 열지 못했습니다.")));
+            void openToken(false).catch((error) => toastError(error, "Could not open link"));
           };
           actions["link-open-builtin"] = () => {
             void routeHttpLink(urlTarget, { source: "terminal", destination: "builtin" }).catch((error) =>
-              toastError(error, tr("Could not open link in built-in browser", "내장 브라우저에서 링크를 열지 못했습니다.")),
+              toastError(error, "Could not open link in built-in browser"),
             );
           };
           actions["link-open-external"] = () => {
             void routeHttpLink(urlTarget, { source: "terminal", destination: "external" }).catch((error) =>
-              toastError(error, tr("Could not open link externally", "외부 브라우저에서 링크를 열지 못했습니다.")),
+              toastError(error, "Could not open link externally"),
             );
           };
           actions["link-copy"] = () => {
             void copyTextToClipboard(urlTarget).then((ok) => {
-              if (ok) toast.success(tr("Link copied to clipboard", "링크를 클립보드에 복사했습니다"));
-              else toast.error(tr("Failed to copy link", "링크를 복사하지 못했습니다."));
+              if (ok) toast.success("Link copied to clipboard");
+              else toast.error("Failed to copy link");
             });
           };
         } else if (token.type === "file") {
@@ -4794,7 +4793,7 @@ export function NativeTerminalPane({
           items.push({ kind: "item", id: "file-open", label: "Open File", icon: "external" });
           actions["file-open"] = () => {
             void openToken(false).catch((error) =>
-              toastPlainOrSpecificError(error, tr("Could not open file", "파일을 열지 못했습니다."), {
+              toastPlainOrSpecificError(error, "Could not open file", {
                 specific: remoteFileFetchErrorMessage(error),
               }),
             );
@@ -4817,7 +4816,7 @@ export function NativeTerminalPane({
                   toast.success(`Saved ${name} to Downloads`, { id: toastId });
                 },
                 (error) =>
-                  toastPlainOrSpecificError(error, tr("Could not download the remote file.", "원격 파일을 다운로드하지 못했습니다."), {
+                  toastPlainOrSpecificError(error, "Could not download the remote file.", {
                     id: toastId,
                     specific: remoteFileFetchErrorMessage(error),
                   }),
@@ -4828,14 +4827,14 @@ export function NativeTerminalPane({
             actions["file-reveal"] = () => {
               void resolveFilePreviewPath(fileTarget, targetSessionId, session?.workspaceId ?? null)
                 .then((resolved) => revealPath(resolved?.resolvedPath ?? fileTarget))
-                .catch((error) => toastError(error, tr("Could not reveal file", "파일 위치를 열지 못했습니다.")));
+                .catch((error) => toastError(error, "Could not reveal file"));
             };
           }
           items.push({ kind: "item", id: "file-copy-path", label: "Copy Path" }, { kind: "separator" });
           actions["file-copy-path"] = () => {
             void copyTextToClipboard(fileTarget).then((ok) => {
-              if (ok) toast.success(tr("Path copied to clipboard", "경로를 클립보드에 복사했습니다"));
-              else toast.error(tr("Failed to copy path", "경로를 복사하지 못했습니다."));
+              if (ok) toast.success("Path copied to clipboard");
+              else toast.error("Failed to copy path");
             });
           };
         }
@@ -5642,7 +5641,7 @@ export function NativeTerminalPane({
               <span>{reconnectingText()}</span>
             </>
           ) : (
-            tr("Terminal process exited", "터미널 프로세스가 종료되었습니다")
+            "Terminal process exited"
           )}
         </div>
       ) : null}
@@ -5662,15 +5661,15 @@ export function NativeTerminalPane({
           }}
           title={
             showsDiscardedInput
-              ? tr("Click to dismiss", "클릭해 닫기")
-              : tr("Click to retry connecting terminal", "클릭해 터미널에 다시 연결")
+              ? "Click to dismiss"
+              : "Click to retry connecting terminal"
           }
           className="pointer-events-auto cursor-pointer absolute bottom-3 right-3 z-50 max-w-error rounded-md border border-destructive/30 bg-popover px-2 py-1 text-[11px] text-destructive shadow-sm hover:bg-accent transition-colors"
         >
           <ErrorNote
             error={
               showsDiscardedInput
-                ? tr(LOST_INPUT_NOTICE, "마지막 입력이 전송되지 않았습니다. 다시 입력하세요.")
+                ? LOST_INPUT_NOTICE
                 : error!
             }
             className="text-[11px]"

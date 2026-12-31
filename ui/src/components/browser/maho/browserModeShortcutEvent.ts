@@ -1,6 +1,5 @@
 import type { MahoBrowserShortcutAction } from "../../../lib/shortcuts";
 import { toastError } from "../../../lib/toastError";
-import { tr } from "../../../mail/app/i18n/language";
 
 /**
  * A Browser-mode chord that arrived as a DOM event instead of a keydown: the shell's keydown
@@ -22,6 +21,6 @@ export type BrowserModeShortcutDetail = {
  */
 export function reportMahoActionFailure(action: string): (error: unknown) => void {
   return (error) => {
-    toastError(error, tr(`${action} failed.`, `${action}에 실패했습니다.`));
+    toastError(error, `${action} failed.`);
   };
 }

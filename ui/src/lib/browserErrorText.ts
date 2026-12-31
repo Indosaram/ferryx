@@ -1,4 +1,3 @@
-import { appLanguage } from "../mail/app/i18n/language";
 import { extractBrowserErrorCode } from "./browserTauri";
 import { errorDetail, type PlainError } from "./userFacingError";
 
@@ -118,129 +117,16 @@ const READABLE: Record<string, string> = {
   UNKNOWN_ERROR: "Something went wrong.",
 };
 
-const VAULT_UNAVAILABLE_TEXT_KO =
-  "저장된 비밀번호를 사용하려면 시스템 키링(Keychain, 자격 증명 관리자 또는 Secret Service/KWallet)이 필요합니다. 이 세션에서는 사용할 수 없습니다.";
-
-const READABLE_KO: Record<string, string> = {
-  BROWSER_FIND_FAILED: "이 페이지에서는 검색할 수 없습니다.",
-  BROWSER_NOT_FOUND: "이 탭은 더 이상 열려 있지 않습니다.",
-  BROWSER_NO_TAB: "이 탭은 더 이상 열려 있지 않습니다.",
-  BROWSER_TAB_NOT_FOUND: "이 탭은 더 이상 열려 있지 않습니다.",
-  WEBVIEW_NOT_FOUND: "이 탭은 더 이상 열려 있지 않습니다.",
-  BROWSER_CREATE_FAILED: "이 탭의 페이지를 시작하지 못했습니다.",
-  BROWSER_HOST_UNAVAILABLE: "Chromium(CEF) 브라우저 엔진이 아직 실행 중이 아니거나 설치되지 않았습니다.",
-  BROWSER_UNAVAILABLE: "Chromium(CEF) 브라우저 엔진을 사용할 수 없습니다.",
-  BROWSER_PROFILE_ENGINE_UNAVAILABLE:
-    "Ferryx 브라우저 탭은 Chromium(CEF)만 사용합니다. 설정 > 브라우저에서 Chromium 엔진을 설치하거나 복구하세요.",
-  BROWSER_NAVIGATION_FAILED: "이 페이지에서 해당 작업을 완료하지 못했습니다.",
-  BROWSER_HISTORY_FAILED: "이 탭의 방문 기록을 업데이트하지 못했습니다.",
-  BROWSER_COOKIE_IMPORT_FAILED: "쿠키를 가져오지 못했습니다.",
-  BROWSER_CLOSE_FAILED: "이 탭을 닫지 못했습니다.",
-  BROWSER_STALE_REF: "작업을 실행하기 전에 페이지가 바뀌었습니다. 다시 시도하세요.",
-  BROWSER_INVALID_REFERENCE: "해당 페이지 항목은 더 이상 유효하지 않습니다.",
-  BROWSER_URL_INVALID: "올바른 주소가 아닙니다.",
-  BROWSER_URL_SCHEME_DENIED: "이 링크는 허용되지 않는 주소 형식을 사용합니다.",
-  BROWSER_BOUNDS_INVALID: "브라우저 화면 크기를 업데이트하지 못했습니다.",
-  BROWSER_DIALOG_NOT_FOUND: "해당 페이지 대화상자는 이미 닫혔습니다.",
-  BROWSER_DIALOG_BLOCKING: "이 페이지의 대화상자가 해당 작업을 막고 있습니다.",
-  BROWSER_ZOOM_FAILED: "이 페이지의 확대/축소를 변경하지 못했습니다.",
-  BROWSER_FORBIDDEN: "이 페이지에서는 해당 작업이 허용되지 않습니다.",
-  BROWSER_DOWNLOAD_FAILED: "다운로드에 실패했습니다.",
-  BROWSER_DOWNLOAD_CANCELLED: "다운로드가 취소되었습니다.",
-  DOWNLOAD_ALREADY_FINISHED: "이미 완료된 다운로드입니다.",
-  BROWSER_AUTOMATION_SNAPSHOT_STALE: "작업을 실행하기 전에 페이지가 바뀌었습니다. 다시 시도하세요.",
-  BROWSER_AUTOMATION_TARGET_NOT_FOUND: "해당 페이지 요소를 찾지 못했습니다.",
-  BROWSER_AUTOMATION_FAILED: "해당 페이지 작업을 완료하지 못했습니다.",
-  BROWSER_CLI_UNAVAILABLE: "지금은 브라우저 자동화를 사용할 수 없습니다.",
-  BROWSER_WAIT_TIMEOUT: "페이지를 기다리는 시간이 초과되었습니다.",
-  BROWSER_SCREENSHOT_FAILED: "이 페이지의 화면을 캡처하지 못했습니다.",
-  BROWSER_ENGINE_INSTALL_FAILED: "브라우저 엔진 업데이트를 완료하지 못했습니다.",
-  BROWSER_IMPORT_FAILED: "브라우저 데이터를 가져오지 못했습니다.",
-  BROWSER_SESSION_SUPERSEDED: "이 탭 세션이 새 세션으로 대체되었습니다.",
-  BROWSER_CREDENTIAL_BLOCKED: "이 페이지에서는 로그인 자동 입력이 차단되었습니다.",
-  BROWSER_FOCUS_REDIRECTED: "입력하기 전에 페이지 입력란에서 포커스가 벗어났습니다.",
-  BROWSER_DRIVER_BUSY: "브라우저가 다른 요청을 처리 중입니다. 다시 시도하세요.",
-  BROWSER_INVALID_SNAPSHOT: "페이지 스냅샷이 더 이상 유효하지 않습니다.",
-  BROWSER_INVALID_REQUEST: "올바른 브라우저 요청이 아닙니다.",
-  BROWSER_STALE_GENERATION: "요청이 끝나기 전에 브라우저 탭이 업데이트되었습니다.",
-  BROWSER_ZOOM_UNSUPPORTED: "이 화면에서는 확대/축소를 지원하지 않습니다.",
-  GEOLOCATION_UNAVAILABLE: "여기서는 위치 서비스를 사용할 수 없습니다.",
-  OPEN_EXTERNAL_FAILED: "기본 브라우저에서 이 링크를 열지 못했습니다.",
-  EVENT_LISTEN_FAILED: "실시간 업데이트를 시작하지 못했습니다.",
-  PATH_NOT_FOUND: "해당 파일을 찾지 못했습니다.",
-  INVALID_PATH: "올바른 파일 경로가 아닙니다.",
-  INVALID_ARGUMENT: "입력한 내용 중 올바르지 않은 값이 있습니다.",
-  INVALID_REQUEST: "올바른 요청이 아닙니다.",
-  IO_ERROR: "저장된 브라우저 데이터를 읽거나 쓰지 못했습니다.",
-  INTERNAL_ERROR: "내부 브라우저 오류가 발생했습니다.",
-  NOT_FOUND: "해당 항목을 찾지 못했습니다.",
-  PERMISSION_DENIED: "해당 작업에 대한 권한이 거부되었습니다.",
-  TIMEOUT: "작업 시간이 초과되었습니다.",
-  PARSE_ERROR: "페이지에서 읽을 수 없는 응답을 반환했습니다.",
-  UNSUPPORTED: "이 플랫폼에서는 해당 작업을 지원하지 않습니다.",
-  UNSUPPORTED_CAPABILITY: "이 브라우저 기능은 여기에서 지원되지 않습니다.",
-  HOST_UNAVAILABLE: "호스트 연결을 사용할 수 없습니다.",
-  PAYLOAD_TOO_LARGE: "데이터가 너무 커서 처리할 수 없습니다.",
-  RATE_LIMITED: "요청이 너무 많습니다. 잠시 후 다시 시도하세요.",
-  UNAUTHORIZED: "이 작업을 수행하려면 로그인해야 합니다.",
-  SYNC_NOT_SIGNED_IN: "브라우저 데이터를 동기화하려면 로그인하세요.",
-  SYNC_DISABLED: "브라우저 동기화가 꺼져 있습니다.",
-  SYNC_NEEDS_KEY: "브라우저 동기화를 잠금 해제하려면 복구 키를 입력하세요.",
-  SYNC_KEY_CHANGED: "브라우저 동기화 키가 바뀌었습니다. 계속 동기화하려면 다시 입력하세요.",
-  SYNC_ACCOUNT_CHANGED: "로그인된 계정이 바뀌었습니다. 동기화 설정을 확인하세요.",
-  SYNC_INVALID_RECOVERY_SECRET: "올바른 동기화 복구 키가 아닙니다.",
-  SYNC_RECOVERY_MISMATCH: "복구 키가 이 동기화 계정과 일치하지 않습니다.",
-  SYNC_CONFLICT: "브라우저 동기화 충돌이 발생했습니다. 다시 동기화해 보세요.",
-  SYNC_KEY_CONFLICT: "브라우저 동기화 키 충돌이 발생했습니다. 동기화 키를 확인하세요.",
-  SYNC_QUOTA_EXCEEDED: "브라우저 동기화 저장 용량 한도에 도달했습니다.",
-  SYNC_VAULT_UNAVAILABLE: VAULT_UNAVAILABLE_TEXT_KO,
-  SYNC_NETWORK: "동기화 서버에 연결하지 못했습니다. 연결을 확인하세요.",
-  SYNC_LOCAL_STORAGE: "로컬 동기화 저장소에 접근하지 못했습니다.",
-  SYNC_BAD_RESPONSE: "동기화 서버에서 예상치 못한 응답을 보냈습니다.",
-  SYNC_SERVER_ERROR: "동기화 서버에 오류가 발생했습니다.",
-  SYNC_LOCK_HELD: "다른 Ferryx 프로세스가 현재 브라우저 데이터를 동기화하고 있습니다.",
-  BROWSER_SYNC_PAUSED_OLD_APP: "이전 버전의 Ferryx 앱이 열려 있어 브라우저 동기화가 일시 중지되었습니다.",
-  TAB_CLOSED: "이미 닫힌 탭입니다.",
-  BROWSER_REGISTRY_PRIVATE_TAB: "프라이빗 탭과 프로필은 이 기기에만 유지됩니다.",
-  BROWSER_REGISTRY_UNSAFE_URL: "http:// 및 https:// 페이지만 동기화할 수 있습니다.",
-  BROWSER_REGISTRY_PROTECTED_RECORD: "기본 프로필과 기본 Space는 삭제할 수 없습니다.",
-  BROWSER_REGISTRY_NOT_FOUND: "해당 브라우저 항목은 더 이상 존재하지 않습니다.",
-  BROWSER_REGISTRY_INVALID_OP: "올바른 브라우저 변경 작업이 아닙니다.",
-  BROWSER_REGISTRY_UNAVAILABLE: "브라우저 레지스트리를 일시적으로 사용할 수 없습니다.",
-  DAEMON_UPGRADE_REQUIRED: "백그라운드 서비스 업그레이드를 완료하려면 Ferryx를 다시 시작하세요.",
-  [VAULT_UNAVAILABLE_CODE]: VAULT_UNAVAILABLE_TEXT_KO,
-  BROWSER_VAULT_CORRUPTED: "저장된 비밀번호 파일이 손상되어 읽을 수 없습니다.",
-  BROWSER_VAULT_NOT_FOUND: "해당 저장된 로그인 정보는 더 이상 존재하지 않습니다.",
-  BROWSER_VAULT_PROMPT_EXPIRED: "이 요청이 만료되었습니다. 비밀번호를 저장하려면 다시 로그인하세요.",
-  BROWSER_VAULT_PRESENCE_REFUSED: "저장이 확인되지 않았습니다. 비밀번호를 저장하려면 다시 시도하세요.",
-  BROWSER_VAULT_REAUTH_FAILED: "저장된 비밀번호에 대한 본인 확인에 실패했습니다.",
-  BROWSER_APPROVAL_NOT_FOUND: "해당 승인 요청은 더 이상 유효하지 않습니다.",
-  DIALOG_FAILED: "저장 대화상자를 열지 못했습니다.",
-  SURFACE_LOST: "페이지 화면 연결이 중단되었습니다.",
-  ERR_NAME_NOT_RESOLVED: "해당 사이트의 주소를 찾지 못했습니다.",
-  ERR_CONNECTION_REFUSED: "사이트에서 연결을 거부했습니다.",
-  ERR_TIMED_OUT: "사이트의 응답이 너무 오래 걸렸습니다.",
-  ERR_INTERNET_DISCONNECTED: "인터넷에 연결되어 있지 않은 것 같습니다.",
-  ERR_CERT_AUTHORITY_INVALID: "이 사이트의 보안 인증서를 신뢰할 수 없습니다.",
-  ERR_FAILED: "이 페이지를 불러오지 못했습니다.",
-  UNKNOWN_ERROR: "문제가 생겼습니다.",
-};
-
-function readableTable(): Record<string, string> {
-  return appLanguage() === "ko" ? READABLE_KO : READABLE;
-}
-
 function lookupReadable(code: string): string | null {
-  const table = readableTable();
   const trimmed = code.trim();
   if (!trimmed) return null;
-  if (trimmed in table) return table[trimmed];
+  if (trimmed in READABLE) return READABLE[trimmed];
   if (trimmed in READABLE) return READABLE[trimmed];
   const stripped = trimmed.replace(/^net::/i, "");
-  if (stripped in table) return table[stripped];
+  if (stripped in READABLE) return READABLE[stripped];
   if (stripped in READABLE) return READABLE[stripped];
   const upper = stripped.toUpperCase();
-  if (upper in table) return table[upper];
+  if (upper in READABLE) return READABLE[upper];
   if (upper in READABLE) return READABLE[upper];
   return null;
 }
@@ -280,7 +166,7 @@ export function logBrowserError(context: string, error: unknown, options: { priv
  * while leaving already-translated user prose untouched. */
 export function browserErrorText(code: string): string {
   const trimmed = code.trim();
-  const fallback = readableTable().UNKNOWN_ERROR;
+  const fallback = READABLE.UNKNOWN_ERROR;
   if (!trimmed) return fallback;
   const matched = lookupReadable(trimmed);
   if (matched) return matched;
@@ -297,10 +183,10 @@ export function describeBrowserError(
     logBrowserError(logOptions.context, error, { privateTab: logOptions.privateTab });
   }
   const code = structuredBrowserErrorCode(error);
-  return (code ? lookupReadable(code) : null) ?? readableTable().UNKNOWN_ERROR;
+  return (code ? lookupReadable(code) : null) ?? READABLE.UNKNOWN_ERROR;
 }
 
-/** A caught browser failure as a plain localized sentence, keeping the original only for "Details". */
+/** A caught browser failure as a plain sentence, keeping the original only for "Details". */
 export function plainBrowserError(
   error: unknown,
   options?: { lead?: string; context?: string; privateTab?: boolean },

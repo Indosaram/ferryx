@@ -9,7 +9,6 @@ import { openExternal } from "../lib/externalLinks";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import { toIpcError } from "../lib/tauri";
 import { plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { ChatDensityProvider } from "../remote/chat/ChatDensityContext";
 import { ErrorNote } from "./ui/ErrorNote";
 
@@ -49,7 +48,7 @@ export function LocalChatPane({
       (value) => { if (current) setIdentity(value); },
       (reason: unknown) => {
         if (current) {
-          setError(plainError(toIpcError(reason), tr("Couldn't connect to this session.", "이 세션에 연결하지 못했습니다.")));
+          setError(plainError(toIpcError(reason), "Couldn't connect to this session."));
         }
       },
     );
@@ -109,9 +108,9 @@ export function LocalChatPane({
 
   if (!identity) return (
     <section className="flex h-full flex-col items-center justify-center gap-3 p-6" aria-live="polite">
-      {error ? <ErrorNote error={error} /> : <p>{tr("Connecting to this session…", "이 세션에 연결하는 중…")}</p>}
-      {error ? <button type="button" onClick={() => setAttempt((value) => value + 1)}>{tr("Retry", "다시 시도")}</button> : null}
-      <button type="button" onClick={onShowTerminal}>{tr("View terminal", "터미널 보기")}</button>
+      {error ? <ErrorNote error={error} /> : <p>Connecting to this session…</p>}
+      {error ? <button type="button" onClick={() => setAttempt((value) => value + 1)}>Retry</button> : null}
+      <button type="button" onClick={onShowTerminal}>View terminal</button>
     </section>
   );
   return (

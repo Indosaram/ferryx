@@ -7,7 +7,6 @@ import { createWorktree, toIpcError, type RegisteredProject } from "../../lib/ta
 import { toastError } from "../../lib/toastError";
 import type { Worktree } from "../../lib/types";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import type { WorktreeAgentLaunch } from "../ProjectDialogs";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -75,10 +74,7 @@ export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
   if (!project) {
     return (
       <p data-testid="onboarding-try-no-project" className="text-[12px] leading-relaxed text-muted-foreground">
-        {tr(
-          "Add a local Git project in the First project step to try a worktree here, or skip this step. You can create worktrees any time from the sidebar.",
-          "여기서 워크트리를 사용해 보려면 첫 번째 프로젝트 단계에서 로컬 Git 프로젝트를 추가하거나 이 단계를 건너뛰세요. 사이드바에서 언제든 워크트리를 만들 수 있습니다.",
-        )}
+        Add a local Git project in the First project step to try a worktree here, or skip this step. You can create worktrees any time from the sidebar.
       </p>
     );
   }
@@ -107,7 +103,7 @@ export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
     } catch (cause) {
       // WorktreeError::NotAGitRepository reaches the UI as INVALID_REPO_ROOT (ipc/error.rs).
       if (toIpcError(cause).code === "INVALID_REPO_ROOT") setNotGit(true);
-      else setError(plainError(cause, tr("Could not create the worktree.", "워크트리를 만들지 못했습니다.")));
+      else setError(plainError(cause, "Could not create the worktree."));
       inFlight.current = false;
       setCreating(false);
       return;
@@ -119,7 +115,7 @@ export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
     } catch (cause) {
       toastError(
         cause,
-        tr("The worktree was created, but the agent did not start.", "워크트리는 만들었지만 에이전트를 시작하지 못했습니다."),
+        "The worktree was created, but the agent did not start.",
       );
     }
     inFlight.current = false;
@@ -141,23 +137,14 @@ export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
 
       {notGit ? (
         <p data-testid="onboarding-try-not-git" className="text-[12px] leading-relaxed text-muted-foreground">
-          {tr(
-            "This folder is not a Git repository, so Ferryx cannot create a worktree in it. Skip this step; terminals still work in the folder.",
-            "이 폴더는 Git 저장소가 아니므로 Ferryx가 워크트리를 만들 수 없습니다. 이 단계를 건너뛰세요. 이 폴더에서도 터미널은 정상적으로 작동합니다.",
-          )}
+          This folder is not a Git repository, so Ferryx cannot create a worktree in it. Skip this step; terminals still work in the folder.
         </p>
       ) : (
         <>
           <p className="text-[12px] leading-relaxed text-muted-foreground">
             {agent
-              ? tr(
-                  `Creates a worktree named ${TRY_WORKTREE_SLUG} (or the next free name) from HEAD and starts ${agentLabel(agent.name)} in a new tab.`,
-                  `HEAD에서 ${TRY_WORKTREE_SLUG}(또는 사용 가능한 다음 이름) 워크트리를 만들고 새 탭에서 ${agentLabel(agent.name)}를 시작합니다.`,
-                )
-              : tr(
-                  `Creates a worktree named ${TRY_WORKTREE_SLUG} (or the next free name) from HEAD with a shell. No coding agent is installed yet.`,
-                  `HEAD에서 ${TRY_WORKTREE_SLUG}(또는 사용 가능한 다음 이름) 워크트리를 셸과 함께 만듭니다. 아직 설치된 코딩 에이전트가 없습니다.`,
-                )}
+              ? `Creates a worktree named ${TRY_WORKTREE_SLUG} (or the next free name) from HEAD and starts ${agentLabel(agent.name)} in a new tab.`
+              : `Creates a worktree named ${TRY_WORKTREE_SLUG} (or the next free name) from HEAD with a shell. No coding agent is installed yet.`}
           </p>
           {installHelp.length > 0 ? (
             <div data-testid="onboarding-try-install-help" className="grid gap-1.5 rounded-md border border-border bg-background/40 p-3">
@@ -182,8 +169,8 @@ export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
         <div className="flex items-center gap-2">
           <Button size="sm" data-testid="onboarding-try-create" disabled={creating} onClick={() => void handleTry()}>
             {agent
-              ? tr(`Create a worktree and start ${agentLabel(agent.name)}`, `워크트리를 만들고 ${agentLabel(agent.name)} 시작`)
-              : tr("Create a worktree", "워크트리 만들기")}
+              ? `Create a worktree and start ${agentLabel(agent.name)}`
+              : "Create a worktree"}
           </Button>
         </div>
       )}

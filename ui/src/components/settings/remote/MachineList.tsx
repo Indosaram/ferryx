@@ -7,7 +7,6 @@ import {
   type CloudMachineSummary,
 } from "../../../lib/cloudHost";
 import type { PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import { Button } from "../../ui/button";
 import { ErrorNote } from "../../ui/ErrorNote";
 import { Input } from "../../ui/input";
@@ -76,30 +75,30 @@ export function MachineList({
       <header className="flex flex-wrap items-end justify-between gap-2 px-1">
         <div>
           <h2 id="remote-my-machines" className="text-[13px] font-semibold text-foreground">
-            {tr("My machines", "내 컴퓨터")}
+            My machines
           </h2>
-          <p className="mt-0.5 text-[12px] text-muted-foreground">{tr("Connect to another machine.", "다른 컴퓨터에 연결합니다.")}</p>
+          <p className="mt-0.5 text-[12px] text-muted-foreground">Connect to another machine.</p>
         </div>
         <p className="text-[12px] tabular-nums text-muted-foreground">
-          {total === 1 ? tr(`${total} machine`, `컴퓨터 ${total}대`) : tr(`${total} machines`, `컴퓨터 ${total}대`)}
+          {total === 1 ? `${total} machine` : `${total} machines`}
         </p>
       </header>
       <div className="flex flex-wrap items-center gap-2">
         <Input
-          aria-label={tr("Search machines", "컴퓨터 검색")}
-          placeholder={tr("Search machines…", "컴퓨터 검색…")}
+          aria-label="Search machines"
+          placeholder="Search machines…"
           value={searchQuery}
           onChange={e => onSearchChange(e.target.value)}
           className="h-8 min-w-0 flex-1 text-[13px] sm:max-w-64"
         />
         <div className="ml-auto flex items-center gap-1.5">
-          <Button type="button" variant="ghost" size="sm" aria-label={tr("Refresh machines", "컴퓨터 새로 고침")} onClick={onRefresh} className="gap-1.5 text-muted-foreground hover:text-foreground">
+          <Button type="button" variant="ghost" size="sm" aria-label="Refresh machines" onClick={onRefresh} className="gap-1.5 text-muted-foreground hover:text-foreground">
             <RefreshCw className="size-3.5" aria-hidden="true" />
-            {tr("Refresh", "새로 고침")}
+            Refresh
           </Button>
-          <Button type="button" size="sm" aria-label={tr("Add Machine", "컴퓨터 추가")} onClick={onAddMachine}>
+          <Button type="button" size="sm" aria-label="Add Machine" onClick={onAddMachine}>
             <Plus className="mr-1 size-3.5" aria-hidden="true" />
-            {tr("Add Machine", "컴퓨터 추가")}
+            Add Machine
           </Button>
         </div>
       </div>
@@ -113,27 +112,21 @@ export function MachineList({
         <div className="flex flex-col items-center justify-center rounded-[10px] border border-dashed border-border bg-panel/40 p-8 text-center">
           <Server className="mb-2 size-7 text-muted-foreground/50" />
           <p className="text-[13px] font-medium text-foreground">
-            {total === 0 ? tr("No remote machines configured", "설정된 원격 컴퓨터가 없습니다") : tr("No matching machines found", "일치하는 컴퓨터가 없습니다")}
+            {total === 0 ? "No remote machines configured" : "No matching machines found"}
           </p>
           <p className="mt-1 max-w-md text-[12px] text-muted-foreground">
             {total === 0
               ? signedIn
-                ? tr(
-                  "The other machine pairs itself as soon as it signs in to your account. You can also use Add Machine to connect one over SSH.",
-                  "다른 컴퓨터에서 계정에 로그인하면 자동으로 연결됩니다. 컴퓨터 추가로 SSH 연결을 설정할 수도 있습니다.",
-                )
-                : tr(
-                  "Sign in under Account to pair the machines on your account automatically, or use Add Machine to connect one over SSH.",
-                  "계정에서 로그인하면 계정의 컴퓨터가 자동으로 연결됩니다. 컴퓨터 추가로 SSH 연결을 설정할 수도 있습니다.",
-                )
-              : tr("Try clearing your search query to see all machines.", "검색어를 지워 모든 컴퓨터를 확인해 보세요.")}
+                ? "The other machine pairs itself as soon as it signs in to your account. You can also use Add Machine to connect one over SSH."
+                : "Sign in under Account to pair the machines on your account automatically, or use Add Machine to connect one over SSH."
+              : "Try clearing your search query to see all machines."}
           </p>
         </div>
       ) : (
         <>
           <div
             role="list"
-            aria-label={tr("Remote machines", "원격 컴퓨터")}
+            aria-label="Remote machines"
             className="divide-y divide-border/50 rounded-[10px] border border-border bg-panel"
           >
             {clouds.map(machine => (
@@ -164,7 +157,7 @@ export function StaleMachineGroup({ count, defaultOpen = false, children }: { co
     if (defaultOpen) setOpen(true);
   }, [defaultOpen]);
   return (
-    <section aria-label={tr("Offline 14+ days", "14일 이상 오프라인")} className="space-y-2 pt-1">
+    <section aria-label="Offline 14+ days" className="space-y-2 pt-1">
       <button
         type="button"
         aria-expanded={open}
@@ -173,13 +166,13 @@ export function StaleMachineGroup({ count, defaultOpen = false, children }: { co
         onClick={() => setOpen(value => !value)}
       >
         {open ? <ChevronDown className="size-3.5" aria-hidden="true" /> : <ChevronRight className="size-3.5" aria-hidden="true" />}
-        {tr(`Offline 14+ days (${count})`, `14일 이상 오프라인 (${count})`)}
+        {`Offline 14+ days (${count})`}
       </button>
       {open ? (
         <div
           id="remote-stale-machines"
           role="list"
-          aria-label={tr("Machines offline 14+ days", "14일 이상 오프라인인 컴퓨터")}
+          aria-label="Machines offline 14+ days"
           className="divide-y divide-border/50 rounded-[10px] border border-border bg-panel"
         >
           {children}

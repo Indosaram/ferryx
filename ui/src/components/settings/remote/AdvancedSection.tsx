@@ -1,4 +1,3 @@
-import { tr } from "../../../mail/app/i18n/language";
 import { RemoteAccessSection } from "../RemoteAccessSection";
 import { SettingsGroup } from "../primitives";
 
@@ -14,10 +13,7 @@ export function AdvancedSection({ nativeStatus, migrationStatus }: AdvancedSecti
 
       <SettingsGroup
         title="Connection diagnostics"
-        description={tr(
-          "Local inventory and saved sign-in migration state.",
-          "로컬 목록 및 저장된 로그인 정보 마이그레이션 상태입니다.",
-        )}
+        description="Local inventory and saved sign-in migration state."
       >
         <dl className="grid grid-cols-1 gap-x-6 gap-y-3 px-4 py-3.5 sm:grid-cols-2">
           <div>
@@ -26,7 +22,7 @@ export function AdvancedSection({ nativeStatus, migrationStatus }: AdvancedSecti
           </div>
           <div>
             <dt className="text-[12px] font-medium text-muted-foreground">
-              {tr("Saved sign-in migration", "저장된 로그인 정보 마이그레이션")}
+              Saved sign-in migration
             </dt>
             <dd className="mt-0.5 text-[13px] text-foreground">{migrationStatus ?? "unknown"}</dd>
           </div>

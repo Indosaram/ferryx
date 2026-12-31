@@ -26,7 +26,6 @@ import { backendSessionIdOf, hostIdOf } from "../../lib/supervisorPanel/sessionA
 import { type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
 import { dispatchAttentionAction } from "../../lib/tauri";
 import { userFacingError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { requestOpenMailEmail } from "../../mail/shellTransport";
 import { PromptActionControls, type PromptActionRespondResult } from "../notification/PromptActionControls";
 import { LiveDecision } from "../supervisorPanel/LiveDecision";
@@ -73,7 +72,7 @@ function toPromptActionRespondError(
     ok: false,
     error: {
       reason: "ipcError",
-      message: userFacingError(error, { lead: tr("Couldn't send that response.", "응답을 보내지 못했습니다.") }),
+      message: userFacingError(error, { lead: "Couldn't send that response." }),
     },
   };
 }

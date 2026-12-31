@@ -1,35 +1,23 @@
-import { appLanguage, tr } from "../mail/app/i18n/language";
+import { appLanguage } from "../mail/app/i18n/language";
 import { isSupervisorConnectionFailure, reconnectingText } from "./supervisorConnection";
 import type { StructuredIpcError } from "./types";
 
 export function worktreeErrorMessage(error: StructuredIpcError) {
   switch (error.code) {
     case "DIRTY_WORKTREE":
-      return tr(
-        "The worktree has uncommitted changes. Commit or clean them before this operation.",
-        "워크트리에 커밋하지 않은 변경 사항이 있습니다. 먼저 커밋하거나 정리한 뒤 다시 시도하세요.",
-      );
+      return "The worktree has uncommitted changes. Commit or clean them before this operation.";
     case "WRITER_ALREADY_ACTIVE":
-      return tr(
-        "The worktree is currently owned by another writer session.",
-        "다른 작업 세션이 이 워크트리를 사용 중입니다.",
-      );
+      return "The worktree is currently owned by another writer session.";
     case "GIT_ERROR":
-      return tr(
-        "The selected base ref is not allowed or does not exist.",
-        "선택한 기준 브랜치를 사용할 수 없거나 존재하지 않습니다.",
-      );
+      return "The selected base ref is not allowed or does not exist.";
     default:
-      return tr(
-        "Couldn't complete that worktree action. Try again.",
-        "워크트리 작업을 완료하지 못했습니다. 다시 시도하세요.",
-      );
+      return "Couldn't complete that worktree action. Try again.";
   }
 }
 
 /**
  * What to tell the person about a supervisor refusal, by its code. Every supervisor wire code
- * (including the `MHC_*` and `MEMORY_*` families) has its own sentence in English and Korean.
+ * (including the `MHC_*` and `MEMORY_*` families) has its own sentence.
  * Codes that only say the supervisor is out of touch or moving all read "Reconnecting…".
  * Unknown codes fall back to a generic sentence and never return raw `error.message`.
  */
@@ -37,66 +25,35 @@ export function supervisorErrorMessage(error: StructuredIpcError): string {
   if (isSupervisorConnectionFailure(error)) return reconnectingText();
   const korean = appLanguage() === "ko";
   if (korean) {
-    return SUPERVISOR_ERRORS_KO[error.code] ?? familySentenceKo(error.code) ?? SUPERVISOR_ERROR_KO_FALLBACK;
+    const said = SUPERVISOR_ERRORS_KO[error.code] ?? familySentenceKo(error.code);
+    if (said) return said;
   }
-  return supervisorSentence(error) ?? SUPERVISOR_ERROR_EN_FALLBACK;
+  return supervisorSentence(error) ?? (korean ? SUPERVISOR_ERROR_KO_FALLBACK : SUPERVISOR_ERROR_EN_FALLBACK);
 }
 
+/**
+ * The Korean sentences, by code. A code missing here keeps its English sentence; one with none
+ * (a code this file does not know) reads `SUPERVISOR_ERROR_KO_FALLBACK`.
+ */
 const SUPERVISOR_ERRORS_KO: Readonly<Record<string, string>> = {
-  SUPERVISOR_OWNED: "수퍼바이저가 이미 이 세션을 실행하고 있습니다.",
-  SUPERVISOR_INSTRUCTION_REQUIRED: "수퍼바이저가 이 세션에서 무엇을 해야 하는지 알려 주세요.",
-  SUPERVISOR_CHECK_INVALID: "수퍼바이저가 그 확인 조건을 읽지 못했습니다. 다시 작성한 뒤 시도하세요.",
-  SUPERVISOR_SESSION_UNKNOWN: "수퍼바이저가 아직 이 세션을 보지 못했습니다. 잠시 후 다시 시도하세요.",
-  SUPERVISOR_SESSION_NOT_OWNED: "수퍼바이저가 이 세션을 실행하고 있지 않습니다.",
-  SUPERVISOR_PROJECT_UNKNOWN: "이 세션의 폴더가 수퍼바이저 프로젝트에 포함되어 있지 않습니다. 먼저 프로젝트를 추가하세요.",
-  SUPERVISOR_IDENTITY_MISSING: "수퍼바이저가 아직 설정되지 않았습니다. 설정을 마친 뒤 다시 시도하세요.",
-  SUPERVISOR_GOAL_LIVE: "이 세션에는 수퍼바이저가 이미 진행 중인 목표가 있습니다.",
-  SUPERVISOR_FLEET_UNAVAILABLE: "지금은 수퍼바이저가 세션을 읽지 못했습니다. 잠시 후 다시 시도하세요.",
-  SUPERVISOR_SESSIONS_UNAVAILABLE: "지금은 수퍼바이저가 세션을 읽지 못했습니다. 잠시 후 다시 시도하세요.",
-  REMOTE_HOST_UNMAPPED: "수퍼바이저 컴퓨터가 이 세션이 실행 중인 컴퓨터와 페어링되어 있지 않습니다.",
-  INVALID_STATE: "수퍼바이저가 지금 상태에서는 그 작업을 할 수 없습니다.",
-  WAIT_CYCLE: "목표는 자기 자신이나 자신을 기다리는 목표를 기다릴 수 없습니다.",
-  CROSS_OWNER: "다른 소유자의 항목입니다.",
-  LEGACY_DONE_CHECK_INVALID: "그 작업에 수퍼바이저가 실행할 수 있는 완료 확인이 없습니다. 직접 요구 사항을 지정해 인계하세요.",
-  HOLD_UNCONFIRMED: "수퍼바이저가 보류를 확인하지 못했습니다. 변경된 내용은 없으니 다시 시도하세요.",
-  REVISION_CONFLICT: "보내는 동안 목표가 바뀌었습니다. 새로 고친 뒤 다시 시도하세요.",
-  NO_LIVE_RUN: "그 목표는 지금 실행 중인 것이 없습니다.",
-  DISPATCH_IN_FLIGHT: "수퍼바이저가 이미 이 목표의 작업을 보내고 있습니다. 완료될 때까지 기다려 주세요.",
-  SUPERSEDED: "그 작업은 전송되기 전에 취소되었습니다.",
-  REQUEST_CONFLICT: "이미 다른 방식으로 결정되었습니다. 새로 고쳐 현재 상태를 확인하세요.",
-  ILLEGAL_TRANSITION: "그 목표는 현재 상태에서 그 상태로 옮길 수 없습니다.",
-  GOAL_CLOSED: "그 목표는 이미 끝났습니다.",
-  STALE_GENERATION: "보내는 동안 목표가 다시 시작되었습니다. 새로 고친 뒤 다시 시도하세요.",
-  DISPATCH_PENDING: "이 목표에는 이미 전송을 기다리는 작업이 있습니다.",
-  NOT_CLAIMABLE: "그 작업은 더 이상 가져올 수 없습니다.",
-  RECEIPT_OUT_OF_ORDER: "수퍼바이저가 순서가 맞지 않는 업데이트를 받아 무시했습니다.",
-  RUN_MISMATCH: "그 업데이트는 이전 목표 실행의 것입니다.",
-  SESSION_MISMATCH: "그 업데이트는 목표와 다른 세션에서 왔습니다.",
-  TURN_IN_FLIGHT: "수퍼바이저가 작업 중입니다. 끝난 뒤 다시 시도하세요.",
-  NOTHING_TO_RELEASE: "그 목표에 다음에 할 일이 없어 승인할 내용이 없습니다.",
-  SETUP_CONFLICT: "그 설정은 수퍼바이저의 기존 소유자나 프로젝트 이름, 컴퓨터와 충돌합니다.",
-  SCOPE_NEEDS_OWNER: "그 목표는 수퍼바이저가 혼자 할 수 있는 범위를 넘습니다. 먼저 범위를 승인하세요.",
-  LEGACY_LANE_LIVE: "그 작업이 아직 실행 중입니다. 수퍼바이저가 인계하기 전에 먼저 중지하세요.",
-  LEGACY_TERMS_CHANGED: "인계하는 동안 그 작업의 목표가 바뀌었습니다. 다시 인계하세요.",
-  LEGACY_GOAL_OFF: "그 작업의 목표 반복이 꺼져 있어 수퍼바이저가 인계할 내용이 없습니다.",
-  TURN_LIMIT: "그 목표는 턴을 모두 썼습니다. 승인해도 늘어나지 않습니다.",
-  JUDGE_UNAVAILABLE: "수퍼바이저가 아직 그 실행을 평가하지 못했습니다. 완료로 표시하지 않았습니다.",
-  INVENTORY_INCOMPLETE: "수퍼바이저가 아직 모든 세션을 보지 못했습니다. 잠시 후 다시 시도하세요.",
-  MEMORY_CONTENT_RETAINED: "그 메모리의 모든 사본을 지우지 못했습니다. 수퍼바이저는 더 이상 쓰지 않습니다.",
-  MEMORY_REFUSED: "수퍼바이저 메모리가 그 변경을 거부했습니다.",
   MHC_QUOTA: "수퍼바이저 에이전트의 사용량이 지금은 소진되었습니다. 나중에 다시 시도하세요.",
   MHC_BUDGET: "수퍼바이저 에이전트의 사용량이 지금은 소진되었습니다. 나중에 다시 시도하세요.",
   MHC_AUTH: "수퍼바이저 컴퓨터에서 수퍼바이저 에이전트가 로그인되어 있지 않습니다.",
   MHC_MISSING_EXECUTABLE: "수퍼바이저 컴퓨터에 수퍼바이저 에이전트가 설치되어 있지 않습니다.",
-  UNAUTHORIZED: "로그아웃되었습니다. 계속하려면 다시 로그인하세요.",
-  FORBIDDEN: "이 작업을 수행할 권한이 없습니다.",
-  PERMISSION_DENIED: "이 작업을 수행할 권한이 없습니다.",
-  NOT_FOUND: "그 항목을 찾을 수 없습니다.",
-  INVALID_REQUEST: "입력한 값을 사용할 수 없습니다. 확인한 뒤 다시 시도하세요.",
-  INVALID_ARGUMENT: "입력한 값을 사용할 수 없습니다. 확인한 뒤 다시 시도하세요.",
-  RATE_LIMITED: "요청이 너무 많습니다. 잠시 기다린 뒤 다시 시도하세요.",
-  PLAN_LIMIT: "요금제 한도에 도달했습니다.",
-  UNSUPPORTED: "그 컴퓨터의 Ferryx 버전에서는 아직 이 기능을 지원하지 않습니다. Ferryx를 업데이트하세요.",
+  MEMORY_REFUSED: "수퍼바이저 메모리가 그 변경을 거부했습니다.",
+  MEMORY_CONTENT_RETAINED: "그 메모리의 모든 사본을 지우지 못했습니다. 수퍼바이저는 더 이상 쓰지 않습니다.",
+  TURN_IN_FLIGHT: "수퍼바이저가 작업 중입니다. 끝난 뒤 다시 시도하세요.",
+  INVENTORY_INCOMPLETE: "수퍼바이저가 아직 모든 세션을 보지 못했습니다. 잠시 후 다시 시도하세요.",
+  JUDGE_UNAVAILABLE: "수퍼바이저가 아직 그 실행을 평가하지 못했습니다. 완료로 표시하지 않았습니다.",
+  TURN_LIMIT: "그 목표는 턴을 모두 썼습니다. 승인해도 늘어나지 않습니다.",
+  SCOPE_NEEDS_OWNER: "그 목표는 수퍼바이저가 혼자 할 수 있는 범위를 넘습니다. 먼저 범위를 승인하세요.",
+  GOAL_CLOSED: "그 목표는 이미 끝났습니다.",
+  NO_LIVE_RUN: "그 목표는 지금 실행 중인 것이 없습니다.",
+  REVISION_CONFLICT: "보내는 동안 목표가 바뀌었습니다. 새로 고친 뒤 다시 시도하세요.",
+  STALE_GENERATION: "보내는 동안 목표가 다시 시작되었습니다. 새로 고친 뒤 다시 시도하세요.",
+  REQUEST_CONFLICT: "이미 다른 방식으로 결정되었습니다. 새로 고쳐 현재 상태를 확인하세요.",
+  INVALID_STATE: "수퍼바이저가 지금 상태에서는 그 작업을 할 수 없습니다.",
+  CROSS_OWNER: "다른 소유자의 항목입니다.",
 };
 
 const SUPERVISOR_ERROR_EN_FALLBACK = "The supervisor couldn't complete that request. Try again in a moment.";

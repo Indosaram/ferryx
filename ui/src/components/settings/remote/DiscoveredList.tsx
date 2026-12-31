@@ -1,7 +1,6 @@
 import type { MachineStatus } from "../../../lib/machineStatus";
 import type { SshHost, SshTargetSummary } from "../../../lib/sshHosts";
 import { plainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import { ErrorNote } from "../../ui/ErrorNote";
 import { MicroButton } from "../primitives";
 import { MachineStatusLabel } from "./MachineRow";
@@ -74,12 +73,12 @@ export function DiscoveredList({ hosts, banner, refreshing, onSetUp, onRetryDisc
                   <ErrorNote
                     error={plainError(
                       target.diagnostic,
-                      tr("Couldn't reach this machine.", "이 컴퓨터에 연결하지 못했습니다."),
+                      "Couldn't reach this machine.",
                     )}
                     className="text-[12px] text-muted-foreground"
                   />
                 ) : target && !target.reachable ? (
-                  <p className="text-[12px] text-muted-foreground">{tr("Offline", "오프라인")}</p>
+                  <p className="text-[12px] text-muted-foreground">Offline</p>
                 ) : null}
               </div>
               {/* Every row here is a saved SSH host, so each one also gets Details for Edit, Disable and Delete. */}

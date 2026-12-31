@@ -8,7 +8,6 @@ import {
   saveBrowserSettings,
   type BrowserSettingsState,
 } from "./browserSettings";
-import { localized, tr } from "../mail/app/i18n/language";
 import { browserStore, selectSpaceList, type BrowserStoreState } from "../state/browserStore";
 
 /** End-to-end encrypted browser sync (src-tauri/src/ipc/browser_sync.rs, docs/browser/SYNC.md). */
@@ -101,50 +100,30 @@ export const SYNCED_BROWSER_SETTING_KEYS = [
   "showBookmarkBar",
 ] as const satisfies readonly (keyof BrowserSettingsState)[];
 
-const SYNC_ERROR_TEXT: Record<string, string> = localized<Record<string, string>>({
-  en: {
-    SYNC_NOT_SIGNED_IN: "Sign in to your Ferryx account to use sync.",
-    SYNC_DISABLED: "Sync is off on this device.",
-    SYNC_NEEDS_KEY: "This device doesn't have the sync key yet.",
-    SYNC_KEY_CHANGED: "The sync key was reset on another device. Enter the new recovery secret.",
-    SYNC_ACCOUNT_CHANGED: "This device is signed in to a different account. Turn sync off and on again.",
-    SYNC_INVALID_RECOVERY_SECRET: "That recovery secret isn't valid. Check it and try again.",
-    SYNC_RECOVERY_MISMATCH: "That recovery secret belongs to an older or different sync key.",
-    SYNC_CONFLICT: "Another device was syncing at the same time. Sync will try again.",
-    SYNC_QUOTA_EXCEEDED: "Sync storage for this account is full.",
-    SYNC_VAULT_UNAVAILABLE: "The vault isn't reachable, so the key can't be shared with other devices yet.",
-    SYNC_NETWORK: "The sync server can't be reached. Sync will retry.",
-    SYNC_LOCAL_STORAGE: "Sync data on this device couldn't be read or written.",
-    SYNC_LOCK_HELD: "Another Ferryx process is currently syncing this device.",
-    BROWSER_SYNC_PAUSED_OLD_APP: "Sync is paused while an older Ferryx app is open.",
-    DAEMON_UPGRADE_REQUIRED: "Update the Ferryx background service to use unified machine removal.",
-    VAULT_PRESENCE_DENIED: "Confirmation was cancelled or timed out.",
-  },
-  ko: {
-    SYNC_NOT_SIGNED_IN: "동기화를 사용하려면 Ferryx 계정에 로그인하세요.",
-    SYNC_DISABLED: "이 기기에서 동기화가 꺼져 있습니다.",
-    SYNC_NEEDS_KEY: "이 기기에 아직 동기화 키가 없습니다.",
-    SYNC_KEY_CHANGED: "다른 기기에서 동기화 키가 재설정되었습니다. 새 복구 키를 입력하세요.",
-    SYNC_ACCOUNT_CHANGED: "이 기기가 다른 계정에 로그인되어 있습니다. 동기화를 껐다가 다시 켜세요.",
-    SYNC_INVALID_RECOVERY_SECRET: "올바른 복구 키가 아닙니다. 확인한 뒤 다시 시도하세요.",
-    SYNC_RECOVERY_MISMATCH: "이전 동기화 키 또는 다른 동기화 키의 복구 키입니다.",
-    SYNC_CONFLICT: "다른 기기가 동시에 동기화하고 있었습니다. 동기화를 다시 시도합니다.",
-    SYNC_QUOTA_EXCEEDED: "이 계정의 동기화 저장 공간이 가득 찼습니다.",
-    SYNC_VAULT_UNAVAILABLE: "보관함에 연결할 수 없어 아직 다른 기기와 키를 공유할 수 없습니다.",
-    SYNC_NETWORK: "동기화 서버에 연결할 수 없습니다. 동기화를 다시 시도합니다.",
-    SYNC_LOCAL_STORAGE: "이 기기의 동기화 데이터를 읽거나 쓰지 못했습니다.",
-    SYNC_LOCK_HELD: "다른 Ferryx 프로세스가 현재 이 기기를 동기화하고 있습니다.",
-    BROWSER_SYNC_PAUSED_OLD_APP: "이전 버전의 Ferryx 앱이 열려 있어 동기화가 일시 중지되었습니다.",
-    DAEMON_UPGRADE_REQUIRED: "통합 기기 제거 기능을 사용하려면 Ferryx 백그라운드 서비스를 업데이트하세요.",
-    VAULT_PRESENCE_DENIED: "확인이 취소되었거나 시간이 초과되었습니다.",
-  },
-});
+const SYNC_ERROR_TEXT: Record<string, string> = {
+  SYNC_NOT_SIGNED_IN: "Sign in to your Ferryx account to use sync.",
+  SYNC_DISABLED: "Sync is off on this device.",
+  SYNC_NEEDS_KEY: "This device doesn't have the sync key yet.",
+  SYNC_KEY_CHANGED: "The sync key was reset on another device. Enter the new recovery secret.",
+  SYNC_ACCOUNT_CHANGED: "This device is signed in to a different account. Turn sync off and on again.",
+  SYNC_INVALID_RECOVERY_SECRET: "That recovery secret isn't valid. Check it and try again.",
+  SYNC_RECOVERY_MISMATCH: "That recovery secret belongs to an older or different sync key.",
+  SYNC_CONFLICT: "Another device was syncing at the same time. Sync will try again.",
+  SYNC_QUOTA_EXCEEDED: "Sync storage for this account is full.",
+  SYNC_VAULT_UNAVAILABLE: "The vault isn't reachable, so the key can't be shared with other devices yet.",
+  SYNC_NETWORK: "The sync server can't be reached. Sync will retry.",
+  SYNC_LOCAL_STORAGE: "Sync data on this device couldn't be read or written.",
+  SYNC_LOCK_HELD: "Another Ferryx process is currently syncing this device.",
+  BROWSER_SYNC_PAUSED_OLD_APP: "Sync is paused while an older Ferryx app is open.",
+  DAEMON_UPGRADE_REQUIRED: "Update the Ferryx background service to use unified machine removal.",
+  VAULT_PRESENCE_DENIED: "Confirmation was cancelled or timed out.",
+};
 
 /** Plain words for a sync error code; unknown codes fall back to a generic sentence. */
 export function browserSyncErrorText(code: string): string {
   return (
     SYNC_ERROR_TEXT[code] ??
-    tr("Couldn't sync browser data. Try again.", "브라우저 데이터를 동기화하지 못했습니다. 다시 시도하세요.")
+    "Couldn't sync browser data. Try again."
   );
 }
 

@@ -7,7 +7,6 @@ import {
   type RemoteGatewayStatus,
 } from "../../lib/tauri";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { PhoneRelayNotice, phoneRelay } from "../PhoneRelayNotice";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -74,7 +73,7 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
         relayUrl: phoneRelay(status?.relayUrl).url,
       }));
     } catch (error: unknown) {
-      setEnableError(plainError(error, tr("Couldn't turn on remote access.", "원격 액세스를 켜지 못했습니다.")));
+      setEnableError(plainError(error, "Couldn't turn on remote access."));
     } finally {
       setEnabling(false);
     }
@@ -83,9 +82,9 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
   if (paired) {
     return (
       <div data-testid="onboarding-phone-connected" className="space-y-2">
-        <WizardStatus tone="success" label={tr("Phone connected", "휴대폰 연결됨")} />
+        <WizardStatus tone="success" label="Phone connected" />
         <p className="text-[12px] text-muted-foreground">
-          {tr("Manage paired devices any time in Settings > Remote.", "페어링된 기기는 언제든 설정 > 원격에서 관리할 수 있습니다.")}
+          {"Manage paired devices any time in Settings > Remote."}
         </p>
       </div>
     );
@@ -95,16 +94,13 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
     <div className="space-y-4">
       {statusError ? (
         <p role="alert" className="text-[12px] text-status-warning">
-          {tr("Remote access status is unavailable.", "원격 액세스 상태를 확인할 수 없습니다.")}
+          Remote access status is unavailable.
         </p>
       ) : null}
       {status && !status.enabled ? (
         <div className="space-y-2">
           <p className="text-[12px] text-muted-foreground">
-            {tr(
-              `Remote access is off. Turn it on so your phone can reach this computer. The connection goes through ${phoneRelay(status.relayUrl).name}.`,
-              `원격 액세스가 꺼져 있습니다. 휴대폰에서 이 컴퓨터에 연결할 수 있도록 켜세요. 연결은 ${phoneRelay(status.relayUrl).name}를 통해 이루어집니다.`,
-            )}
+            {`Remote access is off. Turn it on so your phone can reach this computer. The connection goes through ${phoneRelay(status.relayUrl).name}.`}
           </p>
           <Button
             type="button"
@@ -113,7 +109,7 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
             disabled={enabling}
             onClick={() => void turnOnRelay()}
           >
-            {tr("Turn on remote access", "원격 액세스 켜기")}
+            Turn on remote access
           </Button>
         </div>
       ) : null}
@@ -123,18 +119,12 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
       {enableError ? <ErrorNote error={enableError} /> : null}
       {status?.enabled && status.mode === "relay" ? (
         <p data-testid="onboarding-phone-sign-in" className="text-[12px] text-foreground">
-          {tr(
-            "Open the Ferryx app on your phone and sign in with the same email as on this computer. No code is needed.",
-            "휴대폰에서 Ferryx 앱을 열고 이 컴퓨터와 같은 이메일로 로그인하세요. 코드는 필요하지 않습니다.",
-          )}
+          Open the Ferryx app on your phone and sign in with the same email as on this computer. No code is needed.
         </p>
       ) : null}
       {status?.enabled && status.mode === "relay" && !statusError ? (
         <p data-testid="onboarding-phone-waiting" className="text-[11px] text-muted-foreground">
-          {tr(
-            "This step finishes when the phone appears in your device list.",
-            "휴대폰이 기기 목록에 나타나면 이 단계가 완료됩니다.",
-          )}
+          This step finishes when the phone appears in your device list.
         </p>
       ) : null}
     </div>

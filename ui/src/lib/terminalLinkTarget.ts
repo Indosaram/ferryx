@@ -6,7 +6,6 @@ import {
   isStreamableRemoteMediaPath,
   REMOTE_FILE_PREVIEW_COMMANDS,
 } from "./filePreviewTypes";
-import { tr } from "../mail/app/i18n/language";
 
 export { isStreamableRemoteMediaPath };
 
@@ -386,34 +385,19 @@ export function remoteFileFetchErrorMessage(error: unknown): string | null {
   const details = (error as { details?: { reason?: unknown; maxBytes?: unknown } | null } | null)?.details ?? {};
   switch (details.reason) {
     case "remoteFileMissing":
-      return tr(
-        "The remote file does not exist or is not a regular file.",
-        "원격 파일이 없거나 일반 파일이 아닙니다.",
-      );
+      return "The remote file does not exist or is not a regular file.";
     case "remoteFileTooLarge":
       if (typeof details.maxBytes === "number") {
         const mib = Math.round(details.maxBytes / (1024 * 1024));
-        return tr(
-          `Remote files larger than ${mib} MiB cannot be opened.`,
-          `${mib} MiB보다 큰 원격 파일은 열 수 없습니다.`,
-        );
+        return `Remote files larger than ${mib} MiB cannot be opened.`;
       }
-      return tr("The remote file is too large to open.", "원격 파일이 너무 커서 열 수 없습니다.");
+      return "The remote file is too large to open.";
     case "invalidRemotePath":
-      return tr(
-        "This link does not name a valid path on the remote host.",
-        "이 링크는 원격 호스트의 올바른 경로가 아닙니다.",
-      );
+      return "This link does not name a valid path on the remote host.";
     case "remoteCwdUnknown":
-      return tr(
-        "The remote terminal's current directory is unknown, so this relative path cannot be opened. Use an absolute path.",
-        "원격 터미널의 현재 폴더를 알 수 없어 상대 경로를 열 수 없습니다. 절대 경로를 사용하세요.",
-      );
+      return "The remote terminal's current directory is unknown, so this relative path cannot be opened. Use an absolute path.";
     case "remoteFileNotLaunchable":
-      return tr(
-        "Files from a remote host only open in the preview or an editor, not with the system opener.",
-        "원격 호스트의 파일은 기본 앱 대신 미리보기나 편집기에서만 열 수 있습니다.",
-      );
+      return "Files from a remote host only open in the preview or an editor, not with the system opener.";
     default:
       return null;
   }

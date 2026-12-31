@@ -30,23 +30,16 @@ import {
 import { cn } from "../../../lib/cn";
 import { isMacHost } from "../../../lib/platform";
 import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
-import { localized, tr } from "../../../mail/app/i18n/language";
 import { Button } from "../../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../ui/dialog";
 import { ErrorNote } from "../../ui/ErrorNote";
 import { Switch } from "../../ui/switch";
 import { MicroButton } from "../primitives";
 
-const RD_HOST_MIC_ERROR_MESSAGES: Record<string, string> = localized({
-  en: {
-    RD_HOST_MIC_REVOKE_FAILED: "The microphone was not turned off.",
-    MIC_INSTALL_CANCELLED: "The administrator prompt was dismissed.",
-  },
-  ko: {
-    RD_HOST_MIC_REVOKE_FAILED: "마이크를 끄지 못했습니다.",
-    MIC_INSTALL_CANCELLED: "관리자 승인 창이 취소되었습니다.",
-  },
-});
+const RD_HOST_MIC_ERROR_MESSAGES: Record<string, string> = {
+  RD_HOST_MIC_REVOKE_FAILED: "The microphone was not turned off.",
+  MIC_INSTALL_CANCELLED: "The administrator prompt was dismissed.",
+};
 
 function rdPlainError(err: unknown, lead: string): PlainError {
   const ipc = toIpcError(err);
@@ -184,7 +177,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
       },
       (err: unknown) => {
         if (mountedRef.current) {
-          setError(rdPlainError(err, tr("Couldn't load remote desktop settings.", "원격 데스크톱 설정을 불러오지 못했습니다.")));
+          setError(rdPlainError(err, "Couldn't load remote desktop settings."));
         }
       },
     );
@@ -258,7 +251,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
       if (mountedRef.current) setError(null);
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(rdPlainError(err, tr("Couldn't update remote desktop settings.", "원격 데스크톱 설정을 업데이트하지 못했습니다.")));
+      setError(rdPlainError(err, "Couldn't update remote desktop settings."));
       // The host can save a change and still fail to apply it.
       try {
         showState(await rdHostState());
@@ -278,7 +271,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
         if (mountedRef.current) setError(null);
       }, (err: unknown) => {
         if (mountedRef.current) {
-          setError(rdPlainError(err, tr("Couldn't stop agent control.", "에이전트 제어를 중지하지 못했습니다.")));
+          setError(rdPlainError(err, "Couldn't stop agent control."));
         }
       })
       .finally(() => {
@@ -294,7 +287,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
         if (mountedRef.current) setError(null);
       }, (err: unknown) => {
         if (mountedRef.current) {
-          setError(rdPlainError(err, tr("Couldn't update agent handoff.", "에이전트 전환 상태를 업데이트하지 못했습니다.")));
+          setError(rdPlainError(err, "Couldn't update agent handoff."));
         }
       })
       .finally(() => {
@@ -307,7 +300,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
     rdHostRespond(requestId, approve)
       .then(() => refresh(), (err: unknown) => {
         if (mountedRef.current) {
-          setError(rdPlainError(err, tr("Couldn't answer the screen-sharing request.", "화면 공유 요청에 응답하지 못했습니다.")));
+          setError(rdPlainError(err, "Couldn't answer the screen-sharing request."));
         }
       })
       .finally(() => {
@@ -320,7 +313,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
     revokeRemoteDevice(deviceId)
       .then(() => refresh(), (err: unknown) => {
         if (mountedRef.current) {
-          setError(rdPlainError(err, tr("Couldn't revoke that trusted device.", "신뢰하는 기기의 권한을 해제하지 못했습니다.")));
+          setError(rdPlainError(err, "Couldn't revoke that trusted device."));
         }
       })
       .finally(() => {
@@ -332,7 +325,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
     error ??
     (state?.error
       ? {
-          text: tr("Remote desktop hosting hit an error.", "원격 데스크톱 호스팅에 오류가 발생했습니다."),
+          text: "Remote desktop hosting hit an error.",
           detail: state.error,
         }
       : null);
@@ -439,7 +432,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
                 Agent controlling desktop: {state.agentLease.label || state.agentLease.controllerId}
               </p>
               <p className="text-[12px] text-muted-foreground">
-                {tr("An agent currently controls this desktop.", "현재 에이전트가 이 데스크톱을 제어하고 있습니다.")}
+                An agent currently controls this desktop.
               </p>
             </div>
           </div>
@@ -690,7 +683,7 @@ function RemoteDesktopHostMicrophone({
           code: ipcError.code,
           error: rdPlainError(
             ipcError,
-            tr("Couldn't update the virtual microphone driver.", "가상 마이크 드라이버를 업데이트하지 못했습니다."),
+            "Couldn't update the virtual microphone driver.",
           ),
         });
         // The prompt may have been dismissed or the step may have half-run; show what is there now.
@@ -896,7 +889,7 @@ export function RemoteDesktopConsentDialog() {
             return;
           }
           setError(
-            rdPlainError(ipcError, tr("Couldn't answer the screen-sharing request.", "화면 공유 요청에 응답하지 못했습니다.")),
+            rdPlainError(ipcError, "Couldn't answer the screen-sharing request."),
           );
         },
       )
@@ -919,7 +912,7 @@ export function RemoteDesktopConsentDialog() {
             return;
           }
           setError(
-            rdPlainError(ipcError, tr("Couldn't update agent handoff.", "에이전트 전환 상태를 업데이트하지 못했습니다.")),
+            rdPlainError(ipcError, "Couldn't update agent handoff."),
           );
         },
       )

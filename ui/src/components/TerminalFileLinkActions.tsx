@@ -11,7 +11,6 @@ import {
   TERMINAL_FILE_LINK_ACTION_EVENT,
   type TerminalLinkOpenOverrides,
 } from "../lib/terminalLinkTarget";
-import { tr } from "../mail/app/i18n/language";
 import { toast } from "./ui/sonner";
 
 function showLinkToastError(error: unknown, lead: string, specific?: string | null): void {
@@ -20,7 +19,7 @@ function showLinkToastError(error: unknown, lead: string, specific?: string | nu
     toast.error(
       specific,
       detail
-        ? { action: { label: tr("Copy details", "자세히 복사"), onClick: () => void copyTextToClipboard(detail) } }
+        ? { action: { label: "Copy details", onClick: () => void copyTextToClipboard(detail) } }
         : undefined,
     );
     return;
@@ -72,7 +71,7 @@ export function TerminalFileLinkActions() {
             } catch (error) {
               showLinkToastError(
                 error,
-                tr("Could not open terminal link.", "터미널 링크를 열지 못했습니다."),
+                "Could not open terminal link.",
                 remoteFileFetchErrorMessage(error),
               );
             }
@@ -92,7 +91,7 @@ export function TerminalFileLinkActions() {
                 editor: "system",
               });
             } catch (error) {
-              toastError(error, tr("Could not open terminal link.", "터미널 링크를 열지 못했습니다."));
+              toastError(error, "Could not open terminal link.");
             }
           };
 
@@ -101,12 +100,12 @@ export function TerminalFileLinkActions() {
             try {
               const ok = await copyTextToClipboard(text);
               if (!ok) {
-                toast.error(tr("Could not copy to clipboard.", "클립보드에 복사하지 못했습니다."));
+                toast.error("Could not copy to clipboard.");
                 return;
               }
-              toast.success(isFile ? tr("Path copied", "경로를 복사했습니다") : tr("Link copied", "링크를 복사했습니다"));
+              toast.success(isFile ? "Path copied" : "Link copied");
             } catch {
-              toast.error(tr("Could not copy to clipboard.", "클립보드에 복사하지 못했습니다."));
+              toast.error("Could not copy to clipboard.");
             }
           };
 
@@ -118,7 +117,7 @@ export function TerminalFileLinkActions() {
             } catch (error) {
               showLinkToastError(
                 error,
-                tr("Could not download the remote file.", "원격 파일을 다운로드하지 못했습니다."),
+                "Could not download the remote file.",
                 remoteFileFetchErrorMessage(error),
               );
             }
@@ -129,7 +128,7 @@ export function TerminalFileLinkActions() {
             try {
               await revealPath(path);
             } catch (error) {
-              toastError(error, tr("Could not reveal the file.", "파일 위치를 열지 못했습니다."));
+              toastError(error, "Could not reveal the file.");
             }
           };
 

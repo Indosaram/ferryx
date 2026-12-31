@@ -16,7 +16,6 @@ import {
   type McpStatus,
 } from "../../lib/tauri";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Card } from "../ui/card";
@@ -150,7 +149,7 @@ export function McpSection() {
     } catch (err: unknown) {
       if (!mountedRef.current || requestIdRef.current !== requestId) return;
       setError(
-        plainError(err, tr("Couldn't load MCP server status.", "MCP 서버 상태를 불러오지 못했습니다.")),
+        plainError(err, "Couldn't load MCP server status."),
       );
     } finally {
       if (mountedRef.current && requestIdRef.current === requestId) {
@@ -183,8 +182,8 @@ export function McpSection() {
           plainError(
             err,
             nextEnabled
-              ? tr("Couldn't turn on the MCP server.", "MCP 서버를 켜지 못했습니다.")
-              : tr("Couldn't turn off the MCP server.", "MCP 서버를 끄지 못했습니다."),
+              ? "Couldn't turn on the MCP server."
+              : "Couldn't turn off the MCP server.",
           ),
         );
         setToggling(false);
@@ -197,10 +196,7 @@ export function McpSection() {
     } catch {
       if (mountedRef.current) {
         setWarning(
-          tr(
-            "MCP server updated, but failed to refresh client snippets.",
-            "MCP 서버는 업데이트되었지만 클라이언트 스니펫을 새로 고치지 못했습니다.",
-          ),
+          "MCP server updated, but failed to refresh client snippets.",
         );
       }
     } finally {
@@ -221,7 +217,7 @@ export function McpSection() {
     } catch (err: unknown) {
       if (mountedRef.current) {
         setError(
-          plainError(err, tr("Couldn't rotate the MCP token.", "MCP 토큰을 재발급하지 못했습니다.")),
+          plainError(err, "Couldn't rotate the MCP token."),
         );
         setRotating(false);
       }
@@ -239,10 +235,7 @@ export function McpSection() {
     } catch {
       if (mountedRef.current) {
         setWarning(
-          tr(
-            "MCP token rotated, but failed to refresh server status or client snippets.",
-            "MCP 토큰은 재발급되었지만 서버 상태나 클라이언트 스니펫을 새로 고치지 못했습니다.",
-          ),
+          "MCP token rotated, but failed to refresh server status or client snippets.",
         );
       }
     } finally {
@@ -260,7 +253,7 @@ export function McpSection() {
     } catch (err: unknown) {
       if (mountedRef.current) {
         setError(
-          plainError(err, tr("Couldn't refresh the MCP audit log.", "MCP 감사 로그를 새로 고치지 못했습니다.")),
+          plainError(err, "Couldn't refresh the MCP audit log."),
         );
       }
     } finally {
@@ -278,7 +271,7 @@ export function McpSection() {
     } catch (err: unknown) {
       if (mountedRef.current) {
         setError(
-          plainError(err, tr("Couldn't clear the MCP audit log.", "MCP 감사 로그를 지우지 못했습니다.")),
+          plainError(err, "Couldn't clear the MCP audit log."),
         );
       }
     } finally {
@@ -300,13 +293,13 @@ export function McpSection() {
             ok: true,
             message:
               target === "token"
-                ? tr("Token copied.", "토큰을 복사했습니다.")
-                : tr("Snippet copied.", "스니펫을 복사했습니다."),
+                ? "Token copied."
+                : "Snippet copied.",
           }
         : {
             target,
             ok: false,
-            message: tr("Could not copy to clipboard.", "클립보드에 복사하지 못했습니다."),
+            message: "Could not copy to clipboard.",
           },
     );
   };
@@ -327,7 +320,7 @@ export function McpSection() {
   const effectiveError: PlainError | null =
     error ??
     (status?.lastError
-      ? plainError(status.lastError, tr("The MCP server hit an error.", "MCP 서버에 오류가 발생했습니다."))
+      ? plainError(status.lastError, "The MCP server hit an error.")
       : null);
 
   return (

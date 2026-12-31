@@ -3,7 +3,6 @@ import { useEffect, useState } from "react";
 import { T3ThemeStoreSection } from "../../components/settings/T3ThemeStoreSection";
 import { ThemeImportDialog } from "../../components/settings/ThemeImportDialog";
 import { ErrorNote } from "../../components/ui/ErrorNote";
-import { tr } from "../../mail/app/i18n/language";
 import { cycleAppearanceTheme, openAppearanceSurface } from "../../lib/appearanceCommands";
 import {
   appearanceModeOf,
@@ -188,10 +187,7 @@ function AppearanceControls({ importOpen, setImportOpen }: { importOpen: boolean
         <ErrorNote
           key={index}
           error={{
-            text: tr(
-              "Saved appearance could not be loaded. The built-in theme remains available.",
-              "저장된 화면 설정을 불러오지 못했습니다. 기본 테마는 계속 사용할 수 있습니다.",
-            ),
+            text: "Saved appearance could not be loaded. The built-in theme remains available.",
             detail: row.errors.map((error) => `${error.path}: ${error.message}`).join("\n") || null,
           }}
           className="rounded-lg border border-chat-border p-3 text-sm text-chat-foreground"

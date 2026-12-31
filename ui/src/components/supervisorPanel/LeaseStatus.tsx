@@ -49,7 +49,7 @@ export function useStandbyLease(adoptArchived?: (goalIds: readonly string[]) => 
     });
     // Out of touch: the surface's spinner says it, and the goal can be adopted again once it is back.
     if (result.kind === 'error' && !isSupervisorConnectionFailure(result)) {
-      setError(userFacingError(result, { lead: tr("Couldn't adopt that goal.", '목표를 넘겨받지 못했습니다.') }));
+      setError(userFacingError(result, { lead: "Couldn't adopt that goal." }));
       setDetail(errorDetail(result));
     }
   };
@@ -113,7 +113,7 @@ export function AdoptableGoalsCard({ hub, here, adoptArchived, touch, machineId 
             const source = !goal.fromMachine
               ? here
               : isOpaqueMachineId(goal.fromMachine)
-                ? tr('another computer', '다른 컴퓨터')
+                ? 'another computer'
                 : goal.fromMachine;
             return (
               <li key={goal.goalId} data-testid="supervisor-adoptable-goal" data-goal-id={goal.goalId} className="flex min-w-0 items-center gap-2">
@@ -121,7 +121,7 @@ export function AdoptableGoalsCard({ hub, here, adoptArchived, touch, machineId 
                   <span className="block truncate text-foreground">{goal.title}</span>
                   <span className="block truncate">
                     {/* A source named by a raw relay host id is only "another computer" to a person. */}
-                    {tr(`Adoptable from ${source}`, `${source}에서 넘겨받을 수 있음`)}
+                    {`Adoptable from ${source}`}
                   </span>
                 </span>
                 {adoptArchived ? (

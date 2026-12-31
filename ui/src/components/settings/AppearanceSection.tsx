@@ -36,7 +36,6 @@ import {
 import { getSystemAccent, subscribeSystemAccent } from "../../lib/settingsRuntimeBridge";
 import { isTauriRuntime, saveSupervisorTranscriptFile } from "../../lib/tauri";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { ErrorNote } from "../ui/ErrorNote";
 import {
   Select,
@@ -348,7 +347,7 @@ export function ThemeLibrary({
       setStatus(`Copied ${theme.name} JSON.`);
     } catch (error) {
       setErrors([]);
-      setActionError(plainError(error, tr("Couldn't copy the theme JSON.", "테마 JSON을 복사하지 못했습니다.")));
+      setActionError(plainError(error, "Couldn't copy the theme JSON."));
     }
   }
 
@@ -376,7 +375,7 @@ export function ThemeLibrary({
       setStatus(`Exported ${record.fileName}.`);
     } catch (error) {
       setErrors([]);
-      setActionError(plainError(error, tr("Couldn't export the wallpaper.", "배경 이미지를 내보내지 못했습니다.")));
+      setActionError(plainError(error, "Couldn't export the wallpaper."));
     }
   }
 
@@ -388,7 +387,7 @@ export function ThemeLibrary({
       setStatus(`Exported ${fileName}.`);
     } catch (error) {
       setErrors([]);
-      setActionError(plainError(error, tr("Couldn't export the theme file.", "테마 파일을 내보내지 못했습니다.")));
+      setActionError(plainError(error, "Couldn't export the theme file."));
     }
   }
 
@@ -477,8 +476,7 @@ export function ThemeLibrary({
               return (
                 <div
                   className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 transition-colors ${
-                    isDefaultSelected ? "border-primary bg-accent/30" : "border-border bg-background/70"
-                  }`}
+                    isDefaultSelected ? "border-primary bg-accent/30" : "border-border bg-background/70"}`}
                 >
                   <button
                     type="button"
@@ -513,8 +511,7 @@ export function ThemeLibrary({
                 <div
                   key={curated.id}
                   className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 transition-colors ${
-                    isSelected ? "border-primary bg-accent/30" : "border-border bg-background/70"
-                  }`}
+                    isSelected ? "border-primary bg-accent/30" : "border-border bg-background/70"}`}
                 >
                   <button
                     type="button"

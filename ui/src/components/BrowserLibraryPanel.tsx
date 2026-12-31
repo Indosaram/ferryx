@@ -21,7 +21,6 @@ import {
 } from "../lib/browserLibrary";
 import { browserErrorText, plainBrowserError } from "../lib/browserErrorText";
 import type { PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { BrowserDownloadRow } from "./BrowserDownloadRow";
 import { useBrowserDownloadActions, useBrowserDownloads } from "./BrowserDownloadsShelf";
 import { ErrorNote } from "./ui/ErrorNote";
@@ -286,14 +285,8 @@ const NewFolderControls = memo(function NewFolderControls({
 
 function bookmarkRecoveryNotice(kind: "recoveredFromBackup" | "resetCorrupt"): string {
   return kind === "recoveredFromBackup"
-    ? tr(
-        "Bookmarks were restored from a backup copy after the saved file could not be read.",
-        "저장된 파일을 읽을 수 없어 백업 복사본에서 북마크를 복원했습니다.",
-      )
-    : tr(
-        "The bookmarks file was damaged and has been reset. Saved bookmarks start empty.",
-        "북마크 파일이 손상되어 초기화되었습니다. 저장된 북마크가 비어 있는 상태로 시작합니다.",
-      );
+    ? "Bookmarks were restored from a backup copy after the saved file could not be read."
+    : "The bookmarks file was damaged and has been reset. Saved bookmarks start empty.";
 }
 
 function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
@@ -320,7 +313,7 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
   }, []);
 
   const handleCreateFolder = useCallback((name: string) => {
-    run(() => createBookmarkFolder(name, folderId), tr("Couldn't create the folder.", "폴더를 만들지 못했습니다."));
+    run(() => createBookmarkFolder(name, folderId), "Couldn't create the folder.");
   }, [folderId, run]);
 
   const terms = useMemo(() => query.trim().toLowerCase().split(/\s+/).filter(Boolean), [query]);
@@ -372,7 +365,7 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
           {editing.url !== null ? (
             <input aria-label="Bookmark URL" value={editing.url} onChange={(event) => setEditing({ ...editing, url: event.target.value })} className="h-7 flex-1 rounded border border-border bg-background px-2 font-mono" />
           ) : null}
-          <button type="button" onClick={() => { const edit = editing; setEditing(null); run(() => updateBookmark(edit.id, { title: edit.title, url: edit.url ?? undefined }), tr("Couldn't save the bookmark.", "북마크를 저장하지 못했습니다.")); }} className="rounded border border-border px-2 py-1 hover:bg-accent">Save</button>
+          <button type="button" onClick={() => { const edit = editing; setEditing(null); run(() => updateBookmark(edit.id, { title: edit.title, url: edit.url ?? undefined }), "Couldn't save the bookmark."); }} className="rounded border border-border px-2 py-1 hover:bg-accent">Save</button>
           <button type="button" onClick={() => setEditing(null)} className="rounded px-2 py-1 hover:bg-accent">Cancel</button>
         </li>
       );
@@ -393,7 +386,7 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
           onKeyDown={lazyFolderPicker ? () => setActiveMoveRowId(id) : undefined}
           onChange={(event) => {
             const target = event.target.value;
-            if (target) run(() => moveBookmark(id, target), tr("Couldn't move the bookmark.", "북마크를 옮기지 못했습니다."));
+            if (target) run(() => moveBookmark(id, target), "Couldn't move the bookmark.");
           }}
           className="h-6 w-24 rounded border border-border bg-background text-[10px]"
         >
@@ -403,7 +396,7 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
             : null}
         </select>
         <button type="button" aria-label={`Edit ${title}`} onClick={() => setEditing({ id, title, url })} className="rounded p-1 hover:bg-accent"><Pencil className="size-3" /></button>
-        <button type="button" aria-label={`Delete ${title}`} onClick={() => run(() => deleteBookmark(id), tr("Couldn't delete the bookmark.", "북마크를 삭제하지 못했습니다."))} className="rounded p-1 hover:bg-accent"><Trash2 className="size-3" /></button>
+        <button type="button" aria-label={`Delete ${title}`} onClick={() => run(() => deleteBookmark(id), "Couldn't delete the bookmark.")} className="rounded p-1 hover:bg-accent"><Trash2 className="size-3" /></button>
       </li>
     );
   };
@@ -442,7 +435,7 @@ function BookmarksManager({ onOpen }: { onOpen: (url: string) => void }) {
       ) : loadError ? (
         <ErrorNote
           error={{
-            text: `${tr("Couldn't load bookmarks.", "북마크를 불러오지 못했습니다.")} ${browserErrorText(loadError)}`,
+            text: `Couldn't load bookmarks. ${browserErrorText(loadError)}`,
             detail: loadError,
           }}
           className="px-3 py-1 text-[11px]"
@@ -520,7 +513,7 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
       .catch((err: unknown) => {
         if (seq !== requestSeqRef.current) return;
         setLoaded(true);
-        setError(plainBrowserError(err, { lead: tr("Couldn't load browsing history.", "방문 기록을 불러오지 못했습니다.") }));
+        setError(plainBrowserError(err, { lead: "Couldn't load browsing history." }));
       });
   }, [debouncedQuery]);
 
@@ -563,7 +556,7 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
     void task
       .then(() => load())
       .catch((err: unknown) =>
-        setError(plainBrowserError(err, { lead: tr("Couldn't clear browsing data.", "인터넷 사용 기록을 삭제하지 못했습니다.") })),
+        setError(plainBrowserError(err, { lead: "Couldn't clear browsing data." })),
       );
   };
 
@@ -618,7 +611,7 @@ function HistoryPage({ onOpen, now }: { onOpen: (url: string) => void; now: () =
                   .catch((err: unknown) =>
                     setError(
                       plainBrowserError(err, {
-                        lead: tr("Couldn't remove that history entry.", "방문 기록 항목을 삭제하지 못했습니다."),
+                        lead: "Couldn't remove that history entry.",
                       }),
                     ),
                   )

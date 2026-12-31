@@ -9,7 +9,6 @@ import { copyTextToClipboard } from "../lib/clipboard";
 import { toastError } from "../lib/toastError";
 import { errorDetail, type PlainError } from "../lib/userFacingError";
 import { useLineWindow } from "../lib/useLineWindow";
-import { tr } from "../mail/app/i18n/language";
 
 const DEFAULT_MAX_DISPLAY_ROWS = 5000;
 /** Tables with more body rows than this mount only the visible rows (plus overscan). */
@@ -156,9 +155,9 @@ export function FilePreviewCsv({
     void copyTextToClipboard(cells.join("\t")).then(
       (ok) => {
         if (ok) toast.success(`Copied row ${rowNumber}`);
-        else toast.error(tr("Could not copy row.", "행을 복사하지 못했습니다."));
+        else toast.error("Could not copy row.");
       },
-      (error) => toastError(error, tr("Could not copy row.", "행을 복사하지 못했습니다.")),
+      (error) => toastError(error, "Could not copy row."),
     );
   }, []);
 
@@ -454,10 +453,7 @@ export function FilePreviewCsv({
               <button
                 type="button"
                 onClick={() => {
-                  const message = tr(
-                    "Could not copy the cell. Select its contents to copy manually.",
-                    "셀을 복사하지 못했습니다. 내용을 선택해 직접 복사하세요.",
-                  );
+                  const message = "Could not copy the cell. Select its contents to copy manually.";
                   void copyTextToClipboard(selectedCell.value).then(
                     (copied) => setCopyError(copied ? null : message),
                     (error) => setCopyError({ text: message, detail: errorDetail(error) }),

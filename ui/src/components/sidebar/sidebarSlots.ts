@@ -4,7 +4,6 @@ import type { PairedHostReachabilityView } from "../../lib/pairedHostReachabilit
 import { pairedPathLabel, type PairedHostRouteView } from "../../lib/pairedHostRoute";
 import type { AgentState, Worktree } from "../../lib/types";
 import { ACCOUNT_PLACEHOLDER_REASONS } from "../../lib/useAccountProjects";
-import { tr } from "../../mail/app/i18n/language";
 import type { RemoteHostState } from "../../state/remoteHostStore";
 import type { StatusDotState } from "../ui/StatusDot";
 import type { SidebarSlotState } from "./SidebarStateSlot";
@@ -66,9 +65,9 @@ export function projectStatus(input: {
   const { listingFailure, paired } = input;
   if (listingFailure) {
     const title = isKnownListingReason(listingFailure)
-      ? tr(`Couldn't load worktrees: ${listingFailure}`, `워크트리를 불러오지 못했습니다: ${listingFailure}`)
-      : tr("Couldn't load worktrees.", "워크트리를 불러오지 못했습니다.");
-    return { status: { kind: "failure", label: tr("Unavailable", "사용 불가") }, title, connected: false };
+      ? `Couldn't load worktrees: ${listingFailure}`
+      : "Couldn't load worktrees.";
+    return { status: { kind: "failure", label: "Unavailable" }, title, connected: false };
   }
   if (!paired) return null;
   const connected = paired.connected && !paired.staleSummary;

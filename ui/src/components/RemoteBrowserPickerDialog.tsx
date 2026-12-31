@@ -10,7 +10,6 @@ import {
 } from "../lib/pairedBrowserTabs";
 import { HEADLESS_BROWSER_ID_PREFIX, normalizeTabUrl, type BrowserSessionSummary } from "../remote/headlessBrowserApi";
 import { plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { remoteHostStore, selectHostList, type HostEndpoint } from "../state/remoteHostStore";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
@@ -31,7 +30,7 @@ function MachineTabs({ host, onOpen }: { host: HostEndpoint; onOpen: OpenTab }) 
       const next = await listPairedBrowserTabs(host);
       if (live()) setListing(next);
     } catch (cause) {
-      if (live()) setError(plainError(cause, tr("Couldn't list its browser tabs.", "브라우저 탭을 불러오지 못했습니다.")));
+      if (live()) setError(plainError(cause, "Couldn't list its browser tabs."));
     }
   }, [host]);
 
@@ -60,13 +59,13 @@ function MachineTabs({ host, onOpen }: { host: HostEndpoint; onOpen: OpenTab }) 
     event.preventDefault();
     const target = normalizeTabUrl(url);
     if (!target) return;
-    void run(tr("Couldn't open that page.", "페이지를 열지 못했습니다."), async () => {
+    void run("Couldn't open that page.", async () => {
       const tab = await openPairedBrowserTab(host, target);
       onOpen(host.hostId, tab.browserId, browserTabLabel({ ...tab, url: tab.url ?? target }));
     });
   };
   const close = (tab: BrowserSessionSummary) =>
-    run(tr("Couldn't close that tab.", "탭을 닫지 못했습니다."), async () => {
+    run("Couldn't close that tab.", async () => {
       await closePairedBrowserTab(host, tab.browserId);
       await load(() => true);
     });

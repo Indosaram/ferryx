@@ -5,7 +5,6 @@ import { toast } from "sonner";
 import { plainBrowserError } from "../lib/browserErrorText";
 import { copyTextToClipboard } from "../lib/clipboard";
 import type { PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import {
   controllerName,
   describeGrantTarget,
@@ -84,7 +83,7 @@ export function BrowserAgentApprovalCard() {
     toast.error(
       text,
       detail
-        ? { action: { label: tr("Copy details", "자세히 복사"), onClick: () => void copyTextToClipboard(detail) } }
+        ? { action: { label: "Copy details", onClick: () => void copyTextToClipboard(detail) } }
         : undefined,
     );
     setError(null);
@@ -123,8 +122,7 @@ export function BrowserAgentApprovalCard() {
       data-maho-nonmodal=""
       data-risk={risk}
       className={`fixed left-1/2 top-2 z-[60] w-[min(440px,calc(100vw-24px))] -translate-x-1/2 rounded-lg border bg-popover p-3 text-popover-foreground shadow-lg ${
-        risk === "evalAll" ? "border-2 border-destructive" : risk === "broad" ? "border-amber-500" : "border-border"
-      }`}
+        risk === "evalAll" ? "border-2 border-destructive" : risk === "broad" ? "border-amber-500" : "border-border"}`}
     >
       <div className="flex items-start gap-2">
         {risk === "normal" ? (
@@ -190,7 +188,7 @@ export function BrowserAgentApprovalCard() {
               <ErrorNote error={error.error} className="min-w-0 flex-1 text-[11px]" />
               <button
                 type="button"
-                aria-label={tr("Dismiss", "닫기")}
+                aria-label="Dismiss"
                 onClick={() => setError(null)}
                 className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive"
               >
@@ -246,10 +244,7 @@ function describeApproval(
     case "pairController":
       return {
         title: `Allow "${approval.label}" to control the browser?`,
-        detail: tr(
-          "A local program asks to pair as a browser automation controller. It gets no page access until you allow sites.",
-          "로컬 프로그램이 브라우저 자동화 제어기로 연결을 요청했습니다. 사이트를 허용하기 전까지는 페이지에 접근할 수 없습니다.",
-        ),
+        detail: "A local program asks to pair as a browser automation controller. It gets no page access until you allow sites.",
       };
     case "originGrant": {
       const target = describeGrantTarget(approval.origin, approval.breadth);

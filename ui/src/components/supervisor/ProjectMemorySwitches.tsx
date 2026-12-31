@@ -36,7 +36,7 @@ export function ProjectMemorySwitches({ actions, className }: { actions: Project
     try {
       setRows(await actions.set(row.repoIdentity, enabled));
     } catch (failure) {
-      setError(plainError(failure, tr("Couldn't update project memory.", "프로젝트 메모리 설정을 바꾸지 못했습니다.")));
+      setError(plainError(failure, "Couldn't update project memory."));
     } finally {
       setBusy(null);
     }
@@ -53,7 +53,7 @@ export function ProjectMemorySwitches({ actions, className }: { actions: Project
               {row.name}
               <span className="text-muted-foreground">
                 {" "}
-                · {row.items === 1 ? tr("1 decision", "결정 1개") : tr(`${row.items} decisions`, `결정 ${row.items}개`)}
+                · {row.items === 1 ? "1 decision" : `${row.items} decisions`}
               </span>
             </span>
             <Switch

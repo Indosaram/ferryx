@@ -11,7 +11,6 @@ import {
   type CloudProviderStatus,
 } from "../../../lib/cloudHost";
 import { plainError, type PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 
 const PLAIN_TEXT_KEYS = new Set(["BL_WORKSPACE", "FERRYX_CODESPACE_REPO", "FERRYX_CODESPACE_MACHINE"]);
 
@@ -39,7 +38,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
     try {
       setProviders(await listCloudProviders());
     } catch (cause) {
-      setLoadError(plainError(cause, tr("Couldn't load cloud providers.", "클라우드 제공자를 불러오지 못했습니다.")));
+      setLoadError(plainError(cause, "Couldn't load cloud providers."));
     } finally {
       setLoading(false);
     }
@@ -107,7 +106,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
         return next;
       });
     } catch (cause) {
-      setError(plainError(cause, tr("Couldn't save the provider key.", "제공자 키를 저장하지 못했습니다.")));
+      setError(plainError(cause, "Couldn't save the provider key."));
     } finally {
       setSavingKey(null);
     }
@@ -125,7 +124,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
       onUpdated?.(latest);
       setEditingId(null);
     } catch (cause) {
-      setError(plainError(cause, tr("Couldn't clear the provider key.", "제공자 키를 삭제하지 못했습니다.")));
+      setError(plainError(cause, "Couldn't clear the provider key."));
     } finally {
       setSavingKey(null);
     }
@@ -144,12 +143,12 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
       if (report.migrated === 0) {
         setError(
           report.skipped > 0
-            ? tr("Every cloud key was already in the vault.", "모든 클라우드 키가 이미 보관함에 있습니다.")
-            : tr("No cloud provider keys were found in the plaintext file.", "일반 텍스트 파일에서 클라우드 제공자 키를 찾지 못했습니다."),
+            ? "Every cloud key was already in the vault."
+            : "No cloud provider keys were found in the plaintext file.",
         );
       }
     } catch (cause) {
-      setError(plainError(cause, tr("Couldn't move cloud keys into the vault.", "클라우드 키를 보관함으로 옮기지 못했습니다.")));
+      setError(plainError(cause, "Couldn't move cloud keys into the vault."));
     } finally {
       setMigrating(false);
     }

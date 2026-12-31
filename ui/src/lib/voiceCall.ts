@@ -4,7 +4,6 @@
 // Nothing here touches a device or the network. The component owns a `VoiceCallPort` for that, so
 // the whole decision path runs in tests without a microphone, and the one part that cannot be
 // tested in jsdom (capture) is a single named seam.
-import { tr } from "../mail/app/i18n/language";
 import {
   CLOSED_RUN_STATES,
   goalEnvelope,
@@ -381,19 +380,10 @@ export async function answerVoiceTurn(input: {
     const payload = intent.action === "pause" || intent.action === "cancel" ? { reason: "by voice" } : {};
     const result = await input.client.request(goalEnvelope("desktop", intent.goal, intent.action, payload));
     if (result.kind === "error") {
-      const verbKo: Record<VoiceControl, string> = {
-        pause: "일시 중지",
-        resume: "재개",
-        cancel: "취소",
-        approve: "승인",
-      };
       const speech = result.code === "REVISION_CONFLICT"
-        ? tr("That goal changed while you spoke. Please try again.", "말씀하시는 동안 그 목표가 바뀌었습니다. 다시 시도해 주세요.")
+        ? "That goal changed while you spoke. Please try again."
         : userFacingError(result, {
-            lead: tr(
-              `Couldn't ${CONTROL_VERB[intent.action]} that goal.`,
-              `그 목표를 ${verbKo[intent.action]}하지 못했습니다.`,
-            ),
+            lead: `Couldn't ${CONTROL_VERB[intent.action]} that goal.`,
           });
       return {
         speech,
@@ -411,7 +401,7 @@ export async function answerVoiceTurn(input: {
   if (result.kind === "error") {
     return {
       speech: userFacingError(result, {
-        lead: tr("Couldn't send that request to the supervisor.", "수퍼바이저에게 요청을 보내지 못했습니다."),
+        lead: "Couldn't send that request to the supervisor.",
       }),
       mutated: false,
       transcript,

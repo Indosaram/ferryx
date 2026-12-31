@@ -22,7 +22,6 @@ import {
   type VaultRestorableItem,
   type VaultSecretSummary,
 } from "../../../lib/vault";
-import { tr } from "../../../mail/app/i18n/language";
 import { VaultItemConflictPanel } from "./VaultItemConflictPanel";
 import {
   draftFromForm,
@@ -159,7 +158,7 @@ export function VaultSecretsSection() {
         },
         (failure: unknown) => {
           setListed(false);
-          setError(secretError(failure, tr("Couldn't load saved secrets.", "저장된 비밀 목록을 불러오지 못했습니다.")));
+          setError(secretError(failure, "Couldn't load saved secrets."));
         },
       ),
     [loadVersionsFor],
@@ -208,7 +207,7 @@ export function VaultSecretsSection() {
           return load();
         },
         (failure: unknown) =>
-          setError(secretError(failure, tr("Couldn't save that secret.", "비밀을 저장하지 못했습니다."))),
+          setError(secretError(failure, "Couldn't save that secret.")),
       )
       .finally(() => {
         setForm((current) => ({ ...current, secret: "" }));
@@ -229,7 +228,7 @@ export function VaultSecretsSection() {
         });
       },
       (failure: unknown) =>
-        setError(secretError(failure, tr("Couldn't delete that secret.", "비밀을 삭제하지 못했습니다."))),
+        setError(secretError(failure, "Couldn't delete that secret.")),
     );
   };
 
@@ -242,7 +241,7 @@ export function VaultSecretsSection() {
       .then(
         () => reloadAll(new Set([id])),
         (failure: unknown) =>
-          setError(secretError(failure, tr("Couldn't restore that item.", "항목을 복원하지 못했습니다."))),
+          setError(secretError(failure, "Couldn't restore that item.")),
       )
       .finally(() => setRestoringKey(null));
   };
@@ -420,7 +419,7 @@ function ItemEditor({ id, onClose, onSaved }: { id: string; onClose: () => void;
       },
       (failure: unknown) => {
         if (!cancelled) {
-          setError(secretError(failure, tr("Couldn't load that item.", "항목을 불러오지 못했습니다.")));
+          setError(secretError(failure, "Couldn't load that item."));
         }
       },
     );
@@ -436,7 +435,7 @@ function ItemEditor({ id, onClose, onSaved }: { id: string; onClose: () => void;
     setError(null);
     void patchVaultItem(id, patchFromForm(form))
       .then(onSaved, (failure: unknown) =>
-        setError(secretError(failure, tr("Couldn't save your changes.", "변경 사항을 저장하지 못했습니다."))),
+        setError(secretError(failure, "Couldn't save your changes.")),
       )
       .finally(() => {
         setForm((current) => current && { ...current, secret: "" });
@@ -497,7 +496,7 @@ function RevealButton({
         timer.current = window.setTimeout(clear, REVEAL_MS);
       },
       (failure: unknown) =>
-        onError(secretError(failure, tr("Couldn't show that secret.", "비밀 값을 표시하지 못했습니다."))),
+        onError(secretError(failure, "Couldn't show that secret.")),
     );
   };
 
@@ -525,36 +524,33 @@ function secretError(failure: unknown, lead: string): PlainError {
     case "PRESENCE_DENIED":
     case "APPROVAL_PRESENCE_DENIED":
       return {
-        text: tr("Confirmation was cancelled.", "확인이 취소되었습니다."),
+        text: "Confirmation was cancelled.",
         detail: errorDetail(failure),
       };
     case "POLICY_DENIED":
       return {
-        text: tr("This action isn't allowed by your vault policy.", "보관함 정책에 따라 이 작업을 수행할 수 없습니다."),
+        text: "This action isn't allowed by your vault policy.",
         detail: errorDetail(failure),
       };
     case "ITEM_NOT_FOUND":
       return {
-        text: tr("That item no longer exists.", "그 항목은 더 이상 없습니다."),
+        text: "That item no longer exists.",
         detail: errorDetail(failure),
       };
     case "METHOD_NOT_AVAILABLE":
     case "DAEMON_UPGRADE_REQUIRED":
       return {
-        text: tr(
-          "This version of Ferryx doesn't support this yet. Update Ferryx and try again.",
-          "현재 Ferryx 버전에서는 이 기능을 지원하지 않습니다. Ferryx를 업데이트한 뒤 다시 시도하세요.",
-        ),
+        text: "This version of Ferryx doesn't support this yet. Update Ferryx and try again.",
         detail: errorDetail(failure),
       };
     case "BROKER_UNAVAILABLE":
       return {
-        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        text: "The vault service is not available right now.",
         detail: errorDetail(failure),
       };
     case "VAULT_UNAVAILABLE":
       return {
-        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        text: "The vault needs the desktop app.",
         detail: errorDetail(failure),
       };
     default:

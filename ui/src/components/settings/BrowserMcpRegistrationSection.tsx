@@ -6,7 +6,6 @@ import {
   type BrowserMcpRegistration,
 } from "../../lib/browserAgent";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { ErrorNote } from "../ui/ErrorNote";
 import { MicroButton } from "./primitives";
 
@@ -23,7 +22,7 @@ export function BrowserMcpRegistrationSection() {
   const load = useCallback(
     () =>
       getBrowserMcpRegistrations().then(setRows, (failure: unknown) =>
-        setError(plainError(failure, tr("Couldn't read agent configs.", "에이전트 설정을 읽지 못했습니다."))),
+        setError(plainError(failure, "Couldn't read agent configs.")),
       ),
     [],
   );
@@ -42,10 +41,7 @@ export function BrowserMcpRegistrationSection() {
         const left = enabled ? null : next.find((row) => row.agent === agent)?.legacyConfigPath;
         if (left) {
           setError(
-            tr(
-              `Couldn't remove the old entry from ${left}. Check that the file can be written.`,
-              `${left}에서 이전 항목을 제거하지 못했습니다. 파일에 쓸 수 있는지 확인하세요.`,
-            ),
+            `Couldn't remove the old entry from ${left}. Check that the file can be written.`,
           );
         }
       })
@@ -54,8 +50,8 @@ export function BrowserMcpRegistrationSection() {
           plainError(
             failure,
             enabled
-              ? tr("Couldn't register browser tools for that agent.", "해당 에이전트에 브라우저 도구를 등록하지 못했습니다.")
-              : tr("Couldn't remove browser tools from that agent.", "해당 에이전트에서 브라우저 도구를 제거하지 못했습니다."),
+              ? "Couldn't register browser tools for that agent."
+              : "Couldn't remove browser tools from that agent.",
           ),
         ),
       )
@@ -84,7 +80,7 @@ export function BrowserMcpRegistrationSection() {
                 <span className="text-muted-foreground">
                   {" "}
                   {row.errorCode
-                    ? tr("(config unreadable)", "(설정을 읽을 수 없음)")
+                    ? "(config unreadable)"
                     : userModified
                       ? "(has its own ferryx-browser entry, left alone)"
                       : registered

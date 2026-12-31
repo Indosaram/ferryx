@@ -41,7 +41,6 @@ import {
 import type { NotificationPermissionStatus } from "../../lib/types";
 import { toastError } from "../../lib/toastError";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { localized, tr } from "../../mail/app/i18n/language";
 
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -67,55 +66,40 @@ function describeProbeOutcome(outcome: string | undefined): TestResult {
     case "submitted":
       return {
         tone: "success",
-        message: tr(
-          "Test notification sent. If no banner appeared, Focus or Do Not Disturb is suppressing it.",
-          "테스트 알림을 보냈습니다. 배너가 보이지 않으면 집중 모드 또는 방해 금지 모드가 차단하고 있을 수 있습니다.",
-        ),
+        message: "Test notification sent. If no banner appeared, Focus or Do Not Disturb is suppressing it.",
       };
     case "permission-required":
       return {
         tone: "warning",
-        message: tr(
-          "Notification permission has not been granted, so nothing was delivered. Allow notifications to receive alerts.",
-          "알림 권한이 허용되지 않아 전송되지 않았습니다. 알림을 받으려면 권한을 허용하세요.",
-        ),
+        message: "Notification permission has not been granted, so nothing was delivered. Allow notifications to receive alerts.",
       };
     case "blocked-by-system":
       return {
         tone: "warning",
-        message: tr(
-          "Notifications are blocked by system settings, so nothing was delivered.",
-          "시스템 설정에서 알림이 차단되어 전송되지 않았습니다.",
-        ),
+        message: "Notifications are blocked by system settings, so nothing was delivered.",
       };
     case "unsupported":
       return {
         tone: "error",
-        error: tr("This system does not support notifications.", "이 시스템은 알림을 지원하지 않습니다."),
+        error: "This system does not support notifications.",
       };
     case "failed":
       return {
         tone: "error",
-        error: tr("The system rejected the notification.", "시스템에서 알림을 거부했습니다."),
+        error: "The system rejected the notification.",
       };
     default:
       return {
         tone: "warning",
-        message: tr("Notification delivery could not be confirmed.", "알림 전달 여부를 확인하지 못했습니다."),
+        message: "Notification delivery could not be confirmed.",
       };
   }
 }
 
-const PHONE_ALERT_NOTICE = localized<Partial<Record<PhoneAlertState, string>>>({
-  en: {
-    unsupported: "Phone alerts are only available in the Ferryx mobile app.",
-    error: "Phone alerts could not be turned on. Try again.",
-  },
-  ko: {
-    unsupported: "휴대폰 알림은 Ferryx 모바일 앱에서만 사용할 수 있습니다.",
-    error: "휴대폰 알림을 켜지 못했습니다. 다시 시도하세요.",
-  },
-});
+const PHONE_ALERT_NOTICE: Partial<Record<PhoneAlertState, string>> = {
+  unsupported: "Phone alerts are only available in the Ferryx mobile app.",
+  error: "Phone alerts could not be turned on. Try again.",
+};
 
 const FINISHED_MODE_LABEL: Record<PhoneFinishedMode, string> = {
   off: "Off",
@@ -287,10 +271,7 @@ export function PhoneAlertsSettings({
       hostPrefsRef.current = rollback;
       setHostPrefs(rollback);
       setPrefError(
-        tr(
-          "Could not update phone alert preferences. Try again.",
-          "휴대폰 알림 설정을 변경하지 못했습니다. 다시 시도하세요.",
-        ),
+        "Could not update phone alert preferences. Try again.",
       );
     }
   };
@@ -320,19 +301,13 @@ export function PhoneAlertsSettings({
         result.ok
           ? {
               tone: "success",
-              message: tr(
-                "Test alert sent. It should appear on this phone in a moment.",
-                "테스트 알림을 보냈습니다. 잠시 후 이 휴대폰에 표시됩니다.",
-              ),
+              message: "Test alert sent. It should appear on this phone in a moment.",
             }
           : {
               tone: "error",
               error: plainError(
                 result.message,
-                tr(
-                  "Couldn't send the test alert to this phone.",
-                  "이 휴대폰으로 테스트 알림을 보내지 못했습니다.",
-                ),
+                "Couldn't send the test alert to this phone.",
               ),
             },
       );
@@ -507,7 +482,7 @@ export function NotificationsSection() {
       setDiagnosticsError(
         plainError(
           err,
-          tr("Couldn't load notification diagnostics.", "알림 진단 정보를 불러오지 못했습니다."),
+          "Couldn't load notification diagnostics.",
         ),
       );
     } finally {
@@ -552,24 +527,21 @@ export function NotificationsSection() {
         setRequestNotice(
           plainError(
             result.error,
-            tr("Couldn't request notification permission.", "알림 권한을 요청하지 못했습니다."),
+            "Couldn't request notification permission.",
           ),
         );
         return;
       }
       if (preClickAuth === "authorized" || preClickAuth === "provisional") {
         setRequestNotice(
-          tr(
-            "macOS does not re-prompt apps that already have permission. Badge notifications were registered — enable 'Badge application icon' under System Settings → Notifications → Ferryx if the Dock badge is missing.",
-            "macOS는 이미 권한이 있는 앱에 다시 묻지 않습니다. 배지 알림이 등록되었으니 Dock 배지가 보이지 않으면 시스템 설정 → 알림 → Ferryx에서 '응용 프로그램 아이콘에 배지 표시'를 켜세요.",
-          ),
+          "macOS does not re-prompt apps that already have permission. Badge notifications were registered — enable 'Badge application icon' under System Settings → Notifications → Ferryx if the Dock badge is missing.",
         );
       }
     } catch (err) {
       setRequestNotice(
         plainError(
           err,
-          tr("Couldn't request notification permission.", "알림 권한을 요청하지 못했습니다."),
+          "Couldn't request notification permission.",
         ),
       );
     }
@@ -581,11 +553,11 @@ export function NotificationsSection() {
       if (result && !result.opened && result.reason) {
         toastError(
           result.reason,
-          tr("Couldn't open notification settings.", "알림 설정을 열지 못했습니다."),
+          "Couldn't open notification settings.",
         );
       }
     } catch (err) {
-      toastError(err, tr("Couldn't open notification settings.", "알림 설정을 열지 못했습니다."));
+      toastError(err, "Couldn't open notification settings.");
     }
   };
 
@@ -629,7 +601,7 @@ export function NotificationsSection() {
             tone: "error",
             error: plainError(
               requested.error,
-              tr("Couldn't request notification permission.", "알림 권한을 요청하지 못했습니다."),
+              "Couldn't request notification permission.",
             ),
           });
           return;
@@ -646,7 +618,7 @@ export function NotificationsSection() {
         tone: "error",
         error: plainError(
           err,
-          tr("Couldn't send the test notification.", "테스트 알림을 보내지 못했습니다."),
+          "Couldn't send the test notification.",
         ),
       });
     } finally {
@@ -738,8 +710,7 @@ export function NotificationsSection() {
               className={`px-2 py-0.5 text-[12px] font-medium ${
                 permissionStatus.badgesEnabled
                   ? "border-status-success-border bg-status-success-container text-status-success-on"
-                  : "border-status-warning-border bg-status-warning-container text-status-warning-on"
-              }`}
+                  : "border-status-warning-border bg-status-warning-container text-status-warning-on"}`}
             >
               Dock badge: {permissionStatus.badgesEnabled ? "On" : "Off"}
             </Badge>

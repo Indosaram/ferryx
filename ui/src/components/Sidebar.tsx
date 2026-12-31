@@ -19,7 +19,6 @@ import { toast } from "sonner";
 
 import { toastError } from "../lib/toastError";
 import { errorDetail, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { ErrorNote } from "./ui/ErrorNote";
 
 import type { ActivitySummary } from "../lib/activity";
@@ -766,10 +765,7 @@ export function Sidebar({
       if (failures.length > 0) {
         toastError(
           failures[0].reason,
-          tr(
-            `Couldn't reset agent state for ${failures.length} of ${matchingSessions.length} sessions.`,
-            `세션 ${matchingSessions.length}개 중 ${failures.length}개의 에이전트 상태를 초기화하지 못했습니다.`,
-          ),
+          `Couldn't reset agent state for ${failures.length} of ${matchingSessions.length} sessions.`,
         );
       } else {
         toast.success("Agent state reset");
@@ -907,15 +903,12 @@ export function Sidebar({
     const fromIndex = members.findIndex((machine) => machine.workspaceId === from);
     const toIndex = members.findIndex((machine) => machine.workspaceId === to);
     if (!view || fromIndex < 0 || toIndex < 0) {
-      return tr(
-        "This machine's place is not saved in your account, so it cannot be moved.",
-        "이 컴퓨터의 위치가 계정에 저장되어 있지 않아 옮길 수 없습니다.",
-      );
+      return "This machine's place is not saved in your account, so it cannot be moved.";
     }
     const moved = arrayMove(members, fromIndex, toIndex).map((machine) => machine.key);
     return view.apply({ type: "reorderWithin", keys: moved })
       ? null
-      : tr("Could not save worktree order.", "워크트리 순서를 저장하지 못했습니다.");
+      : "Could not save worktree order.";
   };
 
   const handleDragEnd = (event: DragEndEvent) => {
@@ -1023,10 +1016,7 @@ export function Sidebar({
         failedLaneOrder.current.add(workspaceId);
         console.error("Lane order write failed; keeping the dragged order visible.", error);
         setLaneOrderError({
-          text: tr(
-            "Could not save worktree order. The displayed order is temporary.",
-            "워크트리 순서를 저장하지 못했습니다. 표시된 순서는 임시입니다.",
-          ),
+          text: "Could not save worktree order. The displayed order is temporary.",
           detail: errorDetail(error),
         });
       }).finally(() => {
@@ -1081,11 +1071,8 @@ export function Sidebar({
             error={
               laneOrderError ??
               (refusedOrder
-                ? tr("Could not save worktree order.", "워크트리 순서를 저장하지 못했습니다.")
-                : tr(
-                    "Could not save worktree order. The displayed order is temporary.",
-                    "워크트리 순서를 저장하지 못했습니다. 표시된 순서는 임시입니다.",
-                  ))
+                ? "Could not save worktree order."
+                : "Could not save worktree order. The displayed order is temporary.")
             }
             className="px-3 py-2"
           />

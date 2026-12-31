@@ -24,7 +24,6 @@ import { getMigratedItem, VOICE_DICTIONARY_HINTS_STORAGE_KEY } from "../../lib/s
 import { deliveryStateOfRefusal } from "../../lib/supervisorPanel/model";
 import { errorDetail } from "../../lib/userFacingError";
 import type { VoiceCallPort } from "../../lib/voiceCall";
-import { tr } from "../../mail/app/i18n/language";
 import {
   dictationErrorFrom,
   probeDictation,
@@ -193,10 +192,7 @@ export function selectDictationEngine(
 function unsupportedError(): MultiDictationError {
   return {
     code: "unsupported",
-    message: tr(
-      "Dictation is not available in this browser. Turn on host transcription to dictate.",
-      "이 브라우저에서는 받아쓰기를 사용할 수 없습니다. 받아쓰려면 호스트 음성 인식을 켜세요.",
-    ),
+    message: "Dictation is not available in this browser. Turn on host transcription to dictate.",
   };
 }
 
@@ -204,18 +200,12 @@ function hostDictationMessage(code: DictationErrorCode): string {
   switch (code) {
     case "permission-denied":
     case "not-allowed":
-      return tr(
-        "The microphone was refused. Allow it in the browser settings.",
-        "마이크 권한이 거부되었습니다. 브라우저 설정에서 허용하세요.",
-      );
+      return "The microphone was refused. Allow it in the browser settings.";
     case "no-speech":
-      return tr("No speech was heard.", "음성이 감지되지 않았습니다.");
+      return "No speech was heard.";
     case "network":
     case "unknown":
-      return tr(
-        "The computer could not transcribe the recording.",
-        "컴퓨터가 녹음을 텍스트로 변환하지 못했습니다.",
-      );
+      return "The computer could not transcribe the recording.";
   }
 }
 
@@ -223,19 +213,13 @@ function browserDictationMessage(code: DictationErrorCode): string {
   switch (code) {
     case "permission-denied":
     case "not-allowed":
-      return tr(
-        "The microphone was refused. Allow it in the browser settings.",
-        "마이크 권한이 거부되었습니다. 브라우저 설정에서 허용하세요.",
-      );
+      return "The microphone was refused. Allow it in the browser settings.";
     case "no-speech":
-      return tr("No speech was heard.", "음성이 감지되지 않았습니다.");
+      return "No speech was heard.";
     case "network":
-      return tr(
-        "Dictation couldn't reach the speech service. Try again.",
-        "음성 인식 서비스에 연결하지 못했습니다. 다시 시도하세요.",
-      );
+      return "Dictation couldn't reach the speech service. Try again.";
     case "unknown":
-      return tr("Dictation didn't work. Try again.", "받아쓰기에 실패했습니다. 다시 시도하세요.");
+      return "Dictation didn't work. Try again.";
   }
 }
 
@@ -350,10 +334,7 @@ export function useMultiDictation(options: UseMultiDictationOptions): MultiDicta
         if (!status.available) {
           setError({
             code: "host-unavailable",
-            message: tr(
-              "Host transcription is not set up on this computer.",
-              "이 컴퓨터에 호스트 음성 인식이 설정되어 있지 않습니다.",
-            ),
+            message: "Host transcription is not set up on this computer.",
           });
           return;
         }
@@ -503,7 +484,7 @@ export function newDictationBatchId(): string {
 }
 
 function outcomeUnknownMessage(): string {
-  return tr("The send may have reached the session.", "메시지가 세션에 전달되었을 수 있습니다.");
+  return "The send may have reached the session.";
 }
 
 async function settleTargets(

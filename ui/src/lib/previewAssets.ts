@@ -3,7 +3,6 @@
  * `ReadAsset` (desktop command, phone ranged read). A reference travels as written, with the
  * chain of stylesheets that led to it; the host reads the parent files itself and decides.
  */
-import { tr } from "../mail/app/i18n/language";
 import { previewAnchorId } from "./previewMarkdown";
 import { userFacingError } from "./userFacingError";
 
@@ -85,13 +84,13 @@ export function createAssetLoader(read: ReadAsset): AssetLoader {
     if (pending) return pending;
     if (cache.size >= ASSET_LIMITS.count) {
       return Promise.reject(
-        new AssetSkipped(tr(`over the ${ASSET_LIMITS.count} asset limit`, `리소스 한도(${ASSET_LIMITS.count}개)를 초과했습니다`)),
+        new AssetSkipped(`over the ${ASSET_LIMITS.count} asset limit`),
       );
     }
     pending = read(chain, controller.signal).then((asset) => {
-      if (asset.bytes.length > ASSET_LIMITS.fileBytes) throw new AssetSkipped(tr("file is too large", "파일이 너무 큽니다"));
+      if (asset.bytes.length > ASSET_LIMITS.fileBytes) throw new AssetSkipped("file is too large");
       if (total + asset.bytes.length > ASSET_LIMITS.totalBytes) {
-        throw new AssetSkipped(tr("document assets are too large in total", "문서 리소스 전체 크기가 너무 큽니다"));
+        throw new AssetSkipped("document assets are too large in total");
       }
       total += asset.bytes.length;
       return asset;

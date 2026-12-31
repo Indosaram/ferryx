@@ -6,7 +6,6 @@ import { rdWakeOnLan } from "../../lib/remoteDesktop";
 import { loadRdHostMacs, saveRdHostMac } from "../../lib/remoteDesktopPrefs";
 import { toIpcError } from "../../lib/tauri";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import {
   remoteDesktopStore,
   type RemoteDesktopSession,
@@ -64,12 +63,12 @@ function ComputerLibrary({
       setWakeTarget(null);
       setWakeStatus({
         tone: "info",
-        text: tr(`Sent Wake-on-LAN packet to ${targetName}.`, `${targetName}에 Wake-on-LAN 패킷을 보냈습니다.`),
+        text: `Sent Wake-on-LAN packet to ${targetName}.`,
       });
     } catch (err: unknown) {
       setWakeStatus({
         tone: "error",
-        error: plainError(toIpcError(err), tr("Couldn't send the Wake-on-LAN packet.", "Wake-on-LAN 패킷을 보내지 못했습니다.")),
+        error: plainError(toIpcError(err), "Couldn't send the Wake-on-LAN packet."),
       });
     } finally {
       setWakeBusy(false);
@@ -95,23 +94,17 @@ function ComputerLibrary({
             <header className="space-y-1.5">
               <div className="flex min-w-0 items-center gap-2.5">
                 <h1 className="text-[24px] font-semibold leading-tight tracking-[-0.02em] text-foreground">
-                  {tr("Computers", "컴퓨터")}
+                  Computers
                 </h1>
                 <span
-                  aria-label={tr(
-                    `${filtered.length} ${filtered.length === 1 ? "computer" : "computers"}`,
-                    `컴퓨터 ${filtered.length}대`,
-                  )}
+                  aria-label={`${filtered.length} ${filtered.length === 1 ? "computer" : "computers"}`}
                   className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full border border-border bg-panel px-2 text-[12px] font-medium tabular-nums text-muted-foreground md:text-[11px]"
                 >
                   {filtered.length}
                 </span>
               </div>
               <p className="max-w-[62ch] text-pretty text-[12.5px] leading-relaxed text-muted-foreground">
-                {tr(
-                  "Connect to paired or SSH-reachable desktops, or share this machine with your devices.",
-                  "연결된 컴퓨터나 SSH로 접속할 수 있는 데스크톱에 연결하거나, 이 컴퓨터를 다른 기기와 공유하세요.",
-                )}
+                Connect to paired or SSH-reachable desktops, or share this machine with your devices.
               </p>
             </header>
 
@@ -138,8 +131,8 @@ function ComputerLibrary({
                 <Search aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   type="search"
-                  aria-label={tr("Search computers", "컴퓨터 검색")}
-                  placeholder={tr("Search computers by name or address…", "이름 또는 주소로 컴퓨터 검색…")}
+                  aria-label="Search computers"
+                  placeholder="Search computers by name or address…"
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
                   className="h-9 bg-panel pl-8 pr-9 text-[13px] md:h-8 md:pr-8 md:text-[12.5px]"
@@ -147,7 +140,7 @@ function ComputerLibrary({
                 {query ? (
                   <button
                     type="button"
-                    aria-label={tr("Clear search", "검색어 지우기")}
+                    aria-label="Clear search"
                     onClick={() => setQuery("")}
                     className="absolute right-0 top-1/2 inline-flex size-9 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:right-1 md:size-6"
                   >
@@ -170,7 +163,7 @@ function ComputerLibrary({
                   aria-hidden="true"
                   className={cn("size-1.5 rounded-full", availableOnly ? "bg-status-success" : "bg-status-idle")}
                 />
-                {tr("Available only", "연결 가능한 컴퓨터만")}
+                Available only
               </button>
             </div>
 
@@ -190,29 +183,17 @@ function ComputerLibrary({
                 <div className="space-y-1.5">
                   <p className="text-[15px] font-semibold tracking-[-0.01em] text-foreground">
                     {hosts.length === 0
-                      ? tr("No paired computers yet", "연결된 컴퓨터가 아직 없습니다")
-                      : tr("No computers match these filters", "필터와 일치하는 컴퓨터가 없습니다")}
+                      ? "No paired computers yet"
+                      : "No computers match these filters"}
                   </p>
                   <p className="mx-auto max-w-md text-pretty text-[12.5px] leading-relaxed text-muted-foreground">
                     {hosts.length === 0
-                      ? tr(
-                          "Sign in with your Ferryx account on both computers, or add an SSH host in Settings > Remote.",
-                          "두 컴퓨터에서 Ferryx 계정에 로그인하거나 설정 > 원격에서 SSH 호스트를 추가하세요.",
-                        )
+                      ? "Sign in with your Ferryx account on both computers, or add an SSH host in Settings > Remote."
                       : query.trim() && availableOnly
-                        ? tr(
-                            `No online computers match “${query.trim()}”. Clear your search or include offline machines.`,
-                            `“${query.trim()}”와 일치하는 온라인 컴퓨터가 없습니다. 검색어를 지우거나 오프라인 컴퓨터를 포함해 보세요.`,
-                          )
+                        ? `No online computers match “${query.trim()}”. Clear your search or include offline machines.`
                         : query.trim()
-                          ? tr(
-                              `No computers match “${query.trim()}”. Try another name or address, or reset your search.`,
-                              `“${query.trim()}”와 일치하는 컴퓨터가 없습니다. 다른 이름이나 주소를 입력하거나 검색을 초기화하세요.`,
-                            )
-                          : tr(
-                              "All paired computers are currently offline. Show offline computers to view or wake them.",
-                              "연결된 컴퓨터가 모두 오프라인입니다. 오프라인 컴퓨터를 표시해 확인하거나 깨워 보세요.",
-                            )}
+                          ? `No computers match “${query.trim()}”. Try another name or address, or reset your search.`
+                          : "All paired computers are currently offline. Show offline computers to view or wake them."}
                   </p>
                 </div>
                 {hasFilters ? (
@@ -226,7 +207,7 @@ function ComputerLibrary({
                       setAvailableOnly(false);
                     }}
                   >
-                    {tr("Reset filters", "필터 초기화")}
+                    Reset filters
                   </Button>
                 ) : null}
               </div>
@@ -237,7 +218,7 @@ function ComputerLibrary({
                   return group.length ? (
                     <section
                       key={String(online)}
-                      aria-label={online ? tr("Available computers", "사용 가능한 컴퓨터") : tr("Offline computers", "오프라인 컴퓨터")}
+                      aria-label={online ? "Available computers" : "Offline computers"}
                       className="min-w-0 space-y-2.5"
                     >
                       <div className="flex items-center gap-2">
@@ -246,7 +227,7 @@ function ComputerLibrary({
                           className={cn("size-1.5 rounded-full", online ? "bg-status-success" : "bg-status-idle")}
                         />
                         <h2 className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-foreground md:text-[11px]">
-                          {online ? tr("Available", "사용 가능") : tr("Offline", "오프라인")}
+                          {online ? "Available" : "Offline"}
                         </h2>
                         <span className="text-[12px] font-medium tabular-nums text-muted-foreground md:text-[11px]">
                           {group.length}
@@ -277,12 +258,12 @@ function ComputerLibrary({
           </div>
 
           <section
-            aria-label={tr("This Computer (Host)", "이 컴퓨터 (호스트)")}
+            aria-label="This Computer (Host)"
             className="min-w-0 rounded-xl border border-border bg-panel p-4 shadow-elevation-1 xl:sticky xl:top-6"
           >
             <h2 className="mb-2 flex items-center gap-2 text-[15px] font-semibold tracking-[-0.01em] text-foreground">
               <ScreenShare aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-              <span className="truncate">{tr("This Computer (Host)", "이 컴퓨터 (호스트)")}</span>
+              <span className="truncate">This Computer (Host)</span>
             </h2>
             <RemoteDesktopHostSection embedded />
           </section>
@@ -301,16 +282,10 @@ function ComputerLibrary({
             </span>
             <div className="min-w-0 space-y-1">
               <DialogTitle className="truncate text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground">
-                {tr(
-                  `Wake ${wakeTarget?.displayName ?? wakeTarget?.name ?? "computer"}`,
-                  `${wakeTarget?.displayName ?? wakeTarget?.name ?? "컴퓨터"} 깨우기`,
-                )}
+                {`Wake ${wakeTarget?.displayName ?? wakeTarget?.name ?? "computer"}`}
               </DialogTitle>
               <DialogDescription className="text-pretty text-[12.5px] leading-relaxed text-muted-foreground">
-                {tr(
-                  "Enter this computer's MAC address to send a Wake-on-LAN magic packet.",
-                  "Wake-on-LAN 매직 패킷을 보내려면 이 컴퓨터의 MAC 주소를 입력하세요.",
-                )}
+                Enter this computer's MAC address to send a Wake-on-LAN magic packet.
               </DialogDescription>
             </div>
           </div>
@@ -324,9 +299,9 @@ function ComputerLibrary({
             }}
           >
             <label className="block space-y-1.5">
-              <span className="block text-[12px] font-medium text-foreground">{tr("MAC address", "MAC 주소")}</span>
+              <span className="block text-[12px] font-medium text-foreground">MAC address</span>
               <Input
-                aria-label={tr("MAC address", "MAC 주소")}
+                aria-label="MAC address"
                 value={wakeMacDraft}
                 onChange={(event) => setWakeMacDraft(event.target.value)}
                 placeholder="AA:BB:CC:DD:EE:FF"
@@ -350,7 +325,7 @@ function ComputerLibrary({
                 disabled={wakeBusy}
                 onClick={() => setWakeTarget(null)}
               >
-                {tr("Cancel", "취소")}
+                Cancel
               </Button>
               <Button
                 type="submit"
@@ -358,7 +333,7 @@ function ComputerLibrary({
                 className="h-9 px-3.5 text-[12.5px] md:h-8 md:px-3 md:text-[12px]"
                 disabled={wakeBusy || !wakeMacDraft.trim()}
               >
-                {tr("Send Wake packet", "깨우기 패킷 보내기")}
+                Send Wake packet
               </Button>
             </div>
           </form>
@@ -415,7 +390,7 @@ export function GlobalRemoteDesktopCanvas({
     <section
       data-testid="activity-canvas-remote-desktop"
       data-active={active ? "true" : "false"}
-      aria-label={tr("Remote desktop", "원격 데스크톱")}
+      aria-label="Remote desktop"
       hidden={!active}
       className={cn(
         "h-full min-w-0 flex-1 flex-col overflow-hidden",
@@ -425,7 +400,7 @@ export function GlobalRemoteDesktopCanvas({
     >
       <div
         role="tablist"
-        aria-label={tr("Remote desktop hosts", "원격 데스크톱 컴퓨터")}
+        aria-label="Remote desktop hosts"
         onKeyDown={(event) => {
           if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
           const tabs = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
@@ -456,7 +431,7 @@ export function GlobalRemoteDesktopCanvas({
           )}
         >
           <LayoutGrid aria-hidden="true" className="size-3.5 shrink-0" />
-          {tr("Computers", "컴퓨터")}
+          Computers
         </button>
 
         {sessions.length > 0 ? (
@@ -505,8 +480,8 @@ export function GlobalRemoteDesktopCanvas({
               {onOpenBesideTerminal ? (
                 <button
                   type="button"
-                  aria-label={tr(`Open ${name} beside terminal`, `터미널 옆에 ${name} 열기`)}
-                  title={tr(`Open ${name} beside terminal`, `터미널 옆에 ${name} 열기`)}
+                  aria-label={`Open ${name} beside terminal`}
+                  title={`Open ${name} beside terminal`}
                   data-testid={`rd-tab-open-beside-${session.hostId}`}
                   onClick={() => onOpenBesideTerminal(session.hostId)}
                   className={tabIconClass}
@@ -516,8 +491,8 @@ export function GlobalRemoteDesktopCanvas({
               ) : null}
               <button
                 type="button"
-                aria-label={tr(`Open ${name} in fullscreen`, `전체 화면으로 ${name} 열기`)}
-                title={tr(`Open ${name} in fullscreen`, `전체 화면으로 ${name} 열기`)}
+                aria-label={`Open ${name} in fullscreen`}
+                title={`Open ${name} in fullscreen`}
                 data-testid={`rd-tab-fullscreen-${session.hostId}`}
                 onClick={() => {
                   remoteDesktopStore.requestFullscreen(session.hostId);
@@ -529,8 +504,8 @@ export function GlobalRemoteDesktopCanvas({
               </button>
               <button
                 type="button"
-                aria-label={tr(`Disconnect ${name}`, `${name} 연결 끊기`)}
-                title={tr(`Disconnect ${name}`, `${name} 연결 끊기`)}
+                aria-label={`Disconnect ${name}`}
+                title={`Disconnect ${name}`}
                 data-testid={`rd-tab-close-${session.hostId}`}
                 onClick={() => {
                   if (selected) onSelectHost(null);

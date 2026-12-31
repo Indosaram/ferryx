@@ -12,7 +12,6 @@ import {
   type SpeechKeyState,
 } from "../../lib/liveVoiceClient";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
@@ -109,8 +108,8 @@ export function VoiceSection() {
       } catch (error) {
         const lead =
           value.trim() === ""
-            ? tr("Couldn't remove the speech API key.", "음성 API 키를 제거하지 못했습니다.")
-            : tr("Couldn't save the speech API key.", "음성 API 키를 저장하지 못했습니다.");
+            ? "Couldn't remove the speech API key."
+            : "Couldn't save the speech API key.";
         setSave({ kind: "error", error: plainError(error, lead) });
       }
     },
@@ -133,11 +132,11 @@ export function VoiceSection() {
         const lead =
           apiKey.trim() === ""
             ? provider === "openai"
-              ? tr("Couldn't remove the OpenAI API key.", "OpenAI API 키를 제거하지 못했습니다.")
-              : tr("Couldn't remove the Gemini API key.", "Gemini API 키를 제거하지 못했습니다.")
+              ? "Couldn't remove the OpenAI API key."
+              : "Couldn't remove the Gemini API key."
             : provider === "openai"
-              ? tr("Couldn't save the OpenAI API key.", "OpenAI API 키를 저장하지 못했습니다.")
-              : tr("Couldn't save the Gemini API key.", "Gemini API 키를 저장하지 못했습니다.");
+              ? "Couldn't save the OpenAI API key."
+              : "Couldn't save the Gemini API key.";
         setLiveError(plainError(error, lead));
       } finally {
         setLiveBusy(false);
@@ -161,7 +160,7 @@ export function VoiceSection() {
         setLiveError(
           plainError(
             error,
-            tr("Couldn't update live voice settings.", "실시간 음성 설정을 변경하지 못했습니다."),
+            "Couldn't update live voice settings.",
           ),
         );
       } finally {

@@ -13,7 +13,6 @@ import { normalizeRemotePath, type RemoteSessionInventory, type RemoteSessionInv
 import type { LaneLifecycleModel } from "../lib/sidebarPersistence";
 import { isResyncBoundaryFrame } from "./remoteSupervisor";
 import { HOST_UNKNOWN, isHostUnknownError, userFacingError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { applyLaneLifecycleModel, parsePanelFrame } from "./supervisorPanel/panelModel";
 
 export const SIDEBAR_CHANGED_FRAME = "sidebarChanged";
@@ -64,7 +63,7 @@ type Settled = Pick<RemoteSidebarSection, "state" | "model" | "error">;
 function unreachableError(): { code: string; message: string } {
   return {
     code: SIDEBAR_OFFLINE,
-    message: tr("This computer is not reachable", "이 컴퓨터에 연결할 수 없습니다."),
+    message: "This computer is not reachable",
   };
 }
 

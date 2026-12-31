@@ -7,7 +7,6 @@ import {
   BROWSER_STORE_PRE_SYNC_STORAGE_KEY,
   BROWSER_STORE_STORAGE_KEY,
 } from "./storageKeys";
-import { tr } from "../mail/app/i18n/language";
 import type { BrowserRegistryRefusal } from "../state/browserStore";
 import { userFacingError } from "./userFacingError";
 
@@ -541,7 +540,7 @@ export function isDaemonUpgradeRequiredError(error: unknown): boolean {
 
 export function formatRegistryErrorReason(error: unknown): BrowserRegistryRefusal {
   const code = extractRegistryErrorCode(error);
-  const message = REGISTRY_ERROR_TEXT[code] ?? userFacingError(error, { lead: tr("Couldn't update browser tabs.", "브라우저 탭을 업데이트하지 못했습니다.") });
+  const message = REGISTRY_ERROR_TEXT[code] ?? userFacingError(error, { lead: "Couldn't update browser tabs." });
   return {
     code,
     message,

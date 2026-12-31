@@ -27,10 +27,7 @@ import { tr } from "../../mail/app/i18n/language";
 import { ErrorNote } from "../ui/ErrorNote";
 
 export function memoryImportLabel(): string {
-  return tr(
-    "Learn from my recent Claude, Codex and Ferryx sessions (only what I typed)",
-    "최근 Claude, Codex, Ferryx 세션에서 학습 (내가 입력한 내용만)",
-  );
+  return "Learn from my recent Claude, Codex and Ferryx sessions (only what I typed)";
 }
 
 export type SupervisorSetupBannerProps = {
@@ -111,10 +108,7 @@ export function SupervisorSetupBanner({
 
   const primaryLabel =
     action.primary === "adopt"
-      ? tr(
-          `Adopt ${status.adoptable} earlier job${status.adoptable === 1 ? "" : "s"}`,
-          `이전 작업 ${status.adoptable}개 가져오기`,
-        )
+      ? `Adopt ${status.adoptable} earlier job${status.adoptable === 1 ? "" : "s"}`
       : (runLabel ?? tr("Finish setup", "설정 완료"));
   const Icon = blocked ? AlertCircle : Sparkles;
 
@@ -139,7 +133,7 @@ export function SupervisorSetupBanner({
             {action.label}
             {hostLabel ? (
               <span className="font-normal text-muted-foreground">
-                {tr(` on ${hostLabel}`, ` (${hostLabel})`)}
+                {` on ${hostLabel}`}
               </span>
             ) : null}
           </p>

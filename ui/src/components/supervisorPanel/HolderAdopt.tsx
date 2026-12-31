@@ -19,7 +19,7 @@ export function showsHolderSupervisor(hub: SupervisorHubState): boolean {
 export function holderMenuItems(hub: SupervisorHubState, lease: StandbyLease): MenuItem[] {
   return (hub.adoptable ?? []).map(
     (goal): MenuItem => ({
-      label: tr(`Adopt ${goal.title}`, `${goal.title} 넘겨받기`),
+      label: `Adopt ${goal.title}`,
       testId: 'supervisor-adopt-archived',
       disabled: lease.adopting.has(goal.goalId),
       onSelect: () => void lease.adopt(goal.goalId),
@@ -51,7 +51,7 @@ export function HolderAdopt({ lease, adoptable }: HolderAdoptProps) {
               onClick={() => void lease.adopt(goal.goalId)}
               className={cn(leaseButton(), 'max-w-full')}
             >
-              <span className="truncate">{tr(`Adopt ${goal.title}`, `${goal.title} 넘겨받기`)}</span>
+              <span className="truncate">Adopt {goal.title}</span>
             </button>
           ))}
         </div>

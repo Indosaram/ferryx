@@ -16,7 +16,6 @@ import {
   normalizeAccountOrigin,
   storeAccountOrigin,
 } from "../../remote/accountSession";
-import { tr } from "../../mail/app/i18n/language";
 import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -45,7 +44,7 @@ export function validateAccountOrigin(raw: string): { origin: string } | { error
   try {
     next = new URL(raw.trim());
   } catch {
-    return { error: tr("Enter an HTTPS account server URL.", "HTTPS 계정 서버 주소를 입력해 주세요.") };
+    return { error: "Enter an HTTPS account server URL." };
   }
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(next.hostname);
   if (
@@ -57,10 +56,7 @@ export function validateAccountOrigin(raw: string): { origin: string } | { error
     next.hash
   ) {
     return {
-      error: tr(
-        "Use an HTTPS server URL without a path, username, or password (HTTP is allowed only on this machine).",
-        "경로, 사용자 이름, 비밀번호가 없는 HTTPS 서버 주소를 입력해 주세요(HTTP는 이 컴퓨터에서만 허용됩니다).",
-      ),
+      error: "Use an HTTPS server URL without a path, username, or password (HTTP is allowed only on this machine).",
     };
   }
   return { origin: next.origin };
@@ -261,10 +257,7 @@ export function AccountSection({
               data-testid="account-session-expired-notice"
               className="mb-3 rounded-[10px] border border-status-warning-border bg-status-warning-container px-4 py-2.5 text-[12px] text-status-warning-on"
             >
-              {tr(
-                "Your account session expired. Sign in again to sync new machines across your devices.",
-                "계정 세션이 만료되었습니다. 기기 간에 새 컴퓨터를 동기화하려면 다시 로그인하세요.",
-              )}
+              Your account session expired. Sign in again to sync new machines across your devices.
             </div>
           ) : null}
           <AccountSignIn

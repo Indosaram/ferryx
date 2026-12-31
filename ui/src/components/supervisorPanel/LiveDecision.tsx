@@ -2,7 +2,6 @@ import { useMemo, useState, type ReactNode } from 'react';
 
 import { STALE_DECISION_MESSAGE, type PanelActions } from '../../lib/supervisorPanel/actions';
 import type { DecisionView } from '../../lib/supervisorPanel/model';
-import { tr } from '../../mail/app/i18n/language';
 import { useGraceAction } from './controls';
 import { DecisionCard } from './DecisionCard';
 
@@ -45,7 +44,7 @@ export function LiveDecision({
     const result = text === undefined ? await actions.answer(target, index) : await actions.reply!(target, text);
     setPending(false);
     if (!result.ok) {
-      setError(result.stale ? tr(STALE_DECISION_MESSAGE, '그 프롬프트가 바뀌어 답변을 보내지 않았습니다.') : result.message);
+      setError(result.stale ? STALE_DECISION_MESSAGE : result.message);
     }
   };
   const answer = (index: number, text?: string) => {

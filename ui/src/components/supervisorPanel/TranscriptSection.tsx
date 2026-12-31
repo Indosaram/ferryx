@@ -39,7 +39,7 @@ function Row({ message, touch, onOpenReport }: { message: TranscriptMessage; tou
       className={cn('flex flex-col gap-1 rounded-md px-2 py-1.5', owner && 'bg-muted/60')}
     >
       <span className="text-xs font-medium text-muted-foreground">
-        {owner ? tr('You', '나') : report ? tr('Supervisor report', '수퍼바이저 보고서') : tr('Supervisor', '수퍼바이저')}
+        {owner ? 'You' : report ? 'Supervisor report' : 'Supervisor'}
       </span>
       {excerpt ? (
         <>
@@ -77,7 +77,7 @@ export function TranscriptSection({ messages, touch, onExport, hideHeading, limi
     setStatus(
       result.ok
         ? { ok: true, text: result.summary }
-        : { ok: false, error: plainError(result.message, tr("Couldn't export the transcript.", '대화 기록을 내보내지 못했습니다.')) },
+        : { ok: false, error: plainError(result.message, "Couldn't export the transcript.") },
     );
   };
   return (
@@ -96,10 +96,7 @@ export function TranscriptSection({ messages, touch, onExport, hideHeading, limi
       </div>
       {messages.length > shown.length ? (
         <p className="text-muted-foreground">
-          {tr(
-            `Latest ${shown.length} of ${messages.length}. The export has all of them.`,
-            `전체 ${messages.length}개 중 최근 ${shown.length}개입니다. 내보내기에는 전체가 포함됩니다.`,
-          )}
+          {`Latest ${shown.length} of ${messages.length}. The export has all of them.`}
         </p>
       ) : null}
       <ol className={cn('flex flex-col gap-1.5', hideHeading && '-mx-2')}>

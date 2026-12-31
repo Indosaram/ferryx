@@ -32,7 +32,6 @@ import {
   type AgentDetection,
 } from "../../lib/tauri";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { localized, tr } from "../../mail/app/i18n/language";
 import { useModalDialog } from "../useModalDialog";
 import { Badge } from "../ui/badge";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -144,26 +143,17 @@ function AgentIcon({ name, className }: { name: string; className?: string }) {
       data-testid="settings-agent-icon"
       data-agent-name={name}
       className={`${className ?? ""} ${
-        isMonochromeAgentLogoByCommandName(name) ? "agent-tab-logo--monochrome" : ""
-      }`.trim()}
+        isMonochromeAgentLogoByCommandName(name) ? "agent-tab-logo--monochrome" : ""}`.trim()}
     />
   );
 }
 
-const VALIDATION_MESSAGES: Record<CustomAgentValidationError, string> = localized({
-  en: {
-    "empty-name": "Enter a name for the agent.",
-    "empty-command": "Enter the command Ferryx should run.",
-    "reserved-name": "That name is reserved for a built-in agent.",
-    "duplicate-name": "A custom agent with that name already exists.",
-  },
-  ko: {
-    "empty-name": "에이전트 이름을 입력해 주세요.",
-    "empty-command": "Ferryx가 실행할 명령을 입력해 주세요.",
-    "reserved-name": "기본 에이전트에 예약된 이름입니다.",
-    "duplicate-name": "같은 이름의 사용자 지정 에이전트가 이미 있습니다.",
-  },
-});
+const VALIDATION_MESSAGES: Record<CustomAgentValidationError, string> = {
+  "empty-name": "Enter a name for the agent.",
+  "empty-command": "Enter the command Ferryx should run.",
+  "reserved-name": "That name is reserved for a built-in agent.",
+  "duplicate-name": "A custom agent with that name already exists.",
+};
 
 type CustomAgentDraft = {
   name: string;
@@ -221,7 +211,7 @@ function CommandGuardRows({ active }: { active: boolean }) {
   const report = (err: unknown, lead: string) =>
     setProblem(
       ipcErrorCode(err) === DAEMON_UPGRADE_REQUIRED
-        ? tr("Available after Ferryx restarts", "Ferryx를 다시 시작한 뒤 사용할 수 있습니다.")
+        ? "Available after Ferryx restarts"
         : plainError(err, lead),
     );
 
@@ -235,7 +225,7 @@ function CommandGuardRows({ active }: { active: boolean }) {
         if (current) {
           report(
             err,
-            tr("Couldn't read the command guard settings.", "명령 보호 설정을 불러오지 못했습니다."),
+            "Couldn't read the command guard settings.",
           );
         }
       });
@@ -255,7 +245,7 @@ function CommandGuardRows({ active }: { active: boolean }) {
       setGuard(previous);
       report(
         err,
-        tr("Couldn't update the command guard settings.", "명령 보호 설정을 변경하지 못했습니다."),
+        "Couldn't update the command guard settings.",
       );
     } finally {
       setBusy(false);
@@ -396,7 +386,7 @@ export function AgentsSection() {
     } catch (err) {
       // Keep the last successful detection results when refresh fails.
       setDetectionError(
-        plainError(err, tr("Couldn't check installed agents.", "설치된 에이전트를 확인하지 못했습니다.")),
+        plainError(err, "Couldn't check installed agents."),
       );
     } finally {
       if (manual) setRefreshing(false);
@@ -421,10 +411,7 @@ export function AgentsSection() {
           setIntegrationError(
             plainError(
               err,
-              tr(
-                "Couldn't read agent state integration.",
-                "에이전트 상태 연동 설정을 불러오지 못했습니다.",
-              ),
+              "Couldn't read agent state integration.",
             ),
           );
         }
@@ -451,10 +438,7 @@ export function AgentsSection() {
         setIntegrationError(
           plainError(
             err,
-            tr(
-              "Couldn't update agent state integration.",
-              "에이전트 상태 연동 설정을 변경하지 못했습니다.",
-            ),
+            "Couldn't update agent state integration.",
           ),
         );
       }
@@ -475,7 +459,7 @@ export function AgentsSection() {
       setRemoveDialogOpen(false);
     } catch (err) {
       setRemoveError(
-        plainError(err, tr("Couldn't remove agent integration.", "에이전트 연동을 제거하지 못했습니다.")),
+        plainError(err, "Couldn't remove agent integration."),
       );
     } finally {
       setRemoveBusy(false);
@@ -706,8 +690,7 @@ export function AgentsSection() {
                       >
                         <ChevronDown
                           className={`size-3.5 text-muted-foreground transition-transform ${
-                            isExpanded ? "" : "-rotate-90"
-                          }`}
+                            isExpanded ? "" : "-rotate-90"}`}
                         />
                         <AgentIcon name={agent.command} className="size-4 shrink-0" />
                         <span>{displayName}</span>
@@ -767,8 +750,7 @@ export function AgentsSection() {
                     <label
                       htmlFor={`agent-enable-${agent.name}`}
                       className={`flex items-center gap-2 select-none ${
-                        agent.available ? "cursor-pointer" : "cursor-not-allowed opacity-60"
-                      }`}
+                        agent.available ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
                     >
                       <Switch
                         id={`agent-enable-${agent.name}`}
@@ -781,8 +763,7 @@ export function AgentsSection() {
                       />
                       <span
                         className={`text-[13px] ${
-                          agent.available ? "text-foreground" : "text-muted-foreground opacity-60"
-                        }`}
+                          agent.available ? "text-foreground" : "text-muted-foreground opacity-60"}`}
                       >
                         {agent.enabled ? "Enabled" : "Disabled"}
                       </span>

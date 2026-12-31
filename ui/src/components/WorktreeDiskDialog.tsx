@@ -34,7 +34,6 @@ import {
 } from "../lib/types";
 import { unmanagedWorktreeDeleteError } from "../lib/unmanagedWorktree";
 import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { Badge } from "./ui/badge";
 import { ErrorNote } from "./ui/ErrorNote";
 import { Progress } from "./ui/progress";
@@ -242,7 +241,7 @@ export function WorktreeDiskDialog({
         await resolvedServices.cancelScan(workspaceId, owned.scanId);
       } catch (cause) {
         if (mounted && current?.scanId === owned.scanId) {
-          setCancelError(plainError(cause, tr("Couldn't cancel the scan.", "스캔을 취소하지 못했습니다.")));
+          setCancelError(plainError(cause, "Couldn't cancel the scan."));
         } else {
           console.error("Failed to cancel worktree disk scan during teardown", cause);
         }
@@ -358,13 +357,10 @@ export function WorktreeDiskDialog({
   const isFailed = snapshot?.status === "failed" || error !== null;
   const scanPlainError: PlainError = scanError?.code === "UNSUPPORTED"
     ? {
-        text: tr(
-          "Disk scans are only available for local projects, not remote SSH workspaces.",
-          "디스크 스캔은 원격 SSH 워크스페이스가 아닌 로컬 프로젝트에서만 사용할 수 있습니다.",
-        ),
+        text: "Disk scans are only available for local projects, not remote SSH workspaces.",
         detail: errorDetail(scanError),
       }
-    : plainError(scanError, tr("Couldn't scan worktree disk usage.", "워크트리 디스크 사용량을 스캔하지 못했습니다."));
+    : plainError(scanError, "Couldn't scan worktree disk usage.");
   const isCancelled = snapshot?.status === "cancelled";
   const progressPercent =
     snapshot?.progress && snapshot.progress.totalWorktrees > 0
@@ -438,7 +434,7 @@ export function WorktreeDiskDialog({
                 <AlertCircle className="mt-0.5 size-4 shrink-0" />
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="font-semibold">
-                    {tr("Scan failed", "스캔에 실패했습니다")}
+                    Scan failed
                   </div>
                   <ErrorNote error={scanPlainError} className="text-[11px] leading-relaxed text-destructive/90" />
                 </div>
@@ -447,7 +443,7 @@ export function WorktreeDiskDialog({
                   onClick={() => void startScan(true)}
                   className="rounded-md bg-destructive/20 px-2.5 py-1 text-xs font-medium hover:bg-destructive/30"
                 >
-                  {tr("Retry", "다시 시도")}
+                  Retry
                 </button>
               </div>
             </div>
@@ -636,7 +632,7 @@ export function WorktreeDiskDialog({
                               <div className="mt-1 flex items-start gap-1 text-destructive">
                                 <AlertTriangle className="mt-0.5 size-3 shrink-0" />
                                 <ErrorNote
-                                  error={plainError(row.error, tr("Couldn't measure this worktree.", "이 워크트리의 크기를 확인하지 못했습니다."))}
+                                  error={plainError(row.error, "Couldn't measure this worktree.")}
                                   className="text-[11px]"
                                 />
                               </div>

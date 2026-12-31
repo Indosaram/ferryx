@@ -4,7 +4,6 @@ import { ErrorNote } from "../../ui/ErrorNote";
 import { SubsectionHeading } from "../primitives";
 import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
 import { extractVaultError, getVaultHolder, setVaultHolder, type VaultHolderStatus } from "../../../lib/vault";
-import { tr } from "../../../mail/app/i18n/language";
 
 /** Chooses which machine's vault the agents on this machine use. */
 export function VaultHolderBlock() {
@@ -23,7 +22,7 @@ export function VaultHolderBlock() {
           setError(
             holderError(
               failure,
-              tr("Couldn't load which computer's vault is used.", "사용 중인 보관함 컴퓨터 정보를 불러오지 못했습니다."),
+              "Couldn't load which computer's vault is used.",
             ),
           );
         }
@@ -42,7 +41,7 @@ export function VaultHolderBlock() {
         setError(
           holderError(
             failure,
-            tr("Couldn't change which computer's vault is used.", "사용할 보관함 컴퓨터를 변경하지 못했습니다."),
+            "Couldn't change which computer's vault is used.",
           ),
         ),
       )
@@ -89,12 +88,12 @@ function holderError(failure: unknown, lead: string): PlainError {
   switch (extractVaultError(failure).code) {
     case "BROKER_UNAVAILABLE":
       return {
-        text: tr("The vault service is not available right now.", "지금은 보관함 서비스를 사용할 수 없습니다."),
+        text: "The vault service is not available right now.",
         detail: errorDetail(failure),
       };
     case "VAULT_UNAVAILABLE":
       return {
-        text: tr("The vault needs the desktop app.", "보관함을 사용하려면 데스크톱 앱이 필요합니다."),
+        text: "The vault needs the desktop app.",
         detail: errorDetail(failure),
       };
     default:

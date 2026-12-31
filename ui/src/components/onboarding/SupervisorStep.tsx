@@ -17,7 +17,6 @@ import {
   type SetupStatus,
 } from "../../lib/supervisorSetup";
 import { errorDetail, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { memoryImportLabel } from "../supervisor/SupervisorSetupBanner";
 import { SetupChecklist } from "../supervisor/SetupChecklist";
 import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
@@ -132,15 +131,12 @@ export function SupervisorStep({ projects, onReady, chat }: SupervisorStepProps)
             <SupervisorReconnecting />
           ) : loadState === "unavailable" ? (
             <p className="text-[12px] text-muted-foreground">
-              {tr(
-                "This version of the background service does not report supervisor setup yet. You can set it up later from the Supervisor panel.",
-                "이 버전의 백그라운드 서비스에서는 아직 수퍼바이저 설정을 지원하지 않습니다. 나중에 수퍼바이저 패널에서 설정할 수 있습니다.",
-              )}
+              This version of the background service does not report supervisor setup yet. You can set it up later from the Supervisor panel.
             </p>
           ) : (
             <p className="flex items-center gap-2 text-[12px] text-muted-foreground">
               <Loader2 aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" />
-              {tr("Checking the supervisor...", "수퍼바이저를 확인하는 중…")}
+              Checking the supervisor...
             </p>
           )}
         </div>
@@ -165,10 +161,7 @@ export function SupervisorStep({ projects, onReady, chat }: SupervisorStepProps)
   return (
     <div data-testid="onboarding-supervisor" data-kind={status.nextAction} data-readiness={state} className="space-y-4">
       <p className="text-[13px] leading-relaxed text-foreground">
-        {tr(
-          "The supervisor takes requests from you (here, on your phone, or in a connected messenger), runs them in your projects, and asks you when something needs a decision. It never types while you do.",
-          "수퍼바이저는 여기나 휴대폰, 연결된 메신저에서 요청을 받아 프로젝트에서 실행하고 결정이 필요할 때 알려줍니다. 사용자가 입력하는 동안에는 절대 입력하지 않습니다.",
-        )}
+        The supervisor takes requests from you (here, on your phone, or in a connected messenger), runs them in your projects, and asks you when something needs a decision. It never types while you do.
       </p>
 
       {harness}
@@ -212,10 +205,7 @@ export function SupervisorStep({ projects, onReady, chat }: SupervisorStepProps)
                 onClick={() => void adopt()}
                 className="h-6 px-2 text-[11px]"
               >
-                {tr(
-                  `Adopt ${status.adoptable} earlier job${status.adoptable === 1 ? "" : "s"}`,
-                  `이전 작업 ${status.adoptable}개 가져오기`,
-                )}
+                {`Adopt ${status.adoptable} earlier job${status.adoptable === 1 ? "" : "s"}`}
               </Button>
             ) : null
           }
@@ -238,7 +228,7 @@ export function SupervisorStep({ projects, onReady, chat }: SupervisorStepProps)
           {projects.length > 0 ? (
             <div>
               <div className="mb-1 text-[11px] font-medium text-muted-foreground">
-                {tr("Projects it can work in", "작업할 수 있는 프로젝트")}
+                Projects it can work in
               </div>
               <WizardRowList className="max-h-40 overflow-y-auto">
                 {projects.map((project) => (
@@ -264,13 +254,13 @@ export function SupervisorStep({ projects, onReady, chat }: SupervisorStepProps)
             </div>
           ) : (
             <p className="text-[12px] text-muted-foreground">
-              {tr("No projects yet. Run setup again after adding a project.", "아직 프로젝트가 없습니다. 프로젝트를 추가한 뒤 설정을 다시 실행하세요.")}
+              No projects yet. Run setup again after adding a project.
             </p>
           )}
 
           <Button type="button" size="sm" data-testid="onboarding-supervisor-run" disabled={running} onClick={() => void turnOn()}>
             {running ? <Loader2 aria-hidden="true" className="animate-spin" /> : null}
-            {started ? tr("Finish setup", "설정 완료") : tr("Set up supervisor", "수퍼바이저 설정")}
+            {started ? "Finish setup" : "Set up supervisor"}
           </Button>
         </>
       ) : null}

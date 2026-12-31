@@ -27,7 +27,6 @@ import type { RemotePreviewOrigin } from "../lib/filePreviewTypes";
 import { findPreviewMatches, splitPreviewLines } from "../lib/previewMarkdown";
 import { isSupervisorConnectionFailure } from "../lib/supervisorConnection";
 import { plainError, type PlainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 
 const SLICE_STEP_BYTES = 256 * 1024;
 const FOLLOW_INTERVAL_MS = 2000;
@@ -120,11 +119,11 @@ export function FilePreviewLargeText({
             setPollWarning(null);
           } else {
             setReconnecting(false);
-            setPollWarning(plainError(err, tr("Live refresh paused.", "실시간 새로 고침이 일시 중지되었습니다.")));
+            setPollWarning(plainError(err, "Live refresh paused."));
           }
         } else {
           setReconnecting(false);
-          setError(plainError(err, tr("Couldn't load this part of the file.", "파일의 이 부분을 불러오지 못했습니다.")));
+          setError(plainError(err, "Couldn't load this part of the file."));
         }
       } finally {
         if (seq === seqRef.current) setLoading(false);

@@ -60,7 +60,6 @@ import {
 } from "../../../lib/tauri";
 import type { TerminalSession } from "../../../lib/types";
 import { plainError, type PlainError } from "../../../lib/userFacingError";
-import { tr } from "../../../mail/app/i18n/language";
 import { referenceDrafts } from "../../../remote/chat/referenceDraft";
 import type { BrowserStoreTab } from "../../../state/browserStore";
 import { ErrorNote } from "../../ui/ErrorNote";
@@ -569,7 +568,7 @@ export function MahoBrowserChatPanel({
       },
       (reason: unknown) => {
         if (cancelled) return;
-        setError(plainError(reason, tr("Couldn't start browser workspace chat.", "브라우저 워크스페이스 채팅을 시작하지 못했습니다.")));
+        setError(plainError(reason, "Couldn't start browser workspace chat."));
         setBooting(false);
       },
     );
@@ -599,7 +598,7 @@ export function MahoBrowserChatPanel({
       setActiveSessionId(next.id);
       setViewMode("chat");
     } catch (reason: unknown) {
-      setError(plainError(reason, tr("Couldn't start a new browser chat.", "새 브라우저 채팅을 시작하지 못했습니다.")));
+      setError(plainError(reason, "Couldn't start a new browser chat."));
     } finally {
       setSpawning(false);
     }
@@ -667,7 +666,7 @@ export function MahoBrowserChatPanel({
         if (controller.signal.aborted) return;
         const target = desktopChatTargetFor(activeSession, identity);
         if (target) referenceDrafts.set(target, instruction);
-        setError(plainError(reason, tr("Couldn't send your prompt to browser chat.", "브라우저 채팅에 프롬프트를 보내지 못했습니다.")));
+        setError(plainError(reason, "Couldn't send your prompt to browser chat."));
       }
       if (!controller.signal.aborted) {
         handledPendingIdRef.current = pendingPrompt.id;
@@ -677,7 +676,7 @@ export function MahoBrowserChatPanel({
 
     void deliver().catch((reason: unknown) => {
       if (controller.signal.aborted) return;
-      setError(plainError(reason, tr("Couldn't read the page context.", "페이지 컨텍스트를 불러오지 못했습니다.")));
+      setError(plainError(reason, "Couldn't read the page context."));
       handledPendingIdRef.current = pendingPrompt.id;
       callbacksRef.current.onPendingPromptHandled?.();
     });
@@ -711,7 +710,7 @@ export function MahoBrowserChatPanel({
         ).catch(() => undefined);
       }
     } catch (reason: unknown) {
-      setError(plainError(reason, tr("Couldn't attach the page context.", "페이지 컨텍스트를 첨부하지 못했습니다.")));
+      setError(plainError(reason, "Couldn't attach the page context."));
     } finally {
       setContextBusy(false);
     }
@@ -837,7 +836,7 @@ export function MahoBrowserChatPanel({
               onClick={() => setError(null)}
             >
               <X className="size-3" aria-hidden="true" />
-              <span>{tr("Dismiss", "닫기")}</span>
+              <span>Dismiss</span>
             </button>
           ) : (
             <button
@@ -846,7 +845,7 @@ export function MahoBrowserChatPanel({
               onClick={() => setBootAttempt((value) => value + 1)}
             >
               <RefreshCw className="size-3" aria-hidden="true" />
-              <span>{tr("Retry", "다시 시도")}</span>
+              <span>Retry</span>
             </button>
           )}
         </div>

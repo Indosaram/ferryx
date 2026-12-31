@@ -37,7 +37,6 @@ import { normalizeDesktopHistoryHit, normalizeHistoryQuery } from "../lib/histor
 import { toIpcError } from "../lib/tauri";
 import { type StructuredIpcError } from "../lib/types";
 import { errorDetail, plainError } from "../lib/userFacingError";
-import { tr } from "../mail/app/i18n/language";
 import { ErrorNote } from "./ui/ErrorNote";
 
 export type AgentHistoryServices = {
@@ -611,7 +610,7 @@ export function AgentHistoryDialog({
             ) : null}
             {rebuildError ? (
               <ErrorNote
-                error={plainError(rebuildError, tr("Couldn't rebuild the search index.", "검색 인덱스를 다시 만들지 못했습니다."))}
+                error={plainError(rebuildError, "Couldn't rebuild the search index.")}
                 className="mt-1 text-[11px]"
               />
             ) : null}
@@ -636,22 +635,19 @@ export function AgentHistoryDialog({
                   <div className="flex-1">
                     <div className="font-semibold">
                       {searchSourceChanged
-                        ? tr("History changed during the search", "검색하는 동안 기록이 바뀌었습니다")
-                        : tr("Search failed", "검색에 실패했습니다")}
+                        ? "History changed during the search"
+                        : "Search failed"}
                     </div>
                     <ErrorNote
                       error={
                         searchSourceChanged
                           ? {
-                              text: tr(
-                                "History changed while searching. Try searching again.",
-                                "검색하는 동안 기록이 바뀌었습니다. 다시 검색하세요.",
-                              ),
+                              text: "History changed while searching. Try searching again.",
                               detail: errorDetail(searchError),
                             }
                           : plainError(
                               searchError,
-                              tr("Couldn't search past conversations.", "이전 대화를 검색하지 못했습니다."),
+                              "Couldn't search past conversations.",
                             )
                       }
                       className="text-[11px] leading-relaxed text-destructive/90"
@@ -662,7 +658,7 @@ export function AgentHistoryDialog({
                         onClick={() => void handleSearch(true)}
                         className="mt-1.5 rounded-md border border-destructive/40 px-2 py-0.5 text-[11px] hover:bg-destructive/10"
                       >
-                        {tr("Search again", "다시 검색")}
+                        Search again
                       </button>
                     ) : null}
                   </div>
@@ -811,15 +807,12 @@ export function AgentHistoryDialog({
                           error={
                             messageSourceChanged
                               ? {
-                                  text: tr(
-                                    "This conversation changed on disk while it was being read.",
-                                    "읽는 동안 디스크에서 이 대화가 바뀌었습니다.",
-                                  ),
+                                  text: "This conversation changed on disk while it was being read.",
                                   detail: errorDetail(messageError),
                                 }
                               : plainError(
                                   messageError,
-                                  tr("Couldn't load this conversation.", "이 대화를 불러오지 못했습니다."),
+                                  "Couldn't load this conversation.",
                                 )
                           }
                           className="text-xs"
@@ -830,7 +823,7 @@ export function AgentHistoryDialog({
                             onClick={handleReloadConversation}
                             className="mt-1.5 rounded-md border border-destructive/40 px-2 py-0.5 text-[11px] hover:bg-destructive/10"
                           >
-                            {tr("Reload conversation", "대화 다시 불러오기")}
+                            Reload conversation
                           </button>
                         ) : null}
                       </div>

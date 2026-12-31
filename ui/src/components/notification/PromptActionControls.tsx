@@ -7,7 +7,6 @@ import type {
   RespondPromptAction,
 } from "../../lib/attentionTypes";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import { tr } from "../../mail/app/i18n/language";
 import { ErrorNote } from "../ui/ErrorNote";
 
 export type PromptActionRespondResult =
@@ -76,11 +75,11 @@ export function PromptActionControls({
         onSettled?.(episodeId, sessionId);
       } else if (result.error.reason === "invalidChoice") {
         setFeedbackError(
-          tr("That choice is not valid for this prompt.", "이 프롬프트에서는 선택할 수 없는 항목입니다."),
+          "That choice is not valid for this prompt.",
         );
       } else {
         setFeedbackError(
-          plainError(result.error, tr("Couldn't send your response.", "응답을 보내지 못했습니다.")),
+          plainError(result.error, "Couldn't send your response."),
         );
       }
     } catch (caught) {
@@ -89,7 +88,7 @@ export function PromptActionControls({
         onSettled?.(episodeId, sessionId);
       } else {
         setFeedbackError(
-          plainError(caught, tr("Couldn't send your response.", "응답을 보내지 못했습니다.")),
+          plainError(caught, "Couldn't send your response."),
         );
       }
     } finally {
