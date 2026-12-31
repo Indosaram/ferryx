@@ -27,9 +27,9 @@ impl std::fmt::Debug for HostWatchRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("HostWatchRequest")
-            .field("account_email", &self.account_email)
+            .field("account_email", &"<redacted>")
             .field("phone_account_id", &self.phone_account_id)
-            .field("mailbox_handle", &self.mailbox_handle)
+            .field("mailbox_handle", &"<redacted>")
             .field("relay_url", &self.relay_url)
             .field("capability", &"<redacted>")
             .finish()

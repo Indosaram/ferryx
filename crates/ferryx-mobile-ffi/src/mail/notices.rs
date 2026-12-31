@@ -20,13 +20,23 @@ pub(super) const OUTBOX_ID: &str = "mail-outbox-unsent";
 const DUE_SOON_MS: i64 = 60_000;
 
 /// One pending `confirm` send as the webview lists it.
-#[derive(Debug, Clone, PartialEq, Deserialize, uniffi::Record)]
+#[derive(Clone, PartialEq, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduledNotice {
     pub id: String,
     pub due_at_ms: i64,
     pub title: String,
     pub body: String,
+}
+
+impl std::fmt::Debug for ScheduledNotice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ScheduledNotice")
+            .field("id", &self.id)
+            .field("due_at_ms", &self.due_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, uniffi::Record)]
