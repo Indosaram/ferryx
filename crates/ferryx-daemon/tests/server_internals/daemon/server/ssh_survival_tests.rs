@@ -5,6 +5,58 @@ mod predecessor_retire_tests;
 #[path = "retained_recovery_tests.rs"]
 mod retained_recovery_tests;
 
+/// These fixtures issue requests on a connection whose peer PID is unresolvable, which the
+/// input fence maps to an agent device (todo 12). Seed the session's right with the device's
+/// first write so the writes the test drives afterwards are the holder's, and clear it again
+/// for the next test. `None` stands in for a session id; a non-holder's clear is a no-op.
+pub(super) struct FenceSeed;
+
+impl FenceSeed {
+    fn held_by_agent(session_id: &str) -> Self {
+        crate::daemon::input_fencing::input_fence().lock().takeover(
+            session_id,
+            &crate::daemon::input_fencing::InputDevice::Agent("unresolved-local".to_string()),
+        );
+        Self
+    }
+
+    fn free() -> Self {
+        Self
+    }
+}
+
+impl Drop for FenceSeed {
+    fn drop(&mut self) {
+        crate::daemon::input_fencing::input_fence()
+            .lock()
+            .release_device(&crate::daemon::input_fencing::InputDevice::Agent(
+                "unresolved-local".to_string(),
+            ));
+    }
+}
+
+/// Ends a pane the fixture spawned: the daemon that owns it ends it, and no death of it is
+/// announced while a later assertion still runs.
+async fn close_spawned(server: &DaemonServer, session_id: &str) {
+    server
+        .terminal_service()
+        .close_session(session_id)
+        .await
+        .unwrap_or_else(|error| panic!("close spawned pane {session_id}: {error}"));
+}
+
+/// Releases a restored remote session without touching the SSH inventory: the helper connection
+/// stays what the next test's restore can build on, and the pane's adopted watcher ends with it.
+async fn free_restored(server: &DaemonServer, session_id: &str) {
+    server
+        .terminal_service
+        .remote()
+        .close(session_id)
+        .await
+        .unwrap_or_else(|error| panic!("free restored session {session_id}: {error}"));
+    server.terminal_service.close_session(session_id).await.ok();
+}
+
 async fn settlement_stage(
     stages: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
     expected: &'static str,
@@ -1452,6 +1504,7 @@ async fn request_response(
 /// session as dead and respawn it; the query must be routed to the owning peer instead.
 #[tokio::test]
 async fn ssh_handover_remote_details_route_to_legacy_peer_instead_of_null() {
+    let _fence = FenceSeed::free();
     let dir = tempfile::tempdir().unwrap();
     let server = Arc::new(DaemonServer::new_with_paths(
         Some(dir.path().join("config")),
@@ -1489,6 +1542,7 @@ async fn ssh_handover_remote_details_route_to_legacy_peer_instead_of_null() {
 /// proxy outcome: a predecessor that predates `paired` would call it an older direct SSH session.
 #[tokio::test]
 async fn ssh_handover_paired_details_ask_the_peer_for_the_proxy_outcome() {
+    let _fence = FenceSeed::free();
     let dir = tempfile::tempdir().unwrap();
     let server = Arc::new(DaemonServer::new_with_paths(
         Some(dir.path().join("config")),
@@ -1534,6 +1588,7 @@ async fn ssh_handover_paired_details_ask_the_peer_for_the_proxy_outcome() {
 /// failure must surface as an error rather than an authoritative "session is gone".
 #[tokio::test]
 async fn ssh_handover_remote_details_fall_back_when_peer_lacks_session() {
+    let _fence = FenceSeed::free();
     let dir = tempfile::tempdir().unwrap();
     let server = Arc::new(DaemonServer::new_with_paths(
         Some(dir.path().join("config")),
@@ -1646,6 +1701,7 @@ async fn local_pty_is_not_routed_to_stale_legacy_peer() {
 /// runtime owns the session.
 #[tokio::test]
 async fn ssh_handover_retry_routes_to_owner_runtime() {
+    let _fence = FenceSeed::free();
     let dir = tempfile::tempdir().unwrap();
     let server = Arc::new(DaemonServer::new_with_paths(
         Some(dir.path().join("config")),
@@ -1682,6 +1738,8 @@ async fn ssh_handover_retry_routes_to_owner_runtime() {
         .remote()
         .restore(descriptor)
         .unwrap();
+    close_spawned(&server, "local-retry-session").await;
+    free_restored(&server, "local-retry-session").await;
     let reply = request_response(
         &server,
         serde_json::json!({"type":"retryRemoteSession","sessionId":"local-retry-session"}),
@@ -1706,6 +1764,7 @@ async fn ssh_handover_retry_routes_to_owner_runtime() {
 /// classify a peer response as "the session does not exist there either".
 #[tokio::test]
 async fn ssh_handover_remote_details_forward_unrelated_errors_verbatim() {
+    let _fence = FenceSeed::free();
     let dir = tempfile::tempdir().unwrap();
     let server = Arc::new(DaemonServer::new_with_paths(
         Some(dir.path().join("config")),
@@ -2005,6 +2064,7 @@ fn ssh_fixture_output(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_restores_no_controller()
 {
+    let _fence = FenceSeed::held_by_agent("retained-ssh");
     let dir = tempfile::tempdir().unwrap();
     // dir stands in for the daemon runtime directory that holds the legacy handover sockets;
     // LegacyPeer only connects to a socket in a 0700 directory (validate_runtime_socket_path).

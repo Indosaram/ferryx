@@ -303,6 +303,24 @@ impl ScrollbackStore {
     }
 }
 
+/// One process owns the logs of a directory: the daemon that first claimed it. Test fixtures run
+/// several daemons over one state directory in a single process; without the claim a second
+/// owner's `open` would scan and write the first one's logs, and panes would read a log the
+/// other daemon's writer sees as its own.
+static CLAIMED_DIRS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Takes ownership of `dir`'s logs for this process. `false` when another open store owns them.
+pub fn claim_dir(dir: &Path) -> bool {
+    CLAIMED_DIRS.lock().insert(dir.to_path_buf())
+}
+
+/// Hands `dir`'s logs back; the next claim opens them where this store left them. Never called
+/// while the owning store is still open: its writer thread would keep touching the files.
+pub fn release_dir(dir: &Path) {
+    CLAIMED_DIRS.lock().remove(dir);
+}
+
 /// A plain file name on every platform; session ids are UUIDs.
 fn names_a_directory(id: &str) -> bool {
     !id.is_empty()
@@ -1032,10 +1050,7 @@ fn load(dir: &Path, max_bytes: usize) -> Option<StoredHistory> {
         segments.push_front((index, segment));
     }
     let starts_late = segments.front().is_none_or(|(index, _)| *index > 0);
-    Some(assemble(
-        segments,
-        starts_late && output_bytes < max_bytes,
-    ))
+    Some(assemble(segments, starts_late && output_bytes < max_bytes))
 }
 
 /// Joins segments into one history, leaving out what a snapshot repeats.

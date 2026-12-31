@@ -2002,6 +2002,20 @@ impl PtyManager {
                                 m.finalize_natural_exit(&session_id).await;
                             });
                         }
+                        // An adopted child can outlive its watch on a host that never hands this
+                        // daemon a status for it: the exit was posted, the grace `try_wait`
+                        // allows for one has run out, and nothing further arrives. Left armed,
+                        // the session would outlive the child it adopted forever; its exit is
+                        // finalized as unknown, never a success.
+                        Ok(None)
+                            if exit_signalled.contains_key(&key) && session.is_adopted() =>
+                        {
+                            tearing_down.insert(key);
+                            let m = manager.clone();
+                            tokio::spawn(async move {
+                                m.finalize_natural_exit(&session_id).await;
+                            });
+                        }
                         // An exported session belongs to the successor: the predecessor's receiver
                         // going away must not end the child it handed over. A session handed back is
                         // re-checked when `resume_paused_readers` wakes the watcher.

@@ -2577,6 +2577,16 @@ impl PtySession {
         self.reaped.load(Ordering::Acquire)
     }
 
+    /// A child a predecessor daemon spawned: this daemon is not its parent and cannot reap it,
+    /// so its status comes from the kernel's exit report or not at all.
+    #[cfg(unix)]
+    pub(crate) fn is_adopted(&self) -> bool {
+        matches!(
+            self.child.lock().as_ref(),
+            Some(ProcessHandle::Adopted(_))
+        )
+    }
+
     pub fn is_reader_finished(&self) -> bool {
         self.reader_finished.load(Ordering::Acquire)
     }

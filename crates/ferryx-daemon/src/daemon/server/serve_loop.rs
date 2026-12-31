@@ -197,7 +197,11 @@ impl DaemonServer {
         }
         // Panes that end from here on are the shutdown's doing: their logs stay for the next start.
         if let Some(store) = self.terminal_service.output_hub().scrollback_store() {
-            let settled = ferryx_foundation::task::spawn_blocking(move || store.suspend(false));
+            let scrollback_dir = self.remote_sessions_path.with_file_name("scrollback");
+            let settled = ferryx_foundation::task::spawn_blocking(move || {
+                crate::terminal::scrollback_store::release_dir(&scrollback_dir);
+                store.suspend(false);
+            });
             if let Err(error) = settled.await {
                 tracing::warn!(%error, "Could not settle the scrollback logs while shutting down");
             }
@@ -1272,19 +1276,24 @@ impl DaemonServer {
 
         // The previous owner stopped writing before its locks were ours. Opened before the listeners
         // and the restores, which read what that daemon left. A pane without a log still works.
+        // The test-support constructor shares `remote_sessions_path` with a daemon that already
+        // holds these logs: `open` would take them over, so a second owner of the same path keeps
+        // none.
         let scrollback_dir = self.remote_sessions_path.with_file_name("scrollback");
-        let opened = ferryx_foundation::task::spawn_blocking(move || {
-            use crate::terminal::scrollback_store::{ScrollbackLimits, ScrollbackStore};
-            ScrollbackStore::open(&scrollback_dir, ScrollbackLimits::default())
-        })
-        .await;
-        match opened {
-            Ok(Ok(store)) => hub.install_scrollback(store),
-            Ok(Err(error)) => {
-                tracing::error!(%error, "scrollback will not survive a crash of this daemon")
-            }
-            Err(error) => {
-                tracing::error!(%error, "scrollback will not survive a crash of this daemon")
+        if crate::terminal::scrollback_store::claim_dir(&scrollback_dir) {
+            let opened = ferryx_foundation::task::spawn_blocking(move || {
+                use crate::terminal::scrollback_store::{ScrollbackLimits, ScrollbackStore};
+                ScrollbackStore::open(&scrollback_dir, ScrollbackLimits::default())
+            })
+            .await;
+            match opened {
+                Ok(Ok(store)) => hub.install_scrollback(store),
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "scrollback will not survive a crash of this daemon")
+                }
+                Err(error) => {
+                    tracing::error!(%error, "scrollback will not survive a crash of this daemon")
+                }
             }
         }
 
