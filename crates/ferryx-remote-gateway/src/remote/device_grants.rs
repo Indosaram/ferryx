@@ -80,7 +80,7 @@ pub const SESSION_OUT_OF_DEVICE_SCOPE: &str = "SESSION_OUT_OF_DEVICE_SCOPE";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantAction {
     /// Ask the owner to approve/grant this device (the device was never
-    /// granted, or does not hold the session it wants).
+    /// granted).
     Approve,
     /// Re-select a session inside the device's granted scope (the device holds
     /// a grant, but the requested session is outside it).
@@ -134,8 +134,8 @@ impl GrantRefusal {
     /// The action the client takes on this refusal.
     pub const fn action(self) -> GrantAction {
         match self {
-            Self::NoGrant | Self::SessionNotGranted => GrantAction::Approve,
-            Self::WorkspaceNotGranted => GrantAction::Reselect,
+            Self::NoGrant => GrantAction::Approve,
+            Self::WorkspaceNotGranted | Self::SessionNotGranted => GrantAction::Reselect,
         }
     }
 }
