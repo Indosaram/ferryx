@@ -887,8 +887,35 @@ impl Pair {
 
     /// A request on the owner's gateway, as a client connecting for the first time.
     pub async fn gateway(&self, path: &str) -> (u16, Value) {
+        self.gateway_as("token", path).await
+    }
+
+    /// The same request from a phone paired to mirror the owner's desktop.
+    pub async fn phone(&self, path: &str) -> (u16, Value) {
+        self.gateway_as("phone", path).await
+    }
+
+    /// The address of a phone's WebSocket at `target`, with the ticket the phone asks for first.
+    pub async fn phone_socket(&self, target: &str, query: &str) -> String {
         let port = *self.route.port.lock().unwrap();
-        let token = self.owner.ready()["token"].as_str().unwrap().to_string();
+        let answer: Value = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/api/v1/socket-ticket"))
+            .bearer_auth(self.owner.ready()["phone"].as_str().unwrap())
+            .json(&json!({ "target": target }))
+            .timeout(WAIT)
+            .send()
+            .await
+            .expect("ticket answer")
+            .json()
+            .await
+            .expect("a ticket");
+        let ticket = answer["ticket"].as_str().unwrap();
+        format!("ws://127.0.0.1:{port}{target}?{query}&ticket={ticket}")
+    }
+
+    async fn gateway_as(&self, device: &str, path: &str) -> (u16, Value) {
+        let port = *self.route.port.lock().unwrap();
+        let token = self.owner.ready()[device].as_str().unwrap().to_string();
         let answer = reqwest::Client::new()
             .get(format!("http://127.0.0.1:{port}{path}"))
             .bearer_auth(token)

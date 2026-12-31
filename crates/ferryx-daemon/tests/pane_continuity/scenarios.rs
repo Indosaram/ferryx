@@ -19,10 +19,10 @@ const WITHOUT_CONTINUITY_ENV: &str = "FERRYX_TEST_WITHOUT_PANE_CONTINUITY";
 const OPERATIONS: &str =
     include_str!("../../../../docs/evidence/paired-daemon/fixtures/revision-operations.json");
 
-struct Pane {
+pub struct Pane {
     leaf: String,
-    session: String,
-    conversation: Option<String>,
+    pub session: String,
+    pub conversation: Option<String>,
     /// The stub that started for this pane.
     pid: u64,
 }
@@ -59,7 +59,7 @@ fn spawn_request(pair: &Pair, startup: Value) -> Value {
         "startup": startup})
 }
 
-async fn spawn(pair: &Pair, leaf: &str, agent: Option<u32>) -> Pane {
+pub async fn spawn(pair: &Pair, leaf: &str, agent: Option<u32>) -> Pane {
     let conversation = agent.map(|index| pair.conversation(index));
     let request = match &conversation {
         Some(id) => {
@@ -120,7 +120,7 @@ async fn started(
 }
 
 /// The live stub of a pane: by conversation, which survives a restore, or by its own process.
-fn process(pair: &Pair, pane: &Pane) -> Stub {
+pub fn process(pair: &Pair, pane: &Pane) -> Stub {
     let all = pair.stubs.all();
     all.iter()
         .rev()
@@ -286,7 +286,7 @@ async fn viewer_layout(pair: &Pair, after: Option<u64>) -> (u64, Value) {
     )
 }
 
-fn find_object<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+pub fn find_object<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     match value {
         Value::Object(map) if map.contains_key(key) => Some(value),
         Value::Object(map) => map.values().find_map(|value| find_object(value, key)),
@@ -1363,7 +1363,7 @@ async fn device_pane(pair: &Pair) -> Pane {
     }
 }
 
-async fn attach(pair: &Pair, session: &str) -> String {
+pub async fn attach(pair: &Pair, session: &str) -> String {
     let row = session_row_until(pair, session, |_| true).await;
     pair.attach_on_viewer(&row["target"]).await
 }

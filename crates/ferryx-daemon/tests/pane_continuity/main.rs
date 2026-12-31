@@ -6,6 +6,7 @@
 mod batched_close_tests;
 mod harness;
 mod scenarios;
+mod shared_content;
 
 use std::io::{BufRead as _, Write as _};
 use std::sync::Arc;
@@ -39,6 +40,14 @@ fn daemon_child() {
             let (token, _) = state
                 .auth_manager
                 .exchange_pairing_code(&pin, "continuity-harness")
+                .unwrap();
+            let pin = state
+                .auth_manager
+                .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Mirror)
+                .unwrap();
+            let (phone, _) = state
+                .auth_manager
+                .exchange_pairing_code(&pin, "continuity-phone")
                 .unwrap();
             let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = gateway.local_addr().unwrap().port();
@@ -83,6 +92,7 @@ fn daemon_child() {
             let line = serde_json::json!({
                 "port": port,
                 "token": token,
+                "phone": phone,
                 "pairing": pairing,
                 "machineId": machine_id,
                 "socket": ferryx_foundation::runtime_paths::get_socket_path(),
@@ -131,6 +141,16 @@ fn stub_process() {
         let Ok(line) = line else { break };
         match line.split_once(' ') {
             Some(("exit", code)) => std::process::exit(code.parse().unwrap()),
+            Some(("lines", range)) => {
+                let (from, to) = range.split_once(' ').unwrap();
+                let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+                // The test runner's own output stands on this row.
+                writeln!(out).unwrap();
+                for line in from.parse().unwrap()..=to.parse().unwrap() {
+                    writeln!(out, "{}", shared_content::numbered(line)).unwrap();
+                }
+                out.flush().unwrap();
+            }
             Some(("osc", state)) => {
                 print!("\x1b]7501;state={state}\x1b\\");
                 std::io::stdout().flush().unwrap();
