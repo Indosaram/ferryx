@@ -1123,3 +1123,7 @@ impl AsyncWrite for DataChannelByteStream {
         Poll::Ready(Ok(()))
     }
 }
+
+#[cfg(test)]
+#[path = "webrtc_direct_tests.rs"]
+mod tests;

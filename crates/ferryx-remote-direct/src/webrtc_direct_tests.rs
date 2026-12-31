@@ -1,0 +1,234 @@
+use super::*;
+use std::net::Ipv4Addr;
+use str0m::RtcConfig;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const LIMIT: Duration = Duration::from_secs(120);
+/// How long consent outlives the last check a peer read: str0m trusts a check it received for 15 s,
+/// and [`ice_config`] gives up on its own checks after 2.5 s.
+const CONSENT_TIMEOUT: Duration = Duration::from_millis(17_500);
+/// What the host may hold for a session that reads nothing, before the peer is stopped.
+const STREAM_QUEUE_BYTES: usize = INBOUND_QUEUE * DATA_CHANNEL_CHUNK;
+
+fn ice_config() -> RtcConfig {
+    let mut config = Rtc::builder();
+    config.set_initial_stun_rto(Duration::from_millis(250));
+    config.set_max_stun_rto(Duration::from_millis(500));
+    config.set_max_stun_retransmits(5);
+    config
+}
+
+struct Link {
+    client: DataChannelByteStream,
+    client_driver: JoinSet<()>,
+    host: DataChannelByteStream,
+    host_driver: JoinSet<()>,
+}
+
+async fn loopback_socket(rtc: &mut Rtc) -> IceSocket {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let local = socket.local_addr().unwrap();
+    rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
+    IceSocket {
+        socket: Arc::new(socket),
+        local,
+    }
+}
+
+/// Two drivers joined by one DataChannel over real loopback UDP.
+async fn link() -> Link {
+    let mut client = ice_config().build(Instant::now());
+    let mut host = ice_config().build(Instant::now());
+    let client_socket = loopback_socket(&mut client).await;
+    let host_socket = loopback_socket(&mut host).await;
+    let mut changes = client.sdp_api();
+    changes.add_channel("ferryx".into());
+    let (offer, pending) = changes.apply().expect("an offer with a data channel");
+    let answer = host.sdp_api().accept_offer(offer).expect("offer accepted");
+    client
+        .sdp_api()
+        .accept_answer(pending, answer)
+        .expect("answer accepted");
+
+    let (mut client_driver, mut host_driver) = (JoinSet::new(), JoinSet::new());
+    let client = start_driver(
+        &mut client_driver,
+        client,
+        vec![client_socket],
+        HashSet::new(),
+    );
+    let host = start_driver(&mut host_driver, host, vec![host_socket], HashSet::new());
+    let (client, host) = tokio::time::timeout(LIMIT, async { tokio::join!(client, host) })
+        .await
+        .expect("the channel opens in time");
+    Link {
+        client: client.expect("client channel"),
+        client_driver,
+        host: host.expect("host channel"),
+        host_driver,
+    }
+}
+
+/// Bytes whose value depends on their position, so loss, repetition and reordering all show.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len as u32)
+        .map(|index| (index.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect()
+}
+
+/// Writes `data` in session-sized pieces, publishing how much the stream has taken.
+async fn write_counted(
+    stream: &mut (impl AsyncWrite + Unpin),
+    data: &[u8],
+    written: &watch::Sender<usize>,
+) -> io::Result<()> {
+    for piece in data.chunks(DATA_CHANNEL_CHUNK) {
+        stream.write_all(piece).await?;
+        written.send_modify(|written| *written += piece.len());
+    }
+    Ok(())
+}
+
+/// A session that reads nothing for longer than the consent timeout keeps its link, holds a bounded number
+/// of bytes, and still gets every byte in order afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_reader_keeps_the_link_and_every_byte() {
+    const TOTAL: usize = 8 * 1024 * 1024;
+    let Link {
+        mut client,
+        mut client_driver,
+        mut host,
+        mut host_driver,
+    } = link().await;
+    let data = Arc::new(pattern(TOTAL));
+    let (written_tx, written) = watch::channel(0);
+    let sent = Arc::clone(&data);
+    let writer = tokio::spawn(async move {
+        write_counted(&mut client, &sent, &written_tx)
+            .await
+            .map(|()| client)
+    });
+
+    // Consent expiry is the behavior under test: a driver ends when its side finds the link dead.
+    let hold = CONSENT_TIMEOUT + Duration::from_secs(5);
+    let lost = tokio::time::timeout(hold, async {
+        tokio::select! {
+            _ = client_driver.join_next() => "peer",
+            _ = host_driver.join_next() => "host",
+        }
+    })
+    .await;
+    let taken = *written.borrow();
+    assert!(
+        lost.is_err(),
+        "{lost:?} lost the link behind a stalled reader after the peer sent {taken} bytes"
+    );
+    assert!(
+        taken > INBOUND_HIGH_WATER + STREAM_QUEUE_BYTES,
+        "the reader was held past the high-water mark: {taken}"
+    );
+    assert!(
+        taken < TOTAL / 2,
+        "the host stops the peer instead of holding everything: {taken}"
+    );
+
+    let mut received = vec![0; TOTAL];
+    tokio::time::timeout(LIMIT, host.read_exact(&mut received))
+        .await
+        .expect("the transfer resumes")
+        .expect("the stream is intact");
+    assert!(received == *data, "bytes arrived out of order or damaged");
+    writer.await.unwrap().expect("every write succeeded");
+}
+
+/// The peer sends 10 MB without waiting for the echo, and the session starts late and reads in
+/// small pieces. It must write before it can read again, so the acknowledgements for its echo have
+/// to arrive while its own input is held back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_duplex_echo_survives_a_slow_reader() {
+    const TOTAL: usize = 10 * 1024 * 1024;
+    let Link {
+        client,
+        client_driver: _client_driver,
+        mut host,
+        host_driver: _host_driver,
+    } = link().await;
+    let data = Arc::new(pattern(TOTAL));
+    let (written_tx, mut written) = watch::channel(0);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+
+    let echo = tokio::spawn(async move {
+        written
+            .wait_for(|written| *written > INBOUND_HIGH_WATER + STREAM_QUEUE_BYTES)
+            .await
+            .expect("the writer runs");
+        let mut piece = [0; 4096];
+        let mut echoed = 0;
+        while echoed < TOTAL {
+            let len = host.read(&mut piece).await?;
+            if len == 0 {
+                break;
+            }
+            host.write_all(&piece[..len]).await?;
+            echoed += len;
+            tokio::task::yield_now().await;
+        }
+        io::Result::Ok((echoed, host))
+    });
+    let sent = Arc::clone(&data);
+    let writer = tokio::spawn(async move {
+        write_counted(&mut client_write, &sent, &written_tx)
+            .await
+            .map(|()| client_write)
+    });
+
+    let mut received = Vec::with_capacity(TOTAL);
+    let read = tokio::time::timeout(LIMIT, async {
+        let mut piece = vec![0; 64 * 1024];
+        while received.len() < TOTAL {
+            match client_read.read(&mut piece).await {
+                Ok(0) | Err(_) => break,
+                Ok(len) => received.extend_from_slice(&piece[..len]),
+            }
+        }
+    })
+    .await;
+    assert!(
+        read.is_ok() && received.len() == TOTAL,
+        "the echo stopped after {} of {TOTAL} bytes (timed out: {})",
+        received.len(),
+        read.is_err()
+    );
+    assert!(received == *data, "bytes came back out of order or damaged");
+    writer.await.unwrap().expect("every write succeeded");
+    assert_eq!(echo.await.unwrap().expect("echo").0, TOTAL);
+}
+
+/// Bytes the peer was told have arrived reach the session even when the peer closes before the
+/// session reads them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledged_bytes_survive_the_peers_close() {
+    const TOTAL: usize = STREAM_QUEUE_BYTES + INBOUND_HIGH_WATER / 2;
+    let Link {
+        mut client,
+        mut client_driver,
+        mut host,
+        mut host_driver,
+    } = link().await;
+    let data = pattern(TOTAL);
+    client.write_all(&data).await.unwrap();
+    client.shutdown().await.unwrap();
+    tokio::time::timeout(LIMIT, client_driver.join_next())
+        .await
+        .expect("the client closes once its bytes are acknowledged");
+    // The host's driver has to outlive the close for as long as bytes wait for the session.
+    let ended = tokio::time::timeout(Duration::from_millis(500), host_driver.join_next()).await;
+    assert!(ended.is_err(), "the driver dropped acknowledged bytes");
+
+    let mut received = Vec::new();
+    tokio::time::timeout(LIMIT, host.read_to_end(&mut received))
+        .await
+        .expect("the stream ends")
+        .unwrap();
+    assert!(received == data, "received {} of {TOTAL}", received.len());
+}
