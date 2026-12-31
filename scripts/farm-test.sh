@@ -118,7 +118,7 @@ infer_mode() {
                 ferryx-hub-chat|ferryx-hub-lanes|ferryx-hub-ops|ferryx-hub-policy|ferryx-hub-supervisor|\
                 ferryx-hub-core|ferryx-hub-engine|ferryx-hub-http|ferryx-hub-proto|ferryx-hub-sync|\
                 ferryx-hub-voice|ferryx-mail|ferryx-mail-core|ferryx-mail-proto|\
-                ferryx-notify|ferryx-paired-host|ferryx-power|ferryx-ptykeeper|ferryx-relay|\
+                ferryx-mobile-ffi|ferryx-notify|ferryx-paired-host|ferryx-power|ferryx-ptykeeper|ferryx-relay|\
                 ferryx-remote-chat|ferryx-remote-core|ferryx-remote-push|ferryx-terminal-types|\
                 ferryx-theme|fxsh|keyferryx|keyferryx-core|session-core) cm=pure-rust ;;
                 ferryx-agent-accounts|ferryx-agent-control|ferryx-browser-host|ferryx-cloud-host|\
