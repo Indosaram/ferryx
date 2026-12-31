@@ -1,8 +1,26 @@
-import { Copy, Search, ChevronDown, ChevronUp, Columns, FileText, Link2, List, Minus, Plus, WrapText } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import {
+  Braces,
+  CaseSensitive,
+  ChevronDown,
+  ChevronUp,
+  Columns,
+  Copy,
+  FileText,
+  Hash,
+  Link2,
+  List,
+  Minus,
+  Plus,
+  Radio,
+  Regex,
+  Search,
+  WrapText,
+} from "lucide-react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import type { Components } from "react-markdown";
 
+import { toast } from "./ui/sonner";
 import { cn } from "../lib/cn";
 import { copyTextToClipboard } from "../lib/clipboard";
 import {
@@ -13,13 +31,30 @@ import {
   classifyPreviewLink,
   clampPreviewTarget,
   findPreviewMatches,
+  isInvalidSearchRegex,
+  MAX_SEARCH_MATCHES,
   previewAnchorId,
   splitPreviewLines,
   type PreviewCaret,
   type PreviewMatch,
   type PreviewRejectionReason,
 } from "../lib/previewMarkdown";
+import type { ReadAsset } from "../lib/previewAssets";
 import { desktopAssetReader } from "../lib/previewAssetsDesktop";
+import { DocumentImage, keepDocumentUrl, useAssetLoader } from "./preview/documentAssets";
+import { extractMarkdownHeadingIndex, type MarkdownHeadingIndex } from "../lib/markdownToc";
+import { useLineWindow } from "../lib/useLineWindow";
+import {
+  loadFilePreviewWordWrap,
+  loadMarkdownFontSize,
+  loadMarkdownWide,
+  saveFilePreviewWordWrap,
+  saveMarkdownFontSize,
+  saveMarkdownWide,
+} from "../lib/filePreviewReadingSettings";
+import { HEADING_CLASS } from "./markdown/documentComponents";
+import { MarkdownDocument } from "./markdown/MarkdownDocument";
+
 type PreviewHighlightModule = typeof import("../lib/previewHighlight");
 
 let previewHighlightModule: PreviewHighlightModule | undefined;
@@ -39,19 +74,6 @@ function loadPreviewHighlight(): Promise<PreviewHighlightModule | undefined> {
   );
   return previewHighlightLoad;
 }
-import { DocumentImage, keepDocumentUrl, useAssetLoader } from "./preview/documentAssets";
-import { extractMarkdownHeadingIndex, type MarkdownHeadingIndex } from "../lib/markdownToc";
-import { useLineWindow } from "../lib/useLineWindow";
-import {
-  loadFilePreviewWordWrap,
-  loadMarkdownFontSize,
-  loadMarkdownWide,
-  saveFilePreviewWordWrap,
-  saveMarkdownFontSize,
-  saveMarkdownWide,
-} from "../lib/filePreviewReadingSettings";
-import { HEADING_CLASS } from "./markdown/documentComponents";
-import { MarkdownDocument } from "./markdown/MarkdownDocument";
 
 const NO_MATCHES: readonly PreviewMatch[] = [];
 const EMPTY_HEADING_INDEX: MarkdownHeadingIndex = { headings: [], slugByLine: new Map() };
@@ -70,6 +92,10 @@ const INITIAL_HIGHLIGHT_WINDOW = 160;
 const MAX_HIGHLIGHT_BYTES = 512 * 1024;
 const MAX_HIGHLIGHT_LINES = 20000;
 
+const SOURCE_FONT_MIN = 10;
+const SOURCE_FONT_MAX = 22;
+const SOURCE_FONT_DEFAULT = 12;
+
 /** A scroll/selection target that waits until its line is mounted by the window. */
 type PendingReveal = { index: number; attempted: boolean };
 
@@ -84,14 +110,39 @@ function scrollToFragmentIn(host: HTMLElement | null, id: string): void {
   if (anchor instanceof HTMLElement) anchor.scrollIntoView({ block: "start" });
 }
 
+function isJsonFileName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.endsWith(".json") || lower.endsWith(".jsonc") || lower.endsWith(".webmanifest");
+}
+
+function tryPrettyJson(text: string): string | null {
+  try {
+    const parsed = JSON.parse(text);
+    const formatted = JSON.stringify(parsed, null, 2);
+    return formatted !== text ? formatted : null;
+  } catch {
+    return null;
+  }
+}
+
+export type ExtendedFilePreviewTextProps = FilePreviewTextProps & {
+  /** Path shown/copied when clicking a line number (`path:line`). */
+  readonly displayPath?: string;
+  /** Optional asset loader override (used for remote Markdown relative images). */
+  readonly readAsset?: ReadAsset;
+  /** Live log follow-tail state owned by FilePreviewPane. */
+  readonly following?: boolean;
+  readonly onToggleFollow?: () => void;
+};
+
 /**
- * Read-only text and Markdown renderer for the file-preview modal (plan task 3).
+ * Read-only text and Markdown renderer.
  *
- * Everything here is display-only: no textarea, no `contentEditable`, no editor
- * package. Markdown goes through the shared `MarkdownDocument` with raw HTML
- * literalized, so author markup is visible but inert.
- * Local images are read by the backend, which checks that the document references them; links
- * go through the capability the modal passes in, and unsafe schemes never reach the DOM.
+ * Display-only: no textarea, no `contentEditable`, no editor package.
+ * Preserves lazy/windowed syntax highlighting while supporting Cmd/Ctrl+F search in
+ * both source and rendered Markdown modes, case/regex toggles, Cmd/Ctrl+G Go to Line,
+ * line-number click to copy `path:line`, source & Markdown font size controls,
+ * JSON pretty print, Markdown TOC scroll-spy, remote relative asset loading, and Follow Tail.
  */
 export function FilePreviewText({
   payload,
@@ -100,13 +151,35 @@ export function FilePreviewText({
   sourceMode,
   onSourceModeChange,
   markdown,
-}: FilePreviewTextProps) {
-  const text = payload.text ?? "";
+  displayPath,
+  readAsset,
+  following,
+  onToggleFollow,
+}: ExtendedFilePreviewTextProps) {
+  const rawText = payload.text ?? "";
   const isMarkdown = payload.kind === "markdown";
   const showSource = !isMarkdown || sourceMode;
 
+  const [prettyJson, setPrettyJson] = useState(false);
+  const prettyJsonCandidate = useMemo(() => {
+    if (payload.kind !== "text" || !isJsonFileName(payload.displayName)) return null;
+    return tryPrettyJson(rawText);
+  }, [payload.kind, payload.displayName, rawText]);
+
+  const text = prettyJson && prettyJsonCandidate !== null ? prettyJsonCandidate : rawText;
+
   const lines = useMemo(() => splitPreviewLines(text), [text]);
-  const caret = useMemo(() => (target ? clampPreviewTarget(target, lines) : null), [target, lines]);
+  const [jumpTarget, setJumpTarget] = useState<{ line: number; col: number | null } | null>(null);
+  const effectiveTarget = jumpTarget ?? target;
+  const caret = useMemo(
+    () => (effectiveTarget ? clampPreviewTarget(effectiveTarget, lines) : null),
+    [effectiveTarget, lines],
+  );
+
+  // Clear ephemeral Go-to-Line jump when the underlying document or target changes.
+  useEffect(() => {
+    setJumpTarget(null);
+  }, [payload.handle, target?.line, target?.col]);
 
   const [highlighter, setHighlighter] = useState<PreviewHighlightModule | undefined>(
     () => previewHighlightModule,
@@ -127,17 +200,34 @@ export function FilePreviewText({
     if (payload.kind !== "text" || !highlighter) return null;
     return highlighter.languageForPath(payload.displayName);
   }, [payload.kind, payload.displayName, highlighter]);
+
   const [query, setQuery] = useState("");
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [useRegex, setUseRegex] = useState(false);
   const [requestedMatch, setRequestedMatch] = useState(0);
-  const matches = useMemo(() => findPreviewMatches(lines, query), [lines, query]);
-  const activeMatch = matches.length === 0 ? -1 : Math.min(requestedMatch, matches.length - 1);
+  const [gotoOpen, setGotoOpen] = useState(false);
+  const [gotoValue, setGotoValue] = useState("");
+  const [mdMatchCount, setMdMatchCount] = useState(0);
+  const [activeHeadingSlug, setActiveHeadingSlug] = useState<string | null>(null);
+
+  const invalidRegex = useMemo(() => isInvalidSearchRegex(query, useRegex), [query, useRegex]);
+  const matches = useMemo(
+    () => (showSource ? findPreviewMatches(lines, query, { caseSensitive, regex: useRegex }) : NO_MATCHES),
+    [showSource, lines, query, caseSensitive, useRegex],
+  );
+  const totalMatches = showSource ? matches.length : mdMatchCount;
+  const activeMatch = totalMatches === 0 ? -1 : Math.min(requestedMatch, totalMatches - 1);
 
   const sourceRef = useRef<HTMLDivElement | null>(null);
   const documentRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const gotoInputRef = useRef<HTMLInputElement | null>(null);
+  const mdMarksRef = useRef<HTMLElement[]>([]);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [wordWrap, setWordWrap] = useState<boolean>(() => loadFilePreviewWordWrap());
+  const [sourceFontSize, setSourceFontSize] = useState<number>(SOURCE_FONT_DEFAULT);
 
   const handleWordWrapToggle = useCallback(() => {
     setWordWrap((prev) => {
@@ -155,6 +245,10 @@ export function FilePreviewText({
     saveMarkdownFontSize(clamped);
   }, []);
 
+  const handleSourceFontSizeChange = useCallback((next: number) => {
+    setSourceFontSize(Math.max(SOURCE_FONT_MIN, Math.min(SOURCE_FONT_MAX, next)));
+  }, []);
+
   const [markdownWide, setMarkdownWide] = useState<boolean>(() => loadMarkdownWide());
 
   const handleWideToggle = useCallback(() => {
@@ -167,14 +261,14 @@ export function FilePreviewText({
 
   const [showToc, setShowToc] = useState<boolean>(false);
   const headingIndex = useMemo(
-    () => (isMarkdown ? extractMarkdownHeadingIndex(text) : EMPTY_HEADING_INDEX),
-    [isMarkdown, text],
+    () => (isMarkdown ? extractMarkdownHeadingIndex(rawText) : EMPTY_HEADING_INDEX),
+    [isMarkdown, rawText],
   );
   const headings = headingIndex.headings;
 
   useEffect(() => {
     setRequestedMatch(0);
-  }, [query, text]);
+  }, [query, text, caseSensitive, useRegex, showSource]);
 
   const lineWindow = useLineWindow({
     count: lines.length,
@@ -193,6 +287,7 @@ export function FilePreviewText({
     return `calc(${longest}ch + 3.25rem)`;
   }, [lines, windowed, wordWrap]);
   const { scrollRef: setWindowScroller, scrollToIndex, start: windowStart, end: windowEnd } = lineWindow;
+
   const highlightChunkStart = windowed ? Math.floor(windowStart / 64) * 64 : 0;
   const highlightChunkEnd = windowed ? Math.ceil(windowEnd / 64) * 64 : 0;
   const highlightedWindow = useMemo(() => {
@@ -203,7 +298,7 @@ export function FilePreviewText({
   const shouldDeferFullHighlight =
     !windowed &&
     highlightLanguage !== null &&
-    highlighter !== null &&
+    highlighter !== undefined &&
     text.length <= MAX_HIGHLIGHT_BYTES &&
     lines.length <= MAX_HIGHLIGHT_LINES &&
     (lines.length > ASYNC_HIGHLIGHT_LINE_THRESHOLD || text.length > ASYNC_HIGHLIGHT_BYTE_THRESHOLD);
@@ -215,7 +310,13 @@ export function FilePreviewText({
     readonly partialStart: number;
     readonly partial: readonly string[] | null;
   }>(() => {
-    if (windowed || !highlightLanguage || !highlighter || text.length > MAX_HIGHLIGHT_BYTES || lines.length > MAX_HIGHLIGHT_LINES) {
+    if (
+      windowed ||
+      !highlightLanguage ||
+      !highlighter ||
+      text.length > MAX_HIGHLIGHT_BYTES ||
+      lines.length > MAX_HIGHLIGHT_LINES
+    ) {
       return { full: null, partialStart: 0, partial: null };
     }
     if (!shouldDeferFullHighlight) {
@@ -260,6 +361,7 @@ export function FilePreviewText({
     asyncFullHighlight.language === highlightLanguage
       ? asyncFullHighlight.lines
       : null);
+
   const setSourceElement = useCallback(
     (element: HTMLDivElement | null) => {
       sourceRef.current = element;
@@ -292,15 +394,12 @@ export function FilePreviewText({
         line.scrollIntoView({ block: "center" });
         pendingCaret.current = null;
       } else if (windowed && !caretReveal.attempted) {
-        // Retried when the window moves (or the scroller attaches, which renews scrollToIndex).
         caretReveal.attempted = scrollToIndex(caretReveal.index);
       } else {
         pendingCaret.current = null;
       }
     }
 
-    // Selecting the active match is how "search" behaves here: it moves the
-    // browser selection over existing text and never rewrites the document.
     const matchReveal = pendingMatch.current;
     if (matchReveal) {
       const mark = host.querySelector(`[data-testid="file-preview-match-${matchReveal.index}"]`);
@@ -322,6 +421,173 @@ export function FilePreviewText({
       }
     }
   }, [activeMatch, caret, matches, showSource, windowed, windowStart, windowEnd, scrollToIndex]);
+
+  // Auto-scroll to bottom when live Follow Tail receives updated text.
+  useEffect(() => {
+    if (!following || !showSource) return;
+    const host = sourceRef.current;
+    if (host) {
+      host.scrollTop = host.scrollHeight;
+    }
+  }, [following, showSource, text]);
+
+  // In-document search highlighting for Rendered Markdown mode.
+  // Runs in `useLayoutEffect` (and renders `<PreviewMarkdownDocument>` under `key={rawText}`)
+  // so text-node restoration always precedes React DOM mutations; skips `<svg>`/`<style>`/`<script>`/`<math>`.
+  useLayoutEffect(() => {
+    const host = documentRef.current;
+    if (showSource || !host) {
+      mdMarksRef.current = [];
+      setMdMatchCount(0);
+      return;
+    }
+    const trimmed = query.trim();
+    if (!trimmed || invalidRegex) {
+      mdMarksRef.current = [];
+      setMdMatchCount(0);
+      return;
+    }
+
+    let regex: RegExp;
+    try {
+      const sourcePattern = useRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      regex = new RegExp(sourcePattern, caseSensitive ? "g" : "gi");
+    } catch {
+      mdMarksRef.current = [];
+      setMdMatchCount(0);
+      return;
+    }
+
+    const textNodes: Text[] = [];
+    const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT, {
+      acceptNode(candidate) {
+        const parent = candidate.parentElement;
+        if (!parent || parent.closest("svg, style, script, math, noscript, template")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return candidate.nodeValue && candidate.nodeValue.length > 0
+          ? NodeFilter.FILTER_ACCEPT
+          : NodeFilter.FILTER_SKIP;
+      },
+    });
+    let node = walker.nextNode();
+    while (node) {
+      if (node instanceof Text) {
+        textNodes.push(node);
+      }
+      node = walker.nextNode();
+    }
+
+    const createdMarks: HTMLElement[] = [];
+    const replacements: Array<{ parent: Node; original: Text; inserted: Node[] }> = [];
+
+    for (const textNode of textNodes) {
+      if (createdMarks.length >= MAX_SEARCH_MATCHES) break;
+      const value = textNode.nodeValue ?? "";
+      regex.lastIndex = 0;
+      const hits: Array<{ start: number; end: number }> = [];
+      let m: RegExpExecArray | null;
+      while ((m = regex.exec(value)) !== null && createdMarks.length + hits.length < MAX_SEARCH_MATCHES) {
+        if (m[0].length === 0) {
+          regex.lastIndex += 1;
+          if (regex.lastIndex > value.length) break;
+          continue;
+        }
+        hits.push({ start: m.index, end: m.index + m[0].length });
+      }
+      if (hits.length === 0) continue;
+      const parent = textNode.parentNode;
+      if (!parent) continue;
+
+      const frag = document.createDocumentFragment();
+      const inserted: Node[] = [];
+      let cursor = 0;
+      for (const hit of hits) {
+        if (hit.start > cursor) {
+          const before = document.createTextNode(value.slice(cursor, hit.start));
+          frag.appendChild(before);
+          inserted.push(before);
+        }
+        const mark = document.createElement("mark");
+        const idx = createdMarks.length;
+        mark.setAttribute("data-testid", `file-preview-md-match-${idx}`);
+        mark.className = "rounded-sm bg-status-warning/30 text-foreground";
+        mark.textContent = value.slice(hit.start, hit.end);
+        frag.appendChild(mark);
+        inserted.push(mark);
+        createdMarks.push(mark);
+        cursor = hit.end;
+      }
+      if (cursor < value.length) {
+        const after = document.createTextNode(value.slice(cursor));
+        frag.appendChild(after);
+        inserted.push(after);
+      }
+      parent.replaceChild(frag, textNode);
+      replacements.push({ parent, original: textNode, inserted });
+    }
+
+    mdMarksRef.current = createdMarks;
+    setMdMatchCount(createdMarks.length);
+
+    return () => {
+      // Restore original text nodes cleanly before React reconciles.
+      for (let i = replacements.length - 1; i >= 0; i -= 1) {
+        const { parent, original, inserted } = replacements[i]!;
+        const anchor = inserted.find((n) => n.parentNode === parent);
+        if (anchor) {
+          parent.insertBefore(original, anchor);
+        }
+        for (const n of inserted) {
+          if (n.parentNode === parent) parent.removeChild(n);
+        }
+      }
+      mdMarksRef.current = [];
+    };
+  }, [showSource, query, caseSensitive, useRegex, invalidRegex, rawText]);
+
+  // Highlight and scroll to the active match in Rendered Markdown mode.
+  useEffect(() => {
+    if (showSource) return;
+    const marks = mdMarksRef.current;
+    if (marks.length === 0) return;
+    marks.forEach((mark, idx) => {
+      mark.className =
+        idx === activeMatch
+          ? "rounded-sm bg-status-warning text-background"
+          : "rounded-sm bg-status-warning/30 text-foreground";
+    });
+    if (activeMatch >= 0 && marks[activeMatch]) {
+      marks[activeMatch]?.scrollIntoView?.({ block: "center" });
+    }
+  }, [showSource, activeMatch, mdMatchCount]);
+
+  // Markdown TOC active-heading scroll spy.
+  useEffect(() => {
+    if (showSource || !showToc || headings.length === 0) {
+      setActiveHeadingSlug(null);
+      return;
+    }
+    const host = documentRef.current;
+    if (!host) return;
+    const updateActive = () => {
+      const hostTop = host.getBoundingClientRect().top;
+      let currentSlug: string | null = headings[0]?.slug ?? null;
+      for (const h of headings) {
+        const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(h.slug) : h.slug;
+        const el = host.querySelector(`#${escaped}`);
+        if (el instanceof HTMLElement) {
+          if (el.getBoundingClientRect().top - hostTop <= 36) {
+            currentSlug = h.slug;
+          }
+        }
+      }
+      setActiveHeadingSlug(currentSlug);
+    };
+    updateActive();
+    host.addEventListener("scroll", updateActive, { passive: true });
+    return () => host.removeEventListener("scroll", updateActive);
+  }, [showSource, showToc, headings]);
 
   useEffect(
     () => () => {
@@ -345,75 +611,163 @@ export function FilePreviewText({
     }
   }, [onFailure, payload.displayName, text]);
 
+  const handleLineNumberClick = useCallback(
+    (lineNum: number) => {
+      const base = displayPath ?? payload.resolvedPath ?? payload.displayName;
+      const ref = `${base}:${lineNum}`;
+      void copyTextToClipboard(ref).then(
+        (ok) => {
+          if (ok) toast.success(`Copied ${ref}`);
+          else toast.error("Failed to copy line reference");
+        },
+        () => toast.error("Failed to copy line reference"),
+      );
+    },
+    [displayPath, payload.displayName, payload.resolvedPath],
+  );
+
   const { byLine: matchesByLine, firstIndexByLine } = useMemo(() => indexMatches(matches), [matches]);
 
   const stepMatch = useCallback(
     (direction: 1 | -1) =>
       setRequestedMatch((current) => {
-        if (matches.length === 0) return current;
-        const base = Math.min(current, matches.length - 1);
-        return (base + direction + matches.length) % matches.length;
+        if (totalMatches === 0) return current;
+        const base = Math.min(current, totalMatches - 1);
+        return (base + direction + totalMatches) % totalMatches;
       }),
-    [matches.length],
+    [totalMatches],
   );
 
+  const handleContainerKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey) {
+        const lower = event.key.toLowerCase();
+        if (lower === "f") {
+          event.preventDefault();
+          event.stopPropagation();
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+          return;
+        }
+        if (lower === "g" && showSource) {
+          event.preventDefault();
+          event.stopPropagation();
+          setGotoOpen(true);
+          requestAnimationFrame(() => {
+            gotoInputRef.current?.focus();
+            gotoInputRef.current?.select();
+          });
+        }
+      }
+    },
+    [showSource],
+  );
+
+  const commitGotoLine = useCallback(() => {
+    const parsed = parseInt(gotoValue.trim(), 10);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      setJumpTarget({ line: parsed, col: 1 });
+      setGotoOpen(false);
+      setGotoValue("");
+    }
+  }, [gotoValue]);
+
   return (
-    <div className="flex h-full min-h-0 flex-col bg-card text-foreground" data-testid="file-preview-text">
+    <div
+      className="flex h-full min-h-0 flex-col bg-card text-foreground"
+      data-testid="file-preview-text"
+      onKeyDown={handleContainerKeyDown}
+    >
       <div
         data-testid="file-preview-text-toolbar"
         data-print-hide=""
-        className="flex h-9 shrink-0 items-center gap-2 border-b border-worktree-sidebar-border px-2"
+        className="flex h-9 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-worktree-sidebar-border px-2"
       >
-        {showSource ? (
-          <div className="flex min-w-0 items-center gap-1">
-            <label className="flex h-7 min-w-0 items-center gap-1.5 rounded-md bg-background px-2 focus-within:ring-1 focus-within:ring-ring">
-              <Search aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="sr-only">Search document</span>
-              <input
-                type="search"
-                data-testid="file-preview-search-input"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+        <div className="flex min-w-0 items-center gap-1">
+          <label
+            className={cn(
+              "flex h-7 min-w-0 items-center gap-1.5 rounded-md bg-background px-2 focus-within:ring-1",
+              invalidRegex ? "ring-1 ring-destructive focus-within:ring-destructive" : "focus-within:ring-ring",
+            )}
+          >
+            <Search aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="sr-only">Search document</span>
+            <input
+              ref={searchInputRef}
+              type="search"
+              data-testid="file-preview-search-input"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
                   event.preventDefault();
-                  stepMatch(event.shiftKey ? -1 : 1);
-                }}
-                placeholder="Search"
-                className="h-6 w-32 min-w-0 bg-transparent text-[12px] text-foreground outline-none placeholder:text-muted-foreground"
-              />
-            </label>
-            {query.trim().length > 0 ? (
-              <>
-                <span
-                  data-testid="file-preview-search-status"
-                  aria-live="polite"
-                  className="whitespace-nowrap text-[11px] tabular-nums text-muted-foreground"
-                >
-                  {matches.length === 0 ? "No matches" : `${activeMatch + 1} of ${matches.length}`}
-                </span>
-                <ToolbarButton
-                  label="Previous match"
-                  testId="file-preview-search-previous"
-                  disabled={matches.length === 0}
-                  onClick={() => stepMatch(-1)}
-                >
-                  <ChevronUp aria-hidden className="size-3.5" />
-                </ToolbarButton>
-                <ToolbarButton
-                  label="Next match"
-                  testId="file-preview-search-next"
-                  disabled={matches.length === 0}
-                  onClick={() => stepMatch(1)}
-                >
-                  <ChevronDown aria-hidden className="size-3.5" />
-                </ToolbarButton>
-              </>
-            ) : null}
-          </div>
-        ) : (
-          <div className="flex min-w-0 items-center gap-1">
-            <span className="truncate text-[11px] text-muted-foreground mr-1">Rendered Markdown</span>
+                  event.stopPropagation();
+                  if (query) setQuery("");
+                  else event.currentTarget.blur();
+                  return;
+                }
+                if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+                event.preventDefault();
+                stepMatch(event.shiftKey ? -1 : 1);
+              }}
+              placeholder="Search"
+              className="h-6 w-28 min-w-0 bg-transparent text-[12px] text-foreground outline-none placeholder:text-muted-foreground sm:w-32"
+            />
+          </label>
+          <ToolbarButton
+            label="Match case"
+            testId="file-preview-search-case"
+            pressed={caseSensitive}
+            onClick={() => setCaseSensitive((v) => !v)}
+          >
+            <CaseSensitive aria-hidden className="size-3.5" />
+          </ToolbarButton>
+          <ToolbarButton
+            label="Use regular expression"
+            testId="file-preview-search-regex"
+            pressed={useRegex}
+            onClick={() => setUseRegex((v) => !v)}
+          >
+            <Regex aria-hidden className="size-3.5" />
+          </ToolbarButton>
+          {query.trim().length > 0 ? (
+            <>
+              <span
+                data-testid="file-preview-search-status"
+                aria-live="polite"
+                className={cn(
+                  "whitespace-nowrap text-[11px] tabular-nums",
+                  invalidRegex ? "text-destructive" : "text-muted-foreground",
+                )}
+              >
+                {invalidRegex
+                  ? "Invalid regex"
+                  : totalMatches === 0
+                    ? "No matches"
+                    : `${activeMatch + 1} of ${totalMatches}`}
+              </span>
+              <ToolbarButton
+                label="Previous match"
+                testId="file-preview-search-previous"
+                disabled={totalMatches === 0}
+                onClick={() => stepMatch(-1)}
+              >
+                <ChevronUp aria-hidden className="size-3.5" />
+              </ToolbarButton>
+              <ToolbarButton
+                label="Next match"
+                testId="file-preview-search-next"
+                disabled={totalMatches === 0}
+                onClick={() => stepMatch(1)}
+              >
+                <ChevronDown aria-hidden className="size-3.5" />
+              </ToolbarButton>
+            </>
+          ) : null}
+        </div>
+
+        {!showSource ? (
+          <div className="flex min-w-0 items-center gap-1 border-l border-border/60 pl-1.5">
             <ToolbarButton
               label="Table of contents"
               testId="file-preview-md-toc-toggle"
@@ -448,17 +802,108 @@ export function FilePreviewText({
               <Columns aria-hidden className="size-3.5" />
             </ToolbarButton>
           </div>
-        )}
+        ) : null}
 
-        <div className="ml-auto flex items-center gap-2">
-          {showSource ? (
-            <ToolbarButton
-              label="Toggle word wrap"
-              testId="file-preview-wrap-toggle"
-              pressed={effectiveWordWrap}
-              onClick={handleWordWrapToggle}
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {showSource && gotoOpen ? (
+            <form
+              className="flex items-center gap-1"
+              onSubmit={(event) => {
+                event.preventDefault();
+                commitGotoLine();
+              }}
             >
-              <WrapText aria-hidden className="size-3.5" />
+              <input
+                ref={gotoInputRef}
+                type="number"
+                min={1}
+                max={lines.length}
+                data-testid="file-preview-goto-input"
+                value={gotoValue}
+                onChange={(event) => setGotoValue(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setGotoOpen(false);
+                    setGotoValue("");
+                  }
+                }}
+                placeholder={`1..${lines.length}`}
+                aria-label="Go to line number"
+                className="h-6 w-20 rounded border border-border bg-background px-1.5 text-[11px] tabular-nums text-foreground outline-none focus:ring-1 focus:ring-ring"
+              />
+            </form>
+          ) : null}
+          {showSource ? (
+            <>
+              <ToolbarButton
+                label="Go to line (Cmd/Ctrl+G)"
+                testId="file-preview-goto-toggle"
+                pressed={gotoOpen}
+                onClick={() => {
+                  setGotoOpen((open) => {
+                    const next = !open;
+                    if (next) requestAnimationFrame(() => gotoInputRef.current?.focus());
+                    return next;
+                  });
+                }}
+              >
+                <Hash aria-hidden className="size-3.5" />
+              </ToolbarButton>
+              <ToolbarButton
+                label="Decrease code font size"
+                testId="file-preview-source-font-dec"
+                disabled={sourceFontSize <= SOURCE_FONT_MIN}
+                onClick={() => handleSourceFontSizeChange(sourceFontSize - 1)}
+              >
+                <Minus aria-hidden className="size-3" />
+              </ToolbarButton>
+              <span
+                data-testid="file-preview-source-font-size"
+                className="hidden sm:inline text-[11px] tabular-nums text-muted-foreground"
+              >
+                {sourceFontSize}px
+              </span>
+              <ToolbarButton
+                label="Increase code font size"
+                testId="file-preview-source-font-inc"
+                disabled={sourceFontSize >= SOURCE_FONT_MAX}
+                onClick={() => handleSourceFontSizeChange(sourceFontSize + 1)}
+              >
+                <Plus aria-hidden className="size-3" />
+              </ToolbarButton>
+              {prettyJsonCandidate !== null ? (
+                <ToolbarButton
+                  label={prettyJson ? "Show raw JSON" : "Pretty-print JSON"}
+                  testId="file-preview-json-pretty"
+                  pressed={prettyJson}
+                  onClick={() => setPrettyJson((v) => !v)}
+                  wide
+                >
+                  <Braces aria-hidden className="size-3.5" />
+                  {prettyJson ? "Raw JSON" : "Format"}
+                </ToolbarButton>
+              ) : null}
+              <ToolbarButton
+                label="Toggle word wrap"
+                testId="file-preview-wrap-toggle"
+                pressed={effectiveWordWrap}
+                onClick={handleWordWrapToggle}
+              >
+                <WrapText aria-hidden className="size-3.5" />
+              </ToolbarButton>
+            </>
+          ) : null}
+          {onToggleFollow && showSource ? (
+            <ToolbarButton
+              label={following ? "Stop following file changes" : "Follow file changes (tail)"}
+              testId="file-preview-follow-toggle"
+              pressed={Boolean(following)}
+              onClick={onToggleFollow}
+              wide
+            >
+              <Radio aria-hidden className={cn("size-3.5", following && "text-status-working animate-pulse")} />
+              Follow
             </ToolbarButton>
           ) : null}
           {showSource && caret ? (
@@ -515,11 +960,9 @@ export function FilePreviewText({
           aria-readonly="true"
           aria-label={`${payload.displayName} source`}
           tabIndex={0}
-          className="selectable min-h-0 flex-1 overflow-auto px-2 py-2 font-mono text-[12px] leading-5 focus-visible:outline-none"
+          style={{ fontSize: `${sourceFontSize}px` }}
+          className="selectable min-h-0 flex-1 overflow-auto px-2 py-2 font-mono leading-5 focus-visible:outline-none"
         >
-          {/* Small documents keep every line mounted; large ones mount only the window, with
-              spacers keeping the full scroll height. Memoized lines with stable props keep a
-              search keystroke from re-rendering lines whose matches did not change. */}
           <div ref={lineWindow.listRef} style={windowedMinWidth ? { minWidth: windowedMinWidth } : undefined}>
             {lineWindow.padTop > 0 ? (
               <div aria-hidden data-testid="file-preview-window-spacer-top" style={{ height: lineWindow.padTop }} />
@@ -550,6 +993,7 @@ export function FilePreviewText({
                   activeMatch={ownsActiveMatch ? activeMatch : -1}
                   matchOffset={matchOffset}
                   wordWrap={effectiveWordWrap}
+                  onCopyLineRef={handleLineNumberClick}
                 />
               );
             })}
@@ -582,12 +1026,17 @@ export function FilePreviewText({
                       key={`${heading.slug}-${index}`}
                       type="button"
                       data-testid={`file-preview-md-toc-item-${heading.slug}`}
+                      data-active={activeHeadingSlug === heading.slug ? "true" : undefined}
                       onClick={() => {
+                        setActiveHeadingSlug(heading.slug);
                         scrollToFragmentIn(documentRef.current, heading.slug);
                       }}
                       className={cn(
-                        "text-left text-muted-foreground hover:text-foreground hover:underline transition-colors truncate",
-                        heading.level === 1 && "font-medium text-foreground",
+                        "rounded px-1 py-0.5 text-left transition-colors truncate hover:text-foreground hover:underline",
+                        activeHeadingSlug === heading.slug
+                          ? "bg-accent font-medium text-foreground"
+                          : "text-muted-foreground",
+                        heading.level === 1 && "font-medium",
                         heading.level === 2 && "pl-3 text-[12px]",
                         heading.level === 3 && "pl-6 text-[11px]",
                       )}
@@ -609,13 +1058,16 @@ export function FilePreviewText({
               markdownWide ? "w-full" : "max-w-[72ch] mx-auto",
             )}
           >
-            <PreviewMarkdownDocument
-              source={text}
-              handle={payload.handle}
-              capability={markdown}
-              containerRef={documentRef}
-              slugByLine={headingIndex.slugByLine}
-            />
+            <div key={rawText}>
+              <PreviewMarkdownDocument
+                source={rawText}
+                handle={payload.handle}
+                readAsset={readAsset}
+                capability={markdown}
+                containerRef={documentRef}
+                slugByLine={headingIndex.slugByLine}
+              />
+            </div>
           </div>
         </div>
       )}
@@ -632,11 +1084,6 @@ function errorMessage(error: unknown): string {
   return "unknown error";
 }
 
-/**
- * R8: Linear document match indexing. Precomputes line buckets and the flat
- * index of the first match per line in a single O(matches) pass, eliminating
- * quadratic findIndex calls during line rendering.
- */
 function indexMatches(matches: readonly PreviewMatch[]): {
   byLine: Map<number, PreviewMatch[]>;
   firstIndexByLine: Map<number, number>;
@@ -663,7 +1110,6 @@ type ToolbarButtonProps = {
   children: ReactNode;
   disabled?: boolean;
   wide?: boolean;
-  /** Set for toggle buttons so assistive tech can read their on/off state. */
   pressed?: boolean;
 };
 
@@ -681,6 +1127,7 @@ function ToolbarButton({ label, testId, onClick, children, disabled, wide, press
         "inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md text-[11px] text-muted-foreground transition-colors",
         "hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
         "disabled:pointer-events-none disabled:opacity-40",
+        pressed && "bg-accent text-foreground",
         wide ? "px-2" : "w-7",
       )}
     >
@@ -698,12 +1145,9 @@ type SourceLineProps = {
   activeMatch: number;
   matchOffset: number;
   wordWrap: boolean;
+  onCopyLineRef: (lineNumber: number) => void;
 };
 
-/**
- * One document line: a fixed gutter number plus wrapped literal content. React
- * escapes the content, so `<script>` is text and can never become an element.
- */
 const SourceLine = memo(function SourceLine({
   line,
   highlightedHtml,
@@ -713,6 +1157,7 @@ const SourceLine = memo(function SourceLine({
   activeMatch,
   matchOffset,
   wordWrap,
+  onCopyLineRef,
 }: SourceLineProps) {
   const contentClass = cn(
     "min-w-0 flex-1",
@@ -729,13 +1174,13 @@ const SourceLine = memo(function SourceLine({
       <span
         data-testid={`file-preview-line-number-${number}`}
         aria-hidden
-        className="w-10 shrink-0 select-none text-right text-muted-foreground/70 tabular-nums"
+        title={`Click to copy line ${number} reference`}
+        onClick={() => onCopyLineRef(number)}
+        className="w-10 shrink-0 cursor-pointer select-none text-right text-muted-foreground/70 tabular-nums hover:text-foreground"
       >
         {number}
       </span>
       {matches.length > 0 ? (
-        // Only lines that contain a match drop the syntax highlight (the marks are spliced
-        // into the literal text); every other line keeps its highlightedHtml and props.
         <span className={contentClass}>
           {renderMatchSegments(line, matches, activeMatch, matchOffset, caret)}
         </span>
@@ -746,9 +1191,6 @@ const SourceLine = memo(function SourceLine({
           {line.slice(caret.offset)}
         </span>
       ) : highlightedHtml ? (
-        // Safe only because highlight.js escapes every source character (<, >, &, quotes)
-        // and highlightLines re-inserts nothing but its own <span class> tags; never feed
-        // unescaped text into this path.
         <span
           className={cn(contentClass, "hljs-line")}
           dangerouslySetInnerHTML={{ __html: highlightedHtml }}
@@ -772,7 +1214,6 @@ function CaretMarker({ caret }: { caret: PreviewCaret }) {
   );
 }
 
-/** Literal text for [start, end), with the caret marker spliced in when it falls inside. */
 function sliceWithCaret(
   line: string,
   start: number,
@@ -832,20 +1273,21 @@ function renderMatchSegments(
 type PreviewMarkdownDocumentProps = {
   source: string;
   handle: string;
+  readAsset?: ReadAsset;
   capability: FilePreviewMarkdownCapability | null;
   containerRef: { current: HTMLDivElement | null };
-  /** TOC slug per 1-based source line, so each heading's id never depends on render order. */
   slugByLine: ReadonlyMap<number, string>;
 };
 
 const PreviewMarkdownDocument = memo(function PreviewMarkdownDocument({
   source,
   handle,
+  readAsset: readAssetProp,
   capability,
   containerRef,
   slugByLine,
 }: PreviewMarkdownDocumentProps) {
-  const readAsset = useMemo(() => desktopAssetReader(handle), [handle]);
+  const readAsset = useMemo(() => readAssetProp ?? desktopAssetReader(handle), [readAssetProp, handle]);
   const assets = useAssetLoader(readAsset);
   const scrollToFragment = useCallback(
     (id: string) => scrollToFragmentIn(containerRef.current, id),
@@ -927,10 +1369,6 @@ type PreviewAnchorProps = {
   children?: ReactNode;
 };
 
-/**
- * Anchors are buttons, never `<a href>`: nothing in the preview is navigable,
- * so no middle click, drag or keyboard activation can move the WebView.
- */
 function PreviewAnchor({ href, capability, onFragment, children }: PreviewAnchorProps) {
   const link = useMemo(() => classifyPreviewLink(href), [href]);
   const linkClass =

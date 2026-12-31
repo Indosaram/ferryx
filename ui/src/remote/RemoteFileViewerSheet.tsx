@@ -538,9 +538,9 @@ function BinaryViewer({ file, generation, onReload }: { file: ViewerFile; genera
       ) : file.kind === "audio" ? (
         <FilePreviewAudio {...props} />
       ) : file.kind === "video" ? (
-        <FilePreviewVideo {...props} />
+        <FilePreviewVideo {...props} hideHeader />
       ) : (
-        <FilePreviewPdf {...props} />
+        <FilePreviewPdf {...props} interactive />
       )}
     </>
   );

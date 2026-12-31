@@ -7,7 +7,8 @@ export type NotebookCell = {
 
 export type NotebookOutput =
   | { kind: "text"; text: string }
-  | { kind: "image"; mime: "image/png" | "image/jpeg"; base64: string }
+  | { kind: "image"; mime: "image/png" | "image/jpeg" | "image/svg+xml"; base64: string }
+  | { kind: "html"; html: string }
   | { kind: "error"; name: string; message: string };
 
 export type ParsedNotebook = {
@@ -63,6 +64,34 @@ function parseDisplayOrExecuteOutput(raw: Record<string, unknown>): NotebookOutp
       mime: "image/jpeg",
       base64: jpegVal,
     };
+  }
+
+  if (dataRecord["image/svg+xml"] !== undefined) {
+    const svgRaw = normalizeSource(dataRecord["image/svg+xml"]).trim();
+    if (svgRaw.length > 0 && typeof btoa === "function") {
+      try {
+        const bytes = new TextEncoder().encode(svgRaw);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]!);
+        return {
+          kind: "image",
+          mime: "image/svg+xml",
+          base64: btoa(bin),
+        };
+      } catch {
+        // Fall through to text/plain or text/html.
+      }
+    }
+  }
+
+  if (dataRecord["text/html"] !== undefined) {
+    const htmlVal = normalizeSource(dataRecord["text/html"]).trim();
+    if (htmlVal.length > 0) {
+      return {
+        kind: "html",
+        html: htmlVal,
+      };
+    }
   }
 
   if (dataRecord["text/plain"] !== undefined) {

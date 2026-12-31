@@ -1,10 +1,16 @@
-import { useMemo } from "react";
+import { Check, ChevronDown, ChevronRight, Copy, Search } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { Components } from "react-markdown";
 
 import { openExternalUrl } from "../lib/browserTauri";
+import { copyTextToClipboard } from "../lib/clipboard";
+import { highlightLines } from "../lib/previewHighlight";
 import { parseNotebook, type NotebookCell, type NotebookOutput } from "../lib/ipynbParse";
 import { chatMarkdownUrlTransform } from "./markdown/chatComponents";
 import { MarkdownDocument } from "./markdown/MarkdownDocument";
+
+const LONG_OUTPUT_LINE_THRESHOLD = 20;
 
 function isHttpUrl(value: string): boolean {
   try {
@@ -16,13 +22,21 @@ function isHttpUrl(value: string): boolean {
 }
 
 /**
- * Notebook Markdown is file content, not app chrome: links are buttons (never
- * `<a href>`, which middle click / drag could still navigate the webview with) that
- * hand http(s) targets to the system browser; anything else is inert text. Images
- * render only inline data URIs. No typography plugin is installed, so elements get
- * explicit Tailwind classes instead of relying on `prose`. Every color is a semantic
- * theme token so notebooks follow Light, Dark and custom themes like the rest of the app.
+ * Strips script elements as defense-in-depth before wrapping notebook HTML output
+ * inside an opaque-origin `sandbox=""` iframe (no scripts, no same-origin, never
+ * mounted into the host DOM).
  */
+function buildSandboxedOutputDoc(rawHtml: string): string {
+  const inert = rawHtml.replace(/<script\b[\s\S]*?<\/script>/gi, "");
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;"><style>
+    :root{color-scheme:light dark;}
+    body{margin:0;padding:8px;font:12px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:CanvasText;background:transparent;}
+    table{border-collapse:collapse;font-size:12px;width:auto;max-width:100%;}
+    th,td{border:1px solid color-mix(in srgb, currentColor 25%, transparent);padding:4px 8px;text-align:left;}
+    th{background:color-mix(in srgb, currentColor 10%, transparent);font-weight:600;}
+  </style></head><body>${inert}</body></html>`;
+}
+
 const NOTEBOOK_MARKDOWN_COMPONENTS: Components = {
   a: ({ href, children }) => {
     const target = typeof href === "string" ? href : "";
@@ -63,11 +77,29 @@ const NOTEBOOK_MARKDOWN_COMPONENTS: Components = {
 };
 
 function OutputItem({ output }: { output: NotebookOutput }) {
+  const [expanded, setExpanded] = useState(false);
+
   if (output.kind === "text") {
+    const lines = output.text.split(/\r\n|\r|\n/);
+    const isLong = lines.length > LONG_OUTPUT_LINE_THRESHOLD;
+    const displayed = isLong && !expanded ? lines.slice(0, LONG_OUTPUT_LINE_THRESHOLD).join("\n") : output.text;
     return (
-      <pre className="font-mono text-xs text-foreground bg-background p-2 rounded whitespace-pre-wrap overflow-x-auto">
-        {output.text}
-      </pre>
+      <div>
+        <pre className="font-mono text-xs text-foreground bg-background p-2 rounded whitespace-pre-wrap overflow-x-auto">
+          {displayed}
+        </pre>
+        {isLong ? (
+          <button
+            type="button"
+            data-testid="notebook-output-toggle"
+            onClick={() => setExpanded((v) => !v)}
+            className="mt-1 inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+          >
+            {expanded ? <ChevronDown className="size-3" aria-hidden /> : <ChevronRight className="size-3" aria-hidden />}
+            {expanded ? "Collapse output" : `Show all ${lines.length} lines`}
+          </button>
+        ) : null}
+      </div>
     );
   }
 
@@ -80,6 +112,19 @@ function OutputItem({ output }: { output: NotebookOutput }) {
           className="max-w-full h-auto rounded"
         />
       </div>
+    );
+  }
+
+  if (output.kind === "html") {
+    return (
+      <iframe
+        data-testid="notebook-output-html"
+        sandbox=""
+        title="Notebook HTML output"
+        srcDoc={buildSandboxedOutputDoc(output.html)}
+        referrerPolicy="no-referrer"
+        className="w-full min-h-[120px] max-h-[360px] rounded border border-border/60 bg-background"
+      />
     );
   }
 
@@ -105,7 +150,6 @@ function MarkdownCell({ cell }: { cell: NotebookCell }) {
       data-kind="markdown"
       className="max-w-none text-foreground leading-relaxed px-4 py-2"
     >
-      {/* The chat transform keeps the data: image sources the img override draws. */}
       <MarkdownDocument
         text={cell.source}
         components={NOTEBOOK_MARKDOWN_COMPONENTS}
@@ -115,22 +159,65 @@ function MarkdownCell({ cell }: { cell: NotebookCell }) {
   );
 }
 
-function CodeCell({ cell }: { cell: NotebookCell }) {
+function CodeCell({ cell, language }: { cell: NotebookCell; language: string }) {
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const executionLabel = cell.executionCount !== null ? `In [${cell.executionCount}]:` : "In [ ]:";
+  const normalizedLang = useMemo(
+    () => (language ? language.trim().toLowerCase().split(/\s+/)[0] || "python" : "python"),
+    [language],
+  );
+  const highlighted = useMemo(
+    () => highlightLines(cell.source, normalizedLang),
+    [cell.source, normalizedLang],
+  );
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  const handleCopy = useCallback(() => {
+    void copyTextToClipboard(cell.source).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+    });
+  }, [cell.source]);
 
   return (
     <div
       data-testid="notebook-cell"
       data-kind="code"
-      className="my-2 border border-border bg-card text-card-foreground rounded-md overflow-hidden"
+      className="group my-2 border border-border bg-card text-card-foreground rounded-md overflow-hidden"
     >
-      <div className="flex items-start text-xs font-mono">
+      <div className="relative flex items-start text-xs font-mono">
         <span className="w-16 flex-shrink-0 text-right pr-3 pt-2 text-muted-foreground select-none">
           {executionLabel}
         </span>
-        <pre className="flex-1 font-mono text-xs text-foreground p-2 overflow-x-auto whitespace-pre">
-          {cell.source}
-        </pre>
+        {highlighted ? (
+          <pre
+            className="flex-1 font-mono text-xs text-foreground p-2 pr-10 overflow-x-auto whitespace-pre hljs-line"
+            dangerouslySetInnerHTML={{ __html: highlighted.join("\n") }}
+          />
+        ) : (
+          <pre className="flex-1 font-mono text-xs text-foreground p-2 pr-10 overflow-x-auto whitespace-pre">
+            {cell.source}
+          </pre>
+        )}
+        <button
+          type="button"
+          data-testid="notebook-copy-cell"
+          aria-label="Copy cell code"
+          title="Copy cell code"
+          onClick={handleCopy}
+          className="absolute right-1.5 top-1.5 inline-flex size-6 items-center justify-center rounded border border-border/60 bg-background/80 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-accent hover:text-foreground"
+        >
+          {copied ? <Check className="size-3 text-status-success" aria-hidden /> : <Copy className="size-3" aria-hidden />}
+        </button>
       </div>
 
       {cell.outputs.length > 0 && (
@@ -158,8 +245,39 @@ function RawCell({ cell }: { cell: NotebookCell }) {
   );
 }
 
+function cellMatchesQuery(cell: NotebookCell, lowered: string): boolean {
+  if (cell.source.toLowerCase().includes(lowered)) return true;
+  return cell.outputs.some((out) => {
+    if (out.kind === "text") return out.text.toLowerCase().includes(lowered);
+    if (out.kind === "error") {
+      return out.name.toLowerCase().includes(lowered) || out.message.toLowerCase().includes(lowered);
+    }
+    if (out.kind === "html") return out.html.toLowerCase().includes(lowered);
+    return false;
+  });
+}
+
 export function FilePreviewNotebook({ text }: { text: string }) {
   const notebook = useMemo(() => parseNotebook(text), [text]);
+  const [query, setQuery] = useState("");
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  const visibleCells = useMemo(() => {
+    if (!notebook) return [];
+    const indexed = notebook.cells.map((cell, originalIndex) => ({ cell, originalIndex }));
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return indexed;
+    return indexed.filter(({ cell }) => cellMatchesQuery(cell, trimmed));
+  }, [notebook, query]);
+
+  const handleKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      event.stopPropagation();
+      searchRef.current?.focus();
+      searchRef.current?.select();
+    }
+  }, []);
 
   if (!notebook) {
     return (
@@ -173,18 +291,51 @@ export function FilePreviewNotebook({ text }: { text: string }) {
 
   return (
     <div
-      data-testid="file-preview-notebook"
-      className="selectable w-full h-full overflow-y-auto p-4 space-y-3 bg-background text-foreground"
+      className="flex h-full min-h-0 w-full flex-col bg-background text-foreground"
+      onKeyDown={handleKeyDown}
     >
-      {notebook.cells.map((cell, idx) => {
-        if (cell.kind === "markdown") {
-          return <MarkdownCell key={idx} cell={cell} />;
-        }
-        if (cell.kind === "code") {
-          return <CodeCell key={idx} cell={cell} />;
-        }
-        return <RawCell key={idx} cell={cell} />;
-      })}
+      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border bg-card px-2.5">
+        <label className="flex h-7 min-w-0 items-center gap-1.5 rounded-md bg-background px-2 focus-within:ring-1 focus-within:ring-ring">
+          <Search aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="sr-only">Search notebook cells</span>
+          <input
+            ref={searchRef}
+            type="search"
+            data-testid="file-preview-notebook-search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                if (query) setQuery("");
+                else event.currentTarget.blur();
+              }
+            }}
+            placeholder="Filter cells"
+            className="h-6 w-32 min-w-0 bg-transparent text-[12px] text-foreground outline-none placeholder:text-muted-foreground"
+          />
+        </label>
+        <span className="font-mono text-[11px] text-muted-foreground">
+          {query.trim()
+            ? `${visibleCells.length} / ${notebook.cells.length} cells`
+            : `${notebook.cells.length} cells`}
+          {notebook.language ? ` · ${notebook.language}` : ""}
+        </span>
+      </div>
+      <div
+        data-testid="file-preview-notebook"
+        className="selectable min-h-0 w-full flex-1 overflow-y-auto p-4 space-y-3 bg-background text-foreground"
+      >
+        {visibleCells.map(({ cell, originalIndex }) => {
+          if (cell.kind === "markdown") {
+            return <MarkdownCell key={originalIndex} cell={cell} />;
+          }
+          if (cell.kind === "code") {
+            return <CodeCell key={originalIndex} cell={cell} language={notebook.language} />;
+          }
+          return <RawCell key={originalIndex} cell={cell} />;
+        })}
+      </div>
     </div>
   );
 }

@@ -21,14 +21,18 @@ ferryx-daemon-client = { path = "../ferryx-daemon-client" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-terminal-types = { path = "../ferryx-terminal-types" }
 axum = { version = "0.8", features = ["ws"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 libc = "0.2"
 parking_lot = "0.12"
 rand = "0.8"
+roxmltree = "0.21"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+tar = { version = "0.4", default-features = false }
 tokio = { version = "1.53", features = ["full"] }
 tracing = "0.1"
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = [

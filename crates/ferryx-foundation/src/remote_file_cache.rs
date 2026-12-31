@@ -470,6 +470,27 @@ pub fn ensure_within_limit(len: usize, max: usize) -> Result<(), IpcError> {
     ensure_within_limit_u64(len as u64, max)
 }
 
+/// Quarantines `temp_path` and publishes it to the exact destination `target_path` chosen by the
+/// user via Save As (replacing an existing file at `target_path` when the user confirmed it).
+pub fn publish_download_temp_file_exact(
+    target_path: &Path,
+    temp_path: &Path,
+) -> Result<PathBuf, IpcError> {
+    let io = |message: String| IpcError::new(IpcErrorCode::IoError, message);
+    mark_downloaded(temp_path);
+    if let Some(parent) = target_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            let _ = std::fs::remove_file(temp_path);
+            return Err(io(format!("Failed to create destination directory: {e}")));
+        }
+    }
+    std::fs::rename(temp_path, target_path).map_err(|e| {
+        let _ = std::fs::remove_file(temp_path);
+        io(format!("Failed to save downloaded file: {e}"))
+    })?;
+    Ok(target_path.to_path_buf())
+}
+
 /// Overflow-safe `u64` limit check (prevents 32-bit `u64 as usize` truncation).
 pub fn ensure_within_limit_u64(len: u64, max: usize) -> Result<(), IpcError> {
     if len > max as u64 {
@@ -580,10 +601,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let target = remote_cache_path(dir.path(), "ws-1", "/remote/video.mp4");
         let (cache_tmp, mut cache_file) = open_cache_temp_file(&target).expect("open cache tmp");
-        cache_file.write_all(b"streamed-cache").expect("write cache");
+        cache_file
+            .write_all(b"streamed-cache")
+            .expect("write cache");
         drop(cache_file);
-        let published_cache =
-            publish_cache_temp_file(&target, &cache_tmp).expect("publish cache");
+        let published_cache = publish_cache_temp_file(&target, &cache_tmp).expect("publish cache");
         assert!(!cache_tmp.exists());
         assert_eq!(
             std::fs::read(&published_cache).expect("read cache"),
@@ -604,6 +626,21 @@ mod tests {
         assert_eq!(
             std::fs::read(&published_dl).expect("read dl"),
             b"streamed-download"
+        );
+
+        let exact_dest = dir.path().join("custom-save.bin");
+        std::fs::write(&exact_dest, b"old").expect("seed exact");
+        let (exact_tmp, mut exact_file) =
+            open_download_temp_file(dir.path()).expect("open exact tmp");
+        exact_file.write_all(b"new-exact").expect("write exact");
+        drop(exact_file);
+        let published_exact =
+            publish_download_temp_file_exact(&exact_dest, &exact_tmp).expect("publish exact");
+        assert_eq!(published_exact, exact_dest);
+        assert!(!exact_tmp.exists());
+        assert_eq!(
+            std::fs::read(&exact_dest).expect("read exact"),
+            b"new-exact"
         );
     }
 }

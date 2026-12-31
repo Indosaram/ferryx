@@ -122,7 +122,8 @@ describe("FilePreviewNotebook", () => {
     const cell = screen.getAllByTestId("notebook-cell").filter((el) => el.getAttribute("data-kind") === "code")[0];
     expect(cell).toHaveAttribute("data-kind", "code");
     expect(screen.getByText("In [42]:")).toBeInTheDocument();
-    expect(screen.getByText(/def foo\(\):/)).toBeInTheDocument();
+    expect(cell).toHaveTextContent(/def foo\(\):/);
+    expect(screen.getByTestId("notebook-copy-cell")).toBeInTheDocument();
   });
 
   it("renders image output with data URI", () => {

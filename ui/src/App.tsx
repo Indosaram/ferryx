@@ -7298,17 +7298,29 @@ function WorkspaceApp({
     (session: TerminalSession, leafId: string, path: string, line?: number) => {
       dropQueuedSelection();
       const backendSessionId = session.backendSessionId ?? "";
+      const workspaceId = session.workspaceId || activeProjectRef.current.workspaceId || null;
+      const isRemoteTarget = isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId);
       const source = {
         leafId,
         sessionId: session.id,
         backendSessionId,
-        workspaceId: session.workspaceId || activeProjectRef.current.workspaceId || null,
+        workspaceId,
       };
       const request = {
         path,
         backendSessionId,
         line: line ?? null,
         col: null,
+        ...(isRemoteTarget && workspaceId
+          ? {
+              remote: {
+                workspaceId,
+                path,
+                cwd: session.cwd || null,
+                sessionId: backendSessionId || null,
+              },
+            }
+          : {}),
       };
       openFilePreviewTab(source, previewRequestForSource(source, request));
     },
