@@ -547,6 +547,7 @@ vi.mock("./components/TerminalSplitView", () => {
       defaultAgentId,
       onReconnectAgentSession,
       onRestartPane,
+      onRatioSettled,
     }: {
       searchLeafId?: string | null;
       agents?: Array<{ name: string; command: string; args: string }>;
@@ -558,6 +559,7 @@ vi.mock("./components/TerminalSplitView", () => {
       defaultAgentId?: string | null;
       onReconnectAgentSession: (sessionId: string) => Promise<void>;
       onRestartPane?: (sessionId: string) => Promise<void> | void;
+      onRatioSettled?: () => void;
     }) => {
       reconnectWiring.callback = onReconnectAgentSession;
       reconnectWiring.restartCallback = onRestartPane ?? null;
@@ -575,6 +577,9 @@ vi.mock("./components/TerminalSplitView", () => {
           </button>
           <button type="button" onClick={() => onAddBrowserTab?.()}>
             New browser tab
+          </button>
+          <button type="button" onClick={onRatioSettled}>
+            Let go of a divider
           </button>
           {agents?.map((agent) => (
             <button key={agent.name} type="button" onClick={() => onLaunchAgent?.(agent)}>
@@ -4613,6 +4618,26 @@ describe("App project workspace flow", () => {
         waits.mockRestore();
       }
       expect(native.saveSession.mock.lastCall?.[0].activeWorkspaceId).toBe("default");
+    });
+
+    it("leaves the last position of a divider to one save when it is let go", async () => {
+      const { flushCloseGuards } = await import("./lib/updater");
+      await startWithParked();
+      await act(async () => { await flushCloseGuards(); });
+      const { layout } = workspace.storeState;
+      layout.layoutsByTabId["tab-1"] = { ...layout.layoutsByTabId["tab-1"], root: {
+        type: "split", direction: "horizontal", ratio: 0.7, first: { type: "leaf", leafId: "leaf-1" }, second: { type: "leaf", leafId: "leaf-2" },
+      } };
+      native.saveSession.mockClear();
+      const waits = vi.spyOn(globalThis, "setTimeout");
+      try {
+        await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Let go of a divider" })); });
+        expect(waits.mock.calls.filter(([, ms]) => ms === 500)).toEqual([]);
+      } finally {
+        waits.mockRestore();
+      }
+      expect(native.saveSession).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(native.saveSession.mock.lastCall?.[0].workspaces.default.layout)).toContain('"ratio":0.7');
     });
 
     it("is written once more, not once per edit, for the edits made during a write", async () => {

@@ -1267,11 +1267,15 @@ impl DaemonServer {
                     workspace_id,
                     worktree_key,
                     base_revision,
+                    base_start_id,
                     tabs,
                 }) => match Box::pin(self.session_service.write_layout(
                     &workspace_id,
                     worktree_key.as_deref(),
-                    base_revision,
+                    crate::remote::machine_protocol::LayoutBase {
+                        revision: base_revision,
+                        start_id: base_start_id,
+                    },
                     tabs,
                 ))
                 .await

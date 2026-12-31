@@ -279,6 +279,11 @@ export function requestLayoutSave(workspaceId: string): void {
   saveLayout?.(workspaceId);
 }
 
+/** The end of a burst of edits, as when a divider is let go. */
+export function saveLayoutNow(workspaceId: string): void {
+  saveLayout?.(workspaceId, true);
+}
+
 /** How many of the sessions a document named are saved; those still shown are named again when read. */
 const MAX_SAVED_NAMES = 1_000;
 

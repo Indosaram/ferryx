@@ -105,6 +105,9 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_key: Option<String>,
         base_revision: u64,
+        /// The start of the document that revision is of (`SharedLayout::start_id`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_start_id: Option<String>,
         tabs: Vec<m::SharedTab>,
     },
     /// The host's view document for one workspace (`workspaceViewV1`): worktree order and pane
@@ -1231,6 +1234,7 @@ impl Operation {
                 workspace_id,
                 worktree_key,
                 base_revision,
+                base_start_id,
                 tabs,
             } => {
                 // The host answers a stale base with 409 + the stored document, which is the
@@ -1246,6 +1250,9 @@ impl Operation {
                 });
                 if let Some(key) = worktree_key {
                     body["worktreeKey"] = serde_json::Value::String(key.clone());
+                }
+                if let Some(start) = base_start_id {
+                    body["baseStartId"] = serde_json::Value::String(start.clone());
                 }
                 r.body = Some(
                     serde_json::to_vec(&body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,

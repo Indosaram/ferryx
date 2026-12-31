@@ -378,7 +378,7 @@ import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { useParkedLayoutSync } from "./state/useParkedLayoutSync";
 import { useUnsavedPanes } from "./state/useUnsavedPanes";
-import { captureLayoutRecords, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
+import { captureLayoutRecords, saveLayoutNow, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
 import { listPairedProjectWorktrees, readyPairedHost } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
@@ -2900,6 +2900,8 @@ function WorkspaceApp({
       for (const timer of waiting.values()) clearTimeout(timer);
     };
   }, [isPrimary, persistSession, stateRef]);
+
+  const saveSettledRatio = useCallback(() => saveLayoutNow(stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId), [stateRef]);
 
   // Layout sync: after a local layout change the host publishes it (300ms debounce) and every
   // window long-polls for remote changes. A remote document only reshapes this view.
@@ -9358,6 +9360,7 @@ function WorkspaceApp({
             onCloseBrowserSession={handleCloseBrowserSession}
             onSetRatio={setPaneRatio}
             onSetGroupRatio={setTabGroupRatio}
+            onRatioSettled={saveSettledRatio}
             onEqualizePaneRun={equalizePaneRun}
             onTogglePaneExpanded={handleTogglePaneExpanded}
             onEqualizeGroupRun={equalizeTabGroupRun}

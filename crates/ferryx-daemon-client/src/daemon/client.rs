@@ -5535,15 +5535,17 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
-        base_revision: u64,
+        base: impl Into<crate::remote::machine_protocol::LayoutBase>,
         tabs: Vec<crate::remote::machine_protocol::SharedTab>,
     ) -> Result<crate::remote::machine_protocol::LayoutPutOutcome, IpcError> {
+        let base = base.into();
         // One shot: an SSH project's write is answered only after its machine was asked.
         match self
             .send_request_one_shot(DaemonRequest::LayoutPut {
                 workspace_id: workspace_id.to_owned(),
                 worktree_key: worktree_key.map(str::to_owned),
-                base_revision,
+                base_revision: base.revision,
+                base_start_id: base.start_id,
                 tabs,
             })
             .await?

@@ -337,6 +337,8 @@ type TerminalSplitViewProps = {
   onCloseBrowserSession?: (browserId: string) => void;
   onSetRatio?: (tabId: string, path: string, ratio: number, options?: { isolated?: boolean; seam?: ResolvedSeam | null }) => void;
   onSetGroupRatio?: (path: string, ratio: number) => void;
+  /** A divider was let go, after its last ratio was set. */
+  onRatioSettled?: () => void;
   onEqualizeGroupRun?: (path: string) => void;
   onEqualizePaneRun?: (tabId: string, path: string) => void;
   onSwapPanes?: (tabId: string, sourceLeafId: string, targetLeafId: string) => void;
@@ -431,6 +433,7 @@ export function TerminalSplitView({
   onCloseBrowserSession,
   onSetRatio = NOOP,
   onSetGroupRatio = NOOP,
+  onRatioSettled,
   onEqualizeGroupRun = NOOP,
   onEqualizePaneRun = NOOP,
   onSwapPanes = NOOP,
@@ -479,7 +482,8 @@ export function TerminalSplitView({
   }, []);
   const handleResizeEnd = React.useCallback(() => {
     setResizingDirection(null);
-  }, []);
+    onRatioSettled?.();
+  }, [onRatioSettled]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, POINTER_SENSOR_OPTIONS),

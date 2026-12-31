@@ -8,7 +8,7 @@ use crate::paired_host::client::{
     ClientError, MachineClient, Operation, OperationRequest, OperationResponse, OperationResult,
 };
 use crate::remote::machine_protocol::{
-    Completeness, RemoteTerminalTarget, Session, SharedPane, SharedPaneDirection, SharedTab,
+    Completeness, LayoutBase, RemoteTerminalTarget, Session, SharedPane, SharedPaneDirection, SharedTab,
 };
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_foundation::scoped_contracts::Epoch;
@@ -652,7 +652,7 @@ impl DaemonSessionService {
                 let saved = Box::pin(self.write_layout(
                     workspace,
                     key.as_deref(),
-                    layout.revision,
+                    LayoutBase::from(&layout),
                     layout.tabs,
                 ))
                 .await;
@@ -720,6 +720,7 @@ impl DaemonSessionService {
                 workspace_id: row.workspace_id.clone(),
                 worktree_key,
                 base_revision: layout.revision,
+                base_start_id: layout.start_id,
                 tabs: layout.tabs,
             })
             .await;

@@ -2351,7 +2351,7 @@ export async function layoutGetCurrent(workspaceId: string, worktreeKey?: string
 }
 
 /**
- * Publishes a layout document against `baseRevision`. A stale base is not an error: the
+ * Publishes a layout document against `baseRevision` of the document started as `baseStartId`. A stale base is not an error: the
  * daemon answers with the current document and `conflict: true` so the caller can adopt it.
  */
 export async function layoutPut(
@@ -2359,11 +2359,13 @@ export async function layoutPut(
   baseRevision: number,
   tabs: SharedTab[],
   worktreeKey?: string,
+  baseStartId?: string,
 ): Promise<{ layout: SharedLayout; conflict: boolean }> {
   const raw = await invokeCommand<unknown>('cmd_layout_put', {
     workspaceId,
     ...(worktreeKey === undefined ? {} : { worktreeKey }),
     baseRevision,
+    ...(baseStartId === undefined ? {} : { baseStartId }),
     tabs,
   });
   const envelope = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;

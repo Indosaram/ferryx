@@ -1,6 +1,6 @@
 use super::workspace_service::DaemonWorkspaceService;
 use crate::remote::machine_protocol::{
-    drop_retired_shared_panes, SharedLayout, SharedPane, SharedTab,
+    drop_retired_shared_panes, LayoutBase, SharedLayout, SharedPane, SharedTab,
 };
 #[path = "predecessor_retire.rs"]
 pub mod predecessor_retire;
@@ -225,9 +225,27 @@ pub(super) fn eviction_for(
     })
 }
 
+fn new_layout_start() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// Puts `next` in place of the document at `position`, or appends it after `eviction`. Returns the
-/// evicted one.
+/// evicted one. A document this daemon starts gets its `start_id` here at the latest.
 pub(super) fn store_bucket(
+    file: &mut PaneLayouts,
+    position: Option<usize>,
+    mut next: SharedLayout,
+    eviction: Option<Eviction>,
+    recency: &LayoutRecency,
+) -> Option<LayoutKey> {
+    if position.is_none() {
+        next.start_id.get_or_insert_with(new_layout_start);
+    }
+    store_as_is(file, position, next, eviction, recency)
+}
+
+/// The same for a document that another daemon owns, which names its start itself.
+fn store_as_is(
     file: &mut PaneLayouts,
     position: Option<usize>,
     next: SharedLayout,
@@ -2169,7 +2187,7 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         &'a self,
         workspace_id: &'a str,
         worktree_key: Option<&'a str>,
-        base_revision: u64,
+        base: LayoutBase,
         tabs: Vec<crate::remote::machine_protocol::SharedTab>,
     ) -> futures_util::future::BoxFuture<
         'a,
@@ -2177,7 +2195,7 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
     > {
         Box::pin(
             self.0
-                .write_layout(workspace_id, worktree_key, base_revision, tabs),
+                .write_layout(workspace_id, worktree_key, base, tabs),
         )
     }
 
@@ -2397,7 +2415,7 @@ impl DaemonSessionService {
                 }
                 let eviction =
                     eviction_for(file, position, &store, &recency, &metadata, &terminals);
-                let evicted = store_bucket(file, position, layout, eviction, &recency);
+                let evicted = store_as_is(file, position, layout, eviction, &recency);
                 touch_layout(&recency, key.clone());
                 Ok((true, evicted))
             });
@@ -2415,7 +2433,7 @@ impl DaemonSessionService {
     }
 
     /// Stores `tabs` as revision `base_revision + 1` of the workspace-level document. A caller
-    /// whose base is stale receives the stored document instead, so it can rebase without a
+    /// whose base is stale, or of another start of the document, receives the stored document instead, so it can rebase without a
     /// second read.
     #[cfg(feature = "test-support")]
     pub async fn put_layout(
@@ -2435,9 +2453,10 @@ impl DaemonSessionService {
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
-        base_revision: u64,
+        base: impl Into<LayoutBase>,
         tabs: Vec<SharedTab>,
     ) -> Result<SharedLayout, LayoutPutError> {
+        let base = base.into();
         // A late open may rewrite the layouts, so the client sends its edit again afterwards.
         if self.recovery_unopened() {
             return Err(LayoutPutError::Unavailable);
@@ -2466,7 +2485,7 @@ impl DaemonSessionService {
                     }
                     None => SharedLayout::empty_for(&key.0, key.1.as_deref()),
                 };
-                if current.revision != base_revision {
+                if !base.is(&current) {
                     return Err(current);
                 }
                 // A client that has not seen a recovery still names the replaced ids.
@@ -2493,6 +2512,10 @@ impl DaemonSessionService {
                     workspace_id: key.0.clone(),
                     worktree_key: key.1.clone(),
                     revision: current.revision.saturating_add(1),
+                    start_id: match position {
+                        Some(_) => current.start_id,
+                        None => Some(new_layout_start()),
+                    },
                     tabs,
                 };
                 let eviction =

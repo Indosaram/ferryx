@@ -134,8 +134,8 @@ function layoutSyncHostTransport(workspaceId: string, worktreeKey?: string): Lay
       if (worktreeKey !== undefined && doc.worktreeKey !== undefined && doc.worktreeKey !== worktreeKey) return null;
       return hold(doc);
     },
-    put: async (baseRevision, tabs) => {
-      const result = await layoutPut(workspaceId, baseRevision, tabs, worktreeKey);
+    put: async (baseRevision, tabs, ...start) => {
+      const result = await layoutPut(workspaceId, baseRevision, tabs, worktreeKey, ...start);
       // Only a conflict answer replaces the document held here.
       if (result.conflict) hold(result.layout);
       return result;
@@ -153,7 +153,7 @@ function pairedTransport(
       const { layout } = await adapter.layoutGet(remoteWorkspaceId, afterRevision ?? undefined, worktreeKey);
       return layout;
     },
-    put: (baseRevision, tabs) => adapter.layoutPut(remoteWorkspaceId, baseRevision, tabs, worktreeKey),
+    put: (baseRevision, tabs, ...start) => adapter.layoutPut(remoteWorkspaceId, baseRevision, tabs, worktreeKey, ...start),
   };
 }
 
@@ -417,13 +417,17 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
   let listedEpoch: string | null = null;
   let daemonEpoch: string | null = null;
   let isAnswered = false;
+  /** Of the daemon that gave the document the loop holds; what is saved beside that document. */
+  let knownEpoch: string | null = null;
   /** The document of which a save was asked for. */
   let saved: SharedLayout | null = null;
   const noteEpochs = (epochs: (string | null | undefined)[]) => {
     if (parked) return;
     listedEpoch = epochOf(epochs);
     // The first document is asked for before the first list.
-    if (isAnswered) daemonEpoch ??= listedEpoch;
+    if (!isAnswered) return;
+    daemonEpoch ??= listedEpoch;
+    knownEpoch ??= daemonEpoch;
   };
   const ownerEpochNow = async (): Promise<string | null> => {
     if (parked) return parked.ownerEpoch(true);
@@ -444,12 +448,15 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
       if (doc && doc.revision > 0) {
         daemonEpoch = listedEpoch;
         isAnswered = true;
+        // The same document from a daemon that took over with it.
+        const held = loop?.memory().known;
+        if (held && held.revision === doc.revision && held.startId === doc.startId && deepEqualJson(held.tabs, doc.tabs)) knownEpoch = daemonEpoch;
       }
       if (doc && afterRevision === null) await shellsOpened();
       return doc;
     },
-    put: async (baseRevision, tabs) => {
-      const result = await owner.put(baseRevision, tabs);
+    put: async (baseRevision, tabs, ...start) => {
+      const result = await owner.put(baseRevision, tabs, ...start);
       // `onPut` asks for that save.
       if (!result.conflict) saved = { ...result.layout, tabs };
       daemonEpoch = listedEpoch;
@@ -952,11 +959,11 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     const start = takeStart(held, wasAway);
     let hasLeft = false;
     let owesSave = false;
-    let knownEpoch = daemonEpoch;
+    knownEpoch = daemonEpoch;
     saved = held?.memory.known ?? null;
     const listWait = listWaitOf(documentId);
     const running: DocumentLoop = {
-      memory: () => ({ ...opened.memory(), unshown, daemonEpoch }),
+      memory: () => ({ ...opened.memory(), unshown, daemonEpoch: knownEpoch }),
       localChanged: () => opened.localChanged(),
       onSave: (saved) => {
         const layout = layoutIn(saved);
@@ -973,7 +980,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
         notePublished(workspaceId, wireKey ?? "", doc);
         knownEpoch = daemonEpoch;
         // A document the layout already equals changes nothing else that is saved.
-        if (doc.revision !== (saved?.revision ?? 0) || JSON.stringify(doc.tabs) !== JSON.stringify(saved?.tabs ?? [])) requestLayoutSave(workspaceId);
+        if (doc.revision !== (saved?.revision ?? 0) || doc.startId !== saved?.startId || JSON.stringify(doc.tabs) !== JSON.stringify(saved?.tabs ?? [])) requestLayoutSave(workspaceId);
         saved = doc;
       },
       onPut: () => {
@@ -1024,7 +1031,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
       ...(parked ? {
         isEvicted: async () => {
           listedEpoch = await parked.ownerEpoch(true);
-          return listedEpoch === null ? parked.wasGivenBack() : listedEpoch === daemonEpoch;
+          return listedEpoch === null ? parked.wasGivenBack() : listedEpoch === knownEpoch;
         },
       } : {}),
     });

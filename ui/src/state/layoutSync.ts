@@ -118,6 +118,11 @@ export type SharedLayout = {
    */
   worktreeKey?: string;
   revision: number;
+  /**
+   * New each time the owner starts a document it does not have, so that one begun again is told from
+   * the one it dropped or lost, whatever their revisions. An older daemon does not send it.
+   */
+  startId?: string;
   tabs: SharedTab[];
 };
 
@@ -1116,6 +1121,7 @@ export function decodeSharedLayout(value: unknown): SharedLayout {
     workspaceId,
     ...(worktreeKey ? { worktreeKey } : {}),
     revision: revision as number,
+    ...(typeof record.startId === "string" && record.startId ? { startId: record.startId } : {}),
     tabs,
   };
 }
@@ -1212,7 +1218,8 @@ const POLL_RETRY_MS = 1_000;
 /** Transport the loop drives: the Tauri commands for a host workspace, the paired adapter otherwise. */
 export type LayoutSyncTransport = {
   get: (afterRevision: number | null) => Promise<SharedLayout | null>;
-  put: (baseRevision: number, tabs: SharedTab[]) => Promise<{ layout: SharedLayout; conflict: boolean }>;
+  /** `baseStartId` for a document that names its start: one begun again can be at the same revision. */
+  put: (baseRevision: number, tabs: SharedTab[], baseStartId?: string) => Promise<{ layout: SharedLayout; conflict: boolean }>;
 };
 
 /**
@@ -1314,8 +1321,7 @@ export type LayoutSyncLoopOptions = {
    */
   isEvicted?: () => Promise<boolean>;
   /**
-   * Whether the owner still runs that gave the last document. A lower revision then starts a document
-   * it had dropped, from a window that knew the last one: what it lacks was closed.
+   * Whether the owner still runs that gave the last document (see `baseOf`).
    */
   isSameOwner?: () => Promise<boolean>;
   /** Since when an incomplete list holds back the first document; shared by the loops of the document. */
@@ -2372,12 +2378,29 @@ export function createLayoutSyncLoop({
     noteShown(lastMine);
   }
 
-  /** The part of the last document that `doc` can have changed. What an owner that lost documents lacks was not closed. */
-  function baseOf(doc: SharedLayout): SharedTab[] | null {
-    if (!known) return null;
-    const isContinued = doc.revision > known.revision
-      || (doc.revision === known.revision && isSameRevision(doc.tabs, known.tabs));
-    return isContinued ? known.tabs : heldBefore(doc.tabs, known.tabs);
+  /**
+   * The part of the last document that `doc` can have changed: what `doc` lacks of it was closed, and
+   * anything else is kept. The one rule for a document that is not simply the next revision:
+   *
+   * - `doc` continues the known one if it has the same start and no lower revision. An older daemon names
+   *   no start: then a higher revision continues it, and an equal one does if it says the same.
+   * - Otherwise the owner dropped or lost the known document, or went back to an older copy, and somebody
+   *   began it again. If the same daemon still runs and `doc` has a tab of the known one that a window made,
+   *   its writer knew that document, and what it left out was closed. An owner makes its own tabs
+   *   again by itself, so those say nothing.
+   * - In every other case nobody can tell a closed tab from a lost one, so nothing counts as closed: a
+   *   closed tab that returns can be closed again, a lost one is gone.
+   */
+  async function baseOf(doc: SharedLayout): Promise<SharedTab[] | null> {
+    const last = known;
+    if (!last) return null;
+    const isContinued = doc.startId
+      ? doc.startId === last.startId && doc.revision >= last.revision
+      : doc.revision > last.revision || (doc.revision === last.revision && isSameRevision(doc.tabs, last.tabs));
+    if (isContinued) return last.tabs;
+    const made = new Set(last.tabs.flatMap(({ id }) => (id.startsWith(OWNER_TAB_PREFIX) ? [] : [id])));
+    const isKnownToWriter = doc.tabs.some(({ id }) => made.has(id)) && await isSameOwner?.() === true;
+    return isKnownToWriter ? last.tabs : heldBefore(doc.tabs, last.tabs);
   }
 
   /** This window's own earlier write: what it showed then is what its edits since differ from. */
@@ -2637,8 +2660,8 @@ export function createLayoutSyncLoop({
    * `tabs` that a later document lacks was closed elsewhere, and what differs from `mine` is an edit
    * made since. The owner's own version of the document counts once it is shown, like any other.
    */
-  async function send(baseRevision: number, tabs: SharedTab[], mine: SharedTab[]) {
-    const { layout, conflict } = await transport.put(baseRevision, tabs);
+  async function send(base: SharedLayout | null, tabs: SharedTab[], mine: SharedTab[]) {
+    const { layout, conflict } = await transport.put(base?.revision ?? 0, tabs, ...(base?.startId ? [base.startId] : []));
     const sent = conflict ? sentAs(unanswered, layout) : undefined;
     if (sent) recordOwn(layout, sent);
     if (!conflict) {
@@ -2719,7 +2742,7 @@ export function createLayoutSyncLoop({
     // turn a pane the owner misses into a new one.
     doubt(merged, first, mine);
     remember({ revision: baseRevision + 1, tabs: canonicalJson(tabs), mine });
-    const sending = send(baseRevision, tabs, mine);
+    const sending = send(base, tabs, mine);
     putting = sending;
     let answer: Awaited<typeof sending>;
     try {
@@ -2745,7 +2768,9 @@ export function createLayoutSyncLoop({
         return;
       }
       // Another writer got there first: re-apply this window's changes onto its document.
-      const onto = await rebase(layout.tabs, baseOf(layout) ?? [], { check: true, seed: first, place, fromStart: baseRevision === 0 ? layout.revision : undefined });
+      const ontoBase = await baseOf(layout) ?? [];
+      if (stopped) return;
+      const onto = await rebase(layout.tabs, ontoBase, { check: true, seed: first, place, fromStart: baseRevision === 0 ? layout.revision : undefined });
       if (stopped) return;
       if (place && !onto?.owner?.complete) placeLater(PLACEMENT_RETRY_MS);
       const outcome = onto ? await show(layout, onto.merged, onto.mine, { check: true }) : "unshown";
@@ -2890,7 +2915,7 @@ export function createLayoutSyncLoop({
     // The daemon renames a leaf without a new revision once a forwarded session starts, and one that
     // lost its documents can be back at the revision held here with another one.
     if (known && doc.revision === known.revision && leafSessions(doc.tabs) === leafSessions(known.tabs)
-      && isSameRevision(doc.tabs, known.tabs)) return "same";
+      && doc.startId === known.startId && isSameRevision(doc.tabs, known.tabs)) return "same";
     // A put answered while this read was out: the read is no older than what was asked for but
     // older than what is held now, not a restarted owner. One that did restart answers the next
     // read, which asks past what it holds.
@@ -2916,10 +2941,10 @@ export function createLayoutSyncLoop({
       if (!isPaired || ownerSessions) pending = true;
       return "news";
     }
-    const isSame = known !== null && doc.revision < known.revision && await isSameOwner?.() === true;
+    const base = await baseOf(doc);
     if (stopped) return "unjudged";
     const seed = isPaired && known?.revision === 0 && ownerSessions !== undefined && canSeed?.() === true;
-    const rebased = await rebase(doc.tabs, isSame ? known?.tabs ?? null : baseOf(doc), { check: true, seed, later: !isPaired, fromStart: (known?.revision ?? 0) === 0 ? doc.revision : undefined });
+    const rebased = await rebase(doc.tabs, base, { check: true, seed, later: !isPaired, fromStart: (known?.revision ?? 0) === 0 ? doc.revision : undefined });
     if (stopped || !rebased) return "unjudged";
     const outcome = await show(doc, rebased.merged, rebased.mine, { check: true });
     if (stopped || outcome === "unshown") return "unjudged";

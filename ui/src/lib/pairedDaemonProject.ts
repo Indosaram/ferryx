@@ -38,7 +38,7 @@ export type PairedHostOperation =
   | { kind: "restorePane"; sessionId: string }
   | { kind: "operation"; requestId: string }
   | { kind: "layoutGet"; workspaceId: string; worktreeKey?: string; afterRevision?: number }
-  | { kind: "layoutPut"; workspaceId: string; worktreeKey?: string; baseRevision: number; tabs: unknown }
+  | { kind: "layoutPut"; workspaceId: string; worktreeKey?: string; baseRevision: number; baseStartId?: string; tabs: unknown }
   | { kind: "viewGet"; workspaceId: string; afterRevision?: number }
   | { kind: "viewPut"; workspaceId: string; baseRevision: number; worktreeOrder?: string[]; read: { leafId: string; episodeId: string }[] }
   | { kind: "browserSessions" } | { kind: "browserOpen"; url: string } | { kind: "browserClose"; browserId: string };
@@ -304,8 +304,8 @@ export function createPairedDaemonProjectAdapter(
       execute({ kind: "layoutGet", workspaceId, ...(worktreeKey === undefined ? {} : { worktreeKey }), ...(afterRevision === undefined ? {} : { afterRevision }) },
         (value, kind) => layoutDocument(value, kind)),
     /** Publishes against `baseRevision`; a stale base answers the current document as a conflict. */
-    layoutPut: (workspaceId: string, baseRevision: number, tabs: unknown, worktreeKey?: string) =>
-      execute({ kind: "layoutPut", workspaceId, ...(worktreeKey === undefined ? {} : { worktreeKey }), baseRevision, tabs },
+    layoutPut: (workspaceId: string, baseRevision: number, tabs: unknown, worktreeKey?: string, baseStartId?: string) =>
+      execute({ kind: "layoutPut", workspaceId, ...(worktreeKey === undefined ? {} : { worktreeKey }), baseRevision, ...(baseStartId === undefined ? {} : { baseStartId }), tabs },
         (value, kind) => layoutDocument(value, kind)),
     /** One workspace's worktree order and pane marks; `afterRevision` parks until it changes. */
     viewGet: (workspaceId: string, afterRevision?: number) =>
