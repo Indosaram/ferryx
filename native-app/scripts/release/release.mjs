@@ -10,7 +10,8 @@
 // The host is bb0cbcf0d1d3 for Android and maho-mac for iOS, or FERRYX_BUILD_ONLY_HOST. It must be a
 // relay line of the build-host roster. Exit status is that of scripts/build-remote.sh (3: busy).
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -23,6 +24,36 @@ export function relayHostId(roster, name) {
   const id = line?.[1] === "relay" ? /\/host\/([0-9a-f-]+)$/.exec(line[2])?.[1] : undefined;
   if (!id) throw new Error(`${name} is not a relay host of the build-host roster`);
   return id;
+}
+
+const CHUNK_MIB = 16;
+
+/**
+ * Copies the remote file in pieces, each retried until whole: the relay drops long streams. `exec`
+ * runs a script on the host and returns its standard output.
+ */
+export function fetchFile(exec, remoteFile, { chunkBytes = CHUNK_MIB * 1048576, attempts = 5 } = {}) {
+  const [size, digest] = exec(`wc -c < "${remoteFile}"; openssl dgst -sha256 -r "${remoteFile}"`).toString().trim().split(/\s+/);
+  const chunks = [];
+  for (let offset = 0; offset < Number(size); offset += chunkBytes) {
+    const expected = Math.min(chunkBytes, Number(size) - offset);
+    for (let attempt = 1; ; attempt++) {
+      let chunk;
+      try {
+        chunk = exec(`dd if="${remoteFile}" bs=${chunkBytes} skip=${offset / chunkBytes} count=1 2>/dev/null`);
+      } catch (error) {
+        if (attempt === attempts) throw error;
+      }
+      if (chunk?.length === expected) {
+        chunks.push(chunk);
+        break;
+      }
+      if (attempt === attempts) throw new Error(`${remoteFile}: piece at ${offset} never arrived whole`);
+    }
+  }
+  const content = Buffer.concat(chunks);
+  if (createHash("sha256").update(content).digest("hex") !== digest) throw new Error(`${remoteFile} arrived with another sha256`);
+  return content;
 }
 
 const quote = value => `'${String(value).replaceAll("'", `'\\''`)}'`;
@@ -87,21 +118,33 @@ function release() {
 
   if (run("git", ["push", "-q", "--force", "origin", `${commit}:refs/heads/${ref}`]) !== 0) return 1;
   const remote = script => ["exec", "--host", hostId, "-n", "--", "bash", "-c", script];
+  const exec = script => execFileSync("ferryx-cli", remote(script), { maxBuffer: 64 * 1048576, stdio: ["ignore", "pipe", "inherit"] });
+  const directory = `$HOME/code/ferryx-wt/${worktree}`;
+  // A build that could not be brought back stays on the host, to be fetched again.
+  let keep = false;
   try {
     const script = remoteScript({ platform, commit, ref, worktree, environment });
     const status = run(path.join(ROOT, "scripts/build-remote.sh"),
       [...(platform === "android" ? [] : ["--os", "darwin"]), `native-app-release-${platform}`, "--", "bash", "-c", script],
       { env: { ...process.env, FERRYX_BUILD_ONLY_HOST: host, FERRYX_NO_PREFLIGHT: "1" } });
     if (status !== 0) return status;
+    keep = true;
+    const archive = `${directory}/native-app/dist/${platform}.tar`;
+    exec(`tar -C "${directory}/native-app/dist/release/${platform}" -cf "${archive}" .`);
     mkdirSync(out, { recursive: true });
-    const fetch = `tar -C "$HOME/code/ferryx-wt/${worktree}/native-app/dist/release/${platform}" -cf - .`;
-    const fetched = run("bash", ["-c", 'set -o pipefail; ferryx-cli "${@:2}" | tar -xf - -C "$1"', "fetch", out, ...remote(fetch)]);
-    if (fetched !== 0) return fetched;
+    const local = path.join(out, "transfer.tar");
+    writeFileSync(local, fetchFile(exec, archive));
+    execFileSync("tar", ["-xf", local, "-C", out]);
+    rmSync(local);
+    keep = false;
     console.log(`release: unsigned ${platform} build of ${commit} in ${out}`);
     return 0;
   } finally {
-    const remove = `c="$HOME/code/ferryx"; w="$HOME/code/ferryx-wt/${worktree}"; if [ -d "$w" ]; then git -C "$c" worktree remove --force "$w"; fi; git -C "$c" worktree prune`;
-    run("ferryx-cli", remote(remove));
+    if (keep) console.error(`release: the build is kept on ${host} in ${directory}`);
+    else {
+      const remove = `c="$HOME/code/ferryx"; w="${directory}"; if [ -d "$w" ]; then git -C "$c" worktree remove --force "$w"; fi; git -C "$c" worktree prune`;
+      run("ferryx-cli", remote(remove));
+    }
     run("git", ["push", "-q", "origin", "--delete", ref]);
   }
 }

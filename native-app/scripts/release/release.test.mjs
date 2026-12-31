@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
 import { differences, fingerprint } from "./config-check.mjs";
 import { findSecrets, inspect, overBudget, scan, sizeOf } from "./inspect.mjs";
-import { relayHostId, remoteScript } from "./release.mjs";
+import { fetchFile, relayHostId, remoteScript } from "./release.mjs";
 import { keyFor, signingCommand } from "./sign-android.mjs";
 import { buildNumber, fromVersion } from "./version-code.mjs";
 import budgets from "./size-budget.json";
@@ -151,6 +152,25 @@ describe("release command", () => {
     const roster = "# hosts\nbox relay https://relay.example/host/954f96e7-aa priority=1\nother ssh-unix other";
     expect(relayHostId(roster, "box")).toBe("954f96e7-aa");
     expect(() => relayHostId(roster, "other")).toThrow("not a relay host");
+  });
+
+  test("retries a piece the relay cut short and checks the digest", () => {
+    const content = Buffer.from("0123456789");
+    const digest = createHash("sha256").update(content).digest("hex");
+    let cut = true;
+    const exec = script => {
+      if (script.startsWith("wc")) return Buffer.from(`10\n${digest} *f`);
+      const skip = Number(/skip=(\d+)/.exec(script)[1]);
+      const piece = content.subarray(skip * 4, skip * 4 + 4);
+      if (skip === 1 && cut) {
+        cut = false;
+        return piece.subarray(0, 1);
+      }
+      return piece;
+    };
+    expect(fetchFile(exec, "f", { chunkBytes: 4 }).toString()).toBe("0123456789");
+    expect(() => fetchFile(script => (script.startsWith("wc") ? Buffer.from(`10 ${digest}`) : Buffer.alloc(0)), "f", { chunkBytes: 4 }))
+      .toThrow("never arrived whole");
   });
 
   test("builds the pushed commit and quotes what the caller passes", () => {
