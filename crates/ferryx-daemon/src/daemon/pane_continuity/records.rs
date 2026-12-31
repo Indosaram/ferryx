@@ -1246,7 +1246,6 @@ impl PaneRecorder {
     /// The running panes that a layout still has to show.
     pub(crate) fn awaiting_tabs(&self) -> Vec<String> {
         self.view()
-            .records
             .into_values()
             .filter(|record| {
                 record.tab == Some(PaneTab::Awaited) && record.state == PaneState::Running
