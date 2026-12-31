@@ -5,12 +5,6 @@ import { App } from "./App";
 const mockExtra = { internal: false };
 jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { get extra() { return mockExtra; } } } }));
 
-// The real safe-area library: its mock hides a screen that reads the insets with no provider above it.
-jest.mock("react-native-safe-area-context", () => ({
-  ...jest.requireActual("react-native-safe-area-context"),
-  initialWindowMetrics: { frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 47, bottom: 34, left: 0, right: 0 } },
-}));
-
 // The list renders rows once the native side has reported its size.
 async function open(internal: boolean) {
   mockExtra.internal = internal;
