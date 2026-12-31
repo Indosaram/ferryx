@@ -1,10 +1,11 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
-use crate::error::Result;
+pub use crate::error::HUB_UPGRADE_PENDING;
+use crate::error::{HubError, Result};
 
 /// How long a connection waits for another writer before "database is locked".
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -17,7 +18,10 @@ pub const WAL_AUTOCHECKPOINT_PAGES: u32 = 4000;
 /// `wal_autocheckpoint` never lets the WAL grow without bound.
 pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
 
-/// Opens the hub database and applies the embedded migrations.
+/// Opens the hub database for anything but the hub itself. A new database gets every embedded
+/// migration; one that an earlier build migrated but that the hub has not converted yet is left
+/// untouched and refused with [`HubError::UpgradePending`] (contract section 8: the old hub may
+/// still be running on it).
 ///
 /// A memory pool uses one connection: each extra connection would be a different
 /// in-memory database.
@@ -32,19 +36,40 @@ pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
 /// failed with code 5 "database is locked" despite `BUSY_TIMEOUT` (2026-10-28, q28: 9 of 10
 /// runs on Linux). The lock also keeps two openers from migrating at once.
 pub async fn connect(path: &Path) -> Result<SqlitePool> {
+    let _open_lock = hold_open_lock(path).await?;
+    if upgrade_pending(path).await? {
+        return Err(HubError::UpgradePending(format!(
+            "{} was not converted by this build's hub",
+            path.display()
+        )));
+    }
+    open_and_migrate(path).await
+}
+
+/// [`connect`] for the hub process, which alone converts an existing database: first it copies
+/// the database as the earlier build left it. Staged imports, new databases and tests may use it
+/// too. The daemon's hub start holds [`own`] on the database while its hub lives.
+pub async fn connect_for_hub(path: &Path) -> Result<SqlitePool> {
+    let _open_lock = hold_open_lock(path).await?;
+    open_and_migrate(path).await
+}
+
+async fn hold_open_lock(path: &Path) -> Result<std::fs::File> {
     let db_path = path.to_owned();
-    let _open_lock = crate::running_bot::spawn_blocking(move || {
+    crate::running_bot::spawn_blocking(move || {
         let lock = lock_open(&db_path)?;
         crate::staged_swap::finish_interrupted_swap(&db_path)?;
         Ok::<_, std::io::Error>(lock)
     })
     .await
-    .map_err(|error| {
-        crate::error::HubError::message(format!("hub database open lock: {error}"))
-    })??;
+    .map_err(|error| HubError::message(format!("hub database open lock: {error}")))?
+    .map_err(HubError::from)
+}
+
+async fn open_and_migrate(path: &Path) -> Result<SqlitePool> {
     let uri = format!("sqlite://{}", path.display());
     let options = SqliteConnectOptions::from_str(&uri)
-        .map_err(|error| crate::error::HubError::config(format!("hub database url: {error}")))?
+        .map_err(|error| HubError::config(format!("hub database url: {error}")))?
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
@@ -57,47 +82,165 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
         .max_connections(2)
         .connect_with(options)
         .await?;
-    backup_before_pane_sessions(&pool, path).await?;
+    backup_before_upgrades(&pool, path).await?;
     migrate(&pool).await?;
     Ok(pool)
+}
+
+/// The migration that converts work state to one phase plus typed blocks.
+const WORK_CORE_MIGRATION: i64 = 980;
+
+/// Whether an earlier build migrated the database at `path` and it still has to be converted.
+/// Writes nothing. A missing or new database has nothing to convert.
+pub async fn upgrade_pending(path: &Path) -> Result<bool> {
+    if !tokio::fs::try_exists(path).await? {
+        return Ok(false);
+    }
+    let pool = connect_existing(path).await?;
+    let pending = async {
+        Ok::<_, HubError>(
+            has_migration_table(&pool).await?
+                && sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations)
+                        AND NOT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)",
+                )
+                .bind(WORK_CORE_MIGRATION)
+                .fetch_one(&pool)
+                .await?,
+        )
+    }
+    .await;
+    close_fully(&pool).await;
+    pending
+}
+
+async fn has_migration_table(pool: &SqlitePool) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The databases this process's hub owns, each with its held `<path>.owner` lock.
+static OWNED: std::sync::Mutex<Vec<(PathBuf, std::fs::File)>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes the exclusive lock on `<db_path>.owner` for this process's hub and keeps it until
+/// [`disown`]; a database this process already owns stays owned. Refused while another process
+/// holds it. Blocking.
+pub fn own(db_path: &Path) -> Result<()> {
+    let mut owned = OWNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if owned.iter().any(|(path, _)| path == db_path) {
+        return Ok(());
+    }
+    let file = lock_file(db_path, ".owner")?;
+    match file.try_lock() {
+        Ok(()) => {
+            owned.push((db_path.to_owned(), file));
+            Ok(())
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Err(HubError::UpgradePending(format!(
+            "another hub still owns {}",
+            db_path.display()
+        ))),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Ends this process's ownership of every database: its hub stopped, parked or handed over.
+pub fn disown() {
+    OWNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+fn lock_file(db_path: &Path, suffix: &str) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(suffixed(db_path, suffix))
 }
 
 /// The first migration of the supervisor's pane sessions (plan todo 22).
 const PANE_SESSIONS_MIGRATION: i64 = 961;
 /// Suffix of the copy of a hub database taken before the pane-session migrations ran on it.
 pub const PANE_SESSIONS_BACKUP_SUFFIX: &str = ".before-pane-sessions";
+/// Suffix of the copy of a hub database taken before the work-core conversion ran on it.
+pub const WORK_CORE_BACKUP_SUFFIX: &str = ".before-work-core";
+/// The migrations a database is copied before, each with its copy's suffix.
+const BACKUPS: [(i64, &str); 2] = [
+    (PANE_SESSIONS_MIGRATION, PANE_SESSIONS_BACKUP_SUFFIX),
+    (WORK_CORE_MIGRATION, WORK_CORE_BACKUP_SUFFIX),
+];
 
-/// The copy [`connect`] takes of `db_path` before the pane-session migrations ran on it.
-pub fn pane_sessions_backup(db_path: &Path) -> std::path::PathBuf {
+/// The copy [`connect_for_hub`] takes of `db_path` before the pane-session migrations ran on it.
+pub fn pane_sessions_backup(db_path: &Path) -> PathBuf {
     suffixed(db_path, PANE_SESSIONS_BACKUP_SUFFIX)
 }
 
-fn suffixed(path: &Path, suffix: &str) -> std::path::PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    std::path::PathBuf::from(name)
+/// The copy [`connect_for_hub`] takes of `db_path` before the work-core conversion ran on it.
+pub fn work_core_backup(db_path: &Path) -> PathBuf {
+    suffixed(db_path, WORK_CORE_BACKUP_SUFFIX)
 }
 
-/// Copies a database that ran migrations before but not yet the pane-session ones, before they
-/// run: the database exactly as the earlier build left it. A new database has nothing to keep.
-async fn backup_before_pane_sessions(pool: &SqlitePool, path: &Path) -> Result<()> {
-    let migrated: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
-    )
-    .fetch_one(pool)
-    .await?;
-    if !migrated {
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Copies a database that ran migrations before but not yet one of [`BACKUPS`], before it runs:
+/// the database exactly as the earlier build left it. A new database has nothing to keep.
+/// The upgrade that follows may only run beside a copy that can be read back.
+async fn check_copy(copy: &Path) -> Result<()> {
+    let pool = connect_readonly(copy).await?;
+    let verdict: std::result::Result<String, sqlx::Error> =
+        sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&pool)
+            .await;
+    close_fully(&pool).await;
+    match verdict?.as_str() {
+        "ok" => Ok(()),
+        problem => Err(HubError::message(format!(
+            "database copy {} is damaged: {problem}",
+            copy.display()
+        ))),
+    }
+}
+
+/// Makes the rename of the copy durable.
+async fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let parent = parent.to_owned();
+        crate::running_bot::spawn_blocking(move || std::fs::File::open(parent)?.sync_all())
+            .await
+            .map_err(|error| HubError::message(format!("database folder sync: {error}")))??;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+async fn backup_before_upgrades(pool: &SqlitePool, path: &Path) -> Result<()> {
+    if !has_migration_table(pool).await? {
         return Ok(());
     }
-    let upgraded: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)")
-            .bind(PANE_SESSIONS_MIGRATION)
-            .fetch_one(pool)
-            .await?;
-    if upgraded {
-        return Ok(());
+    for (migration, suffix) in BACKUPS {
+        let upgraded: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)")
+                .bind(migration)
+                .fetch_one(pool)
+                .await?;
+        if !upgraded {
+            backup_once(pool, &suffixed(path, suffix)).await?;
+        }
     }
-    backup_once(pool, &pane_sessions_backup(path)).await
+    Ok(())
 }
 
 /// Writes a copy of the database of `pool` to `target` unless one is there: a copy from an earlier
@@ -105,7 +248,7 @@ async fn backup_before_pane_sessions(pool: &SqlitePool, path: &Path) -> Result<(
 /// another name and renamed, so `target` is always a whole database.
 pub async fn backup_once(pool: &SqlitePool, target: &Path) -> Result<()> {
     if tokio::fs::try_exists(target).await? {
-        return Ok(());
+        return check_copy(target).await;
     }
     let partial = suffixed(target, ".partial");
     // What a start cut off while copying left; never a finished copy.
@@ -118,20 +261,26 @@ pub async fn backup_once(pool: &SqlitePool, target: &Path) -> Result<()> {
         .bind(partial.to_string_lossy().into_owned())
         .execute(pool)
         .await?;
+    // VACUUM INTO does not flush its file; the upgrade that follows must not outlive the copy.
+    let written = partial.clone();
+    crate::running_bot::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(written)?
+            .sync_all()
+    })
+    .await
+    .map_err(|error| HubError::message(format!("database copy sync: {error}")))??;
     tokio::fs::rename(&partial, target).await?;
+    sync_parent(target).await?;
+    check_copy(target).await?;
     Ok(())
 }
 
-/// Takes the exclusive `<db_path>.open-lock` that [`connect`] holds while it opens and
-/// migrates; released when the returned file drops. Blocking.
+/// Takes the exclusive `<db_path>.open-lock` that [`connect`] and [`connect_for_hub`] hold while they open and
+/// migrate; released when the returned file drops. Blocking.
 pub fn lock_open(db_path: &Path) -> std::io::Result<std::fs::File> {
-    let mut name = db_path.as_os_str().to_owned();
-    name.push(".open-lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(std::path::PathBuf::from(name))?;
+    let file = lock_file(db_path, ".open-lock")?;
     file.lock()?;
     Ok(file)
 }
@@ -748,7 +897,7 @@ mod tests {
         for pool in [a, b, c, d] {
             let pool = pool.expect("every concurrent opener migrates");
             let held: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pragma_table_info('supervisor_goals') WHERE name = 'held_from'",
+                "SELECT COUNT(*) FROM pragma_table_info('supervisor_goals') WHERE name = 'phase'",
             )
             .fetch_one(&pool)
             .await
@@ -779,7 +928,7 @@ mod tests {
                     panic!("round {round}: every parallel opener opens: {error:?}")
                 });
                 let held: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM pragma_table_info('supervisor_goals') WHERE name = 'held_from'",
+                    "SELECT COUNT(*) FROM pragma_table_info('supervisor_goals') WHERE name = 'phase'",
                 )
                 .fetch_one(&pool)
                 .await

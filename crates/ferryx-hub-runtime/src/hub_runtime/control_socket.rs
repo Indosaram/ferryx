@@ -426,8 +426,19 @@ pub async fn parked_status() -> Value {
     };
     let lease = live_lease(Some(&pool)).await;
     let live = live_hub(false, &config, lease, &pool).await;
-    let report = ferryx_hub::control::status_report(&pool, &live).await;
+    let mut report = ferryx_hub::control::status_report(&pool, &live).await;
     ferryx_hub::storage::close_fully(&pool).await;
+    if let Some((refused, overdue)) = crate::supervisor_checkpoint::shared().upgrade_refused() {
+        let line = format!("{}: {}", refused.code, refused.message);
+        report["upgradePending"] = json!({ "code": refused.code, "message": refused.message });
+        let list = if overdue { "problems" } else { "warnings" };
+        if let Some(lines) = report[list].as_array_mut() {
+            lines.push(json!(line));
+        }
+        if overdue {
+            report["healthy"] = json!(false);
+        }
+    }
     with_holder_pairing(report, holder_pairing_state(), holder_pairing_reason())
 }
 

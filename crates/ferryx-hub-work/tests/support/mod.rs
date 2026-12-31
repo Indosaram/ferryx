@@ -1,4 +1,4 @@
-//! A database with the real migrations plus the cut-over fixture, and goals admitted into it.
+//! A database with the real migrations, and goals admitted into it.
 
 #![allow(dead_code)]
 
@@ -20,12 +20,6 @@ pub const PROJECT: &str = "00000000-0000-4000-8000-000000000002";
 pub const OWNER: &str = "owner";
 
 pub async fn schema(pool: &SqlitePool) {
-    for script in [
-        include_str!("../fixtures/work-core.sql"),
-        include_str!("../fixtures/work-columns.sql"),
-    ] {
-        sqlx::raw_sql(script).execute(pool).await.expect("fixture");
-    }
     for sql in [
         format!("INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at) VALUES('{SUPERVISOR}','{OWNER}','now')"),
         format!("INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at) VALUES('{PROJECT}','{SUPERVISOR}','p','r','now')"),

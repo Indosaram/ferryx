@@ -1,5 +1,5 @@
--- Proposed single cut-over migration, executed here against a copy of the live hub schema (0979).
--- The executor turns this into the next free migration number; see the plan for the rules.
+-- The cut-over to the work core: one phase plus typed blocks per goal. Only the hub process runs
+-- it (storage::connect_for_hub), after it copied the database to <db>.before-work-core.
 
 CREATE TABLE work_blocks (
     block_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -57,6 +57,74 @@ UPDATE supervisor_goals SET observed = 1
    AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id
                   AND d.state IN ('claimed','accepted','started','settled','uncertain'));
 
+ALTER TABLE supervisor_goals ADD COLUMN refusals INTEGER NOT NULL DEFAULT 0 CHECK(refusals >= 0);
+ALTER TABLE supervisor_goals ADD COLUMN retry_not_before_ms INTEGER;
+ALTER TABLE supervisor_goals ADD COLUMN setup_retries INTEGER NOT NULL DEFAULT 0 CHECK(setup_retries >= 0);
+ALTER TABLE supervisor_goals ADD COLUMN evidence_id TEXT;
+ALTER TABLE supervisor_goals ADD COLUMN evidence_revision INTEGER;
+
+-- Admission writes a goal's binding with it; a goal that lost it could not be sent, checked or ended.
+INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, provider_session_id, generation, updated_at)
+SELECT g.goal_id, 'pty', 'local',
+       (SELECT d.provider_session_id FROM supervisor_dispatches d WHERE d.goal_id = g.goal_id ORDER BY d.id DESC LIMIT 1),
+       ifnull((SELECT max(d.generation) FROM supervisor_dispatches d WHERE d.goal_id = g.goal_id), 1), g.updated_at
+  FROM supervisor_goals g
+ WHERE g.run_state NOT IN ('completed','cancelled')
+   AND NOT EXISTS(SELECT 1 FROM supervisor_execution_bindings b WHERE b.goal_id = g.goal_id);
+
+-- A session bound to work that was never sent to it: kept only for a handed-over goal and for a
+-- pane the owner chose, which admission wrote together with the goal itself.
+UPDATE supervisor_execution_bindings SET provider_session_id = NULL, run_id = NULL
+ WHERE goal_id IN (SELECT g.goal_id FROM supervisor_goals g
+        WHERE g.run_state NOT IN ('completed','cancelled')
+          AND NOT EXISTS(SELECT 1 FROM supervisor_requests r WHERE r.goal_id = g.goal_id AND r.source_message_id LIKE 'handover:%')
+          AND NOT (supervisor_execution_bindings.generation = 1 AND supervisor_execution_bindings.updated_at = g.created_at))
+   AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_execution_bindings.goal_id
+        AND d.provider_session_id = supervisor_execution_bindings.provider_session_id)
+   -- A launched pane is bound after the claim and before any receipt names it.
+   AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_execution_bindings.goal_id
+        AND d.generation = supervisor_execution_bindings.generation AND d.provider_session_id IS NULL
+        AND d.state IN ('claimed','accepted','started','uncertain') AND d.owner_resolved_at IS NULL);
+
+-- A handed-over session the old hub named only on the binding: its first dispatch carries it, so
+-- it stays known to have had its instruction once the goal moves to another worker.
+UPDATE supervisor_dispatches SET provider_session_id =
+    (SELECT b.provider_session_id FROM supervisor_execution_bindings b WHERE b.goal_id = supervisor_dispatches.goal_id)
+ WHERE id IN (SELECT min(d.id) FROM supervisor_dispatches d
+        JOIN supervisor_execution_bindings b ON b.goal_id = d.goal_id
+       WHERE b.provider_session_id IS NOT NULL
+         AND EXISTS(SELECT 1 FROM supervisor_requests r WHERE r.goal_id = d.goal_id AND r.source_message_id LIKE 'handover:%')
+         AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches o WHERE o.goal_id = d.goal_id AND o.provider_session_id = b.provider_session_id)
+       GROUP BY d.goal_id);
+
+-- The old hub committed a run's end before the receipt of its attempt: an attempt still in flight
+-- whose run row ended is settled from that row. A success is checked on the response the same
+-- commit stored; a failed or stopped run is queued again, and an unanswered send with it.
+CREATE TEMP TABLE ended AS
+SELECT d.id, d.goal_id, d.state, r.state AS run,
+       coalesce(d.provider_session_id, nullif(r.fap_thread, ''), b.provider_session_id) AS session
+  FROM supervisor_dispatches d
+  JOIN supervisor_goals g USING(goal_id)
+  JOIN supervisor_goal_runs r ON r.run_id = d.run_id AND r.goal_id = d.goal_id
+  JOIN supervisor_execution_bindings b ON b.goal_id = d.goal_id AND b.generation = d.generation
+ WHERE g.run_state NOT IN ('completed','cancelled') AND g.observed = 0
+   AND (d.state IN ('claimed','accepted','started') AND r.state IN ('succeeded','failed','stopped')
+        OR d.state = 'uncertain' AND d.owner_resolved_at IS NULL AND r.state IN ('failed','stopped'));
+-- A settled attempt names its worker. One that names none anywhere stays in flight for the owner.
+DELETE FROM temp.ended WHERE session IS NULL AND (run = 'succeeded' OR state = 'started');
+UPDATE supervisor_dispatches SET
+       state = (SELECT CASE WHEN e.run = 'succeeded' OR e.state = 'started' THEN 'settled' ELSE 'released' END
+                  FROM temp.ended e WHERE e.id = supervisor_dispatches.id),
+       claimed_at = coalesce(claimed_at, uncertain_at, updated_at),
+       provider_session_id = coalesce((SELECT e.session FROM temp.ended e WHERE e.id = supervisor_dispatches.id), provider_session_id)
+ WHERE id IN (SELECT id FROM temp.ended);
+UPDATE supervisor_goals SET run_state = 'verifying', state_detail = NULL
+ WHERE run_state IN ('running','dispatching','delivery_uncertain','degraded')
+   AND goal_id IN (SELECT goal_id FROM temp.ended WHERE run = 'succeeded');
+UPDATE supervisor_goals SET held_from = 'verifying'
+ WHERE run_state = 'paused' AND held_from IN ('running','dispatching','delivery_uncertain','degraded')
+   AND goal_id IN (SELECT goal_id FROM temp.ended WHERE run = 'succeeded');
+
 -- A lost lease is not a stop: the claim was never typed, so the goal is queued again.
 UPDATE supervisor_goals SET run_state = 'ready', state_detail = NULL, held_from = NULL, held_detail = NULL
  WHERE run_state = 'paused' AND (ifnull(held_detail,'') LIKE 'STALE_SUPERVISOR_FENCE%' OR ifnull(state_detail,'') LIKE 'STALE_SUPERVISOR_FENCE%')
@@ -67,6 +135,14 @@ UPDATE supervisor_goals SET run_state = 'ready', state_detail = NULL, held_from 
 UPDATE supervisor_goals SET phase = CASE
     WHEN run_state = 'completed' THEN 'done'
     WHEN run_state = 'cancelled' THEN 'cancelled'
+    WHEN goal_id IN (SELECT goal_id FROM temp.ended WHERE run <> 'succeeded') THEN 'queued'
+    -- An attempt still in flight decides, whatever the goal's row says.
+    WHEN observed = 0 AND EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id
+                AND d.state = 'uncertain' AND d.owner_resolved_at IS NULL AND d.generation = ifnull((SELECT b.generation FROM supervisor_execution_bindings b WHERE b.goal_id = d.goal_id), d.generation)) THEN 'sending'
+    WHEN observed = 0 AND EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id
+                AND d.state IN ('claimed','accepted') AND d.generation = ifnull((SELECT b.generation FROM supervisor_execution_bindings b WHERE b.goal_id = d.goal_id), d.generation)) THEN 'sending'
+    WHEN observed = 0 AND EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id
+                AND d.state = 'started' AND d.generation = ifnull((SELECT b.generation FROM supervisor_execution_bindings b WHERE b.goal_id = d.goal_id), d.generation)) THEN 'running'
     WHEN observed = 1 AND run_state = 'ready' THEN 'queued'
     WHEN observed = 1 AND ifnull(CASE run_state WHEN 'paused' THEN held_from ELSE run_state END,'') = 'running'
          AND (SELECT status FROM lanes WHERE key = lane_key) IS NOT 'done_claimed' THEN 'running'
@@ -74,18 +150,9 @@ UPDATE supervisor_goals SET phase = CASE
     WHEN observed = 1 AND (SELECT count(*) FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id) > 1 THEN 'queued'
     WHEN observed = 1 THEN 'checking'
     WHEN run_state = 'ready' THEN 'queued'
-    WHEN run_state = 'dispatching' THEN 'sending'
-    WHEN run_state = 'running' THEN 'running'
     WHEN run_state = 'verifying' AND (SELECT d.state FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id
                 ORDER BY d.id DESC LIMIT 1) IN ('ready','superseded','released') THEN 'queued'
     WHEN run_state = 'verifying' THEN 'checking'
-    WHEN run_state = 'delivery_uncertain' THEN 'sending'
-    WHEN EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id
-                AND d.state = 'uncertain' AND d.owner_resolved_at IS NULL AND d.generation = ifnull((SELECT b.generation FROM supervisor_execution_bindings b WHERE b.goal_id = d.goal_id), d.generation)) THEN 'sending'
-    WHEN EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id
-                AND d.state IN ('claimed','accepted') AND d.generation = ifnull((SELECT b.generation FROM supervisor_execution_bindings b WHERE b.goal_id = d.goal_id), d.generation)) THEN 'sending'
-    WHEN EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id
-                AND d.state = 'started' AND d.generation = ifnull((SELECT b.generation FROM supervisor_execution_bindings b WHERE b.goal_id = d.goal_id), d.generation)) THEN 'running'
     WHEN EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id
                 AND d.state = 'ready') THEN 'queued'
     WHEN (SELECT d.state FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id
@@ -114,7 +181,9 @@ SELECT d.goal_id, d.goal_revision,
        strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now')
   FROM supervisor_dispatches d JOIN supervisor_goals g USING(goal_id)
   LEFT JOIN supervisor_execution_bindings b USING(goal_id)
- WHERE g.phase IN ('queued','running') AND d.state IN ('superseded','released')
+ WHERE g.phase IN ('queued','running')
+   AND (d.state IN ('superseded','released') OR d.id IN (SELECT id FROM temp.ended WHERE run <> 'succeeded'))
+   AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches o WHERE o.goal_id = d.goal_id AND o.state = 'ready')
    AND (g.observed = 0 OR (SELECT count(*) FROM supervisor_dispatches o WHERE o.goal_id = d.goal_id) > 1)
    AND d.id = (SELECT max(id) FROM supervisor_dispatches l WHERE l.goal_id = d.goal_id);
 
@@ -141,6 +210,37 @@ UPDATE supervisor_dispatches SET state = 'uncertain', uncertain_at = strftime('%
     SELECT w.goal_id FROM temp.why w JOIN supervisor_goals g USING(goal_id)
      WHERE w.under = 'degraded' AND g.phase IN ('sending','running') AND w.reason NOT LIKE 'PAIRED_HOST_UNREACHABLE%');
 
+-- Every attempt still in flight is named by a run, or no result, recovery or answer of the owner
+-- could reach it.
+CREATE TEMP TABLE in_flight AS
+SELECT d.id, d.goal_id, d.state FROM supervisor_dispatches d JOIN supervisor_goals g USING(goal_id)
+ WHERE g.phase IN ('sending','running') AND g.observed = 0
+   AND (d.state IN ('claimed','accepted','started') OR (d.state = 'uncertain' AND d.owner_resolved_at IS NULL))
+   AND d.generation = ifnull((SELECT b.generation FROM supervisor_execution_bindings b WHERE b.goal_id = d.goal_id), d.generation);
+-- A live run row no attempt names is that attempt's, when the crash came before the name was written.
+UPDATE supervisor_dispatches SET run_id = coalesce(
+       (SELECT r.run_id FROM supervisor_goal_runs r
+         WHERE r.goal_id = supervisor_dispatches.goal_id AND r.state IN ('queued','running')
+           AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches o WHERE o.run_id = r.run_id)
+         ORDER BY r.attempt DESC LIMIT 1), 'upgrade-' || request_id)
+ WHERE run_id IS NULL AND id IN (SELECT id FROM temp.in_flight);
+-- An attempt in flight was claimed; a row that lost the time could never be called delivered.
+UPDATE supervisor_dispatches SET claimed_at = coalesce(uncertain_at, updated_at)
+ WHERE claimed_at IS NULL AND id IN (SELECT id FROM temp.in_flight);
+INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, created_at)
+SELECT d.run_id, d.goal_id,
+       ifnull((SELECT max(r.attempt) FROM supervisor_goal_runs r WHERE r.goal_id = d.goal_id), 0) + 1,
+       ifnull((SELECT r.harness_id FROM supervisor_goal_runs r WHERE r.goal_id = d.goal_id ORDER BY r.attempt DESC LIMIT 1), ''),
+       CASE f.state WHEN 'started' THEN 'running' ELSE 'queued' END, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+  FROM temp.in_flight f JOIN supervisor_dispatches d USING(id)
+ WHERE f.state <> 'uncertain' AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r WHERE r.run_id = d.run_id)
+ GROUP BY d.run_id;
+-- Any other live row is a run nobody will end; it would count against its harness for good.
+UPDATE supervisor_goal_runs SET state = 'stopped', failure = 'RUN_UNOBSERVED', ended_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+ WHERE state IN ('queued','running')
+   AND run_id NOT IN (SELECT d.run_id FROM temp.in_flight f JOIN supervisor_dispatches d USING(id)
+                       WHERE d.run_id IS NOT NULL);
+
 -- A child that ended before the upgrade sends no further word: settle its parent's wait here. A
 -- failure the old hub recorded but did not act on yet is an unconsumed wake.
 CREATE TEMP TABLE lost_child AS
@@ -162,6 +262,8 @@ SELECT 'upgrade:' || goal_id, goal_id, revision, 'stopped_at_upgrade',
   FROM supervisor_goals, clock
  WHERE run_state IN ('paused','awaiting_owner','degraded','delivery_uncertain')
     OR (run_state = 'running' AND state_detail LIKE 'RUN_NEEDS_ANSWER%')
+    OR (run_state NOT IN ('completed','cancelled') AND EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id
+        AND d.state = 'uncertain' AND d.owner_resolved_at IS NULL))
     OR EXISTS(SELECT 1 FROM lane_pauses p WHERE p.lane_key = supervisor_goals.lane_key AND p.resumed_at IS NULL)
    AND run_state NOT IN ('completed','cancelled')
     OR (phase = 'queued' AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id AND d.state = 'ready'))
@@ -202,12 +304,15 @@ SELECT goal_id, CASE
          ELSE 'owner_decision' END,
        'owner',
        CASE WHEN observed = 1 AND under = 'degraded' THEN 'OBSERVED_ENDED'
-            WHEN reason LIKE 'RUN_NEEDS_ANSWER: %:%' THEN substr(reason, 19, instr(substr(reason, 19), ':') - 1)
+            -- A live question is named by the request whose run asked, not by the worker's own id.
+            WHEN reason LIKE 'RUN_NEEDS_ANSWER%' THEN
+              (SELECT d.request_id FROM temp.in_flight f JOIN supervisor_dispatches d USING(id)
+                WHERE f.goal_id = supervisor_goals.goal_id ORDER BY d.id DESC LIMIT 1)
             WHEN reason = 'REMOTE_HOST_UNMAPPED' THEN reason END,
        reason, revision, clock.now, 'upgrade:' || goal_id
   FROM supervisor_goals JOIN why USING(goal_id), clock
  WHERE (run_state NOT IN ('completed','cancelled') AND (under = 'awaiting_owner' OR (observed = 1 AND under = 'degraded'))) OR (run_state = 'paused' AND reason = 'REMOTE_HOST_UNMAPPED')
-    OR (run_state = 'running' AND reason LIKE 'RUN_NEEDS_ANSWER%');
+    OR (run_state NOT IN ('completed','cancelled') AND under = 'running' AND reason LIKE 'RUN_NEEDS_ANSWER%');
 
 INSERT INTO work_blocks(goal_id, kind, releaser, detail, goal_revision, opened_at_ms, escalate_at_ms, notice_key)
 SELECT goal_id,
@@ -227,11 +332,20 @@ SELECT DISTINCT w.goal_id, w.kind, 'dependency', ifnull(w.child_goal_id, w.event
         OR (g.phase = 'queued' AND g.run_state <> 'ready' AND EXISTS(SELECT 1 FROM supervisor_goal_parts p
              WHERE g.goal_id IN (p.child_goal_id, p.parent_goal_id))));
 
+-- A claim of done does not carry over to work that runs again.
+UPDATE lanes SET status = CASE status WHEN 'done_claimed' THEN 'working' ELSE status END, claim_objection_until = NULL
+ WHERE (status = 'done_claimed' OR claim_objection_until IS NOT NULL)
+   AND key IN (SELECT lane_key FROM supervisor_goals WHERE phase = 'queued');
+
 -- A check that passed and is inside its objection window goes on from there.
 INSERT INTO work_blocks(goal_id, kind, releaser, detail, goal_revision, opened_at_ms, escalate_at_ms)
 SELECT g.goal_id, 'objection_window', 'clock', '', g.revision, clock.now, CAST(unixepoch(l.claim_objection_until) AS INTEGER) * 1000
   FROM supervisor_goals g JOIN lanes l ON l.key = g.lane_key, clock
  WHERE g.phase = 'checking' AND l.status = 'done_claimed' AND unixepoch(l.claim_objection_until) IS NOT NULL;
+-- When the window closes, the work is done on the evidence that passed.
+UPDATE supervisor_goals SET evidence_revision = request_revision,
+       evidence_id = ifnull((SELECT l.claim_evidence FROM lanes l WHERE l.key = supervisor_goals.lane_key), 'upgrade:' || goal_id)
+ WHERE goal_id IN (SELECT goal_id FROM work_blocks WHERE kind = 'objection_window');
 
 DROP TRIGGER trg_supervisor_goal_lifecycle_insert;
 DROP TRIGGER trg_supervisor_goal_lifecycle_update;
@@ -240,7 +354,9 @@ DROP TRIGGER trg_supervisor_goal_verify_judge_reset;
 DROP INDEX idx_supervisor_goals_ready;
 DROP INDEX idx_supervisor_goals_state;
 
+DROP TABLE temp.ended;
 DROP TABLE temp.why;
+DROP TABLE temp.in_flight;
 DROP TABLE temp.lost_child;
 DROP TABLE temp.clock;
 

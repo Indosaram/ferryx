@@ -238,6 +238,9 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
 }
 
 /// Every migration before the lifecycle authority, over one in-memory connection.
+/// The cut-over drops the triggers 0067 replaces, so the replay stops before it.
+const WORK_CORE_MIGRATION: i64 = 980;
+
 async fn pre_0067_pool() -> SqlitePool {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -246,7 +249,7 @@ async fn pre_0067_pool() -> SqlitePool {
         .unwrap();
     for migration in ferryx_hub::storage::migrator()
         .iter()
-        .filter(|migration| migration.version != 67)
+        .filter(|migration| migration.version != 67 && migration.version < WORK_CORE_MIGRATION)
     {
         sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
     }

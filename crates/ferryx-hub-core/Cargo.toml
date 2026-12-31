@@ -46,4 +46,5 @@ zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
+tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

@@ -239,7 +239,7 @@ const MERGED_INTO_ONE_MEMORY: [&str; 5] = [
 
 async fn row_counts(pool: &SqlitePool) -> BTreeMap<String, i64> {
     let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name <> '_sqlx_migrations'
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('_sqlx_migrations', 'sqlite_sequence')
          ORDER BY name",
     )
     .fetch_all(pool)
@@ -328,6 +328,7 @@ async fn an_old_schema_upgrades_keeping_every_row_and_scheduling_nothing() {
     let contract_before = contract_of(&pool, "old-working").await.unwrap();
     assert!(contract_before.is_some());
     let before = row_counts(&pool).await;
+    let sequences_before = sequences(&pool).await;
     for table in SUPERVISOR_TABLES {
         assert!(
             !before.contains_key(*table),
@@ -337,6 +338,10 @@ async fn an_old_schema_upgrades_keeping_every_row_and_scheduling_nothing() {
 
     ferryx_hub::storage::migrate(&pool).await.unwrap();
 
+    assert_eq!(
+        sequences_of(&pool, &sequences_before).await,
+        sequences_before
+    );
     let after = row_counts(&pool).await;
     for (table, rows) in &before {
         if MERGED_INTO_ONE_MEMORY.contains(&table.as_str()) {
@@ -3478,6 +3483,13 @@ async fn sequences(pool: &SqlitePool) -> Vec<(String, i64)> {
         .unwrap()
 }
 
+/// The counters of `before` as they are now; a later migration may add counters of its own.
+async fn sequences_of(pool: &SqlitePool, before: &[(String, i64)]) -> Vec<(String, i64)> {
+    let mut now = sequences(pool).await;
+    now.retain(|(name, _)| before.iter().any(|(kept, _)| kept == name));
+    now
+}
+
 async fn accepted(pool: &SqlitePool, sql: &str) -> bool {
     sqlx::query(sql).execute(pool).await.is_ok()
 }
@@ -3610,7 +3622,10 @@ async fn telegram_and_system_adapters_widen_keeping_every_row_id_and_sequence() 
         );
     }
     assert_eq!(counts_after.get("kakao_room_reads"), Some(&0));
-    assert_eq!(sequences(pool).await, sequences_before);
+    assert_eq!(
+        sequences_of(pool, &sequences_before).await,
+        sequences_before
+    );
     let violations: Vec<(String,)> =
         sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
             .fetch_all(pool)
@@ -3906,7 +3921,10 @@ async fn open_channel_providers_keep_every_row_and_need_no_list_for_a_new_messen
     for (table, rows) in &counts_before {
         assert_eq!(counts_after.get(table), Some(rows), "{table}");
     }
-    assert_eq!(sequences(pool).await, sequences_before);
+    assert_eq!(
+        sequences_of(pool, &sequences_before).await,
+        sequences_before
+    );
     let objects_after = schema_objects(pool).await;
     for object in &objects_before {
         assert!(objects_after.contains(object), "{object:?} is gone");

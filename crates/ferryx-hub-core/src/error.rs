@@ -60,7 +60,14 @@ pub enum HubError {
     /// held to supervised access; wire code `PERMISSION_UNENFORCED`.
     #[error("harness {0} cannot be held to supervised access, so it takes no webhook turns")]
     PermissionUnenforced(String),
+    /// The database still has to be converted by the hub, or another hub holds it; wire code
+    /// [`HUB_UPGRADE_PENDING`]. The message names what is pending.
+    #[error("HUB_UPGRADE_PENDING: {0}; restart the hub to finish the update")]
+    UpgradePending(String),
 }
+
+/// The wire code of [`HubError::UpgradePending`].
+pub const HUB_UPGRADE_PENDING: &str = "HUB_UPGRADE_PENDING";
 
 pub type Result<T> = std::result::Result<T, HubError>;
 
@@ -152,6 +159,7 @@ impl HubError {
             Self::HarnessInUse(_) => Some("HARNESS_IN_USE"),
             Self::Agent { code, .. } => Some(code),
             Self::PermissionUnenforced(_) => Some("PERMISSION_UNENFORCED"),
+            Self::UpgradePending(_) => Some(HUB_UPGRADE_PENDING),
             _ => None,
         }
     }

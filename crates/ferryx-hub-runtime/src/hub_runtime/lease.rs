@@ -1008,6 +1008,7 @@ pub fn lease_status_with(
         ..LiveLease::default()
     };
     let Some(gate) = gate else {
+        lease.takeover_problem = takeover_problem;
         return lease;
     };
     lease.lease_unavailable =

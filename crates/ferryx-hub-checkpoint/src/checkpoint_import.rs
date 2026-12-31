@@ -1007,7 +1007,14 @@ async fn import_staged(
 
 /// Removes the working copy `merging` with everything SQLite and its open lock left beside it.
 fn clear_merging(merging: &Path) -> io::Result<()> {
-    for suffix in ["", "-wal", "-shm", "-journal", ".open-lock"] {
+    let copies = [
+        crate::storage::PANE_SESSIONS_BACKUP_SUFFIX,
+        crate::storage::WORK_CORE_BACKUP_SUFFIX,
+    ];
+    for suffix in ["", "-wal", "-shm", "-journal", ".open-lock"]
+        .into_iter()
+        .chain(copies)
+    {
         match fs::remove_file(suffixed(merging, suffix)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
@@ -1114,7 +1121,7 @@ async fn merge_staged(
     })
     .await?;
     let previous = tokio::fs::try_exists(live).await?.then_some(live);
-    let pool = crate::storage::connect(merging).await?;
+    let pool = crate::storage::connect_for_hub(merging).await?;
     let settled = crate::cron_pin::settle_opened(&pool, previous, pinning).await;
     crate::storage::close_fully(&pool).await;
     settled?;
@@ -1188,7 +1195,8 @@ async fn swap_staged(
 }
 
 /// Hub open with the staged swap: applies a pending `hub.sqlite.incoming` next to `db_path`
-/// ([`swap_staged`]), then opens and migrates the database. The swap runs before the pool exists,
+/// ([`swap_staged`]), then opens and converts the database, which this process owns from here on
+/// ([`crate::storage::own`]). The swap runs before the pool exists,
 /// so no connection of this process holds the old file (Windows refuses to rename an open file).
 /// Only the daemon's [`crate::hub::Hub::open`] calls this; a process opening beside the daemon
 /// (`ferryx-cli mcp`) uses [`crate::storage::connect`] and leaves the staged file for the daemon.
@@ -1200,11 +1208,17 @@ pub async fn open_with_staged_swap(
     db_path: &Path,
     now_ts: i64,
 ) -> crate::error::Result<SqlitePool> {
+    let owned = db_path.to_owned();
+    crate::running_bot::spawn_blocking(move || crate::storage::own(&owned))
+        .await
+        .map_err(|error| {
+            crate::error::HubError::message(format!("hub database owner: {error}"))
+        })??;
     swap_staged(db_path, now_ts, &crate::cron_pin::current(), &|_: &str| {
         Ok(())
     })
     .await?;
-    crate::storage::connect(db_path).await
+    crate::storage::connect_for_hub(db_path).await
 }
 
 #[cfg(test)]

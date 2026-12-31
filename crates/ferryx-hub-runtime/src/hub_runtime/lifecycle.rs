@@ -99,6 +99,7 @@ pub async fn park() {
     bot_runtime_registry().clear();
     HUB_PUBLISHED.send_replace(false);
     ferryx_hub::storage::close_fully(&hub.pool).await;
+    ferryx_hub::storage::disown();
     tracing::info!("ferryx hub is parked until hub start");
 }
 
@@ -823,6 +824,8 @@ pub fn retire_for_handover() {
     // (plan todo 9) freezes the lease and hands it to the successor on commit.
     let boot =
         BOOT_TASKS.retire().unwrap_or(0) + LEASE_CLIENT.retire().unwrap_or(0) + retire_cron();
+    // The successor's hub may own the database from here.
+    ferryx_hub::storage::disown();
     if let Some(aborted) = hub.map(|aborted| aborted + boot) {
         tracing::info!(aborted, "hub stopped at handover commit; the successor owns Slack, cron, :9119 and control.sock");
     }
@@ -1200,6 +1203,7 @@ async fn close_hosted_hub(server: &Arc<dyn HubDaemonHost>) -> Option<String> {
         slot_set(&SUPERVISOR_LAUNCH, None);
         HUB_PUBLISHED.send_replace(false);
         ferryx_hub::storage::close_fully(&hub.pool).await;
+        ferryx_hub::storage::disown();
     } else {
         forget_cron_pool();
         install_lease_stop(None);
@@ -1391,6 +1395,11 @@ pub async fn start(server: impl IntoHubDaemonHost) -> Result<(), String> {
     let database = hub_database(&config);
     // Read before a predecessor's hub is stopped below: that stop persists hub_stopped=1.
     let persisted_stop = stored_stop(&database, &active_bot).await;
+    // A database still to be converted is not given up on: the open below is refused while
+    // another hub may run on it, and tried again until that hub is gone.
+    let pending = ferryx_hub::storage::upgrade_pending(&database)
+        .await
+        .map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
         let control = ferryx_hub::control::control_socket(&home_dir());
@@ -1400,21 +1409,25 @@ pub async fn start(server: impl IntoHubDaemonHost) -> Result<(), String> {
             // Only this daemon's own predecessor is stopped: a hub another daemon instance runs
             // on this HOME is left running, and this daemon opens none beside it.
             let predecessor = crate::daemon::logging::handover_predecessor();
-            if let Err(held) =
-                ferryx_hub::lifecycle::control_socket_takeover(&control, predecessor).await
-            {
-                tracing::warn!(path = %control.display(), holder_pid = ?held.pid, ?predecessor, "{held}; this daemon opens no hub");
-                ferryx_hub::supervisor::command_guard::control_unservable(&held);
-                return Ok(());
+            match ferryx_hub::lifecycle::control_socket_takeover(&control, predecessor).await {
+                Err(held) => {
+                    tracing::warn!(path = %control.display(), holder_pid = ?held.pid, ?predecessor, "{held}; this daemon opens no hub");
+                    ferryx_hub::supervisor::command_guard::control_unservable(&held);
+                    if !pending {
+                        return Ok(());
+                    }
+                }
+                Ok(()) => {
+                    if ferryx_hub::lifecycle::preempt_foreign_hub(&control)
+                        .await
+                        .is_some()
+                        && !persisted_stop
+                    {
+                        restore_running(&database).await;
+                    }
+                }
             }
-            if ferryx_hub::lifecycle::preempt_foreign_hub(&control)
-                .await
-                .is_some()
-                && !persisted_stop
-            {
-                restore_running(&database).await;
-            }
-        } else if ferryx_hub::lifecycle::control_socket_answers(&control).await {
+        } else if !pending && ferryx_hub::lifecycle::control_socket_answers(&control).await {
             // Another daemon that shares this HOME (the user's own daemon, seen from a QA or dev
             // daemon) runs the hub. Only its handover successor may stop it: a stop releases the
             // supervisor lease, and two hubs on one database would both serve Slack and cron.
@@ -1436,14 +1449,73 @@ pub async fn start(server: impl IntoHubDaemonHost) -> Result<(), String> {
             .is_some_and(|takeover| takeover.owes_running()),
         None => false,
     };
-    boot_under(
+    let opened = boot_under(
         transition,
         HubInputs { server, config },
         persisted_stop && !staged && !owed,
         boot_lease_facts,
         open_hub,
     )
-    .await
+    .await;
+    let checkpoints = crate::supervisor_checkpoint::shared();
+    if pending || checkpoints.upgrade_refused().is_some() {
+        HUB_TASKS.track(&ferryx_foundation::task::spawn(retry_refused_open(
+            database,
+        )));
+    }
+    opened
+}
+
+/// How often a hub start refused for a pending conversion is tried again.
+const UPGRADE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Opens the hub once the start that was refused may go through. Ends when the database is
+/// converted and no refusal stands. A hub the owner stopped is never refused, so it stays parked.
+async fn retry_refused_open(database: std::path::PathBuf) {
+    loop {
+        tokio::time::sleep(UPGRADE_RETRY).await;
+        if crate::supervisor_checkpoint::shared()
+            .upgrade_refused()
+            .is_some()
+        {
+            ensure_open_with(true, open_hub).await;
+        } else if matches!(
+            ferryx_hub::storage::upgrade_pending(&database).await,
+            Ok(false)
+        ) {
+            return;
+        }
+    }
+}
+
+/// Refuses to open a hub whose database is still to be converted while another hub may be
+/// running on it: only the daemon that may take the hub's control socket converts it (contract
+/// section 8). A handover predecessor gets no exception: it is gone once its handover commit
+/// stopped its hub tasks, and its listener with them.
+async fn may_convert(database: &std::path::Path, control: &std::path::Path) -> Result<(), String> {
+    let pending = ferryx_hub::storage::upgrade_pending(database)
+        .await
+        .map_err(|error| error.to_string())?;
+    if !pending {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let free = *control_listening().borrow()
+        || !ferryx_hub::lifecycle::control_socket_answers(control).await;
+    // The first instance of the named pipe is this daemon's once it listens.
+    #[cfg(windows)]
+    let free = {
+        let _ = control;
+        control_ready(UPGRADE_RETRY).await
+    };
+    if free {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}: another hub still serves the control socket; restart it to finish the update",
+            ferryx_hub::storage::HUB_UPGRADE_PENDING
+        ))
+    }
 }
 
 /// Nothing else runs this machine's hub: a bot switch may replace it here, and the relay is told
@@ -1526,12 +1598,34 @@ pub async fn open_hub(server: Arc<dyn HubDaemonHost>, config: HubConfig) -> Resu
         DaemonBridge::new(DaemonClient::new(), Some(Arc::clone(server.remote_state())))
             .with_host(Arc::clone(&server)),
     );
+    let checkpoints = crate::supervisor_checkpoint::shared();
+    let control = ferryx_hub::control::control_socket(&home_dir());
+    if let Err(refused) = may_convert(&hub_database(&config), &control).await {
+        checkpoints.note_upgrade_refused(Some(refused.clone()));
+        return Err(refused);
+    }
     // Before the open: it pins the database's unpinned cron jobs to this machine and keeps this
     // machine's jobs across an imported database (`ferryx_hub::cron_pin`).
     install_pinning().await;
-    let hub = Hub::open(config.clone(), bridge.clone())
-        .await
-        .map_err(|error| error.to_string())?;
+    let hub = match Hub::open(config.clone(), bridge.clone()).await {
+        Ok(hub) => hub,
+        Err(error) => {
+            if error.code() == Some(ferryx_hub::storage::HUB_UPGRADE_PENDING) {
+                checkpoints.note_upgrade_refused(Some(error.to_string()));
+                // `hub status` is asked here unless the owning hub serves the socket itself.
+                #[cfg(unix)]
+                if !ferryx_hub::lifecycle::control_socket_answers(
+                    &ferryx_hub::control::control_socket(&home_dir()),
+                )
+                .await
+                {
+                    serve_control();
+                }
+            }
+            return Err(error.to_string());
+        }
+    };
+    checkpoints.note_upgrade_refused(None);
     // Stored replies, the supervisor pane and the owner-directive refresh are side effects of
     // a running hub: they happen in `open_generation`, on the lease holder only.
     if let Err(error) = ferryx_hub::lanes::kibitzer::ensure_schema(&hub.pool).await {
@@ -1819,5 +1913,51 @@ pub async fn live_hub(
         channels,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         lease: Some(lease),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod upgrade_tests {
+    use super::*;
+
+    /// A database an earlier build migrated: everything but the cut-over's record.
+    async fn pending(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect_for_hub(&path).await.unwrap();
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 980")
+            .execute(&pool)
+            .await
+            .unwrap();
+        ferryx_hub::storage::close_fully(&pool).await;
+        path
+    }
+
+    #[tokio::test]
+    async fn may_convert_refuses_while_another_hub_answers_the_control_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = pending(dir.path()).await;
+        let control = dir.path().join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
+
+        let refused = may_convert(&database, &control).await.unwrap_err();
+        assert!(refused.starts_with(ferryx_hub::storage::HUB_UPGRADE_PENDING));
+
+        drop(listener);
+        may_convert(&database, &control).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_refused_open_ends_only_once_nothing_is_left_to_convert() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = pending(dir.path()).await;
+        let hour = std::time::Duration::from_secs(3600);
+        tokio::time::pause();
+        tokio::time::timeout(hour, retry_refused_open(dir.path().join("absent.sqlite")))
+            .await
+            .expect("nothing to convert");
+
+        tokio::time::timeout(hour, retry_refused_open(database))
+            .await
+            .expect_err("still to be converted");
     }
 }

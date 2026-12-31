@@ -473,6 +473,9 @@ struct Inner {
     releasing: bool,
     /// Why this machine holds the lease and runs no hub: the imported database did not open.
     start_failed: Option<Trouble>,
+    /// Since when, and why, the hub start is refused because the database is still to be
+    /// converted or another hub owns it.
+    upgrade_refused: Option<(tokio::time::Instant, String)>,
 }
 
 /// What is wrong with the hub this machine holds the lease for, as status and `host` say it.
@@ -481,6 +484,9 @@ pub struct Trouble {
     pub code: String,
     pub message: String,
 }
+
+/// How long a refused hub start may stay silent before it is a health issue and an app notice.
+const UPGRADE_OVERDUE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// The hub did not open on the state it took over ([`CheckpointState::note_start_failed`]).
 const SUPERVISOR_HUB_NOT_STARTED: &str = "SUPERVISOR_HUB_NOT_STARTED";
@@ -608,11 +614,35 @@ impl CheckpointState {
     /// Why this machine, which holds the lease, runs no hub, or runs it without the state its
     /// last holder reported. The latter is kept until the next takeover.
     pub fn takeover_problem(&self) -> Option<Trouble> {
+        if let Some((trouble, true)) = self.upgrade_refused() {
+            return Some(trouble);
+        }
         let inner = self.inner.lock();
         inner
             .start_failed
             .clone()
             .or_else(|| inner.takeover.as_ref()?.older_copy.clone())
+    }
+
+    /// The hub start is refused until the database can be converted (`why`), or (`None`) it
+    /// opened. The time of the first refusal is kept.
+    pub fn note_upgrade_refused(&self, why: Option<String>) {
+        let mut inner = self.inner.lock();
+        let since = inner.upgrade_refused.take().map(|(since, _)| since);
+        inner.upgrade_refused =
+            why.map(|why| (since.unwrap_or_else(tokio::time::Instant::now), why));
+    }
+
+    /// Why the hub start is refused for now, and whether that has lasted long enough to be a
+    /// problem.
+    pub fn upgrade_refused(&self) -> Option<(Trouble, bool)> {
+        let inner = self.inner.lock();
+        let (since, why) = inner.upgrade_refused.as_ref()?;
+        let trouble = Trouble {
+            code: ferryx_hub::storage::HUB_UPGRADE_PENDING.to_owned(),
+            message: why.clone(),
+        };
+        Some((trouble, since.elapsed() >= UPGRADE_OVERDUE))
     }
 
     /// The hub did not open for the lease this machine holds, or (`None`) it did.
@@ -1547,4 +1577,25 @@ pub async fn save_blocking(
         .await
         .map_err(|error| MoveError::new(500, "INTERNAL_ERROR", error.to_string()))?
         .map_err(|error| MoveError::new(502, "CHECKPOINT_INVALID", error.to_string()))
+}
+
+#[cfg(test)]
+mod upgrade_escalation_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_upgrade_is_a_problem_after_five_minutes_from_the_first_refusal() {
+        let state = CheckpointState::default();
+        let second = std::time::Duration::from_secs(1);
+        state.note_upgrade_refused(Some("another hub".to_owned()));
+        tokio::time::advance(std::time::Duration::from_secs(5 * 60) - second).await;
+        state.note_upgrade_refused(Some("another hub".to_owned()));
+        assert!(!state.upgrade_refused().expect("refused").1);
+
+        tokio::time::advance(second).await;
+        assert!(state.upgrade_refused().expect("refused").1);
+
+        state.note_upgrade_refused(None);
+        assert!(state.upgrade_refused().is_none());
+    }
 }

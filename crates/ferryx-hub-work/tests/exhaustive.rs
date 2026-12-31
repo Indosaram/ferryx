@@ -688,9 +688,7 @@ fn misshapen(before: &Work, change: &Change) -> Option<&'static str> {
             Effect::CloseDispatch {
                 end: DispatchEnd::Settled { run_id, session },
                 ..
-            } if run_id.is_empty()
-                || (*session != format!("s-{run_id}") && session != CHOSEN) =>
-            {
+            } if run_id.is_empty() || (*session != format!("s-{run_id}") && session != CHOSEN) => {
                 return Some("a run is settled without its own session");
             }
             Effect::OpenRun {

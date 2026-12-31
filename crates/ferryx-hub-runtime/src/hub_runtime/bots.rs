@@ -351,6 +351,8 @@ async fn standing(state: &Arc<RemoteGatewayState>, bot: &SupervisorId) -> Value 
             "HUB_STOPPED".to_owned(),
             format!("the supervisor hub is stopped on this machine, so '{bot}' does not run here; run `ferryx hub start` on this machine"),
         ))
+    } else if let Some((trouble, _)) = checkpoints.upgrade_refused() {
+        Some((trouble.code, trouble.message))
     } else if let (true, Some(trouble)) = (runs_here, checkpoints.takeover_problem()) {
         Some((trouble.code, trouble.message))
     } else if runs_here && hub_starting() {
