@@ -12,7 +12,6 @@ use ed25519_dalek::SigningKey;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
-use tokio::io::AsyncReadExt as _;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -598,10 +597,43 @@ async fn webrtc_lifetime_cap_closes_session() {
     );
 }
 
+/// A gateway that takes no connection at all: its queue has one place, and `_queued` holds it.
+/// Linux then drops every further SYN, so a connect neither succeeds nor fails and no kernel buffer
+/// takes a byte. Windows refuses such a connect, and macOS counts the queue differently.
+#[cfg(target_os = "linux")]
+struct FullGateway {
+    listener: TcpListener,
+    _queued: std::net::TcpStream,
+}
+
+#[cfg(target_os = "linux")]
+impl FullGateway {
+    async fn bind() -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let listener = socket.listen(0).unwrap().into_std().unwrap();
+        let queued = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        // Readable means the connection is in the queue, not only established on its own side.
+        let ready = tokio::io::unix::AsyncFd::new(listener).unwrap();
+        let _ = tokio::time::timeout(LIMIT, ready.readable())
+            .await
+            .expect("the queue fills")
+            .unwrap();
+        Self {
+            listener: ready.into_inner(),
+            _queued: queued,
+        }
+    }
+}
+
 /// A peer that closes behind a session stuck on its gateway does not keep the session's place.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn webrtc_stuck_session_ends_after_its_peer_closed() {
-    let (host, gateway) = host_watching(loopback_config()).await;
+    let (mut host, _) = host_watching(loopback_config()).await;
+    let gateway = FullGateway::bind().await;
+    host.gateway = gateway.listener.local_addr().unwrap();
+    *host.state.bound_address.write() = Some(host.gateway.to_string());
     let device = device(&host.state, "phone");
     let client = client_offer().await;
     let (status, reply) = offer_as(&host, &device.token, device.public, &client.sdp).await;
@@ -612,52 +644,31 @@ async fn webrtc_stuck_session_ends_after_its_peer_closed() {
         .await
         .expect("attached");
 
-    // Nobody reads the gateway connection, so its socket buffers fill and the session stops
-    // reading. Taking a slow runner for stuck too early only makes the rest easier.
-    let frame = vec![7; 32 * 1024];
-    while let Ok(sent) =
-        tokio::time::timeout(Duration::from_secs(3), secure.send_frame(&frame)).await
-    {
-        sent.expect("the link is up");
-    }
+    // The session reads the first frame, then waits for a gateway connection to write it to, so
+    // it never gets to the second frame or to the end of the stream.
+    secure.send_frame(b"first").await.expect("sent");
+    secure.send_frame(b"second").await.expect("sent");
     drop(secure);
-
-    // The client closes once its last frames are on their way, so the gateway takes a little at a
-    // time until then; the host still holds more than the sockets have room for.
-    let gateway = tokio::net::TcpListener::from_std(gateway).expect("listener");
-    let (mut connection, _) = gateway.accept().await.expect("the gateway connection");
-    let mut taken = vec![0; 64 * 1024];
-    let closed = async {
-        while tokio::time::timeout(Duration::from_millis(100), client.join_next())
-            .await
-            .is_err()
-        {
-            connection.read_exact(&mut taken).await.expect("frames");
-        }
-    };
-    tokio::time::timeout(LIMIT, closed)
+    tokio::time::timeout(LIMIT, client.join_next())
         .await
         .expect("the client closes");
     let mut live = host.state.webrtc_direct.subscribe_live();
-    assert_eq!(*live.borrow(), 1, "the session is stuck");
+    assert_eq!(*live.borrow(), 1, "the session waits for its gateway");
 
-    // The budget starts when the host sees the close, which nothing here can observe, so a few
-    // of them pass, all well inside the one-hour cap.
-    let mut ended = false;
-    for _ in 0..10 {
-        tokio::time::pause();
-        tokio::time::advance(CLOSED_READ_BUDGET).await;
-        tokio::time::resume();
-        let gone = live.wait_for(|live| *live == 0);
-        if tokio::time::timeout(Duration::from_millis(500), gone)
-            .await
-            .is_ok()
-        {
-            ended = true;
-            break;
-        }
-    }
-    assert!(ended, "the stuck session gave its place back");
+    // The paused clock moves only while nothing can run. A session that ended by itself would do
+    // so before the budget, and one the budget missed would last until the one-hour cap.
+    tokio::time::pause();
+    let closed_at = tokio::time::Instant::now();
+    live.wait_for(|live| *live == 0)
+        .await
+        .expect("manager alive");
+    let waited = closed_at.elapsed();
+    assert!(
+        (CLOSED_READ_BUDGET..DIRECT_SESSION_LIFETIME / 2).contains(&waited),
+        "the read budget ends the session, not something after {waited:?}"
+    );
+    gateway.listener.accept().expect("the queued connection");
+    assert_no_gateway_connection(&gateway.listener);
 }
 
 /// `webrtc_suspension_closes_direct_sessions`: a lease revoke (a `402 REMOTE_SUSPENDED` from the
