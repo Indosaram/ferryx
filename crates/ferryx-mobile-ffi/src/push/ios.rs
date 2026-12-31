@@ -18,7 +18,7 @@ use super::sync::PhoneSync;
 use super::{attached_app, fields_from_apns, router, Trigger, REFRESH_TASK_ID};
 use crate::mail::{alerts, keystore};
 
-/// The app target links it through `scripts/ios-patches.mjs`.
+// The app target links it through `scripts/ios-patches.mjs`.
 #[link(name = "BackgroundTasks", kind = "framework")]
 extern "C" {}
 

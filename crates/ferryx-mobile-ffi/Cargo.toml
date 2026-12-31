@@ -63,7 +63,7 @@ block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-authentication-services = { version = "0.3", default-features = false, features = ["std", "block2", "ASWebAuthenticationSession"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSError", "NSObject", "NSData", "NSPathUtilities", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSError", "NSObject", "NSData", "NSPathUtilities", "NSValue", "NSEnumerator"] }
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext"] }
 objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "block2", "UIViewController", "UIView", "UIWindow", "UIResponder", "UIApplication", "UIScene", "UISceneDefinitions", "UIWindowScene"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter"] }
