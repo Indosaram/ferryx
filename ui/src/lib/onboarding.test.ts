@@ -203,14 +203,14 @@ describe("onboarding exports and constants", () => {
     expect(ONBOARDING_VERSION).toBe(1);
     expect(ONBOARDING_STEP_ORDER).toEqual([
       "intro",
-      "features",
+      "account",
+      "project",
       "agents",
       "cli",
-      "project",
       "supervisor",
       "try",
       "phone",
-      "account",
+      "features",
     ]);
     expect(OPEN_ONBOARDING_EVENT).toBe("ferryx:open-onboarding");
   });

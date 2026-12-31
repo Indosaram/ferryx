@@ -350,7 +350,7 @@ describe("WelcomeWizard", () => {
     expect(screen.getByTestId("onboarding-step-indicator").textContent).toBe("Step 3 of 4");
   });
 
-  it("opens on the intro step and ends on the account step", () => {
+  it("opens on the intro step with sign-in second, ahead of the feature tour", () => {
     const props = createDefaultProps({ steps: ONBOARDING_STEP_ORDER });
     render(<WelcomeWizard {...props} />);
 
@@ -362,57 +362,56 @@ describe("WelcomeWizard", () => {
       .getAllByTestId(/^onboarding-rail-/)
       .map((row) => row.getAttribute("data-testid"));
     expect(railIds[0]).toBe("onboarding-rail-intro");
-    expect(railIds[railIds.length - 1]).toBe("onboarding-rail-account");
+    expect(railIds[1]).toBe("onboarding-rail-account");
+    expect(railIds[railIds.length - 1]).toBe("onboarding-rail-features");
+    expect(railIds.indexOf("onboarding-rail-account")).toBeLessThan(
+      railIds.indexOf("onboarding-rail-project"),
+    );
   });
 
-  it("finishes from an unlinked account step without completing the account step", () => {
+  it("continues past an unlinked account step without completing it", () => {
     const onStepCompleted = vi.fn();
-    const onFinish = vi.fn();
     const steps = ONBOARDING_STEP_ORDER;
     const props = createDefaultProps({
       steps,
-      initialStepIndex: steps.length - 1,
+      initialStepIndex: steps.indexOf("account"),
       onStepCompleted,
-      onFinish,
     });
     render(<WelcomeWizard {...props} />);
 
     expect(screen.getByTestId("onboarding-rail-account").getAttribute("aria-current")).toBe("step");
-    const finishButton = screen.getByTestId("onboarding-finish");
-    expect(finishButton.textContent).toBe("Finish without signing in");
+    const nextButton = screen.getByTestId("onboarding-next");
+    expect(nextButton.textContent).toBe("Continue");
 
-    fireEvent.click(finishButton);
+    fireEvent.click(nextButton);
 
-    expect(onFinish).toHaveBeenCalledTimes(1);
     expect(onStepCompleted).not.toHaveBeenCalledWith("account");
+    expect(screen.getByTestId("onboarding-rail-project").getAttribute("aria-current")).toBe("step");
   });
 
-  it("shows Done on the account step once this computer is linked", () => {
+  it("continues past the account step once this computer is linked", () => {
     const onStepCompleted = vi.fn();
-    const onFinish = vi.fn();
     const steps = ONBOARDING_STEP_ORDER;
     const props = createDefaultProps({
       steps,
-      initialStepIndex: steps.length - 1,
+      initialStepIndex: steps.indexOf("account"),
       onStepCompleted,
-      onFinish,
     });
     render(<WelcomeWizard {...props} />);
 
     fireEvent.click(screen.getByTestId("mock-account-link"));
     expect(onStepCompleted).toHaveBeenCalledWith("account");
-    const finishButton = screen.getByTestId("onboarding-finish");
-    expect(finishButton.textContent).toBe("Done");
+    const nextButton = screen.getByTestId("onboarding-next");
+    expect(nextButton.textContent).toBe("Continue");
 
-    fireEvent.click(finishButton);
-    expect(onFinish).toHaveBeenCalledTimes(1);
+    fireEvent.click(nextButton);
+    expect(screen.getByTestId("onboarding-rail-project").getAttribute("aria-current")).toBe("step");
   });
 
-  it("shows Done on the account step when it is already linked", () => {
+  it("shows Done on the features step, which closes the wizard", () => {
     const steps = ONBOARDING_STEP_ORDER;
     const props = createDefaultProps({
       steps,
-      doneSteps: ["account"],
       initialStepIndex: steps.length - 1,
     });
     render(<WelcomeWizard {...props} />);

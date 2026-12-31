@@ -1,0 +1,49 @@
+name: Feature Request
+description: Propose a capability or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Questions and open-ended ideas fit
+        [Discord](https://discord.gg/Z2hBkQEHUG) better; issues are for actionable proposals.
+        Check [ROADMAP.md](../../blob/main/ROADMAP.md) first — it lists what is being worked on
+        now, next, and later.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: >
+        What are you trying to do that Ferryx does not let you do today? One concrete workflow
+        beats a list of hypothetical ones.
+      placeholder: I run Ferryx on a headless Linux server and want to…
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: What Ferryx should do instead, at the level a user would see it.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you use today, or how other tools handle this.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Terminal / panes
+        - Workspaces / worktrees
+        - Remote access (mobile, paired machines, relay)
+        - Agents / supervisor hub
+        - Browser
+        - Remote desktop
+        - Notifications
+        - CLI / headless daemon
+        - Install / update

@@ -1,0 +1,17 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and discussion
+    url: https://discord.gg/Z2hBkQEHUG
+    about: >
+      The project does not use GitHub Discussions; open-ended questions, ideas, and support
+      happen on the Ferryx Discord. Bug reports and feature requests stay in Issues.
+  - name: Error code reference
+    url: https://github.com/Indosaram/ferryx/blob/main/docs/error-codes.md
+    about: >
+      Every typed error code Ferryx can return ({code, message, details}), with its cause and
+      the action to take — look here before filing.
+  - name: Security vulnerability
+    url: https://github.com/Indosaram/ferryx/security/advisories/new
+    about: >
+      Report vulnerabilities privately through GitHub Security Advisories; see SECURITY.md for
+      supported versions and the threat model. Never open a public issue for one.

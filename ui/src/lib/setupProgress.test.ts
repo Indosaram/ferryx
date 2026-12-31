@@ -92,6 +92,6 @@ describe("buildSetupProgress", () => {
       advancedFeatures: false,
     });
 
-    expect(items.map((item) => item.id)).toEqual(["project", "agents", "phone", "account"]);
+    expect(items.map((item) => item.id)).toEqual(["account", "project", "agents", "phone"]);
   });
 });
