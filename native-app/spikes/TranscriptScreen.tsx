@@ -9,9 +9,11 @@ const SEED = 10_000;
 const PAGE = 50;
 /** Rows kept while new ones arrive; the oldest go and are paged in again when they are wanted. */
 const RETAINED = 10_000;
+/** The oldest rows are dropped this many at a time, so that most appends only append. */
+const DROP_BATCH = 500;
 
 /** One change each from "legend", to find what a memory or frame difference comes from. */
-const VARIANTS = ["legend", "arrayswap", "norecycle", "noanchor", "flatlist", "plain", "const"] as const;
+const VARIANTS = ["legend", "lastrow", "arrayswap", "norecycle", "noanchor", "flatlist", "plain", "const"] as const;
 type Variant = (typeof VARIANTS)[number];
 const CONSTANT_TEXT = rowsFrom(0, 1)[0]!.text;
 
@@ -55,17 +57,23 @@ export function TranscriptScreen() {
     const timer = setInterval(() => {
       ticks++;
       const last = latest.current.at(-1)!;
-      if (ticks % 40 === 0) {
+      if (variant === "lastrow") {
+        // Streaming alone: the list data never changes and the row keeps its size.
+        live.set(last.id, `${last.text} token${ticks % 40}`);
+      } else if (ticks % 40 === 0) {
         // The finished text moves into the data once, together with the row that follows it.
         const text = live.textOf(last.id, last.text);
-        setRows(current => [...current.slice(0, -1), { id: last.id, text }, ...rowsFrom(Number(last.id) + 1, 1)].slice(-RETAINED));
+        setRows(current => {
+          const next = [...current.slice(0, -1), { id: last.id, text }, ...rowsFrom(Number(last.id) + 1, 1)];
+          return next.length > RETAINED + DROP_BATCH ? next.slice(-RETAINED) : next;
+        });
       } else if (variant === "arrayswap") {
         setRows(current => [...current.slice(0, -1), { id: last.id, text: `${current.at(-1)!.text} token${ticks}` }]);
       } else {
         // Only the row that shows this text renders; the list keeps the same data.
         live.set(last.id, `${live.textOf(last.id, last.text)} token${ticks}`);
       }
-      if (ticks % 60 === 0) prepend();
+      if (ticks % 60 === 0 && variant !== "lastrow") prepend();
     }, 50);
     return () => clearInterval(timer);
   }, [streaming, variant, live, prepend]);
