@@ -5,6 +5,7 @@ use crate::remote::reference_chat::types::{
     REFERENCE_SEND_QUEUE_V1, REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
 };
 use crate::remote::worktree_file_read::WORKTREE_FILE_READ_V2_CAPABILITY;
+use crate::remote::worktree_file_stream::WORKTREE_FILE_STREAM_CAPABILITY;
 
 #[test]
 fn mirror_control_sees_reference_chat_and_not_machine_powers() {
@@ -17,6 +18,7 @@ fn mirror_control_sees_reference_chat_and_not_machine_powers() {
             REFERENCE_IMAGE_V1_CAPABILITY,
             REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
             WORKTREE_FILE_READ_V2_CAPABILITY,
+            WORKTREE_FILE_STREAM_CAPABILITY,
             REFERENCE_COMPOSER_CONTROL_CAPABILITY,
             REFERENCE_SEND_QUEUE_V1,
         ]
@@ -36,6 +38,7 @@ fn a_view_device_sees_the_two_read_caps_when_the_terminal_is_ready() {
         REFERENCE_IMAGE_V1_CAPABILITY,
         REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
         WORKTREE_FILE_READ_V2_CAPABILITY,
+        WORKTREE_FILE_STREAM_CAPABILITY,
     ];
     assert_eq!(
         gateway_capability_names(true, false, false, true, true, true),

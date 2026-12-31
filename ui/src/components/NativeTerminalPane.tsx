@@ -125,6 +125,7 @@ import {
   linkTokenSpans,
   linkWordSpans,
   isLikelyRemoteFilePath,
+  downloadRemoteFile,
   openRemoteFileToken,
   remoteFetchCwd,
   remoteFileFetchErrorMessage,
@@ -1489,11 +1490,35 @@ export function NativeTerminalPane({
                 const resolved = await resolveFilePreviewPath(token.path, targetSessionId, session?.workspaceId ?? null).catch(() => null);
                 actionToken = { ...token, absolutePath: resolved?.resolvedPath };
               }
+              const remoteDownloadAction =
+                token.type === "file" && isRemote && session?.workspaceId
+                  ? async () => {
+                      const label = token.path.split(/[\\/]/).pop() || token.path;
+                      const toastId = toast.loading(`Downloading ${label}…`);
+                      try {
+                        const downloaded = await downloadRemoteFile(invoke, {
+                          workspaceId: session.workspaceId!,
+                          path: token.path,
+                          cwd: remoteFetchCwd(session),
+                          sessionId: targetSessionId,
+                          destination: "downloads",
+                        });
+                        const name = downloaded.remotePath.split(/[\\/]/).pop() || downloaded.remotePath;
+                        toast.success(`Saved ${name} to Downloads`, { id: toastId });
+                      } catch (error) {
+                        toast.error(
+                          remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not download the remote file."),
+                          { id: toastId },
+                        );
+                      }
+                    }
+                  : undefined;
               window.dispatchEvent(
                 new CustomEvent<TerminalFileLinkActionDetail>(TERMINAL_FILE_LINK_ACTION_EVENT, {
                   detail: {
                     token: actionToken,
                     open: openAction,
+                    ...(remoteDownloadAction ? { download: remoteDownloadAction } : {}),
                     ...(token.type === "file" && isRemote ? { remote: true } : {}),
                   },
                 }),
@@ -4739,9 +4764,35 @@ export function NativeTerminalPane({
           const fileTarget = token.path;
           items.push({ kind: "item", id: "file-open", label: "Open File", icon: "external" });
           actions["file-open"] = () => {
-            void openToken(false).catch(() => toast.error("Could not open file"));
+            void openToken(false).catch((error) =>
+              toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not open file")),
+            );
           };
-          if (!isRemoteHost) {
+          if (isRemoteHost && session?.workspaceId) {
+            const remoteWsId = session.workspaceId;
+            items.push({ kind: "item", id: "file-download", label: "Download to Downloads" });
+            actions["file-download"] = () => {
+              const label = fileTarget.split(/[\\/]/).pop() || fileTarget;
+              const toastId = toast.loading(`Downloading ${label}…`);
+              void downloadRemoteFile(invoke, {
+                workspaceId: remoteWsId,
+                path: fileTarget,
+                cwd: remoteFetchCwd(session),
+                sessionId: targetSessionId,
+                destination: "downloads",
+              }).then(
+                (downloaded) => {
+                  const name = downloaded.remotePath.split(/[\\/]/).pop() || downloaded.remotePath;
+                  toast.success(`Saved ${name} to Downloads`, { id: toastId });
+                },
+                (error) =>
+                  toast.error(
+                    remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not download the remote file."),
+                    { id: toastId },
+                  ),
+              );
+            };
+          } else if (!isRemoteHost) {
             items.push({ kind: "item", id: "file-reveal", label: fileManagerActionLabel(), icon: "reveal" });
             actions["file-reveal"] = () => {
               void resolveFilePreviewPath(fileTarget, targetSessionId, session?.workspaceId ?? null)

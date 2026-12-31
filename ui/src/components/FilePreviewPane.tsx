@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ComponentProps, KeyboardEvent as ReactKeyboardEvent } from "react";
-import { ChevronDown, ExternalLink, FileDown, RotateCcw } from "lucide-react";
+import { ChevronDown, Download, ExternalLink, FileDown, RotateCcw } from "lucide-react";
 import { toast } from "./ui/sonner";
 
 import { FilePreviewAudio } from "./FilePreviewAudio";
@@ -19,6 +19,7 @@ import type { FilePreviewOpenRequest, FilePreviewSource } from "../lib/filePrevi
 import { filePreviewErrorReason } from "../lib/filePreviewTypes";
 import { failureHeadline } from "../lib/filePreviewFailureCopy";
 import { extractIpcErrorMessage } from "../lib/sshHosts";
+import { remoteFileFetchErrorMessage } from "../lib/terminalLinkTarget";
 import { openPermissionsSystemSettings, revealPath } from "../lib/tauri";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
@@ -116,6 +117,9 @@ function FilePreviewPaneBody({
   const [loadedForPath, setLoadedForPath] = useState<string | null>(null);
   const [appsData, setAppsData] = useState<OpenWithApps>({ apps: [], supportsChooser: false });
   const [isLoadingApps, setIsLoadingApps] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [isOpeningExternal, setIsOpeningExternal] = useState(false);
+  const openingExternalRef = useRef(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const openWithTriggerRef = useRef<HTMLButtonElement | null>(null);
   const openWithMenuRef = useRef<HTMLDivElement | null>(null);
@@ -228,9 +232,30 @@ function FilePreviewPaneBody({
     [openWithOpen],
   );
 
+  const isStreamedRemote =
+    state.status !== "closed" && Boolean(state.request?.remote?.streamed);
+
+  const handleDownloadRemote = useCallback(async () => {
+    if (!isRemote || isDownloading) return;
+    setOpenWithOpen(false);
+    setIsDownloading(true);
+    try {
+      const result = await controller.downloadRemote?.();
+      if (result) {
+        const name = result.remotePath.split(/[\\/]/).pop() || result.remotePath;
+        toast.success(`Saved ${name} to Downloads`);
+      }
+    } catch (error) {
+      toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not download the remote file."));
+    } finally {
+      setIsDownloading(false);
+    }
+  }, [controller, isDownloading, isRemote]);
+
   const handleToggleOpenWith = useCallback(() => {
     const next = !openWithOpen;
     setOpenWithOpen(next);
+    if (isStreamedRemote) return;
     if (next && loadedForPath !== filePath) {
       setIsLoadingApps(true);
       listOpenWithApps(filePath)
@@ -247,7 +272,7 @@ function FilePreviewPaneBody({
           setIsLoadingApps(false);
         });
     }
-  }, [openWithOpen, filePath, loadedForPath]);
+  }, [openWithOpen, filePath, loadedForPath, isStreamedRemote]);
 
   const handleSelectApp = useCallback(
     async (appId: string) => {
@@ -262,11 +287,17 @@ function FilePreviewPaneBody({
   );
 
   const handleOpenDefault = useCallback(async () => {
+    if (openingExternalRef.current) return;
     setOpenWithOpen(false);
+    openingExternalRef.current = true;
+    setIsOpeningExternal(true);
     try {
       await controller.openExternal();
     } catch (error) {
-      toast.error(extractIpcErrorMessage(error, "Could not open the file."));
+      toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not open the file."));
+    } finally {
+      openingExternalRef.current = false;
+      setIsOpeningExternal(false);
     }
   }, [controller]);
 
@@ -289,6 +320,7 @@ function FilePreviewPaneBody({
     const items: NativeMenuEntry[] = [
       { kind: "item", id: "copy-path", label: "Copy File Path" },
       ...(!isRemote ? [{ kind: "item" as const, id: "reveal", label: revealFileLabel(), icon: "reveal" }] : []),
+      ...(isRemote ? [{ kind: "item" as const, id: "download", label: "Download to Downloads" }] : []),
       { kind: "item", id: "open-external", label: "Open Externally" },
       { kind: "separator" },
       { kind: "item", id: "reload", label: "Reload", icon: "refresh" },
@@ -311,6 +343,8 @@ function FilePreviewPaneBody({
           void revealPath(filePath).catch((error) => {
             toast.error(extractIpcErrorMessage(error, "Could not reveal file."));
           });
+        } else if (id === "download") {
+          void handleDownloadRemote();
         } else if (id === "open-external") {
           void handleOpenDefault();
         } else if (id === "reload") {
@@ -321,7 +355,7 @@ function FilePreviewPaneBody({
       },
       { signal: controllerAbort.signal, ariaLabel: "File preview actions" },
     ).catch(() => undefined);
-  }, [controller, filePath, handleExportPdf, handleOpenDefault, isMarkdownReady, isRemote]);
+  }, [controller, filePath, handleDownloadRemote, handleExportPdf, handleOpenDefault, isMarkdownReady, isRemote]);
 
   // Every hook above runs on every render: the closed state returns only here,
   // so a closed <-> loading transition never changes the hook order.
@@ -334,7 +368,7 @@ function FilePreviewPaneBody({
       void controller.reload();
     },
     onExternalOpen: () => {
-      void controller.openExternal();
+      void handleOpenDefault();
     },
     onFailure: (failure: Parameters<FilePreviewController["reportFailure"]>[1]) => {
       controller.reportFailure(state.generation, failure);
@@ -387,11 +421,24 @@ function FilePreviewPaneBody({
               Reload
             </button>
           )}
+          {isRemote && state.status === "ready" && (
+            <button
+              type="button"
+              data-testid="file-preview-download"
+              disabled={isDownloading}
+              className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50"
+              onClick={() => void handleDownloadRemote()}
+            >
+              <Download className="size-3" aria-hidden />
+              {isDownloading ? "Downloading…" : "Download"}
+            </button>
+          )}
           <button
             type="button"
             data-testid="file-preview-open-external"
-            className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
-            onClick={() => void controller.openExternal()}
+            disabled={isOpeningExternal}
+            className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50"
+            onClick={() => void handleOpenDefault()}
           >
             <ExternalLink className="size-3" aria-hidden />
             Open externally
@@ -422,9 +469,19 @@ function FilePreviewPaneBody({
                   className="flex w-full items-center rounded-sm px-2 py-1.5 text-left text-[12px] hover:bg-accent hover:text-accent-foreground"
                   onClick={handleOpenDefault}
                 >
-                  Default app
+                  {isStreamedRemote ? "Download & open in default app" : "Default app"}
                 </button>
-                {isLoadingApps ? (
+                {isStreamedRemote ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isDownloading}
+                    className="flex w-full items-center rounded-sm px-2 py-1.5 text-left text-[12px] hover:bg-accent hover:text-accent-foreground disabled:opacity-50"
+                    onClick={() => void handleDownloadRemote()}
+                  >
+                    {isDownloading ? "Downloading…" : "Download to Downloads"}
+                  </button>
+                ) : isLoadingApps ? (
                   <div
                     role="presentation"
                     className="px-2 py-1.5 text-[12px] text-muted-foreground"
@@ -548,10 +605,28 @@ function FilePreviewPaneBody({
                 </button>
               </div>
             ) : null}
-            <button type="button" data-testid="file-preview-reload" className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-[11px]" onClick={() => void controller.reload()}>
-              <RotateCcw className="size-3.5" aria-hidden />
-              Reload
-            </button>
+            <div className="flex items-center gap-2">
+              {isRemote &&
+              state.failure.reason !== "MissingFile" &&
+              state.failure.reason !== "NotRegularFile" &&
+              state.failure.reason !== "PermissionDenied" &&
+              state.failure.reason !== "RemoteUnsupported" ? (
+                <button
+                  type="button"
+                  data-testid="file-preview-failure-download"
+                  disabled={isDownloading}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-foreground px-3 py-1.5 text-[11px] text-background hover:opacity-90 disabled:opacity-50"
+                  onClick={() => void handleDownloadRemote()}
+                >
+                  <Download className="size-3.5" aria-hidden />
+                  {isDownloading ? "Downloading…" : "Download to Downloads"}
+                </button>
+              ) : null}
+              <button type="button" data-testid="file-preview-reload" className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-[11px]" onClick={() => void controller.reload()}>
+                <RotateCcw className="size-3.5" aria-hidden />
+                Reload
+              </button>
+            </div>
           </div>
         ) : state.status === "loading" ? (
           <div data-testid="file-preview-loading" className="flex h-full items-center justify-center text-[12px] text-muted-foreground">Opening preview…</div>

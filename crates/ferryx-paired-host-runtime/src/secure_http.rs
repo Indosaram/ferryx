@@ -1814,12 +1814,16 @@ fn mux_lane(path_and_query: &str) -> MuxLane {
     let path = path_and_query
         .split_once('?')
         .map_or(path_and_query, |(path, _)| path);
+    if path.starts_with("/api/v1/workspace/worktree-file-stream/") {
+        return MuxLane::Bulk;
+    }
     match path {
         "/api/v1/exec/stream"
         | "/api/v1/cloud/socket"
         | "/api/v1/tunnel/tcp"
         | "/api/v1/workspace/file-read"
         | "/api/v1/workspace/worktree-file-read"
+        | "/api/v1/workspace/worktree-file-stream-open"
         | "/api/v1/workspace/file-write"
         | "/api/v1/workspace/paste-upload" => MuxLane::Bulk,
         _ => MuxLane::Interactive,
@@ -2531,6 +2535,8 @@ mod tests {
             "/api/v1/tunnel/tcp?host=127.0.0.1&port=5432",
             "/api/v1/workspace/file-read",
             "/api/v1/workspace/worktree-file-read",
+            "/api/v1/workspace/worktree-file-stream-open",
+            "/api/v1/workspace/worktree-file-stream/abc123",
             "/api/v1/workspace/file-write",
             "/api/v1/workspace/paste-upload",
         ] {

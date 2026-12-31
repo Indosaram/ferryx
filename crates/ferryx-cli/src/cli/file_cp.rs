@@ -669,7 +669,6 @@ where
         Ok(file) => file,
         Err(error) => return failure("INTERNAL", &error.to_string()),
     };
-
     // Fetch chunk 0 first to discover `total_bytes`, `version`, and the host's chunk stride.
     let first_request = m::FileReadRequest {
         request_id: uuid::Uuid::new_v4().to_string(),
@@ -679,6 +678,7 @@ where
         offset: 0,
         length: m::FILE_READ_CHUNK_MAX_BYTES,
         copy: true,
+        stream: false,
     };
     let first_page = match operation(
         reader,
@@ -769,6 +769,7 @@ where
                                         offset: expected_offset,
                                         length: m::FILE_READ_CHUNK_MAX_BYTES,
                                         copy: true,
+                                        stream: false,
                                     };
                                     let page = match operation(
                                         &mut w_reader,
@@ -880,6 +881,7 @@ where
                     offset,
                     length: m::FILE_READ_CHUNK_MAX_BYTES,
                     copy: true,
+                    stream: false,
                 };
                 let page = match operation(reader, writer, host, Operation::FileRead { request })
                     .await

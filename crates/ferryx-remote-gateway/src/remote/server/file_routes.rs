@@ -304,6 +304,337 @@ pub async fn worktree_file_read_boundary(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(file)).into_response())
 }
 
+/// Opens a capability-token HTTP Range media stream (`POST /api/v1/workspace/worktree-file-stream-open`)
+/// under the exact same device authorization, worktree jail, and `session_shown_path` rules as
+/// [`worktree_file_read_boundary`], without the 8 MiB whole-file ceiling for video, audio, and PDF.
+pub async fn worktree_file_stream_open_boundary(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Result<Response, Refusal> {
+    use crate::remote::worktree_file_read::{self as wfr, ReadRoot, WorktreeFileReadError as E};
+    use crate::remote::worktree_file_stream as wfs;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    let gateway_timeout = || machine_error(StatusCode::GATEWAY_TIMEOUT, "TIMEOUT");
+    let token = extract_token(&headers);
+    let permit = crate::remote::workspace_api::AUTH_SLOTS
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| machine_error(StatusCode::TOO_MANY_REQUESTS, "CAPACITY_EXCEEDED"))?;
+    let auth_state = state.clone();
+    let (device, mut revoked) = tokio::time::timeout_at(
+        deadline,
+        ferryx_foundation::blocking::run_blocking(move || {
+            let _permit = permit;
+            Ok(token
+                .and_then(|token| auth_state.auth_manager.validate_token(&token).ok())
+                .and_then(|device| {
+                    let revoked = auth_state.auth_manager.device_revocation(&device.id).ok()?;
+                    Some((device, revoked))
+                }))
+        }),
+    )
+    .await
+    .map_err(|_| gateway_timeout())?
+    .map_err(|_| E::Unavailable)?
+    .ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
+
+    let body = tokio::time::timeout_at(
+        deadline,
+        axum::body::to_bytes(
+            request.into_body(),
+            crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
+        ),
+    )
+    .await
+    .map_err(|_| gateway_timeout())?
+    .map_err(|_| machine_error(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"))?;
+    let req: wfs::WorktreeFileStreamOpenRequest =
+        serde_json::from_slice(&body).map_err(|_| E::InvalidRequest)?;
+    let root_req = req.root()?;
+
+    let root_lookup = async {
+        match root_req {
+            ReadRoot::Session(id) => {
+                reference_chat_ensure_visible(&state, &device, &id)
+                    .await
+                    .map_err(|_| Refusal::from(E::SessionNotFound))?;
+                if crate::terminal::paired_runtime::Runtime::owns(&id) {
+                    return Err(E::UnsupportedRemote.into());
+                }
+                let details = state
+                    .session_backend
+                    .describe_session(&id)
+                    .await
+                    .map_err(|_| Refusal::from(E::SessionNotFound))?;
+                if details
+                    .workspace_id
+                    .as_deref()
+                    .is_some_and(workspace_runs_off_host)
+                {
+                    return Err(E::UnsupportedRemote.into());
+                }
+                let cwd = details
+                    .worktree_path
+                    .ok_or_else(|| Refusal::from(E::WorktreeNotFound))?;
+                let raw_cwd = cwd.clone();
+                let session_cwd = cwd.clone();
+                let roots = SessionRoots::of(&state);
+                let workspace_id = details.workspace_id;
+                let root = ferryx_foundation::blocking::run_blocking(move || {
+                    Ok(roots.registered_session_root(workspace_id.as_deref(), &cwd))
+                })
+                .await
+                .map_err(|_| Refusal::from(E::Unavailable))?;
+                Ok::<_, Refusal>((root, vec![raw_cwd], Some(id), Some(session_cwd)))
+            }
+            ReadRoot::Worktree { workspace_id, slug } => {
+                if workspace_runs_off_host(&workspace_id) {
+                    return Err(E::UnsupportedRemote.into());
+                }
+                let roots = SessionRoots::of(&state);
+                let mirror_only = device.access_scope == DeviceAccessScope::Mirror;
+                let resolved = ferryx_foundation::blocking::run_blocking(move || {
+                    Ok(roots.registered_worktree_root(&workspace_id, &slug, mirror_only))
+                })
+                .await
+                .map_err(|_| Refusal::from(E::Unavailable))?;
+                let root = if device.access_scope == DeviceAccessScope::Mirror
+                    && device.permission != DevicePermission::Control
+                {
+                    let root = resolved.ok_or_else(|| Refusal::from(E::SessionNotFound))?;
+                    if !worktree_has_visible_session(&state, &device, &root).await {
+                        return Err(E::SessionNotFound.into());
+                    }
+                    root
+                } else {
+                    resolved.ok_or_else(|| Refusal::from(E::WorktreeNotFound))?
+                };
+                Ok::<_, Refusal>((Some(root), Vec::new(), None, None))
+            }
+        }
+    };
+
+    let (root, aliases, session_id, session_cwd) = tokio::select! {
+        biased;
+        _ = revoked.wait_for(|revoked| *revoked) => {
+            return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+        }
+        resolved = tokio::time::timeout_at(deadline, root_lookup) => {
+            resolved.map_err(|_| gateway_timeout())??
+        }
+    };
+
+    let home = reference_chat_history_home(&state);
+    let requested = crate::remote::shown_path::expand_tilde(&req.path, home.as_deref())
+        .to_string_lossy()
+        .into_owned();
+    let outside_session = session_id
+        .as_deref()
+        .filter(|_| device.permission == DevicePermission::Control);
+
+    let open = async {
+        let live_cwd = match session_id
+            .as_deref()
+            .filter(|_| wfr::is_pure_relative(&requested))
+        {
+            Some(id) => state.session_backend.live_cwd(id).await,
+            None => None,
+        };
+        let in_root = match root.clone() {
+            Some(root) => {
+                let (path, aliases) = (requested.clone(), aliases.clone());
+                ferryx_foundation::blocking::run_blocking(move || {
+                    Ok(open_stream_under_root(&root, &aliases, live_cwd, &path))
+                })
+                .await
+                .map_err(|_| E::Unavailable)
+                .and_then(|res| res)
+            }
+            None if outside_session.is_some() => Err(E::OutsideWorktree),
+            None => Err(E::WorktreeNotFound),
+        };
+        let (error, sid) = match (in_root, outside_session) {
+            (Err(error @ (E::OutsideWorktree | E::NotFound)), Some(sid)) => (error, sid),
+            (result, _) => return result,
+        };
+        if error == E::NotFound && !wfr::is_pure_relative(&requested) {
+            return Err(error);
+        }
+        let cwd = state
+            .session_backend
+            .live_cwd(sid)
+            .await
+            .or_else(|| session_cwd.clone());
+        if error == E::NotFound {
+            let (root, cwd) = (root.clone(), cwd.clone());
+            let inside = ferryx_foundation::blocking::run_blocking(move || {
+                Ok(match (root, cwd) {
+                    (Some(root), Some(cwd)) => std::fs::canonicalize(root)
+                        .and_then(|root| Ok((root, std::fs::canonicalize(cwd)?)))
+                        .is_ok_and(|(root, cwd)| wfr::path_starts_with(&cwd, &root)),
+                    _ => false,
+                })
+            })
+            .await
+            .map_err(|_| E::Unavailable)?;
+            if inside {
+                return Err(error);
+            }
+        }
+        if reference_chat_session_is_remote(&state, sid).await {
+            return Err(E::UnsupportedRemote);
+        }
+        let not_shown = if error == E::NotFound {
+            E::NotFound
+        } else {
+            E::NotShownInSession
+        };
+        let Some(shown) =
+            crate::remote::shown_path::ShownPath::new(&requested, home.as_deref(), cwd.as_deref())
+        else {
+            return Err(not_shown);
+        };
+        let target = shown.target().to_path_buf();
+        if !session_shown_path(&state, sid, req.registry_id.as_deref(), shown).await? {
+            return Err(not_shown);
+        }
+        ferryx_foundation::blocking::run_blocking(move || {
+            Ok(wfs::open_stream_outside_worktree_shown(&target))
+        })
+        .await
+        .map_err(|_| E::Unavailable)?
+    };
+
+    let outcome = tokio::select! {
+        biased;
+        _ = revoked.wait_for(|revoked| *revoked) => {
+            return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+        }
+        outcome = tokio::time::timeout_at(deadline, open) => outcome,
+    };
+    let opened = outcome.map_err(|_| gateway_timeout())??;
+    if *revoked.borrow() {
+        return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+    }
+    let Some(payload) = state
+        .worktree_file_streams
+        .register(device.id, opened, revoked)
+    else {
+        return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(payload)).into_response())
+}
+
+fn open_stream_under_root(
+    root: &Path,
+    aliases: &[PathBuf],
+    live_cwd: Option<PathBuf>,
+    path: &str,
+) -> Result<
+    crate::remote::worktree_file_stream::OpenedStreamFile,
+    crate::remote::worktree_file_read::WorktreeFileReadError,
+> {
+    use crate::remote::worktree_file_read as wfr;
+    use crate::remote::worktree_file_stream as wfs;
+    if let Some(live_cwd) = live_cwd {
+        if let (Ok(canonical_root), Ok(canonical_live)) =
+            (std::fs::canonicalize(root), std::fs::canonicalize(live_cwd))
+        {
+            if canonical_live != canonical_root
+                && wfr::path_starts_with(&canonical_live, &canonical_root)
+            {
+                let from_cwd =
+                    wfs::open_stream_in_root(root, aliases, Some(&canonical_live), path);
+                if !matches!(from_cwd, Err(wfr::WorktreeFileReadError::NotFound)) {
+                    return from_cwd;
+                }
+            }
+        }
+    }
+    wfs::open_stream_in_root(root, aliases, None, path)
+}
+
+/// Serves `GET` / `HEAD /api/v1/workspace/worktree-file-stream/{token}`.
+///
+/// The 256-bit random capability token authorizes reads of the single opened file without
+/// placing a long-lived device bearer token into `<video src>` URLs, while re-verifying on every
+/// request both the open-time revocation/downgrade watch and disk-backed device liveness
+/// (including cross-process revocation journal and idle expiry).
+pub async fn worktree_file_stream_boundary(
+    State(state): State<Arc<RemoteGatewayState>>,
+    method: axum::http::Method,
+    axum::extract::Path(stream_token): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(record) = state.worktree_file_streams.lookup(&stream_token) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if record.is_revoked() {
+        state.worktree_file_streams.revoke(&stream_token);
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let device_id = record.device_id.clone();
+    let auth_state = Arc::clone(&state);
+    let active = ferryx_foundation::blocking::run_blocking(move || {
+        Ok(auth_state
+            .auth_manager
+            .is_device_active(&device_id)
+            .unwrap_or(false))
+    })
+    .await
+    .unwrap_or(false);
+    if !active || record.is_revoked() {
+        state.worktree_file_streams.revoke_device(&record.device_id);
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(permit) = state.worktree_file_streams.try_acquire_stream() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    crate::remote::worktree_file_stream::serve_stream_response(
+        method,
+        &headers,
+        record,
+        permit,
+        Arc::clone(&state.worktree_file_streams),
+    )
+    .await
+}
+
+/// Serves `DELETE /api/v1/workspace/worktree-file-stream/{token}`.
+///
+/// Requires a valid device bearer token and revokes the stream only if owned by the caller
+/// (or by a `Control` device). Returns `204` without acting as a token existence oracle.
+pub async fn worktree_file_stream_delete_boundary(
+    State(state): State<Arc<RemoteGatewayState>>,
+    axum::extract::Path(stream_token): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let token = extract_token(&headers);
+    let Ok(permit) = crate::remote::workspace_api::AUTH_SLOTS
+        .clone()
+        .try_acquire_owned()
+    else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let auth_state = Arc::clone(&state);
+    let device = ferryx_foundation::blocking::run_blocking(move || {
+        let _permit = permit;
+        Ok(token.and_then(|t| auth_state.auth_manager.validate_token(&t).ok()))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(device) = device else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let is_control = device.permission == crate::remote::auth::DevicePermission::Control;
+    state
+        .worktree_file_streams
+        .revoke_if_authorized(&stream_token, &device.id, is_control);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 /// Resolves the canonical directory a session's files may be read from: its bound cwd, but only
 /// when that lies inside the repository root or a registered worktree of the workspace the
 /// session belongs to. A machine session's cwd follows the agent's live process cwd, which can leave every

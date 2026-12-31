@@ -386,6 +386,7 @@ mod tests {
                 offset: 0,
                 length: 16,
                 copy: false,
+                stream: false,
             },
             Some(&dir),
             None,

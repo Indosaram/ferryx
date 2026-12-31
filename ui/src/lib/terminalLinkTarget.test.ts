@@ -466,6 +466,147 @@ describe("terminalLinkTarget", () => {
 
       expect(openLocal).not.toHaveBeenCalled();
     });
+
+    it("opens streamable remote video directly without whole-file fetch", async () => {
+      const token: TerminalFileToken = {
+        type: "file",
+        path: "recordings/demo.mp4",
+        raw: "recordings/demo.mp4",
+      };
+      const fakeInvoke = vi.fn(async () => {
+        throw new Error("should not pre-fetch streamable media");
+      });
+      const openLocal = vi.fn(async () => true);
+
+      const ok = await openRemoteFileToken(token, {
+        workspaceId: "daemon:host-1:proj",
+        cwd: "/home/u/proj",
+        sessionId: "daemon-session:1",
+        shiftKey: false,
+        openLocal,
+        invokeFn: fakeInvoke as unknown as TerminalInvokeFn,
+      });
+
+      expect(ok).toBe(true);
+      expect(fakeInvoke).not.toHaveBeenCalled();
+      expect(openLocal).toHaveBeenCalledWith({
+        type: "file",
+        path: "recordings/demo.mp4",
+        raw: "recordings/demo.mp4",
+        remote: {
+          workspaceId: "daemon:host-1:proj",
+          path: "recordings/demo.mp4",
+          cwd: "/home/u/proj",
+          sessionId: "daemon-session:1",
+          streamed: true,
+        },
+      });
+    });
+
+    it("streams remote video to quarantined cache on Shift+click external open", async () => {
+      const token: TerminalFileToken = {
+        type: "file",
+        path: "/srv/demo.mov",
+        raw: "/srv/demo.mov",
+      };
+      const fakeInvoke = vi.fn(async () => ({
+        localPath: "/cache/demo.mov",
+        remotePath: "/srv/demo.mov",
+        byteLength: 50 * 1024 * 1024,
+      }));
+      const openLocal = vi.fn(async () => true);
+
+      const ok = await openRemoteFileToken(token, {
+        workspaceId: "daemon:host-1:proj",
+        cwd: "/srv",
+        sessionId: "daemon-session:1",
+        shiftKey: true,
+        openLocal,
+        invokeFn: fakeInvoke as unknown as TerminalInvokeFn,
+      });
+
+      expect(ok).toBe(true);
+      expect(fakeInvoke).toHaveBeenCalledWith("cmd_remote_file_download", {
+        workspaceId: "daemon:host-1:proj",
+        path: "/srv/demo.mov",
+        cwd: "/srv",
+        sessionId: "daemon-session:1",
+        destination: "cache",
+      });
+      expect(openLocal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          path: "/cache/demo.mov",
+          freshRemoteSnapshot: true,
+        }),
+      );
+    });
+
+    it("escalates remoteFileTooLarge on preview click to streamed remote preview instead of throwing", async () => {
+      const token: TerminalFileToken = {
+        type: "file",
+        path: "/var/log/huge.log",
+        raw: "/var/log/huge.log",
+      };
+      const fakeInvoke = vi.fn(async () => {
+        throw { code: "PAYLOAD_TOO_LARGE", details: { reason: "remoteFileTooLarge" } };
+      });
+      const openLocal = vi.fn(async () => true);
+
+      const ok = await openRemoteFileToken(token, {
+        workspaceId: "daemon:host-1:proj",
+        cwd: "/var/log",
+        sessionId: "daemon-session:1",
+        shiftKey: false,
+        openLocal,
+        invokeFn: fakeInvoke as unknown as TerminalInvokeFn,
+      });
+
+      expect(ok).toBe(true);
+      expect(openLocal).toHaveBeenCalledWith({
+        type: "file",
+        path: "/var/log/huge.log",
+        raw: "/var/log/huge.log",
+        remote: {
+          workspaceId: "daemon:host-1:proj",
+          path: "/var/log/huge.log",
+          cwd: "/var/log",
+          sessionId: "daemon-session:1",
+          streamed: true,
+        },
+      });
+    });
+
+    it("deduplicates concurrent cache downloads of the same remote file", async () => {
+      let resolveInvoke: (val: { localPath: string; remotePath: string; byteLength: number }) => void = () => {};
+      const fakeInvoke = vi.fn(
+        () => new Promise<{ localPath: string; remotePath: string; byteLength: number }>((resolve) => {
+          resolveInvoke = resolve;
+        }),
+      );
+      const token: TerminalFileToken = { type: "file", path: "/srv/video.mp4", raw: "/srv/video.mp4" };
+      const openLocal = vi.fn(async () => true);
+
+      const p1 = openRemoteFileToken(token, {
+        workspaceId: "daemon:host-1:proj",
+        cwd: "/srv",
+        sessionId: "daemon-session:1",
+        shiftKey: true,
+        openLocal,
+        invokeFn: fakeInvoke as unknown as TerminalInvokeFn,
+      });
+      const p2 = openRemoteFileToken(token, {
+        workspaceId: "daemon:host-1:proj",
+        cwd: "/srv",
+        sessionId: "daemon-session:1",
+        shiftKey: true,
+        openLocal,
+        invokeFn: fakeInvoke as unknown as TerminalInvokeFn,
+      });
+
+      resolveInvoke({ localPath: "/cache/video.mp4", remotePath: "/srv/video.mp4", byteLength: 99 });
+      await Promise.all([p1, p2]);
+      expect(fakeInvoke).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("mouse tracking helpers and event constants", () => {

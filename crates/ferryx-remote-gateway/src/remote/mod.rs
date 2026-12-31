@@ -60,6 +60,7 @@ pub mod webrtc_direct;
 pub mod workspace_api;
 pub mod workspace_catalog;
 pub mod worktree_file_read;
+pub mod worktree_file_stream;
 
 pub use auth::*;
 pub use backend::*;

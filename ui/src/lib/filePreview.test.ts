@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   createFilePreviewController,
+  toFilePreviewFailure,
   type FilePreviewDeps,
   type FilePreviewExternalRequest,
 } from "./filePreview";
@@ -545,5 +546,136 @@ describe("filePreview controller", () => {
     } finally {
       window.removeEventListener("ferryx:open-file-preview", onOpen);
     }
+  });
+
+  it("opens streamed remote videos via cmd_remote_file_preview_open and downloads on openExternal/downloadRemote", async () => {
+    const h = harness();
+    h.invoke.mockImplementation(async (command: string, args: Record<string, unknown> = {}) => {
+      if (command === "cmd_remote_file_preview_open") {
+        return {
+          handle: "stream-handle-1",
+          displayName: "demo.mp4",
+          kind: "video",
+          byteLength: 42 * 1024 * 1024,
+          encoding: null,
+          mediaType: "video/mp4",
+          mediaUrl: "http://127.0.0.1:45678/stream-handle-1",
+          text: null,
+          lineCount: null,
+          target: null,
+          resolvedPath: "/srv/recordings/demo.mp4",
+        };
+      }
+      if (command === "cmd_remote_file_download") {
+        return {
+          localPath: args.destination === "downloads" ? "/Users/me/Downloads/demo.mp4" : "/cache/demo.mp4",
+          remotePath: "/srv/recordings/demo.mp4",
+          byteLength: 42 * 1024 * 1024,
+        };
+      }
+      return null;
+    });
+
+    await h.controller.open(
+      { ...SOURCE, workspaceId: "daemon:host-1:proj" },
+      {
+        path: "recordings/demo.mp4",
+        backendSessionId: "daemon-session:1",
+        line: null,
+        col: null,
+        remote: {
+          workspaceId: "daemon:host-1:proj",
+          path: "recordings/demo.mp4",
+          cwd: "/srv",
+          sessionId: "daemon-session:1",
+          streamed: true,
+        },
+      },
+    );
+
+    expect(h.invoke).toHaveBeenCalledWith(
+      "cmd_remote_file_preview_open",
+      expect.objectContaining({
+        workspaceId: "daemon:host-1:proj",
+        path: "recordings/demo.mp4",
+        cwd: "/srv",
+        sessionId: null,
+      }),
+    );
+    expect(h.controller.getState()).toMatchObject({
+      status: "ready",
+      payload: { kind: "video", mediaUrl: "http://127.0.0.1:45678/stream-handle-1" },
+    });
+
+    await h.controller.openExternal();
+    expect(h.invoke).toHaveBeenCalledWith("cmd_remote_file_download", {
+      workspaceId: "daemon:host-1:proj",
+      path: "/srv/recordings/demo.mp4",
+      cwd: null,
+      sessionId: null,
+      destination: "cache",
+    });
+    expect(h.openExternalFile).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "/cache/demo.mp4" }),
+    );
+
+    const saved = await h.controller.downloadRemote?.();
+    expect(saved).toEqual({
+      localPath: "/Users/me/Downloads/demo.mp4",
+      remotePath: "/srv/recordings/demo.mp4",
+      byteLength: 42 * 1024 * 1024,
+    });
+  });
+
+  it("retains streamed request metadata when escalated stream open fails with TooLarge and maps remoteFileMissing", async () => {
+    const h = harness();
+    h.invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_paired_file_fetch") {
+        throw { code: "PAYLOAD_TOO_LARGE", details: { reason: "remoteFileTooLarge" } };
+      }
+      if (command === "cmd_remote_file_preview_open") {
+        throw {
+          code: "INVALID_ARGUMENT",
+          message: "too large",
+          details: { reason: "TooLarge", byteLength: 50 * 1024 * 1024, limit: 2 * 1024 * 1024 },
+        };
+      }
+      if (command === "cmd_remote_file_download") {
+        return { localPath: "/Users/me/Downloads/huge.log", remotePath: "/srv/huge.log", byteLength: 50 * 1024 * 1024 };
+      }
+      return null;
+    });
+
+    await h.controller.open(
+      { ...SOURCE, workspaceId: "daemon:host-1:proj" },
+      {
+        path: "/cache/stale.log",
+        backendSessionId: "daemon-session:1",
+        line: null,
+        col: null,
+        remote: {
+          workspaceId: "daemon:host-1:proj",
+          path: "/srv/huge.log",
+          sessionId: "daemon-session:1",
+        },
+      },
+    );
+
+    const failed = h.controller.getState();
+    expect(failed.status).toBe("failed");
+    if (failed.status !== "failed") throw new Error("expected failed");
+    expect(failed.request.path).toBe("/srv/huge.log");
+    expect(failed.request.remote?.streamed).toBe(true);
+    expect(failed.failure.reason).toBe("TooLarge");
+
+    const downloaded = await h.controller.downloadRemote?.();
+    expect(downloaded?.localPath).toBe("/Users/me/Downloads/huge.log");
+
+    // Verify remoteFileMissing maps to MissingFile so failure UI suppresses Download CTA.
+    const missing = toFilePreviewFailure(
+      { code: "NOT_FOUND", message: "missing", details: { reason: "remoteFileMissing" } },
+      "fallback",
+    );
+    expect(missing.reason).toBe("MissingFile");
   });
 });

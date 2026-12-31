@@ -132,7 +132,7 @@ pub struct RdUploadedFile {
 pub struct RdDownloadedFile {
     pub local_path: String,
     pub remote_path: String,
-    pub byte_length: usize,
+    pub byte_length: u64,
 }
 
 enum RdInputOp {
@@ -1550,51 +1550,6 @@ fn sanitize_rd_file_name(raw: &str) -> String {
     cleaned
 }
 
-fn unique_rd_download_path(dir: &std::path::Path, remote_path: &str) -> PathBuf {
-    let raw_name = remote_path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("remote-file")
-        .trim();
-    let safe_name: String = raw_name
-        .chars()
-        .map(|c| {
-            if c == '/' || c == '\\' || c == '\0' || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let safe_name = safe_name.trim_start_matches('.');
-    let safe_name = if safe_name.is_empty() {
-        "remote-file"
-    } else {
-        safe_name
-    };
-    let initial = dir.join(safe_name);
-    if !initial.exists() {
-        return initial;
-    }
-    let stem = std::path::Path::new(safe_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("remote-file");
-    let ext = std::path::Path::new(safe_name)
-        .extension()
-        .and_then(|e| e.to_str());
-    for idx in 1..=999 {
-        let candidate = match ext {
-            Some(e) => dir.join(format!("{stem}-{idx}.{e}")),
-            None => dir.join(format!("{stem}-{idx}")),
-        };
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{stem}-{}", &uuid::Uuid::new_v4().to_string()[..8]))
-}
-
 pub async fn send_clipboard_image<F, Fut>(
     rd_session_id: String,
     png_base64: Option<String>,
@@ -1747,25 +1702,6 @@ pub async fn download_file<R: tauri::Runtime, L: DaemonLifecycle>(
     remote_path: String,
 ) -> Result<RdDownloadedFile, IpcError> {
     let entry = session_or_not_found(&rd_session_id)?;
-    let max_bytes = ferryx_ssh::remote_file::REMOTE_FILE_MAX_BYTES;
-    let (resolved_remote_path, bytes) = match &entry.target {
-        RdTransferTarget::Ssh(host) => {
-            ferryx_ssh::remote_file::fetch_ssh_file_bytes(host, &remote_path, max_bytes).await?
-        }
-        RdTransferTarget::Paired {
-            host_id,
-            generation,
-        } => {
-            ferryx_paired_host_runtime::file_read::read_paired_file_bytes_by_host(
-                daemon,
-                host_id,
-                *generation,
-                &remote_path,
-                max_bytes,
-            )
-            .await?
-        }
-    };
     let download_dir = app
         .path()
         .download_dir()
@@ -1776,28 +1712,36 @@ pub async fn download_file<R: tauri::Runtime, L: DaemonLifecycle>(
                 format!("Could not resolve Downloads directory: {err}"),
             )
         })?;
-    let byte_length = bytes.len();
-    let remote_for_name = resolved_remote_path.clone();
-    let local_path = run_blocking(move || {
-        std::fs::create_dir_all(&download_dir).map_err(|err| {
-            rd_error(
-                RD_CONNECT_FAILED,
-                format!("Could not prepare Downloads directory: {err}"),
-            )
-        })?;
-        let target = unique_rd_download_path(&download_dir, &remote_for_name);
-        std::fs::write(&target, &bytes).map_err(|err| {
-            rd_error(
-                RD_CONNECT_FAILED,
-                format!("Could not save downloaded file: {err}"),
-            )
-        })?;
-        ferryx_ssh::remote_file::mark_downloaded(&target);
-        Ok(target)
-    })
-    .await?;
+    let cache_root = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| download_dir.clone());
+    let (local_path, resolved_remote_path, byte_length) = match &entry.target {
+        RdTransferTarget::Ssh(host) => {
+            let fetched =
+                ferryx_ssh::remote_file::download_ssh_file_to_dir(host, &remote_path, download_dir)
+                    .await?;
+            (fetched.local_path, fetched.remote_path, fetched.byte_length)
+        }
+        RdTransferTarget::Paired {
+            host_id,
+            generation,
+        } => {
+            let (local, resolved, len) =
+                ferryx_paired_host_runtime::file_read::download_paired_file_by_host(
+                    daemon,
+                    host_id,
+                    *generation,
+                    &remote_path,
+                    &cache_root,
+                    &download_dir,
+                )
+                .await?;
+            (local.to_string_lossy().into_owned(), resolved, len)
+        }
+    };
     Ok(RdDownloadedFile {
-        local_path: local_path.to_string_lossy().into_owned(),
+        local_path,
         remote_path: resolved_remote_path,
         byte_length,
     })

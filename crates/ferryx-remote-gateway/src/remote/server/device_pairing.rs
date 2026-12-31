@@ -374,7 +374,10 @@ pub async fn revoke_device(
     }
 
     match state.auth_manager.revoke_device(&device_id) {
-        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(true) => {
+            state.worktree_file_streams.revoke_device(&device_id);
+            Ok(StatusCode::NO_CONTENT)
+        }
         Ok(false) => Err((StatusCode::NOT_FOUND, "Device not found".into())),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
@@ -420,12 +423,12 @@ pub async fn set_device_permission(
         ));
     }
     let auth = Arc::clone(&state.auth_manager);
-    ferryx_foundation::blocking::run_blocking(move || {
-        Ok(auth.set_device_permission(&device_id, request.permission))
+    let device_id_for_auth = device_id.clone();
+    let updated = ferryx_foundation::blocking::run_blocking(move || {
+        Ok(auth.set_device_permission(&device_id_for_auth, request.permission))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map(Json)
     .map_err(|e| match e {
         crate::remote::auth::PermissionChangeError::NotFound => {
             (StatusCode::NOT_FOUND, "Device not found".into())
@@ -436,5 +439,8 @@ pub async fn set_device_permission(
         crate::remote::auth::PermissionChangeError::Auth(e) => {
             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         }
-    })
+    })?;
+    // Drop any existing media streams issued under the previous permission role.
+    state.worktree_file_streams.revoke_device(&device_id);
+    Ok(Json(updated))
 }

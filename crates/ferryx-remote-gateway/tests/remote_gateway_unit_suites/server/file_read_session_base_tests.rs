@@ -138,6 +138,7 @@ fn req(path: &str, cwd: Option<&str>) -> super::super::machine_protocol::FileRea
         offset: 0,
         length: 16,
         copy: false,
+        stream: false,
     }
 }
 

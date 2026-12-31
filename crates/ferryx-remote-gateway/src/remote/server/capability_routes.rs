@@ -188,18 +188,19 @@ pub fn gateway_capability_names(
     capabilities
 }
 
-pub fn reference_chat_read_capabilities() -> [&'static str; 5] {
+pub fn reference_chat_read_capabilities() -> [&'static str; 6] {
     [
         reference_types::REFERENCE_HISTORY_DELTA_V1,
         reference_types::REFERENCE_PAYLOAD_V1,
         reference_types::REFERENCE_IMAGE_V1_CAPABILITY,
         reference_types::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
         crate::remote::worktree_file_read::WORKTREE_FILE_READ_V2_CAPABILITY,
+        crate::remote::worktree_file_stream::WORKTREE_FILE_STREAM_CAPABILITY,
     ]
 }
 
-pub fn reference_chat_control_capabilities() -> [&'static str; 7] {
-    let [history, payload, image, workspace_files, file_read_v2] =
+pub fn reference_chat_control_capabilities() -> [&'static str; 8] {
+    let [history, payload, image, workspace_files, file_read_v2, file_stream_v1] =
         reference_chat_read_capabilities();
     [
         history,
@@ -207,6 +208,7 @@ pub fn reference_chat_control_capabilities() -> [&'static str; 7] {
         image,
         workspace_files,
         file_read_v2,
+        file_stream_v1,
         reference_control::REFERENCE_COMPOSER_CONTROL_CAPABILITY,
         reference_types::REFERENCE_SEND_QUEUE_V1,
     ]

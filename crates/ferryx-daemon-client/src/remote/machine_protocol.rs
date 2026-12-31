@@ -612,6 +612,11 @@ pub struct FileReadRequest {
     /// viewer's whole-file size cap (a copy streams pages to disk).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copy: bool,
+    /// Set by streaming range preview and unbounded remote readers: follows symlinks like a
+    /// normal preview while skipping the legacy 8 MiB whole-file ceiling because each request
+    /// reads at most [`FILE_READ_CHUNK_MAX_BYTES`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

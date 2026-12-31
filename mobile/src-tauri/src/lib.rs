@@ -22,6 +22,7 @@ mod car_bridge;
 mod carplay_credentials;
 mod haptics;
 pub mod mail;
+mod media_proxy;
 mod preview_proxy;
 mod push;
 mod push_seal;
@@ -99,6 +100,8 @@ pub fn run() {
             preview_proxy::preview_stop_all,
             preview_proxy::preview_list,
             preview_proxy::preview_supply_ticket,
+            media_proxy::media_stream_start,
+            media_proxy::media_stream_stop,
             biometric::secret_list_names,
             biometric::secret_save,
             biometric::secret_delete,

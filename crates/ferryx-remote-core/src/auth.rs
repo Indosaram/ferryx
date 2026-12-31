@@ -1264,6 +1264,33 @@ impl AuthManager {
             .cloned()
     }
 
+    /// Disk-aware liveness check (matching [`Self::validate_token`]'s fingerprint + fail-closed
+    /// revocation journal fast path) for capability-token routes that do not present a bearer.
+    pub fn is_device_active(&self, device_id: &str) -> Result<bool, AuthError> {
+        let validation = self.validation.read();
+        let loaded = self.loaded_fingerprint.read();
+        let unchanged = match self.persistence_path.as_deref() {
+            None => true,
+            Some(path) => loaded.as_ref().is_some_and(|fingerprint| {
+                fingerprint.reusable()
+                    && FileFingerprint::read(path).as_ref().ok() == Some(fingerprint)
+                    && matches!(
+                        std::fs::metadata(revocation_journal_path(path)),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    )
+            }),
+        };
+        if unchanged {
+            return Ok(self.live_device(device_id).is_some());
+        }
+        drop(loaded);
+        drop(validation);
+        let transaction = self.begin_transaction()?;
+        let active = self.live_device(device_id).is_some();
+        *self.loaded_fingerprint.write() = transaction.reloaded_fingerprint;
+        Ok(active)
+    }
+
     /// Registration and revocation both hold the devices lock before the
     /// signal registry lock. A caller validated just before revocation either
     /// gets its latched signal or is rejected here; there is no subscribe gap.

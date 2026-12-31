@@ -253,6 +253,15 @@ pub fn ssh_plan(
     Ok(ShellCommandPlan { program, args })
 }
 
+/// Builds a non-interactive OpenSSH plan that invokes the remote `sftp` subsystem (`ssh -T ... -s <target> sftp`).
+pub fn sftp_plan(host: &SshHost) -> Result<ShellCommandPlan, IpcError> {
+    let mut plan = ssh_plan(host, "sftp".to_string(), false)?;
+    // OpenSSH requires `-s` before the destination host, which sits immediately before `"sftp"`.
+    let insert_at = plan.args.len().saturating_sub(2);
+    plan.args.insert(insert_at, "-s".to_string());
+    Ok(plan)
+}
+
 /// Makes `plan` ride the daemon's existing master. The reuse options go first because OpenSSH
 /// honours the earliest `-o` for a given keyword, and `ssh_plan` already sets `ControlPath=none`.
 pub fn use_master(plan: &mut ShellCommandPlan, socket: &std::path::Path) {
@@ -585,6 +594,20 @@ pub fn spawn_child(
     stdin: Stdio,
 ) -> Result<tokio::process::Child, IpcError> {
     spawn_child_with_stdout(plan, stdin, Stdio::piped())
+}
+
+/// Spawns an SSH child with stdin and stdout piped and stderr discarded so unconsumed
+/// OpenSSH banners/diagnostics can never fill the stderr pipe buffer and deadlock SFTP.
+pub fn spawn_piped(plan: &ShellCommandPlan) -> Result<tokio::process::Child, IpcError> {
+    ferryx_foundation::util::no_window_tokio_command(&plan.program)
+        .args(&plan.args)
+        .envs(super::password::environment(&plan.args)?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| IpcError::new(IpcErrorCode::IoError, format!("Failed to start SSH: {e}")))
 }
 
 fn spawn_child_with_stdout(

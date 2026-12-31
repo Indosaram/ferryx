@@ -1,9 +1,20 @@
 /**
- * Ranged reads of POST /api/v1/workspace/worktree-file-read: a binary file arrives in bounded
- * chunks that all carry the version of the first one.
+ * Ranged reads of POST /api/v1/workspace/worktree-file-read and capability-token HTTP Range
+ * media streams on /api/v1/workspace/worktree-file-stream-open + /worktree-file-stream/{token}.
  */
-import { FILE_PREVIEW_LIMITS } from "../lib/filePreviewTypes";
+import { FILE_PREVIEW_LIMITS, isStreamableRemoteMediaPath } from "../lib/filePreviewTypes";
 import { ASSET_LIMITS, fromBase64, type ReadAsset } from "../lib/previewAssets";
+
+export { isStreamableRemoteMediaPath };
+
+export const WORKTREE_FILE_STREAM_OPEN_ROUTE = "/api/v1/workspace/worktree-file-stream-open";
+export const WORKTREE_FILE_STREAM_PREFIX = "/api/v1/workspace/worktree-file-stream/";
+/** Raw binary Range chunk size when a PWA pulls streamable media over an E2E tunnel. */
+export const PWA_STREAM_CHUNK_BYTES = 1024 * 1024;
+/** Maximum inline Blob size buffered in JS RAM for a plain browser (PWA) over Relay E2E. */
+export const PWA_RELAY_INLINE_MEDIA_MAX_BYTES = 64 * 1024 * 1024;
+/** Maximum Blob download size in plain browsers without streaming `showSaveFilePicker`. */
+export const PWA_RELAY_BLOB_DOWNLOAD_MAX_BYTES = 256 * 1024 * 1024;
 
 export type FileReadResponse = { readonly status: number; readonly body: string };
 
@@ -296,4 +307,180 @@ export function remoteAssetReader(
     const response = outcome && !outcome.ok ? outcome.response : null;
     throw new Error((response && errorCode(response.body)) ?? "unavailable");
   };
+}
+
+export type OpenedWorktreeMediaStream = {
+  readonly streamToken: string;
+  readonly relPath: string;
+  readonly kind: BinaryKind;
+  readonly mediaType: string;
+  readonly size: number;
+  readonly version: string;
+};
+
+export type OpenStreamOutcome =
+  | { readonly ok: true; readonly stream: OpenedWorktreeMediaStream }
+  | { readonly ok: false; readonly unsupported: boolean; readonly response: FileReadResponse | null };
+
+export function parseOpenedStream(body: string): OpenedWorktreeMediaStream | null {
+  let value: Record<string, unknown> | null;
+  try {
+    value = JSON.parse(body) as Record<string, unknown> | null;
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+  if (
+    !value ||
+    typeof value.streamToken !== "string" ||
+    !value.streamToken ||
+    typeof value.relPath !== "string" ||
+    typeof value.mediaType !== "string" ||
+    typeof value.size !== "number" ||
+    !Number.isSafeInteger(value.size) ||
+    value.size < 0
+  ) {
+    return null;
+  }
+  const kind =
+    value.kind === "image" || value.kind === "audio" || value.kind === "video" || value.kind === "pdf"
+      ? value.kind
+      : null;
+  if (!kind) return null;
+  return {
+    streamToken: value.streamToken,
+    relPath: value.relPath,
+    kind,
+    mediaType: value.mediaType,
+    size: value.size,
+    version: typeof value.version === "string" ? value.version : "",
+  };
+}
+
+/**
+ * Opens an unbounded capability-token HTTP Range stream on the paired host. Returns
+ * `unsupported: true` when talking to an older host that predates `worktreeFileStreamV1`.
+ */
+export async function openWorktreeFileStream(
+  sendOpen: FileReadSend,
+  request: Readonly<Record<string, unknown>>,
+  options: FileReadSendOptions,
+): Promise<OpenStreamOutcome> {
+  options.signal?.throwIfAborted();
+  const response = await sendOpen(JSON.stringify(request), options);
+  // Parse a 200 streamToken BEFORE checking abort so callers that closed while open was in flight
+  // can immediately DELETE the opened stream token instead of leaking a server FD until idle TTL.
+  if (response?.status === 200) {
+    const parsed = parseOpenedStream(response.body);
+    if (parsed) return { ok: true, stream: parsed };
+  }
+  options.signal?.throwIfAborted();
+  if (!response) return { ok: false, unsupported: false, response: null };
+  if (response.status === 404 || response.status === 405) {
+    const code = errorCode(response.body);
+    // Older hosts return route-level 404/405 with empty body or generic NOT_FOUND / METHOD_NOT_ALLOWED.
+    // Hosts that implement worktreeFileStreamV1 return typed FILE_NOT_FOUND / SESSION_NOT_FOUND / WORKTREE_NOT_FOUND.
+    if (!code || code === "NOT_FOUND" || code === "METHOD_NOT_ALLOWED") {
+      return { ok: false, unsupported: true, response };
+    }
+  }
+  if (response.status !== 200) {
+    return { ok: false, unsupported: false, response };
+  }
+  return { ok: false, unsupported: false, response: null };
+}
+
+export type StreamRangeResponse = {
+  readonly status: number;
+  readonly body: Uint8Array;
+};
+
+export type FetchStreamRangeFn = (
+  streamToken: string,
+  rangeHeader: string,
+  options?: FileReadSendOptions,
+) => Promise<StreamRangeResponse | null>;
+
+export type PipeRawStreamOptions = ReadWholeFileOptions & {
+  readonly onChunk: (chunk: Uint8Array) => Promise<void> | void;
+};
+
+/**
+ * Streams raw binary Range chunks from `/api/v1/workspace/worktree-file-stream/{token}` to an
+ * incremental consumer (`onChunk`) with O(chunk) memory usage.
+ */
+export async function pipeRawStreamRanges(
+  fetchRange: FetchStreamRangeFn,
+  stream: OpenedWorktreeMediaStream,
+  { signal, machineId, onProgress, onChunk }: PipeRawStreamOptions,
+): Promise<boolean> {
+  if (!Number.isSafeInteger(stream.size) || stream.size < 0) return false;
+  if (stream.size === 0) {
+    onProgress?.(0, 0);
+    return true;
+  }
+  let offset = 0;
+  while (offset < stream.size) {
+    signal?.throwIfAborted();
+    onProgress?.(offset, stream.size);
+    const end = Math.min(stream.size - 1, offset + PWA_STREAM_CHUNK_BYTES - 1);
+    const res = await fetchRange(stream.streamToken, `bytes=${offset}-${end}`, {
+      signal,
+      machineId,
+    });
+    signal?.throwIfAborted();
+    if (!res || (res.status !== 200 && res.status !== 206) || res.body.length === 0) {
+      return false;
+    }
+    // A 200 OK for a non-zero offset means an intermediary ignored the Range header and sent from byte 0.
+    if (res.status === 200 && offset > 0) return false;
+    const take = Math.min(res.body.length, stream.size - offset);
+    const slice = take === res.body.length ? res.body : res.body.subarray(0, take);
+    await onChunk(slice);
+    offset += take;
+    if (res.status === 200 && offset < stream.size) return false;
+  }
+  onProgress?.(stream.size, stream.size);
+  return true;
+}
+
+/**
+ * Reads raw binary Range chunks into an array of chunk slices (avoiding a single monolithic
+ * `new Uint8Array(stream.size)` upfront allocation before creating a `Blob`).
+ */
+export async function readRawStreamChunks(
+  fetchRange: FetchStreamRangeFn,
+  stream: OpenedWorktreeMediaStream,
+  options: ReadWholeFileOptions,
+): Promise<Uint8Array[] | null> {
+  const chunks: Uint8Array[] = [];
+  const ok = await pipeRawStreamRanges(fetchRange, stream, {
+    ...options,
+    onChunk: (chunk) => {
+      chunks.push(chunk);
+    },
+  });
+  return ok ? chunks : null;
+}
+
+/**
+ * Reads raw binary Range chunks from `/api/v1/workspace/worktree-file-stream/{token}` with no
+ * base64 overhead (used by web/PWA clients over Relay E2E when no loopback proxy is available).
+ */
+export async function readRawStreamRanges(
+  fetchRange: FetchStreamRangeFn,
+  stream: OpenedWorktreeMediaStream,
+  options: ReadWholeFileOptions,
+): Promise<Uint8Array | null> {
+  const chunks = await readRawStreamChunks(fetchRange, stream, options);
+  if (!chunks) return null;
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(stream.size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
 }

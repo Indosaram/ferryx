@@ -107,7 +107,12 @@ import {
   WORKTREE_FILE_READ_ROUTE,
   type FileReadSendOptions,
   type FileViewerTarget,
+  type MediaStreamTransport,
 } from "./RemoteFileViewerSheet";
+import {
+  WORKTREE_FILE_STREAM_OPEN_ROUTE,
+  WORKTREE_FILE_STREAM_PREFIX,
+} from "./remoteFileRead";
 import { listedWorktreeSessions, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useNotificationSettings } from "../lib/notificationSettings";
@@ -8833,8 +8838,8 @@ export const RemoteHostConnection: React.FC<{
       });
       return { status: response.status, body: new TextDecoder().decode(response.body) };
     };
-    return overMachineLink(accountDiscovery, machineId, send, init.signal);
-  }, [accountDiscovery, activeMachineId, isAccountMode, token, transportBaseUrl]);
+    return overMachineLink(accountDiscoveryRef.current, machineId, send, init.signal);
+  }, [activeMachineId, isAccountMode, token, transportBaseUrl]);
   const submitNewWorktree = useCallback(async () => {
     const target = newWorktreeTarget ?? (model.context.workspaceId ? { machineId: activeMachineId, workspaceId: model.context.workspaceId } : null);
     const workspaceId = target?.workspaceId ?? null;
@@ -8943,6 +8948,196 @@ export const RemoteHostConnection: React.FC<{
       ),
     [activeMachineId, worktreeRequest],
   );
+  const mediaStreamTransport = useMemo<MediaStreamTransport>(() => {
+    const fetchStreamRange: MediaStreamTransport["fetchStreamRange"] = async (
+      streamToken,
+      rangeHeader,
+      options,
+    ) => {
+      const targetMachineId = options?.machineId !== undefined ? options.machineId : activeMachineId;
+      const path = `${WORKTREE_FILE_STREAM_PREFIX}${encodeURIComponent(streamToken)}`;
+      if (activeTunnelConnection && (!isAccountMode || !targetMachineId || targetMachineId === activeMachineId)) {
+        const res = await activeTunnelConnection.transport.fetchLike(path, {
+          method: "GET",
+          headers: { Range: rangeHeader },
+          signal: options?.signal,
+        });
+        return { status: res.status, body: res.body };
+      }
+      if (!isAccountMode || !targetMachineId) {
+        const res = await remoteFetch(transportBaseUrl, path, {
+          method: "GET",
+          headers: { Range: rangeHeader },
+          signal: options?.signal,
+        });
+        return { status: res.status, body: new Uint8Array(await res.arrayBuffer()) };
+      }
+      return overMachineLink(
+        accountDiscoveryRef.current,
+        targetMachineId,
+        async (link) => {
+          const res = await link.transport.fetchLike(path, {
+            method: "GET",
+            headers: { Range: rangeHeader },
+            signal: options?.signal,
+          });
+          return { status: res.status, body: res.body };
+        },
+        options?.signal,
+      );
+    };
+
+    return {
+      openStream: (body, options) =>
+        worktreeRequest(
+          options?.machineId !== undefined ? options.machineId : activeMachineId,
+          WORKTREE_FILE_STREAM_OPEN_ROUTE,
+          { method: "POST", body, signal: options?.signal },
+        ),
+      closeStream: async (streamToken, machineId) => {
+        await worktreeRequest(
+          machineId !== undefined ? machineId : activeMachineId,
+          `${WORKTREE_FILE_STREAM_PREFIX}${encodeURIComponent(streamToken)}`,
+          { method: "DELETE" },
+        ).catch(() => undefined);
+      },
+      resolveDirectUrl: (streamToken, machineId) => {
+        // Native mobile webviews route through the loopback proxy (avoids CSP and Android cleartext blocks).
+        if (detectPreviewRuntime() === "native") return null;
+        if (activeTunnelConnection || transport.type === "relay" || isAccountMode) return null;
+        if (machineId && machineId !== activeMachineId) return null;
+        const base = transportBaseUrl.replace(/\/+$/, "");
+        if (!base.startsWith("http://") && !base.startsWith("https://")) return null;
+        if (relayE2EFor(base)) return null;
+        if (
+          typeof window !== "undefined" &&
+          window.location.protocol === "https:" &&
+          base.startsWith("http://")
+        ) {
+          return null;
+        }
+        return `${base}${WORKTREE_FILE_STREAM_PREFIX}${encodeURIComponent(streamToken)}`;
+      },
+      startNativeProxy: detectPreviewRuntime() === "native"
+        ? async (streamToken, machineId, signal) => {
+            const isOtherMachine = Boolean(machineId && machineId !== activeMachineId);
+            const peerMachine = isOtherMachine
+              ? accountDiscoveryRef.current.machines.find((m) => m.machineId === machineId) ?? null
+              : null;
+            if (isOtherMachine && !peerMachine) return null;
+            const targetMachineId =
+              peerMachine?.machineId ??
+              activeTunnelConnection?.machine.machineId ??
+              activeHost?.machineId ??
+              null;
+            const epoch = peerMachine
+              ? String(peerMachine.enrollmentEpoch)
+              : activeTunnelConnection
+                ? String(activeTunnelConnection.machine.enrollmentEpoch)
+                : activeHost?.enrollmentEpoch ?? null;
+            const attachKey =
+              peerMachine?.attachPublicKey ??
+              activeTunnelConnection?.machine.attachPublicKey ??
+              activeHost?.attachPublicKey ??
+              null;
+            const targetRelayOrigin = peerMachine
+              ? peerMachine.relayOrigin || relayUrl
+              : activeTunnelConnection
+                ? activeTunnelConnection.machine.relayOrigin || relayUrl
+                : activeHost?.relayOrigin ?? null;
+            const directWsUrl =
+              !peerMachine && !activeTunnelConnection && transport.type !== "relay" ? transport.url : null;
+            if ((!token && !accountSessionToken) || !targetMachineId || !epoch || !attachKey) return null;
+            const session: { relayOrigin: string | null; sessionId: string } | null = directWsUrl
+              ? { relayOrigin: targetRelayOrigin, sessionId: "direct" }
+              : peerMachine || activeTunnelConnection
+                ? await dialRelay({
+                    relayOrigin: relayUrl,
+                    machineId: targetMachineId,
+                    route: accountHomeRelayRoute(relayUrl, targetMachineId),
+                    allocate: (origin, s) =>
+                      allocateSession(origin, accountSessionToken ?? "", targetMachineId, s),
+                    open: (origin, sessionId) => ({
+                      relayOrigin: origin === relayUrl ? targetRelayOrigin ?? relayUrl : origin,
+                      sessionId,
+                    }),
+                  })
+                : targetRelayOrigin && token
+                  ? await dialRelay({
+                      relayOrigin: targetRelayOrigin,
+                      machineId: targetMachineId,
+                      route: hostHomeRelayRoute(hostId),
+                      allocate: (origin, s) =>
+                        allocateE2ESession(origin, token, targetMachineId, undefined, s),
+                      open: (origin, sessionId) => ({ relayOrigin: origin, sessionId }),
+                    })
+                  : null;
+            if (!session || signal?.aborted) return null;
+            const { invoke } = await import("@tauri-apps/api/core");
+            const started = await invoke<{ streamId: string; port: number; url: string }>(
+              "media_stream_start",
+              {
+                request: {
+                  machineId: targetMachineId,
+                  sessionId: session.sessionId,
+                  enrollmentEpoch: epoch,
+                  pinnedMachineAttachPublicKey: attachKey,
+                  relayOrigin: session.relayOrigin,
+                  directWsUrl,
+                  streamToken,
+                },
+              },
+            );
+            return started?.streamId && started?.url ? started : null;
+          }
+        : undefined,
+      stopNativeProxy: detectPreviewRuntime() === "native"
+        ? async (streamId) => {
+            const { invoke } = await import("@tauri-apps/api/core");
+            await invoke("media_stream_stop", { streamId }).catch(() => undefined);
+          }
+        : undefined,
+      fetchStreamRange,
+      withStreamLink: async (machineId, signal, run) => {
+        const targetMachineId = machineId !== undefined ? machineId : activeMachineId;
+        if (
+          !isAccountMode ||
+          !targetMachineId ||
+          (activeTunnelConnection && targetMachineId === activeMachineId)
+        ) {
+          return run(fetchStreamRange);
+        }
+        return overMachineLink(
+          accountDiscoveryRef.current,
+          targetMachineId,
+          (link) =>
+            run(async (streamToken, rangeHeader, opts) => {
+              const path = `${WORKTREE_FILE_STREAM_PREFIX}${encodeURIComponent(streamToken)}`;
+              const res = await link.transport.fetchLike(path, {
+                method: "GET",
+                headers: { Range: rangeHeader },
+                signal: opts?.signal ?? signal,
+              });
+              return { status: res.status, body: res.body };
+            }),
+          signal,
+        );
+      },
+    };
+  }, [
+    accountSessionToken,
+    activeHost,
+    activeMachineId,
+    activeTunnelConnection,
+    hostId,
+    isAccountMode,
+    relayUrl,
+    token,
+    transport.type,
+    transport.url,
+    transportBaseUrl,
+    worktreeRequest,
+  ]);
 
   /* Phone worktree delete: the row's Delete opens the confirm sheet; success refetches the list. */
   const [deleteWorktreeTarget, setDeleteWorktreeTarget] = useState<WorktreeDeleteTarget | null>(null);
@@ -11743,6 +11938,7 @@ export const RemoteHostConnection: React.FC<{
       <RemoteFileViewerSheet
         target={fileViewerTarget}
         send={readWorktreeFile}
+        streamMedia={mediaStreamTransport}
         onClose={closeFileViewer}
         onOpenFile={openChatFile}
         edgeSwipe={!desktopSidebar && edgeSwipeHost}

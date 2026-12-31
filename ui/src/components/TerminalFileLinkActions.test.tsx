@@ -5,9 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TERMINAL_FILE_LINK_ACTION_EVENT } from "../lib/terminalLinkTarget";
 import { TerminalFileLinkActions } from "./TerminalFileLinkActions";
 
-vi.mock("../lib/terminalLinkTarget", () => ({
-  TERMINAL_FILE_LINK_ACTION_EVENT: "ferryx:terminal-file-link-actions",
-}));
+vi.mock("../lib/terminalLinkTarget", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/terminalLinkTarget")>();
+  return {
+    ...actual,
+    TERMINAL_FILE_LINK_ACTION_EVENT: "ferryx:terminal-file-link-actions",
+  };
+});
 
 const mockCopyTextToClipboard = vi.fn().mockResolvedValue(true);
 vi.mock("../lib/clipboard", () => ({

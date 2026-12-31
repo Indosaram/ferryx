@@ -18,17 +18,22 @@ import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 import { loadFileLinkEditor } from "./fileLinkSettings";
 import { previewServiceFailureHeadline } from "./filePreviewFailureCopy";
 import { resolveMarkdownDocumentPath } from "./markdownDocLink";
+import { remoteFileFetchErrorMessage } from "./terminalLinkTarget";
 import {
   FILE_PREVIEW_COMMANDS,
+  REMOTE_FILE_PREVIEW_COMMANDS,
   filePreviewErrorReason,
   isFilePreviewErrorReason,
+  isStreamableRemoteMediaPath,
   type FilePreviewErrorDetails,
+  type FilePreviewErrorReason,
   type FilePreviewFailure,
   type FilePreviewHandle,
   type FilePreviewMarkdownCapability,
   type FilePreviewOpenRequest,
   type FilePreviewPayload,
   type FilePreviewSource,
+  type RemotePreviewOrigin,
 } from "./filePreviewTypes";
 
 /** External-open target: always the ORIGINAL click, never a preview handle. */
@@ -95,6 +100,7 @@ export type FilePreviewController = {
   reload(): Promise<void>;
   close(): Promise<void>;
   openExternal(): Promise<void>;
+  downloadRemote?(options?: { savePath?: string }): Promise<{ localPath: string; remotePath: string; byteLength: number } | null>;
   markdownCapability(): FilePreviewMarkdownCapability | null;
   reportFailure(generation: number, failure: FilePreviewFailure): void;
 };
@@ -116,13 +122,42 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+function isAbsoluteOrHomeRemotePath(path: string): boolean {
+  return /^(?:[/\\~]|[a-zA-Z]:[\\/])/.test(path);
+}
+
+/**
+ * Paired-host reads only consult `sessionId` when the path is relative and no `cwd` is available.
+ * Omitting `sessionId` once a path is absolute (or has an explicit `cwd`) ensures closing the
+ * originating terminal pane never breaks Reload, Download, or Open Externally.
+ */
+function effectiveRemoteSessionId(remote: RemotePreviewOrigin): string | null {
+  if (isAbsoluteOrHomeRemotePath(remote.path) || remote.cwd) return null;
+  return remote.sessionId ?? null;
+}
+
+function mappedRemoteErrorReason(error: unknown): FilePreviewErrorReason | null {
+  const rawReason = isRecord(error) && isRecord(error.details) ? error.details.reason : null;
+  switch (rawReason) {
+    case "remoteFileMissing":
+      return "MissingFile";
+    case "remoteFileNotRegular":
+      return "NotRegularFile";
+    case "remoteFileTooLarge":
+      return "TooLarge";
+    default:
+      return null;
+  }
+}
+
 /** Reads a rejected preview call into the modal's failure shape. Never branches on prose. */
 export function toFilePreviewFailure(error: unknown, fallbackMessage: string): FilePreviewFailure {
   if (error instanceof FilePreviewCapabilityError) return error.failure;
-  const reason = filePreviewErrorReason(error);
+  const reason = filePreviewErrorReason(error) ?? mappedRemoteErrorReason(error);
   // A refusal from the preview service itself (not one of the file-level reasons) gets
   // our own copy, keyed on its machine reason rather than on backend prose.
   const message = previewServiceFailureHeadline(error)
+    ?? remoteFileFetchErrorMessage(error)
     ?? (isRecord(error) && typeof error.message === "string" && error.message.length > 0
       ? error.message
       : error instanceof Error && error.message.length > 0
@@ -238,23 +273,97 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
     if (preserved) setState({ ...preserved, refreshing: true, refreshFailure: undefined });
     else setState({ status: "loading", generation: current, source, request });
     try {
-      if (request.remote && !freshRemoteSnapshot) {
+      const useRemoteStreamOpen = Boolean(
+        request.remote &&
+          (request.remote.streamed ||
+            (!freshRemoteSnapshot && isStreamableRemoteMediaPath(request.remote.path))),
+      );
+
+      let payload: FilePreviewPayload;
+      if (useRemoteStreamOpen && request.remote) {
         const remote = request.remote;
-        const fetched = await invoke<{ localPath: string; remotePath: string }>(
-          remote.workspaceId.startsWith("daemon:") ? "cmd_paired_file_fetch" : "cmd_remote_file_fetch",
-          { workspaceId: remote.workspaceId, path: remote.path, cwd: null, sessionId: null },
-        );
-        if (sequence !== openSequence) return;
-        request = { ...request, path: fetched.localPath, remote: { ...remote, path: fetched.remotePath } };
+        request = {
+          ...request,
+          path: remote.path,
+          remote: { ...remote, streamed: true },
+        };
+        payload = await invoke<FilePreviewPayload>(REMOTE_FILE_PREVIEW_COMMANDS.open, {
+          ownerId: `${deps.ownerId ?? "remote-preview"}:${crypto.randomUUID()}`,
+          workspaceId: remote.workspaceId,
+          path: remote.path,
+          cwd: remote.cwd ?? null,
+          sessionId: effectiveRemoteSessionId(remote),
+          line: request.line,
+          col: request.col,
+        });
+        if (payload.resolvedPath) {
+          request = {
+            ...request,
+            path: payload.resolvedPath,
+            remote: {
+              ...remote,
+              path: payload.resolvedPath,
+              cwd: null,
+              sessionId: null,
+              streamed: true,
+            },
+          };
+        }
+      } else {
+        let escalatedToStream = false;
+        if (request.remote && !freshRemoteSnapshot) {
+          const remote = request.remote;
+          try {
+            const fetched = await invoke<{ localPath: string; remotePath: string }>(
+              remote.workspaceId.startsWith("daemon:") ? "cmd_paired_file_fetch" : "cmd_remote_file_fetch",
+              { workspaceId: remote.workspaceId, path: remote.path, cwd: null, sessionId: null },
+            );
+            if (sequence !== openSequence) return;
+            request = { ...request, path: fetched.localPath, remote: { ...remote, path: fetched.remotePath } };
+          } catch (fetchError) {
+            const reason = (fetchError as { details?: { reason?: unknown } | null } | null)?.details?.reason;
+            const code = (fetchError as { code?: unknown } | null)?.code;
+            if (reason === "remoteFileTooLarge" || code === "PAYLOAD_TOO_LARGE" || code === "PayloadTooLarge") {
+              escalatedToStream = true;
+            } else {
+              throw fetchError;
+            }
+          }
+        }
+        if (escalatedToStream && request.remote) {
+          const remote = request.remote;
+          request = {
+            ...request,
+            path: remote.path,
+            remote: { ...remote, streamed: true },
+          };
+          payload = await invoke<FilePreviewPayload>(REMOTE_FILE_PREVIEW_COMMANDS.open, {
+            ownerId: `${deps.ownerId ?? "remote-preview"}:${crypto.randomUUID()}`,
+            workspaceId: remote.workspaceId,
+            path: remote.path,
+            cwd: remote.cwd ?? null,
+            sessionId: effectiveRemoteSessionId(remote),
+            line: request.line,
+            col: request.col,
+          });
+          if (payload.resolvedPath) {
+            request = {
+              ...request,
+              path: payload.resolvedPath,
+              remote: { ...remote, path: payload.resolvedPath, cwd: null, sessionId: null, streamed: true },
+            };
+          }
+        } else {
+          payload = await invoke<FilePreviewPayload>(FILE_PREVIEW_COMMANDS.open, {
+            ownerId: request.remote ? `${deps.ownerId ?? "remote-preview"}:${crypto.randomUUID()}` : deps.ownerId,
+            path: request.path,
+            backendSessionId: request.backendSessionId,
+            workspaceId: source.workspaceId ?? null,
+            line: request.line,
+            col: request.col,
+          });
+        }
       }
-      const payload = await invoke<FilePreviewPayload>(FILE_PREVIEW_COMMANDS.open, {
-        ownerId: request.remote ? `${deps.ownerId ?? "remote-preview"}:${crypto.randomUUID()}` : deps.ownerId,
-        path: request.path,
-        backendSessionId: request.backendSessionId,
-        workspaceId: source.workspaceId ?? null,
-        line: request.line,
-        col: request.col,
-      });
       if (sequence !== openSequence || current !== generation) {
         // Late reply from a superseded or closed request: release it and never
         // show it.
@@ -380,13 +489,44 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
     openExternal: async () => {
       const snapshot = state;
       if (snapshot.status === "closed") return;
+      let targetPath = snapshot.request.path;
+      if (snapshot.request.remote?.streamed) {
+        const remote = snapshot.request.remote;
+        const downloaded = await invoke<{ localPath: string; remotePath: string; byteLength: number }>(
+          REMOTE_FILE_PREVIEW_COMMANDS.download,
+          {
+            workspaceId: remote.workspaceId,
+            path: remote.path,
+            cwd: remote.cwd ?? null,
+            sessionId: effectiveRemoteSessionId(remote),
+            destination: "cache",
+          },
+        );
+        targetPath = downloaded.localPath;
+      }
       await openExternalFile({
-        path: snapshot.request.path,
+        path: targetPath,
         backendSessionId: snapshot.source.backendSessionId,
         workspaceId: snapshot.source.workspaceId ?? null,
         line: snapshot.request.line,
         col: snapshot.request.col,
       });
+    },
+    downloadRemote: async (options?: { savePath?: string }) => {
+      const snapshot = state;
+      if (snapshot.status === "closed" || !snapshot.request.remote) return null;
+      const remote = snapshot.request.remote;
+      return invoke<{ localPath: string; remotePath: string; byteLength: number }>(
+        REMOTE_FILE_PREVIEW_COMMANDS.download,
+        {
+          workspaceId: remote.workspaceId,
+          path: remote.path,
+          cwd: remote.cwd ?? null,
+          sessionId: effectiveRemoteSessionId(remote),
+          destination: "downloads",
+          ...(options?.savePath ? { savePath: options.savePath } : {}),
+        },
+      );
     },
     markdownCapability,
     reportFailure: (reportedGeneration, failure) => {

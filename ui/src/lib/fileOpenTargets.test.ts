@@ -48,6 +48,10 @@ describe("fileOpenTargets", () => {
       expect(classifyFileOpenCategory("audio.mp3")).toBe("media");
       expect(classifyFileOpenCategory("sound.WAV")).toBe("media");
       expect(classifyFileOpenCategory("track.ogg")).toBe("media");
+      expect(classifyFileOpenCategory("video.ogv")).toBe("media");
+      expect(classifyFileOpenCategory("voice.opus")).toBe("media");
+      expect(classifyFileOpenCategory("clip.aac")).toBe("media");
+      expect(classifyFileOpenCategory("audio.oga")).toBe("media");
       expect(classifyFileOpenCategory("song.m4a")).toBe("media");
       expect(classifyFileOpenCategory("lossless.flac")).toBe("media");
     });

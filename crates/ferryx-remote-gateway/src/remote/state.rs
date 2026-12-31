@@ -825,6 +825,9 @@ pub struct RemoteGatewayState {
     /// Maps ticket -> (device token, target, expiry unix seconds).
     pub socket_tickets:
         parking_lot::Mutex<std::collections::HashMap<String, (String, String, u64)>>,
+    /// Active capability-token media streams served on `/api/v1/workspace/worktree-file-stream/{token}`.
+    pub worktree_file_streams:
+        Arc<crate::remote::worktree_file_stream::WorktreeFileStreamRegistry>,
     pub host_lease: Arc<crate::remote::direct_lease::HostLeaseState>,
     /// Loopback source address of each live direct bridge stream -> its QUIC datagram peer.
     pub direct_datagram_peers: Arc<crate::paired_host::direct::datagram::LoopbackPeerRegistry>,
@@ -1230,6 +1233,15 @@ impl RemoteGatewayState {
                 exec_jobs.revoke_device(device_id);
             }));
         }
+        let worktree_file_streams = Arc::new(
+            crate::remote::worktree_file_stream::WorktreeFileStreamRegistry::new(),
+        );
+        {
+            let worktree_file_streams = Arc::clone(&worktree_file_streams);
+            auth_manager.on_device_revoked(Arc::new(move |device_id: &str| {
+                worktree_file_streams.revoke_device(device_id);
+            }));
+        }
         let push_actor = Arc::new(crate::remote::push_actor::PushActor::new(
             push.store.muted_sessions(),
         ));
@@ -1302,6 +1314,7 @@ impl RemoteGatewayState {
             #[cfg(feature = "remote-desktop")]
             remote_desktop,
             socket_tickets: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            worktree_file_streams,
             host_lease: Arc::new(crate::remote::direct_lease::HostLeaseState::new()),
             direct_datagram_peers: Arc::default(),
             attach_peers: crate::remote::session_transport::AttachPeerRegistry::process(),

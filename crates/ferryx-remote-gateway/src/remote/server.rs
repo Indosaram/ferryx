@@ -533,6 +533,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             post(worktree_file_read_boundary),
         )
         .route(
+            "/api/v1/workspace/worktree-file-stream-open",
+            post(worktree_file_stream_open_boundary),
+        )
+        .route(
+            "/api/v1/workspace/worktree-file-stream/{token}",
+            get(worktree_file_stream_boundary).delete(worktree_file_stream_delete_boundary),
+        )
+        .route(
             "/api/v1/workspace/file-write",
             post(file_write_boundary).layer(axum::extract::DefaultBodyLimit::max(
                 super::machine_protocol::MACHINE_JSON_MAX_BYTES,

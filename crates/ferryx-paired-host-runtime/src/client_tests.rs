@@ -1530,6 +1530,7 @@ fn file_read_routes_to_its_own_capability_without_journal() {
             offset: 0,
             length: m::FILE_READ_CHUNK_MAX_BYTES,
             copy: false,
+            stream: false,
         },
     };
     assert!(!operation.is_mutation());
@@ -2358,6 +2359,7 @@ async fn file_read_over_lost_direct_retries_once_over_relay() {
                         offset: 0,
                         length: 3,
                         copy: false,
+                        stream: false,
                     },
                 },
             ),

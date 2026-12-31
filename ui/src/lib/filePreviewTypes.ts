@@ -45,6 +45,12 @@ export const FILE_PREVIEW_COMMANDS = {
 } as const;
 export type FilePreviewCommand = (typeof FILE_PREVIEW_COMMANDS)[keyof typeof FILE_PREVIEW_COMMANDS];
 
+/** Tauri command names for streaming remote previews and unbounded remote downloads. */
+export const REMOTE_FILE_PREVIEW_COMMANDS = {
+  open: "cmd_remote_file_preview_open",
+  download: "cmd_remote_file_download",
+} as const;
+
 /** Frozen resource bounds. Backend enforces them; the frontend never bypasses a refusal. */
 export const FILE_PREVIEW_LIMITS = {
   /** Text/Markdown hard ceiling: 2 MiB, reported as TooLarge with no truncation. */
@@ -73,6 +79,35 @@ export const FILE_PREVIEW_EXTENSIONS = {
   video: [".mp4", ".m4v", ".mov", ".webm", ".ogv"],
 } as const;
 
+/** Extensions served via HTTP Range streaming without an upfront whole-file download. */
+export const STREAMABLE_REMOTE_MEDIA_EXTENSIONS = new Set([
+  "mp4",
+  "m4v",
+  "mov",
+  "webm",
+  "ogv",
+  "mp3",
+  "m4a",
+  "wav",
+  "flac",
+  "aac",
+  "ogg",
+  "opus",
+  "oga",
+  "pdf",
+]);
+
+/** True when `path` names a video, audio, or PDF file that streams via HTTP Range requests. */
+export function isStreamableRemoteMediaPath(path: string): boolean {
+  if (!path) return false;
+  const cleaned = path.replace(/[/\\]+$/, "");
+  const slash = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+  const basename = slash >= 0 ? cleaned.slice(slash + 1) : cleaned;
+  const dot = basename.lastIndexOf(".");
+  if (dot <= 0) return false;
+  return STREAMABLE_REMOTE_MEDIA_EXTENSIONS.has(basename.slice(dot + 1).toLowerCase());
+}
+
 /**
  * Where a preview was opened from.
  *
@@ -100,6 +135,10 @@ export type RemotePreviewOrigin = {
   readonly workspaceId: string;
   readonly path: string;
   readonly sessionId: string | null;
+  /** Live session cwd used to anchor relative remote paths when streaming directly. */
+  readonly cwd?: string | null;
+  /** True when the preview streams directly from the remote host rather than a local cache file. */
+  readonly streamed?: boolean;
 };
 
 export type FilePreviewOpenRequest = {

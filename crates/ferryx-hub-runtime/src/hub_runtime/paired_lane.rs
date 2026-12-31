@@ -649,6 +649,7 @@ impl PairedLaneHost for PairedLanes {
                             offset: bytes.len() as u64,
                             length: FILE_PAGE_BYTES as u32,
                             copy: false,
+                            stream: false,
                         },
                     },
                 )

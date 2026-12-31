@@ -1917,3 +1917,273 @@ fn missing_preview_service_is_a_typed_refusal_not_a_panic() {
     );
     assert_eq!(require_preview_service(Some(7)).unwrap(), 7);
 }
+
+struct FakeRemoteSource {
+    size: u64,
+    reads: std::sync::atomic::AtomicUsize,
+    changed: std::sync::atomic::AtomicBool,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl FakeRemoteSource {
+    fn new(size: u64) -> Self {
+        Self {
+            size,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            changed: std::sync::atomic::AtomicBool::new(false),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn byte_at(offset: u64) -> u8 {
+        ((offset.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8
+    }
+}
+
+impl RemotePreviewSource for FakeRemoteSource {
+    fn read_range(&self, offset: u64, len: usize) -> RemoteReadFuture<'_> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let end = (offset + len as u64).min(self.size);
+        let data: Vec<u8> = (offset..end).map(Self::byte_at).collect();
+        Box::pin(async move { Ok(data) })
+    }
+
+    fn has_changed(&self) -> RemoteProbeFuture<'_> {
+        let changed = self.changed.load(Ordering::SeqCst);
+        Box::pin(async move { Ok(changed) })
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn remote_stream_serves_large_video_ranges_caches_blocks_and_closes_on_revoke() {
+    let service = service().await;
+    let client = http();
+    // 12 MiB video — well past the legacy 8 MiB whole-file ceiling.
+    let size = 12 * 1024 * 1024u64;
+    let source = Arc::new(FakeRemoteSource::new(size));
+    let payload = service
+        .open_remote(RemotePreviewOpenRequest {
+            window_label: "main".into(),
+            owner_id: "remote-video-tab".into(),
+            remote_path: "/srv/recordings/demo.mp4".into(),
+            byte_length: size,
+            initial_bytes: Vec::new(),
+            source: Arc::clone(&source) as Arc<dyn RemotePreviewSource>,
+            line: None,
+            col: None,
+        })
+        .await
+        .expect("remote video should open without 8 MiB cap");
+
+    assert_eq!(payload.kind, FilePreviewKind::Video);
+    assert_eq!(payload.media_type.as_deref(), Some("video/mp4"));
+    assert_eq!(payload.byte_length, size);
+    assert_eq!(
+        payload.resolved_path.as_deref(),
+        Some("/srv/recordings/demo.mp4")
+    );
+    let url = payload.media_url.expect("capability media URL");
+
+    // Range request near the end of the 12 MiB file (like MP4 moov atom lookup).
+    let tail_start = size - 4096;
+    let resp = client
+        .get(&url)
+        .header("Range", format!("bytes={tail_start}-"))
+        .send()
+        .await
+        .expect("tail range");
+    assert_eq!(resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    let body = resp.bytes().await.expect("tail bytes");
+    assert_eq!(body.len(), 4096);
+    assert_eq!(body[0], FakeRemoteSource::byte_at(tail_start));
+    assert_eq!(body[4095], FakeRemoteSource::byte_at(size - 1));
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+
+    // Second Range request inside the SAME 256 KiB tail block must hit the block cache (0 new reads).
+    let resp2 = client
+        .get(&url)
+        .header("Range", format!("bytes={}-{}", size - 1024, size - 1))
+        .send()
+        .await
+        .expect("cached tail range");
+    assert_eq!(resp2.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp2.bytes().await.unwrap().len(), 1024);
+    assert_eq!(
+        source.reads.load(Ordering::SeqCst),
+        1,
+        "overlapping range inside same 256 KiB block should hit LRU block cache"
+    );
+
+    // Remote change detection surfaces via FilePreviewService::changed.
+    assert!(!service.changed("main", &payload.handle).await.unwrap());
+    source.changed.store(true, Ordering::SeqCst);
+    assert!(service.changed("main", &payload.handle).await.unwrap());
+
+    // Closing revokes the handle and closes the remote source immediately.
+    service.close("main", &payload.handle);
+    assert!(source.closed.load(Ordering::SeqCst));
+    assert_eq!(
+        client.get(&url).send().await.unwrap().status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn remote_oversize_text_fails_fast_without_reading_body() {
+    let service = service().await;
+
+    // Explicit text/markdown extension fails purely on metadata with zero remote reads.
+    let explicit_source = Arc::new(FakeRemoteSource::new(10 * 1024 * 1024));
+    let err = service
+        .open_remote(RemotePreviewOpenRequest {
+            window_label: "main".into(),
+            owner_id: "remote-md-tab".into(),
+            remote_path: "/repo/huge.md".into(),
+            byte_length: 10 * 1024 * 1024,
+            initial_bytes: Vec::new(),
+            source: Arc::clone(&explicit_source) as Arc<dyn RemotePreviewSource>,
+            line: None,
+            col: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.details.as_ref().unwrap()["reason"],
+        FilePreviewErrorReason::TooLarge.as_str()
+    );
+    assert_eq!(
+        explicit_source.reads.load(Ordering::SeqCst),
+        0,
+        "explicit oversize markdown/text must fail on metadata without reading remote bytes"
+    );
+    assert!(explicit_source.closed.load(Ordering::SeqCst));
+
+    // Unrecognized extension probes at most the single header block (so disguised videos still
+    // sniff cleanly) and rejects oversize text without reading the 10 MiB body.
+    let log_source = Arc::new(FakeRemoteSource::new(10 * 1024 * 1024));
+    let log_err = service
+        .open_remote(RemotePreviewOpenRequest {
+            window_label: "main".into(),
+            owner_id: "remote-log-tab".into(),
+            remote_path: "/var/log/huge.log".into(),
+            byte_length: 10 * 1024 * 1024,
+            initial_bytes: Vec::new(),
+            source: Arc::clone(&log_source) as Arc<dyn RemotePreviewSource>,
+            line: None,
+            col: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        log_err.details.as_ref().unwrap()["reason"],
+        FilePreviewErrorReason::TooLarge.as_str()
+    );
+    assert!(
+        log_source.reads.load(Ordering::SeqCst) <= 1,
+        "oversize log must probe at most one header block, never the whole body"
+    );
+    assert!(log_source.closed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn sniff_media_kind_rejects_heic_avif_and_accepts_mp4_mov() {
+    assert_eq!(
+        sniff_media_kind(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"),
+        Some((FilePreviewKind::Video, "video/mp4"))
+    );
+    assert_eq!(
+        sniff_media_kind(b"\x00\x00\x00\x14ftypqt  \x20\x05\x03\x00"),
+        Some((FilePreviewKind::Video, "video/quicktime"))
+    );
+    assert_eq!(
+        sniff_media_kind(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00"),
+        None
+    );
+    assert_eq!(
+        sniff_media_kind(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00"),
+        None
+    );
+    assert_eq!(
+        sniff_media_kind(b"\x00\x00\x00\x18ftyp3gp4\x00\x00\x00\x00"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn remote_short_reads_and_change_invalidation_work_cleanly() {
+    struct ShortReadRemoteSource {
+        data: Vec<u8>,
+        changed: AtomicBool,
+    }
+    impl RemotePreviewSource for ShortReadRemoteSource {
+        fn read_range(&self, offset: u64, len: usize) -> RemoteReadFuture<'_> {
+            Box::pin(async move {
+                if self.changed.load(Ordering::SeqCst) {
+                    return Err(RemoteReadError::Changed);
+                }
+                let start = (offset as usize).min(self.data.len());
+                // Intentionally cap each read to 16 KiB to exercise short-read looping.
+                let end = (start + len.min(16 * 1024)).min(self.data.len());
+                Ok(self.data[start..end].to_vec())
+            })
+        }
+        fn has_changed(&self) -> RemoteProbeFuture<'_> {
+            Box::pin(async move { Ok(self.changed.load(Ordering::SeqCst)) })
+        }
+    }
+
+    let service = service().await;
+    let total = 300 * 1024usize;
+    let data: Vec<u8> = (0..total).map(|i| (i % 239) as u8).collect();
+    let source = Arc::new(ShortReadRemoteSource {
+        data: data.clone(),
+        changed: AtomicBool::new(false),
+    });
+    let payload = service
+        .open_remote(RemotePreviewOpenRequest {
+            window_label: "main".into(),
+            owner_id: "remote-short-read".into(),
+            remote_path: "/srv/clip.mp4".into(),
+            byte_length: total as u64,
+            initial_bytes: Vec::new(),
+            source: Arc::clone(&source) as Arc<dyn RemotePreviewSource>,
+            line: None,
+            col: None,
+        })
+        .await
+        .unwrap();
+    let url = payload.media_url.clone().unwrap();
+    let client = reqwest::Client::new();
+
+    // Request offset 65536 inside block 0: short reads (16 KiB each) must loop cleanly.
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::RANGE, "bytes=65536-73727")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), &data[65536..=73727]);
+
+    // After marking remote changed and probing `changed()`, cached blocks must invalidate -> 409.
+    source.changed.store(true, Ordering::SeqCst);
+    assert!(service.changed("main", &payload.handle).await.unwrap());
+    let stale_resp = client
+        .get(&url)
+        .header(reqwest::header::RANGE, "bytes=65536-73727")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        stale_resp
+            .headers()
+            .get("x-preview-reason")
+            .and_then(|v| v.to_str().ok()),
+        Some(FilePreviewErrorReason::FileChanged.as_str())
+    );
+}

@@ -171,6 +171,7 @@ pub fn serve_host_read(
     let total_bytes = meta.len();
     let version = content_version(&meta);
     if !request.copy
+        && !request.stream
         && total_bytes > ferryx_foundation::remote_file_cache::REMOTE_FILE_MAX_BYTES as u64
     {
         return Err(HostReadError::TooLarge);
@@ -269,8 +270,8 @@ where
     if first.offset != 0 {
         return Err(invalid_response("paired host answered a different offset"));
     }
-    ferryx_foundation::remote_file_cache::ensure_within_limit(
-        first.total_bytes as usize,
+    ferryx_foundation::remote_file_cache::ensure_within_limit_u64(
+        first.total_bytes,
         max_bytes,
     )?;
     let resolved_path = first.resolved_path;
@@ -417,11 +418,20 @@ fn client_error(error: ClientError) -> IpcError {
         "REMOTE_CWD_UNKNOWN" => "remoteCwdUnknown",
         _ => "pairedFileReadFailed",
     };
+    let mut details = serde_json::json!({ "reason": reason, "pairedCode": error.code });
+    if error.code == "PAYLOAD_TOO_LARGE" {
+        if let Some(obj) = details.as_object_mut() {
+            obj.insert(
+                "maxBytes".to_string(),
+                serde_json::json!(ferryx_foundation::remote_file_cache::REMOTE_FILE_MAX_BYTES),
+            );
+        }
+    }
     IpcError::new(
         code,
         format!("Paired host file read failed: {}", error.code),
     )
-    .with_details(serde_json::json!({ "reason": reason, "pairedCode": error.code }))
+    .with_details(details)
 }
 
 /// Refuses before paging when the running daemon predates the FileRead proxy operation.
@@ -448,6 +458,549 @@ async fn ensure_daemon_proxies_file_read<L: DaemonLifecycle>(
         "The background daemon must be restarted before it can fetch paired terminal file links",
     )
     .with_details(serde_json::json!({ "reason": "daemonNeedsRestart" })))
+}
+
+/// Error returned by [`PairedRemoteFileReader::read_range`].
+#[derive(Debug)]
+pub enum PairedRangeError {
+    /// The remote file's size, path, or content version changed since open.
+    Changed,
+    /// Underlying transport, permission, or protocol failure.
+    Ipc(IpcError),
+}
+
+/// Random-access streaming reader for one regular file on a paired host.
+///
+/// Requests bounded `<= FILE_READ_CHUNK_MAX_BYTES` pages with `stream: true`, and falls back
+/// automatically to `copy: true` when talking to an older host that rejects >8 MiB reads without
+/// `copy`. Never buffers the entire file in memory.
+pub struct PairedRemoteFileReader<L: DaemonLifecycle> {
+    daemon: Arc<DaemonClient<L>>,
+    host_id: String,
+    generation: Epoch,
+    session_id: Option<String>,
+    cwd: Option<String>,
+    request_path: String,
+    resolved_path: String,
+    total_bytes: u64,
+    version: String,
+    use_copy_fallback: bool,
+}
+
+/// Initial open result: the random-access reader plus the first chunk already fetched during probe.
+pub struct PairedRemoteFileOpen<L: DaemonLifecycle> {
+    pub reader: PairedRemoteFileReader<L>,
+    pub initial_chunk: Vec<u8>,
+}
+
+async fn execute_paired_page<L: DaemonLifecycle>(
+    daemon: &Arc<DaemonClient<L>>,
+    host_id: &str,
+    generation: Epoch,
+    session_id: Option<String>,
+    cwd: Option<String>,
+    path: String,
+    offset: u64,
+    length: u32,
+    copy: bool,
+    stream: bool,
+) -> Result<m::FileReadResult, IpcError> {
+    let request = m::FileReadRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        session_id,
+        cwd,
+        path,
+        offset,
+        length,
+        copy,
+        stream,
+    };
+    let operation = OperationRequest {
+        host_id: host_id.to_owned(),
+        generation,
+        operation: Operation::FileRead { request },
+    };
+    match daemon
+        .paired_host_operation(operation)
+        .await
+        .map_err(client_error)?
+        .result
+    {
+        OperationResult::FileRead(page) => Ok(page),
+        _ => Err(invalid_response(
+            "paired host answered a different operation",
+        )),
+    }
+}
+
+impl<L: DaemonLifecycle> PairedRemoteFileReader<L> {
+    /// Resolves `workspace_id`, checks capabilities, probes page 0, and returns a streaming reader.
+    pub async fn open_workspace(
+        daemon: &Arc<DaemonClient<L>>,
+        data_dir: &Path,
+        workspace_id: &str,
+        session_id: Option<String>,
+        cwd: Option<String>,
+        path: String,
+    ) -> Result<PairedRemoteFileOpen<L>, IpcError> {
+        let cwd = admit_paired_cwd(&path, cwd, session_id.as_deref())?;
+        let host = crate::upload::resolve_paired_host(daemon, data_dir, workspace_id).await?;
+        ensure_daemon_proxies_file_read(daemon).await?;
+        let caps = daemon
+            .paired_host_operation(OperationRequest {
+                host_id: host.host_id.clone(),
+                generation: host.generation,
+                operation: Operation::Capabilities,
+            })
+            .await
+            .map_err(client_error)?;
+        let supported = matches!(&caps.result, OperationResult::Capabilities(c)
+            if c.capabilities.iter().any(|v| v == PAIRED_FILE_READ_CAPABILITY));
+        if !supported {
+            return Err(IpcError::new(
+                IpcErrorCode::Unsupported,
+                "The paired host must be updated before it can serve terminal file links",
+            )
+            .with_details(serde_json::json!({ "reason": "pairedHostNeedsUpdate" })));
+        }
+        Self::open_host(
+            Arc::clone(daemon),
+            host.host_id,
+            host.generation,
+            session_id,
+            cwd,
+            path,
+        )
+        .await
+    }
+
+    /// Probes page 0 directly against `(host_id, generation)`.
+    pub async fn open_host(
+        daemon: Arc<DaemonClient<L>>,
+        host_id: String,
+        generation: Epoch,
+        session_id: Option<String>,
+        cwd: Option<String>,
+        path: String,
+    ) -> Result<PairedRemoteFileOpen<L>, IpcError> {
+        let mut use_copy_fallback = false;
+        let first = match execute_paired_page(
+            &daemon,
+            &host_id,
+            generation,
+            session_id.clone(),
+            cwd.clone(),
+            path.clone(),
+            0,
+            m::FILE_READ_CHUNK_MAX_BYTES,
+            false,
+            true,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(err) if err.code == IpcErrorCode::PayloadTooLarge => {
+                // Older paired hosts do not recognize `stream: true` and cap `copy: false` at
+                // 8 MiB. Retry with `copy: true`, which older hosts already accept for unbounded
+                // ranged reads of regular files.
+                use_copy_fallback = true;
+                match execute_paired_page(
+                    &daemon,
+                    &host_id,
+                    generation,
+                    session_id.clone(),
+                    cwd.clone(),
+                    path.clone(),
+                    0,
+                    m::FILE_READ_CHUNK_MAX_BYTES,
+                    true,
+                    false,
+                )
+                .await
+                {
+                    Ok(page) => page,
+                    Err(copy_err)
+                        if copy_err
+                            .details
+                            .as_ref()
+                            .and_then(|d| d.get("reason"))
+                            .and_then(|v| v.as_str())
+                            == Some("remoteFileNotRegular") =>
+                    {
+                        return Err(IpcError::new(
+                            IpcErrorCode::Unsupported,
+                            "Update Ferryx on the paired host to stream large symlinked files",
+                        )
+                        .with_details(serde_json::json!({ "reason": "pairedHostNeedsUpdate" })));
+                    }
+                    Err(copy_err) => return Err(copy_err),
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        if first.offset != 0 {
+            return Err(invalid_response("paired host answered a different offset"));
+        }
+        let initial_chunk = base64::engine::general_purpose::STANDARD
+            .decode(&first.data)
+            .map_err(|_| invalid_response("paired host sent invalid base64"))?;
+        if initial_chunk.len() as u64 > first.total_bytes {
+            return Err(invalid_response(
+                "paired host sent more bytes than the file holds",
+            ));
+        }
+        if initial_chunk.is_empty() && !first.eof && first.total_bytes > 0 {
+            return Err(invalid_response("paired host made no progress"));
+        }
+        if first.eof && initial_chunk.len() as u64 != first.total_bytes {
+            return Err(invalid_response("paired file ended before its stated size"));
+        }
+        let reader = Self {
+            daemon,
+            host_id,
+            generation,
+            session_id,
+            cwd,
+            request_path: path,
+            resolved_path: first.resolved_path,
+            total_bytes: first.total_bytes,
+            version: first.version,
+            use_copy_fallback,
+        };
+        Ok(PairedRemoteFileOpen {
+            reader,
+            initial_chunk,
+        })
+    }
+
+    pub fn resolved_path(&self) -> &str {
+        &self.resolved_path
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Reads up to `len` bytes starting at `offset`, clamping to `total_bytes`.
+    pub async fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>, PairedRangeError> {
+        if offset >= self.total_bytes || len == 0 {
+            return Ok(Vec::new());
+        }
+        let target_len = (self.total_bytes - offset).min(len as u64) as usize;
+        let mut out = Vec::with_capacity(target_len);
+        let mut cursor = offset;
+        while out.len() < target_len {
+            let want = (target_len - out.len()).min(m::FILE_READ_CHUNK_MAX_BYTES as usize) as u32;
+            let page = execute_paired_page(
+                &self.daemon,
+                &self.host_id,
+                self.generation,
+                self.session_id.clone(),
+                self.cwd.clone(),
+                self.request_path.clone(),
+                cursor,
+                want,
+                self.use_copy_fallback,
+                !self.use_copy_fallback,
+            )
+            .await
+            .map_err(|err| {
+                if err.code == IpcErrorCode::NotFound
+                    || (!self.use_copy_fallback && err.code == IpcErrorCode::PayloadTooLarge)
+                {
+                    PairedRangeError::Changed
+                } else {
+                    PairedRangeError::Ipc(err)
+                }
+            })?;
+            if page.offset != cursor {
+                return Err(PairedRangeError::Ipc(invalid_response(
+                    "paired host answered a different offset",
+                )));
+            }
+            if page.resolved_path != self.resolved_path
+                || page.total_bytes != self.total_bytes
+                || (!self.version.is_empty() && page.version != self.version)
+            {
+                return Err(PairedRangeError::Changed);
+            }
+            let chunk = base64::engine::general_purpose::STANDARD
+                .decode(&page.data)
+                .map_err(|_| {
+                    PairedRangeError::Ipc(invalid_response("paired host sent invalid base64"))
+                })?;
+            if chunk.len() > want as usize {
+                return Err(PairedRangeError::Ipc(invalid_response(
+                    "paired host sent more bytes than requested",
+                )));
+            }
+            if chunk.is_empty() {
+                if page.eof {
+                    break;
+                }
+                return Err(PairedRangeError::Ipc(invalid_response(
+                    "paired host made no progress",
+                )));
+            }
+            cursor += chunk.len() as u64;
+            out.extend_from_slice(&chunk);
+            if page.eof {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Probes whether the remote file has been modified or removed since open.
+    pub async fn has_changed(&self) -> Result<bool, IpcError> {
+        let probe = execute_paired_page(
+            &self.daemon,
+            &self.host_id,
+            self.generation,
+            self.session_id.clone(),
+            self.cwd.clone(),
+            self.request_path.clone(),
+            0,
+            1,
+            self.use_copy_fallback,
+            !self.use_copy_fallback,
+        )
+        .await;
+        match probe {
+            Ok(page) => Ok(page.resolved_path != self.resolved_path
+                || page.total_bytes != self.total_bytes
+                || (!self.version.is_empty() && page.version != self.version)),
+            Err(err)
+                if err.code == IpcErrorCode::NotFound
+                    || (!self.use_copy_fallback && err.code == IpcErrorCode::PayloadTooLarge) =>
+            {
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Destination mode for unbounded streaming downloads from a remote host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteDownloadDestination {
+    /// Save into the quarantined remote-files cache (for external open / editor handoff).
+    Cache,
+    /// Save into the user's Downloads directory with a unique filename.
+    Downloads,
+}
+
+async fn stream_open_reader_to_disk<L: DaemonLifecycle>(
+    open: PairedRemoteFileOpen<L>,
+    workspace_id: &str,
+    cache_root: &Path,
+    download_dir: Option<&Path>,
+    destination: RemoteDownloadDestination,
+) -> Result<(PathBuf, String, u64), IpcError> {
+    let resolved_path = open.reader.resolved_path().to_string();
+    let total_bytes = open.reader.total_bytes();
+    let cache_target = ferryx_foundation::remote_file_cache::remote_cache_path(
+        cache_root,
+        workspace_id,
+        &resolved_path,
+    );
+    let download_dir_buf = download_dir.map(Path::to_path_buf);
+
+    let (temp_path, file) = {
+        let cache_target = cache_target.clone();
+        let download_dir_buf = download_dir_buf.clone();
+        run_blocking(move || match destination {
+            RemoteDownloadDestination::Cache => {
+                ferryx_foundation::remote_file_cache::open_cache_temp_file(&cache_target)
+            }
+            RemoteDownloadDestination::Downloads => {
+                let dir = download_dir_buf.ok_or_else(|| {
+                    IpcError::new(
+                        IpcErrorCode::IoError,
+                        "Downloads directory is unavailable".to_string(),
+                    )
+                })?;
+                ferryx_foundation::remote_file_cache::open_download_temp_file(&dir)
+            }
+        })
+        .await?
+    };
+
+    // Declare guard before `file` so cancellation/drop closes the handle before unlinking.
+    let mut temp_guard = ferryx_foundation::remote_file_cache::TempFileGuard::new(temp_path.clone());
+    let mut file = Some(file);
+    let mut written: u64 = 0;
+
+    async fn write_download_chunk(
+        file_slot: &mut Option<std::fs::File>,
+        chunk: Vec<u8>,
+    ) -> Result<(), IpcError> {
+        use std::io::Write;
+        let mut handle = file_slot.take().ok_or_else(|| {
+            IpcError::new(
+                IpcErrorCode::IoError,
+                "Download file handle was unexpectedly closed".to_string(),
+            )
+        })?;
+        let res = run_blocking(move || {
+            handle.write_all(&chunk).map_err(|e| {
+                IpcError::new(
+                    IpcErrorCode::IoError,
+                    format!("Failed to write downloaded remote file: {e}"),
+                )
+            })?;
+            Ok(handle)
+        })
+        .await;
+        match res {
+            Ok(handle) => {
+                *file_slot = Some(handle);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    let stream_res: Result<(), IpcError> = async {
+        if !open.initial_chunk.is_empty() {
+            written += open.initial_chunk.len() as u64;
+            write_download_chunk(&mut file, open.initial_chunk).await?;
+        }
+        while written < total_bytes {
+            let chunk = open
+                .reader
+                .read_range(written, m::FILE_READ_CHUNK_MAX_BYTES as usize)
+                .await
+                .map_err(|err| match err {
+                    PairedRangeError::Changed => {
+                        invalid_response("paired file changed while it was being read")
+                    }
+                    PairedRangeError::Ipc(e) => e,
+                })?;
+            if chunk.is_empty() {
+                return Err(invalid_response("paired file ended before its stated size"));
+            }
+            written += chunk.len() as u64;
+            if written > total_bytes {
+                return Err(invalid_response(
+                    "paired host sent more bytes than the file holds",
+                ));
+            }
+            write_download_chunk(&mut file, chunk).await?;
+        }
+        if let Some(handle) = file.take() {
+            run_blocking(move || {
+                handle.sync_all().map_err(|e| {
+                    IpcError::new(
+                        IpcErrorCode::IoError,
+                        format!("Failed to flush downloaded remote file: {e}"),
+                    )
+                })
+            })
+            .await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = stream_res {
+        drop(file);
+        return Err(err);
+    }
+
+    temp_guard.disarm();
+    let final_path = {
+        let resolved = resolved_path.clone();
+        run_blocking(move || match destination {
+            RemoteDownloadDestination::Cache => {
+                ferryx_foundation::remote_file_cache::publish_cache_temp_file(
+                    &cache_target,
+                    &temp_path,
+                )
+            }
+            RemoteDownloadDestination::Downloads => {
+                let dir = download_dir_buf.ok_or_else(|| {
+                    IpcError::new(
+                        IpcErrorCode::IoError,
+                        "Downloads directory is unavailable".to_string(),
+                    )
+                })?;
+                ferryx_foundation::remote_file_cache::publish_download_temp_file(
+                    &dir,
+                    &resolved,
+                    &temp_path,
+                )
+            }
+        })
+        .await?
+    };
+
+    Ok((final_path, resolved_path, written))
+}
+
+/// Streams a paired-host file directly to disk (Downloads or quarantined cache) with no whole-file
+/// size cap and constant memory usage.
+pub async fn download_paired_file<L: DaemonLifecycle>(
+    daemon: &Arc<DaemonClient<L>>,
+    data_dir: &Path,
+    cache_root: &Path,
+    download_dir: Option<&Path>,
+    workspace_id: &str,
+    session_id: Option<String>,
+    cwd: Option<String>,
+    path: String,
+    destination: RemoteDownloadDestination,
+) -> Result<(PathBuf, String, u64), IpcError> {
+    let open = PairedRemoteFileReader::open_workspace(
+        daemon,
+        data_dir,
+        workspace_id,
+        session_id,
+        cwd,
+        path,
+    )
+    .await?;
+    stream_open_reader_to_disk(open, workspace_id, cache_root, download_dir, destination).await
+}
+
+/// Streams a paired-host file directly to `download_dir` by `(host_id, generation)` without
+/// requiring a workspace record and with no 8 MiB ceiling (used by Remote Desktop file download).
+pub async fn download_paired_file_by_host<L: DaemonLifecycle>(
+    daemon: &Arc<DaemonClient<L>>,
+    host_id: &str,
+    generation: Epoch,
+    path: &str,
+    cache_root: &Path,
+    download_dir: &Path,
+) -> Result<(PathBuf, String, u64), IpcError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PATH_CHARS {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidRequest,
+            "Enter an absolute or home-relative (~/) remote file path",
+        ));
+    }
+    let open = PairedRemoteFileReader::open_host(
+        Arc::clone(daemon),
+        host_id.to_owned(),
+        generation,
+        None,
+        None,
+        trimmed.to_owned(),
+    )
+    .await?;
+    stream_open_reader_to_disk(
+        open,
+        host_id,
+        cache_root,
+        Some(download_dir),
+        RemoteDownloadDestination::Downloads,
+    )
+    .await
 }
 
 /// Fetches `path` from the paired host behind `workspace_id` into the remote-files cache.
@@ -481,37 +1034,63 @@ pub async fn fetch_paired_file<L: DaemonLifecycle>(
         )
         .with_details(serde_json::json!({ "reason": "pairedHostNeedsUpdate" })));
     }
+    let max_bytes = ferryx_foundation::remote_file_cache::remote_fetch_limit_for_path(&path);
+    let allow_above_legacy =
+        max_bytes > ferryx_foundation::remote_file_cache::REMOTE_FILE_MAX_BYTES;
+    let use_copy_fallback = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (remote_path, bytes) = read_all_chunks(
         |offset| {
-            let request = m::FileReadRequest {
-                request_id: uuid::Uuid::new_v4().to_string(),
-                session_id: session_id.clone(),
-                cwd: cwd.clone(),
-                path: path.clone(),
-                offset,
-                length: m::FILE_READ_CHUNK_MAX_BYTES,
-                copy: false,
-            };
-            let operation = OperationRequest {
-                host_id: host.host_id.clone(),
-                generation: host.generation,
-                operation: Operation::FileRead { request },
-            };
+            let daemon = Arc::clone(daemon);
+            let host_id = host.host_id.clone();
+            let generation = host.generation;
+            let session_id = session_id.clone();
+            let cwd = cwd.clone();
+            let path = path.clone();
+            let use_copy_fallback = Arc::clone(&use_copy_fallback);
             async move {
-                match daemon
-                    .paired_host_operation(operation)
-                    .await
-                    .map_err(client_error)?
-                    .result
+                let copy = use_copy_fallback.load(std::sync::atomic::Ordering::Relaxed);
+                let stream = allow_above_legacy && !copy;
+                match execute_paired_page(
+                    &daemon,
+                    &host_id,
+                    generation,
+                    session_id.clone(),
+                    cwd.clone(),
+                    path.clone(),
+                    offset,
+                    m::FILE_READ_CHUNK_MAX_BYTES,
+                    copy,
+                    stream,
+                )
+                .await
                 {
-                    OperationResult::FileRead(page) => Ok(page),
-                    _ => Err(invalid_response(
-                        "paired host answered a different operation",
-                    )),
+                    Ok(page) => Ok(page),
+                    Err(err)
+                        if allow_above_legacy
+                            && offset == 0
+                            && !copy
+                            && err.code == IpcErrorCode::PayloadTooLarge =>
+                    {
+                        use_copy_fallback.store(true, std::sync::atomic::Ordering::Relaxed);
+                        execute_paired_page(
+                            &daemon,
+                            &host_id,
+                            generation,
+                            session_id,
+                            cwd,
+                            path,
+                            offset,
+                            m::FILE_READ_CHUNK_MAX_BYTES,
+                            true,
+                            false,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
                 }
             }
         },
-        ferryx_foundation::remote_file_cache::REMOTE_FILE_MAX_BYTES,
+        max_bytes,
     )
     .await?;
     let target = ferryx_foundation::remote_file_cache::remote_cache_path(
@@ -558,6 +1137,7 @@ pub async fn read_paired_file_bytes_by_host<L: DaemonLifecycle>(
                 offset,
                 length: m::FILE_READ_CHUNK_MAX_BYTES,
                 copy: false,
+                stream: false,
             };
             let operation = OperationRequest {
                 host_id,
@@ -781,6 +1361,7 @@ mod tests {
             offset,
             length,
             copy: false,
+            stream: false,
         }
     }
 
@@ -964,6 +1545,14 @@ mod tests {
             page.total_bytes,
             ferryx_foundation::remote_file_cache::REMOTE_FILE_MAX_BYTES as u64 + 1
         );
+
+        let mut streamed = req("big", Some(root), 0, 4);
+        streamed.stream = true;
+        let page = serve_host_read(&streamed, None, None).unwrap();
+        assert_eq!(
+            page.total_bytes,
+            ferryx_foundation::remote_file_cache::REMOTE_FILE_MAX_BYTES as u64 + 1
+        );
     }
 
     #[cfg(unix)]
@@ -974,6 +1563,12 @@ mod tests {
         std::fs::write(dir.path().join("secret"), b"secret").unwrap();
         std::os::unix::fs::symlink(dir.path().join("secret"), dir.path().join("link")).unwrap();
         assert!(serve_host_read(&req("link", Some(root), 0, 4), None, None).is_ok());
+        let mut streamed = req("link", Some(root), 0, 4);
+        streamed.stream = true;
+        assert!(
+            serve_host_read(&streamed, None, None).is_ok(),
+            "stream reads follow symlinks like normal previews"
+        );
         let mut copy = req("link", Some(root), 0, 4);
         copy.copy = true;
         assert_eq!(

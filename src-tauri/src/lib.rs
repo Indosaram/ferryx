@@ -3028,6 +3028,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::file_preview::cmd_file_preview_resolve,
         crate::ipc::file_preview::cmd_file_preview_changed,
         crate::ipc::remote_file::cmd_remote_file_fetch,
+        crate::ipc::remote_file::cmd_remote_file_preview_open,
+        crate::ipc::remote_file::cmd_remote_file_download,
         crate::ipc::file_open_with::cmd_file_open_with_apps,
         crate::ipc::file_open_with::cmd_file_open_with,
         crate::ipc::file_open_with::cmd_webview_print,

@@ -1,11 +1,12 @@
 import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Copy, ExternalLink, FileText, FolderOpen, Globe, X } from "lucide-react";
+import { Copy, Download, ExternalLink, FileText, FolderOpen, Globe, X } from "lucide-react";
 
 import { copyTextToClipboard } from "../lib/clipboard";
 import { extractIpcErrorMessage } from "../lib/sshHosts";
 import { revealPath } from "../lib/tauri";
 import {
+  remoteFileFetchErrorMessage,
   TERMINAL_FILE_LINK_ACTION_EVENT,
   type TerminalLinkOpenOverrides,
 } from "../lib/terminalLinkTarget";
@@ -18,6 +19,8 @@ export type TerminalFileLinkToken =
 export interface TerminalFileLinkActionDetail {
   token: TerminalFileLinkToken;
   open: (shiftKey: boolean, overrides?: TerminalLinkOpenOverrides) => Promise<void>;
+  /** Downloads a remote file directly to Downloads with no size limit. */
+  download?: () => Promise<void>;
   /** The file lives on an SSH/paired host: hide actions that act on the local disk. */
   remote?: boolean;
 }
@@ -51,7 +54,7 @@ export function TerminalFileLinkActions() {
             try {
               await (overrides ? detail.open(shiftKey, overrides) : detail.open(shiftKey));
             } catch (error) {
-              toast.error(extractIpcErrorMessage(error, "Could not open terminal link."));
+              toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not open terminal link."));
             }
           };
 
@@ -84,6 +87,16 @@ export function TerminalFileLinkActions() {
               toast.success(isFile ? "Path copied" : "Link copied");
             } catch {
               toast.error("Could not copy to clipboard.");
+            }
+          };
+
+          const handleDownload = async () => {
+            if (!detail.download) return;
+            toast.dismiss(t);
+            try {
+              await detail.download();
+            } catch (error) {
+              toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not download the remote file."));
             }
           };
 
@@ -154,7 +167,20 @@ export function TerminalFileLinkActions() {
                       <Copy className="size-3.5" />
                       Copy path
                     </button>
-                    {isRemoteFile ? null : (
+                    {isRemoteFile ? (
+                      detail.download ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          aria-label="Download"
+                          onClick={() => void handleDownload()}
+                          className="flex h-8 items-center gap-1.5 rounded-md border border-border px-2.5 text-[11px] hover:bg-accent"
+                        >
+                          <Download className="size-3.5" />
+                          Download
+                        </button>
+                      ) : null
+                    ) : (
                       <>
                         <button
                           type="button"

@@ -4367,9 +4367,16 @@ function useWorkspaceStoreCore({
       // An absolute path names one file whichever session (or the CLI, with no session) asked;
       // only a relative path depends on the requesting session's cwd.
       const absolute = /^(?:\/|\\\\|[a-zA-Z]:[\\/])/.test(request.path);
+      const remoteAbsolute = request.remote
+        ? /^(?:\/|\\\\|~|[a-zA-Z]:[\\/])/.test(request.remote.path)
+        : false;
       const sameFile = (tab: WorkspaceTab) =>
         tab.kind === "file" && (request.remote
-          ? tab.remote?.workspaceId === request.remote.workspaceId && tab.remote.path === request.remote.path
+          ? tab.remote?.workspaceId === request.remote.workspaceId &&
+            tab.remote.path === request.remote.path &&
+            (remoteAbsolute ||
+              ((tab.remote.cwd ?? null) === (request.remote.cwd ?? null) &&
+                (tab.remote.sessionId ?? null) === (request.remote.sessionId ?? null)))
           : !tab.remote && tab.path === request.path && (absolute || tab.backendSessionId === request.backendSessionId));
       const existing = (targetWorktreePath === snapshot.activeWorktreePath ? snapshot.layout.tabs : []).find(sameFile);
       if (existing && existing.kind === "file") {

@@ -328,6 +328,54 @@ pub fn image_signature(bytes: &[u8]) -> Option<ImageSignature> {
     None
 }
 
+/// Sniffs content prefix for Image, PDF, Video, or Audio signatures when the file extension
+/// does not identify a specific preview kind.
+pub fn sniff_media_kind(prefix: &[u8]) -> Option<(FilePreviewKind, &'static str)> {
+    if let Some(sig) = image_signature(prefix) {
+        if matches!(
+            sig.media_type,
+            "image/png" | "image/gif" | "image/jpeg" | "image/webp"
+        ) {
+            return Some((FilePreviewKind::Image, sig.media_type));
+        }
+    }
+    if prefix.starts_with(b"%PDF-") {
+        return Some((FilePreviewKind::Pdf, "application/pdf"));
+    }
+    // ISO BMFF (`ftyp` box at offset 4): allowlist MP4 / M4V / QuickTime MOV / M4A brands so
+    // non-video ISO BMFF containers (HEIC `heic`/`mif1`, AVIF `avif`, JP2, 3GP) stay rejected.
+    if prefix.len() >= 12 && &prefix[4..8] == b"ftyp" {
+        return match &prefix[8..12] {
+            b"qt  " => Some((FilePreviewKind::Video, "video/quicktime")),
+            b"M4A " | b"M4B " => Some((FilePreviewKind::Audio, "audio/mp4")),
+            b"isom" | b"iso2" | b"iso3" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42"
+            | b"avc1" | b"M4V " | b"dash" | b"MSNV" | b"f4v " | b"mp71" => {
+                Some((FilePreviewKind::Video, "video/mp4"))
+            }
+            _ => None,
+        };
+    }
+    // WebM EBML header with `webm` DocType within the header probe.
+    if prefix.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+        && prefix.windows(4).any(|w| w == b"webm")
+    {
+        return Some((FilePreviewKind::Video, "video/webm"));
+    }
+    if prefix.starts_with(b"OggS") {
+        return Some((FilePreviewKind::Audio, "audio/ogg"));
+    }
+    if prefix.len() >= 12 && prefix.starts_with(b"RIFF") && &prefix[8..12] == b"WAVE" {
+        return Some((FilePreviewKind::Audio, "audio/wav"));
+    }
+    if prefix.starts_with(b"fLaC") {
+        return Some((FilePreviewKind::Audio, "audio/flac"));
+    }
+    if prefix.starts_with(b"ID3") {
+        return Some((FilePreviewKind::Audio, "audio/mpeg"));
+    }
+    None
+}
+
 /// Sniffs content prefix for Image or PDF signatures when the file extension
 /// does not identify a specific preview kind. Only unambiguous magic numbers
 /// count: source files that merely contain `<svg` or start with "BM" stay text.
@@ -514,11 +562,302 @@ pub fn map_session_error(error: IpcError) -> IpcError {
     error
 }
 
+// ------------------------------------------------------------ remote streaming source
+
+/// Failure returned while reading or probing a remote preview capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteReadError {
+    /// The remote file's size, path, or version changed since open.
+    Changed,
+    /// Underlying network, SSH, or paired-host error.
+    Io(String),
+}
+
+pub type RemoteReadFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<u8>, RemoteReadError>> + Send + 'a>,
+>;
+pub type RemoteProbeFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<bool, RemoteReadError>> + Send + 'a>,
+>;
+
+/// Random-access read-only byte source backed by a paired host or SSH SFTP stream.
+pub trait RemotePreviewSource: Send + Sync + 'static {
+    /// Reads up to `len` bytes starting at `offset`.
+    fn read_range(&self, offset: u64, len: usize) -> RemoteReadFuture<'_>;
+    /// Checks whether the remote file changed (size/mtime/version) since open.
+    fn has_changed(&self) -> RemoteProbeFuture<'_>;
+    /// Releases any underlying remote stream (e.g. SFTP child process) when revoked.
+    fn close(&self) {}
+}
+
+/// Block size for the bounded per-handle remote LRU cache (256 KiB aligns with paired-host
+/// `FILE_READ_CHUNK_MAX_BYTES` and SFTP read chunks).
+const REMOTE_CACHE_BLOCK_BYTES: u64 = 256 * 1024;
+/// Maximum cached blocks per open remote preview (32 * 256 KiB = 8 MiB ceiling).
+const REMOTE_CACHE_MAX_BLOCKS: usize = 32;
+
+struct RemoteBlockCache {
+    blocks: HashMap<u64, Arc<[u8]>>,
+    order: std::collections::VecDeque<u64>,
+}
+
+impl RemoteBlockCache {
+    fn new() -> Self {
+        Self {
+            blocks: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, index: u64) -> Option<Arc<[u8]>> {
+        let block = self.blocks.get(&index).cloned()?;
+        if let Some(pos) = self.order.iter().position(|&id| id == index) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(index);
+        Some(block)
+    }
+
+    fn insert(&mut self, index: u64, data: Arc<[u8]>) {
+        if self.blocks.contains_key(&index) {
+            if let Some(pos) = self.order.iter().position(|&id| id == index) {
+                self.order.remove(pos);
+            }
+        } else if self.blocks.len() >= REMOTE_CACHE_MAX_BLOCKS {
+            if let Some(evict) = self.order.pop_front() {
+                self.blocks.remove(&evict);
+            }
+        }
+        self.blocks.insert(index, data);
+        self.order.push_back(index);
+    }
+
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.order.clear();
+    }
+}
+
+/// Bounded LRU block-caching wrapper over a [`RemotePreviewSource`].
+///
+/// Coalesces tiny WebView/media `<video preload="metadata">` probes and short seeks into
+/// aligned 256 KiB remote reads while keeping memory strictly capped at 8 MiB per handle,
+/// deduplicating concurrent misses for the same block, and invalidating on remote changes.
+struct CachedRemoteSource {
+    inner: Arc<dyn RemotePreviewSource>,
+    byte_length: u64,
+    cache: Mutex<RemoteBlockCache>,
+    in_flight: Mutex<HashMap<u64, Arc<tokio::sync::Notify>>>,
+    changed: AtomicBool,
+    closed: AtomicBool,
+}
+
+struct InFlightGuard<'a> {
+    map: &'a Mutex<HashMap<u64, Arc<tokio::sync::Notify>>>,
+    block_index: u64,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.map.lock().remove(&self.block_index);
+        self.notify.notify_waiters();
+    }
+}
+
+impl CachedRemoteSource {
+    fn new(inner: Arc<dyn RemotePreviewSource>, byte_length: u64, initial_bytes: Vec<u8>) -> Self {
+        let mut cache = RemoteBlockCache::new();
+        // Seed aligned block 0 (and any further complete blocks) from the open probe so the
+        // player's first Range request hits memory with zero extra RTT.
+        if !initial_bytes.is_empty() {
+            let block_len = REMOTE_CACHE_BLOCK_BYTES as usize;
+            let mut offset = 0usize;
+            let mut index = 0u64;
+            while offset < initial_bytes.len() {
+                let end = (offset + block_len).min(initial_bytes.len());
+                let expected_full = (byte_length.saturating_sub(index * REMOTE_CACHE_BLOCK_BYTES))
+                    .min(REMOTE_CACHE_BLOCK_BYTES) as usize;
+                let slice = &initial_bytes[offset..end];
+                if slice.len() == expected_full {
+                    cache.insert(index, Arc::from(slice));
+                }
+                offset = end;
+                index += 1;
+            }
+        }
+        Self {
+            inner,
+            byte_length,
+            cache: Mutex::new(cache),
+            in_flight: Mutex::new(HashMap::new()),
+            changed: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn is_changed(&self) -> bool {
+        self.changed.load(Ordering::SeqCst)
+    }
+
+    fn mark_changed(&self) {
+        self.changed.store(true, Ordering::SeqCst);
+        self.cache.lock().clear();
+    }
+
+    fn clear_cache(&self) {
+        self.cache.lock().clear();
+    }
+
+    async fn read_window(&self, offset: u64, want: usize) -> Result<Vec<u8>, RemoteReadError> {
+        if self.changed.load(Ordering::SeqCst) {
+            return Err(RemoteReadError::Changed);
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(RemoteReadError::Io("remote preview source closed".into()));
+        }
+        if offset >= self.byte_length || want == 0 {
+            return Ok(Vec::new());
+        }
+        let block_index = offset / REMOTE_CACHE_BLOCK_BYTES;
+        let block_start = block_index * REMOTE_CACHE_BLOCK_BYTES;
+        let in_block = (offset - block_start) as usize;
+        let expected_block_len = self
+            .byte_length
+            .saturating_sub(block_start)
+            .min(REMOTE_CACHE_BLOCK_BYTES) as usize;
+
+        let block = loop {
+            if self.changed.load(Ordering::SeqCst) {
+                return Err(RemoteReadError::Changed);
+            }
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(RemoteReadError::Io("remote preview source closed".into()));
+            }
+            if let Some(hit) = self.cache.lock().get(block_index) {
+                break hit;
+            }
+            // Singleflight: if another task is already fetching this block, wait for it.
+            let waiter = {
+                let mut inflight = self.in_flight.lock();
+                if let Some(existing) = inflight.get(&block_index) {
+                    Some(Arc::clone(existing))
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    inflight.insert(block_index, Arc::clone(&notify));
+                    None
+                }
+            };
+            if let Some(notify) = waiter {
+                notify.notified().await;
+                continue;
+            }
+            let notify = {
+                self.in_flight
+                    .lock()
+                    .get(&block_index)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(tokio::sync::Notify::new()))
+            };
+            let _guard = InFlightGuard {
+                map: &self.in_flight,
+                block_index,
+                notify,
+            };
+
+            // Re-check cache after acquiring singleflight slot in case a previous leader just populated it.
+            if let Some(hit) = self.cache.lock().get(block_index) {
+                break hit;
+            }
+
+            // Loop short reads until the full aligned block is filled or the remote file shrinks.
+            let mut full = Vec::with_capacity(expected_block_len);
+            while full.len() < expected_block_len {
+                let remaining = expected_block_len - full.len();
+                let fetched = match self
+                    .inner
+                    .read_range(block_start + full.len() as u64, remaining)
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(RemoteReadError::Changed) => {
+                        self.mark_changed();
+                        return Err(RemoteReadError::Changed);
+                    }
+                    Err(err) => return Err(err),
+                };
+                if fetched.is_empty() {
+                    self.mark_changed();
+                    return Err(RemoteReadError::Changed);
+                }
+                if fetched.len() > remaining {
+                    return Err(RemoteReadError::Io(
+                        "remote source returned more bytes than requested".into(),
+                    ));
+                }
+                full.extend_from_slice(&fetched);
+            }
+            let shared: Arc<[u8]> = Arc::from(full);
+            if !self.closed.load(Ordering::SeqCst) && !self.changed.load(Ordering::SeqCst) {
+                self.cache.lock().insert(block_index, Arc::clone(&shared));
+            }
+            break shared;
+        };
+
+        if in_block >= block.len() {
+            return Ok(Vec::new());
+        }
+        let take = want.min(block.len() - in_block);
+        Ok(block[in_block..in_block + take].to_vec())
+    }
+
+    async fn has_changed(&self) -> Result<bool, RemoteReadError> {
+        if self.changed.load(Ordering::SeqCst) {
+            return Ok(true);
+        }
+        let changed = self.inner.has_changed().await?;
+        if changed {
+            self.mark_changed();
+        }
+        Ok(changed)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cache.lock().clear();
+        let waiters: Vec<Arc<tokio::sync::Notify>> =
+            self.in_flight.lock().drain().map(|(_, n)| n).collect();
+        for notify in waiters {
+            notify.notify_waiters();
+        }
+        self.inner.close();
+    }
+}
+
+impl Drop for CachedRemoteSource {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cache.lock().clear();
+        self.inner.close();
+    }
+}
+
 // ------------------------------------------------------------ handle registry
 
+enum HandleBacking {
+    Local {
+        /// Retained read-only descriptor: the identity of the previewed inode.
+        file: std::fs::File,
+        resolved_path: PathBuf,
+        modified: Option<std::time::SystemTime>,
+    },
+    Remote {
+        source: Arc<CachedRemoteSource>,
+    },
+}
+
 struct HandleRecord {
-    /// Retained read-only descriptor: the identity of the previewed inode.
-    file: std::fs::File,
+    backing: HandleBacking,
     byte_length: u64,
     media_type: Option<&'static str>,
     /// Canonical directory a Markdown document may resolve children under.
@@ -534,8 +873,6 @@ struct HandleRecord {
     next_stream_id: AtomicU64,
     /// Milliseconds since service start of the last capability request.
     last_access_ms: AtomicU64,
-    resolved_path: PathBuf,
-    modified: Option<std::time::SystemTime>,
 }
 
 #[derive(Default)]
@@ -561,6 +898,9 @@ impl Registry {
         if let Some(record) = self.handles.remove(handle) {
             record.revoked.store(true, Ordering::SeqCst);
             record.stream_permits.lock().clear();
+            if let HandleBacking::Remote { ref source, .. } = record.backing {
+                source.close();
+            }
         }
     }
 }
@@ -588,9 +928,9 @@ impl Drop for StreamPermit {
     }
 }
 
-/// An opened file plus everything derived from it on the blocking pool.
+/// An opened file plus everything derived from it on the blocking pool or remote probe.
 struct OpenedFile {
-    file: std::fs::File,
+    backing: HandleBacking,
     display_name: String,
     kind: FilePreviewKind,
     media_type: Option<&'static str>,
@@ -601,8 +941,20 @@ struct OpenedFile {
     encoding: Option<FilePreviewEncoding>,
     line_count: Option<usize>,
     target: Option<FilePreviewTarget>,
-    resolved_path: PathBuf,
-    modified: Option<std::time::SystemTime>,
+    resolved_path_display: String,
+}
+
+/// Arguments for [`FilePreviewService::open_remote`].
+pub struct RemotePreviewOpenRequest {
+    pub window_label: String,
+    pub owner_id: String,
+    pub remote_path: String,
+    pub byte_length: u64,
+    /// Initial bytes already read from offset 0 during the open probe (may be empty).
+    pub initial_bytes: Vec<u8>,
+    pub source: Arc<dyn RemotePreviewSource>,
+    pub line: Option<u32>,
+    pub col: Option<u32>,
 }
 
 /// Arguments for [`FilePreviewService::open`]. `cwd` is the live terminal
@@ -752,6 +1104,54 @@ impl FilePreviewService {
         self.register_main(&slot, opened, epoch)
     }
 
+    /// Opens a remote preview backed by a random-access [`RemotePreviewSource`] (paired host or
+    /// SSH SFTP). Video, audio, and PDF stream directly through the loopback HTTP Range server
+    /// with no whole-file size limit; images enforce the 32 MiB / 40 MP bounds before serving;
+    /// text/markdown/HTML enforce the 2 MiB / 50k-line bounds without downloading oversize files.
+    pub async fn open_remote(
+        &self,
+        request: RemotePreviewOpenRequest,
+    ) -> Result<FilePreviewPayload, IpcError> {
+        ensure_trusted_window_with(&request.window_label, self.is_app_window)?;
+        let RemotePreviewOpenRequest {
+            window_label,
+            owner_id,
+            remote_path,
+            byte_length,
+            initial_bytes,
+            source,
+            line,
+            col,
+        } = request;
+        let slot = slot_key(&window_label, &owner_id);
+        let epoch = self.begin_main_open(&slot);
+
+        let opened = open_remote_source(
+            remote_path,
+            byte_length,
+            initial_bytes,
+            source,
+            line,
+            col,
+        )
+        .await;
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                let mut registry = self.registry.lock();
+                if registry
+                    .windows
+                    .get(&slot)
+                    .is_some_and(|owner| owner.epoch == epoch && owner.main.is_none())
+                {
+                    registry.windows.remove(&slot);
+                }
+                return Err(error);
+            }
+        };
+        self.register_main(&slot, opened, epoch)
+    }
+
     /// Markdown document link: an explicit preview request for another document
     /// under the same parent boundary. The navigated document becomes the
     /// window's main handle and revokes the previous one.
@@ -809,7 +1209,18 @@ impl FilePreviewService {
                     None,
                 )
             })?;
-            (record.resolved_path.clone(), record.parent_identity)
+            match &record.backing {
+                HandleBacking::Local { resolved_path, .. } => {
+                    (resolved_path.clone(), record.parent_identity)
+                }
+                HandleBacking::Remote { .. } => {
+                    return Err(preview_error(
+                        FilePreviewErrorReason::PermissionDenied,
+                        "remote document assets are not read from local disk",
+                        None,
+                    ));
+                }
+            }
         };
         run_blocking(move || {
             let dir = document
@@ -890,7 +1301,15 @@ impl FilePreviewService {
     /// Evaluates whether the underlying file has changed on disk since it was opened.
     pub async fn changed(&self, window_label: &str, handle: &str) -> Result<bool, IpcError> {
         ensure_trusted_window_with(window_label, self.is_app_window)?;
-        let (path, byte_length, modified) = {
+        enum ProbeTarget {
+            Local {
+                path: PathBuf,
+                byte_length: u64,
+                modified: Option<SystemTime>,
+            },
+            Remote(Arc<CachedRemoteSource>),
+        }
+        let target = {
             let registry = self.registry.lock();
             let is_owned = registry.windows.iter().any(|(key, slot)| {
                 window_owns_key(window_label, key) && slot.main.as_deref() == Some(handle)
@@ -904,11 +1323,20 @@ impl FilePreviewService {
                         self.started_at.elapsed().as_millis() as u64,
                         Ordering::Relaxed,
                     );
-                    (
-                        record.resolved_path.clone(),
-                        record.byte_length,
-                        record.modified,
-                    )
+                    match &record.backing {
+                        HandleBacking::Local {
+                            resolved_path,
+                            modified,
+                            ..
+                        } => ProbeTarget::Local {
+                            path: resolved_path.clone(),
+                            byte_length: record.byte_length,
+                            modified: *modified,
+                        },
+                        HandleBacking::Remote { source, .. } => {
+                            ProbeTarget::Remote(Arc::clone(source))
+                        }
+                    }
                 }
                 _ => {
                     return Err(preview_error(
@@ -920,7 +1348,18 @@ impl FilePreviewService {
             }
         };
 
-        run_blocking(move || Ok(file_changed_since(&path, byte_length, modified))).await
+        match target {
+            ProbeTarget::Local {
+                path,
+                byte_length,
+                modified,
+            } => run_blocking(move || Ok(file_changed_since(&path, byte_length, modified))).await,
+            ProbeTarget::Remote(source) => match source.has_changed().await {
+                Ok(changed) => Ok(changed),
+                Err(RemoteReadError::Changed) => Ok(true),
+                Err(RemoteReadError::Io(_)) => Ok(false),
+            },
+        }
     }
 
     fn parent_slot_key(&self, window_label: &str, parent_handle: &str) -> Result<String, IpcError> {
@@ -1012,7 +1451,7 @@ impl FilePreviewService {
             text: opened.text.clone(),
             line_count: opened.line_count,
             target: opened.target,
-            resolved_path: Some(opened.resolved_path.to_string_lossy().into_owned()),
+            resolved_path: Some(opened.resolved_path_display.clone()),
         };
 
         let mut registry = self.registry.lock();
@@ -1073,7 +1512,7 @@ impl FilePreviewService {
 
 fn record_of(opened: OpenedFile, started_at: std::time::Instant) -> Arc<HandleRecord> {
     Arc::new(HandleRecord {
-        file: opened.file,
+        backing: opened.backing,
         byte_length: opened.byte_length,
         media_type: opened.media_type,
         parent_dir: opened.parent_dir,
@@ -1082,8 +1521,6 @@ fn record_of(opened: OpenedFile, started_at: std::time::Instant) -> Arc<HandleRe
         stream_permits: Mutex::new(HashMap::new()),
         next_stream_id: AtomicU64::new(0),
         last_access_ms: AtomicU64::new(started_at.elapsed().as_millis() as u64),
-        resolved_path: opened.resolved_path,
-        modified: opened.modified,
     })
 }
 
@@ -1450,8 +1887,13 @@ fn open_blocking_path(
                 ));
             }
             let target = clamp_target(&text, line, col);
+            let resolved_path_display = resolved_path.to_string_lossy().into_owned();
             Ok(OpenedFile {
-                file,
+                backing: HandleBacking::Local {
+                    file,
+                    resolved_path,
+                    modified,
+                },
                 display_name,
                 kind,
                 media_type: None,
@@ -1469,8 +1911,7 @@ fn open_blocking_path(
                 encoding: Some(encoding),
                 line_count: Some(line_count),
                 target,
-                resolved_path,
-                modified,
+                resolved_path_display,
             })
         }
         FilePreviewKind::Image => {
@@ -1533,8 +1974,13 @@ fn open_blocking_path(
                     })),
                 ));
             }
+            let resolved_path_display = resolved_path.to_string_lossy().into_owned();
             Ok(OpenedFile {
-                file,
+                backing: HandleBacking::Local {
+                    file,
+                    resolved_path,
+                    modified,
+                },
                 display_name,
                 kind,
                 media_type: Some(signature.media_type),
@@ -1545,8 +1991,7 @@ fn open_blocking_path(
                 encoding: None,
                 line_count: None,
                 target: None,
-                resolved_path,
-                modified,
+                resolved_path_display,
             })
         }
         FilePreviewKind::Video | FilePreviewKind::Audio | FilePreviewKind::Pdf => {
@@ -1563,8 +2008,13 @@ fn open_blocking_path(
                     Some(json!({ "displayName": display_name })),
                 )
             })?;
+            let resolved_path_display = resolved_path.to_string_lossy().into_owned();
             Ok(OpenedFile {
-                file,
+                backing: HandleBacking::Local {
+                    file,
+                    resolved_path,
+                    modified,
+                },
                 display_name,
                 kind,
                 media_type: Some(media_type),
@@ -1575,8 +2025,241 @@ fn open_blocking_path(
                 encoding: None,
                 line_count: None,
                 target: None,
-                resolved_path,
-                modified,
+                resolved_path_display,
+            })
+        }
+    }
+}
+
+/// Classifies, validates, and prepares a remote preview source with the exact same per-kind
+/// bounds as [`open_blocking_path`]: unbounded Range streaming for video/audio/PDF, 32 MiB / 40 MP
+/// for images, and 2 MiB / 50k lines for text/Markdown/HTML.
+async fn open_remote_source(
+    remote_path: String,
+    byte_length: u64,
+    initial_bytes: Vec<u8>,
+    source: Arc<dyn RemotePreviewSource>,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> Result<OpenedFile, IpcError> {
+    let display_name = remote_path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(remote_path.as_str())
+        .to_string();
+
+    let mut kind = match classify_extension(&display_name) {
+        Some(k) => k,
+        None => {
+            source.close();
+            return Err(preview_error(
+                FilePreviewErrorReason::UnsupportedFormat,
+                "this file format cannot be previewed",
+                Some(json!({ "displayName": display_name, "byteLength": byte_length })),
+            ));
+        }
+    };
+    let mut sniffed_media_type: Option<&'static str> = None;
+
+    let cached = Arc::new(CachedRemoteSource::new(source, byte_length, initial_bytes));
+
+    let read_prefix = |cached: &Arc<CachedRemoteSource>, want: usize| {
+        let cached = Arc::clone(cached);
+        let name = display_name.clone();
+        async move {
+            let need = byte_length.min(want as u64) as usize;
+            let mut buf = Vec::with_capacity(need);
+            let mut offset = 0u64;
+            while buf.len() < need {
+                let chunk = cached
+                    .read_window(offset, need - buf.len())
+                    .await
+                    .map_err(|err| match err {
+                        RemoteReadError::Changed => preview_error(
+                            FilePreviewErrorReason::FileChanged,
+                            "the remote file changed while it was being opened",
+                            Some(json!({ "displayName": name })),
+                        ),
+                        RemoteReadError::Io(msg) => {
+                            IpcError::new(IpcErrorCode::IoError, msg)
+                        }
+                    })?;
+                if chunk.is_empty() {
+                    break;
+                }
+                offset += chunk.len() as u64;
+                buf.extend_from_slice(&chunk);
+            }
+            Ok::<Vec<u8>, IpcError>(buf)
+        }
+    };
+
+    if !is_explicit_classify_extension(&display_name) && byte_length > 0 {
+        let probe = read_prefix(&cached, limits::IMAGE_HEADER_PROBE).await?;
+        if is_binary_plist(&probe) {
+            cached.close();
+            return Err(preview_error(
+                FilePreviewErrorReason::UnsupportedFormat,
+                "this file format cannot be previewed",
+                Some(json!({ "displayName": display_name, "byteLength": byte_length })),
+            ));
+        }
+        if let Some((detected_kind, detected_mime)) = sniff_media_kind(&probe) {
+            kind = detected_kind;
+            sniffed_media_type = Some(detected_mime);
+        }
+    }
+
+    match kind {
+        FilePreviewKind::Video | FilePreviewKind::Audio | FilePreviewKind::Pdf => {
+            let media_type = sniffed_media_type
+                .or_else(|| match kind {
+                    FilePreviewKind::Video => video_media_type(&display_name),
+                    FilePreviewKind::Audio => audio_media_type(&display_name),
+                    FilePreviewKind::Pdf => Some("application/pdf"),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    cached.close();
+                    preview_error(
+                        FilePreviewErrorReason::UnsupportedFormat,
+                        "this media container is not supported",
+                        Some(json!({ "displayName": display_name, "byteLength": byte_length })),
+                    )
+                })?;
+            Ok(OpenedFile {
+                backing: HandleBacking::Remote { source: cached },
+                display_name,
+                kind,
+                media_type: Some(media_type),
+                byte_length,
+                parent_dir: None,
+                parent_identity: None,
+                text: None,
+                encoding: None,
+                line_count: None,
+                target: None,
+                resolved_path_display: remote_path,
+            })
+        }
+        FilePreviewKind::Image => {
+            if byte_length > limits::IMAGE_MAX_BYTES {
+                cached.close();
+                return Err(too_large(&display_name, byte_length, limits::IMAGE_MAX_BYTES));
+            }
+            let header = read_prefix(&cached, limits::IMAGE_HEADER_PROBE).await?;
+            let signature = image_signature(&header).ok_or_else(|| {
+                cached.close();
+                preview_error(
+                    FilePreviewErrorReason::UnsupportedFormat,
+                    "this image format is not supported",
+                    Some(json!({ "displayName": display_name, "byteLength": byte_length })),
+                )
+            })?;
+            if signature.width > limits::IMAGE_MAX_AXIS as u64
+                || signature.height > limits::IMAGE_MAX_AXIS as u64
+            {
+                cached.close();
+                return Err(preview_error(
+                    FilePreviewErrorReason::TooLarge,
+                    "this image exceeds the supported per-axis pixel bound",
+                    Some(json!({
+                        "displayName": display_name,
+                        "width": signature.width,
+                        "height": signature.height,
+                        "limit": limits::IMAGE_MAX_AXIS,
+                    })),
+                ));
+            }
+            let pixels = signature.width.saturating_mul(signature.height);
+            if pixels > limits::IMAGE_MAX_PIXELS {
+                cached.close();
+                return Err(preview_error(
+                    FilePreviewErrorReason::TooLarge,
+                    "this image exceeds the supported pixel budget",
+                    Some(json!({
+                        "displayName": display_name,
+                        "width": signature.width,
+                        "height": signature.height,
+                        "limit": limits::IMAGE_MAX_PIXELS,
+                    })),
+                ));
+            }
+            Ok(OpenedFile {
+                backing: HandleBacking::Remote { source: cached },
+                display_name,
+                kind,
+                media_type: Some(signature.media_type),
+                byte_length,
+                parent_dir: None,
+                parent_identity: None,
+                text: None,
+                encoding: None,
+                line_count: None,
+                target: None,
+                resolved_path_display: remote_path,
+            })
+        }
+        FilePreviewKind::Text | FilePreviewKind::Markdown | FilePreviewKind::Html => {
+            if byte_length > limits::TEXT_MAX_BYTES {
+                cached.close();
+                return Err(too_large(&display_name, byte_length, limits::TEXT_MAX_BYTES));
+            }
+            let bytes = read_prefix(&cached, byte_length as usize).await?;
+            if bytes.len() as u64 != byte_length {
+                cached.close();
+                return Err(preview_error(
+                    FilePreviewErrorReason::FileChanged,
+                    "the remote file changed while it was being opened",
+                    Some(json!({ "displayName": display_name })),
+                ));
+            }
+            if is_binary_plist(&bytes) {
+                cached.close();
+                return Err(preview_error(
+                    FilePreviewErrorReason::UnsupportedFormat,
+                    "this file format cannot be previewed",
+                    Some(json!({ "displayName": display_name, "byteLength": byte_length })),
+                ));
+            }
+            let (text, encoding) = decode_text(&bytes).ok_or_else(|| {
+                cached.close();
+                preview_error(
+                    FilePreviewErrorReason::UnsupportedEncoding,
+                    "this file is not UTF-8 or BOM-tagged UTF-16 text",
+                    Some(json!({ "displayName": display_name, "byteLength": byte_length })),
+                )
+            })?;
+            // Decoded text is sent inline; drop raw block cache bytes while keeping `inner` for `has_changed()`.
+            cached.clear_cache();
+            let line_count = count_lines(&text);
+            if line_count > limits::MAX_RENDERED_LINES {
+                cached.close();
+                return Err(preview_error(
+                    FilePreviewErrorReason::TooLarge,
+                    "this document has too many lines to render",
+                    Some(json!({
+                        "displayName": display_name,
+                        "lineCount": line_count,
+                        "limit": limits::MAX_RENDERED_LINES,
+                    })),
+                ));
+            }
+            let target = clamp_target(&text, line, col);
+            Ok(OpenedFile {
+                backing: HandleBacking::Remote { source: cached },
+                display_name,
+                kind,
+                media_type: None,
+                byte_length,
+                parent_dir: None,
+                parent_identity: None,
+                text: Some(text),
+                encoding: Some(encoding),
+                line_count: Some(line_count),
+                target,
+                resolved_path_display: remote_path,
             })
         }
     }
@@ -1700,32 +2383,47 @@ async fn serve_capability(
         service.started_at.elapsed().as_millis() as u64,
         Ordering::Relaxed,
     );
-    // 4. the retained inode must still be the file we measured. R10: the
-    // metadata probe runs on the blocking pool, never on the async reactor.
-    let probe = record.file.try_clone();
-    let current_len = match probe {
-        Ok(clone) => {
-            match run_blocking(move || {
-                clone
-                    .metadata()
-                    .map(|metadata| metadata.len())
-                    .map_err(|error| io_failure(&error, Path::new("")))
-            })
-            .await
-            {
-                Ok(len) => len,
-                _ => return status_only(StatusCode::CONFLICT),
+    // 4. For local descriptors, confirm the retained inode still matches the
+    // measured byte length on the blocking pool. Remote sources validate content
+    // identity on each fetched block, avoiding an extra network RTT per Range GET.
+    match record.backing {
+        HandleBacking::Local { ref file, .. } => {
+            let probe = file.try_clone();
+            let current_len = match probe {
+                Ok(clone) => {
+                    match run_blocking(move || {
+                        clone
+                            .metadata()
+                            .map(|metadata| metadata.len())
+                            .map_err(|error| io_failure(&error, Path::new("")))
+                    })
+                    .await
+                    {
+                        Ok(len) => len,
+                        _ => return status_only(StatusCode::CONFLICT),
+                    }
+                }
+                Err(_) => return status_only(StatusCode::CONFLICT),
+            };
+            if current_len != record.byte_length {
+                let mut response = status_only(StatusCode::CONFLICT);
+                response.headers_mut().insert(
+                    "x-preview-reason",
+                    HeaderValue::from_static(FilePreviewErrorReason::FileChanged.as_str()),
+                );
+                return response;
             }
         }
-        Err(_) => return status_only(StatusCode::CONFLICT),
-    };
-    if current_len != record.byte_length {
-        let mut response = status_only(StatusCode::CONFLICT);
-        response.headers_mut().insert(
-            "x-preview-reason",
-            HeaderValue::from_static(FilePreviewErrorReason::FileChanged.as_str()),
-        );
-        return response;
+        HandleBacking::Remote { ref source } => {
+            if source.is_changed() {
+                let mut response = status_only(StatusCode::CONFLICT);
+                response.headers_mut().insert(
+                    "x-preview-reason",
+                    HeaderValue::from_static(FilePreviewErrorReason::FileChanged.as_str()),
+                );
+                return response;
+            }
+        }
     }
     // 5. global media concurrency gate
     let Ok(permit) = Arc::clone(&service.media_gate).try_acquire_owned() else {
@@ -1782,19 +2480,32 @@ async fn serve_capability(
     if method == Method::HEAD || body_length == 0 {
         return response;
     }
-    let Ok(clone) = record.file.try_clone() else {
-        return status_only(StatusCode::CONFLICT);
-    };
-    // R2: every chunk is a positional read, so concurrent range bodies of one
-    // document never share a cursor and never wait on one another: a player
-    // that stops reading cannot stall the seek that follows it.
-    *response.body_mut() = Body::from_stream(chunk_stream(
-        Arc::new(clone),
-        start,
-        body_length,
-        StreamPermit::park(&record, permit),
-        service.started_at,
-    ));
+    match &record.backing {
+        HandleBacking::Local { file, .. } => {
+            let Ok(clone) = file.try_clone() else {
+                return status_only(StatusCode::CONFLICT);
+            };
+            // R2: every chunk is a positional read, so concurrent range bodies of one
+            // document never share a cursor and never wait on one another: a player
+            // that stops reading cannot stall the seek that follows it.
+            *response.body_mut() = Body::from_stream(chunk_stream(
+                Arc::new(clone),
+                start,
+                body_length,
+                StreamPermit::park(&record, permit),
+                service.started_at,
+            ));
+        }
+        HandleBacking::Remote { source, .. } => {
+            *response.body_mut() = Body::from_stream(remote_chunk_stream(
+                Arc::clone(source),
+                start,
+                body_length,
+                StreamPermit::park(&record, permit),
+                service.started_at,
+            ));
+        }
+    }
     response
 }
 
@@ -1917,6 +2628,88 @@ fn chunk_stream(
                     Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "previewed file changed on disk",
+                    )),
+                    state,
+                ));
+            }
+            state.offset += buffer.len() as u64;
+            state.remaining -= buffer.len() as u64;
+            Some((Ok(Bytes::from(buffer)), state))
+        },
+    )
+}
+
+struct RemoteChunkState {
+    source: Arc<CachedRemoteSource>,
+    remaining: u64,
+    offset: u64,
+    permit: Option<StreamPermit>,
+    started_at: std::time::Instant,
+}
+
+/// Streams a byte range from a remote preview source through its bounded block cache in fixed
+/// 64 KiB HTTP chunks, observing revocation and renewing the idle lease at every boundary.
+fn remote_chunk_stream(
+    source: Arc<CachedRemoteSource>,
+    offset: u64,
+    remaining: u64,
+    permit: StreamPermit,
+    started_at: std::time::Instant,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+    futures_util::stream::unfold(
+        RemoteChunkState {
+            source,
+            remaining,
+            offset,
+            permit: Some(permit),
+            started_at,
+        },
+        |mut state| async move {
+            if state.remaining == 0 {
+                return None;
+            }
+            let record = state
+                .permit
+                .as_ref()
+                .map(|permit| Arc::clone(&permit.record))?;
+            if record.revoked.load(Ordering::SeqCst) {
+                state.permit.take();
+                return Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "preview capability revoked",
+                    )),
+                    state,
+                ));
+            }
+            record.last_access_ms.store(
+                state.started_at.elapsed().as_millis() as u64,
+                Ordering::Relaxed,
+            );
+            let want = state.remaining.min(limits::STREAM_CHUNK_BYTES as u64) as usize;
+            let buffer = match state.source.read_window(state.offset, want).await {
+                Ok(buffer) => buffer,
+                Err(RemoteReadError::Changed) => {
+                    state.permit.take();
+                    return Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "remote previewed file changed",
+                        )),
+                        state,
+                    ));
+                }
+                Err(RemoteReadError::Io(msg)) => {
+                    state.permit.take();
+                    return Some((Err(std::io::Error::other(msg)), state));
+                }
+            };
+            if buffer.is_empty() {
+                state.permit.take();
+                return Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "remote previewed file ended unexpectedly",
                     )),
                     state,
                 ));

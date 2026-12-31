@@ -23,10 +23,18 @@ import {
   readWholeFile,
   remoteAssetReader,
   errorCode,
+  isStreamableRemoteMediaPath,
+  openWorktreeFileStream,
+  pipeRawStreamRanges,
+  readRawStreamChunks,
+  PWA_RELAY_BLOB_DOWNLOAD_MAX_BYTES,
+  PWA_RELAY_INLINE_MEDIA_MAX_BYTES,
+  type FetchStreamRangeFn,
   type FileRead,
   type FileReadResponse,
   type FileReadSend,
   type FileReadSendOptions,
+  type OpenedWorktreeMediaStream,
 } from "./remoteFileRead";
 import { FilePreviewAudio } from "../components/FilePreviewAudio";
 import { FilePreviewCsv } from "../components/FilePreviewCsv";
@@ -82,12 +90,41 @@ export type FileViewerTarget =
 
 export type { FileReadResponse, FileReadSend, FileReadSendOptions };
 
-/** A read file, with the Blob URL of a binary kind; the sheet revokes it. */
-type ViewerFile = FileRead & { readonly mediaUrl: string | null };
+/** Optional streaming transport for unbounded video/audio/PDF playback on mobile and web. */
+export type MediaStreamTransport = {
+  readonly openStream: FileReadSend;
+  readonly closeStream?: (streamToken: string, machineId?: string | null) => Promise<void> | void;
+  /** Returns a direct HTTP(S) Range URL when connected straight to the host (LAN/Tailscale). */
+  readonly resolveDirectUrl?: (streamToken: string, machineId?: string | null) => string | null;
+  /** Starts the native mobile loopback E2E proxy (`media_stream_start`) when running in Tauri. */
+  readonly startNativeProxy?: (
+    streamToken: string,
+    machineId?: string | null,
+    signal?: AbortSignal,
+  ) => Promise<{ readonly streamId: string; readonly url: string } | null>;
+  readonly stopNativeProxy?: (streamId: string) => Promise<void> | void;
+  /** Raw binary Range reader over the E2E tunnel for plain web browsers (PWA). */
+  readonly fetchStreamRange?: FetchStreamRangeFn;
+  /** Optional multi-chunk tunnel scope so unpooled peer reads reuse one E2E connection. */
+  readonly withStreamLink?: <T>(
+    machineId: string | null | undefined,
+    signal: AbortSignal | undefined,
+    run: (fetchRange: FetchStreamRangeFn) => Promise<T>,
+  ) => Promise<T | null>;
+};
+
+/** A read file, with the Blob or streaming URL of a binary kind; the sheet revokes it. */
+type ViewerFile = FileRead & { readonly mediaUrl: string | null; readonly isBlobUrl?: boolean };
 
 type ViewState =
   | { readonly kind: "loading"; readonly progress?: number }
   | { readonly kind: "ready"; readonly file: ViewerFile }
+  | {
+      readonly kind: "largeMedia";
+      readonly stream: OpenedWorktreeMediaStream;
+      readonly downloading?: number;
+      readonly downloadError?: string | null;
+    }
   | { readonly kind: "error"; readonly code: string | null; readonly message: string; readonly retryable: boolean };
 
 export const FILE_READ_ERROR_COPY: Readonly<Record<string, string>> = {
@@ -476,7 +513,16 @@ function BinaryViewer({ file, generation, onReload }: { file: ViewerFile; genera
     generation,
     onReload,
     onExternalOpen: () => {
-      if (file.mediaUrl) downloadFile(file.mediaUrl, baseName(file.relPath));
+      if (!file.mediaUrl) return;
+      if (file.isBlobUrl) {
+        downloadFile(file.mediaUrl, baseName(file.relPath));
+        return;
+      }
+      if (file.mediaUrl.startsWith("http://127.0.0.1:")) {
+        setFailure({ file, message: "External open isn't supported for encrypted relay streams." });
+        return;
+      }
+      openExternal(file.mediaUrl);
     },
     onFailure: (next: { message: string }) => setFailure({ file, message: next.message }),
   };
@@ -503,6 +549,8 @@ function BinaryViewer({ file, generation, onReload }: { file: ViewerFile; genera
 export type RemoteFileViewerSheetProps = {
   readonly target: FileViewerTarget | null;
   readonly send: FileReadSend;
+  /** Optional HTTP Range media streaming transport (direct, native E2E loopback, or PWA ranged). */
+  readonly streamMedia?: MediaStreamTransport;
   readonly onClose: () => void;
   /** Opens a file a document links to, under the same session or worktree. */
   readonly onOpenFile?: (path: string) => void;
@@ -523,7 +571,7 @@ type OpenSnapshot = {
   readonly line: number | null;
 };
 
-export function RemoteFileViewerSheet({ target, send, onClose, onOpenFile, edgeSwipe }: RemoteFileViewerSheetProps) {
+export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOpenFile, edgeSwipe }: RemoteFileViewerSheetProps) {
   const [prevTarget, setPrevTarget] = useState<FileViewerTarget | null>(target);
   const [openCycle, setOpenCycle] = useState(() => (target ? 1 : 0));
   const [attempt, setAttempt] = useState(0);
@@ -547,12 +595,16 @@ export function RemoteFileViewerSheet({ target, send, onClose, onOpenFile, edgeS
   }
   const sendRef = useRef(send);
   sendRef.current = send;
+  const streamMediaRef = useRef(streamMedia);
+  streamMediaRef.current = streamMedia;
   const targetRef = useRef(target);
   targetRef.current = target;
   const lastOpenTargetRef = useRef(target);
   if (target !== null) lastOpenTargetRef.current = target;
   const lastOpenRef = useRef<OpenSnapshot>({ view: { kind: "loading" }, path: "", line: null });
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
+  const downloadRevokeTimersRef = useRef<Map<ReturnType<typeof setTimeout>, string>>(new Map());
   const open = target !== null;
 
   // Back (Android, the browser) and the edge swipe close the sheet, never the session under it.
@@ -565,7 +617,16 @@ export function RemoteFileViewerSheet({ target, send, onClose, onOpenFile, edgeS
     }
   }, []);
 
-  useEffect(() => clearCopyTimer, [clearCopyTimer]);
+  useEffect(() => () => {
+    clearCopyTimer();
+    downloadAbortRef.current?.abort();
+    downloadAbortRef.current = null;
+    for (const [timer, url] of downloadRevokeTimersRef.current) {
+      clearTimeout(timer);
+      URL.revokeObjectURL(url);
+    }
+    downloadRevokeTimersRef.current.clear();
+  }, [clearCopyTimer]);
 
   useEffect(() => {
     clearCopyTimer();
@@ -580,48 +641,181 @@ export function RemoteFileViewerSheet({ target, send, onClose, onOpenFile, edgeS
     };
     const currentCycle = openCycle;
     const currentAttempt = attempt;
-    let mediaUrl: string | null = null;
-    readWholeFile(sendRef.current, request, {
-      signal: controller.signal,
-      machineId: target.machineId,
-      onProgress: (loaded, total) => {
-        if (alive) {
-          setSettled({
-            target,
-            openCycle: currentCycle,
-            attempt: currentAttempt,
-            view: { kind: "loading", progress: Math.floor((loaded / total) * 100) },
-          });
-        }
-      },
-    })
-      .then((outcome) => {
-        if (!alive) return;
-        const response = outcome && !outcome.ok ? outcome.response : null;
-        if (outcome && !outcome.ok && !response) {
-          setSettled({
-            target,
-            openCycle: currentCycle,
-            attempt: currentAttempt,
-            view: { kind: "error", code: null, message: UNREACHABLE_COPY, retryable: true },
-          });
+    let blobUrl: string | null = null;
+    let openedStreamToken: string | null = null;
+    let nativeProxyId: string | null = null;
+
+    const handleFailureResponse = (response: FileReadResponse | null) => {
+      if (!response) {
+        setSettled({
+          target,
+          openCycle: currentCycle,
+          attempt: currentAttempt,
+          view: { kind: "error", code: null, message: UNREACHABLE_COPY, retryable: true },
+        });
+        return;
+      }
+      const code = errorCode(response.body);
+      console.warn("Worktree file read refused", response.status, code);
+      const bodylessRelay403 = response.status === 403 && code === null && response.body.trim().length === 0;
+      setSettled({
+        target,
+        openCycle: currentCycle,
+        attempt: currentAttempt,
+        view: {
+          kind: "error",
+          code,
+          message: bodylessRelay403
+            ? RELAY_E2E_FORBIDDEN_COPY
+            : (code && FILE_READ_ERROR_COPY[code]) ??
+              userFacingError({ status: response.status, ...(code ? { code } : {}) }, { action: "open the file" }),
+          retryable: !bodylessRelay403 && isRetryableFailure(response.status, code),
+        },
+      });
+    };
+
+    const run = async () => {
+      const mediaTransport = streamMediaRef.current;
+      // 1. Streamable media (video, audio, PDF): open a capability-token HTTP Range stream first
+      //    so playback starts immediately with no 8 MiB whole-file ceiling. Falls back cleanly
+      //    to legacy `readWholeFile` when talking to an older host without `worktreeFileStreamV1`.
+      if (mediaTransport && isStreamableRemoteMediaPath(target.path)) {
+        const streamRequest = documentRequest(target);
+        const streamOutcome = await openWorktreeFileStream(mediaTransport.openStream, streamRequest, {
+          signal: controller.signal,
+          machineId: target.machineId,
+        });
+        if (!alive) {
+          if (streamOutcome.ok) {
+            void mediaTransport.closeStream?.(streamOutcome.stream.streamToken, target.machineId);
+          }
           return;
         }
-        if (!response) {
-          if (outcome?.ok) {
-            const { bytes, mediaType } = outcome.file;
-            mediaUrl = bytes && mediaType
-              ? URL.createObjectURL(new Blob([bytes as BlobPart], { type: mediaType }))
-              : null;
+        if (streamOutcome.ok) {
+          const stream = streamOutcome.stream;
+          openedStreamToken = stream.streamToken;
+          const makeReadyFile = (mediaUrl: string, isBlobUrl: boolean, bytes: Uint8Array | null = null): ViewerFile => ({
+            relPath: stream.relPath,
+            text: "",
+            language: null,
+            line: null,
+            kind: stream.kind,
+            mediaType: stream.mediaType,
+            size: stream.size,
+            bytes,
+            mediaUrl,
+            isBlobUrl,
+          });
+
+          // Path A: Direct LAN/Tailscale HTTP(S) connection -> stream natively via HTTP Range.
+          const directUrl = mediaTransport.resolveDirectUrl?.(stream.streamToken, target.machineId);
+          if (directUrl) {
             setSettled({
               target,
               openCycle: currentCycle,
               attempt: currentAttempt,
-              view: { kind: "ready", file: { ...outcome.file, mediaUrl } },
+              view: { kind: "ready", file: makeReadyFile(directUrl, false) },
             });
             return;
           }
-          console.warn("Worktree file read returned an unreadable payload");
+
+          // Path B: Native mobile companion over Relay E2E -> loopback Noise IK Range proxy.
+          if (mediaTransport.startNativeProxy) {
+            try {
+              const proxy = await mediaTransport.startNativeProxy(
+                stream.streamToken,
+                target.machineId,
+                controller.signal,
+              );
+              if (!alive) {
+                if (proxy) void mediaTransport.stopNativeProxy?.(proxy.streamId);
+                return;
+              }
+              if (proxy) {
+                nativeProxyId = proxy.streamId;
+                setSettled({
+                  target,
+                  openCycle: currentCycle,
+                  attempt: currentAttempt,
+                  view: { kind: "ready", file: makeReadyFile(proxy.url, false) },
+                });
+                return;
+              }
+            } catch (proxyError) {
+              if (!alive || isAbortError(proxyError)) return;
+              console.warn("Native media stream proxy unavailable, falling back to ranged fetch", proxyError);
+            }
+          }
+
+          // Path C: Plain web browser (PWA) over Relay E2E -> raw binary Range fetch (no base64).
+          if (mediaTransport.fetchStreamRange) {
+            if (stream.size <= PWA_RELAY_INLINE_MEDIA_MAX_BYTES) {
+              const readChunks = (fetchRange: FetchStreamRangeFn) =>
+                readRawStreamChunks(fetchRange, stream, {
+                  signal: controller.signal,
+                  machineId: target.machineId,
+                  onProgress: (loaded, total) => {
+                    if (alive && total > 0) {
+                      setSettled({
+                        target,
+                        openCycle: currentCycle,
+                        attempt: currentAttempt,
+                        view: { kind: "loading", progress: Math.floor((loaded / total) * 100) },
+                      });
+                    }
+                  },
+                });
+              const chunks = mediaTransport.withStreamLink
+                ? await mediaTransport.withStreamLink(target.machineId, controller.signal, readChunks)
+                : await readChunks(mediaTransport.fetchStreamRange);
+              if (!alive) return;
+              // Release the server stream handle immediately now that all bytes are buffered locally (or failed).
+              const tokenToClose = openedStreamToken;
+              openedStreamToken = null;
+              if (tokenToClose) {
+                void mediaTransport.closeStream?.(tokenToClose, target.machineId);
+              }
+              if (chunks) {
+                blobUrl = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: stream.mediaType }));
+                setSettled({
+                  target,
+                  openCycle: currentCycle,
+                  attempt: currentAttempt,
+                  view: { kind: "ready", file: makeReadyFile(blobUrl, true, null) },
+                });
+                return;
+              }
+              setSettled({
+                target,
+                openCycle: currentCycle,
+                attempt: currentAttempt,
+                view: {
+                  kind: "error",
+                  code: null,
+                  message: "Couldn't load the media stream. Try again.",
+                  retryable: true,
+                },
+              });
+              return;
+            } else {
+              // Larger than safe browser JS-heap Blob memory over Relay PWA: offer direct download.
+              setSettled({
+                target,
+                openCycle: currentCycle,
+                attempt: currentAttempt,
+                view: { kind: "largeMedia", stream, downloadError: null },
+              });
+              return;
+            }
+          }
+
+          // Stream opened on the host, but no streaming reader succeeded: report a retryable
+          // stream error instead of falling back to bounded readWholeFile (8 MiB ceiling).
+          const tokenToClose = openedStreamToken;
+          openedStreamToken = null;
+          if (tokenToClose) {
+            void mediaTransport.closeStream?.(tokenToClose, target.machineId);
+          }
           setSettled({
             target,
             openCycle: currentCycle,
@@ -629,65 +823,110 @@ export function RemoteFileViewerSheet({ target, send, onClose, onOpenFile, edgeS
             view: {
               kind: "error",
               code: null,
-              message: userFacingError({ status: 200 }, { action: "open the file" }),
+              message: "Couldn't open the media stream on this connection. Try again.",
               retryable: true,
             },
           });
           return;
+        } else if (!streamOutcome.unsupported) {
+          handleFailureResponse(streamOutcome.response);
+          return;
         }
-        const code = errorCode(response.body);
-        console.warn("Worktree file read refused", response.status, code);
-        const bodylessRelay403 = response.status === 403 && code === null && response.body.trim().length === 0;
-        setSettled({
-          target,
-          openCycle: currentCycle,
-          attempt: currentAttempt,
-          view: {
-            kind: "error",
-            code,
-            message: bodylessRelay403
-              ? RELAY_E2E_FORBIDDEN_COPY
-              : (code && FILE_READ_ERROR_COPY[code]) ??
-                userFacingError({ status: response.status, ...(code ? { code } : {}) }, { action: "open the file" }),
-            retryable: !bodylessRelay403 && isRetryableFailure(response.status, code),
-          },
-        });
-      })
-      .catch((reason: unknown) => {
-        if (!alive || isAbortError(reason)) return;
-        console.warn("Worktree file read failed", reason);
-        const reasonCode =
-          typeof reason === "object" && reason !== null && typeof (reason as { code?: unknown }).code === "string"
-            ? (reason as { code: string }).code
-            : null;
-        const mappedCode = userFacingCode(reason);
-        const permanent =
-          (reasonCode !== null && reasonCode in FILE_READ_ERROR_COPY) ||
-          (mappedCode !== null && mappedCode in FILE_READ_ERROR_COPY);
-        const retryable = !permanent && (
-          reasonCode === null ||
-          RETRYABLE_ERROR_CODES.has(reasonCode) ||
-          (mappedCode !== null && RETRYABLE_ERROR_CODES.has(mappedCode))
-        );
-        setSettled({
-          target,
-          openCycle: currentCycle,
-          attempt: currentAttempt,
-          view: {
-            kind: "error",
-            code: reasonCode,
-            message:
-              (reasonCode && FILE_READ_ERROR_COPY[reasonCode]) ??
-              userFacingError(reason, { action: "open the file" }),
-            retryable,
-          },
-        });
+      }
+
+      // 2. Standard bounded file read (text, markdown, HTML, images up to 32 MiB, or older hosts).
+      const outcome = await readWholeFile(sendRef.current, request, {
+        signal: controller.signal,
+        machineId: target.machineId,
+        onProgress: (loaded, total) => {
+          if (alive) {
+            setSettled({
+              target,
+              openCycle: currentCycle,
+              attempt: currentAttempt,
+              view: { kind: "loading", progress: Math.floor((loaded / total) * 100) },
+            });
+          }
+        },
       });
+      if (!alive) return;
+      const response = outcome && !outcome.ok ? outcome.response : null;
+      if (outcome && !outcome.ok) {
+        handleFailureResponse(response);
+        return;
+      }
+      if (outcome?.ok) {
+        const { bytes, mediaType } = outcome.file;
+        blobUrl = bytes && mediaType
+          ? URL.createObjectURL(new Blob([bytes as BlobPart], { type: mediaType }))
+          : null;
+        setSettled({
+          target,
+          openCycle: currentCycle,
+          attempt: currentAttempt,
+          view: { kind: "ready", file: { ...outcome.file, mediaUrl: blobUrl, isBlobUrl: Boolean(blobUrl) } },
+        });
+        return;
+      }
+      console.warn("Worktree file read returned an unreadable payload");
+      setSettled({
+        target,
+        openCycle: currentCycle,
+        attempt: currentAttempt,
+        view: {
+          kind: "error",
+          code: null,
+          message: userFacingError({ status: 200 }, { action: "open the file" }),
+          retryable: true,
+        },
+      });
+    };
+
+    run().catch((reason: unknown) => {
+      if (!alive || isAbortError(reason)) return;
+      console.warn("Worktree file read failed", reason);
+      const reasonCode =
+        typeof reason === "object" && reason !== null && typeof (reason as { code?: unknown }).code === "string"
+          ? (reason as { code: string }).code
+          : null;
+      const mappedCode = userFacingCode(reason);
+      const permanent =
+        (reasonCode !== null && reasonCode in FILE_READ_ERROR_COPY) ||
+        (mappedCode !== null && mappedCode in FILE_READ_ERROR_COPY);
+      const retryable = !permanent && (
+        reasonCode === null ||
+        RETRYABLE_ERROR_CODES.has(reasonCode) ||
+        (mappedCode !== null && RETRYABLE_ERROR_CODES.has(mappedCode))
+      );
+      setSettled({
+        target,
+        openCycle: currentCycle,
+        attempt: currentAttempt,
+        view: {
+          kind: "error",
+          code: reasonCode,
+          message:
+            (reasonCode && FILE_READ_ERROR_COPY[reasonCode]) ??
+            userFacingError(reason, { action: "open the file" }),
+          retryable,
+        },
+      });
+    });
     return () => {
       alive = false;
       controller.abort();
-      // The closing sheet still shows this file; the URL is released after its exit paint.
-      if (mediaUrl) revokeAfterPaint(mediaUrl);
+      downloadAbortRef.current?.abort();
+      downloadAbortRef.current = null;
+      // The closing sheet still shows this file; the Blob URL is released after its exit paint.
+      if (blobUrl) revokeAfterPaint(blobUrl);
+      if (nativeProxyId) {
+        const id = nativeProxyId;
+        void streamMediaRef.current?.stopNativeProxy?.(id);
+      }
+      if (openedStreamToken) {
+        const tok = openedStreamToken;
+        void streamMediaRef.current?.closeStream?.(tok, target.machineId);
+      }
     };
   }, [target, openCycle, attempt, clearCopyTimer]);
 
@@ -971,6 +1210,223 @@ export function RemoteFileViewerSheet({ target, send, onClose, onOpenFile, edgeS
               </button>
             ))}
           </nav>
+        ) : null}
+        {view.kind === "largeMedia" ? (
+          <div data-testid="file-viewer-large-media" className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-8 text-center">
+            <p className="text-sm font-medium text-chat-foreground">
+              {baseName(view.stream.relPath)} ({(view.stream.size / (1024 * 1024)).toFixed(1)} MB)
+            </p>
+            <p className="max-w-sm text-xs text-chat-foreground-secondary">
+              Instant streaming for large videos over a relay requires a direct connection or the native Ferryx mobile app. You can still download this file directly.
+            </p>
+            {view.downloadError ? (
+              <p role="alert" className="text-xs text-destructive">{view.downloadError}</p>
+            ) : null}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="file-viewer-large-media-download"
+                disabled={typeof view.downloading === "number"}
+                className="min-h-11 rounded-md bg-chat-primary px-4 py-2 text-sm font-medium text-chat-primary-foreground disabled:opacity-50"
+                onClick={() => {
+                  const mediaTransport = streamMediaRef.current;
+                  const fetchRange = mediaTransport?.fetchStreamRange;
+                  if (!fetchRange || !openTarget) return;
+                  const stream = view.stream;
+                  const dlTarget = openTarget;
+                  const dlCycle = openCycle;
+                  const dlAttempt = attempt;
+                  downloadAbortRef.current?.abort();
+                  const dlController = new AbortController();
+                  downloadAbortRef.current = dlController;
+                  const isCurrentDownload = () =>
+                    !dlController.signal.aborted &&
+                    downloadAbortRef.current === dlController &&
+                    targetRef.current === dlTarget;
+                  const reportProgress = (loaded: number, total: number) => {
+                    if (!isCurrentDownload()) return;
+                    setSettled({
+                      target: dlTarget,
+                      openCycle: dlCycle,
+                      attempt: dlAttempt,
+                      view: {
+                        kind: "largeMedia",
+                        stream,
+                        downloading: total > 0 ? Math.floor((loaded / total) * 100) : 0,
+                        downloadError: null,
+                      },
+                    });
+                  };
+                  const runWithRange = <T,>(fn: (rangeFn: FetchStreamRangeFn) => Promise<T>) =>
+                    mediaTransport.withStreamLink
+                      ? mediaTransport.withStreamLink(dlTarget.machineId, dlController.signal, fn)
+                      : fn(fetchRange);
+
+                  type SavePickerWindow = Window & {
+                    showSaveFilePicker?: (opts?: { suggestedName?: string }) => Promise<{
+                      createWritable: () => Promise<{
+                        write: (data: Uint8Array) => Promise<void>;
+                        close: () => Promise<void>;
+                        abort?: () => Promise<void>;
+                      }>;
+                    }>;
+                  };
+                  const savePicker =
+                    typeof window !== "undefined"
+                      ? (window as SavePickerWindow).showSaveFilePicker
+                      : undefined;
+
+                  if (!savePicker && stream.size > PWA_RELAY_BLOB_DOWNLOAD_MAX_BYTES) {
+                    setSettled({
+                      target: dlTarget,
+                      openCycle: dlCycle,
+                      attempt: dlAttempt,
+                      view: {
+                        kind: "largeMedia",
+                        stream,
+                        downloadError:
+                          "This file is larger than 256 MB, which exceeds browser download memory over a relay. Use the Ferryx mobile app or a direct connection.",
+                      },
+                    });
+                    return;
+                  }
+
+                  setSettled({
+                    target: dlTarget,
+                    openCycle: dlCycle,
+                    attempt: dlAttempt,
+                    view: { kind: "largeMedia", stream, downloading: 0, downloadError: null },
+                  });
+
+                  const runDownload = async () => {
+                    if (savePicker) {
+                      let fileHandle;
+                      try {
+                        fileHandle = await savePicker({ suggestedName: baseName(stream.relPath) });
+                      } catch (pickerErr) {
+                        if (isAbortError(pickerErr)) {
+                          if (isCurrentDownload()) {
+                            setSettled({
+                              target: dlTarget,
+                              openCycle: dlCycle,
+                              attempt: dlAttempt,
+                              view: { kind: "largeMedia", stream, downloadError: null },
+                            });
+                          }
+                          return;
+                        }
+                        throw pickerErr;
+                      }
+                      const writable = await fileHandle.createWritable();
+                      let completed = false;
+                      try {
+                        const ok = await runWithRange((rangeFn) =>
+                          pipeRawStreamRanges(rangeFn, stream, {
+                            signal: dlController.signal,
+                            machineId: dlTarget.machineId,
+                            onProgress: reportProgress,
+                            onChunk: async (chunk) => {
+                              await writable.write(chunk);
+                            },
+                          }),
+                        );
+                        if (!ok || !isCurrentDownload()) {
+                          await writable.abort?.().catch(() => undefined);
+                          if (isCurrentDownload()) {
+                            setSettled({
+                              target: dlTarget,
+                              openCycle: dlCycle,
+                              attempt: dlAttempt,
+                              view: { kind: "largeMedia", stream, downloadError: "Download interrupted. Try again." },
+                            });
+                          }
+                          return;
+                        }
+                        await writable.close();
+                        completed = true;
+                        if (isCurrentDownload()) {
+                          setSettled({
+                            target: dlTarget,
+                            openCycle: dlCycle,
+                            attempt: dlAttempt,
+                            view: { kind: "largeMedia", stream, downloadError: null },
+                          });
+                        }
+                      } finally {
+                        if (!completed) {
+                          await writable.abort?.().catch(() => undefined);
+                        }
+                      }
+                      return;
+                    }
+
+                    const chunks = await runWithRange((rangeFn) =>
+                      readRawStreamChunks(rangeFn, stream, {
+                        signal: dlController.signal,
+                        machineId: dlTarget.machineId,
+                        onProgress: reportProgress,
+                      }),
+                    );
+                    if (!isCurrentDownload()) return;
+                    if (!chunks) {
+                      setSettled({
+                        target: dlTarget,
+                        openCycle: dlCycle,
+                        attempt: dlAttempt,
+                        view: { kind: "largeMedia", stream, downloadError: "Download interrupted. Try again." },
+                      });
+                      return;
+                    }
+                    const url = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: stream.mediaType }));
+                    downloadFile(url, baseName(stream.relPath));
+                    const timer = setTimeout(() => {
+                      downloadRevokeTimersRef.current.delete(timer);
+                      URL.revokeObjectURL(url);
+                    }, 10_000);
+                    downloadRevokeTimersRef.current.set(timer, url);
+                    setSettled({
+                      target: dlTarget,
+                      openCycle: dlCycle,
+                      attempt: dlAttempt,
+                      view: { kind: "largeMedia", stream, downloadError: null },
+                    });
+                  };
+
+                  void runDownload().catch((reason: unknown) => {
+                    if (!isCurrentDownload() || isAbortError(reason)) return;
+                    setSettled({
+                      target: dlTarget,
+                      openCycle: dlCycle,
+                      attempt: dlAttempt,
+                      view: { kind: "largeMedia", stream, downloadError: "Could not download the file." },
+                    });
+                  });
+                }}
+              >
+                {typeof view.downloading === "number" ? `Downloading… ${view.downloading}%` : "Download"}
+              </button>
+              {typeof view.downloading === "number" ? (
+                <button
+                  type="button"
+                  data-testid="file-viewer-large-media-cancel"
+                  className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-4 py-2 text-sm font-medium text-chat-foreground"
+                  onClick={() => {
+                    downloadAbortRef.current?.abort();
+                    downloadAbortRef.current = null;
+                    if (!openTarget) return;
+                    setSettled({
+                      target: openTarget,
+                      openCycle,
+                      attempt,
+                      view: { kind: "largeMedia", stream: view.stream, downloadError: null },
+                    });
+                  }}
+                >
+                  Cancel
+                </button>
+              ) : null}
+            </div>
+          </div>
         ) : null}
         {file ? (
           // The desktop viewers' controls are pointer sized; here they are touch targets.

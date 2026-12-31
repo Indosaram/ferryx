@@ -22,6 +22,7 @@ pub mod remote_file;
 pub mod remote_hooks;
 pub mod resources;
 pub mod runtime;
+pub mod sftp_stream;
 #[cfg(unix)]
 pub mod socket_forward;
 pub mod state_bridge;

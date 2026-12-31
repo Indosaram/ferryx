@@ -8,8 +8,10 @@ use crate::SshHost;
 use ferryx_foundation::blocking::run_blocking;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 pub use ferryx_foundation::remote_file_cache::{
-    ensure_within_limit, mark_downloaded, prune_remote_cache, remote_cache_path, remote_files_root,
-    write_cache_file, REMOTE_FILE_MAX_BYTES,
+    ensure_within_limit, mark_downloaded, open_cache_temp_file, open_download_temp_file,
+    prune_remote_cache, publish_cache_temp_file, publish_download_temp_file, remote_cache_path,
+    remote_fetch_limit_for_path, remote_files_root, write_cache_file, TempFileGuard,
+    REMOTE_FILE_MAX_BYTES,
 };
 #[cfg(test)]
 use ferryx_foundation::remote_file_cache::{CACHE_STEM_MAX_CHARS, REMOTE_CACHE_MAX_AGE};
@@ -269,7 +271,11 @@ pub fn windows_remote_target_path(input: &str, base: &str) -> Result<String, Ipc
 /// Byte length of the base64 text [`windows_remote_read_script`] prints for a
 /// file read up to its `REMOTE_FILE_MAX_BYTES + 1` byte cap.
 pub fn windows_remote_wire_limit() -> usize {
-    (REMOTE_FILE_MAX_BYTES + 1).div_ceil(3) * 4
+    windows_remote_wire_limit_for(REMOTE_FILE_MAX_BYTES)
+}
+
+pub fn windows_remote_wire_limit_for(max_bytes: usize) -> usize {
+    (max_bytes + 1).div_ceil(3) * 4
 }
 
 /// PowerShell script reading one remote file on a Windows host. Exits 3 when the
@@ -279,6 +285,10 @@ pub fn windows_remote_wire_limit() -> usize {
 /// PowerShell text pipeline cannot transcode binary content. The path is passed as
 /// base64 data, never interpolated as PowerShell source.
 pub fn windows_remote_read_script(remote_path: &str) -> String {
+    windows_remote_read_script_with_limit(remote_path, REMOTE_FILE_MAX_BYTES)
+}
+
+pub fn windows_remote_read_script_with_limit(remote_path: &str, max_bytes: usize) -> String {
     use crate::runtime::powershell_data;
 
     let resolve = if remote_path == "~" {
@@ -297,7 +307,7 @@ pub fn windows_remote_read_script(remote_path: &str) -> String {
          try {{ while ($t -lt $n) {{ $r=$f.Read($buf,$t,$n-$t); if ($r -le 0) {{ break }}; $t+=$r }} }} \
          finally {{ $f.Dispose() }}; \
          [Console]::Out.Write([Convert]::ToBase64String($buf,0,$t))",
-        REMOTE_FILE_MAX_BYTES + 1
+        max_bytes + 1
     )
 }
 
@@ -334,6 +344,10 @@ fn strip_read_marker(bytes: &[u8]) -> Result<Vec<u8>, IpcError> {
 /// Shell command reading one remote file. Only the home-relative form produced
 /// by [`remote_target_path`] expands anything: `"$HOME"`, never a quoted suffix.
 pub fn remote_read_command(remote_path: &str) -> String {
+    remote_read_command_with_limit(remote_path, REMOTE_FILE_MAX_BYTES)
+}
+
+pub fn remote_read_command_with_limit(remote_path: &str, max_bytes: usize) -> String {
     let q = if remote_path == "~" {
         "\"$HOME\"".to_string()
     } else if let Some(suffix) = remote_path.strip_prefix("~/") {
@@ -344,7 +358,7 @@ pub fn remote_read_command(remote_path: &str) -> String {
     format!(
         "test -f {q} || exit 3; printf {}; head -c {} -- {q}",
         String::from_utf8_lossy(REMOTE_READ_MARKER),
-        REMOTE_FILE_MAX_BYTES + 1
+        max_bytes + 1
     )
 }
 
@@ -417,6 +431,186 @@ pub async fn fetch_ssh_file_bytes(
     Ok((remote_path, bytes))
 }
 
+/// Opens a random-access streaming reader for a file in an SSH workspace.
+pub async fn open_workspace_ssh_file_reader(
+    host_store: PathBuf,
+    workspace_id: String,
+    path: String,
+    cwd: Option<String>,
+) -> Result<crate::sftp_stream::SshRemoteFileReader, IpcError> {
+    let ws_lookup = workspace_id.clone();
+    let (project, host) = run_blocking(move || projects::resolve(&host_store, &ws_lookup)).await?;
+    let windows = project.platform == Some(RemotePlatform::Windows);
+    crate::sftp_stream::SshRemoteFileReader::open(&host, &path, cwd.as_deref(), windows).await
+}
+
+async fn stream_ssh_reader_to_file(
+    reader: crate::sftp_stream::SshRemoteFileReader,
+    temp_path: PathBuf,
+    file: std::fs::File,
+) -> Result<(String, u64, TempFileGuard), IpcError> {
+    use std::io::Write;
+    let resolved_path = reader.resolved_path().to_string();
+    let total_bytes = reader.total_bytes();
+    // Declare guard before `file` so async cancellation/drop closes the descriptor before unlink.
+    let temp_guard = TempFileGuard::new(temp_path);
+    let mut file = Some(file);
+    let mut written: u64 = 0;
+
+    let res: Result<(), IpcError> = async {
+        while written < total_bytes {
+            let chunk = reader
+                .read_range(written, crate::sftp_stream::SFTP_READ_CHUNK_BYTES as usize)
+                .await
+                .map_err(|err| match err {
+                    crate::sftp_stream::SshRangeError::Changed => IpcError::new(
+                        IpcErrorCode::IoError,
+                        "Remote file changed while it was being downloaded",
+                    ),
+                    crate::sftp_stream::SshRangeError::Ipc(e) => e,
+                })?;
+            if chunk.is_empty() {
+                return Err(IpcError::new(
+                    IpcErrorCode::IoError,
+                    "Remote file ended before its stated size",
+                ));
+            }
+            written += chunk.len() as u64;
+            if written > total_bytes {
+                return Err(IpcError::new(
+                    IpcErrorCode::ParseError,
+                    "Remote host sent more bytes than the file holds",
+                ));
+            }
+            let mut handle = file.take().ok_or_else(|| {
+                IpcError::new(IpcErrorCode::IoError, "Download handle unexpectedly closed")
+            })?;
+            handle = run_blocking(move || {
+                handle.write_all(&chunk).map_err(|e| {
+                    IpcError::new(
+                        IpcErrorCode::IoError,
+                        format!("Failed to write downloaded remote file: {e}"),
+                    )
+                })?;
+                Ok(handle)
+            })
+            .await?;
+            file = Some(handle);
+        }
+        if let Some(handle) = file.take() {
+            run_blocking(move || {
+                handle.sync_all().map_err(|e| {
+                    IpcError::new(
+                        IpcErrorCode::IoError,
+                        format!("Failed to flush downloaded remote file: {e}"),
+                    )
+                })
+            })
+            .await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    reader.close();
+    if let Err(err) = res {
+        drop(file);
+        return Err(err);
+    }
+    Ok((resolved_path, written, temp_guard))
+}
+
+/// Streams a regular file directly from an SSH host (POSIX or Windows) into `download_dir`
+/// with no 8 MiB ceiling and constant memory usage (used by Remote Desktop file download).
+pub async fn download_ssh_file_to_dir(
+    host: &SshHost,
+    path: &str,
+    download_dir: PathBuf,
+) -> Result<RemoteFileFetched, IpcError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_remote_path(
+            "Enter an absolute or home-relative (~/) remote file path",
+        ));
+    }
+    let env = runtime::detect(host).await?;
+    let windows = env.platform == RemotePlatform::Windows;
+    let reader = crate::sftp_stream::SshRemoteFileReader::open(host, trimmed, None, windows).await?;
+    let dir_for_open = download_dir.clone();
+    let (temp_path, file) =
+        run_blocking(move || open_download_temp_file(&dir_for_open)).await?;
+    let (remote_path, byte_length, mut temp_guard) =
+        stream_ssh_reader_to_file(reader, temp_path.clone(), file).await?;
+    temp_guard.disarm();
+    let remote_for_name = remote_path.clone();
+    let local = run_blocking(move || {
+        publish_download_temp_file(&download_dir, &remote_for_name, &temp_path)
+    })
+    .await?;
+    Ok(RemoteFileFetched {
+        local_path: local.to_string_lossy().into_owned(),
+        remote_path,
+        byte_length,
+    })
+}
+
+/// Streams a workspace SSH file directly to disk (`cache_root` quarantined cache or `download_dir`)
+/// with no whole-file size limit and constant memory usage.
+pub async fn download_workspace_ssh_file(
+    host_store: PathBuf,
+    cache_root: PathBuf,
+    download_dir: Option<PathBuf>,
+    workspace_id: String,
+    path: String,
+    cwd: Option<String>,
+    to_downloads: bool,
+) -> Result<RemoteFileFetched, IpcError> {
+    let reader = open_workspace_ssh_file_reader(host_store, workspace_id.clone(), path, cwd).await?;
+    let resolved_path = reader.resolved_path().to_string();
+    let cache_target = remote_cache_path(&cache_root, &workspace_id, &resolved_path);
+    let (temp_path, file) = {
+        let cache_target = cache_target.clone();
+        let download_dir = download_dir.clone();
+        run_blocking(move || {
+            if to_downloads {
+                let dir = download_dir.ok_or_else(|| {
+                    IpcError::new(
+                        IpcErrorCode::IoError,
+                        "Downloads directory is unavailable".to_string(),
+                    )
+                })?;
+                open_download_temp_file(&dir)
+            } else {
+                open_cache_temp_file(&cache_target)
+            }
+        })
+        .await?
+    };
+    let (remote_path, byte_length, mut temp_guard) =
+        stream_ssh_reader_to_file(reader, temp_path.clone(), file).await?;
+    temp_guard.disarm();
+    let remote_for_name = remote_path.clone();
+    let local = run_blocking(move || {
+        if to_downloads {
+            let dir = download_dir.ok_or_else(|| {
+                IpcError::new(
+                    IpcErrorCode::IoError,
+                    "Downloads directory is unavailable".to_string(),
+                )
+            })?;
+            publish_download_temp_file(&dir, &remote_for_name, &temp_path)
+        } else {
+            publish_cache_temp_file(&cache_target, &temp_path)
+        }
+    })
+    .await?;
+    Ok(RemoteFileFetched {
+        local_path: local.to_string_lossy().into_owned(),
+        remote_path,
+        byte_length,
+    })
+}
+
 /// Fetches a file from a remote SSH workspace into `cache_root` and returns the cached path.
 pub async fn fetch_workspace_remote_file(
     host_store: PathBuf,
@@ -430,20 +624,22 @@ pub async fn fetch_workspace_remote_file(
 
     let windows = project.platform == Some(RemotePlatform::Windows);
     let base = remote_fetch_base(&path, cwd.as_deref(), windows)?;
+    let max_bytes = remote_fetch_limit_for_path(&path);
 
     let (remote_path, command, max_wire_bytes) = if windows {
         let remote_path = windows_remote_target_path(&path, base)?;
         // powershell.exe ships with every supported Windows release and runs
         // regardless of the host's OpenSSH DefaultShell (cmd, powershell or pwsh).
-        let command = RemoteExecutor::Powershell.command(&windows_remote_read_script(&remote_path));
-        (remote_path, command, windows_remote_wire_limit())
+        let command = RemoteExecutor::Powershell
+            .command(&windows_remote_read_script_with_limit(&remote_path, max_bytes));
+        (remote_path, command, windows_remote_wire_limit_for(max_bytes))
     } else {
         let remote_path = remote_target_path(&path, base)?;
-        let command = remote_read_command(&remote_path);
+        let command = remote_read_command_with_limit(&remote_path, max_bytes);
         (
             remote_path,
             command,
-            REMOTE_FILE_MAX_BYTES + 1 + REMOTE_READ_MARKER.len() + REMOTE_READ_NOISE_ALLOWANCE,
+            max_bytes + 1 + REMOTE_READ_MARKER.len() + REMOTE_READ_NOISE_ALLOWANCE,
         )
     };
     let plan = direct::ssh_plan(&host, command, false)?;
@@ -476,7 +672,7 @@ pub async fn fetch_workspace_remote_file(
         strip_read_marker(&bytes)?
     };
 
-    ensure_within_limit(bytes.len(), REMOTE_FILE_MAX_BYTES)?;
+    ensure_within_limit(bytes.len(), max_bytes)?;
 
     let target = remote_cache_path(&cache_root, &workspace_id, &remote_path);
     let byte_length = bytes.len() as u64;

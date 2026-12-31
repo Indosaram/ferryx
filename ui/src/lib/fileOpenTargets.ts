@@ -44,9 +44,13 @@ export function classifyFileOpenCategory(path: string): FileOpenCategory {
     case "mov":
     case "webm":
     case "m4v":
+    case "ogv":
     case "mp3":
     case "wav":
     case "ogg":
+    case "oga":
+    case "opus":
+    case "aac":
     case "m4a":
     case "flac":
       return "media";

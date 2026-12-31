@@ -470,4 +470,307 @@ describe("RemoteFileViewerSheet", () => {
     expect(alert).toHaveAttribute("data-code", "FILE_NOT_SHOWN_IN_SESSION");
     expect(alert).toHaveTextContent(FILE_READ_ERROR_COPY.FILE_NOT_SHOWN_IN_SESSION!);
   });
+
+  it("streams large videos over HTTP Range without calling readWholeFile when streamMedia resolves a direct URL", async () => {
+    const send = vi.fn<FileReadSend>(async () => {
+      throw new Error("readWholeFile must not run when streamMedia succeeds");
+    });
+    const openStream = vi.fn<FileReadSend>(async () =>
+      ok({
+        streamToken: "tok-video-1",
+        relPath: "clips/demo.mp4",
+        kind: "video",
+        mediaType: "video/mp4",
+        size: 120 * 1024 * 1024,
+        version: "v1",
+      }),
+    );
+    const closeStream = vi.fn();
+    const { unmount } = render(
+      <RemoteFileViewerSheet
+        target={{ sessionId: SESSION, path: "clips/demo.mp4" }}
+        send={send}
+        streamMedia={{
+          openStream,
+          closeStream,
+          resolveDirectUrl: (token) => `https://mac.local:8899/api/v1/workspace/worktree-file-stream/${token}`,
+        }}
+        onClose={vi.fn()}
+        edgeSwipe={false}
+      />,
+    );
+    const video = (await screen.findByTestId("file-preview-video-element")) as HTMLVideoElement;
+    expect(video.getAttribute("src")).toBe(
+      "https://mac.local:8899/api/v1/workspace/worktree-file-stream/tok-video-1",
+    );
+    expect(send).not.toHaveBeenCalled();
+    unmount();
+    expect(closeStream).toHaveBeenCalledWith("tok-video-1", undefined);
+  });
+
+  it("streams large videos via native mobile E2E loopback proxy and stops proxy on close", async () => {
+    const send = vi.fn<FileReadSend>(async () => {
+      throw new Error("readWholeFile must not run");
+    });
+    const openStream = vi.fn<FileReadSend>(async () =>
+      ok({
+        streamToken: "tok-video-e2e",
+        relPath: "clips/huge.mov",
+        kind: "video",
+        mediaType: "video/quicktime",
+        size: 250 * 1024 * 1024,
+        version: "v1",
+      }),
+    );
+    const stopNativeProxy = vi.fn();
+    const { unmount } = render(
+      <RemoteFileViewerSheet
+        target={{ sessionId: SESSION, path: "clips/huge.mov" }}
+        send={send}
+        streamMedia={{
+          openStream,
+          resolveDirectUrl: () => null,
+          startNativeProxy: async () => ({
+            streamId: "proxy-1",
+            url: "http://127.0.0.1:54321/local-cap",
+          }),
+          stopNativeProxy,
+        }}
+        onClose={vi.fn()}
+        edgeSwipe={false}
+      />,
+    );
+    const video = (await screen.findByTestId("file-preview-video-element")) as HTMLVideoElement;
+    expect(video.getAttribute("src")).toBe("http://127.0.0.1:54321/local-cap");
+    unmount();
+    expect(stopNativeProxy).toHaveBeenCalledWith("proxy-1");
+  });
+
+  it("offers download card on Relay PWA for videos above the browser inline Blob cap", async () => {
+    const send = vi.fn<FileReadSend>(async () => {
+      throw new Error("readWholeFile must not run");
+    });
+    const openStream = vi.fn<FileReadSend>(async () =>
+      ok({
+        streamToken: "tok-video-pwa",
+        relPath: "clips/4k.mp4",
+        kind: "video",
+        mediaType: "video/mp4",
+        size: 100 * 1024 * 1024,
+        version: "v1",
+      }),
+    );
+    render(
+      <RemoteFileViewerSheet
+        target={{ sessionId: SESSION, path: "clips/4k.mp4" }}
+        send={send}
+        streamMedia={{
+          openStream,
+          resolveDirectUrl: () => null,
+          fetchStreamRange: async () => ({ status: 206, body: new Uint8Array([1, 2, 3]) }),
+        }}
+        onClose={vi.fn()}
+        edgeSwipe={false}
+      />,
+    );
+    expect(await screen.findByTestId("file-viewer-large-media")).toHaveTextContent("4k.mp4");
+    expect(screen.getByTestId("file-viewer-large-media-download")).toBeInTheDocument();
+  });
+
+  it("falls back transparently to readWholeFile when an older host answers 404 on stream-open", async () => {
+    const send = vi.fn<FileReadSend>(async () =>
+      ok({
+        relPath: "small.mp3",
+        text: "",
+        language: null,
+        line: null,
+        kind: "audio",
+        mediaType: "audio/mpeg",
+        size: 4,
+        offset: 0,
+        bytesRead: 4,
+        eof: true,
+        dataBase64: "AQIDBA==",
+      }),
+    );
+    const openStream = vi.fn<FileReadSend>(async () => ({
+      status: 404,
+      body: JSON.stringify({ error: { code: "NOT_FOUND", message: "route not found" } }),
+    }));
+    render(
+      <RemoteFileViewerSheet
+        target={{ sessionId: SESSION, path: "small.mp3" }}
+        send={send}
+        streamMedia={{
+          openStream,
+          resolveDirectUrl: () => null,
+        }}
+        onClose={vi.fn()}
+        edgeSwipe={false}
+      />,
+    );
+    expect(await screen.findByTestId("file-preview-audio-element")).toBeInTheDocument();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes a stream token leaked by an in-flight stream-open that resolves after unmount", async () => {
+    let resolveOpen: (res: FileReadResponse) => void = () => {};
+    const openStream = vi.fn<FileReadSend>(
+      () => new Promise<FileReadResponse>((resolve) => { resolveOpen = resolve; }),
+    );
+    const closeStream = vi.fn();
+    const { unmount } = render(
+      <RemoteFileViewerSheet
+        target={{ sessionId: SESSION, path: "clips/race.mp4", machineId: "mac-1" }}
+        send={vi.fn()}
+        streamMedia={{ openStream, closeStream, resolveDirectUrl: () => null }}
+        onClose={vi.fn()}
+        edgeSwipe={false}
+      />,
+    );
+    unmount();
+    await act(async () => {
+      resolveOpen(
+        ok({
+          streamToken: "tok-late-open",
+          relPath: "clips/race.mp4",
+          kind: "video",
+          mediaType: "video/mp4",
+          size: 1024,
+          version: "v1",
+        }),
+      );
+    });
+    expect(closeStream).toHaveBeenCalledWith("tok-late-open", "mac-1");
+  });
+
+  it("buffers <=64 MiB PWA relay streams via withStreamLink, eagerly closes token, and never falls back to readWholeFile on error", async () => {
+    const send = vi.fn<FileReadSend>(async () => {
+      throw new Error("readWholeFile must not run after stream-open succeeded");
+    });
+    const openStream = vi.fn<FileReadSend>(async () =>
+      ok({
+        streamToken: "tok-pwa-inline",
+        relPath: "clips/short.mp4",
+        kind: "video",
+        mediaType: "video/mp4",
+        size: 6,
+        version: "v1",
+      }),
+    );
+    const closeStream = vi.fn();
+    const withStreamLink = vi.fn(async (_machineId, _signal, run) =>
+      run(async () => ({ status: 206, body: new Uint8Array([0, 0, 0, 1, 2, 3]) })),
+    );
+    const { rerender } = render(
+      <RemoteFileViewerSheet
+        target={{ sessionId: SESSION, path: "clips/short.mp4" }}
+        send={send}
+        streamMedia={{
+          openStream,
+          closeStream,
+          resolveDirectUrl: () => null,
+          fetchStreamRange: async () => null,
+          withStreamLink,
+        }}
+        onClose={vi.fn()}
+        edgeSwipe={false}
+      />,
+    );
+    expect(await screen.findByTestId("file-preview-video-element")).toBeInTheDocument();
+    expect(withStreamLink).toHaveBeenCalledTimes(1);
+    expect(closeStream).toHaveBeenCalledWith("tok-pwa-inline", undefined);
+    expect(send).not.toHaveBeenCalled();
+
+    // When a subsequent stream fails mid-read (e.g. proxy returns 200 for offset > 0), show retryable error.
+    let calls = 0;
+    rerender(
+      <RemoteFileViewerSheet
+        target={{ sessionId: SESSION, path: "clips/bad-range.mp4" }}
+        send={send}
+        streamMedia={{
+          openStream: async () =>
+            ok({
+              streamToken: "tok-bad-range",
+              relPath: "clips/bad-range.mp4",
+              kind: "video",
+              mediaType: "video/mp4",
+              size: 2 * 1024 * 1024,
+              version: "v1",
+            }),
+          closeStream,
+          resolveDirectUrl: () => null,
+          fetchStreamRange: async () => {
+            calls += 1;
+            if (calls === 1) return { status: 206, body: new Uint8Array(1024 * 1024) };
+            // Misbehaving proxy returning 200 OK for offset > 0 must fail instead of repeating byte 0.
+            return { status: 200, body: new Uint8Array(1024 * 1024) };
+          },
+        }}
+        onClose={vi.fn()}
+        edgeSwipe={false}
+      />,
+    );
+    expect(await screen.findByTestId("file-viewer-error")).toBeInTheDocument();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("cancels an in-flight largeMedia download cleanly and prevents stale progress from clobbering a switched file", async () => {
+    let rangeAbortSignal: AbortSignal | undefined;
+    let resolveFirstChunk: (res: { status: number; body: Uint8Array }) => void = () => {};
+    const openStream = vi.fn<FileReadSend>(async () =>
+      ok({
+        streamToken: "tok-big-1",
+        relPath: "clips/4k.mp4",
+        kind: "video",
+        mediaType: "video/mp4",
+        size: 100 * 1024 * 1024,
+        version: "v1",
+      }),
+    );
+    const send = vi.fn<FileReadSend>(async () =>
+      ok({ relPath: "notes.txt", text: "second file", language: "plaintext", line: null }),
+    );
+    const fetchStreamRange = vi.fn(
+      (_tok: string, _range: string, opts?: FileReadSendOptions) => {
+        rangeAbortSignal = opts?.signal;
+        return new Promise<{ status: number; body: Uint8Array }>((resolve) => {
+          resolveFirstChunk = resolve;
+        });
+      },
+    );
+    const streamMedia = {
+      openStream,
+      resolveDirectUrl: () => null,
+      fetchStreamRange,
+    };
+    const { rerender } = render(
+      <RemoteFileViewerSheet
+        target={{ sessionId: SESSION, path: "clips/4k.mp4" }}
+        send={send}
+        streamMedia={streamMedia}
+        onClose={vi.fn()}
+        edgeSwipe={false}
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("file-viewer-large-media-download"));
+    expect(await screen.findByTestId("file-viewer-large-media-cancel")).toBeInTheDocument();
+    expect(rangeAbortSignal?.aborted).toBe(false);
+
+    // Switch to another file while the download is still in flight.
+    rerender(
+      <RemoteFileViewerSheet
+        target={{ sessionId: SESSION, path: "notes.txt" }}
+        send={send}
+        streamMedia={streamMedia}
+        onClose={vi.fn()}
+        edgeSwipe={false}
+      />,
+    );
+    expect(rangeAbortSignal?.aborted).toBe(true);
+    await act(async () => {
+      resolveFirstChunk({ status: 206, body: new Uint8Array([1, 2, 3]) });
+    });
+    expect(await screen.findByTestId("file-viewer-code")).toHaveTextContent("second file");
+  });
 });

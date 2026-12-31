@@ -1,6 +1,13 @@
 import type { TerminalToken } from "./linkRouting";
 import { charIndexToGridCol, gridColToCharIndex, resolveTokenAtCol } from "./linkRouting";
 import { terminalWrapsInto, tuiWrapIndent, type WrappedRow } from "./hardWrappedPath";
+import { fileOpenTargetFor } from "./fileOpenTargets";
+import {
+  isStreamableRemoteMediaPath,
+  REMOTE_FILE_PREVIEW_COMMANDS,
+} from "./filePreviewTypes";
+
+export { isStreamableRemoteMediaPath };
 
 export type TerminalFileToken = Extract<TerminalToken, { type: "file" }>;
 
@@ -16,6 +23,8 @@ export interface TerminalLinkOpenOverrides {
 export interface TerminalFileLinkActionDetail {
   token: TerminalToken & { absolutePath?: string };
   open: (shiftKey: boolean, overrides?: TerminalLinkOpenOverrides) => Promise<void>;
+  /** Downloads a remote file directly to the user's Downloads folder with no 8 MiB ceiling. */
+  download?: () => Promise<void>;
   /** The path names a file on an SSH/paired host; local-disk actions do not apply. */
   remote?: boolean;
 }
@@ -306,11 +315,61 @@ export function isLikelyRemoteFilePath(path: string): boolean {
 
 const PROSE_SLASH_WORDS = new Set(["n/a", "w/o", "and/or", "yes/no", "on/off", "he/she", "his/her", "s/he", "c/o"]);
 
-type RemoteFetchResult = { localPath: string; remotePath: string; byteLength: number };
+export type RemoteFetchResult = { localPath: string; remotePath: string; byteLength: number };
 
-/** One fetch per (workspace, cwd, path) at a time: a fetch can move up to 8 MiB over SSH, so
- * repeated clicks while it runs share it instead of starting parallel downloads. */
+/** One fetch per (workspace, cwd, path) at a time so repeated clicks while it runs share it
+ * instead of starting parallel downloads. */
 const inFlightRemoteFetches = new Map<string, Promise<RemoteFetchResult>>();
+/** One quarantined-cache download per remote path at a time (e.g. rapid Shift+clicks). */
+const inFlightRemoteCacheDownloads = new Map<string, Promise<RemoteFetchResult>>();
+
+function isRemoteTooLargeError(error: unknown): boolean {
+  const details = (error as { details?: { reason?: unknown } | null } | null)?.details;
+  if (details?.reason === "remoteFileTooLarge") return true;
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "PAYLOAD_TOO_LARGE" || code === "PayloadTooLarge";
+}
+
+/**
+ * Streams a remote file directly to the user's Downloads folder (or quarantined cache) with no
+ * 8 MiB size cap. Concurrent `"cache"` downloads of the same target are deduplicated.
+ */
+export async function downloadRemoteFile(
+  invokeFn: TerminalInvokeFn,
+  opts: {
+    workspaceId: string;
+    path: string;
+    cwd?: string | null;
+    sessionId?: string | null;
+    destination?: "downloads" | "cache";
+  },
+): Promise<RemoteFetchResult> {
+  const destination = opts.destination ?? "downloads";
+  const invokeDownload = () =>
+    invokeFn<RemoteFetchResult>(REMOTE_FILE_PREVIEW_COMMANDS.download, {
+      workspaceId: opts.workspaceId,
+      path: opts.path,
+      cwd: opts.cwd ?? null,
+      sessionId: opts.sessionId ?? null,
+      destination,
+    });
+  if (destination !== "cache") {
+    return invokeDownload();
+  }
+  const key = [opts.workspaceId, opts.cwd ?? "", opts.sessionId ?? "", opts.path].join("\0");
+  let pending = inFlightRemoteCacheDownloads.get(key);
+  if (!pending) {
+    pending = invokeDownload();
+    inFlightRemoteCacheDownloads.set(key, pending);
+    const settled = () => {
+      if (inFlightRemoteCacheDownloads.get(key) === pending) {
+        inFlightRemoteCacheDownloads.delete(key);
+      }
+    };
+    pending.then(settled, settled);
+  }
+  return pending;
+}
 
 /**
  * The base a remote file link resolves against: the session's live cwd only. The worktree
@@ -347,6 +406,46 @@ export async function openRemoteFileToken(
   opts: OpenRemoteFileTokenOptions,
 ): Promise<boolean> {
   const paired = opts.workspaceId.startsWith("daemon:");
+  const wantsExternal = opts.shiftKey || fileOpenTargetFor(token.path) === "external";
+  const streamable = isStreamableRemoteMediaPath(token.path);
+
+  // Streamable media (video, audio, PDF) opened for preview never downloads the whole file up
+  // front: it opens a streaming remote preview handle that serves HTTP Range requests on demand.
+  if (!wantsExternal && streamable) {
+    return opts.openLocal({
+      ...token,
+      remote: {
+        workspaceId: opts.workspaceId,
+        path: token.path,
+        cwd: opts.cwd ?? null,
+        sessionId: opts.sessionId ?? null,
+        streamed: true,
+      },
+    });
+  }
+
+  // External open of streamable media (Shift+click or configured external target) streams
+  // directly to the quarantined cache with no 8 MiB limit.
+  if (wantsExternal && streamable) {
+    const downloaded = await downloadRemoteFile(opts.invokeFn, {
+      workspaceId: opts.workspaceId,
+      path: token.path,
+      cwd: opts.cwd ?? null,
+      sessionId: opts.sessionId ?? null,
+      destination: "cache",
+    });
+    return opts.openLocal({
+      ...token,
+      path: downloaded.localPath,
+      freshRemoteSnapshot: true,
+      remote: {
+        workspaceId: opts.workspaceId,
+        path: downloaded.remotePath,
+        sessionId: opts.sessionId ?? null,
+      },
+    });
+  }
+
   const key = [opts.workspaceId, opts.cwd ?? "", paired ? (opts.sessionId ?? "") : "", token.path].join("\0");
   let pending = inFlightRemoteFetches.get(key);
   if (!pending) {
@@ -371,7 +470,49 @@ export async function openRemoteFileToken(
     };
     pending.then(settled, settled);
   }
-  const fetched = await pending;
+
+  let fetched: RemoteFetchResult;
+  try {
+    fetched = await pending;
+  } catch (error) {
+    if (!isRemoteTooLargeError(error)) {
+      throw error;
+    }
+    if (wantsExternal) {
+      // Shift+click / external open on a large remote file streams to quarantined cache instead of
+      // failing at the 8 MiB bounded-fetch ceiling.
+      const downloaded = await downloadRemoteFile(opts.invokeFn, {
+        workspaceId: opts.workspaceId,
+        path: token.path,
+        cwd: opts.cwd ?? null,
+        sessionId: opts.sessionId ?? null,
+        destination: "cache",
+      });
+      return opts.openLocal({
+        ...token,
+        path: downloaded.localPath,
+        freshRemoteSnapshot: true,
+        remote: {
+          workspaceId: opts.workspaceId,
+          path: downloaded.remotePath,
+          sessionId: opts.sessionId ?? null,
+        },
+      });
+    }
+    // Preview click on an oversize remote file (e.g. extensionless video/PDF or a 50 MiB log):
+    // open through the streaming remote preview command, which sniffs/streams media or renders
+    // the structured TooLarge screen with a Download action instead of a dead-end error toast.
+    return opts.openLocal({
+      ...token,
+      remote: {
+        workspaceId: opts.workspaceId,
+        path: token.path,
+        cwd: opts.cwd ?? null,
+        sessionId: opts.sessionId ?? null,
+        streamed: true,
+      },
+    });
+  }
 
   return opts.openLocal({
     ...token,

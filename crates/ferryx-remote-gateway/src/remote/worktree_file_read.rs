@@ -769,14 +769,14 @@ pub fn read_in_root_with_options(
     read_in_root_ranged(root, root_aliases, relative_base, input, &options)
 }
 
-/// [`read_in_root_with_options`] that can also answer one bounded chunk of a binary preview.
-pub fn read_in_root_ranged(
+/// Opens `input` inside `root` without reading its contents, returning the verified descriptor,
+/// canonical path, and root-relative path. Shared by both text/chunk reads and HTTP Range streams.
+pub(crate) fn open_in_root_file(
     root: &Path,
     root_aliases: &[PathBuf],
     relative_base: Option<&Path>,
     input: &str,
-    options: &ReadOptions,
-) -> Result<WorktreeFileRead, WorktreeFileReadError> {
+) -> Result<(std::fs::File, PathBuf, String), WorktreeFileReadError> {
     if input.is_empty() || input.len() > MAX_PATH_CHARS || input.chars().any(char::is_control) {
         return Err(WorktreeFileReadError::InvalidRequest);
     }
@@ -800,9 +800,6 @@ pub fn read_in_root_ranged(
         };
         lexical(&anchor.join(&requested))
     };
-    // Refused before any filesystem access, so a path outside the root learns nothing about
-    // what exists there. An absolute path may spell the root through any verified alias (e.g.
-    // macOS `/var` and `/private/var`, or a symlinked workspace root).
     let matched_root: PathBuf = match allowed_roots
         .iter()
         .find(|allowed| path_starts_with(&candidate, allowed))
@@ -811,11 +808,6 @@ pub fn read_in_root_ranged(
         None => {
             #[cfg(windows)]
             {
-                // On Windows an absolute path can spell the same root with an 8.3 short name
-                // (e.g. `RUNNER~1` vs `runneradmin`). Only probe the single ancestor at the exact
-                // component depth of `canonical_root` on the matching drive/UNC prefix, so UNC
-                // hosts, Win32 device paths, other drives, root-relative paths, and escaping
-                // symlinks below the root are never passed to `canonicalize`.
                 let comparable_root = comparable(&canonical_root);
                 let short_root = if requested.is_absolute() {
                     windows_short_root_candidate(&candidate, &comparable_root).filter(|ancestor| {
@@ -847,6 +839,18 @@ pub fn read_in_root_ranged(
     ensure_opened_inside(opened_path(&file).as_deref(), &canonical_root)?;
     let rel_path = relative_slash_path(&canonical, &canonical_root)
         .ok_or(WorktreeFileReadError::OutsideWorktree)?;
+    Ok((file, canonical, rel_path))
+}
+
+/// [`read_in_root_with_options`] that can also answer one bounded chunk of a binary preview.
+pub fn read_in_root_ranged(
+    root: &Path,
+    root_aliases: &[PathBuf],
+    relative_base: Option<&Path>,
+    input: &str,
+    options: &ReadOptions,
+) -> Result<WorktreeFileRead, WorktreeFileReadError> {
+    let (file, canonical, rel_path) = open_in_root_file(root, root_aliases, relative_base, input)?;
     read_file_with_options(file, &canonical, rel_path, options)
 }
 
@@ -986,14 +990,10 @@ fn read_file_with_options(
     })
 }
 
-/// Opens `path`, an absolute host path outside every worktree, for a Control device after the
-/// server verified that the session showed it. A final symlink is refused, a symlinked parent is
-/// resolved and the sensitive-path rule applies to where it leads, and the descriptor actually
-/// opened must be that resolved file. Blocking: call only on a blocking worker.
-pub fn read_outside_worktree_shown(
+/// Opens a shown file outside any worktree without reading its contents.
+pub(crate) fn open_outside_worktree_shown_file(
     path: &Path,
-    options: &ReadOptions,
-) -> Result<WorktreeFileRead, WorktreeFileReadError> {
+) -> Result<(std::fs::File, PathBuf, String), WorktreeFileReadError> {
     let candidate = lexical(path);
     let text = candidate
         .to_str()
@@ -1024,6 +1024,18 @@ pub fn read_outside_worktree_shown(
         return Err(WorktreeFileReadError::OutsideWorktree);
     }
     let rel_path = comparable(&canonical).to_string_lossy().replace('\\', "/");
+    Ok((file, canonical, rel_path))
+}
+
+/// Opens `path`, an absolute host path outside every worktree, for a Control device after the
+/// server verified that the session showed it. A final symlink is refused, a symlinked parent is
+/// resolved and the sensitive-path rule applies to where it leads, and the descriptor actually
+/// opened must be that resolved file. Blocking: call only on a blocking worker.
+pub fn read_outside_worktree_shown(
+    path: &Path,
+    options: &ReadOptions,
+) -> Result<WorktreeFileRead, WorktreeFileReadError> {
+    let (file, canonical, rel_path) = open_outside_worktree_shown_file(path)?;
     read_file_with_options(file, &canonical, rel_path, options)
 }
 
