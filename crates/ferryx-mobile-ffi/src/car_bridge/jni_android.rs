@@ -2,8 +2,8 @@
 //! `LiveVoiceForegroundService` delegation (`#[cfg(target_os = "android")]`).
 //!
 //! Every Android Auto JNI entry point accepts an explicit Android `Context` and constructs
-//! [`CarStore::android_from_jni`] directly from `(JNIEnv, &JObject)` without touching
-//! `ndk_context`, so cold-start Android Auto services work even when `MainActivity` has never run.
+//! [`CarStore::android_from_jni`] from it, so cold-start Android Auto services work even when
+//! `MainActivity` has never run.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -14,14 +14,17 @@ use jni::sys::jint;
 use jni::JNIEnv;
 use tokio::sync::oneshot;
 
+use crate::runtime::block_on;
+
 use super::client::{
     CarAnswerDecisionRequest, CarClient, CarRecentMessagesRequest, CarTurnRequest,
 };
-use super::credentials::{android::AndroidContextHandle, CarStore};
+use super::credentials::CarStore;
 use super::live_session::{self, CarLiveStartRequest, CarLiveStartResponse};
 use super::{
     emit_live_event_to_app, wire_answer_decision_json, wire_decisions_json, wire_live_start_json,
-    wire_recent_messages_json, wire_status_json, wire_turn_json, CarError, CarErrorCode,
+    wire_recent_messages_json, wire_status_json, wire_turn_json, with_app_class, CarError,
+    CarErrorCode,
 };
 
 const FOREGROUND_SERVICE_CLASS: &str = "com.ferryx.mobile.auto.LiveVoiceForegroundService";
@@ -71,7 +74,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeStatus<'l
         let status = match CarStore::android_from_jni(&mut env, &context) {
             Ok(store) => {
                 let client = CarClient::new(store);
-                live_session::car_runtime().block_on(client.status())
+                block_on(client.status())
             }
             Err(err) => super::CarBridgeStatus {
                 signed_in: false,
@@ -106,7 +109,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeSendTurn<
         let req: CarTurnRequest = serde_json::from_str(&raw)
             .map_err(|e| CarError::invalid_request(format!("invalid turn request JSON: {e}")))?;
         let client = CarClient::new(store);
-        live_session::car_runtime().block_on(client.send_turn(req))
+        block_on(client.send_turn(req))
     }))
     .unwrap_or_else(|_| Err(CarError::new(CarErrorCode::BadReply, "internal panic")));
     let json = wire_turn_json(result);
@@ -137,7 +140,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeListRecen
             }
         };
         let client = CarClient::new(store);
-        live_session::car_runtime().block_on(client.list_recent_messages_in_thread(
+        block_on(client.list_recent_messages_in_thread(
             req.limit,
             req.thread_id.as_deref(),
             req.thread_title.as_deref(),
@@ -157,7 +160,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeListDecis
     let result = catch_unwind(AssertUnwindSafe(|| {
         let store = CarStore::android_from_jni(&mut env, &context)?;
         let client = CarClient::new(store);
-        live_session::car_runtime().block_on(client.list_decisions())
+        block_on(client.list_decisions())
     }))
     .unwrap_or_else(|_| Err(CarError::new(CarErrorCode::BadReply, "internal panic")));
     let json = wire_decisions_json(result);
@@ -177,7 +180,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeAnswerDec
         let req: CarAnswerDecisionRequest = serde_json::from_str(&raw)
             .map_err(|e| CarError::invalid_request(format!("invalid answer decision JSON: {e}")))?;
         let client = CarClient::new(store);
-        live_session::car_runtime().block_on(client.answer_decision(
+        block_on(client.answer_decision(
             &req.session_ref,
             &req.prompt_id,
             req.screen_revision.as_deref(),
@@ -227,7 +230,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeLiveStart
         let vm_event = Arc::clone(&vm);
         let cb_event = Arc::clone(&cb_ref);
         let on_event = move |event_json: &str| {
-            // Also forward LiveVoiceServerEvent to the Tauri webview if active.
+            // Also forward LiveVoiceServerEvent to the app if active.
             emit_live_event_to_app(event_json);
             let Ok(mut guard) = vm_event.attach_current_thread() else {
                 return;
@@ -271,7 +274,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeLiveStart
             }
         };
 
-        live_session::car_runtime().block_on(live_session::start_live(store, req, on_event, on_pcm))
+        block_on(live_session::start_live(store, req, on_event, on_pcm))
     }))
     .unwrap_or_else(|_| Err(CarError::new(CarErrorCode::BadReply, "internal panic")));
 
@@ -342,7 +345,7 @@ pub extern "system" fn Java_com_ferryx_mobile_auto_CarRustBridge_nativeLiveStop<
     .unwrap_or(-1)
 }
 
-// --- Tauri command delegation to Android `LiveVoiceForegroundService` ---
+// --- Delegation of the app's own calls to Android `LiveVoiceForegroundService` ---
 
 /// Starts `com.ferryx.mobile.auto.LiveVoiceForegroundService.start(context, requestJson)` and
 /// awaits the `CarLiveStartResponse` handed back by its `CarRustBridge.nativeLiveStart` call.
@@ -361,8 +364,7 @@ pub(crate) async fn start_via_foreground_service(
     }
 
     let started = tokio::task::spawn_blocking(move || -> Result<bool, CarError> {
-        let handle = AndroidContextHandle::from_ndk_context()?;
-        handle.with_class(FOREGROUND_SERVICE_CLASS, |env, class, context| {
+        with_app_class(FOREGROUND_SERVICE_CLASS, |env, class, context| {
             let j_req = env.new_string(&request_json)?;
             let ok = env
                 .call_static_method(
@@ -412,52 +414,40 @@ pub(crate) async fn start_via_foreground_service(
 }
 
 pub(crate) fn foreground_service_barge_in() -> bool {
-    let Ok(handle) = AndroidContextHandle::from_ndk_context() else {
-        return false;
-    };
-    handle
-        .with_class(FOREGROUND_SERVICE_CLASS, |env, class, context| {
-            env.call_static_method(
-                class,
-                "bargeIn",
-                "(Landroid/content/Context;)Z",
-                &[JValue::Object(context)],
-            )?
-            .z()
-        })
-        .unwrap_or(false)
+    with_app_class(FOREGROUND_SERVICE_CLASS, |env, class, context| {
+        env.call_static_method(
+            class,
+            "bargeIn",
+            "(Landroid/content/Context;)Z",
+            &[JValue::Object(context)],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
 }
 
 pub(crate) fn foreground_service_set_muted(muted: bool) -> bool {
-    let Ok(handle) = AndroidContextHandle::from_ndk_context() else {
-        return false;
-    };
-    handle
-        .with_class(FOREGROUND_SERVICE_CLASS, |env, class, context| {
-            env.call_static_method(
-                class,
-                "setMuted",
-                "(Landroid/content/Context;Z)Z",
-                &[JValue::Object(context), JValue::Bool(u8::from(muted))],
-            )?
-            .z()
-        })
-        .unwrap_or(false)
+    with_app_class(FOREGROUND_SERVICE_CLASS, |env, class, context| {
+        env.call_static_method(
+            class,
+            "setMuted",
+            "(Landroid/content/Context;Z)Z",
+            &[JValue::Object(context), JValue::Bool(u8::from(muted))],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
 }
 
 pub(crate) fn foreground_service_stop() -> bool {
-    let Ok(handle) = AndroidContextHandle::from_ndk_context() else {
-        return false;
-    };
-    handle
-        .with_class(FOREGROUND_SERVICE_CLASS, |env, class, context| {
-            env.call_static_method(
-                class,
-                "stop",
-                "(Landroid/content/Context;)Z",
-                &[JValue::Object(context)],
-            )?
-            .z()
-        })
-        .unwrap_or(false)
+    with_app_class(FOREGROUND_SERVICE_CLASS, |env, class, context| {
+        env.call_static_method(
+            class,
+            "stop",
+            "(Landroid/content/Context;)Z",
+            &[JValue::Object(context)],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
 }

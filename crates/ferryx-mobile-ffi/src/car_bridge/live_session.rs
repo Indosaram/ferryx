@@ -1,8 +1,8 @@
 //! Full-duplex Live Voice V2 session registry and WebSocket audio/event pump.
 //!
 //! Works over both Direct (`wss://`) and Account (Noise IK E2EE `secure_byte_stream`) transports.
-//! Uses a shared multi-threaded Tokio runtime (`OnceLock<Runtime>`) so C FFI (iOS CarPlay) and
-//! JNI (Android Auto) callers can run sessions even when Tauri's runtime is not started.
+//! The pumps run on the caller's runtime, or on [`crate::runtime`] for C FFI (iOS CarPlay) and JNI
+//! (Android Auto) callers that have none.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use hyper::Method;
 use serde::{Deserialize, Serialize};
-use tokio::runtime::Runtime;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
@@ -23,18 +23,10 @@ const LIVE_SESSIONS_PATH: &str = "/api/v1/voice/live/sessions";
 const MAX_PCM_FRAME_BYTES: usize = 64 * 1024;
 const OUTBOUND_QUEUE_CAP: usize = 128;
 
-static CAR_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static LIVE_SESSIONS: OnceLock<Mutex<HashMap<String, ActiveLiveSession>>> = OnceLock::new();
 
-/// Process-wide Tokio runtime shared by C FFI, JNI, and Live Voice background pumps.
-pub fn car_runtime() -> &'static Runtime {
-    CAR_RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("ferryx-car-rt")
-            .build()
-            .expect("failed to initialize Ferryx car bridge Tokio runtime")
-    })
+fn pump_runtime() -> Handle {
+    Handle::try_current().unwrap_or_else(|_| crate::runtime::handle().clone())
 }
 
 fn sessions() -> &'static Mutex<HashMap<String, ActiveLiveSession>> {
@@ -46,7 +38,7 @@ fn default_true() -> bool {
 }
 
 /// Request payload for starting a Live Voice V2 session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct CarLiveStartRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,7 +92,7 @@ struct WireLiveStartPayload<'a> {
 }
 
 /// Response returned by `POST /api/v1/voice/live/sessions` (matches frozen `LiveVoiceSessionStartResponse`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct CarLiveStartResponse {
     pub session_id: String,
@@ -113,7 +105,7 @@ pub struct CarLiveStartResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default)]
-    pub pending_decision_count: usize,
+    pub pending_decision_count: u32,
 }
 
 enum LiveOutbound {
@@ -268,8 +260,7 @@ where
     let on_event = Arc::new(on_event);
     let on_pcm = Arc::new(on_pcm);
 
-    let handle =
-        tokio::runtime::Handle::try_current().unwrap_or_else(|_| car_runtime().handle().clone());
+    let handle = pump_runtime();
     let writer_handle = handle.spawn(async move {
         while let Some(cmd) = rx.recv().await {
             match cmd {
@@ -397,7 +388,6 @@ pub fn barge_in(session_id: &str) -> Result<(), CarError> {
 }
 
 /// Sends a typed text message inside an active Live Voice session.
-#[allow(dead_code)]
 pub fn send_typed_text(session_id: &str, text: &str) -> Result<(), CarError> {
     let payload = serde_json::json!({
         "type": "typed_text",
@@ -459,9 +449,7 @@ pub fn stop_live(session_id: &str) -> Result<(), CarError> {
     let _ = entry.tx.try_send(LiveOutbound::Stop);
     entry.reader_handle.abort();
     // Allow writer a brief window to flush the Stop + Close frames, then abort if stuck.
-    let handle =
-        tokio::runtime::Handle::try_current().unwrap_or_else(|_| car_runtime().handle().clone());
-    handle.spawn(async move {
+    pump_runtime().spawn(async move {
         let mut writer = entry.writer_handle;
         let _ = tokio::time::timeout(std::time::Duration::from_millis(250), &mut writer).await;
         writer.abort();

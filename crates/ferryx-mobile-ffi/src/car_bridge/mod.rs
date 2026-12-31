@@ -5,7 +5,8 @@
 //! - Direct HTTPS/WSS and Account Noise IK E2EE HTTP/1.1 + WebSocket transport (`transport`)
 //! - Supervisor chat, pending decision triage, utterance resolution, and status (`client`)
 //! - Full-duplex PCM16 + JSON Live Voice V2 session management (`live_session`)
-//! - iOS C ABI exports (`ffi_ios`), Android JNI exports (`jni_android`), and Tauri commands.
+//! - iOS C ABI exports (`ffi_ios`), Android JNI exports (`jni_android`), and the calls the app
+//!   itself makes, below.
 
 pub mod client;
 pub mod credentials;
@@ -19,47 +20,65 @@ pub mod transport;
 #[cfg(test)]
 mod tests;
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-#[allow(unused_imports)]
 pub use client::{
     cap_spoken_reply, resolve_utterance_option, CarBridgeStatus, CarClient, CarDecision,
     CarRecentMessage, CarResolvedDecision, CarTurnRequest, CarTurnResponse,
 };
-#[allow(unused_imports)]
 pub use credentials::{
     CachedDeviceToken, CarAccountMachine, CarCredentials, CarStore, DeviceTokenCache,
 };
-#[allow(unused_imports)]
 pub use live_session::{CarLiveStartRequest, CarLiveStartResponse};
 
-/// Tauri window event emitted for every Live Voice V2 JSON frame from the host.
-pub const LIVE_VOICE_EVENT: &str = "ferryx:live-voice-event";
-
-static LIVE_EVENT_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
-
-/// Retains the Tauri `AppHandle` so Android's `LiveVoiceForegroundService` -> JNI callback can
-/// forward host `LiveVoiceServerEvent` JSON payloads to the webview when active.
-pub(crate) fn remember_live_app(app: tauri::AppHandle) {
-    let _ = LIVE_EVENT_APP.set(app);
+/// Where the app wants the Live Voice V2 frames of the host.
+#[uniffi::export(with_foreign)]
+pub trait LiveVoiceEvents: Send + Sync {
+    /// One `LiveVoiceServerEvent` as the JSON text the host sent. Audio never comes this way.
+    fn on_event(&self, event_json: String);
 }
 
-/// Emits a host `LiveVoiceServerEvent` JSON string onto `LIVE_VOICE_EVENT` if Tauri is live.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+static LIVE_EVENTS: Mutex<Option<Arc<dyn LiveVoiceEvents>>> = Mutex::new(None);
+
+/// Keeps where Android's `LiveVoiceForegroundService` -> JNI callback forwards the host events
+/// while the app is active. The latest caller wins.
+fn remember_live_events(events: &Arc<dyn LiveVoiceEvents>) {
+    *LIVE_EVENTS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(events));
+}
+
+/// Hands a host `LiveVoiceServerEvent` JSON string to the app, if it has started a session.
+#[cfg(target_os = "android")]
 pub(crate) fn emit_live_event_to_app(event_json: &str) {
-    use tauri::Emitter;
-    let Some(app) = LIVE_EVENT_APP.get() else {
-        return;
-    };
-    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event_json) {
-        let _ = app.emit(LIVE_VOICE_EVENT, payload);
+    let events = LIVE_EVENTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(events) = events {
+        events.on_event(event_json.to_owned());
     }
 }
 
-/// Structured refusal code shared across Rust, Swift FFI, Kotlin JNI, and Tauri IPC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// [`crate::android::with_class`] with the errors of the car surfaces.
+#[cfg(target_os = "android")]
+fn with_app_class<T>(
+    class_name: &str,
+    work: impl for<'local> FnOnce(
+        &mut jni::JNIEnv<'local>,
+        &jni::objects::JClass<'local>,
+        &jni::objects::JObject<'static>,
+    ) -> jni::errors::Result<T>,
+) -> Result<T, CarError> {
+    crate::android::with_class(class_name, work).map_err(|err| {
+        CarError::store_failed(format!(
+            "Android JNI bridge call failed ({class_name}): {err}"
+        ))
+    })
+}
+
+/// Structured refusal code shared across Rust, Swift FFI, Kotlin JNI, and JavaScript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum CarErrorCode {
     NotSignedIn,
@@ -386,120 +405,84 @@ pub(crate) fn wire_live_start_json(result: Result<CarLiveStartResponse, CarError
         .unwrap_or_else(|_| r#"{"ok":false,"errorCode":"BAD_REPLY"}"#.to_owned())
 }
 
-/// Resolves the platform [`CarStore`] for a Tauri command invocation.
-fn tauri_store(app: &tauri::AppHandle) -> Result<CarStore, CarError> {
-    #[cfg(target_os = "ios")]
-    {
-        let _ = app;
-        Ok(CarStore::ios())
-    }
-    #[cfg(target_os = "android")]
-    {
-        let _ = app;
-        CarStore::android_from_ndk_context()
-    }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    {
-        use tauri::Manager;
-        let dir = app
-            .path()
-            .app_data_dir()
-            .map(|dir| dir.join("car-bridge"))
-            .map_err(|e| CarError::store_failed(format!("app data dir unavailable: {e}")))?;
-        Ok(CarStore::dir(dir))
-    }
-}
-
 /// Persists Direct or Account credentials for CarPlay / Android Auto / Live Voice V2.
-#[tauri::command]
-pub async fn sync_car_credentials(
-    app: tauri::AppHandle,
+pub async fn sync_credentials(
+    store: CarStore,
     credentials: CarCredentials,
 ) -> Result<(), CarError> {
-    let store = tauri_store(&app)?;
-    tauri::async_runtime::spawn_blocking(move || store.save_credentials(&credentials))
+    crate::runtime::spawn_blocking(move || store.save_credentials(&credentials))
         .await
         .map_err(|e| CarError::store_failed(format!("car credentials worker failed: {e}")))?
 }
 
 /// Clears all stored car credentials and cached device tokens.
-#[tauri::command]
-pub async fn clear_car_credentials(app: tauri::AppHandle) -> Result<(), CarError> {
-    let store = tauri_store(&app)?;
-    tauri::async_runtime::spawn_blocking(move || store.clear_all())
+pub async fn clear_credentials(store: CarStore) -> Result<(), CarError> {
+    crate::runtime::spawn_blocking(move || store.clear_all())
         .await
         .map_err(|e| CarError::store_failed(format!("car credentials worker failed: {e}")))?
 }
 
-/// Starts a native Live Voice V2 session and forwards host events as `ferryx:live-voice-event`.
+/// Starts a native Live Voice V2 session and forwards its host events to `events`.
 ///
 /// - On Android, delegates audio capture, Bluetooth SCO/HFP routing, and playback to
 ///   `com.ferryx.mobile.auto.LiveVoiceForegroundService` via JNI; its `nativeLiveStart` call
-///   resolves this command and forwards every `LiveVoiceServerEvent` to the webview.
-/// - On iOS and host targets, opens the session directly over `CarTransport` and emits every
-///   host `LiveVoiceServerEvent` onto `ferryx:live-voice-event`.
-#[tauri::command]
-pub async fn native_live_audio_start(
-    app: tauri::AppHandle,
-    request: Option<CarLiveStartRequest>,
+///   resolves this one and forwards every `LiveVoiceServerEvent`.
+/// - On iOS and host targets, opens the session directly over `CarTransport`.
+pub async fn start_live_voice(
+    store: CarStore,
+    request: CarLiveStartRequest,
+    events: Arc<dyn LiveVoiceEvents>,
 ) -> Result<CarLiveStartResponse, CarError> {
-    remember_live_app(app.clone());
-    let req = request.unwrap_or_default();
+    remember_live_events(&events);
 
     #[cfg(target_os = "android")]
     {
-        jni_android::start_via_foreground_service(req).await
+        let _ = store;
+        jni_android::start_via_foreground_service(request).await
     }
 
     #[cfg(not(target_os = "android"))]
     {
-        use tauri::Emitter;
-
-        let store = tauri_store(&app)?;
-        let emit_app = app.clone();
-        let on_event = move |event_json: &str| {
-            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event_json) {
-                let _ = emit_app.emit(LIVE_VOICE_EVENT, payload);
-            }
-        };
+        let on_event = move |event_json: &str| events.on_event(event_json.to_owned());
         let on_pcm = move |_pcm_bytes: &[u8]| {};
-        live_session::start_live(store, req, on_event, on_pcm).await
+        live_session::start_live(store, request, on_event, on_pcm).await
     }
 }
 
 /// Interrupts assistant playback / generation on an active Live Voice V2 session.
-#[tauri::command]
-pub async fn native_live_audio_barge_in(session_id: String) -> Result<(), CarError> {
+pub fn barge_in_live_voice(session_id: &str) -> Result<(), CarError> {
     #[cfg(target_os = "android")]
     {
         if jni_android::foreground_service_barge_in() {
             return Ok(());
         }
     }
-    live_session::barge_in(&session_id)
+    live_session::barge_in(session_id)
 }
 
 /// Mutes or unmutes microphone PCM forwarding on an active Live Voice V2 session.
-#[tauri::command]
-pub async fn native_live_audio_set_muted(session_id: String, muted: bool) -> Result<(), CarError> {
+pub fn mute_live_voice(session_id: &str, muted: bool) -> Result<(), CarError> {
     #[cfg(target_os = "android")]
     {
         let _ = jni_android::foreground_service_set_muted(muted);
     }
-    live_session::set_muted(&session_id, muted)
+    live_session::set_muted(session_id, muted)
 }
 
 /// Stops an active Live Voice V2 session and releases native audio resources.
-#[tauri::command]
-pub async fn native_live_audio_stop(session_id: String) -> Result<(), CarError> {
+pub fn stop_live_voice(session_id: &str) -> Result<(), CarError> {
     #[cfg(target_os = "android")]
     {
         let stopped_svc = jni_android::foreground_service_stop();
-        let local_res = live_session::stop_live(&session_id);
-        return if stopped_svc { Ok(()) } else { local_res };
+        let local_res = live_session::stop_live(session_id);
+        if stopped_svc {
+            Ok(())
+        } else {
+            local_res
+        }
     }
     #[cfg(not(target_os = "android"))]
     {
-        live_session::stop_live(&session_id)
+        live_session::stop_live(session_id)
     }
 }

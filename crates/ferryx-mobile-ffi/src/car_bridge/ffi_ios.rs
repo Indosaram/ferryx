@@ -6,6 +6,8 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+use crate::runtime::block_on;
+
 use super::client::{CarAnswerDecisionRequest, CarClient, CarTurnRequest};
 use super::credentials::CarStore;
 use super::live_session::{self, CarLiveStartRequest};
@@ -60,8 +62,8 @@ fn panic_error_c_string() -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn ferryx_car_status() -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
-        let client = CarClient::new(CarStore::ios());
-        let status: CarBridgeStatus = live_session::car_runtime().block_on(client.status());
+        let client = CarClient::new(CarStore::Ios);
+        let status: CarBridgeStatus = block_on(client.status());
         into_c_string(wire_status_json(&status, false))
     }))
     .unwrap_or_else(|_| {
@@ -79,8 +81,8 @@ pub extern "C" fn ferryx_car_send_turn(req_json: *const c_char) -> *mut c_char {
             let req: CarTurnRequest = serde_json::from_str(&raw).map_err(|e| {
                 CarError::invalid_request(format!("invalid turn request JSON: {e}"))
             })?;
-            let client = CarClient::new(CarStore::ios());
-            live_session::car_runtime().block_on(client.send_turn(req))
+            let client = CarClient::new(CarStore::Ios);
+            block_on(client.send_turn(req))
         })();
         into_c_string(wire_turn_json(result))
     }))
@@ -90,8 +92,8 @@ pub extern "C" fn ferryx_car_send_turn(req_json: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn ferryx_car_list_decisions() -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
-        let client = CarClient::new(CarStore::ios());
-        let result = live_session::car_runtime().block_on(client.list_decisions());
+        let client = CarClient::new(CarStore::Ios);
+        let result = block_on(client.list_decisions());
         into_c_string(wire_decisions_json(result))
     }))
     .unwrap_or_else(|_| panic_error_c_string())
@@ -105,8 +107,8 @@ pub extern "C" fn ferryx_car_answer_decision(req_json: *const c_char) -> *mut c_
             let req: CarAnswerDecisionRequest = serde_json::from_str(&raw).map_err(|e| {
                 CarError::invalid_request(format!("invalid answer decision JSON: {e}"))
             })?;
-            let client = CarClient::new(CarStore::ios());
-            live_session::car_runtime().block_on(client.answer_decision(
+            let client = CarClient::new(CarStore::Ios);
+            block_on(client.answer_decision(
                 &req.session_ref,
                 &req.prompt_id,
                 req.screen_revision.as_deref(),
@@ -157,8 +159,8 @@ pub extern "C" fn ferryx_car_live_start(
                 }
             };
 
-            live_session::car_runtime().block_on(live_session::start_live(
-                CarStore::ios(),
+            block_on(live_session::start_live(
+                CarStore::Ios,
                 req,
                 event_cb,
                 pcm_cb,

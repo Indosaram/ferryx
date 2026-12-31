@@ -5,10 +5,8 @@
 //!   `kSecAttrSynchronizable = false`). Migrates legacy
 //!   `Application Support/Ferryx/carplay-credentials.json` on first load and removes it.
 //! - **Android**: Calls `com.ferryx.mobile.auto.CarCredentialsStore.{load,save,clear}` with slots
-//!   `"credentials"` and `"device-tokens"`. Supports both explicit `(JNIEnv, &JObject)` contexts
-//!   for cold-start Android Auto services (zero `ndk_context` dependency) and `ndk_context` when
-//!   invoked from Tauri commands. Also loads/stores the X25519 attach identity via
-//!   `com.ferryx.mobile.NotificationTapBridge.{loadDeviceKey,storeDeviceKey}` without `ndk_context`.
+//!   `"credentials"` and `"device-tokens"`, on the context [`crate::android`] keeps. A cold-start
+//!   Android Auto service passes its own `Context` first ([`CarStore::android_from_jni`]).
 //! - **Host / tests**: `0600` atomic temp+rename files under a configurable directory.
 
 use std::collections::BTreeMap;
@@ -26,13 +24,11 @@ pub const SLOT_DEVICE_TOKENS: &str = "device-tokens";
 
 #[cfg(target_os = "ios")]
 const IOS_KEYCHAIN_SERVICE: &str = "com.ferryx.mobile.car-credentials";
-#[cfg(target_os = "ios")]
-const IOS_BUNDLE_ID: &str = "com.ferryx.mobile";
 
 static CREDENTIALS_LOCK: Mutex<()> = Mutex::new(());
 
 /// One machine entry synced from the user's Ferryx account.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct CarAccountMachine {
     pub machine_id: String,
@@ -49,7 +45,7 @@ pub struct CarAccountMachine {
 }
 
 /// Persisted credentials for CarPlay, Android Auto, and native Live Voice V2.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(tag = "mode", rename_all = "camelCase")]
 pub enum CarCredentials {
     Direct {
@@ -316,9 +312,9 @@ pub enum CarStore {
     /// iOS Keychain + Application Support attach pin directory.
     #[cfg(target_os = "ios")]
     Ios,
-    /// Android `CarCredentialsStore` + `NotificationTapBridge` via explicit JVM + Context handle.
+    /// Android `CarCredentialsStore` + `NotificationTapBridge`.
     #[cfg(target_os = "android")]
-    Android(android::AndroidContextHandle),
+    Android,
 }
 
 impl CarStore {
@@ -326,26 +322,30 @@ impl CarStore {
         Self::Dir(path.into())
     }
 
-    #[cfg(target_os = "ios")]
-    pub fn ios() -> Self {
-        Self::Ios
+    /// The store of the running phone app.
+    pub fn phone() -> Result<Self, CarError> {
+        #[cfg(target_os = "ios")]
+        return Ok(Self::Ios);
+        #[cfg(target_os = "android")]
+        return Ok(Self::Android);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        return Err(CarError::store_failed(
+            "only the phone app has a car credential store",
+        ));
     }
 
+    /// The store of a process Android Auto started, which has only this `context`.
     #[cfg(target_os = "android")]
     pub fn android_from_jni(
         env: &mut jni::JNIEnv<'_>,
         context: &jni::objects::JObject<'_>,
     ) -> Result<Self, CarError> {
-        Ok(Self::Android(android::AndroidContextHandle::from_jni(
-            env, context,
-        )?))
-    }
-
-    #[cfg(target_os = "android")]
-    pub fn android_from_ndk_context() -> Result<Self, CarError> {
-        Ok(Self::Android(
-            android::AndroidContextHandle::from_ndk_context()?,
-        ))
+        if context.is_null() {
+            return Err(CarError::invalid_request("Android Context is null"));
+        }
+        crate::android::remember(env, context)
+            .map_err(|error| CarError::store_failed(format!("Android Context: {error}")))?;
+        Ok(Self::Android)
     }
 
     fn load_slot(&self, slot: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CarError> {
@@ -354,7 +354,7 @@ impl CarStore {
             #[cfg(target_os = "ios")]
             Self::Ios => ios::load_slot(slot),
             #[cfg(target_os = "android")]
-            Self::Android(handle) => handle.load_slot(slot),
+            Self::Android => android::load_slot(slot),
         }
     }
 
@@ -364,7 +364,7 @@ impl CarStore {
             #[cfg(target_os = "ios")]
             Self::Ios => ios::save_slot(slot, bytes),
             #[cfg(target_os = "android")]
-            Self::Android(handle) => handle.save_slot(slot, bytes),
+            Self::Android => android::save_slot(slot, bytes),
         }
     }
 
@@ -374,7 +374,7 @@ impl CarStore {
             #[cfg(target_os = "ios")]
             Self::Ios => ios::clear_slot(slot),
             #[cfg(target_os = "android")]
-            Self::Android(handle) => handle.clear_slot(slot),
+            Self::Android => android::clear_slot(slot),
         }
     }
 
@@ -534,27 +534,14 @@ impl CarStore {
             #[cfg(target_os = "ios")]
             Self::Ios => ios::attach_dir(),
             #[cfg(target_os = "android")]
-            Self::Android(handle) => handle.attach_dir(),
+            Self::Android => android::attach_dir(),
         }
     }
 
-    /// Loads or creates the device's X25519 attach identity.
-    ///
-    /// On Android this uses the explicit `AndroidContextHandle` to call
-    /// `NotificationTapBridge.{loadDeviceKey,storeDeviceKey}`, working even during Android Auto
-    /// cold start when `ndk_context` is uninitialized.
+    /// Loads or creates the device's X25519 attach identity, the same one on every surface.
     pub fn load_or_generate_identity(&self) -> Result<AttachIdentity, CarError> {
-        match self {
-            Self::Dir(dir) => crate::attach_bridge::load_or_generate_identity(&dir.join("attach"))
-                .map_err(CarError::from_bridge),
-            #[cfg(target_os = "ios")]
-            Self::Ios => {
-                let dir = ios::attach_dir()?;
-                crate::attach_bridge::load_or_generate_identity(&dir).map_err(CarError::from_bridge)
-            }
-            #[cfg(target_os = "android")]
-            Self::Android(handle) => handle.load_or_generate_identity(),
-        }
+        crate::attach_bridge::load_or_generate_identity(&self.attach_dir()?)
+            .map_err(CarError::from_bridge)
     }
 }
 
@@ -577,9 +564,6 @@ mod ios {
     use core_foundation::data::{CFData, CFDataRef};
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::string::{CFString, CFStringRef};
-    use objc2_foundation::{
-        NSSearchPathDirectory, NSSearchPathDomainMask, NSSearchPathForDirectoriesInDomains,
-    };
     use security_framework::access_control::{ProtectionMode, SecAccessControl};
     use security_framework_sys::base::{errSecItemNotFound, errSecSuccess};
     use security_framework_sys::item::{
@@ -589,8 +573,9 @@ mod ios {
     use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete};
     use zeroize::Zeroizing;
 
-    use super::{IOS_BUNDLE_ID, IOS_KEYCHAIN_SERVICE};
+    use super::IOS_KEYCHAIN_SERVICE;
     use crate::car_bridge::CarError;
+    use crate::platform::{app_data_dir, application_support_dir};
 
     fn key(constant: CFStringRef) -> CFString {
         // SAFETY: Security.framework constants are immortal CFStrings.
@@ -682,292 +667,104 @@ mod ios {
         }
     }
 
-    fn application_support_dir() -> Option<PathBuf> {
-        let dirs = NSSearchPathForDirectoriesInDomains(
-            NSSearchPathDirectory::ApplicationSupportDirectory,
-            NSSearchPathDomainMask::UserDomainMask,
-            true,
-        );
-        dirs.firstObject().map(|s| PathBuf::from(s.to_string()))
-    }
-
     pub(super) fn legacy_credentials_path() -> Option<PathBuf> {
         application_support_dir().map(|dir| dir.join("Ferryx").join("carplay-credentials.json"))
     }
 
     pub(super) fn attach_dir() -> Result<PathBuf, CarError> {
-        let support = application_support_dir().ok_or_else(|| {
-            CarError::store_failed("iOS Application Support directory unavailable")
-        })?;
-        Ok(support.join(IOS_BUNDLE_ID).join("attach"))
+        app_data_dir()
+            .map(|dir| crate::attach_bridge::attach_dir(&dir))
+            .map_err(|error| CarError::store_failed(error.to_string()))
     }
 }
 
 #[cfg(target_os = "android")]
-pub(crate) mod android {
+mod android {
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex, PoisonError};
 
-    use ferryx_attach_core::{
-        generate_attach_identity, parse_attach_identity, serialize_attach_identity, AttachIdentity,
-    };
-    use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
-    use jni::{JNIEnv, JavaVM};
+    use jni::objects::{JByteArray, JClass, JObject, JValue};
+    use jni::JNIEnv;
     use zeroize::Zeroizing;
 
-    use crate::car_bridge::CarError;
+    use crate::android::{directory, BridgeCallError};
+    use crate::car_bridge::{with_app_class, CarError};
 
     const CREDENTIALS_STORE_CLASS: &str = "com.ferryx.mobile.auto.CarCredentialsStore";
-    const NOTIFICATION_BRIDGE_CLASS: &str = "com.ferryx.mobile.NotificationTapBridge";
 
-    static IDENTITY_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Process-safe handle holding the Android `JavaVM` and an application `Context` `GlobalRef`.
-    /// Works both from explicit JNI calls (Android Auto cold start, zero `ndk_context`) and from
-    /// Tauri commands (`from_ndk_context`).
-    #[derive(Clone)]
-    pub struct AndroidContextHandle {
-        vm: Arc<JavaVM>,
-        app_context: Arc<GlobalRef>,
+    fn with_store<T>(
+        work: impl for<'local> FnOnce(
+            &mut JNIEnv<'local>,
+            &JClass<'local>,
+            &JObject<'static>,
+        ) -> jni::errors::Result<T>,
+    ) -> Result<T, CarError> {
+        with_app_class(CREDENTIALS_STORE_CLASS, work)
     }
 
-    impl AndroidContextHandle {
-        pub fn from_jni(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Self, CarError> {
-            if context.is_null() {
-                return Err(CarError::invalid_request("Android Context is null"));
-            }
-            let vm = env
-                .get_java_vm()
-                .map_err(|_| CarError::store_failed("failed to acquire Android JavaVM"))?;
-
-            let app_ctx_obj = match env.call_method(
-                context,
-                "getApplicationContext",
-                "()Landroid/content/Context;",
-                &[],
-            ) {
-                Ok(val) => match val.l() {
-                    Ok(obj) if !obj.is_null() => Some(obj),
-                    _ => None,
-                },
-                Err(_) => {
-                    let _ = env.exception_clear();
-                    None
-                }
-            };
-
-            let global_ref = match app_ctx_obj {
-                Some(ref app_ctx) => env.new_global_ref(app_ctx),
-                None => env.new_global_ref(context),
-            }
-            .map_err(|_| CarError::store_failed("failed to retain Android Context global ref"))?;
-
-            Ok(Self {
-                vm: Arc::new(vm),
-                app_context: Arc::new(global_ref),
-            })
-        }
-
-        pub fn from_ndk_context() -> Result<Self, CarError> {
-            let ctx = ndk_context::android_context();
-            // SAFETY: ndk-context hands out the process JavaVM and application Context registered by Tauri.
-            let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.map_err(|_| {
-                CarError::store_failed("Android JavaVM unavailable from ndk_context")
-            })?;
-            let raw_context = unsafe { JObject::from_raw(ctx.context().cast()) };
-            let global_ref = {
-                let mut guard = vm.attach_current_thread().map_err(|_| {
-                    CarError::store_failed("failed to attach thread to Android JVM")
-                })?;
-                let env: &mut JNIEnv = &mut guard;
-                env.new_global_ref(&raw_context).map_err(|_| {
-                    CarError::store_failed("failed to retain Android Context global ref")
-                })?
-            };
-            Ok(Self {
-                vm: Arc::new(vm),
-                app_context: Arc::new(global_ref),
-            })
-        }
-
-        pub fn with_class<T>(
-            &self,
-            class_name: &str,
-            work: impl for<'local> FnOnce(
-                &mut JNIEnv<'local>,
-                &JClass<'local>,
-                &JObject<'static>,
-            ) -> jni::errors::Result<T>,
-        ) -> Result<T, CarError> {
-            let mut guard = self
-                .vm
-                .attach_current_thread()
-                .map_err(|_| CarError::store_failed("failed to attach thread to Android JVM"))?;
-            let env: &mut JNIEnv = &mut guard;
-            let app_context = self.app_context.as_obj();
-            let outcome = (|| {
-                let loader = env
-                    .call_method(
-                        app_context,
-                        "getClassLoader",
-                        "()Ljava/lang/ClassLoader;",
-                        &[],
-                    )?
-                    .l()?;
-                let name = env.new_string(class_name)?;
-                let class = env
-                    .call_method(
-                        &loader,
-                        "loadClass",
-                        "(Ljava/lang/String;)Ljava/lang/Class;",
-                        &[JValue::Object(&name)],
-                    )?
-                    .l()?;
-                work(env, &JClass::from(class), app_context)
-            })();
-            outcome.map_err(|err| {
-                if matches!(err, jni::errors::Error::JavaException) {
-                    let _ = env.exception_clear();
-                }
-                CarError::store_failed(format!(
-                    "Android JNI bridge call failed ({class_name}): {err}"
-                ))
-            })
-        }
-
-        pub fn load_slot(&self, slot: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CarError> {
-            self.with_class(CREDENTIALS_STORE_CLASS, |env, class, context| {
-                let j_slot = env.new_string(slot)?;
-                let value = env
-                    .call_static_method(
-                        class,
-                        "load",
-                        "(Landroid/content/Context;Ljava/lang/String;)[B",
-                        &[JValue::Object(context), JValue::Object(&j_slot)],
-                    )?
-                    .l()?;
-                if value.is_null() {
-                    return Ok(None);
-                }
-                let array = JByteArray::from(value);
-                let bytes = Zeroizing::new(env.convert_byte_array(&array)?);
-                let zeros = vec![0i8; bytes.len()];
-                let _ = env.set_byte_array_region(&array, 0, &zeros);
-                Ok(Some(bytes))
-            })
-        }
-
-        pub fn save_slot(&self, slot: &str, bytes: &[u8]) -> Result<(), CarError> {
-            self.with_class(CREDENTIALS_STORE_CLASS, |env, class, context| {
-                let j_slot = env.new_string(slot)?;
-                let j_bytes = env.byte_array_from_slice(bytes)?;
-                env.call_static_method(
+    pub(super) fn load_slot(slot: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CarError> {
+        with_store(|env, class, context| {
+            let j_slot = env.new_string(slot)?;
+            let value = env
+                .call_static_method(
                     class,
-                    "save",
-                    "(Landroid/content/Context;Ljava/lang/String;[B)V",
-                    &[
-                        JValue::Object(context),
-                        JValue::Object(&j_slot),
-                        JValue::Object(&j_bytes),
-                    ],
-                )?;
-                let zeros = vec![0i8; bytes.len()];
-                let _ = env.set_byte_array_region(&j_bytes, 0, &zeros);
-                Ok(())
-            })
-        }
-
-        pub fn clear_slot(&self, slot: &str) -> Result<(), CarError> {
-            self.with_class(CREDENTIALS_STORE_CLASS, |env, class, context| {
-                let j_slot = env.new_string(slot)?;
-                env.call_static_method(
-                    class,
-                    "clear",
-                    "(Landroid/content/Context;Ljava/lang/String;)V",
+                    "load",
+                    "(Landroid/content/Context;Ljava/lang/String;)[B",
                     &[JValue::Object(context), JValue::Object(&j_slot)],
-                )?;
-                Ok(())
-            })
-        }
-
-        pub fn attach_dir(&self) -> Result<PathBuf, CarError> {
-            let mut guard = self
-                .vm
-                .attach_current_thread()
-                .map_err(|_| CarError::store_failed("failed to attach thread to Android JVM"))?;
-            let env: &mut JNIEnv = &mut guard;
-            let app_context = self.app_context.as_obj();
-            let outcome = (|| -> jni::errors::Result<PathBuf> {
-                let no_backup = env
-                    .call_method(app_context, "getNoBackupFilesDir", "()Ljava/io/File;", &[])?
-                    .l()?;
-                let dir_obj = if no_backup.is_null() {
-                    env.call_method(app_context, "getFilesDir", "()Ljava/io/File;", &[])?
-                        .l()?
-                } else {
-                    no_backup
-                };
-                if dir_obj.is_null() {
-                    return Err(jni::errors::Error::NullPtr("Android files dir is null"));
-                }
-                let path_obj = env
-                    .call_method(&dir_obj, "getAbsolutePath", "()Ljava/lang/String;", &[])?
-                    .l()?;
-                let path = String::from(env.get_string(&JString::from(path_obj))?);
-                Ok(PathBuf::from(path).join("ferryx-attach"))
-            })();
-            outcome.map_err(|err| {
-                if matches!(err, jni::errors::Error::JavaException) {
-                    let _ = env.exception_clear();
-                }
-                CarError::store_failed(format!("failed to resolve Android attach dir: {err}"))
-            })
-        }
-
-        /// Loads or generates the phone's X25519 attach identity via `NotificationTapBridge`
-        /// using this explicit context (works on Android Auto cold start without `ndk_context`).
-        pub fn load_or_generate_identity(&self) -> Result<AttachIdentity, CarError> {
-            let _guard = IDENTITY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-            let existing = self.with_class(NOTIFICATION_BRIDGE_CLASS, |env, class, context| {
-                let value = env
-                    .call_static_method(
-                        class,
-                        "loadDeviceKey",
-                        "(Landroid/content/Context;)[B",
-                        &[JValue::Object(context)],
-                    )?
-                    .l()?;
-                if value.is_null() {
-                    return Ok(None);
-                }
-                let array = JByteArray::from(value);
-                let plaintext = Zeroizing::new(env.convert_byte_array(&array)?);
-                let zeros = vec![0i8; plaintext.len()];
-                let _ = env.set_byte_array_region(&array, 0, &zeros);
-                Ok(Some(plaintext))
-            })?;
-            if let Some(bytes) = existing {
-                return parse_attach_identity(&bytes).map_err(|_| {
-                    CarError::store_failed("stored Android attach identity is corrupt")
-                });
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
             }
+            let array = JByteArray::from(value);
+            let bytes = Zeroizing::new(env.convert_byte_array(&array)?);
+            let zeros = vec![0i8; bytes.len()];
+            let _ = env.set_byte_array_region(&array, 0, &zeros);
+            Ok(Some(bytes))
+        })
+    }
 
-            let identity = generate_attach_identity();
-            let bytes = Zeroizing::new(
-                serialize_attach_identity(&identity)
-                    .map_err(|_| CarError::store_failed("failed to serialize attach identity"))?,
-            );
-            self.with_class(NOTIFICATION_BRIDGE_CLASS, |env, class, context| {
-                let value = env.byte_array_from_slice(&bytes)?;
-                env.call_static_method(
-                    class,
-                    "storeDeviceKey",
-                    "(Landroid/content/Context;[B)V",
-                    &[JValue::Object(context), JValue::Object(&value)],
-                )?;
-                Ok(())
-            })?;
-            Ok(identity)
-        }
+    pub(super) fn save_slot(slot: &str, bytes: &[u8]) -> Result<(), CarError> {
+        with_store(|env, class, context| {
+            let j_slot = env.new_string(slot)?;
+            let j_bytes = env.byte_array_from_slice(bytes)?;
+            env.call_static_method(
+                class,
+                "save",
+                "(Landroid/content/Context;Ljava/lang/String;[B)V",
+                &[
+                    JValue::Object(context),
+                    JValue::Object(&j_slot),
+                    JValue::Object(&j_bytes),
+                ],
+            )?;
+            let zeros = vec![0i8; bytes.len()];
+            let _ = env.set_byte_array_region(&j_bytes, 0, &zeros);
+            Ok(())
+        })
+    }
+
+    pub(super) fn clear_slot(slot: &str) -> Result<(), CarError> {
+        with_store(|env, class, context| {
+            let j_slot = env.new_string(slot)?;
+            env.call_static_method(
+                class,
+                "clear",
+                "(Landroid/content/Context;Ljava/lang/String;)V",
+                &[JValue::Object(context), JValue::Object(&j_slot)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn attach_dir() -> Result<PathBuf, CarError> {
+        let unresolved = |error: BridgeCallError| {
+            CarError::store_failed(format!("failed to resolve Android attach dir: {error}"))
+        };
+        let dir = match directory("getNoBackupFilesDir").map_err(unresolved)? {
+            Some(dir) => Some(dir),
+            None => directory("getFilesDir").map_err(unresolved)?,
+        };
+        dir.map(|dir| dir.join("ferryx-attach"))
+            .ok_or_else(|| CarError::store_failed("Android files dir is null"))
     }
 }
