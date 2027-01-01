@@ -1677,6 +1677,31 @@ describe("RemoteDesktopPane toolbar and stats HUD wiring", () => {
     await waitFor(() => expect(window.localStorage.getItem(RD_AUDIO_MUTED_STORAGE_KEY)).toBe("true"));
   });
 
+  it("names the relay reason beside the route without opening stats, and none on a direct path", async () => {
+    await connectPane();
+    act(() => channels[0].onmessage(metaFrame({ route: "relay", routeReason: "direct probe failed" })));
+    expect(screen.queryByTestId("remote-desktop-stats-overlay")).toBeNull();
+    expect(screen.getByTestId("rd-route-badge").textContent).toBe("Relay · direct probe failed");
+
+    // Only the reason changes here.
+    act(() => channels[0].onmessage(metaFrame({ route: "relay", routeReason: "direct stalled" })));
+    expect(screen.getByTestId("rd-route-badge").textContent).toBe("Relay · direct stalled");
+
+    // The controls stay expanded until the first picture arrives.
+    act(() => channels[0].onmessage(nativePresentedFrame(400, 200)));
+    fireEvent.click(screen.getByTestId("rd-controls-minimize"));
+    const collapsed = screen.getByTestId("rd-collapsed-route-badge");
+    expect(collapsed.textContent).toBe("Relay · direct stalled");
+
+    act(() => channels[0].onmessage(metaFrame({ route: "relay", routeReason: null })));
+    expect(collapsed.textContent).toBe("Relay");
+
+    // The backend also names why a path is direct; that is not a fallback.
+    act(() => channels[0].onmessage(metaFrame({ route: "direct", routeReason: "direct upgraded" })));
+    expect(collapsed.textContent).toBe("Direct");
+    expect(screen.getByTestId("rd-route-badge").textContent).toBe("Direct");
+  });
+
   it("lists audio output devices when Session details open and switches output device", async () => {
     invoke.mockImplementation(async (command: string) => {
       if (command === "cmd_rd_connect") return { rdSessionId: "rd-1" };

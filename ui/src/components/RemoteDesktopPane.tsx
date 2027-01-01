@@ -309,6 +309,18 @@ function formatTelemetry(meta: RdSessionMeta | null, frameSize: { width: number;
   return parts.join(" · ");
 }
 
+/** The route, and on a relay why it is not direct. A tight row cuts the reason, never the route. */
+function RouteLabel({ route, relayReason }: { route: string; relayReason: string }) {
+  if (route === "direct") return "Direct";
+  if (!relayReason) return "Relay";
+  return (
+    <span className="inline-flex min-w-0 items-center">
+      <span className="shrink-0 whitespace-pre">{"Relay · "}</span>
+      <span className="max-w-[24ch] truncate py-px">{relayReason}</span>
+    </span>
+  );
+}
+
 /**
  * The host command takes `Option<LogicalBounds>`: `null` hides the native child surface without
  * claiming any geometry, which is how a modal or a hidden tab takes the pixels back.
@@ -881,6 +893,8 @@ export function RemoteDesktopPane({
   // Subscribing to frames creates the host's idle session record, so it must follow the effect
   // above, which connects only a host that has none.
   const streamState = useStreamState(hostId);
+  // Why the session is not direct. A direct path needs no explanation; the stats HUD still has it.
+  const relayReason = streamState?.path === "relay" ? streamState.reason : "";
 
   /**
    * Pane geometry in logical pixels. The native surface is placed from this rect, so it is
@@ -2976,7 +2990,8 @@ export function RemoteDesktopPane({
             : toolbarPosition
               ? cn(
                 "pointer-events-none absolute z-40",
-                launcherVisible ? "w-fit max-w-[min(70rem,calc(100%-1.5rem))]" : "w-max",
+                "max-w-[min(70rem,calc(100%-1.5rem))]",
+                launcherVisible ? "w-fit" : "w-max",
               )
               : "pointer-events-none absolute inset-x-3 top-3 z-40 mx-auto w-fit max-w-[min(70rem,calc(100%-1.5rem))]"
         }
@@ -3017,25 +3032,29 @@ export function RemoteDesktopPane({
               setLauncherVisible(true);
             }}
             className={cn(
-              "pointer-events-auto flex h-9 items-center gap-2 rounded-full border border-border bg-popover pl-2.5 pr-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-8",
+              "pointer-events-auto flex h-9 max-w-full items-center gap-2 rounded-full border border-border bg-popover pl-2.5 pr-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-8",
               !dockControlsInFlow && "mx-auto",
             )}
           >
             <span className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState, isReconnecting)}`} aria-hidden />
             <span className="max-w-[180px] truncate font-semibold text-foreground">{meta?.hostName || label}</span>
             {meta?.route ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-background px-1.5 py-0.5 text-[12px] font-medium leading-none text-foreground/80 md:text-[10px]">
+              <span
+                data-testid="rd-collapsed-route-badge"
+                title={relayReason || undefined}
+                className="inline-flex min-w-0 items-center gap-1 rounded-full border border-border bg-background px-1.5 py-0.5 text-[12px] font-medium leading-none text-foreground/80 md:text-[10px]"
+              >
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "size-1.5 rounded-full",
+                    "size-1.5 shrink-0 rounded-full",
                     meta.route === "direct" ? "bg-status-success" : "bg-status-warning",
                   )}
                 />
-                {meta.route === "direct" ? "Direct" : "Relay"}
+                <RouteLabel route={meta.route} relayReason={relayReason} />
               </span>
             ) : null}
-            <ChevronDown aria-hidden="true" className="size-3.5 text-foreground/75" />
+            <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-foreground/75" />
           </button>
         ) : null}
 
@@ -3082,14 +3101,15 @@ export function RemoteDesktopPane({
               {meta?.route ? (
                 <span
                   data-testid="rd-route-badge"
+                  title={relayReason || undefined}
                   className={cn(
-                    "shrink-0 rounded-full border px-2 py-0.5 text-[12px] font-medium leading-none md:text-[10.5px]",
+                    "inline-flex min-w-0 items-center rounded-full border px-2 py-0.5 text-[12px] font-medium leading-none md:text-[10.5px]",
                     meta.route === "direct"
                       ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
                       : "border-status-warning-border/40 bg-status-warning-container text-status-warning-on",
                   )}
                 >
-                  {meta.route === "direct" ? "Direct" : "Relay"}
+                  <RouteLabel route={meta.route} relayReason={relayReason} />
                 </span>
               ) : null}
               {!canRetry ? (
