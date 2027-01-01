@@ -177,9 +177,18 @@ describe("RemoteApp account tunnel resume", () => {
       }
       return Promise.resolve(new Response("Not Found", { status: 404 }));
     });
+    const opened: { isClosed: boolean }[] = [];
     vi.spyOn(attachTunnelModule, "openAccountTunnel").mockImplementation(async () => {
-      tunnel.isClosed = false;
-      return { transport: tunnel as never, close: () => tunnel.close() };
+      const transport = {
+        ...tunnel,
+        isClosed: false,
+        openWebSocket: (path: string) => transport.isClosed
+          ? Promise.reject(new TunnelError("STREAM_CLOSED", "transport has been closed"))
+          : tunnel.openWebSocket(path),
+        close: () => { transport.isClosed = true; },
+      };
+      opened.push(transport);
+      return { transport: transport as never, close: () => transport.close() };
     });
     vi.spyOn(accountAttachModule, "getOrCreateAttachKey").mockResolvedValue({
       publicKey: "phone-initiator-pub-key-base64",
@@ -202,9 +211,9 @@ describe("RemoteApp account tunnel resume", () => {
       if (path.startsWith("/api/v1/terminal/first")) {
         if (breaks && !isBroken) {
           isBroken = true;
-          tunnel.isClosed = true;
+          for (const transport of opened) transport.isClosed = true;
+          throw new TunnelError("STREAM_CLOSED", "transport has been closed");
         }
-        if (tunnel.isClosed) throw new TunnelError("STREAM_CLOSED", "transport has been closed");
         answered.push(path);
       }
       return new MockSocket(path);

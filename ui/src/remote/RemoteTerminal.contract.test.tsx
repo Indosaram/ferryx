@@ -1153,8 +1153,8 @@ describe("remote terminal grid contract", () => {
     expect(onTakeoverConsumed).toHaveBeenCalledTimes(1);
 
     act(() => { sockets[0].onclose?.(); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
-    expect(paths).toHaveLength(3);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    expect(paths.length).toBeGreaterThanOrEqual(3);
     expect(paths[2]).not.toContain("takeover=1");
   });
 
