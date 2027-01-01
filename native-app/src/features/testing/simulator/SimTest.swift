@@ -80,6 +80,7 @@ final class T: XCTestCase {
     let slider = app.sliders.firstMatch
     if slider.waitForExistence(timeout: 5) { slider.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5)).press(forDuration: 0.2, thenDragTo: slider.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))) }
     _ = XCTWaiter.wait(for: [XCTestExpectation()], timeout: 5); shot("film-seeked")
+    strangers("while the film is open")
     say("sliders \(app.sliders.allElementsBoundByIndex.map { "\($0.label)=\($0.value ?? "")" })")
   }
 
