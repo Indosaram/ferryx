@@ -923,6 +923,9 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_key: Option<String>,
         base_revision: u64,
+        /// The start of the document that revision is of (`SharedLayout::start_id`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_start_id: Option<String>,
         tabs: Vec<crate::remote::machine_protocol::SharedTab>,
     },
     /// Reads one workspace's view document (worktree order and pane marks), parking while its

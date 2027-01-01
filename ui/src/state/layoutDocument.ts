@@ -134,8 +134,8 @@ function layoutSyncHostTransport(workspaceId: string, worktreeKey?: string): Lay
       if (worktreeKey !== undefined && doc.worktreeKey !== undefined && doc.worktreeKey !== worktreeKey) return null;
       return hold(doc);
     },
-    put: async (baseRevision, tabs) => {
-      const result = await layoutPut(workspaceId, baseRevision, tabs, worktreeKey);
+    put: async (baseRevision, tabs, ...start) => {
+      const result = await layoutPut(workspaceId, baseRevision, tabs, worktreeKey, ...start);
       // Only a conflict answer replaces the document held here.
       if (result.conflict) hold(result.layout);
       return result;
@@ -153,7 +153,7 @@ function pairedTransport(
       const { layout } = await adapter.layoutGet(remoteWorkspaceId, afterRevision ?? undefined, worktreeKey);
       return layout;
     },
-    put: (baseRevision, tabs) => adapter.layoutPut(remoteWorkspaceId, baseRevision, tabs, worktreeKey),
+    put: (baseRevision, tabs, ...start) => adapter.layoutPut(remoteWorkspaceId, baseRevision, tabs, worktreeKey, ...start),
   };
 }
 
@@ -216,6 +216,11 @@ function recordPublishedIds(sessions: WorkspaceState["sessions"], target: Map<st
 export function epochOf(epochs: Iterable<string | null | undefined>): string | null {
   const [epoch, ...others] = new Set(epochs);
   return others.length === 0 ? epoch ?? null : null;
+}
+
+export async function localDaemonEpoch(): Promise<string | null> {
+  const rows = await listTerminalInventory();
+  return epochOf(rows.filter((row) => row.running !== false && !isPairedProxySessionId(row.sessionId)).map((row) => row.daemonEpoch));
 }
 
 /** For a worktree that no loop keeps on screen: what its panes attach to comes when it is opened. */
@@ -412,11 +417,21 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
   let listedEpoch: string | null = null;
   let daemonEpoch: string | null = null;
   let isAnswered = false;
+  /** Of the daemon that gave the document the loop holds; what is saved beside that document. */
+  let knownEpoch: string | null = null;
+  /** The document of which a save was asked for. */
+  let saved: SharedLayout | null = null;
   const noteEpochs = (epochs: (string | null | undefined)[]) => {
     if (parked) return;
     listedEpoch = epochOf(epochs);
     // The first document is asked for before the first list.
-    if (isAnswered) daemonEpoch ??= listedEpoch;
+    if (!isAnswered) return;
+    daemonEpoch ??= listedEpoch;
+    knownEpoch ??= daemonEpoch;
+  };
+  const ownerEpochNow = async (): Promise<string | null> => {
+    if (parked) return parked.ownerEpoch(true);
+    return adapter ? (await adapter.capabilities()).daemonEpoch : localDaemonEpoch();
   };
   const owner = adapter && remoteWorkspaceId
     ? pairedTransport(adapter, remoteWorkspaceId, wireKey)
@@ -433,12 +448,17 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
       if (doc && doc.revision > 0) {
         daemonEpoch = listedEpoch;
         isAnswered = true;
+        // The same document from a daemon that took over with it.
+        const held = loop?.memory().known;
+        if (held && held.revision === doc.revision && held.startId === doc.startId && deepEqualJson(held.tabs, doc.tabs)) knownEpoch = daemonEpoch;
       }
       if (doc && afterRevision === null) await shellsOpened();
       return doc;
     },
-    put: async (baseRevision, tabs) => {
-      const result = await owner.put(baseRevision, tabs);
+    put: async (baseRevision, tabs, ...start) => {
+      const result = await owner.put(baseRevision, tabs, ...start);
+      // `onPut` asks for that save.
+      if (!result.conflict) saved = { ...result.layout, tabs };
       daemonEpoch = listedEpoch;
       isAnswered = true;
       // Another edit was sent meanwhile: this answer is the first document then.
@@ -892,6 +912,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     recordPublishedIds(sessions, lastIds);
     if (parked) {
       writeParked(parked.worktree, layout, Object.fromEntries([...minted.keys(), ...moved.keys()].map((id) => [id, sessions[id]])));
+      saved = doc;
     } else {
       scope.dispatch({ type: "RESTORE_WORKSPACE", state: next });
     }
@@ -938,9 +959,11 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     const start = takeStart(held, wasAway);
     let hasLeft = false;
     let owesSave = false;
+    knownEpoch = daemonEpoch;
+    saved = held?.memory.known ?? null;
     const listWait = listWaitOf(documentId);
     const running: DocumentLoop = {
-      memory: () => ({ ...opened.memory(), unshown, daemonEpoch }),
+      memory: () => ({ ...opened.memory(), unshown, daemonEpoch: knownEpoch }),
       localChanged: () => opened.localChanged(),
       onSave: (saved) => {
         const layout = layoutIn(saved);
@@ -953,7 +976,13 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     const opened = createLayoutSyncLoop({
       resume: held?.memory,
       published: publishedFor(workspaceId, wireKey ?? ""),
-      onDocument: (doc) => notePublished(workspaceId, wireKey ?? "", doc),
+      onDocument: (doc) => {
+        notePublished(workspaceId, wireKey ?? "", doc);
+        knownEpoch = daemonEpoch;
+        // A document the layout already equals changes nothing else that is saved.
+        if (doc.revision !== (saved?.revision ?? 0) || doc.startId !== saved?.startId || JSON.stringify(doc.tabs) !== JSON.stringify(saved?.tabs ?? [])) requestLayoutSave(workspaceId);
+        saved = doc;
+      },
       onPut: () => {
         if (hasLeft) takeLateAnswer(documentId, running);
         requestLayoutSave(workspaceId);
@@ -994,10 +1023,15 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
       },
       debounceMs,
       listWait,
+      isSameOwner: async () => {
+        listedEpoch = await ownerEpochNow().catch(() => null);
+        daemonEpoch = listedEpoch;
+        return listedEpoch !== null && listedEpoch === knownEpoch;
+      },
       ...(parked ? {
         isEvicted: async () => {
           listedEpoch = await parked.ownerEpoch(true);
-          return listedEpoch === null ? parked.wasGivenBack() : listedEpoch === daemonEpoch;
+          return listedEpoch === null ? parked.wasGivenBack() : listedEpoch === knownEpoch;
         },
       } : {}),
     });

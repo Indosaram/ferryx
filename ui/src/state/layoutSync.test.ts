@@ -533,8 +533,7 @@ describe("createLayoutSyncLoop", () => {
             polls.push(after);
             if (polls.length === 1) return emptyDoc(3);
             // The second poll is the long poll: it stays open until the host has a document.
-            if (polls.length === 2) return second.promise;
-            return emptyDoc(4);
+            return second.promise;
           },
           put: async () => ({ layout: emptyDoc(5), conflict: false }),
         },

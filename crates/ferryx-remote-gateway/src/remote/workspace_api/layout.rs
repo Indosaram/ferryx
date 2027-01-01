@@ -7,7 +7,7 @@ use super::*;
 use crate::daemon::session_service::{
     validate_layout_tabs, validate_layout_workspace_id, LayoutPutError,
 };
-use crate::remote::machine_protocol::{validate_shared_worktree_key, SharedLayout};
+use crate::remote::machine_protocol::{validate_shared_worktree_key, LayoutBase, SharedLayout};
 
 /// Query string of the layout long-poll.
 #[derive(serde::Deserialize)]
@@ -155,7 +155,10 @@ pub async fn put(
     let written = services.sessions.put_layout_for(
         &request.workspace_id,
         own.as_deref(),
-        request.base_revision,
+        LayoutBase {
+            revision: request.base_revision,
+            start_id: request.base_start_id,
+        },
         request.tabs,
     );
     match written.await {

@@ -11,6 +11,8 @@ export type SessionForeground = {
 };
 
 export type SessionLabelSource = {
+  /** The name a person gave the session's tab: it is never replaced by an automatic one. */
+  readonly givenName?: string | null;
   /** The session's own title: what the agent or shell set (OSC), or a pane's label. */
   readonly title?: string | null;
   /** The agent conversation's first prompt, one line. */
@@ -61,16 +63,17 @@ function foregroundLabel(source: SessionLabelSource, contextLabel: string | null
 
 /** Whether the session is named by its title or conversation, not by what `sessionLabel` falls back to. */
 export function hasOwnName(source: SessionLabelSource, contextLabel?: string | null): boolean {
-  return explicitTitle(source, contextLabel) !== null || Boolean(source.threadTitle?.trim());
+  return Boolean(source.givenName) || explicitTitle(source, contextLabel) !== null || Boolean(source.threadTitle?.trim());
 }
 
 /**
- * A session's name: its own title when it says something, else the agent conversation's first
+ * A session's name: what a person called its tab, else its own title when it says something, else the agent conversation's first
  * prompt, else the agent's name, else the program in its foreground (a shell at its prompt by
  * its folder), else "Terminal". `contextLabel` is the worktree the list is shown under.
  */
 export function sessionLabel(source: SessionLabelSource, contextLabel?: string | null): string {
   return (
+    (source.givenName || null) ??
     explicitTitle(source, contextLabel) ??
     (source.threadTitle?.trim() || null) ??
     // In an agent's pane the foreground is only a program the agent is running.

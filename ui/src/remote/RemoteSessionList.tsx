@@ -23,6 +23,8 @@ export type RemoteTerminalTabInfo = {
   label: string;
   /** Set where `label` is only a fallback, so a split tab's shared name may take its place. */
   unnamed?: true;
+  /** The name a person gave the tab: shown as it is, whatever the session calls itself. */
+  givenName?: string;
   activityState?: "working" | "waiting" | "done";
   /** True when the wire tab explicitly reported `activityState: "idle"` (distinct from omitted). */
   explicitIdle?: boolean;

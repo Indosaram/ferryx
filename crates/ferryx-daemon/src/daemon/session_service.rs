@@ -1,6 +1,6 @@
 use super::workspace_service::DaemonWorkspaceService;
 use crate::remote::machine_protocol::{
-    drop_retired_shared_panes, SharedLayout, SharedPane, SharedTab,
+    drop_retired_shared_panes, LayoutBase, SharedLayout, SharedPane, SharedTab,
 };
 #[path = "predecessor_retire.rs"]
 pub mod predecessor_retire;
@@ -75,6 +75,17 @@ pub(super) type LayoutKey = (String, Option<String>);
 
 // The counter lives outside the map so forgetting/evicting buckets cannot rewind recency.
 static LAYOUT_ACCESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Keeps the names people gave the tabs of `stored` where `tabs`, from a client that does not know
+/// them, says nothing about them.
+fn keep_names(tabs: &mut [SharedTab], stored: &[SharedTab]) {
+    for tab in tabs.iter_mut().filter(|tab| tab.custom_label.is_none()) {
+        tab.custom_label = stored
+            .iter()
+            .find(|other| other.id == tab.id)
+            .and_then(|other| other.custom_label.clone());
+    }
+}
 
 pub(super) fn layout_key(workspace_id: &str, worktree_key: Option<&str>) -> LayoutKey {
     (workspace_id.to_owned(), worktree_key.map(str::to_owned))
@@ -219,9 +230,27 @@ pub(super) fn eviction_for(
     })
 }
 
+pub(super) fn new_layout_start() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// Puts `next` in place of the document at `position`, or appends it after `eviction`. Returns the
-/// evicted one.
+/// evicted one. A document this daemon starts gets its `start_id` here at the latest.
 pub(super) fn store_bucket(
+    file: &mut PaneLayouts,
+    position: Option<usize>,
+    mut next: SharedLayout,
+    eviction: Option<Eviction>,
+    recency: &LayoutRecency,
+) -> Option<LayoutKey> {
+    if position.is_none() {
+        next.start_id.get_or_insert_with(new_layout_start);
+    }
+    store_as_is(file, position, next, eviction, recency)
+}
+
+/// The same for a document that another daemon owns, which names its start itself.
+fn store_as_is(
     file: &mut PaneLayouts,
     position: Option<usize>,
     next: SharedLayout,
@@ -2168,16 +2197,13 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         &'a self,
         workspace_id: &'a str,
         worktree_key: Option<&'a str>,
-        base_revision: u64,
+        base: LayoutBase,
         tabs: Vec<crate::remote::machine_protocol::SharedTab>,
     ) -> futures_util::future::BoxFuture<
         'a,
         Result<crate::remote::machine_protocol::SharedLayout, LayoutPutError>,
     > {
-        Box::pin(
-            self.0
-                .write_layout(workspace_id, worktree_key, base_revision, tabs),
-        )
+        Box::pin(self.0.write_layout(workspace_id, worktree_key, base, tabs))
     }
 
     fn wait_layout_for<'a>(
@@ -2396,7 +2422,7 @@ impl DaemonSessionService {
                 }
                 let eviction =
                     eviction_for(file, position, &store, &recency, &metadata, &terminals);
-                let evicted = store_bucket(file, position, layout, eviction, &recency);
+                let evicted = store_as_is(file, position, layout, eviction, &recency);
                 touch_layout(&recency, key.clone());
                 Ok((true, evicted))
             });
@@ -2414,7 +2440,7 @@ impl DaemonSessionService {
     }
 
     /// Stores `tabs` as revision `base_revision + 1` of the workspace-level document. A caller
-    /// whose base is stale receives the stored document instead, so it can rebase without a
+    /// whose base is stale, or of another start of the document, receives the stored document instead, so it can rebase without a
     /// second read.
     #[cfg(feature = "test-support")]
     pub async fn put_layout(
@@ -2434,9 +2460,10 @@ impl DaemonSessionService {
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
-        base_revision: u64,
+        base: impl Into<LayoutBase>,
         tabs: Vec<SharedTab>,
     ) -> Result<SharedLayout, LayoutPutError> {
+        let base = base.into();
         // A late open may rewrite the layouts, so the client sends its edit again afterwards.
         if self.recovery_unopened() {
             return Err(LayoutPutError::Unavailable);
@@ -2472,7 +2499,7 @@ impl DaemonSessionService {
                     }
                     None => SharedLayout::empty_for(&key.0, key.1.as_deref()),
                 };
-                if current.revision != base_revision || is_refused(file, &key.0) {
+                if !base.is(&current) || is_refused(file, &key.0) {
                     return Err(current);
                 }
                 // A client that has not seen a recovery still names the replaced ids.
@@ -2484,6 +2511,7 @@ impl DaemonSessionService {
                     }
                     Err(error) => tracing::warn!(%error, "Could not read the pending closes"),
                 }
+                keep_names(&mut tabs, &current.tabs);
                 let removed = removed.lock();
                 recovery::remove_leaves(&mut tabs, &|session_id| {
                     removed.iter().any(|id| id == session_id)
@@ -2498,6 +2526,10 @@ impl DaemonSessionService {
                     workspace_id: key.0.clone(),
                     worktree_key: key.1.clone(),
                     revision: current.revision.saturating_add(1),
+                    start_id: match position {
+                        Some(_) => current.start_id,
+                        None => Some(new_layout_start()),
+                    },
                     tabs,
                 };
                 let eviction =
@@ -2592,12 +2624,13 @@ impl DaemonSessionService {
         after_revision: u64,
         timeout: Duration,
     ) -> SharedLayout {
-        crate::daemon::pane_continuity::store::wait_for_other_revision(
+        // A document that is dropped and begun again can be back at the same revision by the next read.
+        let start_id = self.layout_for(workspace_id, worktree_key).start_id;
+        crate::daemon::pane_continuity::store::wait_while_held(
             self.layout_generation.subscribe(),
-            after_revision,
             timeout,
             || self.layout_for(workspace_id, worktree_key),
-            |layout| layout.revision,
+            |layout| layout.revision == after_revision && layout.start_id == start_id,
         )
         .await
     }

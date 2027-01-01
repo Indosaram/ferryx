@@ -2831,6 +2831,7 @@ fn layout_tab(id: &str, session: &str) -> m::SharedTab {
         kind: "terminal".into(),
         label: id.into(),
         pinned: false,
+        custom_label: None,
         pane_tree: Some(m::SharedPane::leaf(format!("leaf-{id}"), session)),
     }
 }
@@ -2896,6 +2897,7 @@ fn layout_operations_route_to_the_layout_capability() {
         worktree_key: None,
         worktree_folder: None,
         base_revision: 4,
+        base_start_id: None,
         tabs: vec![layout_tab("t1", "s1")],
     };
     assert!(write.is_mutation());
@@ -2911,6 +2913,7 @@ fn layout_operations_route_to_the_layout_capability() {
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
     assert_eq!(body["workspaceId"], "ws-1");
     assert_eq!(body["baseRevision"], 4);
+    assert!(body.get("baseStartId").is_none());
     assert!(
         body.get("worktreeKey").is_none(),
         "a workspace-level write omits the key rather than sending null"
@@ -2932,6 +2935,7 @@ fn layout_operations_route_to_the_layout_capability() {
         worktree_key: Some("wt:feature-a".into()),
         worktree_folder: Some("ssh-0123456789ab".into()),
         base_revision: 1,
+        base_start_id: Some("start-1".into()),
         tabs: vec![],
     };
     let route = scoped_write.route().expect("route succeeds");
@@ -2943,6 +2947,7 @@ fn layout_operations_route_to_the_layout_capability() {
     assert_eq!(body["worktreeKey"], "wt:feature-a");
     assert_eq!(body["worktreeFolder"], "ssh-0123456789ab");
     assert_eq!(body["baseRevision"], 1);
+    assert_eq!(body["baseStartId"], "start-1");
 }
 
 #[test]
@@ -3053,6 +3058,7 @@ fn layout_operations_carry_their_contract_kind_names() {
         worktree_key: None,
         worktree_folder: None,
         base_revision: 2,
+        base_start_id: None,
         tabs: vec![],
     };
     assert_eq!(

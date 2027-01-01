@@ -7,7 +7,7 @@ use super::records::{current_id_in, is_background, named_sessions, TAB_GRACE_MS}
 use super::recovery::remove_leaves;
 use super::store::{rest_of, LayoutChange, PaneLayouts, PaneRecord, PaneState, PaneTab};
 use crate::daemon::session_service::{
-    bump_layout_generation, eviction_for, is_layout_of, store_bucket, touch_layout,
+    bump_layout_generation, eviction_for, is_layout_of, new_layout_start, store_bucket, touch_layout,
     validate_layout_tabs, DaemonSessionService, LayoutKey, MAX_SHARED_LAYOUT_TABS,
 };
 use crate::daemon::ssh_layouts::target_path;
@@ -91,6 +91,7 @@ fn owner_tab(record: &PaneRecord) -> SharedTab {
         kind: "terminal".into(),
         label: "Terminal".into(),
         pinned: false,
+        custom_label: None,
         pane_tree: Some(leaf),
         content: None,
     }
@@ -280,6 +281,7 @@ pub(super) fn join_documents(
         match position(file, &kept) {
             Some(at) => file.layouts[at].tabs.extend(rest),
             None => file.layouts.push(SharedLayout {
+                start_id: Some(new_layout_start()),
                 revision: 1,
                 tabs: rest,
                 ..SharedLayout::empty_for(&kept.0, kept.1.as_deref())
@@ -288,7 +290,13 @@ pub(super) fn join_documents(
         file.unlisted.insert(kept);
     }
     keep_one_place(file, to, &current.tabs, &mut tabs, records);
+    // A document that only changes its key stays the same one to its clients.
+    let start_id = match position(file, to) {
+        Some(_) => current.start_id.clone(),
+        None => old.start_id,
+    };
     let joined = SharedLayout {
+        start_id,
         // Later than both, so that a client of either reads it.
         revision: current.revision.max(old.revision).saturating_add(1),
         tabs,

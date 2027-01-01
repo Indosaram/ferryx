@@ -24,6 +24,7 @@ fn tab(id: &str, session: &str) -> SharedTab {
         kind: "terminal".into(),
         label: id.into(),
         pinned: false,
+        custom_label: None,
         pane_tree: Some(SharedPane::leaf(format!("leaf-{id}"), session)),
     }
 }
@@ -35,6 +36,7 @@ fn split_tab(id: &str) -> SharedTab {
         kind: "terminal".into(),
         label: id.into(),
         pinned: true,
+        custom_label: None,
         pane_tree: Some(SharedPane::Split {
             direction: SharedPaneDirection::Horizontal,
             ratio: 0.5,
@@ -116,6 +118,37 @@ async fn layout_store_drops_retired_changes_panes_instead_of_rejecting_them() {
     );
     assert_eq!(stored.tabs[1], tab("t4", "s4"));
     assert_eq!(service.layout("ws"), stored);
+}
+
+#[tokio::test]
+async fn layout_store_keeps_a_given_tab_name_that_an_older_client_leaves_out() {
+    let service = service().session_service;
+    let named = |name: Option<&str>| SharedTab {
+        custom_label: name.map(str::to_owned),
+        ..tab("t1", "s1")
+    };
+    let mut revision = 0;
+    for (sent, stored) in [
+        (Some("logs"), Some("logs")),
+        (None, Some("logs")),
+        (Some(""), Some("")),
+        (None, Some("")),
+    ] {
+        let layout = service
+            .put_layout("ws", revision, vec![named(sent), tab("t2", "s2")])
+            .await
+            .expect("publish");
+        assert_eq!(layout.tabs, [named(stored), tab("t2", "s2")]);
+        revision = layout.revision;
+    }
+    // An older client writes no such field, and a reader of its own document gets none.
+    let old = serde_json::json!({
+        "id": "t1", "kind": "terminal", "label": "t1", "pinned": false, "paneTree": null,
+    });
+    let read: SharedTab = serde_json::from_value(old).expect("an older tab");
+    assert_eq!(read.custom_label, None);
+    let written = serde_json::to_value(&read).expect("json");
+    assert_eq!(written.get("customLabel"), None);
 }
 
 // DaemonServer starts background tasks, so it needs a Tokio runtime.
@@ -251,9 +284,68 @@ fn many_layouts(count: usize) -> Vec<SharedLayout> {
             workspace_id: format!("ws-{index}"),
             worktree_key: None,
             revision: 1,
+            start_id: None,
             tabs: vec![],
         })
         .collect()
+}
+
+#[tokio::test]
+async fn layout_start_id_is_new_for_each_start_of_a_document_and_stays_until_then() {
+    let service = service().session_service;
+    assert_eq!(service.layout("ws").start_id, None);
+    let first = service.put_layout("ws", 0, vec![]).await.unwrap();
+    assert!(first.start_id.is_some());
+    assert_eq!(service.layout("ws"), first);
+    let next = service.put_layout("ws", 1, vec![]).await.unwrap();
+    assert_eq!((next.revision, &next.start_id), (2, &first.start_id));
+
+    service.forget_layout("ws").await.unwrap();
+    let again = service.put_layout("ws", 0, vec![]).await.unwrap();
+    assert!(again.start_id.is_some() && again.start_id != first.start_id);
+    // The same revision, of the document that is gone.
+    let stale = service.put_layout_for("ws", None, &first, vec![tab("t", "s")]);
+    assert_eq!(stale.await, Err(LayoutPutError::Conflict(again.clone())));
+    let known = service.put_layout_for("ws", None, &again, vec![]);
+    assert_eq!(known.await.unwrap().revision, 2);
+
+    // Dropped for lack of room, and begun again.
+    for index in 0..MAX_LAYOUT_BUCKETS {
+        let name = format!("other-{index}");
+        service.put_layout(&name, 0, vec![]).await.unwrap();
+    }
+    assert_eq!(service.layout("ws").start_id, None);
+    let third = service.put_layout("ws", 0, vec![]).await.unwrap();
+    assert!(third.start_id.is_some() && third.start_id != again.start_id);
+}
+
+#[tokio::test]
+async fn layout_start_id_is_not_given_to_a_document_an_older_daemon_started() {
+    let service = service().session_service;
+    service
+        .pane_continuity
+        .update_layouts_blocking(|file| {
+            file.layouts = many_layouts(1);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap()
+        .unwrap();
+    let next = service.put_layout("ws-0", 1, vec![]).await.unwrap();
+    assert_eq!((next.revision, next.start_id), (2, None));
+}
+
+#[tokio::test]
+async fn layout_long_poll_answers_when_its_document_begins_again_at_the_same_revision() {
+    use futures_util::FutureExt;
+    let service = service().session_service;
+    service.put_layout("ws", 0, vec![]).await.unwrap();
+    let mut waiter = Box::pin(service.wait_layout("ws", 1, Duration::from_secs(600)));
+    assert!(waiter.as_mut().now_or_never().is_none());
+    // Nothing polls the waiter between the two writes, so it never sees revision 0.
+    service.forget_layout("ws").await.unwrap();
+    let again = service.put_layout("ws", 0, vec![]).await.unwrap();
+    let heard = tokio::time::timeout(Duration::from_secs(30), waiter).await;
+    assert_eq!(heard.expect("answered"), again);
 }
 
 #[tokio::test]
@@ -850,6 +942,7 @@ fn standalone_tab(id: &str, kind: &str, url: Option<&str>, file: Option<&str>) -
         kind: kind.into(),
         label: id.into(),
         pinned: false,
+        custom_label: None,
         pane_tree: None,
     }
 }
@@ -1001,6 +1094,7 @@ fn layout_store_wire_shape_matches_the_contract() {
         kind: "terminal".into(),
         label: "shell".into(),
         pinned: false,
+        custom_label: None,
         pane_tree: Some(SharedPane::Split {
             direction: SharedPaneDirection::Vertical,
             ratio: 0.25,
@@ -1012,6 +1106,7 @@ fn layout_store_wire_shape_matches_the_contract() {
         workspace_id: "ws".into(),
         worktree_key: None,
         revision: 3,
+        start_id: None,
         tabs,
     };
     assert_eq!(
@@ -1241,6 +1336,7 @@ fn layout_documents_keep_leaf_metadata_through_the_store() {
         workspace_id: "ws".into(),
         worktree_key: Some("ext:0123456789abcdef".into()),
         revision: 1,
+        start_id: None,
         tabs: vec![tab],
     };
     let encoded = serde_json::to_vec(&document).expect("serialize");
@@ -1354,6 +1450,7 @@ async fn layout_write_in_progress_at_the_commit_barrier_reaches_the_successor() 
                 workspace_id: "ws".into(),
                 worktree_key: None,
                 revision: 1,
+                start_id: None,
                 tabs: vec![tab("t1", "s1")],
             });
             Ok::<_, std::convert::Infallible>(())
@@ -1597,6 +1694,7 @@ async fn layout_eviction_takes_the_oldest_when_every_document_has_a_live_pane() 
                     workspace_id: format!("ws-{index}"),
                     worktree_key: None,
                     revision: 1,
+                    start_id: None,
                     tabs: vec![tab("t", "live")],
                 })
                 .collect();

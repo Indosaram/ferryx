@@ -20,8 +20,8 @@ use ferryx_daemon_client::daemon::protocol::{AgentProviderSession, TerminalStart
 use ferryx_daemon_client::remote::machine_protocol::{
     validate_shared_agent_type, validate_shared_file_rel_path, validate_shared_pane_kind,
     validate_shared_provider_session, validate_shared_tab_content, CreateSessionRequest,
-    PaneMarkRead, RemoteTerminalTarget, Session, SessionDetail, Sessions, SharedLayout, SharedPane,
-    SharedTab, WorkspaceView,
+    LayoutBase, PaneMarkRead, RemoteTerminalTarget, Session, SessionDetail, Sessions, SharedLayout,
+    SharedPane, SharedTab, WorkspaceView,
 };
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_foundation::scoped_contracts::{Epoch, ScopeErrorCode};
@@ -712,7 +712,7 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
         &'a self,
         workspace_id: &'a str,
         worktree_key: Option<&'a str>,
-        base_revision: u64,
+        base: LayoutBase,
         tabs: Vec<SharedTab>,
     ) -> BoxFuture<'a, Result<SharedLayout, LayoutPutError>>;
 

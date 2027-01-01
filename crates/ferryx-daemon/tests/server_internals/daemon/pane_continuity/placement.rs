@@ -102,6 +102,7 @@ fn tab(id: &str, session_id: &str) -> SharedTab {
         kind: "terminal".into(),
         label: id.into(),
         pinned: false,
+        custom_label: None,
         pane_tree: Some(SharedPane::leaf(id, session_id)),
     }
 }
@@ -162,6 +163,7 @@ impl Daemon {
                         workspace_id: "ws".into(),
                         worktree_key: Some(format!("wt:{index}")),
                         revision,
+                        start_id: None,
                         tabs: match index {
                             0 => shown.iter().map(|id| tab(id, id)).collect(),
                             _ => vec![],
@@ -203,6 +205,7 @@ async fn an_adopted_pane_without_a_tab_gets_one_and_a_second_start_adds_none() {
     assert_eq!(first.leaves(), [placed("main", "p")]);
     assert_eq!(first.tab_of("p"), None);
     let layout = first.service.layout_for("ws", MAIN);
+    assert!(layout.start_id.is_some());
     drop(first);
 
     let second = host.start();
@@ -380,6 +383,7 @@ async fn a_pane_named_or_closed_just_before_the_daemon_writes_gets_no_leaf() {
                         workspace_id: "ws".into(),
                         worktree_key: Some("wt:side".into()),
                         revision: 1,
+                        start_id: None,
                         tabs: vec![tab("desk", "p")],
                     });
                 }
@@ -721,6 +725,7 @@ async fn an_evicted_document_places_nothing_and_a_full_store_evicts_none_for_a_t
                     workspace_id: "ws".into(),
                     worktree_key: Some(format!("wt:{index}")),
                     revision: 1,
+                    start_id: None,
                     tabs: vec![tab("t", if index == 0 { "evicted" } else { "shown" })],
                 })
                 .collect();
@@ -1052,6 +1057,7 @@ mod running {
                         workspace_id: "ws".into(),
                         worktree_key: Some(format!("wt:{index}")),
                         revision: 1,
+                        start_id: None,
                         tabs: vec![tab("t", if index == 0 { &live } else { "shown" })],
                     })
                     .collect();
@@ -1390,6 +1396,7 @@ fn walkdir(root: &Path) -> Vec<PathBuf> {
 
 fn stored(key: &str, revision: u64, tabs: Vec<SharedTab>) -> SharedLayout {
     SharedLayout {
+        start_id: None,
         workspace_id: "ws".into(),
         worktree_key: Some(key.into()),
         revision,

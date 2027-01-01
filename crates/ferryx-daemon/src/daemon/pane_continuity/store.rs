@@ -95,21 +95,20 @@ impl Default for WorkspaceViews {
     }
 }
 
-/// The long-poll of a revisioned document: answers as soon as the revision read is not
-/// `after_revision`, else after `timeout` with whatever is stored. `changes` must be subscribed
-/// before the call, so a write between a read and the park is not missed. A lower revision
-/// answers too: a forgotten or quarantined document starts again at 0.
-pub async fn wait_for_other_revision<T>(
+/// The long-poll of a revisioned document: answers as soon as `is_held` denies the one read, else
+/// after `timeout` with whatever is stored. `changes` must be subscribed before the call, so a write
+/// between a read and the park is not missed. A caller compares for equality, as a forgotten or
+/// quarantined document starts again at 0.
+pub async fn wait_while_held<T>(
     mut changes: watch::Receiver<u64>,
-    after_revision: u64,
     timeout: Duration,
     read: impl Fn() -> T,
-    revision: impl Fn(&T) -> u64,
+    is_held: impl Fn(&T) -> bool,
 ) -> T {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let current = read();
-        if revision(&current) != after_revision {
+        if !is_held(&current) {
             return current;
         }
         match tokio::time::timeout_at(deadline, changes.changed()).await {

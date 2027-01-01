@@ -22,6 +22,13 @@ describe("shared tab panes on a phone", () => {
       .toEqual([{ sessionId: "bare", label: "Build" }, { sessionId: "named", label: "vim" }]);
   });
 
+  it("put the name a person gave a tab over every pane's own, split or not", () => {
+    const tabs = [{ sessionId: "one", label: "vim" }, { sessionId: "two", label: "Terminal" }, { sessionId: "three", label: "bun test" }];
+    const logs = { label: "zsh", givenName: "~/logs" };
+    expect(arrangeBySharedLayout(tabs, [{ sessionId: "one", ...logs, split: true }, { sessionId: "two", ...logs, split: true }, { sessionId: "three", label: "zsh", givenName: "Tests" }]))
+      .toEqual([{ sessionId: "one", label: "~/logs", givenName: "~/logs" }, { sessionId: "two", label: "~/logs", givenName: "~/logs" }, { sessionId: "three", label: "Tests", givenName: "Tests" }]);
+  });
+
   it("are read again when another device changes the layout of this project", async () => {
     let tabs = [tab("one", leaf("one"))];
     const fetchLike = vi.fn(async (path: string) => ({
@@ -48,6 +55,12 @@ describe("shared tab panes on a phone", () => {
     act(() => emit(JSON.stringify({ type: "workspaceLayoutChanged", workspaceId: "ws" })));
     await waitFor(() => expect(result.current).toEqual(
       [{ sessionId: "two", label: "split", split: true }, { sessionId: "one", label: "split", split: true }]));
+
+    for (const customLabel of ["mine", ""]) {
+      tabs = [{ ...tab("one", leaf("one")), ...{ customLabel } }];
+      act(() => emit(JSON.stringify({ type: "workspaceLayoutChanged", workspaceId: "ws" })));
+      await waitFor(() => expect(result.current).toEqual([{ sessionId: "one", label: "one", ...(customLabel ? { givenName: customLabel } : {}) }]));
+    }
   });
 });
 

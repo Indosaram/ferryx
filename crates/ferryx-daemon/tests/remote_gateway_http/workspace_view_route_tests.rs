@@ -61,6 +61,7 @@ async fn workspace_view_route_read_by_one_client_reaches_the_others_long_poll() 
                 kind: "terminal".into(),
                 label: "t1".into(),
                 pinned: false,
+                custom_label: None,
                 pane_tree: Some(crate::remote::machine_protocol::SharedPane::leaf(
                     "leaf-1", "s1",
                 )),

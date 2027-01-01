@@ -10,14 +10,17 @@ import {
   toSharedLayout,
   withAnswer,
   withEdit,
+  withShown,
   type LayoutSyncMemory,
   type ListWait,
   type PublishedContent,
   type SentLayout,
   type SharedLayout,
   type SharedTab,
+  type ShownPane,
   type UnshownSharedTab,
 } from "./layoutSync";
+import { createLayoutState } from "./layout";
 import { forgetWithSnapshot } from "./workspaceSnapshotCache";
 import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
 
@@ -209,6 +212,9 @@ const EDITS: ReadonlySet<WorkspaceAction["type"]> = new Set([
   "SET_PANE_RATIO", "SET_TAB_PINNED", "SPLIT_PANE", "SWAP_PANES", "UPDATE_BROWSER_TAB",
 ]);
 
+/** Edits that come in bursts, as each step of a drag, and what a page changes by itself. They are saved with the next save. */
+const REPEATED_EDITS: ReadonlySet<WorkspaceAction["type"]> = new Set(["SET_PANE_RATIO", "UPDATE_BROWSER_TAB"]);
+
 /**
  * Call once `after` can be read. What `action` removed from or changed in a layout nobody reads, or
  * did not read yet, is applied to the stored `mine` too. A restart then tells it from what was lost or
@@ -216,9 +222,12 @@ const EDITS: ReadonlySet<WorkspaceAction["type"]> = new Set([
  */
 export function noteLayoutRemoval(action: WorkspaceAction, workspaceId: string, before: WorkspaceState, after: WorkspaceState): void {
   if (!EDITS.has(action.type)) return;
+  const isSavedNow = !REPEATED_EDITS.has(action.type);
+  const edited: string[] = [];
   for (const [worktreeKey, entry] of entries.get(workspaceId) ?? []) {
-    const from = layoutAt(before, entry);
     const to = layoutAt(after, entry);
+    // The first tab of a worktree makes its layout.
+    const from = layoutAt(before, entry) ?? (to && createLayoutState());
     const memory = currentOf(entry);
     if (!from || !to || from === to || !memory) continue;
     const order = memory.mine.map((tab) => tab.id);
@@ -230,15 +239,19 @@ export function noteLayoutRemoval(action: WorkspaceAction, workspaceId: string, 
     if (deepEqualJson(last, now)) continue;
     const mine = withEdit(memory.mine, last, now);
     if (entry.loop) {
-      // The layout on screen is saved with this in any case.
       entry.edited = { read: entry.loop.memory().mine, mine };
       entry.loop.localChanged();
     } else {
-      entry.memory = { ...memory, mine };
-      requestLayoutSave(workspaceId);
+      // The owner may have restarted a session since a loop read the layout.
+      entry.memory = { ...memory, mine, shownSince: withShown(memory.shownSince ?? [], memory.seen, last, now) };
     }
-    for (const listener of editListeners) listener({ workspaceId, worktreeKey });
+    // The layout on screen is saved with this in any case.
+    if (!isSavedNow && (!entry.loop || entry.loop.handOver)) requestLayoutSave(workspaceId);
+    edited.push(worktreeKey);
   }
+  // The app can end before any later save. A layout without a document yet is saved too.
+  if (isSavedNow && (before.layout !== after.layout || before.worktreeLayouts !== after.worktreeLayouts)) saveLayout?.(workspaceId, true);
+  for (const worktreeKey of edited) for (const listener of editListeners) listener({ workspaceId, worktreeKey });
 }
 
 const editListeners = new Set<(document: LayoutDocumentId) => void>();
@@ -256,9 +269,9 @@ export function announceLayoutEdits(workspaceId: string): void {
   }
 }
 
-let saveLayout: ((workspaceId: string) => void) | undefined;
+let saveLayout: ((workspaceId: string, isEdit?: boolean) => void) | undefined;
 
-/** `save` writes the layout of a workspace and its records soon. */
+/** `save` writes the layout of a workspace and its records soon, and an edit of a person at once. */
 export function setLayoutSaver(save: typeof saveLayout): void {
   saveLayout = save;
 }
@@ -266,6 +279,11 @@ export function setLayoutSaver(save: typeof saveLayout): void {
 /** What is known about unsent edits changed without the layout, so nothing else saves it. */
 export function requestLayoutSave(workspaceId: string): void {
   saveLayout?.(workspaceId);
+}
+
+/** The end of a burst of edits, as when a divider is let go. */
+export function saveLayoutNow(workspaceId: string): void {
+  saveLayout?.(workspaceId, true);
 }
 
 /** How many of the sessions a document named are saved; those still shown are named again when read. */
@@ -342,6 +360,10 @@ function decodeLayoutMemory(value: unknown): Pick<SavedRecord, "memory" | "workt
     mine: decodeTabs(saved.mine),
     doubted: new Set(decodeList(saved.doubted, decodeText, "doubted")),
     named: new Set(decodeList(saved.named, decodeText, "named")),
+    ...(saved.shownSince === undefined ? {} : { shownSince: decodeList(saved.shownSince, (raw): ShownPane => {
+      const [key, backendSessionId] = Array.isArray(raw) ? raw : invalid("shownSince");
+      return [decodeText(key), decodeText(backendSessionId)];
+    }, "shownSince") }),
     unshown: decodeList(saved.unshown, (raw): UnshownSharedTab => {
       const { index, tab } = raw as Record<keyof UnshownSharedTab, unknown>;
       return { index: decodeCount(index), tab: decodeTabs([tab])[0] ?? invalid("unshown") };

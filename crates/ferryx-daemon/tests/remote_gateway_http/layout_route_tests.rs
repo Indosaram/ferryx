@@ -95,6 +95,7 @@ fn tab(id: &str, session: &str) -> crate::remote::machine_protocol::SharedTab {
         kind: "terminal".into(),
         label: id.into(),
         pinned: false,
+        custom_label: None,
         pane_tree: Some(crate::remote::machine_protocol::SharedPane::leaf(
             format!("leaf-{id}"),
             session,
@@ -587,6 +588,30 @@ async fn layout_route_rejects_path_like_worktree_keys_and_file_paths() {
         .unwrap();
     assert_eq!(write.status().as_u16(), 400);
     assert_eq!(stored.layout_for("ws", Some("main")).revision, 0);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn layout_route_refuses_a_write_from_another_start_of_the_document() {
+    let fixture = fixture().await;
+    let client = Fixture::client();
+    let put = |base: u64, start: Option<String>| {
+        client
+            .put(fixture.url("/api/v1/workspace/layout"))
+            .bearer_auth(&fixture.control)
+            .json(&serde_json::json!({
+                "workspaceId": "ws", "baseRevision": base, "baseStartId": start, "tabs": [],
+            }))
+            .send()
+    };
+    let first = put(0, None).await.unwrap();
+    assert_eq!(first.status().as_u16(), 200);
+    let first: serde_json::Value = serde_json::from_str(&first.text().await.unwrap()).unwrap();
+    let start = first["layout"]["startId"].as_str().unwrap().to_owned();
+    let stale = put(1, Some("another".into())).await.unwrap();
+    assert_eq!(stale.status().as_u16(), 409);
+    let known = put(1, Some(start)).await.unwrap();
+    assert_eq!(known.status().as_u16(), 200);
     fixture.close().await;
 }
 
