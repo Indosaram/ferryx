@@ -2188,7 +2188,7 @@ export function mergeLayouts({
   const isStaying = (id: string) => staysThere.has(id) || (theirTabs.has(id) && mineTabs.has(id));
   const moved = new Set([...movedIds(orderBefore.filter(isStaying), mineOrder, (id) => (movedHere.includes(id) ? 0 : !mineTabs.has(id) ? 2 : ownMoves.has(id) ? 0 : 1))].filter((id) => !theirMoves.has(id) && mineTabs.has(id)));
   // A tab opened since has no place to compare with: one moved here goes where it is here, and one beside a moved one goes along.
-  for (const id of movedHere) if (mineTabs.has(id) && theirTabs.has(id) && !orderBefore.includes(id) && !baseTabs.has(id)) moved.add(id);
+  for (const id of movedHere) if (mineTabs.has(id) && theirTabs.has(id) && !baseTabs.has(id)) moved.add(id);
   const [forth, back] = [tabIdsOf(mine), tabIdsOf(mine).reverse()];
   for (const ids of [forth, back]) {
     ids.forEach((id, index) => {
@@ -2747,7 +2747,8 @@ export function createLayoutSyncLoop({
    *   help: the writer may have been away since an older revision.
    *   For the same reason a value there (a name, a pin, splits and ratios, the tab of a pane) counts as older
    *   only if this window knows that the one here replaced it. Of two others the document's stays. That
-   *   holds for every tab no known document led to, also when a later revision brings it back.
+   *   holds for every tab no known document led to, also when a later revision brings it back; only the
+   *   tab of a pane is judged once, as two windows would go on moving it back.
    * - If `doc` names no start, a guess: if the same daemon still runs and `doc` has a tab of the known
    *   one that a window made, its writer knew that document, and what it left out was closed. An owner makes
    *   its own tabs again by itself, so those say nothing.
