@@ -421,10 +421,13 @@ impl DaemonSessionService {
                     // Its panes may have got a tab of the daemon elsewhere meanwhile.
                     keep_each_in_one_place(file, &store.records().records)
                 } else {
-                    // A mark matters only for a document that is there, or about to be written.
-                    let layouts = &file.layouts;
-                    file.unlisted
-                        .retain(|key| layouts.iter().any(|layout| is_layout_of(layout, key)));
+                    // A mark matters only for a document that is there, that can get its panes
+                    // back, or that is about to be written.
+                    let (layouts, evicted) = (&file.layouts, &file.evicted);
+                    file.unlisted.retain(|key| {
+                        layouts.iter().any(|layout| is_layout_of(layout, key))
+                            || evicted.iter().any(|it| &it.document == key)
+                    });
                     file.unlisted.insert(document);
                     false
                 };
@@ -443,8 +446,13 @@ impl DaemonSessionService {
     /// Brings every stored document under the key of its worktree.
     pub(super) async fn settle_document_keys(&self) {
         let mut listed: HashMap<String, Option<Recorded>> = HashMap::new();
-        for layout in &self.pane_continuity.layouts().layouts {
-            let document = layout_key(&layout.workspace_id, layout.worktree_key.as_deref());
+        let layouts = self.pane_continuity.layouts();
+        let stored = layouts.layouts.iter();
+        let stored = stored.map(|it| (&it.workspace_id, &it.worktree_key));
+        let evicted = layouts.evicted.iter();
+        let evicted = evicted.map(|it| (&it.document.0, &it.document.1));
+        for (workspace_id, worktree_key) in stored.chain(evicted) {
+            let document = layout_key(workspace_id, worktree_key.as_deref());
             let Some(key) = document.1.clone().filter(|key| key != "main") else {
                 continue;
             };

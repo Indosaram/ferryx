@@ -712,13 +712,16 @@ impl DaemonSessionService {
     ) -> BTreeMap<String, Vec<String>> {
         let mut documents: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut elsewhere = Vec::new();
-        let layouts = self.pane_continuity.layouts();
+        let (layouts, records) = (self.pane_continuity.layouts(), self.pane_records.view());
         let is_seen = |key: &String| {
             let document = (workspace_id.to_owned(), Some(key.clone()));
             !layouts.unlisted.contains(&document)
         };
         for pane in panes {
-            let last_shown = self.pane_records.last_shown(&pane.session_id);
+            let last_shown = self.pane_records.last_shown(&pane.session_id).or_else(|| {
+                let evicted = layouts.evicted_with(&pane.session_id, &records)?;
+                evicted.1.clone().filter(|_| evicted.0 == workspace_id)
+            });
             match last_shown.filter(is_seen) {
                 Some(key) => documents.entry(key).or_default().push(pane.session_id),
                 None => elsewhere.push(pane),

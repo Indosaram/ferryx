@@ -746,9 +746,8 @@ async fn an_evicted_document_places_nothing_and_a_full_store_evicts_none_for_a_t
     assert_eq!(daemon.service.pane_continuity.layouts(), full);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_pane_is_back_when_its_evicted_document_is_begun_again_without_it() {
-    let host = Host::new();
+/// A full store whose first document, which showed `newest` and `older`, was evicted.
+async fn evict_first(host: &Host) -> Daemon {
     let daemon = host.start();
     let slugs = (0..MAX_LAYOUT_BUCKETS).map(|index| index.to_string());
     host.folders(slugs.chain(["new".to_owned()]));
@@ -768,6 +767,13 @@ async fn a_pane_is_back_when_its_evicted_document_is_begun_again_without_it() {
         .unwrap();
     daemon.put(Some("wt:new"), vec![tab("t", "shown")]).await;
     assert_eq!(daemon.service.layout_for("ws", Some("wt:0")).revision, 0);
+    daemon
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pane_is_back_when_its_evicted_document_is_begun_again_without_it() {
+    let host = Host::new();
+    let daemon = evict_first(&host).await;
 
     // A desktop that was away since before the newest pane writes what it still has.
     daemon.put(Some("wt:0"), vec![tab("older", "older")]).await;
@@ -782,6 +788,57 @@ async fn a_pane_is_back_when_its_evicted_document_is_begun_again_without_it() {
         of_first(),
         [leaf("wt:0", "older", "older"), placed("wt:0", "newest")]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pane_of_an_evicted_document_is_back_in_it_after_the_daemon_restarted() {
+    let host = Host::new();
+    drop(evict_first(&host).await);
+    let panes = ["newest", "older", "shown"].map(|id| host.pane(id));
+    drop(host.restart_with(&panes).await);
+    let daemon = host.restart_with(&panes).await;
+    assert!(daemon.leaves().iter().all(|leaf| leaf.2 == "shown"));
+
+    daemon.put(Some("wt:0"), vec![tab("older", "older")]).await;
+    // Longer than the longest wait between two tries.
+    pass(Duration::from_secs(11 * 60)).await;
+    let mut leaves = daemon.leaves();
+    leaves.retain(|leaf| leaf.2 != "shown");
+    assert_eq!(
+        leaves,
+        [leaf("wt:0", "older", "older"), placed("wt:0", "newest")]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_daemon_begins_an_evicted_document_again_only_for_a_worktree_that_is_there() {
+    for is_there in [true, false] {
+        let host = Host::new();
+        let daemon = evict_first(&host).await;
+        let Ok(()) = daemon
+            .service
+            .pane_continuity
+            .update_layouts_blocking(|file| {
+                file.layouts.truncate(1);
+                Ok::<_, Infallible>(())
+            })
+            .unwrap();
+        drop(daemon);
+        if !is_there {
+            let folder = host.repo.path().join(".ferryx-worktrees/ws/0");
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+        let panes = ["newest", "older", "shown"].map(|id| host.pane(id));
+        let daemon = host.restart_with(&panes).await;
+        let mut leaves = daemon.leaves();
+        leaves.retain(|leaf| leaf.2 != "shown");
+        leaves.sort();
+        let document = if is_there { "wt:0" } else { "main" };
+        assert_eq!(
+            leaves,
+            [placed(document, "newest"), placed(document, "older")]
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -15,6 +15,7 @@
 //! is kept when the header does, and the file is copied aside before those replace it.
 
 use super::generation::{stamp_generation, PendingGeneration};
+use super::records::current_id_in;
 use crate::daemon::protocol::PaneContinuityState;
 use crate::daemon::session_service::LayoutKey;
 use crate::remote::machine_protocol::{SharedLayout, SharedPane, SharedTab, WorkspaceView};
@@ -61,6 +62,17 @@ pub struct PaneLayouts {
     /// Removed projects. A window that still lists one must not write its layouts again.
     #[serde(default)]
     pub(crate) removed: BTreeSet<String>,
+    /// Documents a full store evicted, the latest last, as long as one of their panes has no tab.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) evicted: Vec<EvictedDocument>,
+}
+
+/// A window that was away can begin an evicted document again without its newest panes, and a later
+/// daemon cannot tell from a pane alone which document showed it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct EvictedDocument {
+    pub(in crate::daemon) document: LayoutKey,
+    panes: BTreeSet<String>,
 }
 
 impl Default for PaneLayouts {
@@ -72,6 +84,7 @@ impl Default for PaneLayouts {
             unlisted: BTreeSet::new(),
             unsettled_slugs: Some(BTreeSet::new()),
             removed: BTreeSet::new(),
+            evicted: Vec::new(),
         }
     }
 }
@@ -314,6 +327,52 @@ impl PaneLayouts {
             let key = (layout.workspace_id.clone(), layout.worktree_key.clone());
             key.1.is_some() && !self.unlisted.contains(&key)
         })
+    }
+
+    /// Keeps which panes `layout` showed, as it leaves a store that holds `limit` documents.
+    pub(in crate::daemon) fn note_evicted(&mut self, layout: &SharedLayout, limit: usize) {
+        let document = (layout.workspace_id.clone(), layout.worktree_key.clone());
+        let mut panes: BTreeSet<_> = leaf_sessions(layout)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if let Some(at) = self.evicted.iter().position(|it| it.document == document) {
+            panes.extend(self.evicted.remove(at).panes);
+        }
+        self.evicted.push(EvictedDocument { document, panes });
+        if self.evicted.len() > limit {
+            self.evicted.remove(0);
+        }
+    }
+
+    /// The evicted document that showed the pane, which still has no tab.
+    pub(super) fn evicted_with(
+        &self,
+        session_id: &str,
+        records: &BTreeMap<String, PaneRecord>,
+    ) -> Option<&LayoutKey> {
+        let mut evicted = self.evicted.iter().rev();
+        let shows = |id: &String| current_id_in(records, id) == session_id;
+        evicted
+            .find(|it| it.panes.iter().any(shows))
+            .map(|it| &it.document)
+    }
+
+    /// Lets go of the evicted panes that a document names again.
+    fn settle_evicted(&mut self, records: &BTreeMap<String, PaneRecord>) {
+        if self.evicted.is_empty() {
+            return;
+        }
+        let named: BTreeSet<String> = self
+            .seen_documents()
+            .flat_map(leaf_sessions)
+            .map(|id| current_id_in(records, id))
+            .collect();
+        for it in &mut self.evicted {
+            it.panes
+                .retain(|id| !named.contains(&current_id_in(records, id)));
+        }
+        self.evicted.retain(|it| !it.panes.is_empty());
     }
 }
 
@@ -680,14 +739,10 @@ pub(super) fn is_rest(key: &LayoutKey) -> bool {
 
 const REST: &str = "rest:";
 
-/// The panes that each document showed when a full store evicted it, until somebody begins it again.
-type EvictedPanes = HashMap<LayoutKey, BTreeSet<String>>;
-
 fn layout_changes(
     before: &PaneLayouts,
     after: &PaneLayouts,
     evicted: Option<&LayoutKey>,
-    evicted_panes: &mut EvictedPanes,
 ) -> Vec<LayoutChange> {
     let key = |layout: &SharedLayout| (layout.workspace_id.clone(), layout.worktree_key.clone());
     let change = |(workspace_id, worktree_key): LayoutKey, revision, dropped| LayoutChange {
@@ -712,12 +767,14 @@ fn layout_changes(
             if previous == Some(layout) {
                 return None;
             }
-            // A window that was away can begin an evicted document again without its newest panes.
-            let shown_before = evicted_panes.remove(&key(layout));
-            let was_shown = match (previous, &shown_before) {
-                (Some(previous), _) => leaf_sessions(previous),
-                (None, Some(panes)) => panes.iter().map(String::as_str).collect(),
-                (None, None) => BTreeSet::new(),
+            let was_shown = match previous {
+                Some(previous) => leaf_sessions(previous),
+                None => {
+                    let mut evicted = before.evicted.iter();
+                    let evicted = evicted.find(|it| it.document == key(layout));
+                    let panes = evicted.into_iter().flat_map(|it| &it.panes);
+                    panes.map(String::as_str).collect()
+                }
             };
             let dropped = dropped_sessions(was_shown, layout, after)
                 .into_iter()
@@ -734,15 +791,6 @@ fn layout_changes(
             .filter(|key| old.contains_key(key) && Some(key) != evicted && !is_rest(key))
             .map(|key| change(key, 0, Vec::new())),
     );
-    // The panes of a removed project end with it.
-    for change in changes.iter().filter(|change| change.revision == 0) {
-        evicted_panes
-            .retain(|(workspace_id, _), _| change.workspace_id.as_ref() != Some(workspace_id));
-    }
-    if let Some((evicted, layout)) = evicted.and_then(|key| Some((key, old.get(key)?))) {
-        let panes = leaf_sessions(layout).into_iter().map(str::to_owned);
-        evicted_panes.insert(evicted.clone(), panes.collect());
-    }
     changes
 }
 
@@ -756,8 +804,6 @@ fn layout_changes(
 pub struct PaneContinuityStore {
     layouts: Arc<Document<PaneLayouts>>,
     layout_changes: broadcast::Sender<LayoutChange>,
-    /// Not saved: a start looks for every pane without a tab anyway.
-    evicted_panes: Arc<Mutex<EvictedPanes>>,
     records: Arc<Document<PaneRecords>>,
     views: Arc<Document<WorkspaceViews>>,
     writes_closed: Arc<RwLock<bool>>,
@@ -781,7 +827,6 @@ impl PaneContinuityStore {
             )),
             // Changes that pile up past two such writes become one "read again", too.
             layout_changes: broadcast::Sender::new(2 * MAX_ANNOUNCED_DOCUMENTS),
-            evicted_panes: Arc::default(),
             records: Arc::new(Document::load(
                 directory.join(PANE_RECORDS_FILE_NAME),
                 Arc::clone(&writes_closed),
@@ -981,15 +1026,15 @@ impl PaneContinuityStore {
         &self,
         change: impl FnOnce(&mut PaneLayouts) -> Result<(R, Option<LayoutKey>), E>,
     ) -> Result<Result<R, E>, PaneStoreError> {
+        let change = |file: &mut PaneLayouts| {
+            let changed = change(file)?;
+            file.settle_evicted(&self.records().records);
+            Ok(changed)
+        };
         let updated = self
             .layouts
             .update_then(change, |before, after, (_, evicted)| {
-                let mut changes = layout_changes(
-                    before,
-                    after,
-                    evicted.as_ref(),
-                    &mut self.evicted_panes.lock(),
-                );
+                let mut changes = layout_changes(before, after, evicted.as_ref());
                 if changes.len() > MAX_ANNOUNCED_DOCUMENTS {
                     changes = vec![LayoutChange {
                         dropped: changes.into_iter().flat_map(|it| it.dropped).collect(),

@@ -284,6 +284,7 @@ fn store_as_is(
     }
     let evicted = eviction.map(|eviction| {
         let layout = file.layouts.remove(eviction.index);
+        file.note_evicted(&layout, MAX_LAYOUT_BUCKETS);
         let key = (layout.workspace_id, layout.worktree_key);
         recency.lock().remove(&key);
         key
@@ -2682,6 +2683,7 @@ impl DaemonSessionService {
                 file.layouts
                     .retain(|layout| layout.workspace_id != workspace);
                 file.unlisted.retain(|key| key.0 != workspace);
+                file.evicted.retain(|it| it.document.0 != workspace);
                 Ok::<_, std::convert::Infallible>(before != file.layouts.len())
             });
             if matches!(forgotten, Ok(Ok(true))) {
