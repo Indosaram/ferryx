@@ -2,10 +2,10 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-const listeners = new Map<string, (event: object) => void>();
+const mockListeners = new Map<string, (event: object) => void>();
 jest.mock("react-native", () => ({ NativeModules: { WebRTCModule: { dataChannelSend: () => {} } } }));
 jest.mock("react-native-webrtc/src/EventEmitter", () => ({
-  addListener: (_: unknown, name: string, listener: (event: object) => void) => listeners.set(name, listener),
+  addListener: (_: unknown, name: string, listener: (event: object) => void) => mockListeners.set(name, listener),
   removeListener: () => {},
 }));
 
@@ -18,7 +18,7 @@ test("bufferedAmount counts what was sent and not yet taken by the link", () => 
   let lows = 0;
   channel.addEventListener("bufferedamountlow", () => (lows += 1));
   const took = (amount: number) =>
-    listeners.get("dataChannelDidChangeBufferedAmount")!({ reactTag: "c", bufferedAmount: amount });
+    mockListeners.get("dataChannelDidChangeBufferedAmount")!({ reactTag: "c", bufferedAmount: amount });
   channel.send(new Uint8Array(100));
   expect(channel.bufferedAmount).toBe(100);
   took(40); // libwebrtc reports the bytes it sent, not the bytes left

@@ -32,7 +32,8 @@ test("a carrier holds sends until it is open and hands messages over in order", 
   events().close({ code: 1000, reason: "", wasClean: true });
   expect(new Uint8Array((await bytes.receive())!)).toEqual(new Uint8Array([1]));
   expect(new Uint8Array((await bytes.receive())!)).toEqual(new Uint8Array([2]));
-  expect(await bytes.receive()).toBeUndefined();
+  // The other side closed, so what follows is not a finished stream.
+  await expect(bytes.receive()).rejects.toMatchObject({ code: "UNREACHABLE" });
 });
 
 test("closing a carrier releases a waiting receive and a send that never saw it open", async () => {
