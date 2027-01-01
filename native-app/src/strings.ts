@@ -123,7 +123,7 @@ export const strings = {
     signedInAs: "Signed in as",
     noEmail: "Signed in",
     theme: "Theme",
-    themeMode: { system: "Same as the phone", light: "Light", dark: "Dark" },
+    themeMode: { system: "Automatic", light: "Light", dark: "Dark" },
     phoneAlerts: "Phone alerts",
     addMail: "Add mail account",
     buildInfo: "Build information",

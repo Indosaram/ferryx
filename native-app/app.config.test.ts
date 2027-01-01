@@ -31,6 +31,18 @@ test("the camera is for scanning codes, and nothing records sound", () => {
   expect(ios?.infoPlist?.NSCameraUsageDescription).toMatch(/scan/);
 });
 
+test("the camera plugin leaves both texts in the Info.plist; iOS ends an app that asks without one", async () => {
+  const app = config();
+  const [, options] = app.plugins?.find((plugin) => plugin[0] === "expo-camera") as [string, object];
+  const camera = jest.requireActual("expo-camera/app.plugin.js");
+  const { mods } = (camera.default ?? camera)({ ...app }, options);
+  const { modResults } = await mods.ios.infoPlist({ ...app, modRequest: {}, modResults: { ...app.ios?.infoPlist } });
+  expect(modResults).toMatchObject({
+    NSCameraUsageDescription: expect.stringMatching(/scan/),
+    NSMicrophoneUsageDescription: expect.stringMatching(/does not record/),
+  });
+});
+
 test("only the internal build has the screens for its developers", () => {
   expect(config().extra?.internal).toBe(true);
   process.env.FERRYX_APP_VARIANT = "release";

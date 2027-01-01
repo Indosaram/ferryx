@@ -3,7 +3,7 @@ import { useLayoutEffect } from "react";
 import { Alert, StyleSheet, View } from "react-native";
 
 import { strings } from "../../strings";
-import { EmptyState, ErrorNote, haptic, headerActions, List, Loading, Row, space, Text } from "../../ui";
+import { EmptyState, ErrorNote, haptic, headerActions, List, Loading, Row, Screen, space, Text } from "../../ui";
 import { useAccount, usePhoneData, useSignedIn } from "../account/AccountProvider";
 import { PlanLimitNotice } from "../account/PlanLimitNotice";
 import { canRetry, detailOf, problemOf, statusOf } from "./describe";
@@ -39,11 +39,13 @@ export function MachinesScreen({ navigation, notices }: Props) {
   if (read === "loading") return <Loading label={say.loading} />;
   if (read === "slow") {
     return (
-      <View style={styles.slow}>
-        <Loading label={say.loading} inline />
-        <ErrorNote message={say.slow} action={{ label: say.retry, onPress: () => void roster.refresh() }} />
-        <Row icon="link" title={say.details} opens onPress={() => navigation.navigate("ConnectionDetails", {})} />
-      </View>
+      <Screen>
+        <View style={styles.slow}>
+          <Loading label={say.loading} inline />
+          <ErrorNote message={say.slow} action={{ label: say.retry, onPress: () => void roster.refresh() }} />
+          <Row icon="link" title={say.details} opens onPress={() => navigation.navigate("ConnectionDetails", {})} />
+        </View>
+      </Screen>
     );
   }
   const offline = machines.length > 0 && machines.every((machine) => statusOf(machine).kind === "offline");
@@ -128,7 +130,7 @@ export function askRemove(machine: Machine, remove: (machine: Machine) => Promis
 }
 
 const styles = StyleSheet.create({
-  slow: { paddingVertical: space.xl, gap: space.m },
+  slow: { gap: space.m },
   notes: { gap: space.s },
   note: { paddingHorizontal: space.l, paddingVertical: space.s },
 });
