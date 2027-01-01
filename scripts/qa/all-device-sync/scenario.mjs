@@ -33,6 +33,8 @@ const MIXED_LIMIT_MS = 90_000;
 const REFOCUS_MS = 5_000;
 /** How long after its return a machine may still be called offline by the other. */
 const RETURN_LIMIT_MS = 25_000;
+/** An old machine waits out this much before it dials the relay again, whatever the others do. */
+const OLD_REDIAL_MS = 30_000;
 /** Sends whatever asks for the internet to a closed port; the run itself lives on 127.0.0.1. */
 const OFFLINE_ENV = Object.fromEntries(['http_proxy', 'https_proxy', 'all_proxy'].flatMap((name) => [[name, 'http://127.0.0.1:9'], [name.toUpperCase(), 'http://127.0.0.1:9']])
   .concat([['no_proxy', '127.0.0.1,localhost'], ['NO_PROXY', '127.0.0.1,localhost']]));
@@ -756,7 +758,8 @@ export async function scenario({ cluster, plan, options, report }) {
     // The limit is for a connected desktop: it counts once the project's worktrees are back.
     const restored = Date.now();
     gate.restore();
-    const online = desktopA.old ? null : desktopA.until('machine B no longer called offline', async () => !(await desktopA.callsOffline()), 2 * RETURN_LIMIT_MS)
+    const returnLimit = RETURN_LIMIT_MS + (options['old-machine'] === 'b' ? OLD_REDIAL_MS : 0);
+    const online = desktopA.old ? null : desktopA.until('machine B no longer called offline', async () => !(await desktopA.callsOffline()), 2 * returnLimit)
       .then(() => { report.returnMs = Date.now() - restored; }, (error) => { report.returnMs = null; log(error.message); });
     const projectBack = () => waitUntil(async () => {
       const row = (await desktopB2.worktrees()).find((candidate) => candidate.path === worktrees['wt:third'].path);
@@ -796,7 +799,7 @@ export async function scenario({ cluster, plan, options, report }) {
     }
     await online;
     if (!desktopA.old) log(`desktop A calls machine B online again after ${report.returnMs} ms`);
-    if (!desktopA.old && !(report.returnMs <= RETURN_LIMIT_MS && report.returnMs !== null)) report.failures.push(`step 4: desktop A calls machine B offline ${report.returnMs ?? `more than ${2 * RETURN_LIMIT_MS}`} ms after it returned`);
+    if (!desktopA.old && !(report.returnMs <= returnLimit && report.returnMs !== null)) report.failures.push(`step 4: desktop A calls machine B offline ${report.returnMs ?? `more than ${2 * returnLimit}`} ms after it returned`);
     if (desktopA.old) {
       // The name the old desktop could not give.
       await desktopB2.renameTab(renamedByA, 'named by A');
