@@ -87,6 +87,7 @@ export default function config(): ExpoConfig {
       ["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }],
       "./plugins/entitlements",
       "./plugins/predictive-back",
+      "./plugins/loopback",
       "./modules/ferryx-core/plugin.js",
       // Lets the button navigation bar take the app's theme instead of the system's.
       ["expo-navigation-bar", { enforceContrast: false }],

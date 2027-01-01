@@ -1,0 +1,158 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AppState } from "react-native";
+
+import type { LiveConnection } from "../../connection/types";
+import type { PagePoint } from "./geometry";
+import { OPENING, openStream, type Stream, type StreamState } from "./browserStream";
+import { buildPointClickParams, createRemoteInputQueue, type Driver, type DriverState, type Frame, reconcileMapRevision, type RemoteInput, useRemoteBrowserDriver } from "./reference";
+import { codeOf, keyAllowed, type Refusal, refusal, refusalOf, textFits } from "./refusals";
+
+export type OpenStream = typeof openStream;
+type Live = Pick<LiveConnection, "openSocket">;
+
+export function useBrowserStream(live: Live | null, browserId: string, open: OpenStream = openStream) {
+  const [state, setState] = useState<StreamState>(OPENING);
+  const [attempt, setAttempt] = useState(0);
+  const stream = useRef<Stream | null>(null);
+  const closed = useRef(false);
+  closed.current = state.status === "closed";
+
+  // A new connection to the computer opens the picture again by itself.
+  useEffect(() => {
+    setState(OPENING);
+    if (!live) return;
+    const mine = open(live, browserId, (next) => stream.current === mine && setState(next));
+    stream.current = mine;
+    mine.setVisible(AppState.currentState !== "background");
+    return () => {
+      stream.current = null;
+      mine.stop();
+    };
+  }, [live, browserId, open, attempt]);
+  const again = useRef(() => setAttempt((count) => count + 1)).current;
+  useEffect(() => {
+    const watch = AppState.addEventListener("change", (next) => {
+      if (next === "inactive") return;
+      stream.current?.setVisible(next === "active");
+      if (next === "active" && closed.current) again();
+    });
+    return () => watch.remove();
+  }, [again]);
+  const shown = useRef((frame: Frame) => stream.current?.shown(frame)).current;
+  return { state, shown, reconnect: again };
+}
+
+const newest = (a: string | undefined, b: string | undefined): string => {
+  if (a && b) return BigInt(a) > BigInt(b) ? a : b;
+  return a ?? b ?? "1";
+};
+
+export type Control = Readonly<{
+  driverState: DriverState;
+  supports: (command: string) => boolean;
+  refused: Refusal | null;
+  dismiss: () => void;
+  refuse: (code: string) => void;
+  claim: () => void;
+  release: () => void;
+  navigate: (url: string) => void;
+  go: (where: "back" | "forward" | "reload") => void;
+  show: () => void;
+  click: (at: PagePoint) => void;
+  scroll: (at: PagePoint, way: { deltaX: number; deltaY: number }) => void;
+  key: (key: string) => void;
+  /** Types into the field that has the focus on the page. */
+  type: (text: string) => void;
+  fill: (reference: string, text: string) => void;
+}>;
+
+/**
+ * Input to the page. The first input takes control by itself while nobody else has it; control
+ * that somebody else has, or took back, is taken only with the button.
+ */
+export function useBrowserControl(state: StreamState, browserId: string): Control {
+  const { client, frame, hello, page, subscriptionId } = state;
+  const meta = frame?.metadata;
+  const driver = useRemoteBrowserDriver({
+    client,
+    browserId,
+    subscriptionId,
+    browserInstanceId: meta?.browserInstanceId ?? hello?.browserInstanceId ?? null,
+    desktopEpoch: meta?.desktopEpoch ?? hello?.desktopEpoch ?? null,
+    documentGeneration: newest(meta?.documentGeneration, page?.documentGeneration),
+    viewportRevision: meta?.viewportRevision ?? null,
+    snapshotId: page?.snapshotId,
+    mapRevision: reconcileMapRevision(page?.mapRevision),
+  });
+  const [refused, setRefused] = useState<Refusal | null>(null);
+  const now = useRef({ driver, frame, hello });
+  now.current = { driver, frame, hello };
+
+  const calls = useMemo(() => {
+    const fail = (error: unknown) => {
+      // The notice about who has control says this already.
+      if (codeOf(error) !== "BROWSER_DRIVER_BUSY") setRefused(refusalOf(error));
+    };
+    const supports = (command: string) => now.current.hello?.supportedCommands.includes(command) ?? false;
+    const ready = async () => {
+      const { driverState, claim } = now.current.driver;
+      if (driverState === "viewing") await claim();
+      return driverState === "viewing" || driverState === "driving";
+    };
+    const queue = createRemoteInputQueue(async (input) => {
+      if (await ready()) await now.current.driver.input(input);
+    }, fail);
+    const run = (action: (driver: Driver) => Promise<unknown>) => {
+      setRefused(null);
+      queue.run(async () => ((await ready()) ? action(now.current.driver) : undefined)).catch(fail);
+    };
+    const refuse = (code: string) => setRefused(refusal(code));
+    const push = (input: RemoteInput) => {
+      if (!supports(input.command)) return refuse("INPUT_TOO_OLD");
+      queue.push(input);
+    };
+    return {
+      supports,
+      refuse,
+      dismiss: () => setRefused(null),
+      claim: () => {
+        setRefused(null);
+        now.current.driver.claim().catch(fail);
+      },
+      release: () => void now.current.driver.release().catch(fail),
+      navigate: (url: string) => run((to) => to.navigate(url)),
+      go: (where: "back" | "forward" | "reload") => run((to) => to[where]()),
+      show: () => void now.current.driver.show().catch(fail),
+      click: (at: PagePoint) => {
+        const seen = now.current.frame;
+        if (!seen) return;
+        if (!supports("click")) return refuse("INPUT_TOO_OLD");
+        run((to) => {
+          // A page that only repainted since the tap is still the page that was tapped.
+          const latest = now.current.frame;
+          const same =
+            latest?.metadata.streamId === seen.metadata.streamId &&
+            latest.metadata.documentGeneration === seen.metadata.documentGeneration &&
+            latest.metadata.viewportRevision === seen.metadata.viewportRevision;
+          return to.click(buildPointClickParams({ ...at, frame: same ? latest : seen }));
+        });
+      },
+      scroll: (at: PagePoint, way: { deltaX: number; deltaY: number }) => push({ command: "scroll", ...at, ...way }),
+      key: (key: string) => {
+        if (!keyAllowed(key)) return refuse("KEY_NOT_ALLOWED");
+        if (supports("keypress")) push({ command: "keypress", key, repeat: 1 });
+        else run((to) => to.keypress(key));
+      },
+      type: (text: string) => {
+        if (!textFits(text)) return refuse("PAYLOAD_TOO_LARGE");
+        if (supports("insertText")) push({ command: "insertText", text });
+        else run((to) => to.fill("active", text));
+      },
+      fill: (reference: string, text: string) => {
+        if (!textFits(text)) return refuse("PAYLOAD_TOO_LARGE");
+        run((to) => to.fill(reference, text));
+      },
+    };
+  }, []);
+  return { driverState: driver.driverState, refused, ...calls };
+}

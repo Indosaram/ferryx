@@ -4,11 +4,12 @@
   "private": true,
   "main": "index.ts",
   "scripts": {
+    "postinstall": "bun src/features/files/page/build.ts",
     "start": "bun --bun expo start",
     "prebuild": "bun --bun expo prebuild --clean --no-install",
     "build:android": "bash scripts/build-release.sh android",
     "build:ios-simulator": "bash scripts/build-release.sh ios-simulator",
-    "typecheck": "bun --bun tsc --noEmit && bun --bun tsc --noEmit -p modules/ferryx-core",
+    "typecheck": "bun --bun tsc --noEmit && bun --bun tsc --noEmit -p modules/ferryx-core && bun --bun tsc --noEmit -p src/features/files/page",
     "test": "bun test ./scripts ./plugins && bun --preload ./jest/bun-preload.cjs node_modules/jest/bin/jest.js && bun run test:core",
     "test:core": "bun --preload ./jest/bun-preload.cjs node_modules/jest/bin/jest.js -c jest.core.config.js",
     "check:versions": "bun --bun expo install --check"
@@ -20,12 +21,15 @@
     "@react-navigation/native-stack": "7.22.0",
     "@ubjs/core": "0.31.0-8",
     "expo": "58.1.5",
-    "expo-crypto": "58.0.9",
+    "expo-clipboard": "58.0.4",
     "expo-constants": "58.0.16",
+    "expo-crypto": "58.0.9",
+    "expo-file-system": "58.0.18",
     "expo-font": "58.0.12",
     "expo-haptics": "58.0.8",
     "expo-navigation-bar": "58.0.4",
     "expo-network": "58.0.6",
+    "expo-sharing": "58.0.25",
     "expo-splash-screen": "58.0.16",
     "expo-status-bar": "58.0.6",
     "expo-symbols": "58.0.5",
@@ -38,6 +42,7 @@
     "react-native-safe-area-context": "5.11.1",
     "react-native-screens": "4.31.0",
     "react-native-webrtc": "155.0.2",
+    "react-native-webview": "14.0.1",
     "react-native-worklets": "0.13.3",
     "uniffi-bindgen-react-native": "0.31.0-8"
   },
@@ -47,10 +52,19 @@
     "@types/jest": "30.0.0",
     "@types/node": "24.19.5",
     "@types/react": "19.3.4",
+    "highlight.js": "11.11.1",
     "jest": "30.5.2",
     "jest-expo": "58.0.18",
+    "katex": "0.16.47",
+    "pdfjs-dist": "6.5.438",
+    "rehype-katex": "7.0.1",
+    "remark-gfm": "4.0.1",
+    "remark-math": "6.0.0",
+    "remark-parse": "11.0.0",
+    "remark-rehype": "11.1.2",
     "test-renderer": "1.3.0",
-    "typescript": "6.0.3"
+    "typescript": "6.0.3",
+    "unified": "11.0.5"
   },
   "jest": {
     "preset": "jest-expo",
@@ -70,7 +84,10 @@
     "resolver": "react-native-reanimated/jest/resolver",
     "modulePaths": [
       "<rootDir>/node_modules"
-    ]
+    ],
+    "moduleNameMapper": {
+      "^react$": "<rootDir>/node_modules/react"
+    }
   },
   "patchedDependencies": {
     "react-native-webrtc@155.0.2": "patches/react-native-webrtc@155.0.2.patch"
