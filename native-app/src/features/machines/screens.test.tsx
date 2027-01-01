@@ -79,10 +79,18 @@ test("a computer that is added by its code is approved only after the question",
   expect(phone.service.approve).toHaveBeenCalledWith(expect.anything(), request, "ABCD-EFGH");
   await layOut("machines");
   expect(screen.getByTestId("joining")).toBeTruthy();
+  // The service lists it before it is connected: one row, still waiting, and no word of computers being offline.
+  jest.mocked(phone.service.computers).mockResolvedValue([computer("box", { name: "Box", online: false })]);
+  await phone.pass(5_000);
+  expect(screen.queryByTestId("joining")).toBeNull();
+  expect(screen.getAllByText("Box")).toHaveLength(1);
+  expect(screen.getByText(say.joining)).toBeTruthy();
+  expect(screen.queryByTestId("all-offline")).toBeNull();
   jest.mocked(phone.service.computers).mockResolvedValue([computer("studio"), computer("box", { name: "Box" })]);
   await phone.pass(30_000);
   expect(screen.queryByTestId("joining")).toBeNull();
   expect(screen.getByText("Box")).toBeTruthy();
+  expect(screen.queryByText(say.joining)).toBeNull();
 });
 
 test("a request that is not mine is refused", async () => {

@@ -48,7 +48,8 @@ export function MachinesScreen({ navigation, notices }: Props) {
       </Screen>
     );
   }
-  const offline = machines.length > 0 && machines.every((machine) => statusOf(machine).kind === "offline");
+  const joiningRow = joining && !machines.some(({ name }) => name === joining);
+  const offline = !joining && machines.length > 0 && machines.every((machine) => statusOf(machine).kind === "offline");
   const empty = signedIn
     ? { title: say.none, message: say.noneDetail, action: { label: say.add, onPress: () => navigation.navigate("AddComputer") } }
     : { title: say.nonePaired, message: say.nonePairedDetail };
@@ -60,7 +61,7 @@ export function MachinesScreen({ navigation, notices }: Props) {
       estimatedItemSize={76}
       refreshing={refreshing}
       onRefresh={() => void roster.refresh()}
-      renderItem={(machine) => <MachineRow machine={machine} navigation={navigation} />}
+      renderItem={(machine) => <MachineRow machine={machine} joining={machine.name === joining} navigation={navigation} />}
       header={
         <View style={styles.notes}>
           {notices.map((notice) => (
@@ -74,7 +75,7 @@ export function MachinesScreen({ navigation, notices }: Props) {
             </Text>
           ) : null}
           {/* Takes the place its row will have, so that nothing moves when it comes. */}
-          {joining ? <Row testID="joining" icon="computer" title={joining} detail={say.joining} status={{ kind: "working", label: say.status.connecting }} /> : null}
+          {joiningRow ? <Row testID="joining" icon="computer" title={joining} detail={say.joining} status={{ kind: "working", label: say.status.connecting }} /> : null}
         </View>
       }
       empty={failed || joining ? undefined : <EmptyState {...empty} />}
@@ -82,7 +83,7 @@ export function MachinesScreen({ navigation, notices }: Props) {
   );
 }
 
-function MachineRow({ machine, navigation }: { machine: Machine; navigation: Navigate }) {
+function MachineRow({ machine, joining, navigation }: { machine: Machine; joining: boolean; navigation: Navigate }) {
   const roster = useRoster();
   const say = strings.machines;
   const retry = () => {
@@ -90,15 +91,17 @@ function MachineRow({ machine, navigation }: { machine: Machine; navigation: Nav
     roster.retry(machine.key);
   };
   const failing = canRetry(machine);
+  const status = statusOf(machine);
+  const coming = joining && status.kind === "offline";
   return (
     <View>
       <Row
         testID={`machine-${machine.key}`}
         icon="computer"
         title={machine.name}
-        detail={detailOf(machine)}
+        detail={coming ? say.joining : detailOf(machine)}
         value={machine.lastUsed ? say.lastUsed : undefined}
-        status={statusOf(machine)}
+        status={coming ? { kind: "working", label: say.status.connecting } : status}
         opens
         onPress={() => navigation.navigate("Machine", { machine: machine.key })}
         menu={[
