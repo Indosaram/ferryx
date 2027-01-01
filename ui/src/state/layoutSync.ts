@@ -2012,7 +2012,8 @@ export function mergeLayouts({
     ? replaced.flatMap(([id, name, value]) => (id === tabId && name === field ? [value] : [])) : []);
   const placedHere = sessionsOf([...mineLeaves].flatMap(([key, leaf]) => (isOwnerPlaced(key, leaf) ? [] : [leaf])));
   const movedOn = new Set(theirs.flatMap((tab) => {
-    const left = replacedIn(tab.id, "place");
+    // Only at once: two windows that each know of another move would take the pane from each other for good.
+    const left = isBegunAgain ? replacedIn(tab.id, "place") : [];
     return paneLeaves(tab.paneTree).filter((leaf) => left.includes(leaf.leafId) && placedHere.has(sessionOf(leaf))).map((leaf) => paneKey(tab.id, leaf.leafId));
   }));
   const staying = new Map([...theirLeaves]

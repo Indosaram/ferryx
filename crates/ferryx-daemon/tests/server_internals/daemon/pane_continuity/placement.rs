@@ -790,7 +790,11 @@ async fn a_pane_that_ended_for_good_is_not_brought_into_another_document() {
     let daemon = host.start();
     let panes = ["closed", "exited", "crashed"].map(|id| host.pane(id));
     daemon.service.pane_records.adopt(panes.into()).await;
-    let all = || ["closed", "exited", "crashed"].map(|id| tab(id, id)).to_vec();
+    let all = || {
+        ["closed", "exited", "crashed"]
+            .map(|id| tab(id, id))
+            .to_vec()
+    };
     daemon.put(MAIN, all()).await;
     for (id, state, exit_code) in [
         ("closed", PaneState::Closed, None),

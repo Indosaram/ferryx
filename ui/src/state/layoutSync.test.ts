@@ -1371,6 +1371,13 @@ describe("a document begun again by a window that was away", () => {
     expect(await afterwards(at(0.5), moved, at(0.5))).toEqual(moved);
   });
 
+  it("leaves a pane where a later revision has it, so that two windows do not take it from each other", async () => {
+    const [first, moved] = [at(0.5), [paneTab("a"), paneTab("c", pane("b"))]];
+    const begun = [paneTab("c", pane("b"))];
+    const next = [...begun.slice(1), paneTab("a", split(pane("a"), pane("b")))];
+    expect(await afterwards(first, moved, begun, next)).toEqual(next);
+  });
+
   it("gets the name of a tab back that only a later revision brings", async () => {
     const named = (customLabel: string) => ({ ...paneTab("a"), customLabel });
     expect(await afterwards([named("old"), web("w")], [named("new"), web("w")], [web("w")], [web("w"), named("old")]))

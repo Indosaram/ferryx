@@ -736,7 +736,8 @@ fn layout_changes(
     );
     // The panes of a removed project end with it.
     for change in changes.iter().filter(|change| change.revision == 0) {
-        evicted_panes.retain(|(workspace_id, _), _| change.workspace_id.as_ref() != Some(workspace_id));
+        evicted_panes
+            .retain(|(workspace_id, _), _| change.workspace_id.as_ref() != Some(workspace_id));
     }
     if let Some((evicted, layout)) = evicted.and_then(|key| Some((key, old.get(key)?))) {
         let panes = leaf_sessions(layout).into_iter().map(str::to_owned);
