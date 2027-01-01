@@ -1341,17 +1341,20 @@ export function NativeTerminalPane({
 
   // One request per visit to the top: output at the top reports a new scrollbar every time.
   const nearHistoryTopRef = useRef(false);
+  const requestOlderHistory = useCallback((sessionId: string) => {
+    nearHistoryTopRef.current = true;
+    loadPairedHistory(sessionId).catch((error: unknown) => {
+      // The next visit to the top asks again.
+      console.warn("Older terminal history could not be requested", error);
+    });
+  }, []);
   const requestHistoryNearTop = useCallback((metrics: NativeTerminalScrollbarPayload) => {
     const scrolledUp = metrics.offset + metrics.len < metrics.total;
     const nearTop = scrolledUp && metrics.offset <= metrics.len * 2;
     const arrived = nearTop && !nearHistoryTopRef.current;
     nearHistoryTopRef.current = nearTop;
-    if (!arrived) return;
-    loadPairedHistory(metrics.sessionId).catch((error: unknown) => {
-      // The next visit to the top asks again.
-      console.warn("Older terminal history could not be requested", error);
-    });
-  }, []);
+    if (arrived) requestOlderHistory(metrics.sessionId);
+  }, [requestOlderHistory]);
 
   const updateScrollbar = useCallback((metrics: NativeTerminalScrollbarPayload | undefined) => {
     if (!metrics) return;
@@ -5132,6 +5135,11 @@ export function NativeTerminalPane({
         // rows rather than wrapping or replaying them on a later wheel event.
         const rows = Math.max(-32768, Math.min(32767, deltaRows));
         if (rows === 0) return;
+        // Content that fits on one screen cannot scroll, so its top is asked for by the wheel alone.
+        // A program that takes the wheel gets it instead.
+        const shown = scrollbarRef.current;
+        if (rows < 0 && shown && shown.total <= shown.len && !nearHistoryTopRef.current &&
+            !isSessionMouseTrackingEnabled(targetSessionId)) requestOlderHistory(targetSessionId);
         const generation = isRemoteWorkspaceId(session?.workspaceId) ? session?.remoteGeneration ?? null : null;
         const modifiers = {
           shift: event.shiftKey,

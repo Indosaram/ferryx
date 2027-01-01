@@ -1259,6 +1259,46 @@ async fn machine_grid_rejects_historical_invalid_geometry_segments() {
     fixture.stop().await;
 }
 
+/// The owner renders what ran at several sizes: a redraw made for a narrower device would erase the
+/// output above it in the client's terminal.
+#[tokio::test]
+async fn a_raw_replay_of_several_sizes_is_rendered_by_the_owner() {
+    let fixture = MachineTestFixture::new().await;
+    let hub = fixture.owner.terminal_service().output_hub();
+    let redraw = b"\x1b[A\x1b[K";
+    for (cols, bytes) in [
+        (62, b"\r\nabove\r\n\r\n".as_slice()),
+        (45, redraw),
+        (62, b"below"),
+    ] {
+        hub.record_resize(&fixture.session_id, cols, 24)
+            .expect("record resize");
+        hub.publish(&fixture.session_id, bytes.to_vec())
+            .expect("publish");
+    }
+    let path = format!(
+        "/api/v1/terminal/{}?daemonEpoch={}",
+        fixture.session_id, fixture.epoch
+    );
+    let mut socket = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    read_attached_frame(&mut socket).await;
+    let replay = tokio::time::timeout(DEADLINE, async {
+        loop {
+            match socket.next().await.expect("open").expect("message") {
+                Message::Binary(bytes) => return bytes,
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("bounded replay");
+    let holds = |part: &[u8]| replay.windows(part.len()).any(|bytes| bytes == part);
+    assert!(holds(b"above") && holds(b"below"));
+    assert!(!holds(redraw));
+    let _ = socket.close(None).await;
+    fixture.stop().await;
+}
+
 #[tokio::test]
 async fn machine_output_history_ranges_charged_within_budget() {
     let hub = TerminalOutputHub::new(1024);

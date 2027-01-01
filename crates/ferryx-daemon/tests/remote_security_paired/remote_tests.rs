@@ -1717,7 +1717,8 @@ async fn recovery_consistency_grid_socket_replay_gap_recovers_retained_snapshot_
         session_id: session_id.clone(),
         tx: tx.clone(),
         snapshot_history: format!("{marker}\r\n").into_bytes(),
-        snapshot_sequence: 10,
+        snapshot_start: 1.into(),
+        snapshot_sequence: 10.into(),
     });
     let state = Arc::new(RemoteGatewayState::new_with_backend(
         backend,
@@ -1792,7 +1793,8 @@ struct GapChunkTestBackend {
     session_id: String,
     tx: tokio::sync::broadcast::Sender<crate::terminal::output_hub::OutputChunk>,
     snapshot_history: Vec<u8>,
-    snapshot_sequence: u64,
+    snapshot_start: std::sync::atomic::AtomicU64,
+    snapshot_sequence: std::sync::atomic::AtomicU64,
 }
 
 fn backend_test_send_gap(
@@ -1853,17 +1855,23 @@ impl RemoteSessionBackend for GapChunkTestBackend {
         _session_id: &'a str,
         _after_sequence: Option<u64>,
     ) -> futures_util::future::BoxFuture<'a, Result<SessionAttachment, String>> {
+        let start = self
+            .snapshot_start
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let end = self
+            .snapshot_sequence
+            .load(std::sync::atomic::Ordering::SeqCst);
         let attachment = SessionAttachment {
             snapshot: crate::terminal::output_hub::AttachmentSnapshot {
                 session_id: self.session_id.clone(),
-                history_start_sequence: Some(1),
-                history_end_sequence: Some(self.snapshot_sequence),
+                history_start_sequence: Some(start),
+                history_end_sequence: Some(end),
                 history: self.snapshot_history.clone(),
                 history_segments: Vec::new(),
                 history_incomplete: false,
                 gap: Some(crate::terminal::output_hub::ReplayGap {
                     requested_after_sequence: 1,
-                    available_from_sequence: self.snapshot_sequence + 1,
+                    available_from_sequence: end + 1,
                 }),
             },
             receiver: self.tx.subscribe(),
@@ -1903,7 +1911,8 @@ async fn recovery_consistency_grid_socket_non_empty_gap_chunk_covered_by_snapsho
         session_id: session_id.clone(),
         tx: tx.clone(),
         snapshot_history: b"NON_DUPLICATE_TEXT\r\n".to_vec(),
-        snapshot_sequence: 10,
+        snapshot_start: 1.into(),
+        snapshot_sequence: 10.into(),
     });
 
     let state = Arc::new(RemoteGatewayState::new_with_backend(
@@ -1972,6 +1981,91 @@ async fn recovery_consistency_grid_socket_non_empty_gap_chunk_covered_by_snapsho
     );
 
     handle.stop();
+}
+
+/// A phone whose stream is started over says so, unless the retained output continues what it showed.
+#[tokio::test]
+async fn a_grid_started_over_says_when_output_is_missing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let notice = crate::terminal::screen_mirror::GAP_SEAM_TEXT;
+    for (start, lagged) in [
+        (30, false),
+        (45, false),
+        (30, true),
+        (11, false),
+        (11, true),
+    ] {
+        // One subscriber slower than this falls behind: nothing else runs while the test sends.
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let session_id = "test-gap-notice".to_string();
+        let backend = Arc::new(GapChunkTestBackend {
+            session_id: session_id.clone(),
+            tx: tx.clone(),
+            // An owner that repaints the screen starts with a reset and at the top.
+            snapshot_history: b"\x1bc\x1b[HOLDEST\r\nOLDER\r\nRETAINED\r\n".to_vec(),
+            snapshot_start: 1.into(),
+            snapshot_sequence: 10.into(),
+        });
+        let state = Arc::new(RemoteGatewayState::new_with_backend(
+            Arc::clone(&backend) as Arc<dyn RemoteSessionBackend>,
+            crate::worktree::WorkspaceRegistry::new(),
+        ));
+        *state.config.write() = RemoteGatewayConfig {
+            mode: RemoteNetworkMode::LocalNetwork,
+            port: 0,
+            allow_control: true,
+            relay_url: None,
+        };
+        state.set_active_selection(RemoteActiveDesktopSelection {
+            session_id: Some(session_id.clone()),
+            ..Default::default()
+        });
+        let pairing_code = state
+            .auth_manager
+            .issue_mirror_test_grant(DevicePermission::Control);
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pairing_code, "GridSocketTest")
+            .expect("pair client");
+        let (handle, addr) = start_remote_server(state).await.expect("start server");
+        let path = format!("/api/v1/terminal/{session_id}?render=grid");
+        let opened = open_ws_stream(addr, &path, Some(&token));
+        let mut stream = tokio::time::timeout(std::time::Duration::from_secs(2), opened)
+            .await
+            .expect("timed out opening grid websocket");
+        let initial = render_frame_text(&read_grid_text_frame(&mut stream).await);
+        assert!(!initial.contains(notice), "{initial}");
+
+        backend.snapshot_start.store(start, SeqCst);
+        backend.snapshot_sequence.store(50, SeqCst);
+        if lagged {
+            for sequence in 11..=50 {
+                backend_test_send_output(&tx, sequence, b"x".to_vec());
+            }
+        } else {
+            backend_test_send_gap(&tx, 40);
+        }
+        let mut shown = render_frame_text(&read_grid_text_frame(&mut stream).await);
+        if start > 40 {
+            // Everything retained came after the gap: the empty grid is sent first.
+            shown = render_frame_text(&read_grid_text_frame(&mut stream).await);
+        }
+        assert!(shown.contains("RETAINED"), "{shown}");
+        // What a person sees who scrolls up.
+        let scroll = br#"{"type":"scroll","rows":-5}"#;
+        let masked = [&[0x81, 0x80 | scroll.len() as u8, 0, 0, 0, 0][..], scroll].concat();
+        tokio::io::AsyncWriteExt::write_all(&mut stream, &masked)
+            .await
+            .expect("scroll up");
+        let above = render_frame_text(&read_grid_text_frame(&mut stream).await);
+        assert!(above.contains("RETAINED"), "{above}");
+        assert_eq!(
+            above.contains(notice),
+            start > 11,
+            "from {start}, lagged {lagged}: {above}"
+        );
+        handle.stop();
+    }
 }
 
 #[tokio::test]

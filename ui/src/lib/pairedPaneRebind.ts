@@ -18,8 +18,8 @@ import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } fro
 import { isPairedProxySessionId, isPairedWorkspaceId, resolvePairedStartup } from "./remoteProject";
 import { coalesceListCalls } from "./sshRecovery";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
-import { describeTerminal, pairedTerminalReattach, replacementSessionId, toIpcError } from "./tauri";
-import type { OwnerSessionRef, PaneContinuity, TerminalSession } from "./types";
+import { describeTerminal, getTerminalRemoteStatus, pairedTerminalReattach, replacementSessionId, toIpcError } from "./tauri";
+import type { OwnerSessionRef, PairedSessionStatus, PaneContinuity, TerminalRemoteStatus, TerminalSession } from "./types";
 
 export type PairedOwnerAdapter = Pick<PairedDaemonProjectAdapter, "context" | "capabilities" | "sessions" | "session">;
 
@@ -146,6 +146,63 @@ export async function adoptOwnerSession(
   return row?.running ? { ...(await attachOwnerSession(owner, row)), row } : null;
 }
 
+/** A pane whose machine refuses to attach it here, for example while another device controls it. */
+export function refusedPane(session: TerminalSession, reason: string, failure: TerminalRemoteStatus["failure"]): TerminalSession {
+  return {
+    ...session,
+    recoveryState: { phase: "blocked", reason },
+    backendUnavailableReason: reason,
+    remoteConnectionState: "disconnected",
+    reconnectLifecycle: "failed",
+    remoteFailure: failure,
+  };
+}
+
+const REFUSAL_RETRY_MIN_MS = 250;
+const REFUSAL_RETRY_MAX_MS = 10_000;
+/** A daemon that answers with an error may have lost the proxy for good. */
+const REFUSAL_ERROR_RETRY_MAX_MS = 5 * 60_000;
+
+/**
+ * Marks a pane that was just given its proxy when another device controls it: the refusal may have
+ * been announced before the pane had the proxy, or before this window listened, and is not announced
+ * again. The proxy is asked until its machine has answered it or an announcement reached the pane.
+ */
+export async function showRefusal(
+  context: PairedPaneContext, workspaceId: string, sessionId: string, retryMs = REFUSAL_RETRY_MIN_MS,
+): Promise<void> {
+  const given = context.getState(workspaceId)?.sessions[sessionId];
+  if (!given?.backendSessionId) return;
+  const { backendSessionId } = given;
+  let paired: PairedSessionStatus | null | undefined;
+  let isAnswered = false;
+  let retryMaxMs = REFUSAL_RETRY_MAX_MS;
+  try {
+    ({ paired } = await getTerminalRemoteStatus(backendSessionId));
+    isAnswered = paired?.state !== "reconnecting";
+  } catch (error) {
+    retryMaxMs = REFUSAL_ERROR_RETRY_MAX_MS;
+    console.warn("Could not read who controls a pane:", error);
+  }
+  const state = context.getState(workspaceId);
+  const session = state?.sessions[sessionId];
+  if (!state || !session || session.backendSessionId !== backendSessionId || session.recoveryState) return;
+  const isAnnounced = session.remoteConnectionState !== given.remoteConnectionState || session.remoteGeneration !== given.remoteGeneration;
+  if (!isAnswered) {
+    if (isAnnounced) return;
+    await new Promise((resolve) => setTimeout(resolve, retryMs));
+    if (context.getState(workspaceId)?.sessions[sessionId]?.backendSessionId !== backendSessionId) return;
+    return showRefusal(context, workspaceId, sessionId, Math.min(retryMs * 2, retryMaxMs));
+  }
+  const failure = paired?.state === "disconnected" ? paired.failure : null;
+  if (failure?.message !== "CONTROL_CONFLICT") return;
+  // An announcement since then may be newer than this answer, or older: it is asked again.
+  if (isAnnounced) return showRefusal(context, workspaceId, sessionId);
+  context.dispatch(workspaceId, { type: "RESTORE_WORKSPACE", state: {
+    ...state, sessions: { ...state.sessions, [sessionId]: refusedPane(session, failure.message, failure) },
+  } });
+}
+
 /**
  * Binds the existing frontend session to the owner's session in `row`. The pane stays mounted and
  * its output sequence starts over; a pane that moved on meanwhile is left alone.
@@ -176,6 +233,7 @@ export async function followOwnerSession(
     ...(!plainShell && row.agentType ? { agentType: row.agentType } : {}),
     ...(!plainShell && providerSession ? { providerSession } : {}),
   });
+  void showRefusal(context, workspaceId, pane.sessionId);
   return true;
 }
 

@@ -1,4 +1,4 @@
-import { hasRemoteWorkspaceHeader } from "./testOpenTerminal";
+import { hasRemoteWorkspaceHeader, openRemoteTerminalView } from "./testOpenTerminal";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -12,6 +12,7 @@ import * as accountAttachModule from "./accountAttach";
 import { MACHINE_EVENTS_HIDDEN_GRACE_MS } from "./home/machineSupervisorSources";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { deviceDiagnosticsRing } from "../lib/deviceDiagnostics";
+import { TAKEOVER_PRESS_LIFETIME_MS } from "../lib/takeoverPresses";
 
 const MACHINE = "2773ab38-d556-4a81-ae49-18a3b0fb83af";
 const WS = "project-2a54aface19a497491abc9ed791fd65d";
@@ -70,6 +71,32 @@ function makeTunnel(): FakeTunnel {
     tunnel.isClosed ? Promise.reject(new Error("STREAM_CLOSED: transport has been closed")) : Promise.resolve(new MockSocket(path)),
   );
   return tunnel;
+}
+
+/** Signs in to an account with one computer, reached through what `openTunnel` gives. */
+function signInTo(openTunnel: () => FakeTunnel) {
+  storeAccountSessionToken("test-account-session-token-xyz", window.location.origin);
+  globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.endsWith("/api/account/v1/machines")) {
+      return Promise.resolve(new Response(JSON.stringify([{ machineId: MACHINE, machineRecordId: "rec-1", publicKey: "pub-1", attachPublicKey: "attach-pub", relayOrigin: "https://relay.example.com", displayName: "omarchy", platform: "linux", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() }]), { status: 200 }));
+    }
+    if (url.includes("/grants")) {
+      return Promise.resolve(new Response(JSON.stringify({ grantId: "grant-1", pairingToken: "grant-pairing-token", relayOrigin: "https://relay.example.com", machineAttachPublicKey: "attach-pub" }), { status: 200 }));
+    }
+    if (url.endsWith("/api/v1/attach/session")) {
+      return Promise.resolve(new Response(JSON.stringify({ sessionId: "sess-alloc" }), { status: 200 }));
+    }
+    return Promise.resolve(new Response("Not Found", { status: 404 }));
+  });
+  vi.spyOn(attachTunnelModule, "openAccountTunnel").mockImplementation(async () => {
+    const tunnel = openTunnel();
+    return { transport: tunnel as never, close: () => tunnel.close() };
+  });
+  vi.spyOn(accountAttachModule, "getOrCreateAttachKey").mockResolvedValue({
+    publicKey: "phone-initiator-pub-key-base64",
+    privateKey: "phone-initiator-priv-key-base64",
+  });
 }
 
 describe("RemoteApp account tunnel resume", () => {
@@ -137,6 +164,207 @@ describe("RemoteApp account tunnel resume", () => {
       expect(fresh.some((tunnel) => !tunnel.isClosed)).toBe(true);
     });
     expect(screen.queryByText(/STREAM_CLOSED/)).toBeNull();
+  });
+
+  it.each([
+    ["at once", 0, true, null],
+    ["long after it was opened", TAKEOVER_PRESS_LIFETIME_MS, false, null],
+    ["as the connection breaks", 0, true, 0],
+    ["as the connection breaks and somebody takes it meanwhile", 0, false, 4],
+    ["as its request gets no answer for two minutes", 0, false, 0, 120_000],
+  ])("names the phone as the opener of a first shell started before the host's capabilities are known, and its terminal shown %s", async (_when, waitedMs, takes, takenMeanwhile, silentMs = 0) => {
+    const created: Record<string, unknown>[] = [];
+    const tunnel = makeTunnel();
+    const answer = tunnel.fetchLike.getMockImplementation()!;
+    let isPicked = false;
+    tunnel.fetchLike.mockImplementation((path: string, init?: { method?: string; body?: string }) => {
+      // Nothing read before the person picks the project answers, as on a phone that just connected.
+      if (path === "/api/v1/capabilities") {
+        return isPicked
+          ? Promise.resolve(body({ daemonEpoch: "1", capabilities: ["sessionOpenerV1"] }))
+          : Promise.resolve({ status: 503, headers: {}, body: new Uint8Array(0) });
+      }
+      if (path === "/api/v1/sessions") {
+        if (init?.method !== "POST") return Promise.resolve(body({ revision: "1", completeness: "complete", sessions: [] }));
+        created.push(JSON.parse(init.body!));
+        return Promise.resolve({ ...body({ workspaceId: WS, worktree: null, target: { machineId: MACHINE, sessionId: "first", daemonEpoch: "1" }, running: true, title: "main" }), status: 201 });
+      }
+      return answer(path, init);
+    });
+    storeAccountSessionToken("test-account-session-token-xyz", window.location.origin);
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/account/v1/machines")) {
+        return Promise.resolve(new Response(JSON.stringify([{ machineId: MACHINE, machineRecordId: "rec-1", publicKey: "pub-1", attachPublicKey: "attach-pub", relayOrigin: "https://relay.example.com", displayName: "omarchy", platform: "linux", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() }]), { status: 200 }));
+      }
+      if (url.includes("/grants")) {
+        return Promise.resolve(new Response(JSON.stringify({ grantId: "grant-1", pairingToken: "grant-pairing-token", relayOrigin: "https://relay.example.com", machineAttachPublicKey: "attach-pub" }), { status: 200 }));
+      }
+      if (url.endsWith("/api/v1/attach/session")) {
+        return Promise.resolve(new Response(JSON.stringify({ sessionId: "sess-alloc" }), { status: 200 }));
+      }
+      return Promise.resolve(new Response("Not Found", { status: 404 }));
+    });
+    const opened: { isClosed: boolean }[] = [];
+    vi.spyOn(attachTunnelModule, "openAccountTunnel").mockImplementation(async () => {
+      const transport = {
+        ...tunnel,
+        isClosed: false,
+        openWebSocket: (path: string) => transport.isClosed
+          ? Promise.reject(new TunnelError("STREAM_CLOSED", "transport has been closed"))
+          : tunnel.openWebSocket(path),
+        close: () => { transport.isClosed = true; },
+      };
+      opened.push(transport);
+      return { transport: transport as never, close: () => transport.close() };
+    });
+    vi.spyOn(accountAttachModule, "getOrCreateAttachKey").mockResolvedValue({
+      publicKey: "phone-initiator-pub-key-base64",
+      privateKey: "phone-initiator-priv-key-base64",
+    });
+
+    render(<RemoteApp />);
+    const picker = await openWorkspacePicker();
+    const row = await waitFor(() => requireSidebarRow(WS, null, picker));
+    isPicked = true;
+    await act(async () => { fireEvent.click(row); });
+
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0]).toMatchObject({ startup: { kind: "shell" }, opener: "viewer" });
+
+    // A desktop that shows the new tab may have attached to it first: the person who opened it gets it, once.
+    const answered: string[] = [];
+    let isBroken = false;
+    let brokenTerminal: HTMLElement | null = null;
+    let now = 0;
+    tunnel.openWebSocket.mockImplementation(async (path: string) => {
+      if (path.startsWith("/api/v1/terminal/first")) {
+        if (takenMeanwhile !== null && !isBroken) {
+          isBroken = true;
+          brokenTerminal = screen.getByTestId("remote-terminal-grid");
+          if (silentMs > 0) throw new TunnelError("TIMEOUT", "no answer");
+          for (const transport of opened) transport.isClosed = true;
+        }
+        // Nothing gets through before the page has another connection, which draws the terminal anew.
+        if (silentMs === 0 && brokenTerminal?.isConnected) throw new TunnelError("STREAM_CLOSED", "transport has been closed");
+        answered.push(path);
+        if (takenMeanwhile !== null && !path.includes("takeover=1")) {
+          throw new TunnelError("CONTROL_CONFLICT", "refused", 409, "Studio", true, takenMeanwhile);
+        }
+      }
+      return new MockSocket(path);
+    });
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    now = Date.now() + waitedMs;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    await act(async () => { openRemoteTerminalView(); });
+    const dials = () => tunnel.openWebSocket.mock.calls.map(([path]) => String(path)).filter((path) => path.startsWith("/api/v1/terminal/first"));
+    await waitFor(() => expect(dials()).not.toHaveLength(0));
+    // Becoming visible, the page replaces a broken connection at once.
+    if (takenMeanwhile !== null && silentMs === 0) await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    // The minute ends while nothing draws the page again.
+    if (silentMs > 0) {
+      await waitFor(() => expect(isBroken).toBe(true));
+      await act(async () => {});
+      now += silentMs;
+    }
+    await waitFor(() => expect(answered).not.toHaveLength(0));
+    if (takes) await waitFor(() => expect(answered.some((path) => path.includes("takeover=1"))).toBe(true));
+    else if (takenMeanwhile !== null) await screen.findByTestId("remote-terminal-takeover");
+    // Whether the lost takeover was carried out is not known, so the phone asks before it repeats it.
+    // A plain request displaces nobody, so the page may send more of them as it replaces the connection.
+    expect(answered[0].includes("takeover=1")).toBe(takes && takenMeanwhile === null);
+    expect(answered.filter((path) => path.includes("takeover=1"))).toHaveLength(takes ? 1 : 0);
+  });
+
+  it("opens a first shell before the phone gives up on it when the host never says what it supports", async () => {
+    const created: Record<string, unknown>[] = [];
+    let isPicked = false;
+    const openTunnel = () => {
+      const tunnel = makeTunnel();
+      const answer = tunnel.fetchLike.getMockImplementation()!;
+      let isHeldUp = false;
+      tunnel.fetchLike.mockImplementation((path: string, init?: { method?: string; body?: string; signal?: AbortSignal }) => {
+        if (path === "/api/v1/capabilities" && !isPicked) return Promise.resolve({ status: 503, headers: {}, body: new Uint8Array(0) });
+        // A tunnel answers in order: an aborted request ends for its caller, and still holds up the next.
+        if (path === "/api/v1/capabilities") isHeldUp = true;
+        if (isHeldUp) {
+          return new Promise((_, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new Error("HTTP_ABORTED")), { once: true });
+          });
+        }
+        if (path === "/api/v1/sessions") {
+          if (init?.method !== "POST") return Promise.resolve(body({ revision: "1", completeness: "complete", sessions: [] }));
+          created.push(JSON.parse(init.body!));
+          return Promise.resolve({ ...body({ workspaceId: WS, worktree: null, target: { machineId: MACHINE, sessionId: "first", daemonEpoch: "1" }, running: true, title: "main" }), status: 201 });
+        }
+        return answer(path, init);
+      });
+      return tunnel;
+    };
+    signInTo(openTunnel);
+
+    render(<RemoteApp />);
+    const picker = await openWorkspacePicker();
+    const row = await waitFor(() => requireSidebarRow(WS, null, picker));
+    isPicked = true;
+    vi.useFakeTimers();
+    await act(async () => { fireEvent.click(row); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+
+    // As an older host is asked, and once.
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ startup: { kind: "shell" } });
+    expect(created[0]).not.toHaveProperty("opener");
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(screen.queryByText(/didn't confirm/)).toBeNull();
+    expect(created).toHaveLength(1);
+  });
+
+  it("opens a first shell when the page reads the empty worktree while the host is still being asked", async () => {
+    const created: Record<string, unknown>[] = [];
+    const reads: string[] = [];
+    let isPicked = false;
+    let isListening = false;
+    let answerCapabilities = () => {};
+    signInTo(() => {
+      const tunnel = makeTunnel();
+      const answer = tunnel.fetchLike.getMockImplementation()!;
+      tunnel.openWebSocket.mockImplementation(async (path: string) => {
+        if (isPicked && path === "/api/v1/events") isListening = true;
+        return new MockSocket(path);
+      });
+      tunnel.fetchLike.mockImplementation((path: string, init?: { method?: string; body?: string }) => {
+        if (isListening) reads.push(path);
+        if (path === "/api/v1/capabilities") {
+          if (!isPicked) return Promise.resolve({ status: 503, headers: {}, body: new Uint8Array(0) });
+          return new Promise((resolve) => {
+            const waiting = answerCapabilities;
+            answerCapabilities = () => { waiting(); resolve(body({ daemonEpoch: "1", capabilities: ["sessionOpenerV1"] })); };
+          });
+        }
+        if (path === "/api/v1/sessions") {
+          if (init?.method !== "POST") return Promise.resolve(body({ revision: "1", completeness: "complete", sessions: [] }));
+          created.push(JSON.parse(init.body!));
+          return Promise.resolve({ ...body({ workspaceId: WS, worktree: null, target: { machineId: MACHINE, sessionId: "first", daemonEpoch: "1" }, running: true, title: "main" }), status: 201 });
+        }
+        return answer(path, init);
+      });
+      return tunnel;
+    });
+
+    render(<RemoteApp />);
+    const picker = await openWorkspacePicker();
+    const row = await waitFor(() => requireSidebarRow(WS, null, picker));
+    isPicked = true;
+    await act(async () => { fireEvent.click(row); });
+    await waitFor(() => expect(reads).toContain("/api/v1/sessions"));
+    await act(async () => {});
+    expect(created).toHaveLength(0);
+
+    await act(async () => { answerCapabilities(); });
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0]).toMatchObject({ startup: { kind: "shell" }, opener: "viewer" });
   });
 
   it("reopens the events socket after a long sleep even when the old one never reported a close", async () => {

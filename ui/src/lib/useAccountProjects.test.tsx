@@ -1,6 +1,7 @@
 import { accountSidebarSyncedKeysStorageKey } from "./storageKeys";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ACCOUNT_SESSION_CHANGED_EVENT } from "../remote/accountSession";
 import type { RegisteredProject } from "./tauri";
 import type { SshHost } from "./sshHosts";
 import { remoteHostStore, remoteHostKey } from "../state/remoteHostStore";
@@ -39,6 +40,8 @@ const sshHosts: SshHost[] = [
 ];
 
 const mocks = vi.hoisted(() => ({
+  dropInventoryReads: vi.fn(),
+  signedIn: true,
   accountProjectKey: vi.fn(),
   resolveProject: vi.fn(),
   remoteSshProjects: vi.fn<() => Promise<readonly RegisteredProject[]>>(async () => []),
@@ -81,12 +84,12 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../remote/accountSession", async (importOriginal) => ({
   ...await importOriginal<typeof import("../remote/accountSession")>(),
-  getStoredAccount: () => ({
+  getStoredAccount: () => (mocks.signedIn ? {
     accountId: "acct-1",
     origin: "https://relay.ferryx.dev",
     token: "tok",
     email: "user@test.dev",
-  }),
+  } : null),
 }));
 
 vi.mock("./sshHosts", async (importOriginal) => ({
@@ -114,6 +117,7 @@ vi.mock("./accountProjectIdentity", async (importOriginal) => ({
     subscribe: () => () => undefined,
     serviceTooOld: vi.fn(async () => false),
     accountProjectKey: mocks.accountProjectKey,
+    dropInventoryReads: mocks.dropInventoryReads,
     catalogOnce: vi.fn(() => Promise.resolve([])),
     remoteSshProjects: mocks.remoteSshProjects,
     projectFromAccountEntry: mocks.resolveProject,
@@ -271,6 +275,23 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
     }
     // An entry that is really gone leaves a complete list without it.
     expect(await show()).toEqual([]);
+  });
+
+  it("stops reading machines that left the host list, and all of them after signing out or closing", async () => {
+    const view = render(<Harness localProjects={[]} liveSshWorkspaceIds={new Set()} onResult={() => undefined} />);
+    await act(async () => undefined);
+    act(() => { remoteHostStore.setState((state) => ({ ...state, hosts: {} })); });
+    expect(mocks.dropInventoryReads).toHaveBeenLastCalledWith(expect.objectContaining({ hosts: {} }));
+    try {
+      mocks.signedIn = false;
+      act(() => { window.dispatchEvent(new Event(ACCOUNT_SESSION_CHANGED_EVENT)); });
+      expect(mocks.dropInventoryReads).toHaveBeenLastCalledWith(null);
+    } finally {
+      mocks.signedIn = true;
+    }
+    mocks.dropInventoryReads.mockClear();
+    view.unmount();
+    expect(mocks.dropInventoryReads).toHaveBeenCalledExactlyOnceWith(null);
   });
 
   it("reads this machine's id and its own projects again on focus after a failed start", async () => {

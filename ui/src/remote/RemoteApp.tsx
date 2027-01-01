@@ -19,6 +19,8 @@ import {
 } from "../lib/directPathUpgrade";
 import { classifySchemaCompatibility } from "../lib/canonicalOutcome";
 import { cn } from "../lib/cn";
+import { TAKEOVER_PRESS_LIFETIME_MS } from "../lib/takeoverPresses";
+import type { TakeoverFrom } from "./RemoteTerminal";
 import { usePaneToOpen } from "./usePaneToOpen";
 import { SCHEMA_MAJOR, type SchemaCompatibility, type SchemaGate } from "../lib/scopedContracts";
 import { plainLaneWorkspaceId } from "../lib/sidebarPersistence";
@@ -707,6 +709,8 @@ const REMOTE_ACTIVE_SELECTION_CHANGED_EVENT = "remote_active_selection_changed";
 /// How long a selection may stay unconfirmed before the picker is released for
 /// a retry. The desktop normally republishes within one refresh round-trip.
 const CONFIRMATION_TIMEOUT_MS = 6000;
+/** How long an opening may wait to hear what the computer supports: well before the phone gives up on it. */
+const OPENING_CAPABILITIES_TIMEOUT_MS = 2000;
 /** How long the foreground probe of the account tunnel may take before it counts as dead. */
 const TUNNEL_PROBE_TIMEOUT_MS = 5000;
 /** A reconnect that failed keeps its structured reason so the strip can word it and offer one action. */
@@ -2545,10 +2549,19 @@ export const RemoteHostConnection: React.FC<{
   const [directRouteFailure, setDirectRouteFailure] = useState<ReconnectFailure | null>(null);
   const [routeRaceAttempt, setRouteRaceAttempt] = useState(0);
   const [optimisticSessionId, setOptimisticSessionId] = useState<string | null>(null);
-  const [terminalRetry, setTerminalRetry] = useState<{ generation: number; takeoverSessionId: string | null }>({
-    generation: 0, takeoverSessionId: null,
+  const [terminalRetry, setTerminalRetry] = useState<{ generation: number; takeoverSessionId: string | null; grantedAt: number; takeoverFrom?: TakeoverFrom; isAsked?: boolean }>({
+    generation: 0, takeoverSessionId: null, grantedAt: 0,
   });
   const pendingSelectionRef = useRef<RemoteContextOption | null>(null);
+  /** The last selection made by following the desktop, not by the person. */
+  const followSelectionRef = useRef<RemoteContextOption | null>(null);
+  /** Counts the person's own picks. A desktop focus noticed before the latest one never replaces it. */
+  const pickCountRef = useRef(0);
+  const pickOverDeferredFollowRef = useRef(false);
+  const noteExplicitPick = useCallback(() => {
+    pickCountRef.current += 1;
+    pickOverDeferredFollowRef.current ||= desktopFollowDeferredRef.current;
+  }, []);
   const optimisticSocketSessionIdRef = useRef<string | null>(null);
   const optimisticSocketClosedRef = useRef(false);
   const selectionRequestAcceptedRef = useRef(false);
@@ -4042,7 +4055,7 @@ export const RemoteHostConnection: React.FC<{
     setPending(null);
     setOptimisticSessionId(null);
     if (retryFailedSocket && optimisticSocketClosedRef.current) {
-      setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: null }));
+      setTerminalRetry((current) => ({ ...current, generation: current.generation + 1, takeoverSessionId: null }));
     }
     if (!retryFailedSocket) optimisticSocketSessionIdRef.current = null;
     optimisticSocketClosedRef.current = false;
@@ -4337,7 +4350,9 @@ export const RemoteHostConnection: React.FC<{
         workspaceRefreshVersionRef.current += 1;
         if (eventsOpened) chatHistoryReconnectRef.current?.();
         eventsOpened = true;
-        const pendingSelection = pendingSelectionRef.current;
+        // On an account connection the pick's own request settles it, which may still have to open a
+        // session there: a read that finds the worktree without one is no answer to it.
+        const pendingSelection = activeTunnelConnection ? null : pendingSelectionRef.current;
         if (pendingSelection) void confirmSelection(pendingSelection);
         else void refreshWorkspace();
       };
@@ -4438,14 +4453,20 @@ export const RemoteHostConnection: React.FC<{
     }, CONFIRMATION_TIMEOUT_MS);
   }, [clearPendingSelection]);
 
+  /** What this page is doing by itself: following the desktop, reopening the last session. A tap goes before it. */
+  const selectsByItself = (option: RemoteContextOption | null) => option !== null &&
+    (option === followSelectionRef.current || initialAccountTargetRef.current?.continuitySource === "restore");
+
   const selectContextOnce = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
     const startup: SessionCreateStartup = launchOptions?.startup ?? { kind: "shell" };
+    if (token && source === "explicit" && selectsByItself(pendingSelectionRef.current)) clearPendingSelection();
     if (!token || pendingSelectionRef.current) {
       launchOptions?.onSettled?.();
       return false;
     }
     const publication = source === "explicit" ? (capturedPublication === undefined ? beginContinuityPublication() : capturedPublication) : null;
     if (source === "explicit") {
+      noteExplicitPick();
       exactContinuityRestoreRef.current = false;
       restoreAttemptedForTokenRef.current = accountSessionTokenRef.current;
       setContinuityNotice(null);
@@ -4465,6 +4486,7 @@ export const RemoteHostConnection: React.FC<{
       ...(modelRef.current.context.activeTerminal ? [modelRef.current.context.activeTerminal.sessionId] : []),
     ]) : null;
     pendingSelectionRef.current = option;
+    if (source === "follow") followSelectionRef.current = option;
     selectionRequestAcceptedRef.current = false;
     selectionEventReceivedRef.current = false;
     optimisticSocketClosedRef.current = false;
@@ -4514,6 +4536,7 @@ export const RemoteHostConnection: React.FC<{
       if (activeTunnelConnection) {
         // In machine account mode, discover or create the machine session directly via /api/v1/sessions
         let targetSession: MinimalMachineSession | null = null;
+        let isOpenedHere = false;
         const machineId = activeTunnelConnection.machine.machineId;
         if (option.machineId && option.machineId !== machineId) {
           throw new SelectionFailure("SESSION_GONE");
@@ -4669,23 +4692,29 @@ export const RemoteHostConnection: React.FC<{
           if (option.workspaceId.startsWith("ssh:")) {
             throw new SelectionFailure("SSH_NO_TERMINAL");
           }
-          if (startup.kind === "agentLaunch") {
-            let gateway = chatGatewayRef.current;
-            if (gateway === null) {
-              gateway = await readChatGatewayIdentity({
-                baseUrl: chatBaseUrlRef.current,
-                token,
-                transport: activeTunnelConnection.transport,
-              });
-              if (!attemptIsCurrent()) return false;
-              if (gateway !== null) {
-                chatGatewayRef.current = gateway;
-                setChatGatewayAnswer({ scope: chatGatewayScope(token, chatBaseUrlRef.current), identity: gateway });
-              }
+          // A host that knows this phone opens the session gives it a tab at once; one that is not
+          // told waits for a desktop to do so. A host that does not answer in time is asked without it.
+          let gateway = chatGatewayRef.current;
+          let isHeldUp = false;
+          if (gateway === null) {
+            const limit = new AbortController();
+            const timer = setTimeout(() => limit.abort(), OPENING_CAPABILITIES_TIMEOUT_MS);
+            gateway = await readChatGatewayIdentity({
+              baseUrl: chatBaseUrlRef.current,
+              token,
+              signal: limit.signal,
+              transport: activeTunnelConnection.transport,
+            });
+            clearTimeout(timer);
+            isHeldUp = limit.signal.aborted;
+            if (!attemptIsCurrent()) return false;
+            if (gateway !== null) {
+              chatGatewayRef.current = gateway;
+              setChatGatewayAnswer({ scope: chatGatewayScope(token, chatBaseUrlRef.current), identity: gateway });
             }
-            if (!gateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)) {
-              throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
-            }
+          }
+          if (startup.kind === "agentLaunch" && !gateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)) {
+            throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
           }
           if (!isComplete && !isExplicitAgentLaunch) {
             throw new SelectionFailure("INVENTORY_INCOMPLETE");
@@ -4705,16 +4734,20 @@ export const RemoteHostConnection: React.FC<{
             startup,
             capabilities: chatGatewayRef.current?.capabilities,
           });
+          const create = (link: MachineLink) => link.transport.fetchLike("/api/v1/sessions", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${link.deviceToken}`,
+            },
+            body: JSON.stringify(createPayload),
+          });
+          const current: MachineLink = { transport: activeTunnelConnection.transport, deviceToken: token };
           let createRes: { status: number; headers?: Record<string, string>; body: Uint8Array };
           try {
-            createRes = await activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${token}`,
-              },
-              body: JSON.stringify(createPayload),
-            });
+            // A tunnel answers in order, so the unanswered read holds up whatever follows it there.
+            createRes = (isHeldUp ? await overMachineLink(accountDiscoveryRef.current, machineId, create) : null)
+              ?? await create(current);
           } catch (postError) {
             if (startup.kind === "agentLaunch") {
               throw new SelectionFailure("OUTCOME_UNKNOWN");
@@ -4734,6 +4767,7 @@ export const RemoteHostConnection: React.FC<{
               throw new SelectionFailure("OUTCOME_UNKNOWN", createRes.status);
             }
             targetSession = parsedCreated as MinimalMachineSession;
+            isOpenedHere = createPayload.opener === "viewer";
             noteSessionsPayload(machineId, { completeness: "partial", sessions: [targetSession] });
           } else {
             status = createRes.status;
@@ -4854,6 +4888,9 @@ export const RemoteHostConnection: React.FC<{
             ...prev,
             context: activeContext,
           }));
+          // A desktop that follows the document can attach to the new session first. It is the person
+          // opening it here who controls it.
+          if (sid && isOpenedHere) setTerminalRetry((current) => ({ ...current, takeoverSessionId: sid, grantedAt: Date.now(), takeoverFrom: { takenGeneration: 0 }, isAsked: false }));
 
           setInitialAccountTarget(null);
           // A late answer that lands supersedes its own timeout banner.
@@ -5187,7 +5224,7 @@ export const RemoteHostConnection: React.FC<{
     window.addEventListener("online", retryAfterFailure);
     return () => window.removeEventListener("online", retryAfterFailure);
   }, [accountDiscovery.sessionInventories, retryInitialSelection]);
-  const accountAcquireInFlightRef = useRef(false);
+  const accountAcquireInFlightRef = useRef<{ source: "explicit" | "restore" } | null>(null);
   useEffect(() => {
     if (!token || !activeTunnelConnection || !initialAccountTarget) return;
     if (activeTunnelConnection.machine.machineId !== initialAccountTarget.machineId) return;
@@ -5266,7 +5303,12 @@ export const RemoteHostConnection: React.FC<{
     const machineId = connection.machine.machineId;
     // Decided before any await: a pick that is still settling when this connection comes
     // up is an explicit choice, and only a later desktop focus change may replace it.
-    const explicitPick = Boolean(initialAccountTargetRef.current || pendingSelectionRef.current);
+    // The focus before this one may still be settling: that is no choice, and this one comes after it.
+    const explicitPick = Boolean(initialAccountTargetRef.current ||
+      (pendingSelectionRef.current && pendingSelectionRef.current !== followSelectionRef.current)) ||
+      pickOverDeferredFollowRef.current;
+    pickOverDeferredFollowRef.current = false;
+    const picks = pickCountRef.current;
     const readingBaseline = restoredFocusBaseline.current === connection;
     let cancelled = false;
     void (async () => {
@@ -5315,7 +5357,7 @@ export const RemoteHostConnection: React.FC<{
           return;
         }
         const epoch = entry.daemonEpoch;
-        if (explicitPick) {
+        if (explicitPick || picks !== pickCountRef.current) {
           lastFollowedRef.current = { connection, key };
           return;
         }
@@ -5344,7 +5386,7 @@ export const RemoteHostConnection: React.FC<{
           ...(epoch ? { daemonEpoch: epoch } : {}),
         } as RemoteContextOption, false, "follow");
         // A refused or failed apply is retried on the next focus change or reconnect.
-        if (!applied && !cancelled) lastFollowedRef.current = { connection, key: null };
+        if (!applied && !cancelled && picks === pickCountRef.current) lastFollowedRef.current = { connection, key: null };
       } catch (error) {
         console.warn("[remote] desktop follow skipped", error);
       }
@@ -5381,10 +5423,10 @@ export const RemoteHostConnection: React.FC<{
     }
   }, [currentIndex, model.context.workspaceId, model.context.worktreeLabel, model.context.worktreePath, model.context.worktreeSlug, selectContext, swipePanes]);
 
-  const handleTakeOverTerminal = useCallback((sessionId: string) => {
+  const handleTakeOverTerminal = useCallback((sessionId: string, takeoverFrom: TakeoverFrom) => {
     // Keep the remount and its authority atomic even when React batches retry updates.
     // RemoteTerminal consumes the authority on its first dial, including a lazy mount.
-    setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: sessionId }));
+    setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: sessionId, grantedAt: Date.now(), takeoverFrom }));
   }, []);
 
   const handleSwipeNextTab = useCallback(() => {
@@ -5823,7 +5865,8 @@ export const RemoteHostConnection: React.FC<{
       }
       setActiveTunnelConnection(replacement);
       setToken(conn.deviceToken);
-      setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: null }));
+      // A takeover the lost connection never got an answer to is still the person's.
+      setTerminalRetry((current) => ({ ...current, generation: current.generation + 1 }));
       setTunnelResumeFailure(null);
       setTunnelResume("idle");
     } finally {
@@ -6022,7 +6065,7 @@ export const RemoteHostConnection: React.FC<{
       endedPaneRef.current = effectiveSessionId;
     } else if (selectedSessionEntry?.running && endedPaneRef.current === effectiveSessionId) {
       endedPaneRef.current = null;
-      setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: null }));
+      setTerminalRetry((current) => ({ ...current, generation: current.generation + 1, takeoverSessionId: null }));
     }
   }, [effectiveSessionId, selectedSessionEnded, selectedSessionEntry?.running]);
 
@@ -9833,11 +9876,17 @@ export const RemoteHostConnection: React.FC<{
   ) : null;
 
   const selectAccountOption = async (accountOpt: AccountWorktreeOption, source: "explicit" | "restore" = "explicit", createTerminal = false, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
-    if (accountAcquireInFlightRef.current || pendingSelectionRef.current) return false;
     if (planLimitSuspendedRef.current) return false;
+    if (accountAcquireInFlightRef.current && !(source === "explicit" && accountAcquireInFlightRef.current.source === "restore")) return false;
+    if (pendingSelectionRef.current) {
+      if (source !== "explicit" || !selectsByItself(pendingSelectionRef.current)) return false;
+      clearPendingSelection();
+    }
     const continuityPublication = source === "explicit" ? beginContinuityPublication() : null;
     if (source === "explicit") {
+      noteExplicitPick();
       exactContinuityRestoreRef.current = false;
+      restoreAttemptInFlightRef.current = false;
       restoreAttemptedForTokenRef.current = accountSessionToken;
       setContinuityNotice(null);
     }
@@ -9885,12 +9934,13 @@ export const RemoteHostConnection: React.FC<{
       return true;
     }
 
-    accountAcquireInFlightRef.current = true;
+    const acquisition = { source };
+    accountAcquireInFlightRef.current = acquisition;
     let conn;
     try {
       conn = await accountDiscovery.acquireConnection(accountOpt.machineId);
     } finally {
-      accountAcquireInFlightRef.current = false;
+      if (accountAcquireInFlightRef.current === acquisition) accountAcquireInFlightRef.current = null;
     }
 
     if (
@@ -10644,7 +10694,8 @@ export const RemoteHostConnection: React.FC<{
       <RemoteWorkspaceMirror
         inline
         model={effectiveModel}
-        pending={pending}
+        // A selection the page makes by itself does not lock the list: a tap goes first.
+        pending={selectsByItself(pending) ? null : pending}
         selectorOpen
         onSelectorOpenChange={() => {}}
         activeMachineId={activeMachineId}
@@ -10683,7 +10734,7 @@ export const RemoteHostConnection: React.FC<{
         }}
         onCreateTerminal={() => {
           if (!phoneWorktreeTarget) return;
-          if (isAccountMode && phoneWorktreeTarget.machineId && (!token || activeMachineId !== phoneWorktreeTarget.machineId)) {
+          if (isAccountMode && phoneWorktreeTarget.machineId && (!token || pending || activeMachineId !== phoneWorktreeTarget.machineId)) {
             const machineMeta = accountDiscovery.machines.find((m) => m.machineId === phoneWorktreeTarget.machineId);
             openPhoneSession({
               machineId: phoneWorktreeTarget.machineId,
@@ -11178,7 +11229,7 @@ export const RemoteHostConnection: React.FC<{
       />
       <RemoteWorkspaceMirror
         model={effectiveModel}
-        pending={pending}
+        pending={selectsByItself(pending) ? null : pending}
         selectorOpen={selectorOpen}
         onSelectorOpenChange={setSelectorOpen}
         // Account mode never exposes a machine chooser; sign-out stays reachable in the picker.
@@ -11584,10 +11635,17 @@ export const RemoteHostConnection: React.FC<{
               onAgentStateFrame={handleMachineAgentStateFrame}
               lineDrafts={terminalLineDrafts}
               createWebSocket={terminalCreateWebSocket}
-              takeover={terminalRetry.takeoverSessionId === effectiveSessionId}
-              onTakeoverConsumed={() => setTerminalRetry((current) => current.generation === terminalRetry.generation
+              // Opened from the chat much later, the terminal may be in use on a desktop by then.
+              takeover={terminalRetry.takeoverSessionId === effectiveSessionId &&
+                Date.now() - terminalRetry.grantedAt < TAKEOVER_PRESS_LIFETIME_MS}
+              takeoverFrom={terminalRetry.takeoverFrom}
+              takeoverAsked={terminalRetry.isAsked === true}
+              takeoverUntil={terminalRetry.grantedAt + TAKEOVER_PRESS_LIFETIME_MS}
+              onTakeoverAsked={() => setTerminalRetry((current) => current.grantedAt === terminalRetry.grantedAt
+                ? { ...current, isAsked: true } : current)}
+              onTakeoverConsumed={() => setTerminalRetry((current) => current.grantedAt === terminalRetry.grantedAt
                 ? { ...current, takeoverSessionId: null } : current)}
-              onTakeOver={() => handleTakeOverTerminal(effectiveSessionId)}
+              onTakeOver={(from) => handleTakeOverTerminal(effectiveSessionId, from)}
               connectionNoticeShown={Boolean(connectionStripModel && token)}
               ownerRestoresPanes={chatGateway?.capabilities.includes(PANE_CONTINUITY_CAPABILITY) === true}
               restoring={selectedSessionRestoring}
@@ -11619,7 +11677,7 @@ export const RemoteHostConnection: React.FC<{
         tabs={sessionSheetTabs}
         activeTabId={activeSessionSheetId}
         worktreeLabel={model.context.worktreeLabel}
-        pending={pending}
+        pending={selectsByItself(pending) ? null : pending}
         disabled={pending !== null || !model.context.workspaceId}
         onSelectTab={(picked) => {
           const tab = sessionStripTabs.find((candidate) => (candidate.pane?.id ?? candidate.key) === picked.id);

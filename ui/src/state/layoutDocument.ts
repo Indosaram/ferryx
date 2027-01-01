@@ -3,7 +3,7 @@ import { isAgentReplacement } from "../lib/agentResume";
 import { mapLimit } from "../lib/mapLimit";
 import { isPaneEnded, NO_RECORD_REASON, OWNER_ENDED_REASON, paneContinuitySupport, recordedEnd } from "../lib/paneContinuity";
 import { localPaneSessionId } from "../lib/localPaneRebind";
-import { followOwnerSession, movedToOwnerSession, ownerPaneState, ownerSessionIdOf, readListedPane, settleLostPairedPane } from "../lib/pairedPaneRebind";
+import { followOwnerSession, movedToOwnerSession, ownerPaneState, ownerSessionIdOf, readListedPane, settleLostPairedPane, showRefusal } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId } from "../lib/remoteProject";
 import { shellReplacementsSettled } from "../lib/shellReplacement";
@@ -683,6 +683,19 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
       if (Object.keys(patched).length === 0) return;
       writeSessions(base, patched);
       if (parked) return;
+      // The pane outlives this document, which another one replaces once the worktree is listed.
+      const paneContext = {
+        ...context,
+        getState: () => {
+          if (scope.isCurrent()) return currentBase();
+          const live = scope.getState();
+          return live?.workspaceId === workspaceId ? live : null;
+        },
+      };
+      picks.forEach(({ id }, index) => {
+        const adoption = adoptions[index];
+        if (patched[id] && adoption.status === "fulfilled" && adoption.value) void showRefusal(paneContext, workspaceId, id);
+      });
       // A row without a process may not say why: the owner is asked, and the answer shown.
       for (const { id, row } of picks) {
         const backendSessionId = patched[id]?.backendSessionId;

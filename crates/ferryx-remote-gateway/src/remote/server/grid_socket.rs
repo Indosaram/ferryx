@@ -1,6 +1,7 @@
 //! The terminal grid WebSocket and focus watching.
 
 use super::*;
+use crate::terminal::output_hub::{machine_output::contains_image, misses_output, notice_above};
 
 pub const GRID_OUTBOUND_CAPACITY: usize = 64;
 
@@ -45,6 +46,57 @@ pub async fn enqueue_grid_operation<E>(
         }
     };
     send_bounded_grid_message(outbound_tx, message).await
+}
+
+/// Whether a viewer that had everything up to `seen` lacks output when `snapshot` replaces its grid.
+fn misses(seen: Option<u64>, snapshot: &AttachmentSnapshot) -> bool {
+    seen.is_some_and(|seen| {
+        misses_output(seen, snapshot.history_start_sequence, &snapshot.history)
+            || snapshot
+                .history_segments
+                .iter()
+                .any(|segment| contains_image(&segment.bytes))
+    })
+}
+
+/// `history` with the notice of missing output above what is left on screen: a reset in it would
+/// erase a notice written before.
+fn with_notice(history: &[u8]) -> Vec<u8> {
+    let (erased, shown) = history.split_at(last_reset_end(history).unwrap_or(0));
+    [erased, &notice_above(), shown].concat()
+}
+
+fn last_reset_end(bytes: &[u8]) -> Option<usize> {
+    let reset = REMOTE_TERMINAL_HARD_RESET;
+    let start = bytes.windows(reset.len()).rposition(|at| at == reset)?;
+    Some(start + reset.len())
+}
+
+/// Starts an empty grid over with `snapshot`, saying at its top when output after `seen` is missing.
+/// False when the grid cannot take it.
+fn feed_snapshot(
+    replacement: &mut RemoteTerminalMirror,
+    seen: Option<u64>,
+    snapshot: &AttachmentSnapshot,
+) -> bool {
+    let missing = misses(seen, snapshot);
+    if snapshot.history_segments.is_empty() {
+        let noted = missing.then(|| with_notice(&snapshot.history));
+        let history = noted.as_deref().unwrap_or(&snapshot.history);
+        return history.is_empty() || replacement.feed(history).is_ok();
+    }
+    if !missing {
+        return replacement
+            .feed_segments(&snapshot.history_segments)
+            .is_ok();
+    }
+    let mut segments = snapshot.history_segments.clone();
+    let top = segments
+        .iter()
+        .rposition(|segment| last_reset_end(&segment.bytes).is_some())
+        .unwrap_or(0);
+    segments[top].bytes = with_notice(&segments[top].bytes);
+    replacement.feed_segments(&segments).is_ok()
 }
 
 pub async fn handle_terminal_grid_socket(
@@ -295,28 +347,19 @@ pub async fn handle_terminal_grid_socket(
                             Ok(mirror) => mirror,
                             Err(_) => break,
                         };
+                        // The chunk's own notice is skipped with the bytes the snapshot covers.
+                        let chunk_covered = snapshot
+                            .history_end_sequence
+                            .is_some_and(|end| chunk.sequence <= end);
                         // publish_gap clears the hub's pre-gap chunks, so a snapshot that starts after
                         // this gap boundary holds only post-gap output: send the reset first, then that output.
                         let post_gap_snapshot = snapshot
                             .history_start_sequence
                             .is_some_and(|start| start > chunk.sequence);
-                        if !post_gap_snapshot {
-                            if !snapshot.history_segments.is_empty() {
-                                if replacement
-                                    .feed_segments(&snapshot.history_segments)
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            } else if !snapshot.history.is_empty()
-                                && replacement.feed(&snapshot.history).is_err()
-                            {
-                                break;
-                            }
+                        let seen = last_emitted_sequence.filter(|_| chunk_covered);
+                        if !post_gap_snapshot && !feed_snapshot(&mut replacement, seen, &snapshot) {
+                            break;
                         }
-                        let chunk_covered = snapshot
-                            .history_end_sequence
-                            .is_some_and(|end| chunk.sequence <= end);
                         if !chunk_covered
                             && !chunk.bytes.is_empty()
                             && replacement.feed(&chunk.bytes).is_err()
@@ -336,14 +379,17 @@ pub async fn handle_terminal_grid_socket(
                         if !send_bounded_grid_message(&send_tx, grid_text_message(frame)).await {
                             break;
                         }
-                        if post_gap_snapshot
-                            && !snapshot.history.is_empty()
-                            && !enqueue_grid_operation(&send_mirror, &send_tx, |mirror| {
-                                mirror.output(&snapshot.history)
+                        if post_gap_snapshot && !snapshot.history.is_empty() {
+                            let noted =
+                                misses(seen, &snapshot).then(|| with_notice(&snapshot.history));
+                            let history = noted.as_deref().unwrap_or(&snapshot.history);
+                            if !enqueue_grid_operation(&send_mirror, &send_tx, |mirror| {
+                                mirror.output(history)
                             })
                             .await
-                        {
-                            break;
+                            {
+                                break;
+                            }
                         }
                         last_emitted_sequence = Some(
                             snapshot
@@ -419,16 +465,7 @@ pub async fn handle_terminal_grid_socket(
                                 Ok(mirror) => mirror,
                                 Err(_) => break,
                             };
-                            if !snapshot.history_segments.is_empty() {
-                                if replacement
-                                    .feed_segments(&snapshot.history_segments)
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            } else if !snapshot.history.is_empty()
-                                && replacement.feed(&snapshot.history).is_err()
-                            {
+                            if !feed_snapshot(&mut replacement, last_emitted_sequence, &snapshot) {
                                 break;
                             }
                             if replacement.dimensions().ok() != Some((cols, rows))

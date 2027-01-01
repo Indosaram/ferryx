@@ -152,12 +152,15 @@ export class TunnelError extends Error {
   readonly status?: number;
   /** Server-supplied display text (e.g. the device holding a terminal). Never identity proof. */
   readonly detail?: string;
-  constructor(code: string, message: string, status?: number, detail?: string, readonly takeoverSupported = false) {
+  /** The takeover by which the holder got the terminal, 0 when nobody took it; an older machine leaves it out. */
+  readonly takenGeneration?: number;
+  constructor(code: string, message: string, status?: number, detail?: string, readonly takeoverSupported = false, takenGeneration?: number) {
     super(`${code}: ${message}`);
     this.name = "TunnelError";
     this.code = code;
     this.status = status;
     this.detail = detail;
+    this.takenGeneration = takenGeneration;
   }
 }
 
@@ -792,7 +795,7 @@ export function createTunnelTransport(stream: TunnelByteStream, onSilent?: () =>
   async function readUpgradeRefusal(
     status: number,
     resHeaders: Record<string, string>,
-  ): Promise<{ code: string | null; detail?: string; takeoverSupported?: boolean }> {
+  ): Promise<{ code: string | null; detail?: string; takeoverSupported?: boolean; takenGeneration?: number }> {
     let refusal = "";
     try {
       const body = await parseBody(status, resHeaders);
@@ -811,7 +814,9 @@ export function createTunnelTransport(stream: TunnelByteStream, onSilent?: () =>
       const detail = typeof holder === "string" ? sanitizeAttachRefusalDetail(holder) : "";
       const takeoverSupported = !!details && typeof details === "object" &&
         "takeover" in details && details.takeover === true;
-      return { code: value.code, ...(detail ? { detail } : {}), takeoverSupported };
+      const taken = details && typeof details === "object" && "takenGeneration" in details ? details.takenGeneration : undefined;
+      return { code: value.code, ...(detail ? { detail } : {}), takeoverSupported,
+        ...(typeof taken === "number" ? { takenGeneration: taken } : {}) };
     }
     const [firstLine, ...detailLines] = refusal.trimStart().split("\n");
     const code = (firstLine ?? "").trim();
@@ -865,11 +870,11 @@ export function createTunnelTransport(stream: TunnelByteStream, onSilent?: () =>
 
     const { status, headers: resHeaders } = await parseHeaders();
     if (status !== 101) {
-      const { code, detail, takeoverSupported } = await readUpgradeRefusal(status, resHeaders);
+      const { code, detail, takeoverSupported, takenGeneration } = await readUpgradeRefusal(status, resHeaders);
       if (code !== null) {
         // The message stays fixed text: `detail` is a server-supplied name, and an Error message
         // reaches consoles and generic error surfaces that never sanitize it.
-        throw new TunnelError(code, `server returned status ${status} (${code})`, status, detail, takeoverSupported);
+        throw new TunnelError(code, `server returned status ${status} (${code})`, status, detail, takeoverSupported, takenGeneration);
       }
       throw new TunnelError("WEBSOCKET_UPGRADE_FAILED", `server returned status ${status}`, status);
     }

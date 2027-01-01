@@ -900,7 +900,11 @@ pub async fn get_workspace_state(
                     ..Default::default()
                 }];
             }
-        } else if raw_backend_empty && raw_terminal_empty {
+        } else if raw_backend_empty
+            && raw_terminal_empty
+            // A machine device starts its own sessions; this shell would be one nobody shows.
+            && device.access_scope != DeviceAccessScope::Machine
+        {
             if let Ok((session_id, _)) = state.terminal_service.spawn_shell(80, 24) {
                 tracing::info!(
                     "Auto-spawned default shell session {session_id} for headless remote gateway"

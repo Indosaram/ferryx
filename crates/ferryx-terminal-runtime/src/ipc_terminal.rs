@@ -1989,6 +1989,27 @@ pub async fn get_terminal_cwd<L: DaemonLifecycle>(
     Ok(TerminalCwdResponse { cwd })
 }
 
+/// A session with the epoch of the daemon that serves it, which a pane has to name to be attached.
+/// The recovery evidence repeats it, but a session of an SSH host without Ferryx has none.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalDescription {
+    #[serde(flatten)]
+    pub session: DaemonSessionDetails,
+    pub daemon_epoch: Option<String>,
+}
+
+pub async fn describe_terminal<L: DaemonLifecycle>(
+    daemon_client: &DaemonClient<L>,
+    session_id: &str,
+) -> Result<TerminalDescription, IpcError> {
+    let (session, daemon_epoch) = daemon_client.describe_session_identity(session_id).await?;
+    Ok(TerminalDescription {
+        session,
+        daemon_epoch,
+    })
+}
+
 /// The daemon's sessions, and whether it could describe every one it holds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

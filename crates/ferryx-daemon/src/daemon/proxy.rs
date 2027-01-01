@@ -13,8 +13,8 @@ use crate::daemon::protocol::{
 };
 use crate::remote::backend::{OutcomeAckError, RemoteSessionBackend, RemoteSessionDetails};
 use crate::terminal::{
-    AttachmentSnapshot, OutputChunk, PtySessionState, SessionAttachment, TerminalService,
-    TerminalSignal,
+    AttachmentSnapshot, OutputChunk, PtySessionState, ReplayGap, SessionAttachment,
+    TerminalService, TerminalSignal,
 };
 use futures_util::future::BoxFuture;
 use parking_lot::RwLock;
@@ -157,6 +157,27 @@ pub fn ssh_projection_running(state: crate::terminal::remote::RemoteConnectionSt
         crate::terminal::remote::RemoteConnectionState::Connected
             | crate::terminal::remote::RemoteConnectionState::Reconnecting
     )
+}
+
+/// What a viewer gets for the output its predecessor's reader fell behind on. A delta continues the
+/// stream; anything else replaces the screen, with the notice first when output is missing.
+fn lagged_chunk(sequence: u64, gap: ReplayGap, history: &[u8], is_delta: bool) -> OutputChunk {
+    let is_lossy =
+        !is_delta && gap.available_from_sequence > gap.requested_after_sequence.saturating_add(1);
+    let mut bytes = Vec::new();
+    if !is_delta {
+        bytes.extend_from_slice(ferryx_remote_core::terminal_wire::HARD_RESET);
+    }
+    if is_lossy {
+        bytes.extend_from_slice(&crate::terminal::output_hub::notice_above());
+    }
+    bytes.extend_from_slice(history);
+    OutputChunk {
+        sequence,
+        bytes: bytes.into(),
+        metrics_read_unix_micros: None,
+        replay_gap: is_lossy.then_some(gap),
+    }
 }
 
 impl LegacyPeer {
@@ -894,7 +915,7 @@ impl LegacyPeer {
                                     sequence: available_from_sequence.saturating_sub(1),
                                     bytes: Vec::new().into(),
                                     metrics_read_unix_micros: None,
-                                    replay_gap: Some(crate::terminal::output_hub::ReplayGap {
+                                    replay_gap: Some(ReplayGap {
                                         requested_after_sequence,
                                         available_from_sequence,
                                     }),
@@ -902,6 +923,27 @@ impl LegacyPeer {
                                 .is_err()
                                 || tx.receiver_count() == 0
                             {
+                                break;
+                            }
+                        }
+                        DaemonStreamMessage::Lagged {
+                            requested_after_sequence,
+                            available_from_sequence,
+                            end_sequence: Some(sequence),
+                            history,
+                            replay_is_delta,
+                            ..
+                        } => {
+                            let chunk = lagged_chunk(
+                                sequence,
+                                ReplayGap {
+                                    requested_after_sequence,
+                                    available_from_sequence,
+                                },
+                                &history,
+                                replay_is_delta == Some(true),
+                            );
+                            if tx.send(chunk).is_err() || tx.receiver_count() == 0 {
                                 break;
                             }
                         }

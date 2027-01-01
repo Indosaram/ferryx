@@ -267,6 +267,10 @@ export function useAccountProjects(
   const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const [identityVersion, bumpIdentity] = useReducer((version: number) => version + 1, 0);
   useEffect(() => identity.subscribe(bumpIdentity), [identity]);
+  useEffect(() => {
+    identity.dropInventoryReads(accountId ? remoteState : null);
+  }, [accountId, identity, remoteState]);
+  useEffect(() => () => identity.dropInventoryReads(null), [identity]);
 
   const document = accountId && snapshot.received && snapshot.status !== "signedOut" && snapshot.status !== "unsupported"
     ? snapshot.document ?? EMPTY_DOCUMENT

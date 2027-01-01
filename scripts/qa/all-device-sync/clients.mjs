@@ -1,0 +1,635 @@
+// The windows of the run: a W3C WebDriver session, a real desktop app and a phone page. Everything
+// is read from and done with the page's own elements.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+import { waitUntil } from '../browser-vault-everywhere/cluster.mjs';
+import { readScreen } from './screen.mjs';
+
+const ELEMENT = 'element-6066-11e4-a52e-4f735466cecf';
+const KEY = { control: '\uE009', alt: '\uE00A', shift: '\uE008', down: '\uE015', enter: '\uE007', escape: '\uE00C', a: 'a' };
+
+const FOLDED_WORKTREES = '[data-testid="sidebar-worktrees-toggle"][aria-expanded="false"]';
+
+class Session {
+  constructor(name, id, call, evidence) {
+    Object.assign(this, { name, id, call, evidence });
+  }
+
+  /** `port` is the driver's. */
+  static async open(name, port, capabilities, evidence) {
+    const call = async (method, route, body) => {
+      const answer = await fetch(`http://127.0.0.1:${port}${route}`, {
+        method,
+        ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      const { value } = await answer.json();
+      if (!answer.ok) throw Object.assign(new Error(`${name} ${method} ${route}: ${value?.error}: ${value?.message}`), { code: value?.error });
+      return value;
+    };
+    await waitUntil(() => call('GET', '/status').then(() => true, () => false), { timeoutMs: 20_000, label: `WebDriver of ${name}` });
+    const { sessionId } = await call('POST', '/session', { capabilities: { alwaysMatch: capabilities } });
+    return new this(name, sessionId, (method, route, body) => call(method, `/session/${sessionId}${route}`, body), evidence);
+  }
+
+  close() { return this.call('DELETE', ''); }
+  navigate(url) { return this.call('POST', '/url', { url }); }
+  refresh() { return this.call('POST', '/refresh', {}); }
+  resize(width, height) { return this.call('POST', '/window/rect', { x: 0, y: 0, width, height }); }
+
+  /** Runs `body` (a function body) in the page. */
+  run(body, ...args) { return this.call('POST', '/execute/sync', { script: body, args }); }
+
+  /** Waits until `read` answers something truthy; a page between two documents only delays it. */
+  async until(label, read, timeoutMs = 30_000) {
+    let last;
+    try {
+      return await waitUntil(() => Promise.resolve().then(read).catch((error) => { last = error; return null; }), { timeoutMs, intervalMs: 50, label: `${this.name}: ${label}` });
+    } catch (error) {
+      throw last ? new Error(`${error.message} (last: ${last.message})`) : error;
+    }
+  }
+
+  count(selector) { return this.run('return document.querySelectorAll(arguments[0]).length', selector); }
+
+  /** The first shown element for a selector, optionally the one with this text or accessible name. */
+  async find(selector, text = null) {
+    const element = await this.run(`
+      const [selector, text] = arguments;
+      return [...document.querySelectorAll(selector)].find((node) => node.getClientRects().length > 0 && !node.disabled
+        && (text === null || node.textContent.trim() === text || node.getAttribute("aria-label") === text)) ?? null;`, selector, text);
+    return element ? element[ELEMENT] : null;
+  }
+
+  async click(selector, text = null, timeoutMs = 30_000) {
+    await this.until(`click ${selector} ${text ?? ''}`, async () => {
+      const element = await this.find(selector, text);
+      if (!element) return false;
+      try {
+        await this.call('POST', `/element/${element}/click`, {});
+      } catch (error) {
+        // A notice lies over the button: put it away, as a person would, and try again.
+        const notices = error.message.includes('intercepted') && await this.find('[data-testid="toast-clear-all"]');
+        if (notices) await this.call('POST', `/element/${notices}/click`, {});
+        throw error;
+      }
+      return true;
+    }, timeoutMs);
+  }
+
+  async fill(selector, text) {
+    // A field that takes the focus late can lose a letter; a person would see that and type again.
+    await this.until(`field ${selector} holds ${text}`, async () => {
+      const element = await this.find(selector);
+      if (!element) return false;
+      await this.call('POST', `/element/${element}/clear`, {});
+      await this.call('POST', `/element/${element}/value`, { text });
+      return (await this.run('return document.querySelector(arguments[0])?.value', selector)) === text;
+    });
+  }
+
+  /** Presses a chord such as `['control', 'k']`, or types plain text with `type`. */
+  async press(...keys) {
+    const values = keys.map((key) => KEY[key] ?? key);
+    await this.call('POST', '/actions', { actions: [{ type: 'key', id: 'keys', actions: [
+      ...values.map((value) => ({ type: 'keyDown', value })),
+      ...values.toReversed().map((value) => ({ type: 'keyUp', value })),
+    ] }] });
+  }
+
+  async type(text) {
+    await this.call('POST', '/actions', { actions: [{ type: 'key', id: 'keys', actions:
+      [...text].flatMap((value) => [{ type: 'keyDown', value }, { type: 'keyUp', value }]) }] });
+  }
+
+  async screenshot(label) {
+    const file = path.join(this.evidence, `${label}-${this.name}.png`);
+    writeFileSync(file, Buffer.from(await this.call('GET', '/screenshot'), 'base64'));
+    return path.basename(file);
+  }
+
+  /** What the page looked like when something went wrong. */
+  async dump(label) {
+    mkdirSync(this.evidence, { recursive: true });
+    await this.screenshot(label).catch(() => {});
+    const page = await this.run(`
+      const nodes = [...document.querySelectorAll("[data-testid],[aria-label],[role],button,input")].filter((node) => node.getClientRects().length > 0);
+      return location.href + "\\n" + nodes.map((node) => "<" + node.tagName.toLowerCase() + [...node.attributes]
+        .filter(({ name }) => name === "role" || name.startsWith("data-") || name.startsWith("aria-") || name === "id")
+        .map(({ name, value }) => " " + name + "=" + JSON.stringify(value.slice(0, 120))).join("") + "> " + node.textContent.trim().slice(0, 100)).join("\\n");`).catch(String);
+    // Loading a script again tells why a page stayed empty.
+    const scripts = await this.run(`
+      return Promise.all([...document.scripts].filter((node) => node.src).map((node) => import(node.src).then(() => node.src + " loads", (error) => node.src + " " + error + " " + error.stack)))
+        .then((lines) => lines.join("\\n"));`).catch(String);
+    // Names and sizes only, but for the lists of projects: the rest holds the sign-in of the run.
+    const stored = await this.run(`return Object.entries(localStorage).map(([key, value]) => key + " " + (/project|sidebar/i.test(key) ? value.slice(0, 1500) : value.length)).sort().join("\\n");`).catch(String);
+    const titles = await this.run(`return [...document.querySelectorAll('[data-testid="project-worktrees-unavailable"]')].map((node) => (node.closest("[title]") ?? node).title).join("\\n");`).catch(String);
+    const errors = await this.run('return (window.qaErrors ?? []).join("\\n\\n");').catch(String);
+    writeFileSync(path.join(this.evidence, `${label}-${this.name}.txt`), `${page}\n${scripts}\n== storage\n${stored}\n== unavailable\n${titles}\n== errors\n${errors}\n`);
+  }
+}
+
+export class Desktop extends Session {
+  static launch(name, port, application, evidence) {
+    return this.open(name, port, { 'tauri:options': { application } }, evidence);
+  }
+
+  /** Terminals on screen that show nothing yet. */
+  blankPanes() {
+    return this.run(`return [...document.querySelectorAll('[data-testid="native-terminal-pane"][data-native-terminal-visible="true"][data-native-terminal-presented="false"]')]
+      .filter((pane) => !pane.closest("[data-leaf-id]")?.querySelector('[data-testid="terminal-pane-overlay"]'))
+      .map((pane) => pane.closest("[data-leaf-id]")?.dataset.leafId ?? "unknown");`);
+  }
+
+  /**
+   * What the pane of leaf `leafId` holds: the lines of the terminal this app itself attached, and
+   * how many colors its part of the X screen shows. A WebDriver picture has the page only; the
+   * terminal is a window of its own above it.
+   */
+  async paneContent(leafId) {
+    const sessionId = this.savedSession(leafId);
+    if (!sessionId) return { text: '', colors: 0 };
+    const pane = await this.run(`
+      const [leafId, sessionId] = arguments;
+      const pane = document.querySelector(\`[data-leaf-id="\${leafId}"] [data-testid="native-terminal-pane"][data-native-terminal-visible="true"]\`);
+      if (!pane) return null;
+      const { left, top, width, height } = pane.getBoundingClientRect();
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      return invoke("cmd_native_terminal_scrollbar", { sessionId })
+        .then(({ len }) => Promise.all(Array.from({ length: len }, (_, row) => invoke("cmd_native_terminal_line_at", { sessionId, col: 0, row }))))
+        .then((lines) => ({ text: lines.map((line) => line.text).join("\\n"), at: { x: window.screenX + left, y: window.screenY + window.outerHeight - window.innerHeight + top, width, height } }));`, leafId, sessionId);
+    return pane ? { text: pane.text, colors: this.screen().colorsIn(pane.at) } : { text: '', colors: 0 };
+  }
+
+  /**
+   * Every row the pane of a leaf can scroll to, its last one last; the pane ends where it was. The
+   * pane gets another height while it is read when a notice above it goes: then it is read anew.
+   */
+  async paneHistory(leafId) {
+    const sessionId = this.savedSession(leafId);
+    if (!sessionId) return { text: '', rereads: 0 };
+    let rows = [];
+    let shape = null;
+    let rereads = 0;
+    await this.until('a pane that keeps its height', async () => {
+      const part = await this.run(`
+        const [sessionId, from, shape] = arguments;
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        const scroll = (behavior) => invoke("cmd_native_terminal_scroll", { sessionId, behavior });
+        const bar = () => invoke("cmd_native_terminal_scrollbar", { sessionId });
+        return (async () => {
+          const { total, len } = shape ?? await bar();
+          const keeps = (now) => now.total === total && now.len === len;
+          const rows = [];
+          for (let next = from; next < total && rows.length < 2000; next += len) {
+            await scroll({ type: "row", offset: next });
+            const before = await bar();
+            if (!keeps(before)) return null;
+            const page = await Promise.all(Array.from({ length: len }, (_, row) => invoke("cmd_native_terminal_line_at", { sessionId, col: 0, row })))
+              .catch(async (error) => { if (keeps(await bar())) throw error; return null; });
+            const after = await bar();
+            if (!page || !keeps(after) || after.offset !== before.offset) return null;
+            // The last page starts where it is full.
+            rows.push(...page.slice(next - before.offset).map((line) => line.text));
+          }
+          await scroll({ type: "bottom" });
+          return { rows, shape: { total, len } };
+        })();`, sessionId, rows.length, shape);
+      if (part) rows.push(...part.rows);
+      else { rows = []; rereads += 1; }
+      shape = part?.shape ?? null;
+      return part !== null && (part.rows.length === 0 || rows.length >= part.shape.total);
+    }, 60_000);
+    return { text: rows.join('\n'), rereads };
+  }
+
+  /** What this desktop saved and what its daemon says about the session of a leaf. */
+  async paneState(leafId) {
+    const sessionId = this.savedSession(leafId);
+    const file = path.join(this.sessionDir, 'session_state.json');
+    const saved = sessionId && Object.values(JSON.parse(readFileSync(file, 'utf8')).workspaces)
+      .flatMap((workspace) => Object.values(workspace.terminalSessions ?? {})).find((session) => session.backendSessionId === sessionId);
+    return { saved, status: sessionId && await this.run('return window.__TAURI_INTERNALS__.invoke("cmd_terminal_remote_status", { sessionId: arguments[0] }).catch((error) => ({ error }))', sessionId), told: await this.run('return window.qaPanes ?? [];') };
+  }
+
+  /**
+   * Keeps what the app was told about its paired panes and each change of what the panes on screen
+   * hold, with the time: React keeps the properties of an element beside it.
+   */
+  recordPanes() {
+    return this.run(`
+      if (window.qaPanes) return null;
+      const told = window.qaPanes = [];
+      const note = (entry) => told.push({ at: Date.now(), ...entry });
+      const { invoke, transformCallback } = window.__TAURI_INTERNALS__;
+      const seen = new Map();
+      setInterval(() => {
+        for (const pane of document.querySelectorAll('[data-testid="native-terminal-viewport"]')) {
+          let fiber = pane[Object.keys(pane).find((key) => key.startsWith("__reactFiber"))];
+          while (fiber && !fiber.memoizedProps?.session) fiber = fiber.return ?? null;
+          const session = fiber?.memoizedProps.session;
+          if (!session) continue;
+          const text = JSON.stringify(Object.fromEntries(["id", "backendSessionId", "daemonEpoch", "incarnation", "lifecycle", "remoteConnectionState", "remoteGeneration", "remoteFailure", "recoveryState", "backendUnavailableReason", "reconnectLifecycle"].map((key) => [key, session[key]])));
+          const card = pane.closest('[data-leaf-id]')?.querySelector('[data-testid="terminal-pane-overlay"]')?.textContent ?? null;
+          if (seen.get(session.id) === text + card) continue;
+          seen.set(session.id, text + card);
+          note({ holds: JSON.parse(text), card });
+        }
+      }, 20);
+      return invoke("plugin:event|listen", { event: "terminal_remote_status", target: { kind: "Any" }, handler: transformCallback(({ payload }) => note({ status: payload })) }).then(() => null);`);
+  }
+
+  /** The name this desktop's own daemon has for the session of a leaf. */
+  sessionOf(leafId) { return this.savedSession(leafId); }
+
+  /** Presses "Use here" when the shown pane says another device controls it, and tells whether it did. */
+  async takeOver() {
+    const button = await this.find('[data-testid="terminal-pane-overlay"] button', 'Use here');
+    if (button) await this.call('POST', `/element/${button}/click`, {});
+    return Boolean(button);
+  }
+
+  /** Keeps the errors of the page, which a release build shows nowhere. */
+  recordErrors() {
+    return this.run(`
+      if (window.qaErrors) return;
+      const errors = window.qaErrors = [];
+      const text = (value) => value?.stack ? \`\${value.message}\\n\${value.stack}\` : typeof value === "object" ? JSON.stringify(value) : String(value);
+      addEventListener("error", (event) => errors.push(text(event.error ?? event.message)));
+      addEventListener("unhandledrejection", (event) => errors.push(text(event.reason)));
+      const report = console.error;
+      console.error = (...values) => { errors.push(values.map(text).join(" ")); report.apply(console, values); };`);
+  }
+
+  /** The id this app's own daemon knows the session of a leaf by; a paired one has an id of its own. */
+  savedSession(leafId) {
+    const file = path.join(this.sessionDir, 'session_state.json');
+    if (!existsSync(file)) return null;
+    for (const workspace of Object.values(JSON.parse(readFileSync(file, 'utf8')).workspaces)) {
+      for (const layout of [workspace.layout, ...Object.values(workspace.worktreeLayouts ?? {})]) {
+        const local = layout?.tabs.map((tab) => tab.terminal?.sessionIdsByLeafId?.[leafId]).find(Boolean);
+        const saved = local && workspace.terminalSessions?.[local]?.backendSessionId;
+        if (saved) return saved;
+      }
+    }
+    return null;
+  }
+
+  /** The whole X screen of this desktop, which its server keeps in a file. */
+  screen() { return readScreen(readFileSync(path.join(this.env.ADS_SCREEN, 'Xvfb_screen0'))); }
+
+  async screenshot(label) {
+    writeFileSync(path.join(this.evidence, `${label}-${this.name}-screen.png`), this.screen().png());
+    return super.screenshot(label);
+  }
+
+  /** Leaves the first-run wizard and a tip over the workspace, and unfolds every project. */
+  async settle({ firstRun = false } = {}) {
+    await this.recordErrors();
+    await this.recordPanes();
+    let wizard = !firstRun;
+    await this.until('workspace', async () => {
+      for (const [selector, text] of [['button', 'Maybe Later'], ['[data-testid="onboarding-skip"]', null], ['[data-testid="worktree-region"] [aria-label^="Expand "]', null], [FOLDED_WORKTREES, null]]) {
+        const element = await this.find(selector, text);
+        if (!element) continue;
+        await this.call('POST', `/element/${element}/click`, {});
+        wizard ||= text === null && selector.includes('onboarding');
+        return false;
+      }
+      return wizard && (await this.count('[data-shortcut-worktree-path]')) > 0 && (await this.count('[aria-modal="true"]')) === 0;
+    }, 90_000);
+  }
+
+  /** Adds the project of the paired machine, found in its home directory. */
+  async addPairedProject(directory) {
+    await this.click('button[data-shortcut="project.add"]');
+    await this.click('[data-testid="project-type-paired-daemon"]');
+    // The list moves while the folders below it load, so a click can miss the button.
+    await this.until('project added', async () => {
+      if ((await this.count('[aria-label="Add Paired Daemon Project"]')) === 0) return true;
+      const button = await this.find(`[data-testid="discovered-repo"]:has(span[title="${directory}"]) button`);
+      if (button) await this.call('POST', `/element/${button}/click`, {});
+      return false;
+    }, 60_000);
+  }
+
+  /** Unfolds the project's further worktrees, which appear as they are created. */
+  async unfold() {
+    if (await this.find(FOLDED_WORKTREES)) await this.click(FOLDED_WORKTREES);
+  }
+
+  /** Points the app at the account server of the run and signs in through Settings. */
+  async signIn(origin, email, approve) {
+    await this.run(`localStorage.setItem("ferryx.account.origin", arguments[0]);
+      const general = JSON.parse(localStorage.getItem("ferryx.settings.general") ?? "{}");
+      localStorage.setItem("ferryx.settings.general", JSON.stringify({ ...general, featureTipsEnabled: false, starNagEnabled: false }));`, origin);
+    await this.refresh();
+    await this.settle();
+    await this.press('control', 'alt', 'shift', 'a');
+    await this.click('[data-testid="settings-nav"] nav button', 'Account');
+    await this.fill('#account-email', email);
+    await approve(() => this.click('[data-testid="account-sign-in"] button[type="submit"]'));
+    await this.until('signed in', () => this.count('[data-testid="account-status-bar"]'));
+    await this.press('escape');
+    await this.until('settings closed', async () => (await this.count('[data-testid="settings-nav"]')) === 0);
+  }
+
+  async worktrees() {
+    await this.unfold();
+    return this.run(`return [...document.querySelectorAll("[data-shortcut-worktree-path]")].map((row) => ({
+      path: row.dataset.shortcutWorktreePath, workspaceId: row.dataset.shortcutWorkspaceId, open: row.getAttribute("aria-current") === "true" }));`);
+  }
+
+  async openWorktree(worktree) {
+    await this.unfold();
+    await this.click(`[data-shortcut-worktree-path="${worktree.path}"]`);
+    await this.until(`worktree ${worktree.path} open`, async () => (await this.worktrees()).some((row) => row.path === worktree.path && row.open));
+  }
+
+  /** The tabs of the worktree on screen. */
+  tabs() {
+    return this.run(`return [...document.querySelectorAll('[role="tab"][data-tab-dnd-id]')].map((tab) => ({
+      id: tab.dataset.tabDndId, label: (tab.querySelector("span.truncate") ?? tab).textContent.trim(), selected: tab.getAttribute("aria-selected") === "true" }));`);
+  }
+
+  async selectTab(id) {
+    await this.click(`[role="tab"][data-tab-dnd-id="${id}"]`);
+    await this.until(`tab ${id} selected`, async () => (await this.tabs()).some((tab) => tab.id === id && tab.selected));
+  }
+
+  /** Runs a command of the palette by a click; a focused terminal takes Control chords for itself. */
+  async command(id, title) {
+    await this.click('[data-testid="tabbar-command-palette-button"]');
+    await this.fill('[aria-label="Command palette"] input', title);
+    await this.click(`[aria-label="Command palette"] [data-command-id="${id}"]`);
+    this.tappedAt = Date.now();
+  }
+
+  /** Opens a terminal or browser tab and answers its id. */
+  async newTab(kind) {
+    const before = new Set((await this.tabs()).map((tab) => tab.id));
+    await this.command(...{ terminal: ['tab.newTerminal', 'New terminal tab'], browser: ['tab.newBrowser', 'New browser tab'] }[kind]);
+    return (await this.until(`new ${kind} tab`, async () => (await this.tabs()).find((tab) => !before.has(tab.id)))).value.id;
+  }
+
+  /** The tab list the app saved for a worktree that is not on screen; null where it has none. */
+  savedTabs(worktreePath, isMain) {
+    const file = path.join(this.sessionDir, 'session_state.json');
+    if (!existsSync(file)) return null;
+    for (const workspace of Object.values(JSON.parse(readFileSync(file, 'utf8')).workspaces)) {
+      const layouts = { ...workspace.worktreeLayouts, [workspace.activeWorktreePath]: workspace.layout };
+      const key = Object.keys(layouts).find((saved) => saved === worktreePath || (isMain && saved === '.' && workspace.repoRoot === worktreePath));
+      if (key) return layouts[key].tabs.map((tab) => ({ id: tab.id, label: tab.customTitle ?? tab.label }));
+    }
+    return null;
+  }
+
+  async splitTab(id) {
+    await this.selectTab(id);
+    await this.command('terminal.splitRight', 'Split terminal right');
+  }
+
+  closeTab(id) { return this.click(`[data-shortcut-close-tab="${id}"]`); }
+
+  /** Renames through the command palette; the tab's context menu is a system menu. */
+  async renameTab(id, name) {
+    // The strip numbers tabs of one name; the palette does not.
+    const label = (await this.tabs()).find((tab) => tab.id === id).label.replace(/ \(\d+\)$/, '');
+    await this.selectTab(id);
+    await this.click('[data-testid="tabbar-command-palette-button"]');
+    await this.fill('[aria-label="Command palette"] input', `#${label}`);
+    const rename = `[data-action-id="tab-rename:${id}"]`;
+    const more = '[aria-label="Command palette"] [aria-label="More actions"]';
+    let row = 0;
+    await this.until(`rename action of ${label}`, async () => {
+      if (await this.count(rename)) return true;
+      if (await this.count('[aria-label="Back to commands"]')) return this.click('[aria-label="Back to commands"]').then(() => false);
+      // Only the marked row offers its actions: look at one row further down each time.
+      if (!(await this.count(more))) return false;
+      for (let down = 0; down < row; down++) await this.press('down');
+      row = row === 12 ? 0 : row + 1;
+      if (await this.count(more)) await this.click(more);
+      return false;
+    });
+    await this.click(rename);
+    await this.fill('[aria-label="Command palette"] input[role="textbox"]', name);
+    this.tappedAt = Date.now();
+    await this.click('[aria-label="Command palette"] button', 'Rename');
+    await this.until(`tab named ${name}`, async () => (await this.tabs()).some((tab) => tab.id === id && tab.label === name));
+  }
+
+  /** Ends a session through the System Resources window and answers when it was confirmed. */
+  async killSession(sessionId) {
+    await this.click('button', 'System resources');
+    await this.click(`[aria-label="Kill session ${sessionId}"]`);
+    const confirmed = Date.now();
+    await this.click('[role="alertdialog"][aria-label="Kill session"] button', 'Kill session');
+    await this.until('confirmation gone', async () => (await this.count('[role="alertdialog"]')) === 0);
+    await this.click('[aria-label="Close system resources"]');
+    await this.until('window gone', async () => (await this.count('[data-testid="system-resources-dialog"]')) === 0);
+    return confirmed;
+  }
+}
+
+/**
+ * The mobile bundle is made for its native shell and does not render without one: its mail client
+ * subscribes to native events. These stand-ins take the subscription, refuse every other native
+ * command, as a shell without it does, and note what was asked.
+ */
+export const NATIVE_STAND_INS = `{
+  let next = 1;
+  window.nativeCalls = [];
+  window.__TAURI_INTERNALS__ = {
+    transformCallback: () => next++,
+    unregisterCallback: () => {},
+    invoke: (command) => {
+      if (!window.nativeCalls.includes(command)) window.nativeCalls.push(command);
+      if (command === "plugin:event|listen") return Promise.resolve(next++);
+      if (command === "plugin:event|unlisten") return Promise.resolve();
+      return Promise.reject(command + " needs the native shell");
+    },
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+}`;
+
+/**
+ * Notes what a phone page was told, from its first script on and across the sign-in's page change:
+ * warnings, errors, and how each request and socket ended. No body, query or header is kept.
+ */
+export const PAGE_RECORD = `{
+  const KEY = "qa.record";
+  const text = (value) => value instanceof Error || value instanceof DOMException ? value.name + ": " + value.message + " " + (value.code ?? "") + " " + String(value.stack).slice(0, 400)
+    : typeof value === "string" ? value : (() => { try { return JSON.stringify(value); } catch { return String(value); } })();
+  const note = (...parts) => {
+    const line = new Date().toISOString() + " " + parts.map(text).join(" ").slice(0, 1000);
+    try { sessionStorage.setItem(KEY, ((sessionStorage.getItem(KEY) ?? "") + line + "\\n").slice(-400000)); } catch (error) { window.qaRecordError = String(error); }
+  };
+  const route = (input) => { const url = new URL(input?.url ?? input, location.href); return url.origin === location.origin ? url.pathname : url.origin + url.pathname; };
+  note("page", location.pathname);
+  for (const level of ["warn", "error"]) {
+    const original = console[level].bind(console);
+    console[level] = (...args) => { note("console." + level, ...args); original(...args); };
+  }
+  addEventListener("error", (event) => note("error", event.error ?? event.message));
+  addEventListener("unhandledrejection", (event) => note("unhandled", event.reason));
+  const request = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const since = performance.now();
+    const ended = (how) => note("fetch", init?.method ?? "GET", route(input), how, Math.round(performance.now() - since) + "ms");
+    return request(input, init).then((answer) => { ended(answer.status); return answer; }, (error) => { ended(text(error)); throw error; });
+  };
+  const Socket = window.WebSocket;
+  window.WebSocket = class extends Socket {
+    constructor(url, protocols) {
+      super(url, protocols);
+      const name = route(url);
+      this.addEventListener("open", () => note("socket", name, "open"));
+      this.addEventListener("close", ({ code, reason }) => note("socket", name, "closed", code, reason));
+    }
+  };
+  const openStore = indexedDB.open.bind(indexedDB);
+  indexedDB.open = (...args) => {
+    const opening = openStore(...args);
+    opening.addEventListener("error", () => note("store", args[0], opening.error));
+    opening.addEventListener("blocked", () => note("store", args[0], "blocked"));
+    return opening;
+  };
+}`;
+
+export class Phone extends Session {
+  async record() { writeFileSync(path.join(this.evidence, `page-${this.name}.log`), await this.run('return sessionStorage.getItem("qa.record") ?? "nothing recorded: " + window.qaRecordError;')); }
+
+  async dump(label) {
+    await super.dump(label);
+    await this.record();
+  }
+
+  static launch(name, port, browser, evidence) {
+    return this.open(name, port, { 'webkitgtk:browserOptions': { binary: browser, args: ['--automation', '--enable-write-console-messages-to-stdout=true'] } }, evidence);
+  }
+
+  async signIn(origin, email, approve) {
+    await this.resize(400, 860);
+    await this.navigate(origin);
+    await this.fill('[data-testid="account-email-input"]', email);
+    await approve(() => this.click('[data-testid="request-magic-link-btn"]'));
+    await this.until('home', () => this.count('[data-testid="mobile-home"]'), 60_000);
+    await this.click('[data-testid="phone-panel-start-session"]');
+  }
+
+  signInState() { return this.run('return Object.entries(localStorage);'); }
+
+  /** Starts the app in a browser that holds only another page's sign-in. */
+  async resume(origin, entries) {
+    await this.resize(400, 860);
+    await this.navigate(`${origin}/native-stand-ins.js`);
+    await this.run(`for (const [key, value] of ${JSON.stringify(entries)}) localStorage.setItem(key, value);`);
+    await this.navigate(origin);
+    await this.until('home', () => this.count('[data-testid="mobile-home"]'), 60_000);
+  }
+
+  nativeCalls() { return this.run('return window.nativeCalls'); }
+
+  /** The worktrees the home lists, every group unfolded. */
+  async worktrees() {
+    for (const selector of ['[data-testid="remote-sidebar-group-toggle"][aria-expanded="false"]', FOLDED_WORKTREES]) {
+      if (await this.find(selector)) await this.click(selector);
+    }
+    return this.run(`return [...document.querySelectorAll('[data-testid="remote-sidebar-row"]')].map((row) => ({
+      workspaceId: row.dataset.workspaceId, slug: row.dataset.worktreeSlug, path: row.querySelector("[data-shortcut-worktree-path]")?.dataset.shortcutWorktreePath }));`);
+  }
+
+  async home() {
+    await this.closeSheet();
+    if (await this.count('[data-testid="mobile-session-back"]')) await this.click('[data-testid="mobile-session-back"]');
+    await this.until('home', async () => (await this.worktrees()).length > 0);
+  }
+
+  async openWorktree(worktree) {
+    await this.home();
+    await this.click(`[data-testid="remote-sidebar-row"] [data-shortcut-worktree-path="${worktree.path}"]`);
+    this.tappedAt = Date.now();
+    await this.until('session screen', () => this.count('[data-testid="phone-session-screen"]'));
+  }
+
+  /** Opens the Sessions sheet when the worktree has a session; without one there is no sheet. */
+  async openSheet() {
+    if (await this.count('[data-testid="mobile-session-switcher-sheet"]')) return true;
+    if (!(await this.find('[data-testid="mobile-topbar-session-switcher"]'))) return false;
+    await this.click('[data-testid="mobile-topbar-session-switcher"]');
+    await this.until('Sessions sheet', () => this.count('[data-testid="mobile-session-switcher-sheet"]'));
+    return true;
+  }
+
+  async closeSheet() {
+    if (!(await this.count('[data-testid="mobile-session-switcher-sheet"]'))) return;
+    await this.press('escape');
+    await this.until('sheet closed', async () => (await this.count('[data-testid="mobile-session-switcher-sheet"]')) === 0);
+  }
+
+  /** The rows of the Sessions sheet; none without a sheet. */
+  async sessions() {
+    if (!(await this.openSheet())) return [];
+    return this.run(`return [...document.querySelectorAll('[data-testid^="session-switcher-tab-"]')].map((row) => ({
+      id: row.dataset.testid.slice("session-switcher-tab-".length), sessionId: row.dataset.testid.slice("session-switcher-tab-".length).replace(/^session:/, ""),
+      label: (row.querySelector(".truncate") ?? row).textContent.trim() }));`);
+  }
+
+  /** Starts a terminal in the open worktree, as a thumb would: the empty screen's button, or the sheet's. */
+  async newSession() {
+    await this.until('new terminal', async () => {
+      const empty = await this.find('[data-testid="phone-session-screen"] button', 'New terminal');
+      if (empty) return this.click('[data-testid="phone-session-screen"] button', 'New terminal').then(() => true);
+      if (!(await this.openSheet())) return false;
+      return this.click('[data-testid="session-switcher-new-terminal"]').then(() => true);
+    });
+  }
+
+  /** Shows one session of the open worktree as a terminal. */
+  async openSession(sessionId) {
+    const { value: row } = await this.until(`session ${sessionId} listed`, async () => (await this.sessions()).find((candidate) => candidate.sessionId === sessionId));
+    await this.click(`[data-testid="session-switcher-tab-${row.id}"]`);
+    await this.showTerminal();
+  }
+
+  async showTerminal() {
+    await this.closeSheet();
+    await this.until('terminal view', async () => {
+      if (await this.count('[data-testid="remote-terminal-input-sink"]')) {
+        // The view can open between the look for it and the press on the menu, which then covers it.
+        const menu = await this.find('[data-testid="mobile-overflow-sheet"] [aria-label="Close Actions"]');
+        return menu ? this.call('POST', `/element/${menu}/click`, {}).then(() => false) : true;
+      }
+      // The phone opens a session as a chat: an empty one offers the terminal itself, any other in its menu.
+      for (const button of ['[data-testid="chat-start-terminal"]', '[data-testid="overflow-action-open-terminal"]', '[data-testid="phone-session-screen"] [aria-label="More actions"]']) {
+        const element = await this.find(button);
+        if (element) return this.call('POST', `/element/${element}/click`, {}).then(() => false);
+      }
+      return false;
+    });
+  }
+
+  /** Takes the shown terminal over when the phone says another device holds it, and tells whether it did. */
+  async takeOver() {
+    const button = await this.find('[data-testid="remote-terminal-takeover"]');
+    if (button) await this.call('POST', `/element/${button}/click`, {});
+    // One taken away while the phone was coming back says so first, and offers to ask again.
+    else if (await this.count('[data-testid="remote-terminal-outcome"]')) {
+      const retry = await this.find('[data-testid="remote-terminal-outcome"] button', 'Retry');
+      if (retry) await this.call('POST', `/element/${retry}/click`, {});
+    }
+    return Boolean(button);
+  }
+
+  async typeLine(text) {
+    await this.run('document.querySelector(arguments[0]).focus()', '[data-testid="remote-terminal-input-sink"]');
+    await this.type(text);
+    await this.press('enter');
+  }
+
+  /** What the open terminal shows. */
+  screenText() {
+    return this.run('return [...document.querySelectorAll("[data-grid-line]")].map((line) => line.textContent).join("\\n")');
+  }
+}

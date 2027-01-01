@@ -364,6 +364,36 @@ describe("NativeTerminalPane IPC failure reporting and visible error state", () 
     expect(load).toHaveBeenCalledTimes(2);
   });
 
+  it("asks for older history when a person scrolls up in content that fits on one screen", async () => {
+    const load = nativeTerminalEventMocks.loadPairedHistory;
+    load.mockClear();
+    const view = render(<NativeTerminalPane session={createSession("daemon-session:a")} />);
+    await waitFor(() => expect(nativeTerminalEventMocks.scrollbarListener).not.toBeNull());
+    const fits = () => act(() => {
+      nativeTerminalEventMocks.scrollbarListener?.({ sessionId: "daemon-session:a", total: 24, offset: 0, len: 24 });
+    });
+    const wheel = (deltaY: number) => act(async () => { fireEvent.wheel(view.getByTestId("native-terminal-pane"), { deltaY }); });
+    fits();
+    await wheel(60);
+    expect(load).not.toHaveBeenCalled();
+    await wheel(-60);
+    await wheel(-60);
+    expect(load).toHaveBeenCalledExactlyOnceWith("daemon-session:a");
+    // New output that still fits may have replaced what was loaded.
+    fits();
+    await wheel(-60);
+    expect(load).toHaveBeenCalledTimes(2);
+    // A program that takes the wheel scrolls itself.
+    fits();
+    setSessionMouseTracking("daemon-session:a", true);
+    try {
+      await wheel(-60);
+    } finally {
+      setSessionMouseTracking("daemon-session:a", false);
+    }
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
   it("suppresses the attach error banner across fast retries, surfaces it once the failure persists, and clears it on retry", async () => {
     vi.useFakeTimers();
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});

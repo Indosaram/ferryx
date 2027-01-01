@@ -7,6 +7,7 @@ import { hasRemoteWorkspaceHeader, openRemoteTerminalView } from "./testOpenTerm
 import { openWorkspacePicker } from "./home/phoneHomeTestUtils";
 import { storeAccountSessionToken, clearStoredAccountSessionToken, storeAccountOrigin, clearStoredAccountOrigin } from "./accountSession";
 import { remoteHostStore } from "../state/remoteHostStore";
+import { TAKEOVER_PRESS_LIFETIME_MS } from "../lib/takeoverPresses";
 import * as attachTunnelModule from "./attachTunnel";
 import * as accountAttachModule from "./accountAttach";
 import type { TunnelTransport, TunnelWebSocket, TunnelResponse, FetchLikeInit } from "./attachTunnel";
@@ -35,6 +36,7 @@ const { capturedProps, socketOpenCalls, socketErrors, deferredSignal } = vi.hois
       sessionId?: string;
       createWebSocket?: (path: string) => Promise<any>;
       takeover?: boolean;
+      takeoverUntil?: number;
       onTakeOver?: () => void;
       onTakeoverConsumed?: () => void;
     }>,
@@ -45,7 +47,7 @@ const { capturedProps, socketOpenCalls, socketErrors, deferredSignal } = vi.hois
 });
 
 vi.mock("./RemoteTerminal", () => ({
-  RemoteTerminal: (props: { sessionId?: string; createWebSocket?: (path: string) => Promise<any>; takeover?: boolean; onTakeOver?: () => void; onTakeoverConsumed?: () => void }) => {
+  RemoteTerminal: (props: { sessionId?: string; createWebSocket?: (path: string) => Promise<any>; takeover?: boolean; takeoverUntil?: number; onTakeOver?: () => void; onTakeoverConsumed?: () => void }) => {
     const { sessionId, createWebSocket } = props;
     capturedProps.push(props);
 
@@ -351,12 +353,16 @@ describe("RemoteApp createWebSocket factory stability regression", () => {
     const original = capturedProps[capturedProps.length - 1];
     expect(original.onTakeOver).toBeTypeOf("function");
     const opensBefore = socketOpenCalls.length;
+    const pressedAt = Date.now();
     act(() => {
       original.onTakeOver!();
       original.onTakeOver!();
     });
     const requested = capturedProps[capturedProps.length - 1];
     expect(requested.takeover).toBe(true);
+    // The terminal is told when the press is too old to be repeated.
+    expect(requested.takeoverUntil).toBeGreaterThanOrEqual(pressedAt + TAKEOVER_PRESS_LIFETIME_MS);
+    expect(requested.takeoverUntil).toBeLessThanOrEqual(Date.now() + TAKEOVER_PRESS_LIFETIME_MS);
     expect(socketOpenCalls.length).toBe(opensBefore + 1);
     act(() => requested.onTakeoverConsumed!());
     expect(capturedProps[capturedProps.length - 1].takeover).toBe(false);

@@ -4331,7 +4331,7 @@ impl DaemonSessionService {
             let attachment = if render_grid {
                 attachment.without_history()
             } else {
-                attachment
+                attachment.at_session_size()
             };
             service.validate_machine_target_blocking(&target)?;
             Ok((session, attachment))

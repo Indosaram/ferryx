@@ -749,6 +749,15 @@ impl ScreenMirror {
         seed
     }
 
+    /// The screen and its scrollback as output for a fresh terminal of this size. `None` on the
+    /// alternate screen, whose program redraws itself.
+    pub fn repaint(&self) -> Option<Vec<u8>> {
+        (!self.is_alternate_screen())
+            .then(|| self.serialize())
+            .flatten()
+            .map(|seed| seed.bytes)
+    }
+
     fn serialize(&self) -> Option<ScreenSeed> {
         let (cols, rows) = self.terminal.dimensions().ok()?;
         match self.terminal.reconstruction_bytes() {
@@ -1003,6 +1012,170 @@ mod tests {
         let rows = mirror_rows(&mirror);
         assert_eq!(mirror_rows(&rebuilt), rows);
         assert_eq!(&rows[..2], ["one", "rewritten"]);
+    }
+
+    /// A pane can be shorter than the machine that rendered its screen still thought: its notice bar
+    /// took rows, or it was resized while another device had the terminal.
+    #[test]
+    fn a_repaint_keeps_its_rows_in_a_terminal_of_another_height() {
+        let history: String = (0..60).map(|line| format!("history {line}\r\n")).collect();
+        let shown = "$ run\r\nfirst\r\n\r\n\r\n$ ";
+        for before in [String::new(), format!("{history}\x1b[H\x1b[2J")] {
+            let mut mirror = ScreenMirror::new(62, 49).unwrap();
+            mirror.feed(format!("{before}{shown}").as_bytes());
+            let repaint = mirror.repaint().unwrap();
+            for rows in [3, 20, 35, 49, 60] {
+                let mut pane = ScreenMirror::new(62, rows).unwrap();
+                pane.feed(&repaint);
+                // What a shell writes once it is told the size.
+                let redraw = b"\r\x1b[K\r$ ";
+                pane.feed(redraw);
+                if before.is_empty() {
+                    // The same as where the program itself wrote it.
+                    let mut plain = ScreenMirror::new(62, rows).unwrap();
+                    plain.feed(shown.as_bytes());
+                    assert_eq!(mirror_rows(&pane), mirror_rows(&plain), "{rows} rows");
+                    for screen in [&mut plain, &mut pane] {
+                        screen.resize(62, 49);
+                        screen.feed(redraw);
+                    }
+                    assert_eq!(mirror_rows(&pane), mirror_rows(&plain), "{rows} rows");
+                }
+                if rows >= 20 {
+                    pane.resize(62, 49);
+                    pane.feed(redraw);
+                }
+                let all = mirror_rows(&pane);
+                let text = all.join("\n");
+                assert!(
+                    text.trim_end().ends_with("$ run\nfirst\n\n\n$"),
+                    "{rows} rows: {text}"
+                );
+                assert_eq!(text.matches("first").count(), 1, "{rows} rows: {text}");
+                if rows >= 20 {
+                    assert_eq!(screen_rows(&pane)[1], "first", "{rows} rows: {text}");
+                }
+                if !before.is_empty() {
+                    assert!(text.contains("history 0\nhistory 1\n"), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_repaint_wraps_again_in_a_terminal_of_another_width() {
+        let prompt = "root@ab8b19fe38c1:~/project/.ferryx-worktrees/project/third# ";
+        let wide = "가".repeat(30);
+        let mut mirror = ScreenMirror::new(45, 20).unwrap();
+        mirror.feed(format!("{prompt}echo {wide}\r\n{wide}\r\n\x1b[31m{prompt}").as_bytes());
+        let mut pane = ScreenMirror::from_seed(&mirror.seed().unwrap()).unwrap();
+        assert_eq!(mirror_rows(&pane), mirror_rows(&mirror));
+        for screen in [&mut mirror, &mut pane] {
+            screen.resize(140, 20);
+        }
+        assert_eq!(mirror_rows(&pane), mirror_rows(&mirror));
+        assert_eq!(mirror_rows(&pane)[2], prompt.trim_end());
+    }
+
+    /// What a terminal of the same size repaints is what it was repainted with.
+    #[test]
+    fn a_repaint_keeps_colors_margins_and_the_cursor() {
+        let history = "\x1b[41mred\r\n\x1b[0mplain\r\n".repeat(20);
+        for shown in [
+            "\x1b[41m\r\n\r\nlast".to_string(),
+            format!("\x1b[41mred\x1b[0m{}last", "\r\n".repeat(14)),
+            format!("{}\x1b[42m", "\r\n".repeat(12)),
+            "\x1b[3;7rtop\r\n\r\nin\x1b[5;2H".to_string(),
+            "x".repeat(40),
+            "one\r\ntwo\r\nthree\x1b[2A\x1b[2D".to_string(),
+        ] {
+            let mut mirror = ScreenMirror::new(40, 12).unwrap();
+            mirror.feed(format!("{history}{shown}").as_bytes());
+            let repaint = mirror.repaint().unwrap();
+            let mut pane = ScreenMirror::new(40, 12).unwrap();
+            pane.feed(&repaint);
+            // What comes next lands in the same place, with the same colors.
+            for next in ["", "next", "\r\n\r\n\r\n\r\nafter"] {
+                mirror.feed(next.as_bytes());
+                pane.feed(next.as_bytes());
+                let bytes = |mirror: &ScreenMirror| {
+                    String::from_utf8_lossy(&mirror.repaint().unwrap()).into_owned()
+                };
+                assert_eq!(bytes(&pane), bytes(&mirror), "{shown:?} then {next:?}");
+            }
+        }
+    }
+
+    /// The cursor of a screen with text below it stays in its row in a pane of another height.
+    #[test]
+    fn a_repaint_keeps_the_cursor_in_its_row_at_any_height() {
+        let shown: String = (0..20).map(|line| format!("line {line}\r\n")).collect();
+        let end = "\x1b[4A\x1b[3C";
+        let mut mirror = ScreenMirror::new(40, 24).unwrap();
+        mirror.feed(format!("{shown}{end}").as_bytes());
+        let repaint = mirror.repaint().unwrap();
+        for rows in [8, 24, 50] {
+            let mut pane = ScreenMirror::new(40, rows).unwrap();
+            pane.feed(&repaint);
+            pane.feed(b"HERE");
+            let text = mirror_rows(&pane).join("\n");
+            assert!(
+                text.contains("line 15\nlinHERE\nline 17"),
+                "{rows} rows: {text}"
+            );
+        }
+    }
+
+    /// A pane can be narrower than the screen its repaint was made for, which wraps the history to
+    /// more rows than that screen had.
+    #[test]
+    fn a_repaint_loses_no_row_at_any_width_and_height() {
+        let wide = "가".repeat(28);
+        for history in [0, 1, 10, 20, 31, 100] {
+            // One row of text, one of wide characters, a blank one, and a wide one after text.
+            let printed: String = (0..history + 30)
+                .map(|line| match line % 4 {
+                    0 => format!("{line:03} {}\r\n", "x".repeat(53)),
+                    1 => format!("{wide}\r\n"),
+                    2 => "\r\n".to_string(),
+                    _ => format!("{line:03} 한글\r\n"),
+                })
+                .collect();
+            for end in ["$ ", "last\r\n\r\n\r\n$ "] {
+                let mut mirror = ScreenMirror::new(60, 30).unwrap();
+                mirror.feed(format!("{printed}{end}").as_bytes());
+                let repaint = mirror.repaint().unwrap();
+                for cols in [9, 20, 40, 50, 59, 60, 61, 140] {
+                    for rows in [2, 10, 29, 30, 31, 60] {
+                        let mut pane = ScreenMirror::new(cols, rows).unwrap();
+                        pane.feed(&repaint);
+                        let mut plain = ScreenMirror::new(cols, rows).unwrap();
+                        plain.feed(format!("{printed}{end}").as_bytes());
+                        let text = |mirror: &ScreenMirror| {
+                            mirror_rows(mirror).join("\n").trim_end().to_string()
+                        };
+                        assert_eq!(
+                            text(&pane),
+                            text(&plain),
+                            "{history} rows of history, {cols}x{rows}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The viewer has a theme of its own.
+    #[test]
+    fn a_repaint_sets_only_the_colors_a_program_changed() {
+        let mut mirror = ScreenMirror::new(40, 10).unwrap();
+        mirror.feed(b"\x1b[31mred\x1b[0m\r\n");
+        let text = |mirror: &ScreenMirror| String::from_utf8(mirror.repaint().unwrap()).unwrap();
+        assert!(!text(&mirror).contains("\x1b]4;"), "{:?}", text(&mirror));
+        mirror.feed(b"\x1b]4;3;rgb:12/34/56\x1b\\");
+        let changed = text(&mirror);
+        assert_eq!(changed.matches("\x1b]4;").count(), 1, "{changed:?}");
+        assert!(changed.contains("\x1b]4;3;rgb:12/34/56"), "{changed:?}");
     }
 
     #[test]

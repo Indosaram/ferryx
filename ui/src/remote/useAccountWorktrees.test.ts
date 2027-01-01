@@ -611,3 +611,44 @@ describe("connection failure classification", () => {
     expect(retryAfterSecondsFrom(null)).toBeUndefined();
   });
 });
+
+describe("a first load that fails", () => {
+  const machine = { machineId: "mach-late", machineRecordId: "rec-late", displayName: "late", online: true } as AccountMachineView;
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(listMachines).mockReset().mockResolvedValue([machine]);
+    vi.mocked(requestGrant).mockReset().mockReturnValue(new Promise(() => {}));
+  });
+
+  it.each(["the machine list", "the connection key"])("is tried again by itself within seconds after %s failed", async (step) => {
+    vi.useFakeTimers();
+    try {
+      const key = vi.spyOn(accountAttachModule, "getOrCreateAttachKey").mockResolvedValue({ publicKey: "pub", privateKey: "priv" });
+      if (step === "the machine list") vi.mocked(listMachines).mockRejectedValueOnce(new TypeError("Load failed"));
+      else key.mockRejectedValueOnce(new Error("the key store did not open"));
+      const { result, unmount } = renderHook(() => useAccountWorktrees("https://relay.test", "token", true));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(result.current.error).not.toBeNull();
+      expect(requestGrant).not.toHaveBeenCalled();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(requestGrant).toHaveBeenCalledTimes(1);
+      expect(result.current.error).toBeNull();
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is not tried again once the session is refused", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listMachines).mockRejectedValue(new AccountSessionError("UNAUTHORIZED", "expired", 401));
+      renderHook(() => useAccountWorktrees("https://relay.test", "token", true));
+      await act(async () => { await vi.advanceTimersByTimeAsync(40_000); });
+      expect(listMachines).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

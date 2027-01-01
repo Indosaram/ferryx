@@ -105,6 +105,43 @@ it("inventory readiness enables machine features regardless of the legacy proxy 
   expect(store.getState().machineFeaturesEnabled).toBe(true);
   expect(store.getState().hosts[hostId].authStatus).toBe("paired");
 });
+it("a machine that comes online after the host list was read becomes ready without another read", async () => {
+  const handlers = new Map<string, (event: { payload: unknown }) => void>();
+  vi.mocked(listen).mockImplementation(async (name, handler) => {
+    handlers.set(name, handler as unknown as (event: { payload: unknown }) => void);
+    return () => {};
+  });
+  vi.mocked(invoke).mockResolvedValue({ supported: true, entries: [] });
+  const { bootstrapPairedHostReachability, resetPairedHostReachabilityForTests } = await import("./pairedHostReachability");
+  const { inventory, commands, store } = fixture();
+  vi.mocked(commands.list).mockResolvedValue([{ ...view, online: false }]);
+  const stop = await inventory.subscribeAppWide();
+  await bootstrapPairedHostReachability();
+  await inventory.refresh();
+  const reach = (generation: string, state: string, checkedAtMs: number) => handlers.get("paired_host_reachability_changed")!({
+    payload: { hostId, generation, state, checkedAtMs, lastError: null } });
+
+  reach("8", "online", 1);
+  expect(store.getState().hosts[hostId].online).toBe(false);
+  reach("9", "online", 2);
+  expect(store.getState().hosts[hostId].online).toBe(true);
+  // A dropped connection keeps the machine's projects open.
+  reach("9", "offline", 3);
+  expect(store.getState().hosts[hostId].online).toBe(true);
+  expect(commands.list).toHaveBeenCalledTimes(1);
+
+  // A list read before the return and answered after it does not take the return back.
+  const late = deferred<HostView[]>();
+  vi.mocked(commands.list).mockReturnValue(late.promise);
+  const reading = inventory.refresh();
+  reach("9", "online", 4);
+  late.resolve([{ ...view, online: false }]);
+  await reading;
+  expect(store.getState().hosts[hostId].online).toBe(true);
+  stop();
+  resetPairedHostReachabilityForTests();
+  vi.mocked(listen).mockResolvedValue(() => {});
+});
 it("refresh failure retains offline rows and unknown local capabilities disable machine features", async () => {
   const { inventory, store, commands } = fixture(); await inventory.refresh();
   inventory.setProjectsEnabled(true);

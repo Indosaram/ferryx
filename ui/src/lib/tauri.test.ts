@@ -58,6 +58,7 @@ import {
   getWorktreeDiskScanResult,
   onWorktreeDiskScanProgress,
   onWorkspaceLayoutChanged,
+  onSupervisorPanelEvent,
   previewWorktreeDelete,
   registerProject,
   signalTerminal,
@@ -1347,5 +1348,20 @@ describe("onWorkspaceLayoutChanged", () => {
     core.isTauri.mockReturnValue(false);
     (await onWorkspaceLayoutChanged(vi.fn()))();
     expect(events.listen).not.toHaveBeenCalled();
+  });
+
+  it("asks for the panel again when a session event brings no session", async () => {
+    core.isTauri.mockReturnValue(true);
+    events.listen.mockReset();
+    events.listen.mockResolvedValueOnce(vi.fn());
+    const handler = vi.fn();
+    await onSupervisorPanelEvent(handler);
+    const deliver = events.listen.mock.calls[0][1];
+    // What a machine sends a device that has no agent control there, or not yet.
+    deliver({ payload: { type: "panel.session", sessionRef: "mac:s1", sessionId: "s1", state: "idle", sequence: 3 } });
+    expect(handler.mock.calls).toEqual([[{ type: "panel.resync", reason: "sessionUnavailable", sessionRef: "mac:s1" }]]);
+    const full = { type: "panel.session", sessionRef: "mac:s1", session: { sessionRef: "mac:s1", state: "idle" } };
+    deliver({ payload: full });
+    expect(handler).toHaveBeenLastCalledWith(full);
   });
 });

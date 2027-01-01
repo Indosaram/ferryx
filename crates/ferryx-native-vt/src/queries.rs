@@ -11,9 +11,10 @@ use super::sys::types::{
     GhosttyColorRgb, GhosttyString, GhosttyTerminalImpl, GhosttyTerminalModeConfig,
     GHOSTTY_NO_VALUE, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND,
     GHOSTTY_TERMINAL_DATA_COLOR_CURSOR, GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND,
-    GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, GHOSTTY_TERMINAL_DATA_COLS,
-    GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE,
-    GHOSTTY_TERMINAL_DATA_CURSOR_X, GHOSTTY_TERMINAL_DATA_CURSOR_Y, GHOSTTY_TERMINAL_DATA_MODE,
+    GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT,
+    GHOSTTY_TERMINAL_DATA_COLS, GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP,
+    GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE, GHOSTTY_TERMINAL_DATA_CURSOR_X,
+    GHOSTTY_TERMINAL_DATA_CURSOR_Y, GHOSTTY_TERMINAL_DATA_MODE,
     GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, GHOSTTY_TERMINAL_DATA_ROWS,
     GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_BYTES, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS,
     GHOSTTY_TERMINAL_DATA_TITLE, GHOSTTY_TERMINAL_DATA_TOTAL_ROWS,
@@ -206,17 +207,35 @@ pub fn query_default_cursor_color(
 pub fn query_palette(
     handle: NonNull<GhosttyTerminalImpl>,
 ) -> Result<[ColorRgb; 256], NativeTerminalError> {
+    read_palette(
+        handle,
+        GHOSTTY_TERMINAL_DATA_COLOR_PALETTE,
+        "ghostty_terminal_get(ColorPalette)",
+    )
+}
+
+/// The palette without what programs set with OSC 4.
+pub fn query_default_palette(
+    handle: NonNull<GhosttyTerminalImpl>,
+) -> Result<[ColorRgb; 256], NativeTerminalError> {
+    read_palette(
+        handle,
+        GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT,
+        "ghostty_terminal_get(ColorPaletteDefault)",
+    )
+}
+
+fn read_palette(
+    handle: NonNull<GhosttyTerminalImpl>,
+    data: i32,
+    context: &'static str,
+) -> Result<[ColorRgb; 256], NativeTerminalError> {
     let mut palette = [GhosttyColorRgb::default(); 256];
     // SAFETY: Category: Foreign Array Extraction.
     // Invariant: palette points to writable contiguous storage for exactly 256 GhosttyColorRgb values.
-    let result = unsafe {
-        ghostty_terminal_get(
-            handle.as_ptr(),
-            GHOSTTY_TERMINAL_DATA_COLOR_PALETTE,
-            palette.as_mut_ptr() as *mut c_void,
-        )
-    };
-    NativeTerminalError::from_c_result(result, "ghostty_terminal_get(ColorPalette)")?;
+    let result =
+        unsafe { ghostty_terminal_get(handle.as_ptr(), data, palette.as_mut_ptr() as *mut c_void) };
+    NativeTerminalError::from_c_result(result, context)?;
     Ok(palette.map(ColorRgb::from))
 }
 

@@ -146,6 +146,9 @@ export const INVENTORY_RETRY_OFFSETS_MS = [0, 1_000, 3_000, 10_000] as const;
 /** How long one try may take before it counts as a miss and the retry schedule moves on. */
 export const INVENTORY_ATTEMPT_TIMEOUT_MS = 10_000;
 
+/** The wait after the nth failed read of a machine's inventory; the last one repeats. */
+const INVENTORY_FAILURE_DELAYS_MS = [1_000, 2_000, 5_000, 15_000, 30_000] as const;
+
 /** True once `promise` settles; false after `timeoutMs`, so a hung call counts as a miss. */
 function withinTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
@@ -189,6 +192,9 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
   // Bumped by every inventory call of a host, so an answer from a call that was dropped as hung and
   // replaced never overwrites the rows of the call that replaced it.
   const calls = new Map<string, number>();
+  // Machines whose last read failed: how often in a row, and the one timer until the next read, which
+  // is undefined while that read runs. An answer clears the entry.
+  const failures = new Map<string, { generation: string; count: number; timer?: ReturnType<typeof setTimeout> }>();
   const retries = new Map<string, RetryState>();
   const listeners = new Set<() => void>();
   const notify = () => { for (const listener of [...listeners]) listener(); };
@@ -198,9 +204,18 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
     return cached?.generation === host.generation ? cached.rows : null;
   }
 
+  function forgetFailures(hostId: string) {
+    clearTimeout(failures.get(hostId)?.timer);
+    failures.delete(hostId);
+  }
+
   function loadInventory(host: HostEndpoint & { generation: string }, announce = true): Promise<void> {
     const running = loading.get(host.hostId);
     if (running) return running;
+    const failed = failures.get(host.hostId);
+    // A machine paired again is another connection: what failed before says nothing about it.
+    if (failed && failed.generation !== host.generation) forgetFailures(host.hostId);
+    else if (failed?.timer !== undefined) return Promise.resolve();
     // A call dropped as hung may still answer later; it must not clear the call that replaced it.
     const release = () => { if (loading.get(host.hostId) === load) loading.delete(host.hostId); };
     const call = (calls.get(host.hostId) ?? 0) + 1;
@@ -209,10 +224,24 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
       (rows) => {
         release();
         if (calls.get(host.hostId) !== call) return;
+        forgetFailures(host.hostId);
         inventories.set(host.hostId, { generation: host.generation, rows });
         if (announce) notify();
       },
-      release,
+      () => {
+        release();
+        if (!announce || calls.get(host.hostId) !== call) return;
+        // Nothing else says that the machine can answer now: its entries are resolved again later,
+        // which reads it again, for as long as one of them waits for it. Until then no pass reads it,
+        // so the passes that other machines or the document cause add no reads and no timers.
+        const count = failures.get(host.hostId)?.count ?? 0;
+        const state: { generation: string; count: number; timer?: ReturnType<typeof setTimeout> } = { generation: host.generation, count: count + 1 };
+        state.timer = setTimeout(() => {
+          state.timer = undefined;
+          notify();
+        }, INVENTORY_FAILURE_DELAYS_MS[Math.min(count, INVENTORY_FAILURE_DELAYS_MS.length - 1)]);
+        failures.set(host.hostId, state);
+      },
     );
     loading.set(host.hostId, load);
     return load;
@@ -293,6 +322,19 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
     subscribe(listener: () => void): () => void {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
+    },
+
+    /**
+     * Stops reading every machine that cannot be asked in `remoteState` (unpaired, offline), or
+     * all of them when it is null (signed out). A machine that returns is read at once.
+     */
+    dropInventoryReads(remoteState: RemoteHostState | null): void {
+      for (const hostId of new Set([...failures.keys(), ...loading.keys()])) {
+        if (remoteState && readyPairedHost(remoteState, hostId)) continue;
+        forgetFailures(hostId);
+        loading.delete(hostId);
+        calls.set(hostId, (calls.get(hostId) ?? 0) + 1);
+      }
     },
 
     /**

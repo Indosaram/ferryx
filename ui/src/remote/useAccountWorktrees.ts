@@ -235,6 +235,9 @@ export interface MachineDiscoveryStatus {
 const LINK_CHECK_MS = 60_000;
 /** The first wait before a computer whose link failed is tried again; it doubles up to the check. */
 const LINK_RETRY_MS = 5_000;
+/** The first wait after the computers could not be loaded; each next one is twice as long, up to the last. */
+const LOAD_RETRY_MS = 1_000;
+const LOAD_RETRY_MAX_MS = 30_000;
 const LINK_CHECK_TIMEOUT_MS = 5_000;
 
 /** A computer the relay no longer knows (removed, or a stale name) is offline, never an error. */
@@ -906,7 +909,8 @@ export function useAccountWorktrees(
     const isGenerationAlive = () =>
       !cancelled && activeGenerationRef.current === currentGeneration;
 
-    listMachines(relayUrl, accountSessionToken)
+    let retryTimer: number | undefined;
+    const load = (retryMs: number) => void listMachines(relayUrl, accountSessionToken)
       .then(async (data) => {
         if (!isGenerationAlive()) return;
         setMachines(data);
@@ -915,6 +919,8 @@ export function useAccountWorktrees(
 
         const attachKey = await getOrCreateAttachKey();
         if (!attachKey) throw new Error("Failed to prepare initiator attach key");
+        if (!isGenerationAlive()) return;
+        setError(null);
 
         const onlineMachines = data.filter((m) => m.online !== false);
         const offlineMachines = data.filter((m) => m.online === false);
@@ -945,10 +951,15 @@ export function useAccountWorktrees(
         setError(userFacingError(err, { action: "load your computers" }));
         setLoading(false);
         setInitialized(true);
+        if (limitState) return;
+        // Nothing was linked yet, so no later check of the links would try again.
+        retryTimer = window.setTimeout(() => load(Math.min(retryMs * 2, LOAD_RETRY_MAX_MS)), retryMs);
       });
+    load(LOAD_RETRY_MS);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(retryTimer);
       activeGenerationRef.current += 1;
       closeAll();
     };

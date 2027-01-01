@@ -365,6 +365,30 @@ fn synthetic_remote_session_entry(id: &str, terminal: bool) -> serde_json::Value
     })
 }
 
+/// Such a session has no recovery evidence, which is where other sessions repeat the epoch.
+#[tokio::test]
+async fn a_restored_ssh_session_is_described_with_the_epoch_of_this_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let durable = dir.path().join("remote_sessions.json");
+    let saved = serde_json::json!({
+        "version": 3, "timestamp": 0, "activeWorkspaceId": "", "workspaces": {},
+        "remoteSessions": [synthetic_remote_session_entry("ssh-session", false)]
+    });
+    std::fs::write(&durable, saved.to_string()).unwrap();
+    let daemon = DaemonServer::new();
+    daemon.restore_remote_sessions_at(durable).await.unwrap();
+    let described = daemon.describe_session_identity("ssh-session").await;
+    let DaemonResponse::DescribeSessionOk {
+        session,
+        daemon_epoch,
+    } = described
+    else {
+        panic!("the session is described: {described:?}");
+    };
+    assert_eq!(session.recovery_authority, None);
+    assert_eq!(daemon_epoch, Some(daemon.epoch().to_string()));
+}
+
 #[tokio::test]
 async fn restore_remote_sessions_batch_prunes_stale_terminal_records_and_preserves_live_ones() {
     let dir = tempfile::tempdir().unwrap();

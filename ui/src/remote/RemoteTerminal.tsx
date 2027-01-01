@@ -1,3 +1,4 @@
+import { TunnelError } from "./attachTunnel";
 import type { CSSProperties } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
@@ -142,9 +143,16 @@ type RemoteTerminalProps = {
   readonly followHostSize?: boolean;
   /** Displace a foreign holder on the next dial only; reset after the attempt. */
   readonly takeover?: boolean;
+  /** Who the person saw holding the terminal. Only from them may a takeover be repeated. */
+  readonly takeoverFrom?: TakeoverFrom;
+  /** The takeover was sent already, on a connection that broke before its answer. */
+  readonly takeoverAsked?: boolean;
+  /** From then on (`Date.now()`) the person has moved on, and the takeover is not sent. */
+  readonly takeoverUntil?: number;
+  readonly onTakeoverAsked?: () => void;
   readonly onTakeoverConsumed?: () => void;
   /** Shows the "Take it over" action when this device is refused by a foreign holder. */
-  readonly onTakeOver?: () => void;
+  readonly onTakeOver?: (from: TakeoverFrom) => void;
   readonly showTitleBar?: boolean;
   readonly showKeyDock?: boolean;
   /** Dials a local transport instead of a gateway socket (desktop compatibility renderer). */
@@ -228,7 +236,11 @@ type TerminalOutcomeFrame = {
   exitCode: number | null;
   upgradeRefusal?: boolean;
   takeoverSupported?: boolean;
+  takeoverFrom?: TakeoverFrom;
 };
+
+/** `takenGeneration` is the mark of the takeover the holder got it by; an older machine names none. */
+export type TakeoverFrom = { readonly takenGeneration?: number; readonly holder?: string };
 
 const MAX_GRID_COLS = 512;
 const MAX_GRID_ROWS = 256;
@@ -1000,6 +1012,10 @@ export function RemoteTerminal({
   onAgentStateFrame,
   followHostSize = false,
   takeover = false,
+  takeoverFrom,
+  takeoverAsked = false,
+  takeoverUntil,
+  onTakeoverAsked,
   onTakeoverConsumed,
   onTakeOver,
   showTitleBar = true,
@@ -1035,15 +1051,25 @@ export function RemoteTerminal({
   onEpochUnknownRef.current = onEpochUnknown;
   const ownerContinuityRef = useRef({ ownerRestoresPanes, restoring, onOwnerLost });
   ownerContinuityRef.current = { ownerRestoresPanes, restoring, onOwnerLost };
-  // Displacement is one dial's worth of authority, never a standing preference. Armed by the
-  // prop reaching true and spent by the one attempt it arms: a later automatic reconnect goes
-  // through ordinary admission and is refused again while the other device still holds the pane.
-  // The parent clears its request only after the dial consumes it.
+  // Displacement is one admission's worth of authority, never a standing preference. Armed by the
+  // prop reaching true and spent by the first dial the machine answers: a later automatic
+  // reconnect goes through ordinary admission and is refused again while the other device still
+  // holds the pane. A dial whose connection broke before any answer may have been carried out, and
+  // somebody may have taken the terminal since: the next dial asks plainly, and only when the very
+  // holder the person saw still has it, the takeover is sent again.
+  // The parent clears its request only after it is spent.
   const takeoverBudgetRef = useRef(takeover);
   const takeoverArmedRef = useRef(takeover);
+  const takeoverAskedRef = useRef(takeoverAsked);
+  const takeoverFromRef = useRef(takeoverFrom);
+  takeoverFromRef.current = takeoverFrom;
+  const takeoverUntilRef = useRef(takeoverUntil);
+  takeoverUntilRef.current = takeoverUntil;
+  const takeoverRepeatRef = useRef<TakeoverFrom | null>(null);
   if (takeover !== takeoverArmedRef.current) {
     takeoverArmedRef.current = takeover;
-    if (takeover) takeoverBudgetRef.current = true;
+    takeoverBudgetRef.current = takeover;
+    takeoverAskedRef.current = takeoverAsked;
   }
   // The account tunnel dials the machine terminal protocol: PTY input is raw binary and
   // resize/signal/scroll are MachineTerminalControl frames fenced by the Epoch generation
@@ -2094,6 +2120,8 @@ export function RemoteTerminal({
           upgradeRefusal: true,
           takeoverSupported: deniedStatus === 409 && typeof error === "object" && error !== null &&
             "takeoverSupported" in error && error.takeoverSupported === true,
+          takeoverFrom: error instanceof TunnelError
+            ? { takenGeneration: error.takenGeneration, holder: error.detail } : undefined,
           exitCode: null,
         };
         setTerminalOutcome(latestValidatedOutcome);
@@ -2597,21 +2625,53 @@ export function RemoteTerminal({
         }
         // The machine tunnel renders the grid server-side (Ghostty mirror); geometry stays
         // server-owned, so cols/rows are never sent on this route.
-        const displace = takeoverBudgetRef.current;
-        takeoverBudgetRef.current = false;
-        if (displace) onTakeoverConsumed?.();
-        const pathAndQuery = `/api/v1/terminal/${encodeURIComponent(socketRequest.sessionId)}?daemonEpoch=${encodeURIComponent(epoch)}&render=grid${displace ? "&takeover=1" : ""}${attachedEndSequence ? `&afterSequence=${attachedEndSequence}` : ""}`;
+        // Nothing draws this again while the phone dials, so the limit is read here.
+        if (takeoverBudgetRef.current && takeoverUntilRef.current !== undefined && Date.now() >= takeoverUntilRef.current) {
+          takeoverBudgetRef.current = false;
+          onTakeoverConsumed?.();
+        }
+        const from = takeoverFromRef.current;
+        const repeatFrom = takeoverBudgetRef.current ? takeoverRepeatRef.current : null;
+        takeoverRepeatRef.current = null;
+        const displace = takeoverBudgetRef.current && (!takeoverAskedRef.current || repeatFrom !== null);
+        if (displace && repeatFrom === null) {
+          takeoverAskedRef.current = true;
+          onTakeoverAsked?.();
+        }
+        const spendTakeover = () => {
+          if (!takeoverBudgetRef.current) return;
+          takeoverBudgetRef.current = false;
+          onTakeoverConsumed?.();
+        };
+        const answerDial = (answered: WebSocketLike) => {
+          spendTakeover();
+          initSocket(answered);
+        };
+        const failDial = (error: unknown) => {
+          if (!displace && takeoverBudgetRef.current && sequence === dialSequence && !disposed &&
+            error instanceof TunnelError && error.code === "CONTROL_CONFLICT" && error.takenGeneration !== undefined &&
+            error.takenGeneration === from?.takenGeneration && (from.holder === undefined || from.holder === error.detail)) {
+            takeoverRepeatRef.current = { takenGeneration: error.takenGeneration, holder: error.detail };
+            dial();
+            return;
+          }
+          if (error && typeof error === "object" && "status" in error && error.status !== undefined) spendTakeover();
+          reportDialFailure(error);
+        };
+        const meantFor = repeatFrom === null ? ""
+          : `&takenGeneration=${repeatFrom.takenGeneration}${repeatFrom.holder ? `&takenHolder=${encodeURIComponent(repeatFrom.holder)}` : ""}`;
+        const pathAndQuery = `/api/v1/terminal/${encodeURIComponent(socketRequest.sessionId)}?daemonEpoch=${encodeURIComponent(epoch)}&render=grid${displace ? "&takeover=1" : ""}${meantFor}${attachedEndSequence ? `&afterSequence=${attachedEndSequence}` : ""}`;
         try {
           const socketOrPromise = createWebSocket(pathAndQuery);
           if (socketOrPromise instanceof Promise) {
             socketOrPromise
-              .then(initSocket)
-              .catch(reportDialFailure);
+              .then(answerDial)
+              .catch(failDial);
           } else {
-            initSocket(socketOrPromise);
+            answerDial(socketOrPromise);
           }
         } catch (error) {
-          reportDialFailure(error);
+          failDial(error);
         }
         return;
       }
@@ -4300,7 +4360,7 @@ export function RemoteTerminal({
                 <button
                   type="button"
                   data-testid="remote-terminal-takeover"
-                  onClick={() => onTakeOver?.()}
+                  onClick={() => onTakeOver?.(terminalOutcome?.takeoverFrom ?? {})}
                   className="min-h-11 rounded-md border border-chat-border px-5 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 >
                   Take it over here

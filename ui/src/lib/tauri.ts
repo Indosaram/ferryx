@@ -1059,10 +1059,19 @@ export async function onWorkspaceLayoutChanged(handler: (change: WorkspaceLayout
   }
 }
 
-/** `panel.*` owner frames forwarded by the desktop shell as `supervisor_panel_event`. */
+/**
+ * `panel.*` owner frames forwarded by the desktop shell as `supervisor_panel_event`.
+ *
+ * A machine that does not let this one control its agents, or not yet, names a changed session
+ * without its entry. That says the panel moved and is no row to show.
+ */
 export async function onSupervisorPanelEvent(handler: (event: PanelEvent) => void): Promise<UnlistenFn> {
   if (!isTauri()) return () => undefined;
-  return listen<PanelEvent>("supervisor_panel_event", (event) => handler(event.payload));
+  return listen<PanelEvent | { type: "panel.session"; sessionRef: string; session?: undefined }>("supervisor_panel_event", ({ payload }) => {
+    if (payload.type === "panel.session" && !payload.session) {
+      handler({ type: "panel.resync", reason: "sessionUnavailable", sessionRef: "sessionRef" in payload ? payload.sessionRef : null });
+    } else handler(payload as PanelEvent);
+  });
 }
 
 export async function onWorktreeDiskScanProgress(

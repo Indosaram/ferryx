@@ -290,6 +290,25 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(refreshHub).not.toHaveBeenCalled();
   });
 
+  it("reads the panel once more, not once per event, when sessions change all the time", async () => {
+    setHub(standbyHub());
+    const { handlers, load } = renderHost("sidebar");
+    expect(await screen.findAllByTestId("decision-card")).toHaveLength(2);
+    vi.useFakeTimers();
+    try {
+      const changed = { type: "panel.resync", reason: "sessionUnavailable", sessionRef: "local:s1" } as const;
+      await act(async () => { for (let count = 0; count < 20; count += 1) handlers[0](changed); });
+      expect(load).toHaveBeenCalledTimes(2);
+      // The events since that read are answered by one more, and nothing follows it.
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(load).toHaveBeenCalledTimes(3);
+      await act(async () => handlers[0](changed));
+      expect(load).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("turns read-only and reconnects when a write is refused because the holder is unreachable", async () => {
     setHub(standbyHub());
     const setPaused = vi.fn(async () => ({ ok: false, stale: false, message: "unreachable", code: "SUPERVISOR_UNAVAILABLE" }) as const);

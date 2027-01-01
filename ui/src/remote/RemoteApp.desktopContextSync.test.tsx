@@ -1,10 +1,10 @@
 import { openRemoteTerminalView, hasRemoteWorkspaceHeader } from "./testOpenTerminal";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { findSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteApp, desktopContextSyncDecision } from "./RemoteApp";
 import { REMOTE_DESKTOP_SIDEBAR_QUERY, normalizeRemoteWorkspaceState } from "./RemoteSessionList";
-import { clearStoredAccountSessionToken, storeAccountSessionToken } from "./accountSession";
+import { clearAccountLastSelectedTarget, clearStoredAccountSessionToken, getAccountLastSelectedTarget, storeAccountSessionToken } from "./accountSession";
 import * as accountSessionModule from "./accountSession";
 import * as attachTunnelModule from "./attachTunnel";
 import * as accountAttachModule from "./accountAttach";
@@ -86,6 +86,8 @@ let stateDeferreds: Array<{ promise: Promise<TunnelResponse>; resolve: (value: T
 let openedSocketPaths: string[] = [];
 let eventSockets: MockSocket[] = [];
 let worktreeIdentitySlug: string | null = "main";
+/** Called for every read of the sessions; the answer waits for what it returns. */
+let sessionsRead: () => Promise<void> | undefined = () => undefined;
 
 function addPath(input: RequestInfo | URL, init?: RequestInit) {
   const raw =
@@ -264,6 +266,7 @@ beforeEach(() => {
   openedSocketPaths = [];
   eventSockets = [];
   worktreeIdentitySlug = "main";
+  sessionsRead = () => undefined;
   sessionsCompleteness = "complete";
   sessionsPayload = [
     session(SID_FIRST, "first shell"),
@@ -366,6 +369,7 @@ beforeEach(() => {
         if ((init?.method ?? "GET") === "POST") {
           return respond({ revision: "1", ...session(SID_FIRST, "spawned session") });
         }
+        await sessionsRead();
         return respond({ revision: "1", completeness: sessionsCompleteness, sessions: sessionsPayload });
       }
       if (path.startsWith("/api/v1/workspace/state")) {
@@ -871,6 +875,133 @@ describe("always-follow desktop focus", () => {
     expect(terminalPaths().every((entry) => !entry.includes("dddddddd"))).toBe(true);
     expect(marked(sessionRow(SID_SECOND))).toBe(true);
     expect(postSelectPaths()).toHaveLength(0);
+  });
+
+  it("follows the desktop to the last session when its focus moves twice at once", async () => {
+    armState(focusOn(SID_SECOND));
+    await mountAccountApp();
+    await pickSession(SID_FIRST);
+    await waitFor(() => expect(terminalPaths().some((entry) => entry.includes(SID_FIRST))).toBe(true));
+    const socket = await eventsSocket();
+    let reads = 0;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    sessionsRead = () => { reads += 1; return reads > 1 ? held : undefined; };
+
+    armState(focusOn(SID_DESKTOP));
+    await act(async () => { socket.onmessage?.({ data: focusChanged() }); });
+    // The first read belongs to the follow; the selection it makes and the list wait for theirs.
+    await waitFor(() => expect(reads).toBe(3));
+    armState(focusOn(SID_SECOND));
+    await act(async () => { socket.onmessage?.({ data: focusChanged().replace(/9100/g, "9101") }); });
+    await waitFor(() => expect(reads).toBeGreaterThan(3));
+    const before = terminalPaths().length;
+    await act(async () => { release(); });
+
+    await waitFor(() => expect(terminalPaths().slice(before).some((entry) => entry.includes(SID_SECOND))).toBe(true));
+  });
+
+  it.each(["a focus that still waited", "the focus that was being followed"])("keeps the worktree a person taps against %s", async (owed) => {
+    const other = { worktree: { wsId: "ws-ferryx", slug: "feat-other" } };
+    sessionsPayload = [session(SID_FIRST, "first shell"), session(SID_SECOND, "second shell", other), session(SID_DESKTOP, "desktop shell", other)];
+    const focusElsewhere = (sessionId: string) => ({
+      activeContext: { ...focusOn(sessionId).activeContext, worktreeSlug: "feat-other", worktreeLabel: "feat-other" }, daemonEpoch: EPOCH,
+    });
+    armState(focusElsewhere(SID_SECOND));
+    await mountAccountApp();
+    await pickSession(SID_FIRST);
+    await waitFor(() => expect(terminalPaths().some((entry) => entry.includes(SID_FIRST))).toBe(true));
+    const socket = await eventsSocket();
+    let reads = 0;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    // What a later focus reads is answered, so that it waits for the selection and not for an answer.
+    sessionsRead = () => { reads += 1; return reads === 2 || reads === 3 ? held : undefined; };
+    armState(focusElsewhere(SID_DESKTOP));
+    await act(async () => { socket.onmessage?.({ data: focusChanged() }); });
+    await waitFor(() => expect(reads).toBe(3));
+    if (owed === "a focus that still waited") {
+      armState(focusElsewhere(SID_SECOND));
+      await act(async () => { socket.onmessage?.({ data: focusChanged().replace(/9100/g, "9101") }); });
+      await waitFor(() => expect(reads).toBeGreaterThan(3));
+      await act(async () => {});
+    }
+
+    await selectWorktreeRow();
+    await act(async () => { release(); });
+    await waitFor(() => expect(marked(sessionRow(SID_FIRST))).toBe(true));
+    const states = stateGetCount();
+    await act(async () => { socket.onmessage?.({ data: focusChanged().replace(/9100/g, "9102") }); });
+    await waitFor(() => expect(stateGetCount()).toBeGreaterThan(states));
+    await act(async () => {});
+
+    expect(marked(sessionRow(SID_FIRST))).toBe(true);
+    const dialled = terminalPaths().length;
+    // The next change is newer than the tap.
+    const next = owed === "a focus that still waited" ? SID_DESKTOP : SID_SECOND;
+    armState(focusElsewhere(next));
+    await act(async () => { socket.onmessage?.({ data: focusChanged().replace(/9100/g, "9103") }); });
+    await waitFor(() => expect(terminalPaths().slice(dialled).some((entry) => entry.includes(next))).toBe(true));
+  });
+
+  it("opens the worktree a phone taps while it follows the desktop", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false,
+    }));
+    armState(focusOn(SID_SECOND));
+    storeAccountSessionToken(TOKEN, window.location.origin);
+    render(<RemoteApp />);
+    fireEvent.click(await findSidebarRow("ws-ferryx", "main"));
+    const socket = await eventsSocket();
+    await waitFor(() => expect(getAccountLastSelectedTarget(window.location.origin)).toMatchObject({ worktreeSlug: "main" }));
+    fireEvent.click(await screen.findByTestId("mobile-session-back"));
+    await screen.findByTestId("mobile-home");
+    await waitFor(async () => expect(await findSidebarRow("ws-ferryx", "main")).toBeEnabled());
+    clearAccountLastSelectedTarget(window.location.origin);
+    let reads = 0;
+    sessionsRead = () => { reads += 1; return reads > 1 ? new Promise<void>(() => {}) : undefined; };
+    armState(focusOn(SID_DESKTOP));
+    await act(async () => { socket.onmessage?.({ data: focusChanged() }); });
+    await waitFor(() => expect(reads).toBe(3));
+
+    const row = await findSidebarRow("ws-ferryx", "main");
+    await act(async () => { fireEvent.click(row); });
+
+    expect(screen.getByTestId("phone-session-screen")).toBeTruthy();
+    expect(getAccountLastSelectedTarget(window.location.origin)).toMatchObject({ worktreeSlug: "main" });
+  });
+
+  it("opens the session a phone taps while it follows the desktop", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false,
+    }));
+    sessionsPayload = [session(SID_FIRST, "first shell"), session(SID_SECOND, "second shell"), session(SID_DESKTOP, "desktop shell")];
+    armState(focusOn(SID_SECOND));
+    storeAccountSessionToken(TOKEN, window.location.origin);
+    render(<RemoteApp />);
+    fireEvent.click(await findSidebarRow("ws-ferryx", "main"));
+    const socket = await eventsSocket();
+    await waitFor(() => expect(getAccountLastSelectedTarget(window.location.origin)).toMatchObject({ worktreeSlug: "main" }));
+    await waitFor(() => expect(screen.getByTestId("mobile-topbar-session-switcher")).toBeEnabled());
+    let reads = 0;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    sessionsRead = () => { reads += 1; return reads === 2 || reads === 3 ? held : undefined; };
+    armState(focusOn(SID_DESKTOP));
+    await act(async () => { socket.onmessage?.({ data: focusChanged() }); });
+    await waitFor(() => expect(reads).toBe(3));
+
+    fireEvent.click(screen.getByTestId("mobile-topbar-session-switcher"));
+    const sheet = await screen.findByTestId("mobile-session-switcher-sheet");
+    const row = within(sheet).getAllByRole("button").find((button) =>
+      button.dataset.testid?.startsWith("session-switcher-tab-") && button.textContent?.includes("second shell"));
+    expect(row).toBeEnabled();
+    await act(async () => { fireEvent.click(row!); });
+    await act(async () => { release(); });
+
+    await waitFor(() => expect(document.title).toContain("second shell"));
+    await act(async () => {});
+    expect(document.title).toContain("second shell");
   });
 
   it("preserves Terminal mode across worktree focus changes while following the desktop", async () => {

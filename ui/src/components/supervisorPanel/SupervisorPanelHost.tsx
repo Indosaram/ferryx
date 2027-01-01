@@ -105,6 +105,9 @@ export type SupervisorPanelHostProps = {
   trafficLightClearancePx?: number;
 };
 
+/** The pause between two reads of the panel that only events of single sessions asked for. */
+const SESSION_READ_PAUSE_MS = 2_000;
+
 /** `actions` with every write that could not reach the supervisor reported to `onLost`. */
 function watchLostWrites(actions: PanelActions, onLost: () => void): PanelActions {
   const watch = async (call: Promise<PanelActionResult>): Promise<PanelActionResult> => {
@@ -359,10 +362,29 @@ export function SupervisorPanelHost({
   // read that got no answer.
   const refreshHubRef = useRef(refreshHub);
   refreshHubRef.current = refreshHub;
+  // A busy machine changes sessions all the time: the next read for one waits until the last has
+  // ended and this long after it, and answers every event since.
+  const sessionReadRef = useRef({ isWaiting: false, isDue: false });
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => { isMountedRef.current = false; };
+  }, []);
+  const readForSession = () => {
+    const pending = sessionReadRef.current;
+    pending.isDue = pending.isWaiting;
+    if (pending.isWaiting) return;
+    pending.isWaiting = true;
+    void reload().then(() => setTimeout(() => {
+      pending.isWaiting = false;
+      if (pending.isDue && isMountedRef.current) readForSession();
+    }, SESSION_READ_PAUSE_MS));
+  };
   // A resync naming one session says only that row is stale: the lease and the holder view did
   // not change, so only the panel is read again.
   resyncRef.current = (event) => {
-    if (!event.sessionRef) void refreshHubRef.current();
+    if (event.sessionRef) return readForSession();
+    void refreshHubRef.current();
     void reload();
   };
   const onLost = useCallback(() => setLost(true), []);
