@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { createLink } from "../link";
 import { fakeAccess, fakeApp, fakeNetwork, manualClock, SESSION, settle } from "../testing/fakes";
-import { type Answer, fakeMachine, fakePeer, type Request } from "../testing/machine";
+import { type Answer, fakeMachine, fakePeer, type Request } from "./testing/machine";
 import type { LiveConnection, PairedComputer, RouteHint, RoutePreferences } from "../types";
 import { createAccountOpener } from "./account";
 import { createEngine, networkOf } from "./index";
@@ -160,7 +160,6 @@ describe("an account computer over the relay", () => {
   });
 
   test.each([
-    ["an expired session", { status: 401, body: { code: "UNAUTHORIZED" }, headers: E2E }, { code: "UNAUTHORIZED", status: 401 }],
     ["a suspended plan", { status: 403, body: { code: "REMOTE_SUSPENDED" } }, { code: "REMOTE_SUSPENDED", status: 403 }],
     ["a busy relay", { status: 429, body: { code: "RATE_LIMITED" }, headers: { "retry-after": "42" } }, { code: "RATE_LIMITED", retryAfterSeconds: 42 }],
     ["a sleeping computer", { status: 409, body: { code: "MACHINE_OFFLINE" } }, { code: "MACHINE_OFFLINE" }],
@@ -171,6 +170,15 @@ describe("an account computer over the relay", () => {
     await expect(t.account(signal())).rejects.toMatchObject(want);
   });
 
+  test("an expired session is told by the computer list, never by one computer's refusal", async () => {
+    const t = setup();
+    const refused = { status: 401, body: { code: "UNAUTHORIZED" }, headers: E2E };
+    t.service.reply = (path) => (path.includes("/attach/session") ? refused : undefined);
+    await expect(t.account(signal())).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
+    t.service.reply = (path) => (path.includes("/attach/session") || (path.endsWith("/machines") && t.allocations().length > 1) ? refused : undefined);
+    await expect(t.account(signal())).rejects.toMatchObject({ code: "UNAUTHORIZED", status: 401 });
+  });
+
   test("a computer that forgot this phone is paired again, on a tunnel of its own", async () => {
     const t = setup();
     (await t.account(signal())).close();
@@ -178,6 +186,8 @@ describe("an account computer over the relay", () => {
     const again = await t.account(signal());
     await again.fetch("/api/v1/thing");
     expect(t.machine.requests.at(-1)!.headers.authorization).toBe("Bearer device-2");
+    await settle();
+    console.log("OPEN", JSON.stringify([t.machine.open(), t.machine.requests]));
     expect(t.machine.open()).toHaveLength(1);
   });
 
@@ -234,6 +244,8 @@ describe("WebRTC", () => {
     expect(t.machine.requests.at(-1)!.via).toBe("fxw1|1");
     expect(t.machine.open()).toContain("relay-1");
     t.clock.advance(60_000);
+    await settle();
+    console.log("OPEN2", JSON.stringify(t.machine.open()));
     expect(t.machine.open()).toEqual(["fxw1|1"]);
   });
 

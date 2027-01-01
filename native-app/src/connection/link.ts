@@ -114,7 +114,10 @@ export function createLink(open: Opener, usesAccount: boolean, ports: LinkPorts)
       // Nothing opened for one account may serve another.
       if (usesAccount && !sameSession(session, now)) {
         session = now;
-        if (state.wanted) {
+        const { phase } = state;
+        // The link whose refusal ended the session has said so already.
+        const told = !now && phase.name === "stopped" && phase.fault.code === "UNAUTHORIZED";
+        if (state.wanted && !told) {
           dispatch({ type: "release" });
           dispatch({ type: "want" });
         }

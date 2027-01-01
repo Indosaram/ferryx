@@ -68,7 +68,15 @@ export function createAccountOpener(machineId: string, ports: WirePorts) {
       return await pair(session, target, signal, stillOurs);
     } catch (error) {
       // The next attempt reads the list again: the computer may have been enrolled anew.
+      const listed = computer !== null;
       computer = null;
+      const { code, status } = (error ?? {}) as { code?: unknown; status?: unknown };
+      if (listed && code === "UNAUTHORIZED" && status === 401) {
+        // As in the current app only the list decides whether the session is over: one computer
+        // that refuses it must not sign the phone out of all the others.
+        await listComputers(ports, session, signal);
+        throw new ConnectionError("UNAUTHENTICATED", "the account session is valid, but not for this computer");
+      }
       throw error;
     }
   };

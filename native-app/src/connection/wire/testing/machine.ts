@@ -2,10 +2,10 @@
 // stream, as the gateway of the daemon does, so the real protocol code of packages/remote-core runs.
 import { createHash } from "node:crypto";
 
-import { decodeMuxFrame, encodeMuxFrame, MuxKind, RELAY_MUX_HELLO_OK } from "../../../../packages/remote-core/src/tunnelMux";
+import { decodeMuxFrame, encodeMuxFrame, MuxKind, RELAY_MUX_HELLO_OK } from "../../../../../packages/remote-core/src/tunnelMux";
 
-import { FerryxCoreError, type CoreErrorCode, type FerryxTunnel, type NativeByteCarrier, type ProbeRequest, type TunnelParams } from "../../../modules/ferryx-core/src/core";
-import type { TunnelCore } from "../wire/tunnels";
+import { FerryxCoreError, type CoreErrorCode, type FerryxTunnel, type NativeByteCarrier, type ProbeRequest, type TunnelParams } from "../../../../modules/ferryx-core/src/core";
+import type { TunnelCore } from "../tunnels";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 
