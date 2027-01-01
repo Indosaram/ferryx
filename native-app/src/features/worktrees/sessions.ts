@@ -45,6 +45,10 @@ export function createSessions(before: SessionInventory | null, now: () => numbe
       this.observe([{ ...rest, agentType: agent, source: "agent_state", observedAt: now() }]);
       return true;
     },
+    /** Gone at once; the next list says the same. */
+    ended(sessionId: string): void {
+      if (inventory) set({ ...inventory, entries: inventory.entries.filter((entry) => entry.sessionId !== sessionId) });
+    },
     /** The person saw how the agent ended. */
     seen(sessionId: string): void {
       set(acknowledgeSessionOutcome(inventory, sessionId));

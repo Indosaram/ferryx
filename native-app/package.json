@@ -80,6 +80,10 @@
       "<rootDir>/ios/",
       "<rootDir>/android/"
     ],
+    "transformIgnorePatterns": [
+      "/node_modules/(?!(.pnpm|react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|@sentry/react-native|native-base|standard-navigation|@noble))",
+      "/node_modules/react-native-reanimated/plugin/"
+    ],
     "resolver": "react-native-reanimated/jest/resolver",
     "modulePaths": [
       "<rootDir>/node_modules"

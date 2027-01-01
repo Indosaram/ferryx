@@ -180,6 +180,12 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
       await read();
     },
     seen: sessions.seen,
+    /** A session that this phone just started, as the computer answered it. */
+    started(row: object): void {
+      const parsed = parseSessionsPayload(machineId, { completeness: "partial", sessions: [row] }, clock.now());
+      if (parsed.ok && !over) sessions.listed(parsed.inventory);
+    },
+    ended: sessions.ended,
     dispose() {
       over = true;
       cancelTimer();

@@ -8,7 +8,9 @@ type Glyphs = Readonly<Record<string, { ios: SFSymbol; android: string }>>;
 export const icons = {
   add: { ios: "plus", android: "\ue145" },
   alert: { ios: "exclamationmark.triangle", android: "\ue002" },
+  archive: { ios: "archivebox", android: "\ue149" },
   attach: { ios: "paperclip", android: "\ue226" },
+  back: { ios: "chevron.left", android: "\ue5cb" },
   branch: { ios: "arrow.triangle.branch", android: "\ue97a" },
   calendar: { ios: "calendar", android: "\uebcc" },
   chat: { ios: "bubble.left", android: "\ue0b7" },
@@ -22,6 +24,8 @@ export const icons = {
   edit: { ios: "pencil", android: "\ue3c9" },
   error: { ios: "exclamationmark.circle", android: "\ue000" },
   expand: { ios: "chevron.down", android: "\ue5cf" },
+  filter: { ios: "line.3.horizontal.decrease", android: "\ue152" },
+  filterOn: { ios: "line.3.horizontal.decrease.circle.fill", android: "\uef4f" },
   folder: { ios: "folder", android: "\ue2c7" },
   link: { ios: "link", android: "\ue157" },
   lock: { ios: "lock", android: "\ue897" },
@@ -38,9 +42,12 @@ export const icons = {
   scan: { ios: "qrcode.viewfinder", android: "\uf206" },
   search: { ios: "magnifyingglass", android: "\ue8b6" },
   send: { ios: "arrow.up", android: "\ue5d8" },
+  sessions: { ios: "square.stack", android: "\ue53b" },
   settings: { ios: "gearshape", android: "\ue8b8" },
+  snooze: { ios: "moon", android: "\ue046" },
   stop: { ios: "stop.fill", android: "\ue047" },
   terminal: { ios: "terminal", android: "\ueb8e" },
+  unarchive: { ios: "tray.and.arrow.up", android: "\ue169" },
   undo: { ios: "arrow.uturn.backward", android: "\ue166" },
 } as const satisfies Glyphs;
 export type IconName = keyof typeof icons;
