@@ -293,3 +293,19 @@ export async function raceAuthenticatedDirectRoute(
     rejected,
   };
 }
+
+/** What says which runtime a page is; `isTauri` is the app shell around the WebView. */
+export interface DirectRuntimeEnvironment {
+  isTauri: boolean;
+  userAgent: string;
+  maxTouchPoints?: number;
+}
+
+/** The native mobile shell is Tauri on iOS/iPadOS/Android; desktop Tauri and browsers are `web`. */
+export function classifyDirectRuntime(env: DirectRuntimeEnvironment): DirectRuntime {
+  if (!env.isTauri) return "web";
+  const ua = env.userAgent;
+  const mobile = /\b(?:android|iphone|ipad|ipod)\b/i.test(ua)
+    || (/\bmacintosh\b/i.test(ua) && (env.maxTouchPoints ?? 0) > 1);
+  return mobile ? "native-mobile" : "web";
+}

@@ -1,15 +1,13 @@
+import * as core from "@ferryx/remote-core/directPathUpgrade";
 import * as directRoute from "@ferryx/remote-core/directRoute";
-import {
-  normalizeAuthenticatedDirectOrigin,
-  normalizeDirectCandidateOrigin,
-  type AvailableTransport,
-  type CandidateEndpoint,
-  type DirectRouteDecision,
-  type DirectRuntime,
-  type TransportPreference,
+import type {
+  AvailableTransport,
+  CandidateEndpoint,
+  DirectRouteDecision,
+  DirectRuntime,
+  TransportPreference,
 } from "@ferryx/remote-core/directRoute";
-import type { TunnelTransport, TunnelWebSocket } from "@ferryx/remote-core/tunnel";
-import type { HostRouteState } from "./pairedHostRoute";
+import { systemClock } from "@ferryx/remote-core/ports";
 import { REMOTE_DIRECT_PATH_STORAGE_KEY } from "./storageKeys";
 
 /**
@@ -32,122 +30,99 @@ import { REMOTE_DIRECT_PATH_STORAGE_KEY } from "./storageKeys";
  * Its direct path is the WebRTC DataChannel instead (`createDirectUpgradeController` below).
  */
 
-export type ProbeFailureReason =
-  | "timeout"
-  | "blocked"
-  | "network"
-  | "http-error";
+export {
+  DEFAULT_PROBE_TIMEOUT_MS,
+  DIRECT_RELAY_STANDBY_MS,
+  DIRECT_RETRY_INITIAL_MS,
+  DIRECT_RETRY_MAX_MS,
+  DIRECT_WEBRTC_CAPABILITY,
+  ENDPOINT_REFRESH_INTERVAL_MS,
+  fetchCapabilitiesPublishedOrigins,
+  parseDirectWebRtcCapabilities,
+  sanitizePublishedOrigins,
+  type CapabilitiesFetch,
+  type DirectLink,
+  type DirectRouteStats,
+  type DirectUpgradeController,
+  type DirectUpgradeOptions,
+  type DirectUpgradeRoute,
+  type DirectWebRtcCapabilities,
+  type EndpointRefreshController,
+  type EndpointRefreshControllerOptions,
+  type EndpointRefreshTimers,
+  type EndpointRefreshVisibility,
+  type ProbeFailureReason,
+  type ProbeResult,
+  type PublishedOriginRecord,
+} from "@ferryx/remote-core/directPathUpgrade";
 
-export interface ProbeResult {
-  candidate: CandidateEndpoint;
-  ok: boolean;
-  /** Wall-clock duration of the probe, in milliseconds. */
-  durationMs: number;
-  /** Present only when `ok` is false. */
-  reason?: ProbeFailureReason;
-  /** Human-readable detail for diagnostics; never thrown. */
-  detail?: string;
-}
+// ---------------------------------------------------------------------------------------------
+// This page's ports
+// ---------------------------------------------------------------------------------------------
 
-export const DEFAULT_PROBE_TIMEOUT_MS = 1500;
+// Every global is looked up per call, so that test fakes installed later still apply.
+const probePorts: core.ProbePorts = {
+  fetch: (url, init) => fetch(url, init),
+  clock: systemClock,
+  now: () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now(),
+};
 
-const HEALTH_PATH = "/api/v1/health";
+const globalTimers: core.EndpointRefreshTimers = {
+  setInterval: (callback, ms) => globalThis.setInterval(callback, ms),
+  clearInterval: (handle) => globalThis.clearInterval(handle as ReturnType<typeof setInterval>),
+};
 
-function healthUrl(url: string): string {
-  return `${url.replace(/\/+$/, "")}${HEALTH_PATH}`;
-}
+const documentVisibility: core.EndpointRefreshVisibility = {
+  state: () => (typeof document === "undefined" ? "visible" : document.visibilityState),
+  subscribe: (listener) => {
+    if (typeof document === "undefined") return () => {};
+    document.addEventListener("visibilitychange", listener);
+    return () => document.removeEventListener("visibilitychange", listener);
+  },
+};
 
-function now(): number {
-  return typeof performance !== "undefined" && typeof performance.now === "function"
-    ? performance.now()
-    : Date.now();
-}
-
-function classifyFailure(error: unknown): ProbeFailureReason {
-  const name = (error as { name?: unknown })?.name;
-  if (name === "AbortError" || name === "TimeoutError") return "timeout";
-  const message = String((error as { message?: unknown })?.message ?? error ?? "");
-  // PNA preflight denial, Mixed Content block, and CORS rejection are all reported as
-  // opaque TypeErrors whose message (when present) names the policy that fired.
-  if (
-    /private network|mixed content|cors|cross-origin|access-control|blocked/i.test(
-      message,
-    )
-  ) {
-    return "blocked";
+declare global {
+  interface Window {
+    __ferryxRouteStats?: core.DirectRouteStats;
   }
-  return "network";
 }
 
-/**
- * Sends a health request to `candidate` and resolves with a verdict. Never rejects,
- * and always clears its timer and aborts its in-flight request before resolving.
- */
-export async function probeCandidate(
+const upgradePorts: core.DirectUpgradePorts = {
+  clock: systemClock,
+  warn: (message) => console.warn(message),
+  statsSink: {
+    publish(stats) {
+      if (typeof window !== "undefined") window.__ferryxRouteStats = stats;
+    },
+    retract(stats) {
+      if (typeof window !== "undefined" && window.__ferryxRouteStats === stats) delete window.__ferryxRouteStats;
+    },
+  },
+};
+
+// ---------------------------------------------------------------------------------------------
+// Health probes
+// ---------------------------------------------------------------------------------------------
+
+export function probeCandidate(
   candidate: CandidateEndpoint,
-  timeoutMs: number = DEFAULT_PROBE_TIMEOUT_MS,
-): Promise<ProbeResult> {
-  const startedAt = now();
-  const origin = normalizeDirectCandidateOrigin(candidate.url);
-  if (!origin) return { candidate, ok: false, durationMs: 0, reason: "blocked" };
-  const controller = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-
-  try {
-    const response = await fetch(healthUrl(origin), {
-      method: "GET",
-      signal: controller.signal,
-      cache: "no-store",
-      credentials: "omit",
-      redirect: "error",
-      mode: "cors",
-    });
-    if (!response?.ok) {
-      return {
-        candidate,
-        ok: false,
-        durationMs: now() - startedAt,
-        reason: "http-error",
-        detail: `HTTP ${response?.status ?? "unknown"}`,
-      };
-    }
-    return { candidate, ok: true, durationMs: now() - startedAt };
-  } catch (error) {
-    const reason = timedOut ? "timeout" : classifyFailure(error);
-    return {
-      candidate,
-      ok: false,
-      durationMs: now() - startedAt,
-      reason,
-      detail: String((error as { message?: unknown })?.message ?? error ?? reason),
-    };
-  } finally {
-    clearTimeout(timer);
-    // Releases the socket when we bailed out on an HTTP error rather than a timeout.
-    if (!controller.signal.aborted) controller.abort();
-  }
+  timeoutMs?: number,
+): Promise<core.ProbeResult> {
+  return core.probeCandidate(probePorts, candidate, timeoutMs);
 }
 
-/** Probes every non-relay candidate concurrently and reports each verdict. */
-export async function probeCandidates(
+export function probeCandidates(
   candidates: readonly CandidateEndpoint[],
-  timeoutMs: number = DEFAULT_PROBE_TIMEOUT_MS,
-): Promise<ProbeResult[]> {
-  const direct = candidates.filter((candidate) => candidate.type !== "relay");
-  return Promise.all(direct.map((candidate) => probeCandidate(candidate, timeoutMs)));
+  timeoutMs?: number,
+): Promise<core.ProbeResult[]> {
+  return core.probeCandidates(probePorts, candidates, timeoutMs);
 }
 
 /**
- * Probes all direct candidates concurrently and returns the highest-priority reachable
- * one, or `null` when none is reachable — in which case the caller stays on the relay.
- * Ties on priority are broken by the faster probe.
- *
- * With a timeout (or nothing) this is the credential-free health check: it reports
- * reachability only and must never be used to move traffic off the relay. With
+ * With a timeout (or nothing) this is the package's credential-free health check. With
  * `AuthenticatedRaceOptions` it runs the authenticated route race instead (see
  * `raceAuthenticatedDirectRoute`) and resolves to a `DirectRouteDecision`.
  */
@@ -161,21 +136,12 @@ export function selectBestDirectCandidate(
 ): Promise<DirectRouteDecision>;
 export async function selectBestDirectCandidate(
   candidates: readonly CandidateEndpoint[],
-  timeoutOrOptions: number | AuthenticatedRaceOptions = DEFAULT_PROBE_TIMEOUT_MS,
+  timeoutOrOptions?: number | AuthenticatedRaceOptions,
 ): Promise<CandidateEndpoint | null | DirectRouteDecision> {
   if (typeof timeoutOrOptions === "object") {
     return raceAuthenticatedDirectRoute(candidates, timeoutOrOptions);
   }
-  const results = await probeCandidates(candidates, timeoutOrOptions);
-  const reachable = results.filter((result) => result.ok);
-  if (reachable.length === 0) return null;
-  reachable.sort((a, b) => {
-    if (b.candidate.priority !== a.candidate.priority) {
-      return b.candidate.priority - a.candidate.priority;
-    }
-    return a.durationMs - b.durationMs;
-  });
-  return reachable[0].candidate;
+  return core.selectReachableDirectCandidate(probePorts, candidates, timeoutOrOptions);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -206,11 +172,7 @@ export {
   type TransportPreference,
 } from "@ferryx/remote-core/directRoute";
 
-export interface DirectRuntimeEnvironment {
-  isTauri: boolean;
-  userAgent: string;
-  maxTouchPoints?: number;
-}
+export type DirectRuntimeEnvironment = directRoute.DirectRuntimeEnvironment;
 
 function currentRuntimeEnvironment(): DirectRuntimeEnvironment {
   const scope = globalThis as { isTauri?: unknown; __TAURI_INTERNALS__?: unknown };
@@ -222,13 +184,9 @@ function currentRuntimeEnvironment(): DirectRuntimeEnvironment {
   };
 }
 
-/** The native mobile shell is Tauri on iOS/iPadOS/Android; desktop Tauri and browsers are `web`. */
+/** See the package's rule; without `env` it reads this page. */
 export function detectDirectRuntime(env: DirectRuntimeEnvironment = currentRuntimeEnvironment()): DirectRuntime {
-  if (!env.isTauri) return "web";
-  const ua = env.userAgent;
-  const mobile = /\b(?:android|iphone|ipad|ipod)\b/i.test(ua)
-    || (/\bmacintosh\b/i.test(ua) && (env.maxTouchPoints ?? 0) > 1);
-  return mobile ? "native-mobile" : "web";
+  return directRoute.classifyDirectRuntime(env);
 }
 
 /** The web/PWA runtime can only reach the host through the relay (mixed-content boundary). */
@@ -257,206 +215,17 @@ export function raceAuthenticatedDirectRoute(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Endpoint refresh (every 5 minutes while connected and visible)
+// Endpoint refresh, the direct path setting and the WebRTC upgrade, over this page
 // ---------------------------------------------------------------------------------------------
 
-export const ENDPOINT_REFRESH_INTERVAL_MS = 300_000;
-
-/** One `publishedOrigins` row from `GET /api/v1/capabilities`. */
-export interface PublishedOriginRecord {
-  kind: string;
-  origin: string;
-  observedAt: number;
-}
-
-export interface EndpointRefreshTimers {
-  setInterval(callback: () => void, ms: number): unknown;
-  clearInterval(handle: unknown): void;
-}
-
-export interface EndpointRefreshVisibility {
-  state(): string;
-  /** Calls `listener` on every visibility change; returns the unsubscribe function. */
-  subscribe(listener: () => void): () => void;
-}
-
-export interface EndpointRefreshControllerOptions {
-  /** Reads the host's current `publishedOrigins` over the authenticated attach transport. */
-  fetchPublishedOrigins: (signal: AbortSignal) => Promise<readonly PublishedOriginRecord[]>;
-  /** Atomically replaces the stored route hints for this host. */
-  replaceHints: (origins: PublishedOriginRecord[]) => void;
-  intervalMs?: number;
-  timers?: EndpointRefreshTimers;
-  visibility?: EndpointRefreshVisibility;
-  onError?: (error: unknown) => void;
-}
-
-export interface EndpointRefreshController {
-  /** Marks the attach session connected or not; refresh runs only while connected. */
-  setConnected(connected: boolean): void;
-  /** True while connected, visible and not disposed. */
-  isActive(): boolean;
-  /** Runs one refresh now if active; resolves true when the hints were replaced. */
-  refreshNow(): Promise<boolean>;
-  dispose(): void;
-}
-
-const globalTimers: EndpointRefreshTimers = {
-  // Looked up per call so test fake timers installed later still apply.
-  setInterval: (callback, ms) => globalThis.setInterval(callback, ms),
-  clearInterval: (handle) => globalThis.clearInterval(handle as ReturnType<typeof setInterval>),
-};
-
-const documentVisibility: EndpointRefreshVisibility = {
-  state: () => (typeof document === "undefined" ? "visible" : document.visibilityState),
-  subscribe: (listener) => {
-    if (typeof document === "undefined") return () => {};
-    document.addEventListener("visibilitychange", listener);
-    return () => document.removeEventListener("visibilitychange", listener);
-  },
-};
-
-/** Keeps only rows whose origin a direct route may use, normalized to the bare origin. */
-export function sanitizePublishedOrigins(rows: unknown): PublishedOriginRecord[] {
-  if (!Array.isArray(rows)) return [];
-  const seen = new Set<string>();
-  const out: PublishedOriginRecord[] = [];
-  for (const row of rows) {
-    if (!row || typeof row !== "object") continue;
-    const { kind, origin, observedAt } = row as Record<string, unknown>;
-    const normalized = normalizeAuthenticatedDirectOrigin(origin);
-    if (typeof kind !== "string" || !normalized || seen.has(normalized)) continue;
-    seen.add(normalized);
-    out.push({
-      kind,
-      origin: normalized,
-      observedAt: typeof observedAt === "number" && Number.isFinite(observedAt) ? observedAt : 0,
-    });
-  }
-  return out;
-}
-
-/**
- * Re-reads the host's published routes every `ENDPOINT_REFRESH_INTERVAL_MS` while the attach
- * session is connected and the page is visible, so a DHCP address change heals without
- * re-pairing. Hidden or disconnected, the interval is cleared and an in-flight read is aborted
- * and its result discarded. A failed read keeps the previous hints.
- */
-export function createEndpointRefreshController(options: EndpointRefreshControllerOptions): EndpointRefreshController {
-  const timers = options.timers ?? globalTimers;
-  const visibility = options.visibility ?? documentVisibility;
-  const intervalMs = options.intervalMs ?? ENDPOINT_REFRESH_INTERVAL_MS;
-  let connected = false;
-  let disposed = false;
-  let handle: unknown = null;
-  let inflight: AbortController | null = null;
-  let generation = 0;
-
-  const isActive = () => !disposed && connected && visibility.state() === "visible";
-
-  const abortInflight = () => {
-    generation += 1;
-    inflight?.abort();
-    inflight = null;
-  };
-
-  async function refresh(): Promise<boolean> {
-    if (!isActive()) return false;
-    abortInflight();
-    const token = generation;
-    const controller = new AbortController();
-    inflight = controller;
-    try {
-      const rows = await options.fetchPublishedOrigins(controller.signal);
-      if (token !== generation || !isActive()) return false;
-      options.replaceHints(sanitizePublishedOrigins(rows));
-      return true;
-    } catch (error) {
-      if (token === generation) options.onError?.(error);
-      return false;
-    } finally {
-      if (inflight === controller) inflight = null;
-    }
-  }
-
-  const sync = () => {
-    if (isActive()) {
-      if (handle === null) handle = timers.setInterval(() => void refresh(), intervalMs);
-      return;
-    }
-    if (handle !== null) {
-      timers.clearInterval(handle);
-      handle = null;
-    }
-    abortInflight();
-  };
-
-  const unsubscribe = visibility.subscribe(sync);
-
-  return {
-    setConnected(next: boolean) {
-      connected = next;
-      sync();
-    },
-    isActive,
-    refreshNow: refresh,
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      unsubscribe();
-      sync();
-    },
-  };
-}
-
-/** Minimal authenticated fetch shape (the attach tunnel's `fetchLike` or a bearer `fetch`). */
-export type CapabilitiesFetch = (
-  path: string,
-  init: { signal: AbortSignal },
-) => Promise<{ status: number; body: Uint8Array | string }>;
-
-/** Reads `publishedOrigins` from `GET /api/v1/capabilities`; a non-2xx answer throws. */
-export async function fetchCapabilitiesPublishedOrigins(
-  fetchCapabilities: CapabilitiesFetch,
-  signal: AbortSignal,
-): Promise<PublishedOriginRecord[]> {
-  const response = await fetchCapabilities("/api/v1/capabilities", { signal });
-  if (response.status < 200 || response.status >= 300) {
-    throw new Error(`CAPABILITIES_UNAVAILABLE: HTTP ${response.status}`);
-  }
-  const text = typeof response.body === "string" ? response.body : new TextDecoder().decode(response.body);
-  const parsed = JSON.parse(text) as { publishedOrigins?: unknown } | null;
-  return sanitizePublishedOrigins(parsed?.publishedOrigins);
-}
-
-// ---------------------------------------------------------------------------------------------
-// WebRTC direct upgrade (web/PWA and mobile webview, D1.6-D1.7)
-// ---------------------------------------------------------------------------------------------
-
-export const DIRECT_WEBRTC_CAPABILITY = "directWebRtcV1";
-/** After a switch to direct, the relay tunnel stays open this long as a hot standby. */
-export const DIRECT_RELAY_STANDBY_MS = 60_000;
-/** Retry backoff after a failed or lost direct path, as the desktop client's (`direct_route.rs`). */
-export const DIRECT_RETRY_INITIAL_MS = 30_000;
-export const DIRECT_RETRY_MAX_MS = 1_800_000;
-const MAX_STUN_SERVERS = 8;
-
-export interface DirectWebRtcCapabilities {
-  webRtc: boolean;
-  /** `stun:`/`stuns:` URLs the host published; the client has no list of its own. */
-  stunServers: string[];
-}
-
-/** Reads `directWebRtcV1` and `stunServers` from a `GET /api/v1/capabilities` document. */
-export function parseDirectWebRtcCapabilities(document: unknown): DirectWebRtcCapabilities {
-  const record = document && typeof document === "object" ? (document as Record<string, unknown>) : {};
-  const servers = Array.isArray(record.stunServers) ? record.stunServers : [];
-  return {
-    webRtc: record[DIRECT_WEBRTC_CAPABILITY] === true,
-    stunServers: servers
-      .filter((url): url is string => typeof url === "string" && (url.startsWith("stun:") || url.startsWith("stuns:")))
-      .slice(0, MAX_STUN_SERVERS),
-  };
+export function createEndpointRefreshController(
+  options: core.EndpointRefreshControllerOptions,
+): core.EndpointRefreshController {
+  return core.createEndpointRefreshController({
+    ...options,
+    timers: options.timers ?? globalTimers,
+    visibility: options.visibility ?? documentVisibility,
+  });
 }
 
 function defaultStorage(): Storage | null {
@@ -469,274 +238,13 @@ function defaultStorage(): Storage | null {
 
 /** The `ferryx.remote.directPath` setting; on unless set to "0". */
 export function isDirectPathEnabled(storage: Storage | null = defaultStorage()): boolean {
-  return storage?.getItem(REMOTE_DIRECT_PATH_STORAGE_KEY) !== "0";
+  return core.readDirectPathEnabled(storage, REMOTE_DIRECT_PATH_STORAGE_KEY);
 }
 
 export function setDirectPathEnabled(enabled: boolean, storage: Storage | null = defaultStorage()): void {
-  try {
-    if (enabled) storage?.removeItem(REMOTE_DIRECT_PATH_STORAGE_KEY);
-    else storage?.setItem(REMOTE_DIRECT_PATH_STORAGE_KEY, "0");
-  } catch {
-    // Storage full or blocked: the setting lasts for this page only.
-  }
+  core.writeDirectPathEnabled(storage, REMOTE_DIRECT_PATH_STORAGE_KEY, enabled);
 }
 
-/** The sidebar route model's states this path can be in. */
-export type DirectUpgradeRoute = Extract<HostRouteState, "relay" | "attempting" | "direct">;
-
-export interface DirectRouteStats {
-  machineId: string;
-  route: DirectUpgradeRoute;
-  /**
-   * Why the route is relay: `disabled`, `webrtc_unavailable`, `unsupported`,
-   * `capabilities_failed`, or the reason the last direct attempt failed or ended
-   * (`udp_blocked`, `ice_failed`, `channel_closed`, ...). Null while direct or attempting.
-   */
-  reason: string | null;
-  /**
-   * The structured cause behind `reason` when one exists, e.g. the `TunnelError` code and HTTP
-   * status of a failed capabilities read (`CAPABILITIES_UNAVAILABLE status=401`). Null otherwise.
-   */
-  reasonDetail: string | null;
-  attempts: number;
-  successes: number;
-  failures: Record<string, number>;
-  /** Wall-clock time of the last route change. */
-  changedAtMs: number;
-  nextRetryAtMs: number | null;
-}
-
-/**
- * `<code> status=<status>` from a structured error such as `TunnelError`, so a 401 and a transport
- * drop stay distinguishable; the message for anything unstructured.
- */
-function describeCapabilitiesError(error: unknown): string {
-  const { code, status, message } = (error ?? {}) as { code?: unknown; status?: unknown; message?: unknown };
-  if (typeof code === "string") return typeof status === "number" ? `${code} status=${status}` : code;
-  return typeof message === "string" ? message : String(error);
-}
-
-/** An authenticated direct path: HTTP and new sockets ride it while it lives. */
-export interface DirectLink {
-  readonly transport: TunnelTransport;
-  openWebSocket(pathAndQuery: string, headers?: Record<string, string>): Promise<TunnelWebSocket>;
-  /** Resolves with the failure reason once the path is gone. */
-  readonly closed: Promise<string>;
-  close(): void;
-}
-
-export interface DirectUpgradeOptions {
-  machineId: string;
-  enabled?: () => boolean;
-  webRtcAvailable?: () => boolean;
-  /** The host's capabilities, read over the relay tunnel. */
-  readCapabilities: () => Promise<DirectWebRtcCapabilities>;
-  /** Offers over the relay tunnel, opens the DataChannel and completes the pinned-key attach. */
-  openDirect: (stunServers: readonly string[]) => Promise<DirectLink>;
-  /** Called on every switch; `link` is the direct path, or null for the relay. */
-  onSwitch?: (link: DirectLink | null) => void;
-  /** Publishes the stats as `window.__ferryxRouteStats` for QA. */
-  publishStats?: boolean;
-  now?: () => number;
-}
-
-export interface DirectUpgradeController {
-  start(): void;
-  /** Re-reads `enabled`: off drops a live direct path, on starts one again. */
-  refresh(): void;
-  readonly link: DirectLink | null;
-  stats(): DirectRouteStats;
-  subscribe(listener: (stats: DirectRouteStats) => void): () => void;
-  dispose(): void;
-}
-
-declare global {
-  interface Window {
-    __ferryxRouteStats?: DirectRouteStats;
-  }
-}
-
-function failureReason(error: unknown): string {
-  const reason = (error as { reason?: unknown } | null)?.reason;
-  if (typeof reason === "string" && reason) return reason;
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === "string" && code ? code.toLowerCase() : "attach_failed";
-}
-
-/**
- * Moves one machine connection from the relay to a WebRTC direct path once the relay tunnel is
- * up, and back the moment the direct path fails. The relay is never dropped before the direct
- * path is authenticated (the caller swaps traffic only in `onSwitch`). A failed or lost path is
- * retried after 30 s, doubling to 30 min, and a success resets the backoff.
- */
-export function createDirectUpgradeController(options: DirectUpgradeOptions): DirectUpgradeController {
-  const now = options.now ?? Date.now;
-  const listeners = new Set<(stats: DirectRouteStats) => void>();
-  let link: DirectLink | null = null;
-  let disposed = false;
-  let started = false;
-  let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  let retryDelayMs = DIRECT_RETRY_INITIAL_MS;
-  let stunServers: readonly string[] = [];
-  let stats: DirectRouteStats = {
-    machineId: options.machineId,
-    route: "relay",
-    reason: null,
-    reasonDetail: null,
-    attempts: 0,
-    successes: 0,
-    failures: {},
-    changedAtMs: now(),
-    nextRetryAtMs: null,
-  };
-
-  const publish = (next: Partial<DirectRouteStats>) => {
-    const routeChanged = next.route !== undefined && next.route !== stats.route;
-    // A new reason drops the previous reason's detail unless it brings its own.
-    const detail = next.reason !== undefined && next.reasonDetail === undefined ? { reasonDetail: null } : {};
-    stats = { ...stats, ...detail, ...next, ...(routeChanged ? { changedAtMs: now() } : {}) };
-    if (options.publishStats && typeof window !== "undefined") window.__ferryxRouteStats = stats;
-    for (const listener of listeners) listener(stats);
-  };
-
-  // Every begin(), refresh(off) and dispose() starts a new generation. A result from an older
-  // generation is closed on arrival and never installed, so at most one link is ever live.
-  let generation = 0;
-  const current = (gen: number) => !disposed && gen === generation;
-
-  const scheduleRetry = (gen: number, retry: (gen: number) => Promise<void>) => {
-    if (!current(gen)) return;
-    const delay = retryDelayMs;
-    retryDelayMs = Math.min(retryDelayMs * 2, DIRECT_RETRY_MAX_MS);
-    publish({ nextRetryAtMs: now() + delay });
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      void retry(gen);
-    }, delay);
-  };
-
-  const fail = (gen: number, reason: string) => {
-    publish({
-      route: "relay",
-      reason,
-      failures: { ...stats.failures, [reason]: (stats.failures[reason] ?? 0) + 1 },
-    });
-    scheduleRetry(gen, attempt);
-  };
-
-  const attempt = async (gen: number): Promise<void> => {
-    if (!current(gen)) return;
-    if (!(options.enabled?.() ?? true)) {
-      publish({ route: "relay", reason: "disabled", nextRetryAtMs: null });
-      return;
-    }
-    publish({ route: "attempting", reason: null, attempts: stats.attempts + 1, nextRetryAtMs: null });
-    let opened: DirectLink;
-    try {
-      opened = await options.openDirect(stunServers);
-    } catch (error) {
-      if (current(gen)) fail(gen, failureReason(error));
-      return;
-    }
-    if (!current(gen) || !(options.enabled?.() ?? true)) {
-      opened.close();
-      if (current(gen)) publish({ route: "relay", reason: "disabled" });
-      return;
-    }
-    link = opened;
-    retryDelayMs = DIRECT_RETRY_INITIAL_MS;
-    publish({ route: "direct", reason: null, successes: stats.successes + 1 });
-    options.onSwitch?.(opened);
-    void opened.closed.then((reason) => {
-      if (disposed || link !== opened) return;
-      link = null;
-      // Traffic goes back to the relay first; the stats and the retry follow.
-      options.onSwitch?.(null);
-      fail(gen, reason);
-    });
-  };
-
-  const begin = async (gen: number): Promise<void> => {
-    if (!current(gen)) return;
-    if (!(options.enabled?.() ?? true)) {
-      publish({ reason: "disabled" });
-      return;
-    }
-    if (!(options.webRtcAvailable?.() ?? true)) {
-      publish({ reason: "webrtc_unavailable" });
-      return;
-    }
-    let capabilities: DirectWebRtcCapabilities;
-    try {
-      capabilities = await options.readCapabilities();
-    } catch (error) {
-      // A transient read error is retried on the same backoff as a failed attempt.
-      if (current(gen)) {
-        const reasonDetail = describeCapabilitiesError(error);
-        console.warn(`direct path: capabilities read failed: ${reasonDetail}`);
-        publish({ reason: "capabilities_failed", reasonDetail });
-        scheduleRetry(gen, begin);
-      }
-      return;
-    }
-    if (!current(gen)) return;
-    // An old host never sees a request for a route it does not have.
-    if (!capabilities.webRtc) {
-      publish({ reason: "unsupported" });
-      return;
-    }
-    stunServers = capabilities.stunServers;
-    await attempt(gen);
-  };
-
-  const dropLink = () => {
-    if (retryTimer !== null) clearTimeout(retryTimer);
-    retryTimer = null;
-    const live = link;
-    link = null;
-    return live;
-  };
-
-  return {
-    start() {
-      if (started || disposed) return;
-      started = true;
-      publish({});
-      void begin(generation);
-    },
-    refresh() {
-      if (disposed || !started) return;
-      if (options.enabled?.() ?? true) {
-        if (stats.reason !== "disabled") return;
-        generation += 1;
-        void begin(generation);
-        return;
-      }
-      generation += 1;
-      const live = dropLink();
-      if (live) {
-        options.onSwitch?.(null);
-        live.close();
-      }
-      publish({ route: "relay", reason: "disabled", nextRetryAtMs: null });
-    },
-    get link() {
-      return link;
-    },
-    stats: () => stats,
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      generation += 1;
-      dropLink()?.close();
-      listeners.clear();
-      if (options.publishStats && typeof window !== "undefined" && window.__ferryxRouteStats === stats) {
-        delete window.__ferryxRouteStats;
-      }
-    },
-  };
+export function createDirectUpgradeController(options: core.DirectUpgradeOptions): core.DirectUpgradeController {
+  return core.createDirectUpgradeController(options, upgradePorts);
 }
