@@ -2276,7 +2276,6 @@ async fn test_connected_terminal_websocket_closed_when_own_device_selection_chan
         .approve_device_grant(&device_ctrl.id, Vec::new(), Vec::new())
         .expect("grant fixture device");
 
-
     // 1. Declare the desktop selection as session s1 and give the device its own
     // matching selection (todo 11): the phone focuses s1 independently of the
     // desktop.

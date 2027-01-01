@@ -718,7 +718,11 @@ pub async fn get_workspace_state(
             .session_attention
             .retain(|entry| lists(&entry.backend_session_id));
         // The focused session becomes an inventory row below, so the grant filters it too.
-        if active_context.session_id.as_deref().is_some_and(|sid| !lists(sid)) {
+        if active_context
+            .session_id
+            .as_deref()
+            .is_some_and(|sid| !lists(sid))
+        {
             active_context.session_id = None;
             active_context.tab_id = None;
         }

@@ -1809,16 +1809,13 @@ async fn test_remote_select_request_reaches_a_subscribed_desktop_client() {
             let mut http = tokio::net::TcpStream::connect(addr).await.expect("connect");
             http.write_all(request.as_bytes()).await.expect("send");
             let mut response = String::new();
-            http.read_to_string(&mut response)
-                .await
-                .expect("response");
+            http.read_to_string(&mut response).await.expect("response");
             response
         }
     };
     let selected = select(serde_json::json!({ "workspaceId": "ws" })).await;
     assert!(selected.starts_with("HTTP/1.1 200"), "{selected}");
-    let created =
-        select(serde_json::json!({ "workspaceId": "ws", "createTerminal": true })).await;
+    let created = select(serde_json::json!({ "workspaceId": "ws", "createTerminal": true })).await;
     assert!(created.starts_with("HTTP/1.1 200"), "{created}");
 
     // The first desktop-directed event after both requests is the new pane: the plain
