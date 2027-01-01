@@ -1093,6 +1093,7 @@ fn run_results(scope: &Scope, attempt: &Attempt) -> Vec<Command> {
             usage: None,
         })
         .chain([Command::Asked {
+            detail: None,
             attempt: attempt.clone(),
         }])
         .collect()

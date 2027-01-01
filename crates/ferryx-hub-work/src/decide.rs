@@ -54,7 +54,7 @@ pub fn decide(work: &Work, command: &Command, now: i64) -> Result<Change, Refusa
             send::steer_unknown(&mut tx, attempt, code)?;
         }
         Command::SteerRefused { attempt } => send::steer_refused(&mut tx, attempt)?,
-        Command::Asked { attempt } => run::asked(&mut tx, attempt)?,
+        Command::Asked { attempt, detail } => run::asked(&mut tx, attempt, detail.as_deref())?,
         Command::RunEnded {
             attempt,
             outcome,

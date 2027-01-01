@@ -7,6 +7,7 @@ mod cascade;
 mod codec;
 mod load;
 mod read;
+mod side_run;
 mod write;
 
 use std::collections::BTreeSet;
@@ -20,6 +21,7 @@ use thiserror::Error;
 pub use admit::{admit_in, admit_part_in, replayed, NewGoal};
 pub use load::load;
 pub use read::{in_flight, open_blocks, overdue, runnable, InFlight, Overdue};
+pub use side_run::{end_side_run, open_side_run};
 pub use write::stop_owed;
 
 use self::cascade::Run;

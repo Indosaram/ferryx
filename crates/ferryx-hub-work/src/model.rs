@@ -590,6 +590,8 @@ pub enum Command {
     /// A live worker asks the owner.
     Asked {
         attempt: Attempt,
+        /// The question, shown to the owner; never read for a decision.
+        detail: Option<String>,
     },
     RunEnded {
         attempt: Attempt,

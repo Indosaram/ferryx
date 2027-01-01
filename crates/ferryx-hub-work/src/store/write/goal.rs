@@ -4,7 +4,7 @@ use sqlx::SqliteConnection;
 
 use super::super::codec::{self, int};
 use super::super::StoreError;
-use crate::{project_run_state, Binding, Block, BlockRef, Evidence, Notice, Work};
+use crate::{project_run_state, Binding, Block, BlockRef, Evidence, Notice, Phase, Work};
 
 /// Stamps a goal a command changed.
 pub(in crate::store) async fn touched(
@@ -210,6 +210,11 @@ pub(in crate::store) async fn describe(
                 _ => words,
             }
         }
+        // A send the pane refused waits for its delay with no block: the owner still sees why.
+        None if next.phase == Phase::Queued && next.refusals > 0 => format!(
+            "SEND_REFUSED_RETRY: the worker's pane refused the send, refusal {} of {}; it is sent again by itself",
+            next.refusals, next.max_send_refusals
+        ),
         None => String::new(),
     };
     goal_column(conn, &next.goal_id, "state_detail = ?", detail).await

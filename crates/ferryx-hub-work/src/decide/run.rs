@@ -21,12 +21,15 @@ fn live<'a>(tx: &'a Tx, attempt: &Attempt) -> Result<&'a Run, Refusal> {
         .ok_or(Refusal::Stale)
 }
 
-pub(super) fn asked(tx: &mut Tx, attempt: &Attempt) -> Result<(), Refusal> {
+pub(super) fn asked(tx: &mut Tx, attempt: &Attempt, detail: Option<&str>) -> Result<(), Refusal> {
     live(tx, attempt)?;
     tx.open(
         BlockKind::WorkerQuestion,
         Some(BlockRef::Request(attempt.request)),
     );
+    if let Some(detail) = detail {
+        tx.explain(BlockKind::WorkerQuestion, detail);
+    }
     Ok(())
 }
 

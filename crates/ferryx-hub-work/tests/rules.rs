@@ -437,3 +437,44 @@ async fn finishing_and_cancelling_write_their_notices_and_name_the_worker_to_sto
     kinds.sort();
     assert_eq!(kinds, ["cancelled", "done"]);
 }
+
+#[tokio::test]
+async fn a_refused_send_says_why_the_goal_waits() {
+    let db = Db::new().await;
+    let goal = db.admit(1, &Admit::default()).await;
+    let attempt = attempt(&sending(&db, &goal).await);
+    let refused = Command::NotSent {
+        attempt,
+        reason: NotSentReason::Refused,
+    };
+
+    db.apply(&goal, refused).await.expect("not sent");
+
+    let detail = "SELECT coalesce(state_detail, '') FROM supervisor_goals";
+    let said = text(&db, detail).await;
+    assert!(
+        said[0].starts_with("SEND_REFUSED_RETRY") && said[0].contains("refusal 1 of"),
+        "{said:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_side_run_is_ended_once_and_moves_no_goal() {
+    let db = Db::new().await;
+    let goal = db.admit(1, &Admit::default()).await;
+    let mut conn = db.pool.acquire().await.expect("connection");
+    store::open_side_run(&mut conn, &goal, "review:x:1", "alpha", "t1")
+        .await
+        .expect("open");
+    store::end_side_run(&mut conn, "review:x:1", "succeeded", None, "t2")
+        .await
+        .expect("end");
+    store::end_side_run(&mut conn, "review:x:1", "failed", Some("late"), "t3")
+        .await
+        .expect("ended already");
+    drop(conn);
+
+    let row = "SELECT state || ' ' || ended_at FROM supervisor_goal_runs";
+    assert_eq!(text(&db, row).await, ["succeeded t2"]);
+    assert_eq!(db.load(&goal).await.phase, Phase::Queued);
+}

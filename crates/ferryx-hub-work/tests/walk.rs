@@ -552,6 +552,7 @@ fn candidates(
             },
         };
         found.push(Command::Asked {
+            detail: None,
             attempt: attempt.clone(),
         });
         found.push(Command::RunEnded {
