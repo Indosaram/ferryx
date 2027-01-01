@@ -1063,6 +1063,8 @@ export function RemoteTerminal({
   const takeoverAskedRef = useRef(takeoverAsked);
   const takeoverFromRef = useRef(takeoverFrom);
   takeoverFromRef.current = takeoverFrom;
+  const takeoverUntilRef = useRef(takeoverUntil);
+  takeoverUntilRef.current = takeoverUntil;
   const takeoverRepeatRef = useRef(false);
   if (takeover !== takeoverArmedRef.current) {
     takeoverArmedRef.current = takeover;
@@ -2623,6 +2625,11 @@ export function RemoteTerminal({
         }
         // The machine tunnel renders the grid server-side (Ghostty mirror); geometry stays
         // server-owned, so cols/rows are never sent on this route.
+        // Nothing draws this again while the phone dials, so the limit is read here.
+        if (takeoverBudgetRef.current && takeoverUntilRef.current !== undefined && Date.now() >= takeoverUntilRef.current) {
+          takeoverBudgetRef.current = false;
+          onTakeoverConsumed?.();
+        }
         const from = takeoverFromRef.current;
         const isRepeat = takeoverBudgetRef.current && takeoverRepeatRef.current;
         takeoverRepeatRef.current = false;

@@ -11633,6 +11633,7 @@ export const RemoteHostConnection: React.FC<{
                 Date.now() - terminalRetry.grantedAt < TAKEOVER_PRESS_LIFETIME_MS}
               takeoverFrom={terminalRetry.takeoverFrom}
               takeoverAsked={terminalRetry.isAsked === true}
+              takeoverUntil={terminalRetry.grantedAt + TAKEOVER_PRESS_LIFETIME_MS}
               onTakeoverAsked={() => setTerminalRetry((current) => current.grantedAt === terminalRetry.grantedAt
                 ? { ...current, isAsked: true } : current)}
               onTakeoverConsumed={() => setTerminalRetry((current) => current.grantedAt === terminalRetry.grantedAt
