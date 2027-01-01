@@ -56,6 +56,7 @@ export function PageView({ computer, tab, onTitle, onActions, closeTab }: PageVi
             haptic("select");
             control.click(at);
           }}
+          onScrollStart={control.scrollStart}
           onScroll={control.scroll}
         />
         {closed || state.frame ? null : (

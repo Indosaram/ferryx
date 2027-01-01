@@ -24,11 +24,13 @@ export type PageSurfaceProps = {
   onShown: (frame: Frame) => void;
   /** Null for a tap beside the page. */
   onTap: (at: PagePoint | null) => void;
+  /** Before the first `onScroll` of a finger. */
+  onScrollStart: () => void;
   onScroll: (at: PagePoint, way: { deltaX: number; deltaY: number }) => void;
 };
 
 /** The page of the computer under the fingers: tap to click, drag to scroll, pinch to zoom. */
-export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScroll }: PageSurfaceProps) {
+export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScrollStart, onScroll }: PageSurfaceProps) {
   const { colors } = useTheme();
   const [size, setSize] = useState<Size>({ width: 0, height: 0 });
   const [marker, setMarker] = useState<{ x: number; y: number } | null>(null);
@@ -51,8 +53,8 @@ export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScr
     return () => clearTimeout(timer);
   }, [marker]);
 
-  const latest = useRef({ frame, size, onTap, onScroll, onZoomed });
-  latest.current = { frame, size, onTap, onScroll, onZoomed };
+  const latest = useRef({ frame, size, onTap, onScrollStart, onScroll, onZoomed });
+  latest.current = { frame, size, onTap, onScrollStart, onScroll, onZoomed };
   const [calls] = useState(() => {
     const pictureNow = () => {
       const { frame: seen, size: area } = latest.current;
@@ -73,6 +75,7 @@ export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScr
         const point = now && pagePoint({ x, y }, at, now.picture);
         if (point) latest.current.onScroll(point, scrollDelta({ x: dx, y: dy }, at, now.picture, now.seen));
       },
+      scrollStart: () => latest.current.onScrollStart(),
       zoomed: (on: boolean) => latest.current.onZoomed(on),
     };
   });
@@ -113,6 +116,7 @@ export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScr
       halt();
       finger.value = { x: event.x, y: event.y };
     })
+    .onStart(() => scheduleOnRN(calls.scrollStart))
     .onChange((event) => travel(event.changeX, event.changeY))
     .onEnd((event, success) => {
       if (!success) return;
@@ -140,7 +144,10 @@ export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScr
     transformOrigin: "0 0",
     transform: [{ translateX: zoom.value.x }, { translateY: zoom.value.y }, { scale: zoom.value.scale }],
   }));
-  const scrollBy = (share: number) => calls.scroll(size.width / 2, size.height / 2, 0, size.height * share, NO_ZOOM);
+  const scrollBy = (share: number) => {
+    calls.scrollStart();
+    calls.scroll(size.width / 2, size.height / 2, 0, size.height * share, NO_ZOOM);
+  };
   return (
     <GestureDetector gesture={Gesture.Simultaneous(pinch, drag, tap)}>
       <View

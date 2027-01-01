@@ -59,6 +59,8 @@ export type Control = Readonly<{
   go: (where: "back" | "forward" | "reload") => void;
   show: () => void;
   click: (at: PagePoint) => void;
+  /** A finger starts to scroll. What it set in motion may still run after control was given back. */
+  scrollStart: () => void;
   scroll: (at: PagePoint, way: { deltaX: number; deltaY: number }) => void;
   key: (key: string) => void;
   /** Types into the field that has the focus on the page. */
@@ -88,6 +90,9 @@ export function useBrowserControl(state: StreamState, browserId: string): Contro
   const now = useRef({ driver, frame, hello });
   now.current = { driver, frame, hello };
 
+  // After Release only something the person does takes control again, not what was still on its way.
+  const released = useRef(false);
+
   const calls = useMemo(() => {
     const fail = (error: unknown) => {
       // The notice about who has control says this already.
@@ -99,16 +104,19 @@ export function useBrowserControl(state: StreamState, browserId: string): Contro
       if (driverState === "viewing") await claim();
       return driverState === "viewing" || driverState === "driving";
     };
+    const mean = () => void (released.current = false);
     const queue = createRemoteInputQueue(async (input) => {
-      if (await ready()) await now.current.driver.input(input);
+      if (!released.current && (await ready())) await now.current.driver.input(input);
     }, fail);
     const run = (action: (driver: Driver) => Promise<unknown>) => {
+      mean();
       setRefused(null);
-      queue.run(async () => ((await ready()) ? action(now.current.driver) : undefined)).catch(fail);
+      queue.run(async () => (!released.current && (await ready()) ? action(now.current.driver) : undefined)).catch(fail);
     };
     const refuse = (code: string) => setRefused(refusal(code));
     const push = (input: RemoteInput) => {
       if (!supports(input.command)) return refuse("INPUT_TOO_OLD");
+      mean();
       queue.push(input);
     };
     return {
@@ -116,10 +124,14 @@ export function useBrowserControl(state: StreamState, browserId: string): Contro
       refuse,
       dismiss: () => setRefused(null),
       claim: () => {
+        mean();
         setRefused(null);
         now.current.driver.claim().catch(fail);
       },
-      release: () => void now.current.driver.release().catch(fail),
+      release: () => {
+        released.current = true;
+        now.current.driver.release().catch(fail);
+      },
       navigate: (url: string) => run((to) => to.navigate(url)),
       go: (where: "back" | "forward" | "reload") => run((to) => to[where]()),
       show: () => void now.current.driver.show().catch(fail),
@@ -137,7 +149,10 @@ export function useBrowserControl(state: StreamState, browserId: string): Contro
           return to.click(buildPointClickParams({ ...at, frame: same ? latest : seen }));
         });
       },
-      scroll: (at: PagePoint, way: { deltaX: number; deltaY: number }) => push({ command: "scroll", ...at, ...way }),
+      scrollStart: mean,
+      scroll: (at: PagePoint, way: { deltaX: number; deltaY: number }) => {
+        if (!released.current) push({ command: "scroll", ...at, ...way });
+      },
       key: (key: string) => {
         if (!keyAllowed(key)) return refuse("KEY_NOT_ALLOWED");
         if (supports("keypress")) push({ command: "keypress", key, repeat: 1 });
