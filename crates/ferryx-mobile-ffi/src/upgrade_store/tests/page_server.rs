@@ -11,13 +11,19 @@ use crate::upgrade_store::api::{self, StoreEntry};
 fn answer(phone: &Phone, store: &mut UpgradeStore, request: &Value) -> Result<Value, StoreError> {
     let args = &request["args"];
     Ok(match request["command"].as_str().unwrap_or_default() {
-        "upgrade_store_rules" => json!(api::upgrade_store_rules()),
+        // What the shell hands to a page of a new process.
+        "shell" => serde_json::from_str(&api::page_start(phone.dir.path())).unwrap(),
         "upgrade_store_request" => api::answer(
             store,
             serde_json::from_value(args["request"].clone()).unwrap(),
         )?,
         // The rest is the new app.
-        "takeOver" => json!(store.take_over(None, TakeOverChoice::Copy)?),
+        "takeOver" => match serde_json::from_value(args["snapshot"].clone()).unwrap() {
+            None => json!(store.take_over(None, TakeOverChoice::Copy)?),
+            Some(page) => {
+                json!(store.take_over(Some(&api::page(page)), TakeOverChoice::Nothing)?)
+            }
+        },
         "record" => {
             let entries: Vec<StoreEntry> = serde_json::from_value(args["entries"].clone()).unwrap();
             let changes = entries
@@ -33,6 +39,12 @@ fn answer(phone: &Phone, store: &mut UpgradeStore, request: &Value) -> Result<Va
             *store = phone.store();
             phone.keystore.lock().unwrap().error =
                 (args["locked"] == true).then(|| KeystoreError::Unavailable("locked".into()));
+            Value::Null
+        }
+        "makeNewer" => {
+            let mut newer = std::fs::read(phone.file(STORE_FILE)).unwrap();
+            newer[6..8].copy_from_slice(&(disk::FORMAT + 1).to_be_bytes());
+            std::fs::write(phone.file(STORE_FILE), newer).unwrap();
             Value::Null
         }
         "damage" => {

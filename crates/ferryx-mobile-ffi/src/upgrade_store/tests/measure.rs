@@ -39,6 +39,16 @@ fn large_data() {
         web.start(&phone.store()).unwrap()
     });
     web.edit(&[(DRAFT, Some("one change"))]);
+    let start = Instant::now();
+    for _ in 0..1000 {
+        super::super::api::page_start(phone.dir.path());
+        phone.store().web_state(Some("token-1")).unwrap();
+    }
+    // A thousandth of the milliseconds is microseconds.
+    println!(
+        "MEASURE the check before the app starts: {} us",
+        start.elapsed().as_millis()
+    );
     timed("copy after one change", &mut || {
         web.export(&phone.store()).unwrap()
     });

@@ -187,12 +187,10 @@ impl WebApp {
 
     /// Starts the bridge. An error is the blocking notice; the page has not started then.
     fn start(&mut self, store: &UpgradeStore) -> Result<(), StoreError> {
-        store.mark_pending()?;
+        mark_pending(&store.directory)?;
         let token = self.storage.get(TOKEN_KEY).cloned();
         let state = store.web_state(token.as_deref())?;
-        let current = self
-            .mark
-            .is_some_and(|(id, edit)| state.id == Some(id.to_string()) && edit >= state.edit);
+        let current = self.owns(&state);
         match state.owner {
             "none" => {
                 // Also a mark of an earlier start, as 1.4.0 can have changed the page since.
@@ -237,11 +235,29 @@ impl WebApp {
         store.commit_web(handover.id, Databases::default())
     }
 
+    /// Whether the page is the truth, as `owns` in `upgradeSnapshot.ts`.
+    fn owns(&self, state: &WebState) -> bool {
+        let marked = self
+            .mark
+            .is_some_and(|(id, edit)| state.id == Some(id.to_string()) && edit >= state.edit);
+        state.owner == "none" || (state.owner == "web" && marked)
+    }
+
+    /// Starts while the store gives no answer: only what the shell read says whose the data is.
+    fn start_unanswered(&mut self, shell: &WebState) -> bool {
+        let owns = self.owns(shell);
+        if owns {
+            let (id, edit) = self.mark.unwrap_or((Uuid::new_v4(), 0));
+            self.mark = Some((id, edit + 1));
+        }
+        owns
+    }
+
     /// The explicit choice after a failed start: the older data of this phone.
     fn start_older(&mut self, store: &UpgradeStore) -> Result<(), StoreError> {
-        self.mark = None;
         let bytes = self.blobs.clone();
         let entries = store.older_data(self.exported())?;
+        self.mark = None;
         self.storage = entries
             .iter()
             .filter(|(key, _)| !bytes.contains_key(*key))
@@ -898,22 +914,94 @@ fn a_store_of_a_newer_build_is_unchanged_until_the_user_chooses() {
         let mut newer = std::fs::read(phone.file(STORE_FILE)).unwrap();
         newer[6..8].copy_from_slice(&(disk::FORMAT + 1).to_be_bytes());
         std::fs::write(phone.file(STORE_FILE), &newer).unwrap();
-        assert_eq!(phone.store().open_native(), Err(StoreError::NewerFormat));
-        let started = web.start(&phone.store());
-        assert_eq!(
-            started,
-            if native {
-                Err(StoreError::NewerFormat)
-            } else {
-                Ok(())
-            }
-        );
-        assert_eq!(std::fs::read(phone.file(STORE_FILE)).unwrap(), newer);
-
-        web.start_older(&phone.store()).unwrap();
-        assert_eq!(std::fs::read(phone.file(REPLACED_FILE)).unwrap(), newer);
+        if native {
+            assert_eq!(phone.store().open_native(), Err(StoreError::NewerFormat));
+            assert_eq!(web.start(&phone.store()), Err(StoreError::NewerFormat));
+            assert_eq!(std::fs::read(phone.file(STORE_FILE)).unwrap(), newer);
+            web.start_older(&phone.store()).unwrap();
+            assert_eq!(std::fs::read(phone.file(REPLACED_FILE)).unwrap(), newer);
+        } else {
+            // Emptied, the page is not the owner's data any more, and only the newer build can read it.
+            let emptied = phone
+                .store()
+                .plan_take_over(Some(&WebApp::default().copy()));
+            assert_eq!(emptied, Err(StoreError::NewerFormat));
+            assert_eq!(std::fs::read(phone.file(STORE_FILE)).unwrap(), newer);
+            web.start(&phone.store()).unwrap();
+            assert_eq!(std::fs::read(phone.file(UNREADABLE_FILE)).unwrap(), newer);
+        }
         assert_same(&phone, &web);
     }
+}
+
+#[test]
+fn the_new_app_takes_the_page_over_a_newer_builds_copy() {
+    for pending in [false, true] {
+        let (phone, mut web) = native_phone();
+        web.start(&phone.store()).unwrap();
+        web.edit(&[(DRAFT, Some("only in the page"))]);
+        let mut newer = std::fs::read(phone.file(STORE_FILE)).unwrap();
+        newer[6..8].copy_from_slice(&(disk::FORMAT + 1).to_be_bytes());
+        // The last byte of the head: the databases that only the store has.
+        newer[8 + 25] = u8::from(pending);
+        std::fs::write(phone.file(STORE_FILE), &newer).unwrap();
+        if pending {
+            assert_eq!(web.export(&phone.store()), Err(StoreError::NewerFormat));
+            let store = phone.store();
+            assert!(!store.open_native().unwrap().ready);
+            let plan = store.plan_take_over(Some(&web.copy())).unwrap();
+            assert_eq!(plan.missing, Databases(1).names());
+            let taken = store.take_over(Some(&web.copy()), TakeOverChoice::Nothing);
+            assert_eq!(taken, Err(StoreError::Incomplete));
+            assert_eq!(std::fs::read(phone.file(STORE_FILE)).unwrap(), newer);
+        } else {
+            phone.start_native(&web).unwrap();
+            assert_same(&phone, &web);
+            assert_eq!(std::fs::read(phone.file(UNREADABLE_FILE)).unwrap(), newer);
+        }
+    }
+}
+
+#[test]
+fn the_shell_knows_the_owner_without_a_lock_or_a_key() {
+    let phone = Phone::new();
+    let shell = || WebState::before_page(phone.dir.path());
+    assert_eq!(shell().owner, "none");
+    assert!(phone.file(PENDING_FILE).exists());
+
+    let mut web = used_app();
+    let store = phone.store();
+    web.start(&store).unwrap();
+    phone.fail_keystore(Some(KeystoreError::Unavailable("locked".into())));
+    {
+        // Another call stands still with the lock.
+        let _held = store.lock().unwrap();
+        assert_eq!(shell().owner, "web");
+        assert!(web.clone().start_unanswered(&shell()));
+    }
+    phone.fail_keystore(None);
+
+    // What an earlier process was told does not count: each start reads it again.
+    let earlier = shell();
+    phone.start_native(&web).unwrap();
+    assert!(web.clone().start_unanswered(&earlier));
+    assert_eq!(shell().owner, "native");
+    assert!(!web.clone().start_unanswered(&shell()));
+    web.start(&phone.store()).unwrap();
+    assert!(
+        !WebApp::default().start_unanswered(&shell()),
+        "an emptied page"
+    );
+
+    std::fs::write(phone.file(STORE_FILE), b"damaged").unwrap();
+    assert_eq!(shell().owner, "unknown");
+    std::fs::remove_file(phone.file(STORE_FILE)).unwrap();
+    std::fs::create_dir(phone.file(STORE_FILE)).unwrap();
+    assert_eq!(
+        shell().owner,
+        "unknown",
+        "unreadable is not the same as absent"
+    );
 }
 
 #[test]

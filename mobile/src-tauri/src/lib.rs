@@ -48,6 +48,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_opener::init())
         .plugin(mail::inbound_plugin())
+        .plugin(upgrade_store::PageStart)
         .manage(std::sync::Arc::clone(&mail))
         .register_uri_scheme_protocol(mail::gate::SCHEME, move |context, request| {
             let mut allowed = vec![mail::gate::APP_ORIGIN.to_string()];
@@ -114,7 +115,6 @@ pub fn run() {
             car_bridge::native_live_audio_set_muted,
             car_bridge::native_live_audio_stop,
             haptics::trigger_haptic,
-            upgrade_store::upgrade_store_rules,
             upgrade_store::upgrade_store_request,
             mail::cmd_mail_call,
             mail::cmd_mail_take_inbound,

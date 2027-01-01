@@ -122,6 +122,46 @@ pub struct WebState {
     pub ended: bool,
 }
 
+impl WebState {
+    fn read(directory: &Path) -> Result<Self, StoreError> {
+        let (owner, head) = match store_file(directory) {
+            Ok(None) => ("none", None),
+            Ok(Some((head, _))) => match head.owner {
+                Owner::Web => ("web", Some(head)),
+                Owner::Native => ("native", Some(head)),
+            },
+            Err(StoreError::Unreadable) => ("unknown", None),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            owner,
+            id: head.map(|head| head.id.to_string()),
+            edit: head.map_or(0, |head| head.edit),
+            restore_pending: head.map_or_else(Vec::new, |head| head.restore_pending.names()),
+            ended: false,
+        })
+    }
+
+    /// For the shell, before it opens the page: notes that the page will run, and reads whose the
+    /// data is. It takes no lock and needs no key, so what can stop the store cannot stop this.
+    pub fn before_page(directory: &Path) -> Self {
+        let directory = directory.join(DIRECTORY);
+        if let Err(error) = mark_pending(&directory) {
+            eprintln!("the upgrade store could not be marked: {error}");
+        }
+        Self::read(&directory).unwrap_or_else(|error| {
+            eprintln!("the owner of the upgrade store could not be read: {error}");
+            Self {
+                owner: "unknown",
+                id: None,
+                edit: 0,
+                restore_pending: Vec::new(),
+                ended: false,
+            }
+        })
+    }
+}
+
 /// All the page has.
 #[derive(Clone, Default)]
 pub struct PageCopy {
@@ -270,13 +310,8 @@ impl UpgradeStore {
         disk::write(&self.path(SIGNED_OUT_FILE), &list)
     }
 
-    /// The store file with its head. `Err(Unreadable)` when the head is damaged.
     fn file(&self) -> Result<Option<(Head, Vec<u8>)>, StoreError> {
-        let Some(sealed) = disk::read(&self.path(STORE_FILE))? else {
-            return Ok(None);
-        };
-        let head = Head::read(&sealed).ok_or(StoreError::Unreadable)?;
-        Ok(Some((head, sealed)))
+        store_file(&self.directory)
     }
 
     /// The content of the store. An ended session is never part of it.
@@ -332,14 +367,8 @@ impl UpgradeStore {
         }
     }
 
-    /// The store may be behind the page from now on. The app's shell calls it before the page runs.
-    pub fn mark_pending(&self) -> Result<(), StoreError> {
-        let path = self.path(PENDING_FILE);
-        if disk::exists(&path)? {
-            return Ok(());
-        }
-        std::fs::create_dir_all(&self.directory)?;
-        disk::write(&path, b"")
+    fn mark_pending(&self) -> Result<(), StoreError> {
+        mark_pending(&self.directory)
     }
 
     /// Whose the data is. Needs no key, so it also answers while the phone is locked.
@@ -349,22 +378,8 @@ impl UpgradeStore {
             Some(token) => self.ended()?.lists(token),
             None => false,
         };
-        let (owner, head) = match self.file() {
-            Ok(None) => ("none", None),
-            Ok(Some((head, _))) => match head.owner {
-                Owner::Web => ("web", Some(head)),
-                Owner::Native => ("native", Some(head)),
-            },
-            Err(StoreError::Unreadable) => ("unknown", None),
-            Err(error) => return Err(error),
-        };
-        Ok(WebState {
-            owner,
-            id: head.map(|head| head.id.to_string()),
-            edit: head.map_or(0, |head| head.edit),
-            restore_pending: head.map_or_else(Vec::new, |head| head.restore_pending.names()),
-            ended,
-        })
+        let state = WebState::read(&self.directory)?;
+        Ok(WebState { ended, ..state })
     }
 
     /// The page signed out of this session or replaced it. Needs no key.
@@ -399,7 +414,12 @@ impl UpgradeStore {
             None => None,
             Some((head, sealed)) => match self.open(&mut locked, sealed) {
                 Ok(document) => Some((*head, document)),
-                Err(StoreError::Unreadable) => {
+                // The page is the owner and writes it again. Only a newer build can still give back
+                // what the page never got.
+                Err(StoreError::NewerFormat) if head.restore_pending != Databases::default() => {
+                    return Err(StoreError::NewerFormat)
+                }
+                Err(StoreError::Unreadable | StoreError::NewerFormat) => {
                     self.set_aside(UNREADABLE_FILE)?;
                     None
                 }
@@ -708,7 +728,10 @@ impl UpgradeStore {
             Ok(Some((head, sealed))) => match (self.open(&mut locked, &sealed), head.owner) {
                 (Ok(_), Owner::Native) => Ok(opened(true, false, None)),
                 (Ok(_), Owner::Web) => Ok(opened(false, false, Some(self.saved_at()?))),
-                (Err(StoreError::Unreadable), Owner::Web) => Ok(opened(false, false, None)),
+                // The page is the owner, and it is in its own storage.
+                (Err(StoreError::Unreadable | StoreError::NewerFormat), Owner::Web) => {
+                    Ok(opened(false, false, None))
+                }
                 (Err(StoreError::Unreadable), Owner::Native) => {
                     self.start_empty(&mut locked, UNREADABLE_FILE, head.edit)?;
                     Ok(opened(true, true, None))
@@ -753,11 +776,21 @@ impl UpgradeStore {
         page: Option<&PageCopy>,
     ) -> Result<(TakeOverPlan, Document, u64), StoreError> {
         let mut owner_unknown = false;
+        let mut never_read = Databases::default();
+        let is_current =
+            |page: &PageCopy, head: &Head| page.id == Some(head.id) && page.edit >= head.edit;
         let stored = match self.file() {
             Ok(Some((head, _))) if head.owner == Owner::Native => return Err(StoreError::NotOwner),
             Ok(Some((head, sealed))) => match self.open(locked, &sealed) {
                 Ok(document) => Some((head, document)),
                 Err(StoreError::Unreadable) => None,
+                // The copy of a newer build is not needed when the page has all of it.
+                Err(StoreError::NewerFormat)
+                    if page.is_some_and(|page| is_current(page, &head)) =>
+                {
+                    never_read = head.restore_pending;
+                    None
+                }
                 Err(error) => return Err(error),
             },
             Ok(None) => None,
@@ -774,7 +807,7 @@ impl UpgradeStore {
             may_be_old: owner_unknown,
         };
         let current = page.filter(|page| match &stored {
-            Some((head, _)) => page.id == Some(head.id) && page.edit >= head.edit,
+            Some((head, _)) => is_current(page, head),
             None => true,
         });
         let document = match (current, stored) {
@@ -786,6 +819,7 @@ impl UpgradeStore {
                 if let Some((_, stored)) = &stored {
                     self.end_replaced(stored, &mut document);
                 }
+                document.never_read = document.never_read.and(never_read);
                 plan.wanted_blobs = wanted;
                 plan.missing = document.never_read.names();
                 document
@@ -837,7 +871,11 @@ impl UpgradeStore {
                 }
             }
         }
-        if matches!(self.file(), Err(StoreError::Unreadable)) {
+        let replaces_unread = match self.file() {
+            Ok(file) => file.is_some_and(|(_, sealed)| disk::check_format(&sealed).is_err()),
+            Err(error) => error == StoreError::Unreadable,
+        };
+        if replaces_unread {
             self.set_aside(UNREADABLE_FILE)?;
         }
         document.pins_pending = true;
@@ -961,6 +999,25 @@ impl UpgradeStore {
             .get(ATTACH_KEY)
             .and_then(|pair| parse_attach_key(pair)))
     }
+}
+
+/// The store file with its head. `Err(Unreadable)` when the head is damaged.
+fn store_file(directory: &Path) -> Result<Option<(Head, Vec<u8>)>, StoreError> {
+    let Some(sealed) = disk::read(&directory.join(STORE_FILE))? else {
+        return Ok(None);
+    };
+    let head = Head::read(&sealed).ok_or(StoreError::Unreadable)?;
+    Ok(Some((head, sealed)))
+}
+
+/// The store may be behind the page from now on.
+fn mark_pending(directory: &Path) -> Result<(), StoreError> {
+    let path = directory.join(PENDING_FILE);
+    if disk::exists(&path)? {
+        return Ok(());
+    }
+    std::fs::create_dir_all(directory)?;
+    disk::write(&path, b"")
 }
 
 /// The directory the system keeps a web view's storage in, beside one that holds the store.

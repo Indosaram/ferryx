@@ -2,6 +2,7 @@
 //! ones for the web app, `native-app/modules/ferryx-migration` the others through UniFFI.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -92,7 +93,7 @@ fn entries(values: BTreeMap<String, String>) -> Vec<StoreEntry> {
         .collect()
 }
 
-fn page(snapshot: WebSnapshot) -> PageCopy {
+pub(super) fn page(snapshot: WebSnapshot) -> PageCopy {
     PageCopy {
         id: snapshot.id.and_then(|id| Uuid::parse_str(&id).ok()),
         edit: snapshot.edit,
@@ -109,6 +110,27 @@ fn mark_id(id: &str) -> Result<Uuid, StoreError> {
 #[uniffi::export]
 pub fn upgrade_store_rules() -> Vec<KeyRule> {
     keys::rules().to_vec()
+}
+
+/// What the page finds when it starts, as JSON: the keys that take part, and whose the data was.
+pub fn page_start(data_dir: &Path) -> String {
+    #[derive(Serialize)]
+    struct PageStart {
+        rules: Vec<KeyRule>,
+        #[serde(flatten)]
+        state: WebState,
+    }
+    let start = PageStart {
+        rules: upgrade_store_rules(),
+        state: WebState::before_page(data_dir),
+    };
+    serde_json::to_string(&start).expect("names, numbers and ids")
+}
+
+/// The script with [`page_start`] that the shell runs before the first one of the page.
+pub fn page_script() -> Result<String, platform::PlatformError> {
+    let start = page_start(&platform::app_data_dir()?);
+    Ok(format!("window.__FERRYX_UPGRADE__ = {start};"))
 }
 
 /// What a page asks, one variant for each command. The exporter's tests send the same requests.
@@ -166,8 +188,7 @@ pub(super) fn answer(
     use serde_json::json;
     Ok(match request {
         WebRequest::State { token } => {
-            // The page may change its storage from now on, so the next version has to read it. The
-            // app waits for this answer. Without the hint it still starts.
+            // Again after the shell did: a page can also start anew in the same process.
             if let Err(error) = store.mark_pending() {
                 eprintln!("the upgrade store could not be marked: {error}");
             }

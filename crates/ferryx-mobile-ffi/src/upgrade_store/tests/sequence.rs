@@ -1,6 +1,6 @@
 //! Random use of one phone with 1.4.0, the bridge, the new app and the rollback build, with fixed
-//! seeds: crashes, lost and emptied page storage, a locked phone, databases and a whole old storage
-//! that cannot be read, and the choices a user makes then.
+//! seeds: crashes, lost and emptied page storage, a full one, a locked phone, a store that does not
+//! answer, an old storage that cannot be read, use without an account, and the choices a user makes.
 //!
 //! There is one true state. Every owner has to start with exactly that, entry by entry. Only a logged
 //! choice may drop something from it.
@@ -10,7 +10,10 @@ use super::*;
 const SEEDS: u64 = 600;
 const STEPS: u32 = 60;
 const STASH: &str = "ferryx.chat.composerStash:v1";
+/// Whose the unsent texts are, see `accountDrafts.ts`.
+const TEXT_OWNER: &str = "ferryx.chatDrafts.account";
 const LISTS: [&str; 3] = [HOSTS, QUEUE, STASH];
+const TEXTS: [&str; 3] = [DRAFT, QUEUE, STASH];
 
 /// SplitMix64.
 struct Random(u64);
@@ -151,6 +154,17 @@ impl Run {
         self.note("bridge");
         self.app = App::Closed;
         let was_native = self.owner() == "native";
+        let shell = WebState::before_page(self.phone.dir.path());
+        if self.random.one_in(5) {
+            self.note("  the store does not answer");
+            if self.web.start_unanswered(&shell) {
+                self.app = App::Bridge;
+                self.copied = false;
+                self.unannounced = false;
+                self.check("page without an answer", &self.web.exported());
+            }
+            return;
+        }
         let locked = self.lock();
         let store = self.phone.store();
         let point = if self.random.one_in(4) {
@@ -263,6 +277,23 @@ impl Run {
         if self.owner() != "native" || self.app != App::Closed {
             return;
         }
+        if self.random.one_in(3) {
+            // The choice cannot be noted, so there is none, and nothing changes.
+            let before = self.phone.file(BEFORE_FILE);
+            let kept = std::fs::read(&before).ok();
+            disk::remove(&before).unwrap();
+            std::fs::create_dir(&before).unwrap();
+            let page = self.web.exported();
+            let chosen = self.web.start_older(&self.phone.store());
+            if chosen.is_ok() || self.web.exported() != page || self.owner() != "native" {
+                self.fail("older data without the store");
+            }
+            std::fs::remove_dir(&before).unwrap();
+            if let Some(kept) = kept {
+                std::fs::write(&before, kept).unwrap();
+            }
+            return self.note("  the older data cannot be asked for");
+        }
         let mut older = self.phone.store().older_data(self.web.exported()).unwrap();
         self.note("  CHOICE: the older data");
         older.retain(|key, _| {
@@ -316,13 +347,34 @@ impl Run {
         let token = format!("token-{count}");
         let identity = identity(&token);
         match choice {
-            5 => owned(&session(&token, &identity)),
-            6 => owned(&[
-                (TOKEN_KEY, None),
-                (ORIGIN_KEY, None),
-                (IDENTITY, None),
-                (LAST_TARGET, None),
-            ]),
+            5 => {
+                // Texts written without an account become the first one's.
+                let account = ["account-1", "account-2"][self.random.below(2) as usize];
+                let other = self
+                    .truth
+                    .get(TEXT_OWNER)
+                    .is_some_and(|hash| hash != account);
+                let mut changes = owned(&session(&token, &identity));
+                if other {
+                    changes.extend(owned(&TEXTS.map(|key| (key, None))));
+                }
+                changes.push((TEXT_OWNER.to_string(), Some(account.to_string())));
+                changes
+            }
+            6 => {
+                let mut changes = owned(&[
+                    (TOKEN_KEY, None),
+                    (ORIGIN_KEY, None),
+                    (IDENTITY, None),
+                    (LAST_TARGET, None),
+                ]);
+                // Signed out by the user, and not by the server.
+                if self.random.one_in(2) {
+                    changes.extend(owned(&TEXTS.map(|key| (key, None))));
+                    changes.push((TEXT_OWNER.to_string(), None));
+                }
+                changes
+            }
             7 => owned(&[(LAST_TARGET, Some("machine"))]),
             8 => owned(&[(DRAFT, None)]),
             _ => owned(&[(DRAFT, Some(&token))]),
@@ -383,10 +435,25 @@ impl Run {
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_deref()))
             .collect();
+        let removes = changes.iter().all(|(_, value)| value.is_none());
+        if self.app == App::Bridge && !removes && self.random.one_in(8) {
+            // Only the mark, which has its room. The app tells the user.
+            self.note("  the storage is full");
+            self.web.edit(&[]);
+            self.copied = false;
+            return;
+        }
         self.truth = truth;
         self.copied = false;
         if self.app == App::Old {
             self.web.change(&changes);
+            return;
+        }
+        if removes && self.random.one_in(4) {
+            // The process ends between the removal and its mark. Nobody heard of an ended session.
+            self.note("  crashed before the mark");
+            self.web.change(&changes);
+            self.app = App::Closed;
             return;
         }
         self.web.edit(&changes);
