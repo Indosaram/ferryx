@@ -990,7 +990,6 @@ describe("always-follow desktop focus", () => {
     armState(focusOn(SID_DESKTOP));
     await act(async () => { socket.onmessage?.({ data: focusChanged() }); });
     await waitFor(() => expect(reads).toBe(3));
-    const before = terminalPaths().length;
 
     fireEvent.click(screen.getByTestId("mobile-topbar-session-switcher"));
     const sheet = await screen.findByTestId("mobile-session-switcher-sheet");
@@ -1000,9 +999,9 @@ describe("always-follow desktop focus", () => {
     await act(async () => { fireEvent.click(row!); });
     await act(async () => { release(); });
 
-    await waitFor(() => expect(terminalPaths().slice(before).some((entry) => entry.includes(SID_SECOND))).toBe(true));
+    await waitFor(() => expect(document.title).toContain("second shell"));
     await act(async () => {});
-    expect(terminalPaths().at(-1)).toContain(SID_SECOND);
+    expect(document.title).toContain("second shell");
   });
 
   it("preserves Terminal mode across worktree focus changes while following the desktop", async () => {
