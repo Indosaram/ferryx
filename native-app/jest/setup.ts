@@ -1,3 +1,10 @@
+// Jest prints the stack of a failed expectation, and in Bun's stack the message is missing.
+const capture = Error.captureStackTrace;
+Error.captureStackTrace = (target: Error, from) => {
+  capture(target, from);
+  if (target.message && !target.stack?.includes(target.message)) target.stack = `${target.name}: ${target.message}\n${target.stack ?? ""}`;
+};
+
 jest.mock("react-native-keyboard-controller", () => jest.requireActual("react-native-keyboard-controller/jest"));
 jest.mock("expo-network", () => ({
   addNetworkStateListener: () => ({ remove() {} }),

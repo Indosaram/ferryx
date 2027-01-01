@@ -16,7 +16,7 @@ import { ConnectionError } from "../../connection/faults";
 import { createLink, type Link } from "../../connection/link";
 import { fakeApp, fakeConnection, fakeNetwork, manualClock, settle } from "../../connection/testing/fakes";
 import type { AccountSession, ContinuityPointer, LiveConnection, ResponseLike, Route, RoutePreferences, SessionTarget, Target } from "../../connection/types";
-import { RootStack } from "../../navigation/RootStack";
+import { RootStack, type RootStackParamList } from "../../navigation/RootStack";
 import { strings } from "../../strings";
 import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
 import { AccountProvider } from "../account/AccountProvider";
@@ -116,7 +116,7 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
     opened.push(target);
     return open(target);
   });
-  const navigation = createNavigationContainerRef();
+  const navigation = createNavigationContainerRef<RootStackParamList>();
   await render(
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
       <ThemeProvider storage={createMemoryThemeStorage()}>

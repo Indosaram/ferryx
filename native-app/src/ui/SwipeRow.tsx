@@ -68,7 +68,7 @@ export function SwipeRow({ id, leading = [], trailing = [], children }: SwipeRow
       overshootFriction={8}
       // A back swipe from the edge and a vertical scroll come first.
       dragOffsetFromLeft={24}
-      dragOffsetFromRight={16}
+      dragOffsetFromRight={-16}
       overshootLeft={false}
       overshootRight={false}
       renderLeftActions={leading.length > 0 ? () => buttons(leading) : undefined}

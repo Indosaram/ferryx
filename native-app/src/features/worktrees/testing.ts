@@ -32,6 +32,7 @@ export function project(name: string, slugs: readonly (string | WorktreeNode)[],
   return {
     groupId: `group-${name}`,
     label: name,
+    filterLabels: [name],
     hostLabel: null,
     members: [{ workspaceId: name, kind: "local", machineId: null }],
     primaryWorkspaceId: name,
@@ -56,7 +57,7 @@ export const sidebar = (projects: readonly ProjectNode[]) => ({
   live: true,
   model: {
     schemaVersion: 1, revision: 1, generatedAt: "2027-01-01T00:00:00Z", source: "desktop", collapsedGroupIds: [], advancedFeatures: false,
-    emptyState: projects.length === 0 ? "noProjects" : null, projects: projects.map((entry) => ({ status: null, filterLabels: [entry.label], ...entry })),
+    emptyState: projects.length === 0 ? "noProjects" : null, projects: projects.map((entry) => ({ status: null, ...entry })),
   },
 });
 

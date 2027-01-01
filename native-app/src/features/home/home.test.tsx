@@ -62,7 +62,7 @@ describe("while the computers answer", () => {
 describe("the list", () => {
   it("shows agents with their state, and the pull request of a worktree", async () => {
     const pullRequest = { repo: "me/app", prNumber: 12, state: "open", url: "https://github.com/me/app/pull/12" } as const;
-    const open = jest.spyOn(Linking, "openURL").mockResolvedValue(true);
+    const open = jest.spyOn(Linking, "openURL").mockResolvedValue();
     const studio = studioWith({ projects: [project("app", [worktree("app", "login", { pullRequest })])], sessions: [busy("asks", "login"), session("sh", "app", "login")] });
     studio.has.attention = [{ sessionId: "asks", state: "waiting" }];
     await home({ studio });

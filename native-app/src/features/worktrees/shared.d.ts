@@ -28,6 +28,8 @@ export type ProjectMember = { readonly workspaceId: string; readonly kind: "loca
 export type ProjectNode = {
   readonly groupId: string;
   readonly label: string;
+  /** What the search finds the project by. */
+  readonly filterLabels: readonly string[];
   readonly hostLabel: string | null;
   readonly members: readonly ProjectMember[];
   readonly primaryWorkspaceId: string;

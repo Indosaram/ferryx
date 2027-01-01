@@ -4,10 +4,10 @@ import { strings } from "../../strings";
 import { computer, layOut, openPhone, openRow, SIGNED_IN } from "../testing/phone";
 import { project, session, worktreeComputer } from "../worktrees/testing";
 
-const mockWindow = { width: 1024, height: 768, scale: 2, fontScale: 1 };
 jest.mock("react-native/Libraries/Utilities/useWindowDimensions", () => {
   const { useSyncExternalStore } = jest.requireActual<typeof import("react")>("react");
   const listeners = new Set<() => void>();
+  const current: { size: object } = { size: { width: 1024, height: 768, scale: 2, fontScale: 1 } };
   return {
     __esModule: true,
     default: () => useSyncExternalStore((listener: () => void) => (listeners.add(listener), () => void listeners.delete(listener)), () => current.size),
@@ -17,8 +17,7 @@ jest.mock("react-native/Libraries/Utilities/useWindowDimensions", () => {
     },
   };
 });
-// Read by the mock above once the first component asks.
-const current: { size: object } = { size: mockWindow };
+const WIDE = { width: 1024, height: 768, scale: 2, fontScale: 1 };
 const { resize } = jest.requireMock<{ resize(size: object): void }>("react-native/Libraries/Utilities/useWindowDimensions");
 
 it("keeps the list beside the session in a wide window, and gives the session its own screen in a narrow one", async () => {
@@ -33,10 +32,10 @@ it("keeps the list beside the session in a wide window, and gives the session it
   expect(phone.navigation.getCurrentRoute()?.name).toBe("Home");
   screen.getByTestId("home");
 
-  await act(async () => resize({ ...mockWindow, width: 390, height: 844 }));
+  await act(async () => resize({ ...WIDE, width: 390, height: 844 }));
   expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Session", params: { sessionId: "one" } });
 
-  await act(async () => resize(mockWindow));
+  await act(async () => resize(WIDE));
   expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Home", params: { session: { sessionId: "one" } } });
   await screen.findByTestId("session");
 });
