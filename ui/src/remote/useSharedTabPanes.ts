@@ -1,5 +1,6 @@
 import { useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 
+import { stripLegacyOrdinal } from "../lib/tabTitle";
 import { readSharedTabPanes, type SharedTabPane } from "./remoteSidebarSource";
 import type { RemoteSidebarSelection } from "./remoteSidebarLive";
 import { frameOf, type RemoteSidebarMachine } from "./useRemoteSidebarModel";
@@ -25,14 +26,16 @@ export function orderBySharedLayout<Tab extends { sessionId?: string | null }>(
 }
 
 /**
- * `tabs` in the order of the shared layout and under the names given there. The name a person gave a
- * tab goes to all its panes; the automatic one of a split tab only to a pane without one. A running session the layout does not name stays, last, so work is
- * never out of reach.
+ * `tabs` in the order of the shared layout and under the names given there, as a desktop names its
+ * tabs. The name a person gave a tab goes to all its panes, the automatic one only to a pane without a
+ * name of its own. A running session the layout does not name stays, last, so work is never out of reach.
  */
 export function arrangeBySharedLayout<Tab extends {
   sessionId?: string | null;
   label: string;
   givenName?: string;
+  tabLabel?: string;
+  agentType?: string | null;
   unnamed?: true;
   pane?: { unnamed?: true } | null;
 }>(
@@ -43,10 +46,12 @@ export function arrangeBySharedLayout<Tab extends {
   const labelled = tabs.map((tab) => {
     const place = places.get(tab.sessionId ?? "");
     if (place?.givenName) return { ...tab, label: place.givenName, givenName: place.givenName };
-    const label = place?.label;
-    if (!label || label === UNNAMED_TAB || label === tab.label) return tab;
     const named = !(tab.unnamed ?? tab.pane?.unnamed) && tab.label !== UNNAMED_TAB;
-    return place.split && named ? tab : { ...tab, label };
+    if (!place || named) return tab;
+    const label = stripLegacyOrdinal(place.label ?? "") || UNNAMED_TAB;
+    // An agent's own name says more than "Terminal", on a desktop too.
+    if (tab.agentType) return label === UNNAMED_TAB ? tab : { ...tab, label };
+    return { ...tab, label, tabLabel: label };
   });
   return orderBySharedLayout(labelled, panes);
 }

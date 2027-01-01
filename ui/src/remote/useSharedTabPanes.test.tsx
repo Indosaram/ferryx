@@ -11,15 +11,25 @@ const tab = (label: string, paneTree: object) => ({ id: label, kind: "terminal",
 
 describe("shared tab panes on a phone", () => {
   it("follow the shared order and names, and keep a session no layout names", () => {
-    const tabs = [{ sessionId: "loose", label: "a" }, { sessionId: "second", label: "b" }, { sessionId: "first", label: "c" }];
-    expect(arrangeBySharedLayout(tabs, [{ sessionId: "first", label: "Build" }, { sessionId: "second", label: "Terminal" }, { sessionId: "gone", label: "x" }]))
-      .toEqual([{ sessionId: "first", label: "Build" }, { sessionId: "second", label: "b" }, { sessionId: "loose", label: "a" }]);
+    const tabs = [{ sessionId: "loose", label: "a" }, { sessionId: "second", label: "b" }, { sessionId: "first", label: "c", unnamed: true as const }];
+    expect(arrangeBySharedLayout(tabs, [{ sessionId: "first", label: "Build (2)" }, { sessionId: "second", label: "Terminal" }, { sessionId: "gone", label: "x" }]))
+      .toEqual([{ sessionId: "first", label: "Build", tabLabel: "Build", unnamed: true }, { sessionId: "second", label: "b" }, { sessionId: "loose", label: "a" }]);
   });
 
-  it("name each pane of a split tab by the tab only where the pane has no name of its own", () => {
+  it.each([{}, { split: true as const }])("name a pane by its tab only where the pane has no name of its own (%o)", (split) => {
     const tabs = [{ sessionId: "named", label: "vim" }, { sessionId: "bare", label: "Terminal" }];
-    expect(arrangeBySharedLayout(tabs, [{ sessionId: "bare", label: "Build", split: true }, { sessionId: "named", label: "Build", split: true }]))
-      .toEqual([{ sessionId: "bare", label: "Build" }, { sessionId: "named", label: "vim" }]);
+    expect(arrangeBySharedLayout(tabs, [{ sessionId: "bare", label: "Build", ...split }, { sessionId: "named", label: "Build", ...split }]))
+      .toEqual([{ sessionId: "bare", label: "Build", tabLabel: "Build" }, { sessionId: "named", label: "vim" }]);
+  });
+
+  it("name a tab nobody named as a desktop does, and an agent by itself", () => {
+    const tabs = [
+      { sessionId: "shell", label: "bash · project", unnamed: true as const },
+      { sessionId: "branch", label: "bash · project", unnamed: true as const },
+      { sessionId: "agent", label: "Claude", agentType: "claude", unnamed: true as const },
+    ];
+    expect(arrangeBySharedLayout(tabs, [{ sessionId: "shell", label: "Terminal" }, { sessionId: "branch", label: "main" }, { sessionId: "agent", label: "Terminal" }])
+      .map(({ label }) => label)).toEqual(["Terminal", "main", "Claude"]);
   });
 
   it("put the name a person gave a tab over every pane's own, split or not", () => {

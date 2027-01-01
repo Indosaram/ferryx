@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::daemon::pane_continuity::announce::read_layouts_again_event;
+use crate::paired_host::client::{Operation, OperationRequest};
 
 pub(super) fn daemon_error(message: impl ToString) -> DaemonResponse {
     DaemonResponse::Error {
@@ -46,6 +47,51 @@ pub fn is_long_poll_ask(request: &DaemonRequest) -> bool {
         request,
         DaemonRequest::AgentControl { request: crate::agent_control::AgentControlOp::Ask(payload), .. }
             if payload.hold.blocking
+    )
+}
+
+/// Whether a request keeps a rolling handover waiting until its response is written. Long-lived
+/// streams do not: they would keep a retiring daemon alive for as long as a subscriber stays
+/// connected.
+pub fn holds_retirement_guard(request: &DaemonRequest) -> bool {
+    // A blocking ask parks until the person answers; holding a guard that long would freeze a
+    // rolling handover, so it is served unguarded and dropped (marking its caller detached) when
+    // the client or the daemon goes away.
+    if is_long_poll_ask(request) {
+        return false;
+    }
+    !matches!(
+        request,
+        DaemonRequest::Attach { .. }
+            | DaemonRequest::MachineGateway
+            | DaemonRequest::MachineMetadataSubscribe { .. }
+            // A layout long-poll parks for up to 25 s; it must not pin a retiring daemon that
+            // long.
+            | DaemonRequest::LayoutGet { .. }
+            | DaemonRequest::WorkspaceViewGet { .. }
+            // The same poll of a paired machine's documents, forwarded for a desktop here.
+            | DaemonRequest::PairedHostOperation {
+                request: OperationRequest {
+                    operation: Operation::LayoutGet { after_revision: Some(_), .. }
+                        | Operation::ViewGet { after_revision: Some(_), .. },
+                    ..
+                },
+            }
+            | DaemonRequest::SubscribeRemoteEvents { .. }
+            | DaemonRequest::SubscribeDag { .. }
+            | DaemonRequest::PairedExecAttach { .. }
+            | DaemonRequest::PairedBrowserAttach { .. }
+            | DaemonRequest::PairedTcpForwardAttach { .. }
+            | DaemonRequest::PairedSshAttach { .. }
+            | DaemonRequest::SubscribeMail
+            | DaemonRequest::SubscribeGrid { .. }
+            | DaemonRequest::SubscribeMailPassive
+            // The handover exchange itself never holds a guard: the commit waits for every
+            // guarded request to finish, so CommitHandover holding one would wait on itself.
+            | DaemonRequest::PrepareHandover
+            | DaemonRequest::TransferSessions { .. }
+            | DaemonRequest::CommitHandover { .. }
+            | DaemonRequest::AbortHandover
     )
 }
 
@@ -342,40 +388,10 @@ impl DaemonServer {
                     let is_close = matches!(req.as_ref(), Ok(DaemonRequest::Close { .. }));
                     // Every one-shot request holds a RetirementGuard until its response is written,
                     // flushed and the retirement check below has run, so a retiring daemon never
-                    // exits with this response unwritten (control-v1, todo 15). Long-lived streams
-                    // are excluded: they would keep a retiring daemon alive for as long as a
-                    // subscriber stays connected. A Retired daemon refuses the guard; the request
-                    // is still answered as before.
-                    // A blocking ask parks until the person answers; holding a guard that long
-                    // would freeze a rolling handover, so it is served unguarded and dropped
-                    // (marking its caller detached) when the client or the daemon goes away.
+                    // exits with this response unwritten (control-v1, todo 15). A Retired daemon
+                    // refuses the guard; the request is still answered as before.
                     let long_poll_ask = matches!(req.as_ref(), Ok(request) if is_long_poll_ask(request));
-                    let holds_retirement_guard = !long_poll_ask && !matches!(
-                        req.as_ref(),
-                        Ok(DaemonRequest::Attach { .. })
-                            | Ok(DaemonRequest::MachineGateway)
-                            | Ok(DaemonRequest::MachineMetadataSubscribe { .. })
-                            // A layout long-poll parks for up to 25 s; it must not pin a
-                            // retiring daemon that long.
-                            | Ok(DaemonRequest::LayoutGet { .. })
-                            | Ok(DaemonRequest::WorkspaceViewGet { .. })
-                            | Ok(DaemonRequest::SubscribeRemoteEvents { .. })
-                            | Ok(DaemonRequest::SubscribeDag { .. })
-                            | Ok(DaemonRequest::PairedExecAttach { .. })
-                            | Ok(DaemonRequest::PairedBrowserAttach { .. })
-                            | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
-                            | Ok(DaemonRequest::PairedSshAttach { .. })
-                            | Ok(DaemonRequest::SubscribeMail)
-                            | Ok(DaemonRequest::SubscribeGrid { .. })
-                            | Ok(DaemonRequest::SubscribeMailPassive)
-                            // The handover exchange itself never holds a guard: the commit waits
-                            // for every guarded request to finish, so CommitHandover holding one
-                            // would wait on itself.
-                            | Ok(DaemonRequest::PrepareHandover)
-                            | Ok(DaemonRequest::TransferSessions { .. })
-                            | Ok(DaemonRequest::CommitHandover { .. })
-                            | Ok(DaemonRequest::AbortHandover)
-                    );
+                    let holds_retirement_guard = req.as_ref().map_or(true, holds_retirement_guard);
                     // While a commit is decided (HandoverStatus::Committing) a new request is not
                     // admitted: it is answered HANDOVER_BUSY, retryable, and never half-served.
                     let mut busy_refusal = None;
@@ -448,7 +464,10 @@ impl DaemonServer {
                     let retirement_guard = if holds_retirement_guard {
                         match self
                             .handover_manager
-                            .retain_request(Arc::clone(&self.terminal_service))
+                            .retain_request_for(
+                                req.as_ref().map_or("invalid", crate::daemon::client::request_type_name),
+                                Arc::clone(&self.terminal_service),
+                            )
                         {
                             Ok(guard) => Some(guard),
                             Err(refusal) if crate::daemon::handover::is_spawn_gate_busy(&refusal) => {

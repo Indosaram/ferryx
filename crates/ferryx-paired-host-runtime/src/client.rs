@@ -2831,12 +2831,15 @@ impl MachineClient {
 pub struct ProbeCadence {
     /// While a client watches the inventory or a paired session is live.
     pub watched: Duration,
+    /// Then, with one of them offline: how long somebody can see "Offline" on a host that is back.
+    pub absent: Duration,
     /// While nobody would see the result.
     pub idle: Duration,
 }
 /// Daemon probe cadence for paired hosts.
 pub const PROBE_CADENCE: ProbeCadence = ProbeCadence {
     watched: Duration::from_secs(30),
+    absent: Duration::from_secs(10),
     idle: Duration::from_secs(5 * 60),
 };
 /// Floor between two probe passes started by a wake rather than the cadence, so a burst of
@@ -2851,6 +2854,11 @@ pub static PROBE_WAKE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Notify>> 
 pub fn request_probe() {
     PROBE_WAKE.notify_one();
 }
+
+/// Counts what relays answered to the requests of this process: news for a link to one that waits
+/// out a failure.
+pub static RELAY_ANSWERED: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
+    std::sync::LazyLock::new(Default::default);
 /// At most this many host probes run at once.
 pub const PROBE_CONCURRENCY: usize = 4;
 
@@ -2874,11 +2882,20 @@ pub async fn probe_paired_hosts(client: &MachineClient, service: &PairedHostServ
         .await;
 }
 
+async fn absent_hosts(service: &PairedHostService) -> Vec<HostView> {
+    let hosts = service.list().await.unwrap_or_default();
+    hosts
+        .into_iter()
+        .filter(|host| is_probe_target(host) && !host.online)
+        .collect()
+}
+
 /// Probes paired hosts on demand until `alive` reports false. While `watched` holds (a client
 /// subscribed to the inventory, or a paired session is live) a pass runs at start and then every
-/// `cadence.watched`; otherwise every `cadence.idle`. `wake` and a direct route coming up or
-/// going down start a pass at once, at most one per [`WAKE_PROBE_GAP`]; wakes and route
-/// changes still queued when a pass starts are covered by it, so a burst costs one pass.
+/// `cadence.watched`, or `cadence.absent` with a host offline; otherwise every `cadence.idle`.
+/// `wake` and a direct route coming up or going down start a pass at once, at most one per
+/// [`WAKE_PROBE_GAP`]; wakes and route changes still queued when a pass starts are covered by
+/// it, so a burst costs one pass.
 /// `watched` is re-read after every pass and wake, so whoever starts watching must also notify
 /// `wake`. The daemon passes [`PROBE_CADENCE`], [`PROBE_WAKE`] and the global route events;
 /// tests inject their own.
@@ -2896,10 +2913,10 @@ pub async fn run_probe_loop(
     let mut due = watched();
     loop {
         if !due {
-            let interval = if watched() {
-                cadence.watched
-            } else {
-                cadence.idle
+            let interval = match watched() {
+                true if !absent_hosts(&service).await.is_empty() => cadence.absent,
+                true => cadence.watched,
+                false => cadence.idle,
             };
             let since = last_pass.unwrap_or_else(tokio::time::Instant::now);
             let woken = tokio::select! {
@@ -2921,6 +2938,13 @@ pub async fn run_probe_loop(
             break;
         }
         coalesce_pending_wakes(&wake, &mut routes);
+        if watched() {
+            // Other requests keep lengthening the pause on dialing an absent host, and would hide
+            // from this pass that it is back.
+            for host in absent_hosts(&service).await {
+                super::secure_http::forget_offline_pause(&host.machine_id);
+            }
+        }
         probe_paired_hosts(&client, &service).await;
         last_pass = Some(tokio::time::Instant::now());
     }
@@ -3245,6 +3269,21 @@ fn map_result(
 #[path = "client_tests.rs"]
 mod tests;
 
+/// Lists an offline host online again once it answers a request of the daemon's own, instead of
+/// at the next probe, which is up to a [`PROBE_CADENCE`] away.
+async fn record_answer(service: &PairedHostService, host: &HostView, status: u16) {
+    if !host.online && (200..300).contains(&status) {
+        service
+            .record_reachability(
+                host.host_id.clone(),
+                host.generation,
+                ReachabilityState::Online,
+                None,
+            )
+            .await;
+    }
+}
+
 /// One supervisor request to the paired host on `machine_id` over its shared end-to-end
 /// encrypted session only: a host without the machine attach key is refused
 /// (`REPAIR_REQUIRED`), never sent through the relay's plaintext proxied route. Returns the
@@ -3295,13 +3334,15 @@ pub async fn supervisor_secure_request(
         session_kind: ferryx_remote_core::relay_protocol::SessionKind::Http,
     };
     let mut cancellation = lease.cancellation();
-    tokio::select! { biased;
+    let response = tokio::select! { biased;
         _ = cancellation.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
         result = tokio::time::timeout(
             Duration::from_secs(120),
             super::secure_http::shared_request(&target, method, path, &headers, body, limit, method == "GET"),
         ) => result.map_err(|_| ClientError::local("TIMEOUT"))?,
-    }
+    }?;
+    record_answer(service, &host, response.status).await;
+    Ok(response)
 }
 
 /// One request to a paired host addressed by its inventory id, over the host's shared
@@ -3399,13 +3440,15 @@ pub async fn host_secure_request_with(
         session_kind: ferryx_remote_core::relay_protocol::SessionKind::Http,
     };
     let mut cancellation = lease.cancellation();
-    tokio::select! { biased;
+    let response = tokio::select! { biased;
         _ = cancellation.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
         result = tokio::time::timeout(
             options.timeout,
             super::secure_http::shared_request(&target, method, path, &headers, body, limit, options.retry),
         ) => result.map_err(|_| ClientError::local("TIMEOUT"))?,
-    }
+    }?;
+    record_answer(service, &host, response.status).await;
+    Ok(response)
 }
 
 #[cfg(test)]

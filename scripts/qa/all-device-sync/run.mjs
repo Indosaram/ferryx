@@ -2,11 +2,12 @@
 // Two real Ferryx desktops and two phone pages on isolated daemons, compared with the owner's
 // documents after every step of the all-device continuity plan. Linux only.
 //   bun scripts/qa/all-device-sync/run.mjs --evidence DIR [--old-machine a|b] [--until gate|paired]
-//     [--rounds N] [--cut b] [--build DIR]
+//     [--rounds N] [--cut b] [--lose tab|session] [--build DIR]
 // --old-machine  that machine runs the build of the commit before the change (OLD_COMMIT)
 // --until        stop after an earlier stage; takeovers hands every terminal of two worktrees round
 //                all four clients --rounds times instead of the steps
 // --cut b        take desktop B's link down before the first step: the comparison has to fail
+// --lose         take a tab or a session of both desktops away after the paired stage: that has to fail
 // --build DIR    keep the built programs there and use what an earlier run left; by default every
 //                run builds this checkout
 //
@@ -30,6 +31,7 @@ const { values: options } = parseArgs({ options: {
   until: { type: 'string', default: 'steps' },
   rounds: { type: 'string', default: '10' },
   cut: { type: 'string' },
+  lose: { type: 'string' },
   build: { type: 'string' },
 } });
 const fail = (message) => { console.error(`all-device-sync: ${message}`); process.exit(2); };
@@ -39,6 +41,7 @@ if (!['phones', 'gate', 'paired', 'takeovers', 'outages', 'handover', 'steps'].i
 if (!(Number(options.rounds) > 0)) fail('--rounds takes a number');
 if (![undefined, 'a', 'b'].includes(options['old-machine'])) fail('--old-machine takes a or b');
 if (![undefined, 'b'].includes(options.cut)) fail('--cut takes b');
+if (![undefined, 'tab', 'session'].includes(options.lose)) fail('--lose takes tab or session');
 
 const evidence = assertOwnDirectory('evidence', options.evidence);
 const runId = makeQaRunId();
@@ -51,7 +54,7 @@ mkdirSync(path.join(evidence, 'logs'), { recursive: true });
 mkdirSync(runDir, { recursive: true, mode: 0o700 });
 
 const buildDir = options.build ? assertOwnDirectory('build directory', options.build) : path.join(runDir, 'build');
-const report = { passed: false, runId, oldMachine: options['old-machine'] ?? null, until: options.until, cut: options.cut ?? null, failures: [], steps: [] };
+const report = { passed: false, runId, oldMachine: options['old-machine'] ?? null, until: options.until, cut: options.cut ?? null, lose: options.lose ?? null, failures: [], steps: [] };
 let cluster = null;
 let oldCheckout = null;
 let cleaning = null;
@@ -123,7 +126,12 @@ process.exit(report.passed ? 0 : 1);
 /** Builds one checkout (the old commit without one) and copies what the run starts, so the shared target may change meanwhile. */
 async function build(checkout, into, name, withServers) {
   const kept = path.join(into, 'build.json');
-  if (existsSync(kept)) return JSON.parse(readFileSync(kept, 'utf8'));
+  // A kept build of other sources would judge a program nobody asked about.
+  const sources = (await spawn(['git', '-C', repoRoot, 'rev-parse', ...['Cargo.lock', 'src-tauri', 'crates', 'ui'].map((entry) => `${checkout ? 'HEAD' : OLD_COMMIT}:${entry}`)], { stdout: 'pipe' })).trim().split('\n').join(' ');
+  if (existsSync(kept)) {
+    const built = JSON.parse(readFileSync(kept, 'utf8'));
+    if (built.sources === sources) return built;
+  }
   if (!checkout) {
     checkout = oldCheckout = path.join(path.dirname(repoRoot), `ads-old-${runId}`);
     await spawn(['git', '-C', repoRoot, 'worktree', 'add', '--detach', checkout, OLD_COMMIT], { log: 'old-checkout.log' });
@@ -144,7 +152,7 @@ async function build(checkout, into, name, withServers) {
   if (withServers) await step('servers', ['cargo', 'build', '--locked', '-p', 'ferryx-account', '--bin', 'ferryx-account', '-p', 'ferryx-relay', '--bin', 'ferryx-relay']);
   const built = resolveBinaries(checkout);
   mkdirSync(into, { recursive: true });
-  const result = {};
+  const result = { sources };
   for (const role of withServers ? ['ferryx', 'cli', 'account', 'relay'] : ['ferryx', 'cli']) {
     if (!built[role]) throw new Error(`the ${name} build left no ${role} binary`);
     result[role] = path.join(into, path.basename(built[role]));

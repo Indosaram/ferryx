@@ -311,6 +311,17 @@ describe("RemoteApp phone home", () => {
       ]));
     });
 
+  it.each([["sheet", sheetRows], ["strip", stripRows]] as const)(
+    "names tabs nobody named in the %s as a desktop does",
+    async (_list, rowsOf) => {
+      const widen = stubScreen();
+      extraSessions = [shell("term-2", "Terminal"), shell("term-3", "dev@box:~/ferryx"), shell("term-4", "vim notes")];
+      sharedTabs = [["Terminal", ["term-2"]], ["main", ["term-3"]], ["main", ["term-4"]]];
+      await openMain();
+      const rows = await rowsOf(widen);
+      await waitFor(() => expect(rows().slice(0, 3).map((el) => (el.querySelector(".truncate") ?? el).textContent?.trim())).toEqual(["Terminal", "main", "vim notes"]));
+    });
+
   it("names an unnamed shell outside the checkout folder by its split tab", async () => {
     const widen = stubScreen();
     rootCheckout = true;

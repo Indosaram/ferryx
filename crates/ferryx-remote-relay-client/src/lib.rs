@@ -382,6 +382,20 @@ fn jittered(backoff: Duration, rng: &mut impl Rng) -> Duration {
     half + Duration::from_nanos(rng.gen_range(0..=(backoff - half).as_nanos() as u64))
 }
 
+/// Waits before the next connect, and tells whether it ended early: a relay that answers other
+/// requests of this machine again is worth a try. `may_hurry` is false after a try that came of it
+/// and failed, so a relay that answers requests but drops the channel causes no storm.
+async fn wait_to_reconnect(
+    delay: Duration,
+    answered: &mut watch::Receiver<u64>,
+    may_hurry: bool,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        Ok(()) = answered.changed(), if may_hurry => true,
+    }
+}
+
 /// Notification pushed down the control channel when a client asks to open
 /// a new session against this daemon. Mirrors
 /// [`ferryx_remote_core::relay_protocol::IncomingSessionNotice`] - kept as a
@@ -971,6 +985,8 @@ impl RelayClient {
     async fn run_directory_channel(&self, mut local_route: LocalRouteLink) {
         let mut backoff = INITIAL_BACKOFF;
         let mut first_attempt = true;
+        let mut relay_answered = ferryx_paired_host_runtime::client::RELAY_ANSWERED.subscribe();
+        let mut hurried = false;
         // Data channels outlive the control session that announced them: each has its own relay
         // socket and liveness, so a same-network control reconnect must not cut a running terminal
         // or exec. If the control link comes back on a DIFFERENT non-loopback local IP (Wi-Fi/VPN
@@ -1014,7 +1030,12 @@ impl RelayClient {
             // Computed in its own statement: the thread-local rng is !Send and must not be
             // held across the await.
             let delay = jittered(backoff, &mut rand::thread_rng());
-            tokio::time::sleep(delay).await;
+            relay_answered.mark_unchanged();
+            let refused = self
+                .last_control_close_reason()
+                .is_some_and(|reason| is_terminal_rejection(&reason));
+            let may_hurry = !hurried && !refused;
+            hurried = wait_to_reconnect(delay, &mut relay_answered, may_hurry).await;
             backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
         }
     }
@@ -3415,6 +3436,31 @@ mod tests {
         // Spread across the window, not pinned to the full backoff.
         assert!(delays.iter().any(|d| *d < backoff * 3 / 4));
         assert!(delays.iter().any(|d| *d > backoff * 3 / 4));
+    }
+
+    /// A machine whose network is back reaches the relay with its own requests at once; nobody
+    /// reaches the machine until this channel is back too.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_answers_again_ends_the_wait_to_reconnect_once() {
+        let started = tokio::time::Instant::now();
+        let (answers, mut answered) = watch::channel(0_u64);
+        answers.send_modify(|count| *count += 1);
+        answered.mark_unchanged();
+        let answer_in = |delay| {
+            let answers = answers.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                answers.send_modify(|count| *count += 1);
+            });
+        };
+        answer_in(Duration::from_secs(3));
+        assert!(wait_to_reconnect(Duration::from_secs(20), &mut answered, true).await);
+        assert_eq!(started.elapsed().as_secs(), 3);
+
+        // The relay answered and yet dropped the channel: the next wait is a whole one.
+        answer_in(Duration::from_secs(3));
+        assert!(!wait_to_reconnect(Duration::from_secs(20), &mut answered, false).await);
+        assert_eq!(started.elapsed().as_secs(), 23);
     }
 
     #[test]

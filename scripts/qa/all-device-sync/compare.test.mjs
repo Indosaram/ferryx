@@ -4,6 +4,7 @@ import {
   assertOwnDirectory,
   desktopDifferences,
   documentTabs,
+  lostWork,
   phoneDifferences,
   sessionsWithSeveralLeaves,
 } from './compare.mjs';
@@ -13,11 +14,12 @@ const layout = {
   tabs: [
     { id: 't1', kind: 'terminal', label: 'Terminal', customLabel: 'build', paneTree: { type: 'split', first: leaf('l1', 's1'), second: leaf('l2', 's2') } },
     { id: 't2', kind: 'browser', label: 'Docs', paneTree: leaf('l3', '', { url: 'http://127.0.0.1/' }) },
+    { id: 't3', kind: 'terminal', label: 'main (2)', paneTree: leaf('l4', 's3') },
   ],
 };
 const expected = documentTabs(layout);
-const desktop = [{ id: 't1', label: 'build' }, { id: 't2', label: 'Docs' }];
-const phone = [{ sessionId: 's1', label: 'build' }, { sessionId: 's2', label: 'build (2)' }];
+const desktop = [{ id: 't1', label: 'build' }, { id: 't2', label: 'Docs' }, { id: 't3', label: 'main' }];
+const phone = [{ sessionId: 's1', label: 'build' }, { sessionId: 's2', label: 'build (2)' }, { sessionId: 's3', label: 'main (3)' }];
 
 describe('comparison with the owner document', () => {
   test('equal lists have no differences', () => {
@@ -26,9 +28,10 @@ describe('comparison with the owner document', () => {
   });
   test.each([
     ['a missing tab', desktop.slice(1)],
-    ['an extra tab', [...desktop, { id: 't3', label: 'x' }]],
+    ['an extra tab', [...desktop, { id: 't4', label: 'x' }]],
     ['another order', desktop.toReversed()],
-    ['an old name', [{ id: 't1', label: 'Terminal' }, desktop[1]]],
+    ['an old name', [{ id: 't1', label: 'Terminal' }, ...desktop.slice(1)]],
+    ['a title of its own', [...desktop.slice(0, 2), { id: 't3', label: 'bash · project' }]],
     ['an empty strip', []],
   ])('a desktop with %s differs', (_, shown) => {
     expect(desktopDifferences(expected, shown)).toHaveLength(1);
@@ -37,11 +40,21 @@ describe('comparison with the owner document', () => {
     ['a missing pane', phone.slice(1)],
     ['an extra session', [...phone, { sessionId: 's9', label: 'x' }]],
     ['another order', phone.toReversed()],
-    ['an old name', [phone[0], { sessionId: 's2', label: 'Terminal' }]],
-    ['a second pane without its number', [phone[0], { sessionId: 's2', label: 'build' }]],
-    ['a wrong number', [phone[0], { sessionId: 's2', label: 'build (3)' }]],
+    ['an old name', [phone[0], { sessionId: 's2', label: 'Terminal' }, phone[2]]],
+    ['a title of its own', [...phone.slice(0, 2), { sessionId: 's3', label: 'bash · project' }]],
+    ['a second pane without its number', [phone[0], { sessionId: 's2', label: 'build' }, phone[2]]],
+    ['a wrong number', [phone[0], { sessionId: 's2', label: 'build (3)' }, phone[2]]],
   ])('a phone with %s differs', (_, shown) => {
     expect(phoneDifferences(expected, shown)).toHaveLength(1);
+  });
+  test('a tab or session that is gone is lost unless the run closed it', () => {
+    const seen = { tab: new Set(), session: new Set() };
+    const running = ['s1', 's2', 's3'];
+    expect(lostWork(seen, new Set(), [layout], running)).toEqual([]);
+    expect(lostWork(seen, new Set(), [layout], ['s1', 's3'])).toEqual(['session s2 does not run any more']);
+    const without = [{ tabs: layout.tabs.slice(0, 2) }];
+    expect(lostWork(seen, new Set(), without, running)).toEqual(['tab t3 is in no document any more', 'session s3 is in no document any more']);
+    expect(lostWork(seen, new Set(['t3', 's3']), without, running)).toEqual([]);
   });
   test('a session in two leaves is named', () => {
     expect(sessionsWithSeveralLeaves([layout])).toEqual([]);

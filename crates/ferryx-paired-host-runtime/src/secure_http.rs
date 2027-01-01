@@ -570,6 +570,7 @@ async fn allocate_past_offline_pause(
             })
         })?;
     let status = response.status();
+    super::client::RELAY_ANSWERED.send_modify(|answers| *answers += 1);
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry_after = response
             .headers()
@@ -608,11 +609,13 @@ async fn allocate_past_offline_pause(
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "-".to_owned());
-        if relay_code == "MACHINE_OFFLINE" {
+        let now = std::time::Instant::now();
+        // A dial that passes the pause is refused like any other: only the first refusal after a
+        // pause starts the next, longer one.
+        if relay_code == "MACHINE_OFFLINE" && !offline_gate_active(origin, machine_id, now) {
             // One WARN per offline streak: an asleep machine would otherwise warn on every
             // retry for as long as it stays asleep.
-            let (pause, first) =
-                record_machine_offline(origin, machine_id, std::time::Instant::now());
+            let (pause, first) = record_machine_offline(origin, machine_id, now);
             if first {
                 tracing::warn!(
                     machine_id = %machine_id,
@@ -632,7 +635,7 @@ async fn allocate_past_offline_pause(
                     "relay refused the egress session allocation"
                 );
             }
-        } else {
+        } else if relay_code != "MACHINE_OFFLINE" {
             tracing::warn!(
                 machine_id = %machine_id,
                 kind = ?kind,
@@ -2857,6 +2860,49 @@ mod tests {
         ));
         // Another machine behind the same relay is unaffected.
         assert!(!offline_gate_active(&origin, "awake-machine", now));
+    }
+
+    /// A replacement dial passes the pause, and several do while a machine is away. Their refusals
+    /// say nothing new: if each doubled the pause, it would outlast a short outage by a minute, in
+    /// which no request and no probe reaches the machine that is back.
+    #[tokio::test]
+    async fn a_refusal_during_a_pause_does_not_lengthen_it() {
+        let app = axum::Router::new().route(
+            "/api/v1/attach/session",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::CONFLICT,
+                    axum::Json(serde_json::json!({ "code": "MACHINE_OFFLINE" })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for _ in 0..4 {
+            allocate_past_offline_pause(
+                &http,
+                &DialOrigin::canonical(&origin),
+                None,
+                "token",
+                "flapping-machine",
+                SessionKind::Http,
+                establish_deadline(),
+            )
+            .await
+            .unwrap_err();
+        }
+        let now = std::time::Instant::now();
+        assert!(offline_gate_active(&origin, "flapping-machine", now));
+        assert!(!offline_gate_active(
+            &origin,
+            "flapping-machine",
+            now + MACHINE_OFFLINE_INITIAL_PAUSE
+        ));
+
+        clear_machine_offline(&origin, "flapping-machine");
     }
 
     #[test]

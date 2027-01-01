@@ -281,3 +281,58 @@ async fn revoke_drops_the_entry_and_the_revoked_generation_reads_checking() {
     assert_eq!(entries[0].state, ReachabilityState::Checking);
     assert!(!service.list().await.unwrap()[0].online);
 }
+
+/// A machine that was away answers the daemon's own requests before the next probe: the vault, the
+/// browser sync and the supervisor reach it over the shared session, so its state follows at once.
+#[tokio::test]
+async fn an_answered_secure_request_brings_an_offline_host_back() {
+    let gateway = axum::Router::new()
+        .route("/api/v1/answer", axum::routing::get(|| async { "{}" }))
+        .route(
+            "/api/v1/refuse",
+            axum::routing::get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+        );
+    let relay = crate::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let mut service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    let mut events = counting_sink(&mut service);
+    let get = |path: &'static str| {
+        let (service, host_id) = (service.clone(), host.host_id.clone());
+        async move {
+            crate::client::host_secure_request(&service, &host_id, "GET", path, None, 1024)
+                .await
+                .unwrap()
+                .status
+        }
+    };
+
+    for (path, status, state) in [
+        ("/api/v1/refuse", 401, ReachabilityState::Offline),
+        ("/api/v1/answer", 200, ReachabilityState::Online),
+    ] {
+        assert!(
+            service
+                .record_reachability(
+                    host.host_id.clone(),
+                    host.generation,
+                    ReachabilityState::Offline,
+                    None,
+                )
+                .await
+        );
+        assert_eq!(get(path).await, status);
+        assert_eq!(service.reachability_list().await.unwrap()[0].state, state);
+    }
+    let mut published = Vec::new();
+    while let Ok(entry) = events.try_recv() {
+        published.push(entry.state);
+    }
+    assert_eq!(
+        published,
+        [ReachabilityState::Offline, ReachabilityState::Online]
+    );
+    relay.shutdown().await;
+}

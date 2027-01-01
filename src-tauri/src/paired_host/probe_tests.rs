@@ -531,8 +531,9 @@ async fn f_probe_loop_flips_offline_to_online_when_the_relay_answers() {
     let mut f = fixture().await;
     f.mode.store(BAD_GATEWAY, Ordering::SeqCst);
     let cadence = ProbeCadence {
-        watched: Duration::from_millis(50),
+        watched: NEVER,
         idle: NEVER,
+        absent: Duration::from_millis(50),
     };
     let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, true);
     // The sink was subscribed in fixture() before the loop started.
@@ -548,6 +549,39 @@ async fn f_probe_loop_flips_offline_to_online_when_the_relay_answers() {
         .unwrap();
     assert_eq!(online.state, ReachabilityState::Online);
     assert!(f.service.list().await.unwrap()[0].online);
+    stop_loop(&wake, &alive, probe_loop).await;
+    f.finish().await;
+}
+
+/// Every refused request lengthens the pause on dialing an absent machine, up to a minute, in which
+/// nothing reaches it. While somebody watches, the loop looks for it all the same.
+#[tokio::test]
+async fn probe_loop_finds_a_watched_host_that_is_back_before_its_dial_pause_ends() {
+    let mut f = fixture().await;
+    f.mode.store(BAD_GATEWAY, Ordering::SeqCst);
+    let cadence = ProbeCadence {
+        watched: NEVER,
+        idle: NEVER,
+        absent: Duration::from_millis(100),
+    };
+    let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, true);
+    let offline = tokio::time::timeout(Duration::from_secs(5), f.events.recv())
+        .await
+        .expect("first probe must publish Offline")
+        .unwrap();
+    assert_eq!(offline.state, ReachabilityState::Offline);
+    super::secure_http::pause_machine_for_test(
+        &f.host.relay_origin,
+        &f.host.host_id,
+        &f.host.machine_id,
+        NEVER,
+    );
+    f.mode.store(OK, Ordering::SeqCst);
+    let online = tokio::time::timeout(Duration::from_secs(5), f.events.recv())
+        .await
+        .expect("the loop must look past the pause")
+        .unwrap();
+    assert_eq!(online.state, ReachabilityState::Online);
     stop_loop(&wake, &alive, probe_loop).await;
     f.finish().await;
 }
@@ -581,6 +615,7 @@ async fn probe_loop_without_watchers_probes_at_the_idle_cadence() {
     let cadence = ProbeCadence {
         watched: NEVER,
         idle: Duration::from_millis(100),
+        absent: NEVER,
     };
     let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
     let online = tokio::time::timeout(Duration::from_secs(5), f.events.recv())
@@ -601,6 +636,7 @@ async fn probe_loop_probes_within_a_second_of_a_wake() {
     let cadence = ProbeCadence {
         watched: NEVER,
         idle: NEVER,
+        absent: NEVER,
     };
     let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
     wake.notify_one();
@@ -623,6 +659,7 @@ async fn probe_loop_probes_when_a_direct_route_comes_up() {
     let cadence = ProbeCadence {
         watched: NEVER,
         idle: NEVER,
+        absent: NEVER,
     };
     let (wake, routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
     let host = "route-wake-host";
@@ -901,6 +938,7 @@ async fn verify12_wake_storm_is_coalesced_and_quiesces() {
     let cadence = ProbeCadence {
         watched: NEVER,
         idle: NEVER,
+        absent: NEVER,
     };
     let (wake, routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
     let started = tokio::time::Instant::now();

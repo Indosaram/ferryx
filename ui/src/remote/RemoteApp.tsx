@@ -10081,6 +10081,7 @@ export const RemoteHostConnection: React.FC<{
     id: tab.key,
     label: tab.label,
     ...(tab.givenName ? { givenName: tab.givenName } : {}),
+    ...(tab.tabLabel ? { tabLabel: tab.tabLabel } : {}),
     ...(tab.sessionId ? { sessionId: tab.sessionId } : {}),
     ...(tab.agentType ? { agentType: tab.agentType } : {}),
     ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),

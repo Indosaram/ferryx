@@ -62,10 +62,19 @@ class Session {
     return element ? element[ELEMENT] : null;
   }
 
+  /** Brings an element into view; false while it or what holds it still slides, when a press would hit its neighbour. */
+  rests(element) {
+    return this.run(`
+      const [node] = arguments;
+      node.scrollIntoView({ block: "nearest", behavior: "instant" });
+      return !document.getAnimations().some(({ playState, effect }) => playState === "running" && effect.getComputedTiming().iterations !== Infinity
+        && effect.target?.contains(node) && effect.getKeyframes().some((frame) => ["transform", "translate", "top", "bottom", "height"].some((name) => name in frame)));`, { [ELEMENT]: element });
+  }
+
   async click(selector, text = null, timeoutMs = 30_000) {
     await this.until(`click ${selector} ${text ?? ''}`, async () => {
       const element = await this.find(selector, text);
-      if (!element) return false;
+      if (!element || !(await this.rests(element))) return false;
       try {
         await this.call('POST', `/element/${element}/click`, {});
       } catch (error) {
@@ -244,8 +253,9 @@ export class Desktop extends Session {
   sessionOf(leafId) { return this.savedSession(leafId); }
 
   /** Presses "Use here" when the shown pane says another device controls it, and tells whether it did. */
-  async takeOver() {
-    const button = await this.find('[data-testid="terminal-pane-overlay"] button', 'Use here');
+  /** The other pane of a split can be held by another device too: only the one that is read counts. */
+  async takeOver(leafId = null) {
+    const button = await this.find(`${leafId ? `[data-leaf-id="${leafId}"] ` : ''}[data-testid="terminal-pane-overlay"] button`, 'Use here');
     if (button) await this.call('POST', `/element/${button}/click`, {});
     return Boolean(button);
   }
@@ -331,7 +341,8 @@ export class Desktop extends Session {
     await this.fill('#account-email', email);
     await approve(() => this.click('[data-testid="account-sign-in"] button[type="submit"]'));
     await this.until('signed in', () => this.count('[data-testid="account-status-bar"]'));
-    await this.press('escape');
+    // An Escape goes nowhere when the form that had the focus has just been replaced.
+    await this.click('button', 'Back to app');
     await this.until('settings closed', async () => (await this.count('[data-testid="settings-nav"]')) === 0);
   }
 
@@ -340,6 +351,9 @@ export class Desktop extends Session {
     return this.run(`return [...document.querySelectorAll("[data-shortcut-worktree-path]")].map((row) => ({
       path: row.dataset.shortcutWorktreePath, workspaceId: row.dataset.shortcutWorkspaceId, open: row.getAttribute("aria-current") === "true" }));`);
   }
+
+  /** Whether the sidebar calls a machine of a project offline. */
+  callsOffline() { return this.run('return document.querySelector(\'[data-testid="worktree-region"]\').textContent.includes("Offline");'); }
 
   async openWorktree(worktree) {
     await this.unfold();
@@ -604,7 +618,11 @@ export class Phone extends Session {
       // The phone opens a session as a chat: an empty one offers the terminal itself, any other in its menu.
       for (const button of ['[data-testid="chat-start-terminal"]', '[data-testid="overflow-action-open-terminal"]', '[data-testid="phone-session-screen"] [aria-label="More actions"]']) {
         const element = await this.find(button);
-        if (element) return this.call('POST', `/element/${element}/click`, {}).then(() => false);
+        if (!element) continue;
+        await this.call('POST', `/element/${element}/click`, {});
+        // The chosen menu slides away: a second press would hit the row that moves under it.
+        if (button.includes('overflow-action')) await this.until('menu gone', async () => (await this.count('[data-testid="mobile-overflow-sheet"]')) === 0);
+        return false;
       }
       return false;
     });

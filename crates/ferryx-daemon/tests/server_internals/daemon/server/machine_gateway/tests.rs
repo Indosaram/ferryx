@@ -47,7 +47,7 @@ async fn an_open_gateway_connection_holds_no_guard_between_requests() {
     let held = Arc::new(AtomicUsize::new(0));
     let admit = {
         let held = held.clone();
-        move || {
+        move |_what: String| {
             held.fetch_add(1, Ordering::SeqCst);
             Ok(Some(Counted(held.clone())))
         }
@@ -111,7 +111,7 @@ async fn a_refused_admission_answers_service_unavailable() {
     use tokio::io::AsyncWriteExt;
     // Given: a gateway whose daemon is retiring and refuses every new request.
     let router = axum::Router::new().route("/probe", axum::routing::get(|| async { "served" }));
-    let admit = || -> Result<Option<()>, String> { Err("HOST_UNAVAILABLE".into()) };
+    let admit = |_what: String| -> Result<Option<()>, String> { Err("HOST_UNAVAILABLE".into()) };
     let (mut client, server) = tokio::io::duplex(4096);
     let (closed, _receiver) = tokio::sync::watch::channel(false);
     let listener = Listener {
@@ -146,4 +146,50 @@ async fn a_refused_admission_answers_service_unavailable() {
         "{text}"
     );
     serving.abort();
+}
+
+/// Answers `path` with the number of guards held while its handler ran.
+async fn guards_held_while_serving(path: &str) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+    let held = Arc::new(AtomicUsize::new(0));
+    let admit = {
+        let held = held.clone();
+        move |_what: String| {
+            held.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Counted(held.clone())))
+        }
+    };
+    let router = axum::Router::new()
+        .fallback(move || async move { held.load(Ordering::SeqCst).to_string() });
+    let request = axum::http::Request::builder()
+        .uri(path)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = guard_each_request(router, admit)
+        .oneshot(request)
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 64)
+        .await
+        .unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+/// A paired desktop that follows a layout parks here up to 25 s, and a handover commit waits only
+/// 5 s for the requests that hold a guard.
+#[tokio::test]
+async fn a_parked_document_poll_holds_no_guard() {
+    for (path, guards) in [
+        (
+            "/api/v1/workspace/layout?workspaceId=ws&afterRevision=3",
+            "0",
+        ),
+        ("/api/v1/workspace/view?afterRevision=3&workspaceId=ws", "0"),
+        ("/api/v1/workspace/layout?workspaceId=ws", "1"),
+        ("/api/v1/workspace/view?workspaceId=ws", "1"),
+        ("/api/v1/sessions?afterRevision=3", "1"),
+    ] {
+        assert_eq!(guards_held_while_serving(path).await, guards, "{path}");
+    }
 }
