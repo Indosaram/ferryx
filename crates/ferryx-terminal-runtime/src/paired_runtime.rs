@@ -173,6 +173,8 @@ enum Command {
     Resize(u64, u16, u16, Reply),
     AcknowledgeOutcome(Reply),
     LoadHistory(Reply),
+    /// Takes the host's input right from the device that holds it.
+    TakeInput(Reply),
     Interrupt(u64, Option<String>, Reply),
     Rearm(Reply),
     RetryOwned {
@@ -527,6 +529,7 @@ pub struct Runtime {
     store_path: Arc<Mutex<Option<PathBuf>>>,
     persister: Arc<DescriptorPersister>,
     agent_sink: Arc<parking_lot::RwLock<Option<Arc<dyn crate::remote::AgentStateSink>>>>,
+    input_held_sink: Arc<parking_lot::RwLock<Option<super::paired_daemon::InputHeldSink>>>,
     installation: Mutex<()>,
     #[cfg(any(test, feature = "test-support"))]
     refuse_persist: AtomicBool,
@@ -673,6 +676,7 @@ impl Runtime {
             store_path,
             persister,
             agent_sink: Arc::new(parking_lot::RwLock::new(None)),
+            input_held_sink: Default::default(),
             installation: Mutex::new(()),
             #[cfg(any(test, feature = "test-support"))]
             refuse_persist: AtomicBool::new(false),
@@ -681,6 +685,10 @@ impl Runtime {
         }
     }
 
+    /// Hears each `inputHeld` refusal a host sends on a paired pane.
+    pub fn set_input_held_sink(&self, sink: super::paired_daemon::InputHeldSink) {
+        *self.input_held_sink.write() = Some(sink);
+    }
     pub fn set_agent_sink(&self, sink: Arc<dyn crate::remote::AgentStateSink>) {
         *self.agent_sink.write() = Some(sink);
     }
@@ -1119,6 +1127,9 @@ impl Runtime {
         if let Some(sink) = self.agent_sink.read().clone() {
             proxy.set_agent_sink(sink);
         }
+        if let Some(sink) = self.input_held_sink.read().clone() {
+            proxy.set_input_held_sink(sink);
+        }
         let id = proxy.id().to_owned();
         let descriptor = proxy.descriptor().clone();
         let target = descriptor.target.clone();
@@ -1345,6 +1356,10 @@ impl Runtime {
                             let generation = proxy.controller().unwrap_or(Epoch(0));
                             let _ = reply.send(proxy.acknowledge_agent_outcome(generation).await.map_err(|e| e.code));
                         }
+                        Some(Command::TakeInput(reply)) => {
+                            let generation = proxy.controller().unwrap_or(Epoch(0));
+                            let _ = reply.send(proxy.take_input(generation).await.map_err(|e| e.code));
+                        }
                         Some(Command::Interrupt(g, intent_id, reply)) => { let _ = reply.send(proxy.interrupt_with_intent(Epoch(g), intent_id).await.map_err(|e| e.code)); }
                         Some(Command::Rearm(reply)) => {
                             if proxy.controller().is_none() && !proxy.exited() {
@@ -1501,7 +1516,7 @@ impl Runtime {
                                             break Err(ferryx_paired_host_runtime::client::ClientError::local("HOST_UNAVAILABLE"));
                                         },
                                         command = receiver.recv() => match command {
-                                            Some(Command::Write(_, _, reply)) | Some(Command::Interrupt(_, _, reply)) | Some(Command::AcknowledgeOutcome(reply)) | Some(Command::LoadHistory(reply)) => {
+                                            Some(Command::Write(_, _, reply)) | Some(Command::Interrupt(_, _, reply)) | Some(Command::AcknowledgeOutcome(reply)) | Some(Command::LoadHistory(reply)) | Some(Command::TakeInput(reply)) => {
                                                 let _ = reply.send(Err("PAIRED_NOT_SENT".into()));
                                             }
                                             Some(Command::Resize(generation, cols, rows, reply)) => {
@@ -1798,6 +1813,12 @@ impl Runtime {
         id: &str,
     ) -> Result<super::remote::RemoteOperation, super::PtyError> {
         self.operation(id, Command::AcknowledgeOutcome)
+    }
+    pub fn take_input(
+        &self,
+        id: &str,
+    ) -> Result<super::remote::RemoteOperation, super::PtyError> {
+        self.operation(id, Command::TakeInput)
     }
     pub fn interrupt(
         &self,

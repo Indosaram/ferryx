@@ -37,7 +37,48 @@ pub struct SpawnTerminalRequest {
     pub session_id: Option<String>,
 }
 
-use ferryx_foundation::ipc_error::IpcError;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+
+const INPUT_HELD_CODE: &str = "INPUT_HELD";
+
+/// A write the daemon refused because another device holds the session's input.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputHeld {
+    pub session_id: String,
+    pub holder: String,
+}
+
+fn input_held() -> &'static tokio::sync::broadcast::Sender<InputHeld> {
+    static SENDER: std::sync::LazyLock<tokio::sync::broadcast::Sender<InputHeld>> =
+        std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(16).0);
+    &SENDER
+}
+
+/// Every refused write of this process, whichever path typed it (keys, wheel, paste, webview),
+/// so the app can show who holds the input.
+pub fn subscribe_input_held() -> tokio::sync::broadcast::Receiver<InputHeld> {
+    input_held().subscribe()
+}
+
+pub fn report_input_held(session_id: &str, result: &Result<(), IpcError>) {
+    let Err(error) = result else {
+        return;
+    };
+    if error.code.to_string() != INPUT_HELD_CODE {
+        return;
+    }
+    let holder = error
+        .details
+        .as_ref()
+        .and_then(|details| details["holder"].as_str())
+        .unwrap_or("another device");
+    // No subscriber (CLI) is not an error.
+    let _ = input_held().send(InputHeld {
+        session_id: session_id.to_owned(),
+        holder: holder.to_owned(),
+    });
+}
 
 pub fn remote_control_result(
     reply: crate::daemon::protocol::DaemonResponse,
@@ -49,6 +90,15 @@ pub fn remote_control_result(
             Err(IpcError::internal(failure.to_string()).with_details(
                 serde_json::to_value(failure).map_err(|e| IpcError::internal(e.to_string()))?,
             ))
+        }
+        DaemonResponse::Error {
+            message,
+            code: Some(code),
+            details,
+        } if code == INPUT_HELD_CODE => {
+            let mut error = IpcError::new(IpcErrorCode::from_code_str(&code), message);
+            error.details = details;
+            Err(error)
         }
         DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
         _ => Err(IpcError::internal("Unexpected remote control response")),

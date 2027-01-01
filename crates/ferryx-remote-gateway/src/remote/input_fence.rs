@@ -317,6 +317,38 @@ fn holder_of(held: &HeldRight, now: Instant) -> InputHolder {
     }
 }
 
+/// One open connection of a device. When the device's last one drops, its rights are released:
+/// a local client that quit or restarted must not keep others (or itself, under a new process id)
+/// waiting out the idle timeout.
+#[must_use = "the rights are released when the last connection drops"]
+pub struct InputConnection(InputDevice);
+
+fn connections() -> &'static parking_lot::Mutex<HashMap<InputDevice, usize>> {
+    static OPEN: std::sync::LazyLock<parking_lot::Mutex<HashMap<InputDevice, usize>>> =
+        std::sync::LazyLock::new(Default::default);
+    &OPEN
+}
+
+pub fn hold_while_connected(device: InputDevice) -> InputConnection {
+    *connections().lock().entry(device.clone()).or_default() += 1;
+    InputConnection(device)
+}
+
+impl Drop for InputConnection {
+    fn drop(&mut self) {
+        // The count stays locked over the release, so a reconnect cannot slip between them.
+        let mut open = connections().lock();
+        let Some(count) = open.get_mut(&self.0) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            open.remove(&self.0);
+            input_fence().lock().release_device(&self.0);
+        }
+    }
+}
+
 /// Builds the refusal the wire carries: the stable code, the holder's label
 /// for the indicator, and the takeover action the client offers.
 pub fn input_held_details(holder: &InputHolder) -> serde_json::Value {
@@ -332,6 +364,20 @@ pub fn input_held_details(holder: &InputHolder) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_keeps_its_right_until_its_last_connection_drops() {
+        let device = InputDevice::LocalClient(u32::MAX - 7);
+        let first = hold_while_connected(device.clone());
+        let second = hold_while_connected(device.clone());
+        input_fence()
+            .lock()
+            .admit_and_note("lease-session", &device, InputKind::Typing);
+        drop(first);
+        assert!(input_fence().lock().holder("lease-session").is_some());
+        drop(second);
+        assert!(input_fence().lock().holder("lease-session").is_none());
+    }
 
     fn desktop() -> InputDevice {
         InputDevice::LocalClient(4242)

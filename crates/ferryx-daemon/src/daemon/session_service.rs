@@ -3322,6 +3322,15 @@ impl DaemonSessionService {
         let sink: Arc<dyn crate::terminal::remote::AgentStateSink> = self.agent_states.clone();
         self.terminal_service.remote().set_agent_sink(sink.clone());
         self.terminal_service.set_paired_agent_sink(sink);
+        // A host that refused our write holds the input: record it here, so the next desktop
+        // write is answered INPUT_HELD and the takeover action applies to paired panes too.
+        self.terminal_service
+            .set_paired_input_held_sink(Arc::new(|session_id, holder| {
+                use crate::daemon::input_fencing::{input_fence, InputDevice};
+                input_fence()
+                    .lock()
+                    .takeover(session_id, &InputDevice::PairedHost(holder.to_string()));
+            }));
     }
 
     pub(in crate::daemon) fn launch_profile_store(

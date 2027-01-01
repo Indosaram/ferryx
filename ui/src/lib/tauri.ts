@@ -2206,6 +2206,43 @@ export async function revokeRemoteDevice(deviceId: string): Promise<boolean> {
   return invokeCommand<boolean>("cmd_remote_device_revoke", { deviceId });
 }
 
+/** What one paired device may attach, as the owner's grant store holds it. */
+export interface RemoteGrantInfo {
+  deviceId: string;
+  deviceName: string;
+  granted: boolean;
+  /** A Machine pairing has full host access until the owner limits it. */
+  machine: boolean;
+  restricted: boolean;
+  allowedWorkspaces: string[];
+  allowedSessions?: string[];
+  extraSessions?: string[];
+  requestedWorkspaceId?: string;
+  requestedSessionId?: string;
+}
+
+export async function listRemoteGrants(): Promise<RemoteGrantInfo[]> {
+  if (!isTauri()) return [];
+  return invokeCommand<RemoteGrantInfo[]>("cmd_remote_grants");
+}
+
+/** Replaces the device's grant. Naming nothing gives it every local terminal back. */
+export async function approveRemoteGrant(deviceId: string, workspaces: string[], sessions: string[]): Promise<void> {
+  await invokeCommand("cmd_remote_grant_approve", { deviceId, workspaces, sessions });
+}
+
+export async function revokeRemoteGrant(deviceId: string): Promise<void> {
+  await invokeCommand("cmd_remote_grant_revoke", { deviceId });
+}
+
+export async function takeOverTerminalInput(sessionId: string): Promise<void> {
+  await invokeCommand("cmd_terminal_input_takeover", { sessionId });
+}
+
+export function listenInputHeld(handler: (held: { sessionId: string; holder: string }) => void): Promise<UnlistenFn> {
+  return listen<{ sessionId: string; holder: string }>("ferryx-input-held", (event) => handler(event.payload));
+}
+
 /** Owner-only role change for a paired device (desktop IPC). */
 export async function setRemoteDevicePermission(deviceId: string, permission: DevicePermission): Promise<DeviceInfo> {
   return invokeCommand<DeviceInfo>("cmd_remote_device_set_permission", { deviceId, permission });

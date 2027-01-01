@@ -3338,7 +3338,9 @@ fn remote_auth_manager() -> Result<crate::remote::AuthManager, String> {
 
 /// One `grants list` line: id, name, then the granted scope or what is being asked for.
 fn render_remote_grant(grant: &crate::remote::protocol::RemoteGrantInfo) -> String {
-    let scope = if grant.granted {
+    let scope = if grant.machine && !grant.restricted {
+        "full-access".to_string()
+    } else if grant.granted {
         let mut parts = Vec::new();
         if !grant.allowed_workspaces.is_empty() {
             parts.push(format!("workspaces={}", grant.allowed_workspaces.join(",")));
@@ -3396,7 +3398,8 @@ pub enum RemoteCliCommand {
     GrantsList {
         json: bool,
     },
-    /// Replaces a device's grant; naming nothing grants every local pane.
+    /// Replaces a device's grant; naming nothing grants every local pane, or for a
+    /// machine-scope device restores its full access.
     GrantsApprove {
         device: String,
         workspaces: Vec<String>,

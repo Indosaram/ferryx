@@ -2450,6 +2450,27 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
     create_app_with_options(builder, GuiRunOptions::default())
 }
 
+/// Tells every window that a write was refused because another device holds the input.
+#[cfg(feature = "desktop")]
+fn install_input_held_emitter<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
+    use tauri::Emitter as _;
+    use tokio::sync::broadcast::error::RecvError;
+    let mut held = ferryx_daemon_client::ipc::terminal::subscribe_input_held();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match held.recv().await {
+                Ok(held) => {
+                    if let Err(error) = app.emit("ferryx-input-held", held) {
+                        tracing::warn!("input-held event failed: {error}");
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            }
+        }
+    });
+}
+
 #[cfg(feature = "desktop")]
 pub fn create_app_with_options<R: tauri::Runtime>(
     builder: tauri::Builder<R>,
@@ -2718,6 +2739,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 app.state::<Arc<browser::BrowserManager>>().inner(),
             );
             crate::ipc::daemon_update::install_deferred_update_emitter(app.handle());
+            install_input_held_emitter(app.handle().clone());
             crate::browser::site_permissions::init(
                 app.handle(),
                 Arc::clone(app.state::<Arc<browser::BrowserManager>>().inner()),
@@ -3130,6 +3152,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_terminal_remote_write,
         cmd_terminal_remote_resize,
         cmd_terminal_signal,
+        cmd_terminal_input_takeover,
         cmd_terminal_detach,
         cmd_terminal_close,
         cmd_terminal_hibernate,
@@ -3182,6 +3205,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_remote_devices,
         cmd_remote_device_revoke,
         cmd_remote_device_set_permission,
+        cmd_remote_grants,
+        cmd_remote_grant_approve,
+        cmd_remote_grant_revoke,
         cmd_remote_auto_trust_status,
         cmd_remote_set_auto_trust_disabled,
         cmd_remote_set_active_selection,

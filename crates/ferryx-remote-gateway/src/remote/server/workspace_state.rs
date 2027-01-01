@@ -612,14 +612,14 @@ pub fn mirror_lists_session(
     workspace_id: Option<&str>,
 ) -> bool {
     let id = parse_host_scoped_session_id(id).map_or(id, |(_, raw)| raw);
-    if device.access_scope == DeviceAccessScope::Machine {
+    if !state.grant_scoped(device) {
         return state.terminal_service.remote().details(id).is_none()
             && !state.terminal_service.paired().contains(id);
     }
     state.session_exposed_to_device(&device.id, workspace_id.unwrap_or("default"), id)
 }
 
-/// Reduces a desktop selection to what a Mirror device's grant covers: its tabs, focused session
+/// Reduces a desktop selection to what a scoped device's grant covers: its tabs, focused session
 /// and session attention by the attach rule, and the attention rollups by workspace.
 pub fn retain_granted_selection(
     state: &RemoteGatewayState,
@@ -762,6 +762,9 @@ pub async fn get_workspace_state(
             terminal_tabs: Vec::new(),
         });
 
+    if device.access_scope == DeviceAccessScope::Machine && state.grant_scoped(&device) {
+        retain_granted_selection(&state, &device, &mut active_context);
+    }
     if device.access_scope != DeviceAccessScope::Machine {
         // The focused session becomes an inventory row below, so the grant filters it too.
         retain_granted_selection(&state, &device, &mut active_context);
@@ -881,7 +884,8 @@ pub async fn get_workspace_state(
 
         let state_ref = &state;
         let device_ref = &device;
-        let backend_sessions: Vec<String> = if device.access_scope == DeviceAccessScope::Machine {
+        let mirror = device.access_scope == DeviceAccessScope::Mirror;
+        let backend_sessions: Vec<String> = if !state.grant_scoped(&device) {
             raw_backend_sessions
         } else {
             futures_util::stream::iter(raw_backend_sessions)
@@ -895,7 +899,7 @@ pub async fn get_workspace_state(
                     if !mirror_lists_session(state_ref, device_ref, &sid, workspace.as_deref()) {
                         return None;
                     }
-                    if let Some(services) = &state_ref.machine_services {
+                    if let Some(services) = state_ref.machine_services.as_ref().filter(|_| mirror) {
                         if !matches!(services.sessions.machine_only_async(&sid).await, Ok(false)) {
                             return None;
                         }
@@ -909,7 +913,7 @@ pub async fn get_workspace_state(
                 .flatten()
                 .collect()
         };
-        let terminal_sessions: Vec<String> = if device.access_scope == DeviceAccessScope::Machine {
+        let terminal_sessions: Vec<String> = if !state.grant_scoped(&device) {
             raw_terminal_sessions
         } else {
             let candidates: Vec<String> = raw_terminal_sessions
@@ -918,7 +922,7 @@ pub async fn get_workspace_state(
                 .collect();
             futures_util::stream::iter(candidates)
                 .map(|sid| async move {
-                    if let Some(services) = &state_ref.machine_services {
+                    if let Some(services) = state_ref.machine_services.as_ref().filter(|_| mirror) {
                         if !matches!(services.sessions.machine_only_async(&sid).await, Ok(false)) {
                             return None;
                         }
@@ -1032,7 +1036,7 @@ pub async fn get_workspace_state(
         }
     }
     let mut sessions = get_active_running_sessions(&state, &cache, &ssh_rows).await;
-    if device.access_scope != DeviceAccessScope::Machine {
+    if state.grant_scoped(&device) {
         sessions.retain(|row| {
             mirror_lists_session(
                 &state,

@@ -3,7 +3,7 @@ use crate::daemon::client::DaemonClient;
 use crate::ipc::IpcError;
 use crate::remote::auth::{DeviceInfo, DevicePermission};
 use crate::remote::protocol::{
-    RemoteActiveDesktopSelection, RemoteSessionAttention, RemoteTerminalTabInfo,
+    RemoteActiveDesktopSelection, RemoteGrantInfo, RemoteSessionAttention, RemoteTerminalTabInfo,
     RemoteWorktreeAttention,
 };
 use crate::remote::server::{start_remote_server, RemoteServerHandle};
@@ -430,6 +430,65 @@ pub async fn cmd_remote_device_revoke(
             .auth_manager
             .revoke_device(&device_id)
             .map_err(|e| IpcError::internal(e.to_string())),
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_remote_grants(
+    manager: State<'_, Arc<RemoteGatewayManager>>,
+) -> Result<Vec<RemoteGrantInfo>, IpcError> {
+    match &manager.inner {
+        RemoteGatewayManagerInner::Daemon(client) => client.remote_list_grants().await,
+        RemoteGatewayManagerInner::State { state, .. } => Ok(state.list_device_grants()),
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_remote_grant_approve(
+    manager: State<'_, Arc<RemoteGatewayManager>>,
+    device_id: String,
+    workspaces: Vec<String>,
+    sessions: Vec<String>,
+) -> Result<(), IpcError> {
+    match &manager.inner {
+        RemoteGatewayManagerInner::Daemon(client) => {
+            client
+                .remote_approve_grant(&device_id, workspaces, sessions)
+                .await
+        }
+        RemoteGatewayManagerInner::State { state, .. } => {
+            let state = Arc::clone(state);
+            crate::ipc::run_blocking(move || {
+                state
+                    .approve_device_grant(&device_id, workspaces, sessions)
+                    .map(drop)
+                    .map_err(IpcError::internal)
+            })
+            .await
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_remote_grant_revoke(
+    manager: State<'_, Arc<RemoteGatewayManager>>,
+    device_id: String,
+) -> Result<(), IpcError> {
+    match &manager.inner {
+        RemoteGatewayManagerInner::Daemon(client) => client.remote_revoke_grant(&device_id).await,
+        RemoteGatewayManagerInner::State { state, .. } => {
+            let state = Arc::clone(state);
+            crate::ipc::run_blocking(move || {
+                state
+                    .revoke_device_grant(&device_id)
+                    .map(drop)
+                    .map_err(IpcError::internal)
+            })
+            .await
+        }
     }
 }
 

@@ -1773,6 +1773,34 @@ impl RemoteGatewayState {
             || self.terminal_service.paired().contains(session_id)
     }
 
+    /// Whether `device` is limited to its grant. Every Mirror device is; a Machine device is only
+    /// once the owner has approved or revoked it, so existing pairings keep their full access.
+    pub fn grant_scoped(&self, device: &crate::remote::auth::DeviceInfo) -> bool {
+        device.access_scope != crate::remote::auth::DeviceAccessScope::Machine
+            || self.device_grants.is_owner_scoped(&device.id)
+    }
+
+    /// The attach rule for one session: a scoped device needs its grant to cover it.
+    pub async fn admit_session(
+        self: &Arc<Self>,
+        device: &crate::remote::auth::DeviceInfo,
+        session_id: &str,
+    ) -> Result<(), crate::remote::device_grants::GrantRefusal> {
+        if !self.grant_scoped(device) {
+            return Ok(());
+        }
+        let session_id = crate::worktree::parse_host_scoped_session_id(session_id)
+            .map_or(session_id, |(_, raw)| raw);
+        let requested = RemoteActiveDesktopSelection {
+            workspace_id: Some(
+                crate::remote::server::session_workspace(self, session_id).await,
+            ),
+            session_id: Some(session_id.to_string()),
+            ..Default::default()
+        };
+        self.admit_device_selection(&device.id, Some(&requested))
+    }
+
     /// Admission gate (todo 9) against the selection a socket binds to. A refusal
     /// is remembered so the owner sees what the device asked for.
     pub fn admit_device_selection(
@@ -1826,7 +1854,12 @@ impl RemoteGatewayState {
                     .unwrap_or_default();
                 let granted = grant.is_some();
                 let grant = grant.unwrap_or_default();
+                let machine = device.access_scope
+                    == crate::remote::auth::DeviceAccessScope::Machine;
+                let restricted = !machine || self.device_grants.is_owner_scoped(&device.id);
                 crate::remote::protocol::RemoteGrantInfo {
+                    machine,
+                    restricted,
                     device_id: device.id,
                     device_name: device.name,
                     granted,
@@ -1840,32 +1873,43 @@ impl RemoteGatewayState {
             .collect()
     }
 
-    /// Owner approval: replaces the device's grant (naming nothing grants every
-    /// local pane) and reconnects its live sockets under the new scope. Returns
-    /// false for a device that is not paired. Writes to disk.
+    /// Owner approval: replaces the device's grant and reconnects its live sockets under the
+    /// new scope. Naming nothing grants a Mirror device every local pane and lifts a Machine
+    /// device's restriction. Returns false for a device that is not paired. Writes to disk.
     pub fn approve_device_grant(
         &self,
         device_id: &str,
         workspaces: Vec<String>,
         sessions: Vec<String>,
     ) -> Result<bool, String> {
-        if self.auth_manager.live_device(device_id).is_none() {
+        let Some(device) = self.auth_manager.live_device(device_id) else {
             return Ok(false);
-        }
-        self.device_grants
-            .approve(device_id, workspaces, sessions)?;
+        };
+        let machine = device.access_scope == crate::remote::auth::DeviceAccessScope::Machine;
+        let changed = if machine && workspaces.is_empty() && sessions.is_empty() {
+            self.device_grants.lift(device_id)
+        } else {
+            self.device_grants
+                .approve(device_id, workspaces, sessions)
+                .map(drop)
+        };
+        // Even a failed change drops the live sockets: they re-admit against what is in force.
         self.auth_manager.disconnect_device(device_id);
-        Ok(true)
+        changed.map(|()| true)
     }
 
-    /// Owner revocation of a grant; the device stays paired and loses its live
-    /// sockets. Returns false when it held no grant. Writes to disk.
+    /// Owner revocation of a grant; the device stays paired and loses its live sockets. A
+    /// Machine device that was never scoped is restricted to nothing. Returns false when there
+    /// was no access to withdraw. Writes to disk.
     pub fn revoke_device_grant(&self, device_id: &str) -> Result<bool, String> {
-        let removed = self.device_grants.revoke(device_id)?;
-        if removed {
+        let machine = self.auth_manager.live_device(device_id).is_some_and(|device| {
+            device.access_scope == crate::remote::auth::DeviceAccessScope::Machine
+        });
+        let removed = self.device_grants.revoke(device_id, machine);
+        if !matches!(removed, Ok(false)) {
             self.auth_manager.disconnect_device(device_id);
         }
-        Ok(removed)
+        removed
     }
 
     /// What `device_id` views: its own selection once it has made one, otherwise the

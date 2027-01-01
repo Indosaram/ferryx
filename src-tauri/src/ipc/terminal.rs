@@ -1604,6 +1604,19 @@ pub async fn cmd_terminal_remote_resize(
         .await
 }
 
+/// Takes the session's input right for this desktop, from whichever device holds it.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_terminal_input_takeover(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    session_id: String,
+) -> Result<(), IpcError> {
+    daemon_client
+        .input_ownership_takeover(&session_id)
+        .await
+        .map(drop)
+}
+
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_terminal_signal(

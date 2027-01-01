@@ -532,21 +532,21 @@ pub fn reference_chat_unknown_session() -> ScopeError {
     )
 }
 
-/// What a Mirror device may address by session id: only what its grant covers, and never a
-/// machine-only session (the predicate the mirror events socket uses).
+/// What a device may address by session id: only what its grant covers, and for a Mirror device
+/// never a machine-only session (the predicate the mirror events socket uses).
 ///
-/// A Machine-scope device is unaffected. With no machine services there is nothing to hide. An
-/// ownership lookup that fails is hidden, matching the events socket.
+/// An unscoped Machine device is unaffected. With no machine services there is nothing to hide.
+/// An ownership lookup that fails is hidden, matching the events socket.
 pub async fn reference_chat_ensure_visible(
     state: &Arc<RemoteGatewayState>,
     device: &DeviceInfo,
     session_id: &str,
 ) -> Result<(), ScopeError> {
+    // The grant first: a device it refuses learns nothing about whether the session exists.
+    reference_chat_ensure_granted(state, device, session_id).await?;
     if device.access_scope == DeviceAccessScope::Machine {
         return Ok(());
     }
-    // The grant first: a device it refuses learns nothing about whether the session exists.
-    reference_chat_ensure_granted(state, device, session_id).await?;
     if let Some(services) = state.machine_services.as_ref() {
         if !matches!(
             mirror_session_exposed(&services.sessions, session_id).await,
@@ -558,14 +558,14 @@ pub async fn reference_chat_ensure_visible(
     Ok(())
 }
 
-/// The terminal socket's admission rule for one session: a device outside Machine scope reaches
-/// it only through its grant, whatever the desktop views.
+/// The terminal socket's admission rule for one session: a scoped device reaches it only through
+/// its grant, whatever the desktop views.
 pub async fn reference_chat_ensure_granted(
     state: &Arc<RemoteGatewayState>,
     device: &DeviceInfo,
     session_id: &str,
 ) -> Result<(), ScopeError> {
-    if device.access_scope == DeviceAccessScope::Machine {
+    if !state.grant_scoped(device) {
         return Ok(());
     }
     let workspace_id = session_workspace(state, session_id).await;

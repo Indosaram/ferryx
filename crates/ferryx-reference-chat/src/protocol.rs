@@ -32,6 +32,10 @@ pub enum MachineTerminalControl {
         generation: ferryx_foundation::scoped_contracts::Epoch,
         rows: i16,
     },
+    /// Takes the input right from its holder, answering an `inputHeld` refusal.
+    InputTakeover {
+        generation: ferryx_foundation::scoped_contracts::Epoch,
+    },
     /// Asks for the deferred history an `attached` boundary offered (`deferredHistory`).
     HistoryBackfill {
         generation: ferryx_foundation::scoped_contracts::Epoch,

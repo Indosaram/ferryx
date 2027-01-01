@@ -52,6 +52,8 @@ pub struct AuthQuery {
     pub takeover: Option<String>,
     /// `"1"` asks a legacy terminal socket on a local PTY for sequenced input (`inputAckV1`).
     pub input_ack: Option<String>,
+    /// `"frame"` asks for a grant refusal as a terminal frame the browser can read.
+    pub refusal: Option<String>,
 }
 
 pub fn validated_grid_geometry(cols: u16, rows: u16) -> Option<(u16, u16)> {
@@ -153,6 +155,16 @@ pub async fn issue_socket_ticket(
             StatusCode::FORBIDDEN,
             "BROWSER_AGENT_FORBIDDEN: /api/v1/browser/agent requires a Machine Control grant"
                 .into(),
+        ));
+    }
+
+    // A ticket opens its socket without passing the scoped-device gate again.
+    if device.access_scope == DeviceAccessScope::Machine
+        && state.grant_scoped(&device)
+        && !super::grant_scope::scoped_route_allowed(&axum::http::Method::GET, &request.target)
+    {
+        return Err(grant_refusal_response(
+            crate::remote::device_grants::GrantRefusal::WorkspaceNotGranted,
         ));
     }
 

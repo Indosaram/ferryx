@@ -34,7 +34,11 @@ const CODE_COPY: Record<string, CodeCopy> = {
   FORBIDDEN: { message: "This account can't open that.", hint: "Check you're signed in with the right account." },
   SESSION_NOT_GRANTED_TO_DEVICE: {
     message: "This device isn't allowed to open that terminal.",
-    hint: "On the desktop, open the terminal you want to share, or approve this device under Settings > Remote, then try again.",
+    hint: "On the desktop, approve this device under Settings > Remote, then try again.",
+  },
+  SESSION_OUT_OF_DEVICE_SCOPE: {
+    message: "This device isn't allowed to open that terminal.",
+    hint: "Choose another terminal, or widen this device's access on the desktop under Settings > Remote.",
   },
   MAIL_FAILED: { message: "We couldn't send the sign-in email.", hint: "Check the address and try again." },
   INVALID_EMAIL: { message: "That email address doesn't look right." },

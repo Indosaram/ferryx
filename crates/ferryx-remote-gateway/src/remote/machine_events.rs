@@ -264,6 +264,104 @@ async fn push_text(socket: &mut axum::extract::ws::WebSocket, text: String) -> b
     )
 }
 
+/// One events socket's outgoing side. A device the owner has scoped receives only what its grant
+/// covers; a scope change disconnects the device, so the flag is fixed for the socket's life.
+struct Outbound {
+    state: Arc<super::state::RemoteGatewayState>,
+    device_id: String,
+    scoped: bool,
+}
+
+impl Outbound {
+    async fn send(&self, socket: &mut axum::extract::ws::WebSocket, text: String) -> bool {
+        if !self.scoped {
+            return push_text(socket, text).await;
+        }
+        match scoped_frame(&self.state, &self.device_id, &text).await {
+            Some(text) => push_text(socket, text).await,
+            None => true,
+        }
+    }
+}
+
+/// What a scoped device may receive of one events frame. A frame is checked by the sessions it
+/// names, else by its workspace; one naming neither cannot be checked and is withheld, apart from
+/// the heartbeat, resync notices and the (pruned) inventory boundary.
+pub async fn scoped_frame(
+    state: &Arc<super::state::RemoteGatewayState>,
+    device_id: &str,
+    text: &str,
+) -> Option<String> {
+    let mut frame: Value = serde_json::from_str(text).ok()?;
+    let grant = state.device_grants.grant_for(device_id);
+    let covers = |workspace: &str| {
+        grant.as_ref().is_some_and(|grant| {
+            grant.admits(workspace, None, crate::ssh::projects::is_remote(workspace))
+        })
+    };
+    let kind = frame["type"].as_str().unwrap_or_default().to_owned();
+    if kind == "inventoryInvalidated" {
+        let payload = &mut frame["payload"];
+        if let Some(rows) = payload["sessions"]["sessions"].as_array_mut() {
+            rows.retain(|row| {
+                let (Some(workspace), Some(session)) = (
+                    row["workspaceId"].as_str(),
+                    row["target"]["sessionId"].as_str(),
+                ) else {
+                    return false;
+                };
+                state.session_exposed_to_device(device_id, workspace, session)
+            });
+        }
+        if let Some(rows) = payload["projects"]["projects"].as_array_mut() {
+            rows.retain(|row| row["workspaceId"].as_str().is_some_and(covers));
+        }
+        for part in ["sessions", "projects"] {
+            if let Some(ids) = payload[part]["unavailableWorkspaceIds"].as_array_mut() {
+                ids.retain(|id| id.as_str().is_some_and(covers));
+            }
+        }
+        return Some(frame.to_string());
+    }
+    let mut sessions = Vec::new();
+    named_sessions(&frame, &mut sessions);
+    if sessions.is_empty() {
+        let allowed = kind == "heartbeat.pong"
+            || kind == PANEL_RESYNC_EVENT
+            || frame["workspaceId"].as_str().is_some_and(covers);
+        return allowed.then(|| text.to_owned());
+    }
+    for session in sessions {
+        let workspace = match frame["workspaceId"].as_str() {
+            Some(workspace) => workspace.to_owned(),
+            None => super::server::session_workspace(state, &session).await,
+        };
+        if !state.session_exposed_to_device(device_id, &workspace, &session) {
+            return None;
+        }
+    }
+    Some(text.to_owned())
+}
+
+/// Every session id a frame names, at any depth.
+fn named_sessions(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                match (key.as_str(), value.as_str()) {
+                    ("sessionId" | "backendSessionId", Some(id)) => out.push(id.to_owned()),
+                    ("sessionRef", Some(id)) => {
+                        out.push(id.rsplit(':').next().unwrap_or(id).to_owned())
+                    }
+                    _ => named_sessions(value, out),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| named_sessions(item, out)),
+        _ => {}
+    }
+}
+
 /// Remembers each session's last state, prompt and read flag so only a transition makes a frame.
 /// An acknowledgement on an unchanged screen flips only `read`, and still makes one.
 #[derive(Default)]
@@ -532,11 +630,17 @@ pub async fn serve(
     let mut panel_open = true;
     #[cfg(any(test, feature = "test-support"))]
     let probe_device = device.id.clone();
+    let outbound_device = device.id.clone();
     let is_owner: Arc<dyn Fn() -> bool + Send + Sync> = {
         let policy = Arc::clone(&state.agent_control_policy);
         Arc::new(move || {
             super::server::agent_control_service::machine_peer_permitted(&policy, &device)
         })
+    };
+    let outbound = Outbound {
+        scoped: state.device_grants.is_owner_scoped(&outbound_device),
+        state: Arc::clone(&state),
+        device_id: outbound_device,
     };
     let host_id = super::reference_chat::files::reference_host_id();
     // The owner's fleet read can take a second; it runs on this worker so the socket loop keeps
@@ -762,14 +866,7 @@ pub async fn serve(
                 payload["completeness"] = json!(completeness);
                 let boundary = json!({"sequence":sequence.to_string(),"revision":revision,
                     "type":"inventoryInvalidated","reason":reason,"payload":payload});
-                if !matches!(
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        socket.send(Message::Text(boundary.to_string().into()))
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
+                if !outbound.send(&mut socket, boundary.to_string()).await {
                     return;
                 }
                 emitted_sequence = sequence;
@@ -793,14 +890,14 @@ pub async fn serve(
                             }
                             let signs = TurnSigns::read(&state, &observation, None);
                             let frame = panel_session_frame(&host_id, &observation, &signs, None);
-                            if !push_text(&mut socket, frame).await {
+                            if !outbound.send(&mut socket, frame).await {
                                 return;
                             }
                         } else if panel.moved(&observation)
                             && work_tx.try_send(observation).is_err()
                         {
                             panel.clear();
-                            if !push_text(&mut socket, panel_resync_frame("backlog", None, None))
+                            if !outbound.send(&mut socket, panel_resync_frame("backlog", None, None))
                                 .await
                             {
                                 return;
@@ -846,7 +943,7 @@ pub async fn serve(
                     None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
                     Some(Ok(Message::Text(text))) if is_heartbeat_ping(text.as_str()) => {
                         let pong = crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_PONG;
-                        if !push_text(&mut socket, pong.to_owned()).await { return; }
+                        if !outbound.send(&mut socket, pong.to_owned()).await { return; }
                     },
                     _ => {},
                 },
@@ -869,7 +966,7 @@ pub async fn serve(
                         }
                         if !tombstones.admits(&observation) { continue; }
                         if let Some(frame) = prompts.frame(&observation) {
-                            if !matches!(tokio::time::timeout(std::time::Duration::from_secs(10), socket.send(Message::Text(frame.into()))).await, Ok(Ok(()))) { return; }
+                            if !outbound.send(&mut socket, frame.to_string()).await { return; }
                         }
                         if services.sessions.shown_to_people(&observation.session_id)
                             && panel.moved(&observation)
@@ -877,14 +974,14 @@ pub async fn serve(
                         {
                             // The worker is saturated: say so instead of dropping the transition.
                             panel.clear();
-                            if !push_text(&mut socket, panel_resync_frame("backlog", None, None)).await { return; }
+                            if !outbound.send(&mut socket, panel_resync_frame("backlog", None, None)).await { return; }
                         }
                     },
                     // A lagged reader loses pushes: tell the client to re-read the panel, and make
                     // the next reading of every session a transition again.
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         panel.clear();
-                        if !push_text(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }
+                        if !outbound.send(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }
                     },
                     Err(broadcast::error::RecvError::Closed) => agent_open = false,
                 },
@@ -900,7 +997,7 @@ pub async fn serve(
                         let Some(observation) = state.agent_events.latest(id) else { continue };
                         if tombstones.admits(&observation) && work_tx.try_send(observation).is_err() {
                             panel.clear();
-                            if !push_text(&mut socket, panel_resync_frame("backlog", None, None)).await { return; }
+                            if !outbound.send(&mut socket, panel_resync_frame("backlog", None, None)).await { return; }
                             break;
                         }
                     }
@@ -918,11 +1015,11 @@ pub async fn serve(
                         if !services.sessions.shown_to_people(&session_id) {
                             continue;
                         }
-                        if !push_text(&mut socket, panel_session_removed_frame(&host_id, &session_id)).await { return; }
+                        if !outbound.send(&mut socket, panel_session_removed_frame(&host_id, &session_id)).await { return; }
                     },
                     // Removals were lost: the subscriber reads the whole list again.
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        if !push_text(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }
+                        if !outbound.send(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }
                     },
                     Err(broadcast::error::RecvError::Closed) => removed_open = false,
                 },
@@ -930,7 +1027,7 @@ pub async fn serve(
                     if !tombstones.admits(&work.observation) { continue; }
                     let owner = is_owner();
                     let frame = panel_work_frame(&host_id, &work, owner);
-                    if !push_text(&mut socket, frame).await { return; }
+                    if !outbound.send(&mut socket, frame).await { return; }
                     // A failed owner read went out as `panel.resync`, which latency samples skip.
                     if !(owner && work.failed) {
                         tracing::info!(
@@ -946,7 +1043,7 @@ pub async fn serve(
                 frame = panel_rx.recv(), if panel_open => match frame {
                     Ok(frame) => {
                         let sent = match owner_panel_frame(is_owner(), &frame) {
-                            Some(text) => push_text(&mut socket, text).await,
+                            Some(text) => outbound.send(&mut socket, text).await,
                             None => true,
                         };
                         #[cfg(any(test, feature = "test-support"))]
@@ -954,7 +1051,7 @@ pub async fn serve(
                         if !sent { return; }
                     },
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        if is_owner() && !push_text(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }
+                        if is_owner() && !outbound.send(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }
                     },
                     Err(broadcast::error::RecvError::Closed) => panel_open = false,
                 },
@@ -962,7 +1059,7 @@ pub async fn serve(
                     Ok(frame) => {
                         // Machine scope sees every session, including machine-only ones. The
                         // frame is the contract object, forwarded unchanged.
-                        if !matches!(tokio::time::timeout(std::time::Duration::from_secs(10), socket.send(Message::Text(frame.into()))).await, Ok(Ok(()))) { return; }
+                        if !outbound.send(&mut socket, frame.to_string()).await { return; }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {},
                     Err(broadcast::error::RecvError::Closed) => history_open = false,
@@ -970,7 +1067,7 @@ pub async fn serve(
                 event = receiver.recv() => match event {
                     Ok(event) => {
                         if event["sequence"].as_str().and_then(|v| v.parse::<u64>().ok()).is_some_and(|v| v <= emitted_sequence) { continue; }
-                        if !matches!(tokio::time::timeout(std::time::Duration::from_secs(10), socket.send(Message::Text(event.to_string().into()))).await, Ok(Ok(()))) { return; }
+                        if !outbound.send(&mut socket, event.to_string()).await { return; }
                         if matches!(event["type"].as_str(), Some("projectRegistered" | "projectRemoved" | "inventoryInvalidated")) { reason = "registration"; break; }
                     },
                     Err(broadcast::error::RecvError::Lagged(_)) => { reason = "lag"; break; },
